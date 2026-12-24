@@ -125,6 +125,16 @@ namespace VerifiedXCore.Models
             return row?.PurchaseKeys?.Count ?? 0;
         }
 
+        /// <summary>Whether the contract is a token contract that is paused (false when there is none), read without its ledger.</summary>
+        public static bool IsTokenPaused(string smartContractUID)
+        {
+            var scs = GetSCST();
+            if (scs == null || smartContractUID == null) return false;
+            var row = scs.Query().Where(x => x.SmartContractUID == smartContractUID).OrderBy(x => x.Id)
+                .Select(x => new { x.TokenDetails }).FirstOrDefault();
+            return row?.TokenDetails?.IsPaused == true;
+        }
+
         /// <summary>Where the contract's files are and their checksums (nulls when there is no contract), read without its ledger.</summary>
         public static (string? Locators, string? MD5List) GetAssetSources(string smartContractUID)
         {

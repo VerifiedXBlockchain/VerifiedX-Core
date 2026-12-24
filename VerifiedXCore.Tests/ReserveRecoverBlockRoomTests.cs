@@ -241,38 +241,33 @@ namespace VerifiedXCore.Tests
             Assert.Empty(new MempoolSizeUtility.BlockCut(new List<Transaction> { second }).Refill(MempoolSizeUtility.PriorityLaneBytes + 10_000, 10));
         }
 
-        [Theory]
-        [InlineData(0, true)]     // as the wallet sends it
-        [InlineData(470, true)]   // 130 s left
-        [InlineData(500, false)]  // 100 s left: the next blocks could miss it
-        [InlineData(700, false)]  // past its time
-        public async Task ARecoverEntersThePool_OnlyWithTimeLeftForTheNextBlocks(long signedSecondsAgo, bool taken)
-        {
-            PoolOverOneCut();
-            var recover = Recover(_owner, 0, signedAt: TimeUtil.GetTime() - signedSecondsAgo);
-
-            Assert.Equal(taken, await PeerTakes(recover));
-            Assert.Equal(taken, InPool(recover));
-            Assert.Equal(taken, MempoolEvictionUtility.RecoverNearExpiryRefusal(recover) == null);
-        }
-
-        [Theory]
-        [InlineData(0, true)]      // as the wallet sends it
-        [InlineData(3470, true)]   // 130 s of its hour left
-        [InlineData(3500, false)]  // 100 s left: the next blocks could miss it
-        [InlineData(3700, false)]  // past its hour
-        public async Task ATransactionEntersThePool_OnlyWithTimeLeftOfItsHour(long stampedSecondsAgo, bool taken)
+        /// <summary>
+        /// Admission takes a Recover() however near the end of its ten minutes, a transaction however near the end of its
+        /// hour, and a CallBack() however near its payment's settling, as before: the producer removes one that is past its
+        /// time before its full check (ProposalPrecheck), so none holds a place in its cut.
+        /// </summary>
+        [Fact]
+        public async Task TransactionsNearTheirTime_AreTaken_AndThosePastIt_LeaveTheProposalUnchecked()
         {
             PoolOverOneCut();
             var now = TimeUtil.GetTime();
-            var payment = Sign(new Transaction
+            Assert.True(await PeerTakes(CallBackOfAPaymentSettlingAt(now + 10)));
+            Assert.True(await PeerTakes(Recover(_owner, 0, signedAt: now - 590)));
+            Assert.True(await PeerTakes(Sign(new Transaction
             {
                 FromAddress = _otherAddress, ToAddress = AccountData.GetHumanAddress(NewKey().Pub), Amount = (1M).ToNormalizeDecimal(), Nonce = 0, TransactionType = TransactionType.TX,
-            }, _other, now - stampedSecondsAgo);
-            var recover = Recover(_owner, 0, timestamp: now - stampedSecondsAgo);
+            }, _other, now - 3590)));
+            Assert.True(await TransactionData.AddToPool(Recover(NewReserve(), 0, signedAt: now - 590))); // this node's own, alike
 
-            Assert.Equal((taken, taken), (await PeerTakes(payment), await PeerTakes(recover)));
-            Assert.Equal((taken, taken), (InPool(payment), InPool(recover)));
+            var precheck = new ProposalPrecheck(Globals.LastBlock.Height + 1);
+            Assert.Null(precheck.DeadReason(Recover(_owner, 1, signedAt: now - 590)));
+            Assert.NotNull(precheck.DeadReason(Recover(_owner, 1, signedAt: now - 601)));
+            Assert.NotNull(precheck.DeadReason(CallBackOfAPaymentSettlingAt(now, nonce: 2)));
+            var stale = Sign(new Transaction
+            {
+                FromAddress = _otherAddress, ToAddress = AccountData.GetHumanAddress(NewKey().Pub), Amount = (1M).ToNormalizeDecimal(), Nonce = 1, TransactionType = TransactionType.TX,
+            }, _other, now - Globals.MaxTxAgeSeconds - 1);
+            Assert.NotNull(precheck.DeadReason(stale));
         }
 
         [Fact]
@@ -304,56 +299,6 @@ namespace VerifiedXCore.Tests
                 FromAddress = _owner.Address, ToAddress = "Reserve_Base", Amount = 0M, Nonce = nonce, TransactionType = TransactionType.RESERVE,
                 Data = JsonConvert.SerializeObject(new { Function = "CallBack()", Hash = paymentHash }),
             }, _owner.Vault);
-        }
-
-        [Theory]
-        [InlineData(600, true)]   // ten minutes before its payment settles
-        [InlineData(130, true)]
-        [InlineData(100, false)]  // the next blocks could miss it
-        public async Task ACallBackEntersThePool_OnlyWithTimeLeftBeforeItsPaymentSettles(long secondsLeft, bool taken)
-        {
-            PoolOverOneCut();
-            var callBack = CallBackOfAPaymentSettlingAt(TimeUtil.GetTime() + secondsLeft);
-
-            Assert.Equal(taken, await PeerTakes(callBack));
-            Assert.Equal(taken, InPool(callBack));
-        }
-
-        /// <summary>
-        /// A pool within one block's cut: the producer checks all of it for its next block, so a transaction near its time
-        /// holds nobody's place and is taken as before.
-        /// </summary>
-        [Fact]
-        public async Task InAPoolWithinOneCut_TransactionsNearTheirTime_AreTakenAsBefore()
-        {
-            var now = TimeUtil.GetTime();
-            var payment = Sign(new Transaction
-            {
-                FromAddress = _otherAddress, ToAddress = AccountData.GetHumanAddress(NewKey().Pub), Amount = (1M).ToNormalizeDecimal(), Nonce = 0, TransactionType = TransactionType.TX,
-            }, _other, now - 3500);
-            var recover = Recover(_owner, 0, signedAt: now - 500);
-            var callBack = CallBackOfAPaymentSettlingAt(now + 100);
-
-            Assert.True(await PeerTakes(payment));
-            Assert.True(await PeerTakes(recover));
-            Assert.Null(MempoolEvictionUtility.ExpiryRefusal(callBack));
-        }
-
-        /// <summary>This node's own submissions (TransactionData.AddToPool) meet the same margins as a peer's.</summary>
-        [Fact]
-        public async Task ThisNodesOwnSubmissions_MeetTheSameMargins()
-        {
-            PoolOverOneCut();
-            var now = TimeUtil.GetTime();
-            Transaction Payment(long nonce, long stamped) => Sign(new Transaction
-            {
-                FromAddress = _otherAddress, ToAddress = AccountData.GetHumanAddress(NewKey().Pub), Amount = (1M).ToNormalizeDecimal(), Nonce = nonce, TransactionType = TransactionType.TX,
-            }, _other, stamped);
-
-            Assert.False(await TransactionData.AddToPool(Payment(0, now - 3500)));
-            Assert.False(await TransactionData.AddToPool(Recover(_owner, 0, signedAt: now - 500)));
-            Assert.True(await TransactionData.AddToPool(Payment(1, now)));
-            Assert.True(await TransactionData.AddToPool(Recover(_owner, 1)));
         }
 
         /// <summary>
@@ -411,18 +356,6 @@ namespace VerifiedXCore.Tests
             Assert.True(InPool(live));
         }
 
-        [Fact]
-        public void AWithdrawalRequestThisNodeHolds_KeepsTheLastMinutesOfItsHour()
-        {
-            var request = new Transaction { Hash = "held-request", FromAddress = _otherAddress, TransactionType = TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, Timestamp = TimeUtil.GetTime() - 3500 };
-            var other = new Transaction { Hash = "other-request", FromAddress = _otherAddress, TransactionType = TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, Timestamp = TimeUtil.GetTime() - 3500 };
-            DbContext.DB_vBTC.GetCollection<VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.Carried>(VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.CollectionName)
-                .Insert(new VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.Carried { TxHash = request.Hash, TxJson = "{}" });
-
-            Assert.Null(MempoolEvictionUtility.AgeLimitNearRefusal(request));
-            Assert.NotNull(MempoolEvictionUtility.AgeLimitNearRefusal(other));
-        }
-
         /// <summary>
         /// More failing candidates than one proposal checks: the producer stops at MaxCandidatesCheckedPerBlock, checks none
         /// twice, and the rest wait for the next proposal.
@@ -434,10 +367,10 @@ namespace VerifiedXCore.Tests
             MempoolSizeUtility.MaxCandidatesCheckedPerBlock = 50;
             try
             {
-                // 30 KB each: about 34 in the first cut, the rest of the 50 in refills.
+                // 30 KB each: about 34 in the first cut, the rest of the 50 in refills. Each fails only its full check (its
+                // signature), so each costs one of the checks.
                 var now = TimeUtil.GetTime();
-                var dead = Enumerable.Range(0, 80).Select(i => Recover(NewReserve(), 0, signedAt: now - 700, timestamp: now - 3000 + i, padding: 30_000)).ToList();
-                foreach (var tx in dead) tx.TransactionRating = TransactionRating.A;
+                var dead = Enumerable.Range(0, 80).Select(i => BadlySigned(Funded(), 0, now - 3000 + i, 30_000)).ToList();
                 TransactionData.GetPool().InsertBulk(dead);
                 Assert.InRange(MempoolSizeUtility.SizeMempoolDown(dead).Count, 30, 40);
 
@@ -461,14 +394,9 @@ namespace VerifiedXCore.Tests
         public async Task ASendersFailingCandidates_AreCheckedAFewTimesABlock_NotForEveryOneItSent()
         {
             var now = TimeUtil.GetTime();
-            var row = StateData.GetSpecificAccountStateTrei(_otherAddress)!;
-            var failing = Enumerable.Range(0, 10).Select(i => Sign(new Transaction
-            {
-                FromAddress = _otherAddress, ToAddress = AccountData.GetHumanAddress(NewKey().Pub), Amount = (1M).ToNormalizeDecimal(), Nonce = i, TransactionType = TransactionType.TX,
-            }, _other, now - 100 + i)).ToList();
+            var sender = Funded();
+            var failing = Enumerable.Range(0, 10).Select(i => BadlySigned(sender, i, now - 100 + i, 0)).ToList();
             foreach (var tx in failing) Pooled(tx);
-            row.Balance = 0M; // its balance spent since they were taken
-            StateData.GetAccountStateTrei().UpdateSafe(row);
             var owners = Recover(_owner, 0);
             Assert.True(await PeerTakes(owners));
 
@@ -476,6 +404,114 @@ namespace VerifiedXCore.Tests
 
             Assert.Equal(new[] { owners.Hash }, chosen.Select(x => x.Hash));
             Assert.Equal(10 - MempoolSizeUtility.MaxLeftOutPerSenderPerBlock, failing.Count(InPool));
+        }
+
+        private static (PrivateKey Key, string Pub, string Address) Funded(decimal balance = 1000M)
+        {
+            var key = NewKey();
+            var address = AccountData.GetHumanAddress(key.Pub);
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = address, Balance = balance, Nonce = 0 });
+            return (key.Key, key.Pub, address);
+        }
+
+        /// <summary>A payment of a funded sender with a signature of another key: it passes every check but its signature.</summary>
+        private static Transaction BadlySigned((PrivateKey Key, string Pub, string Address) from, long nonce, long timestamp, int padding)
+        {
+            var tx = new Transaction
+            {
+                FromAddress = from.Address, ToAddress = AccountData.GetHumanAddress(NewKey().Pub), Amount = (1M).ToNormalizeDecimal(), Nonce = nonce,
+                TransactionType = TransactionType.TX, Timestamp = timestamp,
+                Data = padding == 0 ? null : JsonConvert.SerializeObject(new { Pad = new string('p', padding) }),
+            };
+            tx.Fee = FeeCalcService.CalculateTXFee(tx);
+            tx.Build();
+            var other = NewKey();
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, other.Key, other.Pub);
+            tx.TransactionRating = TransactionRating.A;
+            return tx;
+        }
+
+        /// <summary>
+        /// Candidates that the producer removes or leaves waiting before their full check are not counted against the checks
+        /// of a block: with room for 5 checks, 40 whose senders cannot pay, 40 more payments naming Mint() of one contract
+        /// (below Globals.TypeDefinedFieldsHeight a block creates it once) and 40 token transfers of a paused token, all older,
+        /// do not keep out a payment and the owner's Recover().
+        /// </summary>
+        [Fact]
+        public async Task CandidatesLeftOutForAReasonTheyShare_UseNoneOfTheBlocksChecks()
+        {
+            var prior = (MempoolSizeUtility.MaxCandidatesCheckedPerBlock, Globals.TypeDefinedFieldsHeight);
+            MempoolSizeUtility.MaxCandidatesCheckedPerBlock = 5;
+            Globals.TypeDefinedFieldsHeight = long.MaxValue;
+            try
+            {
+                var now = TimeUtil.GetTime();
+                Transaction Payment((PrivateKey Key, string Pub, string Address) from, long timestamp, object? data = null, TransactionType type = TransactionType.TX, string? to = null)
+                {
+                    var tx = new Transaction
+                    {
+                        FromAddress = from.Address, ToAddress = to ?? AccountData.GetHumanAddress(NewKey().Pub), Amount = type == TransactionType.TX ? 1.0M : 0.0M,
+                        Nonce = 0, TransactionType = type, Timestamp = timestamp, Data = data == null ? null : JsonConvert.SerializeObject(data),
+                    };
+                    tx.Fee = FeeCalcService.CalculateTXFee(tx);
+                    tx.Build();
+                    tx.Signature = SignatureService.CreateSignature(tx.Hash, from.Key, from.Pub);
+                    tx.TransactionRating = TransactionRating.A;
+                    return tx;
+                }
+                var broke = Enumerable.Range(0, 40).Select(i => Payment(Funded(0M), now - 3000 + i)).ToList();
+                var creations = Enumerable.Range(0, 40).Select(i => Payment(Funded(), now - 2900 + i, new { Function = "Mint()", ContractUID = "ab:1" })).ToList();
+                const string token = "cd:1";
+                SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+                {
+                    SmartContractUID = token, MinterAddress = _otherAddress, OwnerAddress = _otherAddress, ContractData = "x",
+                    TokenDetails = new VerifiedXCore.Models.SmartContracts.TokenDetails { ContractOwner = _otherAddress, IsPaused = true },
+                });
+                var paused = Enumerable.Range(0, 40).Select(i => Payment(Funded(), now - 2800 + i,
+                    new[] { new { Function = "TokenTransfer()", ContractUID = token, FromAddress = "x", ToAddress = "y", Amount = 1M } }, TransactionType.FTKN_TX, "Token_Base")).ToList();
+                // Recover()s of reserves the block before emptied: they cannot pay their fee.
+                var swept = Enumerable.Range(0, 10).Select(i =>
+                {
+                    var r = NewReserve();
+                    var row = StateData.GetSpecificAccountStateTrei(r.Address)!;
+                    row.Balance = 0M;
+                    StateData.GetAccountStateTrei().UpdateSafe(row);
+                    return Recover(r, 0, timestamp: now - 3100 + i);
+                }).ToList();
+                broke.AddRange(swept);
+                foreach (var tx in broke.Concat(creations).Concat(paused)) Pooled(tx);
+                var owners = Recover(_owner, 0);
+                Assert.True(await PeerTakes(owners));
+                var payment = OtherSend(0);
+                Assert.True(await PeerTakes(payment));
+
+                var chosen = await TransactionData.ProcessTxPool();
+
+                var hashes = chosen.Select(x => x.Hash).ToHashSet();
+                Assert.Contains(owners.Hash, hashes);
+                Assert.Contains(payment.Hash, hashes);
+                Assert.Single(chosen, x => creations.Any(c => c.Hash == x.Hash)); // the contract created once
+                Assert.All(broke.Concat(paused), tx => Assert.False(InPool(tx)));    // they can no longer be valid
+                Assert.All(creations, tx => Assert.True(InPool(tx)));               // the one proposed and the rest, waiting
+            }
+            finally
+            {
+                (MempoolSizeUtility.MaxCandidatesCheckedPerBlock, Globals.TypeDefinedFieldsHeight) = prior;
+            }
+        }
+
+        /// <summary>The rest of the pool is taken a sender at a time: one sender's backlog of earlier dates does not all come first.</summary>
+        [Fact]
+        public void TheRestOfThePool_IsTakenASenderAtATime()
+        {
+            var now = TimeUtil.GetTime();
+            var many = Funded();
+            var backlog = Enumerable.Range(0, 3).Select(i => BadlySigned(many, i, now - 100 + i, 0)).ToList();
+            var single = BadlySigned(Funded(), 0, now, 0);
+
+            var order = MempoolSizeUtility.SizeMempoolDown(backlog.Append(single).ToList()).Select(x => x.Hash).ToList();
+
+            Assert.Equal(new[] { backlog[0].Hash, single.Hash, backlog[1].Hash, backlog[2].Hash }, order);
         }
 
         private Transaction ReserveCreationRow(long nonce, string uid) => Sign(new Transaction

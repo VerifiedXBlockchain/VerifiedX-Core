@@ -143,8 +143,20 @@ namespace VerifiedXCore.Utilities
                     .ThenByDescending(x => stalledOrder.TryGetValue(x, out var o) ? o.Fresh : 0)
                     .ThenBy(x => stalledOrder.TryGetValue(x, out var o) ? o.Hash : "", StringComparer.Ordinal)
                     .ThenBy(x => x.Timestamp).ToList();
-                //Sorts the rest of the mempool by rating and then by date received
-                _restOrder = rest.OrderBy(x => x.TransactionRating).ThenBy(x => x.Timestamp).ToList();
+                // The rest of the pool by rating and then by date received, taken a sender at a time within a rating: each
+                // sender's first, then each one's second, and so on, so that many senders' backlogs of the earliest dates do
+                // not all come before another sender's only transaction. Each private transaction counts as its own sender.
+                var turns = new Dictionary<string, int>(StringComparer.Ordinal);
+                _restOrder = rest.OrderBy(x => x.TransactionRating).ThenBy(x => x.Timestamp)
+                    .Select((x, i) =>
+                    {
+                        var key = Privacy.PrivateTransactionTypes.CutSender(x) ?? ("#" + x.Hash);
+                        var turn = turns.GetValueOrDefault(key);
+                        turns[key] = turn + 1;
+                        return (Tx: x, Turn: turn, Index: i);
+                    })
+                    .OrderBy(t => t.Tx.TransactionRating).ThenBy(t => t.Turn).ThenBy(t => t.Index)
+                    .Select(t => t.Tx).ToList();
             }
 
             /// <summary>A transaction's size as the cut measures it, measured once.</summary>

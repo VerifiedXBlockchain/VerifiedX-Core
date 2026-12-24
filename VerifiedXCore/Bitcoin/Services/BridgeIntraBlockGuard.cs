@@ -29,6 +29,17 @@ namespace VerifiedXCore.Bitcoin.Services
             public HashSet<string> NewLockIds { get; } = new(StringComparer.OrdinalIgnoreCase);
             /// <summary>What each registered transaction claimed, by its hash, so a producer can give a replaced one's claims back.</summary>
             public Dictionary<string, Claims> ByTx { get; } = new(StringComparer.Ordinal);
+
+            /// <summary>A copy to ask whether a transaction would be refused, without claiming anything here (no claims by transaction).</summary>
+            public State Clone()
+            {
+                var copy = new State { LockedSats = LockedSats, CommittedLockedSats = CommittedLockedSats };
+                copy.BurnHashes.UnionWith(BurnHashes);
+                copy.LockIds.UnionWith(LockIds);
+                copy.ClosedExits.UnionWith(ClosedExits);
+                copy.NewLockIds.UnionWith(NewLockIds);
+                return copy;
+            }
         }
 
         /// <summary>The entries one transaction added to a <see cref="State"/>.</summary>

@@ -202,10 +202,9 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A lock the producer took and its closing passes then leave out gives back its room under the ceiling: below
-        /// Globals.TypeDefinedFieldsHeight a payment whose data names Mint() counts as a contract's creation, an earlier sender
-        /// creates the same contract, so the holder's creation and its later lock are left out; another sender's lock, held
-        /// back for that room, is then proposed. Driven through ProcessTxPool.
+        /// A lock the producer took and its closing passes then leave out gives back its room under the ceiling: the holder's
+        /// vBTC transfer leaves too little for its lock beside it, so the lock is left out; another sender's lock, held back for
+        /// that room, is then proposed. Driven through ProcessTxPool.
         /// </summary>
         [Theory]
         [InlineData(false)] // the other lock checked in the same cut, held back for the claim
@@ -228,64 +227,156 @@ namespace VerifiedXCore.Tests
                         return (k, pub, address);
                     }
                 }
-                var earlier = NewSender(a => Comparer<string>.Default.Compare(a, _holder) < 0); // read before the holder in a block
                 var other = NewSender(_ => true);
                 var contract = SmartContractStateTrei.GetSmartContractState(Contract)!;
                 contract.SCStateTreiTokenizationTXes!.Add(new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = other.Address, Amount = 5.0M });
                 SmartContractStateTrei.UpdateSmartContract(contract);
 
                 var now = TimeUtil.GetTime();
-                Transaction Creation((PrivateKey Key, string Pub, string Address) from, long timestamp)
+                // The holder's vBTC transfer leaves too little for its lock beside it: the closing passes leave the lock out.
+                var holderTransfer = new Transaction
                 {
-                    var tx = new Transaction
-                    {
-                        Timestamp = timestamp, FromAddress = from.Address, ToAddress = other.Address, Amount = 0.1M, Fee = 0.00001M, Nonce = 0,
-                        TransactionType = TransactionType.TX, Data = JsonConvert.SerializeObject(new { Function = "Mint()", ContractUID = "aa:1" }),
-                    };
-                    tx.Build();
-                    tx.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, from.Key, from.Pub);
-                    tx.TransactionRating = TransactionRating.A;
-                    return tx;
-                }
-                var earlierCreation = Creation(earlier, now - 40);
-                var holderCreation = Creation((_key, _pub, _holder), now - 30);
+                    Timestamp = now - 30, FromAddress = _holder, ToAddress = other.Address, Amount = 0.0M, Fee = 0.00001M, Nonce = 0,
+                    TransactionType = TransactionType.VBTC_V2_TRANSFER,
+                    Data = JsonConvert.SerializeObject(new { Function = "TransferVBTCV2()", ContractUID = Contract, FromAddress = _holder, ToAddress = other.Address, Amount = 4.8M }),
+                };
+                holderTransfer.Build();
+                holderTransfer.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(holderTransfer.Hash, _key, _pub);
+                holderTransfer.TransactionRating = TransactionRating.A;
                 var holderLock = LockFrom(_key, _pub, _holder, 50_000_000, nonce: 1, timestamp: now - 20); // 1.5 + 0.5: the ceiling
-                var otherLock = LockFrom(other.Key, other.Pub, other.Address, 40_000_000, timestamp: now - 10); // does not fit beside it
-                foreach (var tx in new[] { earlierCreation, holderCreation, holderLock, otherLock })
+                // The other sender's lock is its second transaction, as the holder's is: the pool is taken a sender at a time.
+                var otherPayment = new Transaction
+                {
+                    Timestamp = now - 35, FromAddress = other.Address, ToAddress = _holder, Amount = 0.1M, Fee = 0.00001M, Nonce = 0, TransactionType = TransactionType.TX,
+                };
+                otherPayment.Build();
+                otherPayment.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(otherPayment.Hash, other.Key, other.Pub);
+                otherPayment.TransactionRating = TransactionRating.A;
+                var otherLock = LockFrom(other.Key, other.Pub, other.Address, 40_000_000, nonce: 1, timestamp: now - 10); // does not fit beside it
+                foreach (var tx in new[] { holderTransfer, otherPayment, holderLock, otherLock })
                     TransactionData.GetPool().InsertSafe(tx);
                 if (inARefill)
                 {
-                    // Payments that fail their checks (nothing to pay with), older than all four: they fill the first cut to
-                    // leave room for the three before the other lock, and one more what the cut's rounding to 1.00 MB leaves.
+                    // Payments that fail their full check (a signature of nobody's), older than the rest: they fill the first cut
+                    // to leave room for the four before the other lock, and one more, the second of one of their senders, what
+                    // the cut's rounding to 1.00 MB leaves.
                     static long Size(Transaction t) => VerifiedXCore.Utilities.MempoolSizeUtility.CandidateBytes(t);
-                    var three = new[] { earlierCreation, holderCreation, holderLock }.Sum(t => Size(TransactionData.GetPool().FindOne(x => x.Hash == t.Hash)));
-                    Transaction Failing(int i, long timestamp, long size)
+                    var four = new[] { holderTransfer, otherPayment, holderLock }.Sum(t => Size(TransactionData.GetPool().FindOne(x => x.Hash == t.Hash)));
+                    var failingSenders = Enumerable.Range(0, 35).Select(_ => NewSender(_ => true).Address).ToList();
+                    Transaction Failing(int i, long timestamp, long size, int sender)
                     {
                         Transaction Build(int pad) => new()
                         {
-                            Hash = $"failing{i:x56}", FromAddress = $"xNothingToPay{i}", ToAddress = other.Address, Amount = 1.0M, Fee = 0.00001M,
+                            Hash = $"failing{i:x56}", FromAddress = failingSenders[sender], ToAddress = other.Address, Amount = 1.0M, Fee = 0.00001M,
                             Nonce = 0, TransactionType = TransactionType.TX, TransactionRating = TransactionRating.A, Timestamp = timestamp, Signature = "s",
                             Data = JsonConvert.SerializeObject(new { Pad = new string('p', pad) }), Id = LiteDB.ObjectId.NewObjectId(),
                         };
                         return Build(1 + (int)Math.Max(0, size - Size(Build(1))));
                     }
-                    var fill = VerifiedXCore.Utilities.MempoolSizeUtility.PriorityLaneBytes - three - 100;
+                    var fill = VerifiedXCore.Utilities.MempoolSizeUtility.PriorityLaneBytes - four - 100;
                     for (var i = 0; i < 35; i++)
-                        TransactionData.GetPool().InsertSafe(Failing(i, now - 100 + i, fill / 35));
-                    TransactionData.GetPool().InsertSafe(Failing(99, now - 15, 5_300));
+                        TransactionData.GetPool().InsertSafe(Failing(i, now - 100 + i, fill / 35, i));
+                    TransactionData.GetPool().InsertSafe(Failing(99, now - 15, 5_300, 34));
                     Assert.DoesNotContain(VerifiedXCore.Utilities.MempoolSizeUtility.SizeMempoolDown(TransactionData.GetPool().FindAll().ToList()), x => x.Hash == otherLock.Hash);
                 }
 
                 var proposed = await TransactionData.ProcessTxPool();
 
                 var hashes = proposed.Select(x => x.Hash).ToHashSet();
-                Assert.Contains(earlierCreation.Hash, hashes);
+                Assert.Contains(holderTransfer.Hash, hashes);
                 Assert.DoesNotContain(holderLock.Hash, hashes);
                 Assert.Contains(otherLock.Hash, hashes);
             }
             finally
             {
                 Globals.TypeDefinedFieldsHeight = priorTypeDefined;
+            }
+        }
+
+        /// <summary>
+        /// A sender's locks that wait over the ceiling do not hold back its ordinary payment: a lock left in the pool for a
+        /// later block is not counted as one of the sender's candidates the proposal did not take.
+        /// </summary>
+        [Fact]
+        public async Task LocksWaitingOverTheCeiling_DoNotHoldBackTheSendersPayment()
+        {
+            var now = TimeUtil.GetTime();
+            var locks = Enumerable.Range(0, 3).Select(i => LockFrom(_key, _pub, _holder, 60_000_000, nonce: i, timestamp: now - 30 + i)).ToList();
+            foreach (var l in locks) TransactionData.GetPool().InsertSafe(l);
+            var payment = new Transaction
+            {
+                Timestamp = now - 10, FromAddress = _holder, ToAddress = AccountData.GetHumanAddress("04" + Convert.ToHexString(new PrivateKey("secp256k1").publicKey().toString()).ToLowerInvariant()), Amount = (0.1M).ToNormalizeDecimal(), Fee = 0.00001M, Nonce = 3, TransactionType = TransactionType.TX,
+            };
+            payment.Build();
+            payment.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(payment.Hash, _key, _pub);
+            payment.TransactionRating = TransactionRating.A;
+            TransactionData.GetPool().InsertSafe(payment);
+
+            var proposed = await TransactionData.ProcessTxPool();
+
+            Assert.Equal(new[] { payment.Hash }, proposed.Select(x => x.Hash));
+            Assert.All(locks, l => Assert.NotNull(TransactionData.GetPool().FindOne(x => x.Hash == l.Hash))); // they wait
+        }
+
+        /// <summary>
+        /// From Globals.BridgeLockIdClaimHeight a block takes one lock of an id. Locks of one id from many senders wait without a
+        /// full check of each, so they use none of the block's checks and their room goes to the rest.
+        /// </summary>
+        [Fact]
+        public async Task LocksOfOneId_UseNoneOfTheBlocksChecks()
+        {
+            var prior = (Globals.BridgeLockIdClaimHeight, MempoolSizeUtility.MaxCandidatesCheckedPerBlock);
+            Globals.BridgeLockIdClaimHeight = Height + 1;
+            MempoolSizeUtility.MaxCandidatesCheckedPerBlock = 3;
+            try
+            {
+                var now = TimeUtil.GetTime();
+                var contract = SmartContractStateTrei.GetSmartContractState(Contract)!;
+                var senders = Enumerable.Range(0, 10).Select(_ =>
+                {
+                    var k = new PrivateKey("secp256k1");
+                    var pub = "04" + Convert.ToHexString(k.publicKey().toString()).ToLowerInvariant();
+                    var address = AccountData.GetHumanAddress(pub);
+                    StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = address, Balance = 100M, Nonce = 0 });
+                    contract.SCStateTreiTokenizationTXes!.Add(new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = address, Amount = 1.0M });
+                    return (k, pub, address);
+                }).ToList();
+                SmartContractStateTrei.UpdateSmartContract(contract);
+                Transaction LockOfId((PrivateKey Key, string Pub, string Address) from, long timestamp)
+                {
+                    var tx = new Transaction
+                    {
+                        Timestamp = timestamp, FromAddress = from.Address, ToAddress = from.Address, Amount = 0.0M, Fee = 0.00001M, Nonce = 0,
+                        TransactionType = TransactionType.VBTC_V2_BRIDGE_LOCK,
+                        Data = JsonConvert.SerializeObject(new
+                        {
+                            Function = "VBTCBridgeLock()", ContractUID = Contract, LockId = "one-id", Amount = 0.01M, AmountSats = 1_000_000L, EvmDestination = "0x" + new string('1', 40),
+                        }),
+                    };
+                    tx.Build();
+                    tx.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, from.Key, from.Pub);
+                    tx.TransactionRating = TransactionRating.A;
+                    return tx;
+                }
+                var locks = senders.Select((s, i) => LockOfId(s, now - 100 + i)).ToList();
+                foreach (var l in locks) TransactionData.GetPool().InsertSafe(l);
+                var payment = new Transaction
+                {
+                    Timestamp = now - 10, FromAddress = _holder, ToAddress = AccountData.GetHumanAddress("04" + Convert.ToHexString(new PrivateKey("secp256k1").publicKey().toString()).ToLowerInvariant()), Amount = (0.1M).ToNormalizeDecimal(), Fee = 0.00001M, Nonce = 0, TransactionType = TransactionType.TX,
+                };
+                payment.Build();
+                payment.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(payment.Hash, _key, _pub);
+                payment.TransactionRating = TransactionRating.A;
+                TransactionData.GetPool().InsertSafe(payment);
+
+                var proposed = await TransactionData.ProcessTxPool();
+
+                Assert.Single(proposed, x => x.TransactionType == TransactionType.VBTC_V2_BRIDGE_LOCK);
+                Assert.Contains(proposed, x => x.Hash == payment.Hash);
+            }
+            finally
+            {
+                (Globals.BridgeLockIdClaimHeight, MempoolSizeUtility.MaxCandidatesCheckedPerBlock) = prior;
             }
         }
 

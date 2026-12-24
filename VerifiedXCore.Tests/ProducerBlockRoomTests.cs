@@ -268,8 +268,8 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Below Globals.TypeDefinedFieldsHeight, with three reserves in the order a block is validated in (A, B, C): B's rows
         /// create X and then Y, and C's creates Y, so the first pass leaves C's out. A's creation of X comes in a refill (failed
-        /// candidates held the first cut) and makes the passes leave out both of B's. C's, left out before and its room refilled,
-        /// does not come back: the block holds no more than its room.
+        /// candidates held the first cut). C's, left out before and its room refilled, does not come back, and A's waits: the
+        /// block holds no more than its room.
         /// </summary>
         [Fact]
         public async Task ATransactionTheClosingPassesLeftOut_DoesNotComeBackAfterItsRoomWasRefilled()
@@ -305,10 +305,12 @@ namespace VerifiedXCore.Tests
 
             var block = await CraftAndRelay();
 
+            // B's creation of X came first, so A's waits for a later block unchecked (ProposalPrecheck: the block creates that
+            // contract already); the block holds one creation of each contract.
             var hashes = block.Transactions.Select(t => t.Hash).ToHashSet();
-            Assert.Contains(aX.Hash, hashes);
-            Assert.DoesNotContain(cY.Hash, hashes);
-            Assert.DoesNotContain(bX.Hash, hashes);
+            Assert.Contains(bX.Hash, hashes);
+            Assert.Single(new[] { bY, cY }, t => hashes.Contains(t.Hash)); // one creation of Y
+            Assert.DoesNotContain(aX.Hash, hashes);
             var bytes = block.Transactions.Where(t => t.FromAddress != "Coinbase_BlkRwd").Sum(PooledBytes); // without the reward
             Assert.True(bytes <= MempoolSizeUtility.PriorityLaneBytes * 1.005M, $"{bytes} bytes");
         }
@@ -326,8 +328,24 @@ namespace VerifiedXCore.Tests
         /// lane; past the first ones they do not fit the allowance and wait for a later block. Their room and their priority
         /// places go to the owner's Recover() and a payment.
         /// </summary>
-        [Fact]
-        public async Task CandidatesLeftForTheReadAllowance_GiveTheirRoomAndPlaceToTheRest()
+        [Theory]
+        [InlineData(2_000)]
+        [InlineData(10)] // they use none of the block's full checks
+        public async Task CandidatesLeftForTheReadAllowance_GiveTheirRoomAndPlaceToTheRest(int checks)
+        {
+            var priorChecks = MempoolSizeUtility.MaxCandidatesCheckedPerBlock;
+            MempoolSizeUtility.MaxCandidatesCheckedPerBlock = checks;
+            try
+            {
+                await HeldByTheReadAllowance();
+            }
+            finally
+            {
+                MempoolSizeUtility.MaxCandidatesCheckedPerBlock = priorChecks;
+            }
+        }
+
+        private async Task HeldByTheReadAllowance()
         {
             Globals.StoredReadOncePerBlockHeight = Globals.StoredBodyReadCountHeight = Globals.StoredReadBudgetHeight = Globals.ContractTextReadCountHeight = 1;
             Globals.VbtcV1RetirementHeight = Globals.ContractReadLimitsHeight = Globals.ContractRunLimitsHeight = 1;

@@ -191,50 +191,6 @@ namespace VerifiedXCore.Utilities
         }
 
         /// <summary>
-        /// The least time a transaction must have left before it stops being valid, to enter the pool: of the hour its
-        /// timestamp is valid for (Globals.MaxTxAgeSeconds), and for a reserve's Recover() of the ten minutes its recovery
-        /// signature is valid for (TransactionValidatorService). One that runs out before the producers' next blocks can take
-        /// it only holds a place in their cuts, and the oldest sort first there. Wallets sign as they send. Node-local: a block
-        /// is judged as before.
-        /// </summary>
-        internal const long ExpiryAdmissionMarginSeconds = 120;
-
-        /// <summary>
-        /// Why <paramref name="tx"/> is too near the time it stops being valid to enter the pool (<see cref="AgeLimitNearRefusal"/>,
-        /// <see cref="RecoverNearExpiryRefusal"/>, <see cref="CallBackNearExpiryRefusal"/>), or null. Asked on every way into the
-        /// pool, a peer's and this node's own alike, and only while the pool, with it, would be more than one block's cut
-        /// (MempoolSizeUtility.PriorityLaneBytes): below that the producer checks the whole pool for its next block, so one that
-        /// dies first holds nobody's place, and an honest transaction near its time is taken as before.
-        /// </summary>
-        internal static string? ExpiryRefusal(Transaction tx)
-        {
-            var refusal = AgeLimitNearRefusal(tx) ?? RecoverNearExpiryRefusal(tx) ?? CallBackNearExpiryRefusal(tx);
-            if (refusal == null || GetAdmissionStats().sizeBytes + SizeOf(tx) <= MempoolSizeUtility.PriorityLaneBytes)
-                return null;
-            return refusal;
-        }
-
-        /// <summary>Why a reserve's Recover() is too near the end of its recovery signature's ten minutes to enter the pool, or null.</summary>
-        internal static string? RecoverNearExpiryRefusal(Transaction tx)
-        {
-            if (!VerifiedXCore.Services.SameBlockDebitGuard.IsReserveRecover(tx)
-                || VerifiedXCore.Services.SameBlockDebitGuard.RecoverSignatureTime(tx) is not { } signed)
-                return null; // validation judges a Recover() without a readable SignatureTime
-            return TimeUtil.GetTime() - signed > 600 - ExpiryAdmissionMarginSeconds
-                ? $"Recover() signed at {signed} has less than {ExpiryAdmissionMarginSeconds} seconds of its ten minutes left."
-                : null;
-        }
-
-        /// <summary>
-        /// Why a reserve's CallBack() is too near the time its payment settles (after which it can no longer be called back)
-        /// to enter the pool, or null.
-        /// </summary>
-        internal static string? CallBackNearExpiryRefusal(Transaction tx) =>
-            CallBackDeadline(tx) is { } settles && settles < TimeUtil.GetTime() + ExpiryAdmissionMarginSeconds
-                ? $"CallBack() of a payment that settles at {settles} has less than {ExpiryAdmissionMarginSeconds} seconds left."
-                : null;
-
-        /// <summary>
         /// When the payment a reserve's CallBack() names settles (its pending reserve row's ConfirmTimestamp), after which the
         /// CallBack() can no longer be valid; long.MinValue when the payment is no longer pending (it settled, or was called back
         /// or recovered); null for any other transaction, or one validation refuses for want of such a row.
@@ -258,21 +214,6 @@ namespace VerifiedXCore.Utilities
             if (row == null) return null;
             // A payment no longer pending (settled, called back or recovered) can no longer be called back: its time has passed.
             return row.ReserveTransactionStatus == ReserveTransactionStatus.Pending ? row.ConfirmTimestamp : long.MinValue;
-        }
-
-        /// <summary>
-        /// Why a transaction is too near the end of the hour its timestamp is valid for to enter the pool, or null. One past
-        /// the hour is refused by validation before it gets here (TransactionData.IsTxTimestampStale). A withdrawal request
-        /// this validator signed for and holds (SignedRequestCarry.Holds) is left alone at any age: it is this node's own,
-        /// put back while a key holder's block may still carry it.
-        /// </summary>
-        internal static string? AgeLimitNearRefusal(Transaction tx)
-        {
-            var age = TimeUtil.GetTime() - tx.Timestamp;
-            if (age <= Globals.MaxTxAgeSeconds - ExpiryAdmissionMarginSeconds || age > Globals.MaxTxAgeSeconds
-                || VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.Holds(tx))
-                return null;
-            return $"The transaction's timestamp {tx.Timestamp} has less than {ExpiryAdmissionMarginSeconds} seconds of its hour left.";
         }
 
         /// <summary>Serialises admissions, so a capacity decision and the insert it allows cannot interleave with another.</summary>
@@ -461,12 +402,6 @@ namespace VerifiedXCore.Utilities
                 if (!fee.isValid)
                 {
                     reason = fee.reason;
-                    return false;
-                }
-
-                if (ExpiryRefusal(tx) is { } nearExpiry)
-                {
-                    reason = nearExpiry;
                     return false;
                 }
 
