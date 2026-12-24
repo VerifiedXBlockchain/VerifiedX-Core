@@ -10,8 +10,8 @@ namespace VerifiedXCore.Tests
 {
     /// <summary>
     /// From CoinsInValueOrderHeight a block carries at most BlockWithdrawalCap.MaxWithdrawalsPerBlock vault withdrawals, one
-    /// counted for each vault a request draws on. The producer stops where the validator does, leaves no sender with a gap, and
-    /// takes every sender's in turn. Block validation itself is driven in BtcAttest12_BridgeExitTests.WithdrawalsInABlock.
+    /// counted for each vault a request draws on and ten for a transaction that reads a withdrawal's coins again. The producer stops where the validator does, leaves no sender with a gap, and
+    /// takes every sender's in turn. Block validation itself is driven in BtcAttest12_BridgeExitTests (NewExitsCounted).
     /// </summary>
     [Collection("DbContextSequential")]
     public class BlockWithdrawalCapTests : IDisposable
@@ -46,13 +46,19 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public void WhatATransactionAsksFor_IsOneForEachVaultOrLockItDrawsOn()
+        public void WhatATransactionCountsFor_IsReadAsTheBlocksApplicationReadsIt()
         {
             Assert.Equal(1, BlockWithdrawalCap.CountOf(Asks("a", 0)));
             Assert.Equal(10, BlockWithdrawalCap.CountOf(Asks("a", 0, 10)));
-            Assert.Equal(3, BlockWithdrawalCap.CountOf(Exits("c", 0, 3)));
-            foreach (var type in new[] { TransactionType.VBTC_V2_COIN_PIN, TransactionType.VBTC_V2_WITHDRAWAL_CANCEL, TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL, TransactionType.VBTC_V2_PAYMENT_BOOKED })
-                Assert.Equal(1, BlockWithdrawalCap.CountOf(Tx("a", 0, type, new { Inputs = new[] { 1, 2 } })));
+            Assert.Equal(10, BlockWithdrawalCap.CountOf(Exits("c", 0, 3)));
+            Assert.Equal(25, BlockWithdrawalCap.CountOf(Exits("c", 0, 25)));
+            foreach (var type in new[] { TransactionType.VBTC_V2_COIN_PIN, TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL, TransactionType.VBTC_V2_PAYMENT_BOOKED })
+                Assert.Equal(10, BlockWithdrawalCap.CountOf(Tx("a", 0, type, new { Inputs = new int[50] })));
+            Assert.Equal(1, BlockWithdrawalCap.CountOf(Tx("a", 0, TransactionType.VBTC_V2_WITHDRAWAL_CANCEL, new { Inputs = new int[50] })));
+
+            // Only a request of several vaults has inputs: what one on a single vault carries beside is read by nobody.
+            foreach (var function in new object?[] { "VBTCWithdrawalRequest()", "vbtcwithdrawalrequestmultiv2()", "", null, 5, new[] { "VBTCWithdrawalRequestMultiV2()" }, new { F = 1 } })
+                Assert.Equal(1, BlockWithdrawalCap.CountOf(Tx("a", 0, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, new { Function = function, ContractUID = "v:1", Amount = 0.01M, Inputs = new int[1_000] })));
             foreach (var unreadable in new object?[] { null, "", "no json", "[1]", "{\"Inputs\":7}", "{\"Inputs\":[]}", "{\"Inputs\":[" })
                 Assert.Equal(1, BlockWithdrawalCap.CountOf(Tx("a", 0, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, unreadable)));
             foreach (var type in new[] { TransactionType.TX, TransactionType.VBTC_V2_TRANSFER, TransactionType.NFT_TX, TransactionType.VBTC_V2_BRIDGE_LOCK })
@@ -103,6 +109,56 @@ namespace VerifiedXCore.Tests
             Assert.Same(others, BlockWithdrawalCap.Within(others, Gate));
         }
 
+        /// <summary>
+        /// The pool is cut to a block's size once its withdrawals are cut to what a block may carry: those left out take none of
+        /// the block's space from the rest of the pool, however old their senders say they are.
+        /// </summary>
+        [Fact]
+        public void WithdrawalsLeftForLaterBlocks_TakeNoneOfTheBlocksSpace()
+        {
+            var tip = Globals.LastBlock;
+            try
+            {
+                Transaction Rated(Transaction tx, long timestamp) { (tx.TransactionRating, tx.Timestamp) = (TransactionRating.A, timestamp); return tx; }
+                var pool = Enumerable.Range(0, 900).Select(i => Rated(Asks($"m{i:D3}", 0, 10), i)).ToList();
+                pool[7].Data = pool[7].Data!.TrimEnd('}') + ",\"Note\":\"" + new string('x', 20_000) + "\"}";
+                pool.AddRange(Enumerable.Range(0, 600).Select(i => Rated(Tx($"p{i:D3}", 0, TransactionType.TX, new string('p', 1_000)), 10_000 + i)));
+                Assert.True(JsonConvert.SerializeObject(pool.Take(900)).Length > 1024 * 1024 / 2);
+
+                Globals.LastBlock = new Block { Height = Gate - 1, Hash = "tip" };
+                var chosen = VerifiedXCore.Utilities.MempoolSizeUtility.SizeMempoolDown(pool);
+                Assert.Equal(600, chosen.Count(t => t.TransactionType == TransactionType.TX));
+                Assert.Equal(Most, chosen.Sum(BlockWithdrawalCap.CountOf));
+                Assert.Equal(chosen, LedgerIntegrityRules.WithinTransactionCap(chosen, 1, Gate));               // the same turns: nothing more is left out
+
+                Globals.LastBlock = new Block { Height = Gate - 2, Hash = "tip" };                              // the next block is below the height
+                Assert.True(VerifiedXCore.Utilities.MempoolSizeUtility.SizeMempoolDown(pool).Sum(BlockWithdrawalCap.CountOf) > Most);
+            }
+            finally { Globals.LastBlock = tip; }
+        }
+
+        /// <summary>A pool is in no order of nonces: a sender's later transactions wait for the one left out, and nothing before it does, nor what would take its place.</summary>
+        [Fact]
+        public void APoolInAnyOrder_IsCutWithNoGap()
+        {
+            var pool = new List<Transaction>();
+            for (var s = 0; s < 30; s++)
+                foreach (var n in Enumerable.Range(0, 60).OrderBy(n => (n * 37 + s) % 61))
+                    pool.Add(n % 3 == 0 ? Tx($"s{s:D2}", n, TransactionType.TX, null) : Asks($"s{s:D2}", n));
+            pool.AddRange(pool.Where(t => BlockWithdrawalCap.CountOf(t) > 0).ToList().Select(t => Tx(t.FromAddress, t.Nonce, TransactionType.TX, null)));
+
+            var kept = BlockWithdrawalCap.WithinPool(pool, Gate);
+            Assert.False(BlockWithdrawalCap.Over(kept, Gate));
+            Assert.Equal(pool.Where(kept.Contains), kept);
+            foreach (var sender in pool.GroupBy(t => t.FromAddress))
+            {
+                var leftOut = sender.Where(t => !kept.Contains(t)).ToList();
+                var from = leftOut.Where(t => BlockWithdrawalCap.CountOf(t) > 0).Min(t => t.Nonce);
+                Assert.All(sender, t => Assert.Equal(t.Nonce < from || t.Nonce == from && t.TransactionType == TransactionType.TX, kept.Contains(t)));
+            }
+            Assert.Same(pool, BlockWithdrawalCap.WithinPool(pool, Gate - 1));
+        }
+
         [Fact]
         public void NoSender_KeepsAnotherOutOfBlockAfterBlock_ByItsAddressOrItsNumber()
         {
@@ -118,14 +174,28 @@ namespace VerifiedXCore.Tests
             Assert.All(blocks, b => Assert.InRange(b.Count(t => t.FromAddress == "a-first"), 0, 10));
             Assert.Contains(blocks, b => b.Any(t => t.FromAddress == "zz-last"));
             Assert.All(blocks.Skip(1), b => Assert.NotEqual(blocks[0].Select(t => t.Hash), b.Select(t => t.Hash)));
+
+            // Whose turn it is hangs on the block before, so no address can be made ahead of time to come first.
+            var tip = Globals.LastBlock;
+            try
+            {
+                List<string> After(string hash)
+                {
+                    Globals.LastBlock = new Block { Height = Gate - 1, Hash = hash };
+                    return Produced(pool).Select(t => t.Hash).ToList();
+                }
+                Assert.NotEqual(After("one"), After("another"));
+                Assert.Equal(After("one"), After("one"));
+            }
+            finally { Globals.LastBlock = tip; }
         }
 
         [Fact]
         public void TransactionsWithNoSenderOfTheirOwn_AreLeftOutOneByOne()
         {
-            var controls = Enumerable.Range(0, Most + 200).Select(_ => Tx("Bridge_Exit", 0, TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL, new { })).ToList();
+            var controls = Enumerable.Range(0, 200).Select(_ => Tx("Bridge_Exit", 0, TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL, new { })).ToList();
             var kept = Produced(controls);
-            Assert.Equal(Most, kept.Count);                                                            // one left out holds back none of the others
+            Assert.Equal(Most / 10, kept.Count);                                                       // one left out holds back none of the others
         }
     }
 }

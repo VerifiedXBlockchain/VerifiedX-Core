@@ -191,6 +191,7 @@ namespace VerifiedXCore.Tests
                 {
                     await Apply(Tip + 1);
                     Assert.Equal(still, States().Count(s => s == VaultWithdrawalState.Waiting));
+                    Assert.All(kept.Where(k => Row(k, vault.Uid).State == VaultWithdrawalState.Waiting), k => Assert.Equal(Tip + 1, BtcWithdrawals.ExpiresAtVfxHeight(Row(k, vault.Uid)))); // not a block gone by
                     var waitingFrom = kept.Where(k => Row(k, vault.Uid).State == VaultWithdrawalState.Waiting).Select(k => Row(k, vault.Uid).RequestVfxHeight).DefaultIfEmpty(long.MaxValue).Min();
                     Assert.All(kept.Where(k => Row(k, vault.Uid).State == VaultWithdrawalState.Expired), k => Assert.True(Row(k, vault.Uid).RequestVfxHeight <= waitingFrom));
                 }

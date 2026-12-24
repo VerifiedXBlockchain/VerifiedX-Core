@@ -1,5 +1,6 @@
 using Newtonsoft.Json.Linq;
 using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Bitcoin.Services;
 using VerifiedXCore.Models;
 using VerifiedXCore.Utilities;
 
@@ -15,31 +16,45 @@ namespace VerifiedXCore.Services
     public static class BlockWithdrawalCap
     {
         /// <summary>
-        /// The most withdrawals a block carries, counted by <see cref="CountOf"/>: well past what Bitcoin can pay in a block's time,
-        /// and about as many requests on one vault each as a producer's 1 MB holds.
+        /// The most withdrawals a block carries, counted by <see cref="CountOf"/>: about as many requests on one vault each as a
+        /// producer's 1 MB holds, or a hundred raises or exits, no fewer than Bitcoin can take in a block's time.
         /// </summary>
         public const int MaxWithdrawalsPerBlock = 1_000;
 
         /// <summary>
-        /// The withdrawals a transaction records, fixes again or closes, one per vault or lock it draws on: a request's inputs, a
-        /// bridge exit's allocations; one for a request on one vault, a raise, release or cancellation of one, a holder's control of
-        /// its exit and a payment booked against a request; 0 for any other transaction. Read as the block's application reads Data. One that
-        /// cannot be read counts as one: its own rules refuse it.
+        /// What a transaction that reads a withdrawal's coins again counts for: a raise or release of one, a holder's control of its
+        /// exit, a payment booked against a request, and a bridge exit, fixed and recorded beside its locks. Each is judged and
+        /// applied on up to BtcCanonicalWithdrawal.MaxInputs coins, where a request is recorded first and its try counted apart.
         /// </summary>
-        public static int CountOf(Transaction tx)
+        public const int CoinsReadAgainCount = 10;
+
+        /// <summary>
+        /// The withdrawals a transaction counts for: a request one for each vault it draws on, a cancellation one, a raise, a release,
+        /// a holder's control of its exit and a booked payment <see cref="CoinsReadAgainCount"/>, a bridge exit as many or one for
+        /// each of its locks when they are more; 0 for any other transaction. Read as the block's application reads Data: only a
+        /// request of several vaults has inputs, whatever one on a single vault carries beside. One that cannot be read counts as
+        /// the least of its kind: its own rules refuse it.
+        /// </summary>
+        public static int CountOf(Transaction tx) => tx.TransactionType switch
         {
-            var list = tx.TransactionType switch
+            TransactionType.VBTC_V2_WITHDRAWAL_REQUEST => Math.Max(1, ListedIn(tx.Data, "Inputs", VBTCService.MultiWithdrawalFunction)),
+            TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC => Math.Max(CoinsReadAgainCount, ListedIn(tx.Data, "Allocations", null)),
+            TransactionType.VBTC_V2_COIN_PIN or TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL or TransactionType.VBTC_V2_PAYMENT_BOOKED => CoinsReadAgainCount,
+            TransactionType.VBTC_V2_WITHDRAWAL_CANCEL => 1,
+            _ => 0,
+        };
+
+        /// <summary>How many entries the list named has in a transaction's Data, 0 for none, or when its function is not <paramref name="ofFunction"/> (null: any).</summary>
+        private static int ListedIn(string? data, string list, string? ofFunction)
+        {
+            if (string.IsNullOrWhiteSpace(data)) return 0;
+            try
             {
-                TransactionType.VBTC_V2_WITHDRAWAL_REQUEST => "Inputs",
-                TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC => "Allocations",
-                TransactionType.VBTC_V2_COIN_PIN or TransactionType.VBTC_V2_WITHDRAWAL_CANCEL or TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL
-                    or TransactionType.VBTC_V2_PAYMENT_BOOKED => "",
-                _ => null,
-            };
-            if (list == null) return 0;
-            if (list.Length == 0 || string.IsNullOrWhiteSpace(tx.Data)) return 1;
-            try { return Math.Max(1, (ConsensusData.ParseObjectNoDates(tx.Data)[list] as JArray)?.Count ?? 1); }
-            catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or ArgumentException or FormatException or OverflowException) { return 1; }
+                var read = ConsensusData.ParseObjectNoDates(data);
+                if (ofFunction != null && read["Function"]?.ToObject<string?>() != ofFunction) return 0;
+                return (read[list] as JArray)?.Count ?? 0;
+            }
+            catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or ArgumentException or FormatException or OverflowException or InvalidCastException) { return 0; }
         }
 
         /// <summary>
@@ -63,13 +78,15 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// What a producer takes of <paramref name="chosen"/>, in the order given: everything that asks for no withdrawal, and of
         /// the rest as many as <see cref="Over"/> allows. Those of the priority lane first (a burn on Base waits on each exit), then
-        /// one of every sender's in turn, the senders in an order the height draws: neither an address that sorts first nor one with
-        /// many requests keeps the others out of block after block. A sender with a transaction left out has its later ones left
-        /// out too, so none is left with a gap. What is left out stays in the pool.
+        /// one of every sender's in turn, the senders in an order the height and the block before it draw, known to nobody before
+        /// that block: neither an address that sorts first, nor one made to come first, nor one with many requests keeps the others
+        /// out of block after block. A sender with a transaction left out has its later ones left out too, so none is left with a
+        /// gap (each sender's are given in nonce order). What is left out stays in the pool.
         /// </summary>
         public static List<Transaction> Within(List<Transaction> chosen, long height)
         {
             if (!Over(chosen, height)) return chosen;
+            var drawnBy = Globals.LastBlock is { } tip && tip.Height == height - 1 ? $"{height}|{tip.Hash}" : $"{height}";
             var turnOf = new Dictionary<string, string>(StringComparer.Ordinal);
             var sent = new Dictionary<string, int>(StringComparer.Ordinal);
             var asking = new List<(Transaction Tx, int Count, string Sender, int Round, string Turn)>();
@@ -78,7 +95,7 @@ namespace VerifiedXCore.Services
                 var count = CountOf(tx);
                 if (count == 0) continue;
                 var sender = LedgerIntegrityRules.ProposalCutSender(tx) ?? tx.Hash ?? ""; // those without a sender each on its own
-                if (!turnOf.TryGetValue(sender, out var turn)) turnOf[sender] = turn = BtcWithdrawals.TurnOf($"{height}|{sender}");
+                if (!turnOf.TryGetValue(sender, out var turn)) turnOf[sender] = turn = BtcWithdrawals.TurnOf($"{drawnBy}|{sender}");
                 sent[sender] = sent.TryGetValue(sender, out var round) ? ++round : round = 0;
                 asking.Add((tx, count, sender, round, turn));
             }
@@ -95,20 +112,31 @@ namespace VerifiedXCore.Services
                 room -= ask.Count;
             }
 
-            var gone = new HashSet<string>(StringComparer.Ordinal);
+            var goneFrom = new Dictionary<string, long>(StringComparer.Ordinal); // the sender's lowest nonce left out
             var kept = new List<Transaction>(chosen.Count);
             foreach (var tx in chosen)
             {
                 var sender = LedgerIntegrityRules.ProposalCutSender(tx);
-                if (sender != null && gone.Contains(sender)) continue;
+                if (sender != null && goneFrom.TryGetValue(sender, out var left) && tx.Nonce > left) continue;
                 if (CountOf(tx) > 0 && !taken.Contains(tx))
                 {
-                    if (sender != null) gone.Add(sender);
+                    if (sender != null) goneFrom.TryAdd(sender, tx.Nonce);
                     continue;
                 }
                 kept.Add(tx);
             }
             return kept;
+        }
+
+        /// <summary>
+        /// <see cref="Within"/> of a whole pool, in the pool's order: what a producer leaves out of a block takes none of the
+        /// block's space from the rest (MempoolSizeUtility.SizeMempoolDown).
+        /// </summary>
+        public static List<Transaction> WithinPool(List<Transaction> pool, long height)
+        {
+            if (!Over(pool, height)) return pool;
+            var kept = new HashSet<Transaction>(Within(pool.OrderBy(t => t.Nonce).ToList(), height), ReferenceEqualityComparer.Instance);
+            return pool.Where(kept.Contains).ToList();
         }
     }
 }
