@@ -624,9 +624,11 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             if (RuleHeight < Globals.PathAuditRulesHeight || !IsVbtcV2Contract(scState)) return null;
             if (!JudgedBelowTheTextCount && Attestation.BtcAttestBalance.IsAttestedVault(scState.SmartContractUID))
-                return VBTCChainView.FromState(scState)?.Feature is { } made
+                // Code that is no vault's names nobody who signs for it: nothing is bridged from it, as from an S3C vault. Code that could not
+                // be read now is not taken for that: a valid lock is not refused for a read that failed on this node.
+                return VBTCChainView.FromState(scState, out var read)?.Feature is { } made
                     ? new VaultFacts(false, made.IsS3C, made.DepositAddress, made.ValidatorAddressesSnapshot?.Distinct(StringComparer.Ordinal).ToArray())
-                    : new VaultFacts(false, true, null, null); // its code says nothing of it, and nobody signs for it: nothing is bridged from it
+                    : new VaultFacts(false, read, null, null);
             var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(scState.ContractData)));
             var known = IsKnownVault(scState.SmartContractUID, RuleHeight);
             var (budgeted, runLimited) = (VerifiedXCore.Trillium.ContractReadScope.IsOpen, ReadIsRunLimited);

@@ -79,8 +79,12 @@ namespace VerifiedXCore.Bitcoin.Services
         /// code that catches a limit can answer a read with other limits otherwise. So its code is run here with the limits of the block it
         /// was made in and no read budget, whoever asks. Of any other contract a block reads what an apply there reads.
         /// </summary>
-        public static Vault? FromState(SmartContractStateTrei? state)
+        public static Vault? FromState(SmartContractStateTrei? state) => FromState(state, out _);
+
+        /// <summary>As <see cref="FromState(SmartContractStateTrei?)"/>. <paramref name="read"/>: whether the code was read, so that null says it is no vault's.</summary>
+        internal static Vault? FromState(SmartContractStateTrei? state, out bool read)
         {
+            read = false;
             if (state == null || string.IsNullOrEmpty(state.SmartContractUID) || string.IsNullOrEmpty(state.ContractData))
                 return null;
             var made = VBTCService.WatchedSince(state.SmartContractUID);
@@ -97,17 +101,18 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 if (key.ReadIsRunLimited)
                 {
-                    if (!ReadCode(state, key, digest, failureKey, forABlock, out entry)) return null;
+                    if (!ReadCode(state, key, digest, failureKey, out entry)) return null;
                 }
                 else
                 {
                     var reading = _readingWithoutLimits.GetOrAdd(state.SmartContractUID, _ => new object());
                     lock (forABlock ? reading : _ownReadWithoutLimits)
                     lock (reading)
-                        if ((!_cache.TryGetValue(key, out entry) || entry.Digest != digest) && !ReadCode(state, key, digest, failureKey, forABlock, out entry)) return null;
+                        if ((!_cache.TryGetValue(key, out entry) || entry.Digest != digest) && !ReadCode(state, key, digest, failureKey, out entry)) return null;
                 }
             }
 
+            read = true;
             return entry.Feature == null ? null : new Vault { State = state, Feature = entry.Feature, Name = entry.Name, Description = entry.Description };
         }
 
@@ -116,7 +121,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// applied under (VBTCService.IsVbtcV2Contract), asked again here: a judgement below Globals.ContractTextReadCountHeight that found no
         /// vault let a watched one's code be replaced. Code that reads the clock then says nothing that can be kept: it is no vault's.
         /// </summary>
-        private static bool ReadCode(SmartContractStateTrei state, (string Uid, bool RunLimited) key, string digest, string failureKey, bool forABlock, out (string Digest, TokenizationV2Feature? Feature, string Name, string Description) entry)
+        private static bool ReadCode(SmartContractStateTrei state, (string Uid, bool RunLimited) key, string digest, string failureKey, out (string Digest, TokenizationV2Feature? Feature, string Name, string Description) entry)
         {
             entry = default;
             if (VBTCService.DecompileFailureHeld(failureKey))
@@ -124,11 +129,9 @@ namespace VerifiedXCore.Bitcoin.Services
             TokenizationV2Feature? feature = null;
             string name = "", description = "";
             var plain = VBTCService.RuleHeight >= Globals.PathAuditRulesHeight;
-            if (plain && !VerifiedXCore.Services.LedgerIntegrityRules.ContractCodeIsTimeless(state.ContractData, out var fault))
+            Exception? fault = null; // of this node, while it read the text: that says nothing of the code, which is then run all the same, and what it says is not kept
+            if (plain && !VerifiedXCore.Services.LedgerIntegrityRules.ContractCodeIsTimeless(state.ContractData, out fault) && fault == null)
             {
-                // A fault of this node says nothing of the code: a block is not judged or applied by it.
-                if (fault != null && forABlock) throw new VerifiedXCore.Data.NodeStateFaultException("This node could not read a vault's code: " + fault.Message, fault);
-                if (fault != null) return false;
                 entry = _cache[key] = (digest, null, "", "");
                 return true;
             }
@@ -149,7 +152,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 return false; // not cached: asked again next time, or once a settled failure's hold lapses
             }
             VBTCService.DecompileSucceeded(failureKey);
-            entry = _cache[key] = (digest, ForMemory(feature), TokenAccount.Cut(name, MaxDisplayChars), TokenAccount.Cut(description, MaxDisplayChars));
+            entry = (digest, ForMemory(feature), TokenAccount.Cut(name, MaxDisplayChars), TokenAccount.Cut(description, MaxDisplayChars));
+            if (fault == null) _cache[key] = entry;
             return true;
         }
 
