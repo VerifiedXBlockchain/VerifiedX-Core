@@ -656,6 +656,40 @@ namespace VerifiedXCore.Data
         }
 
         /// <summary>Call when a transaction is removed from the mempool so private nullifier reservations can be cleared.</summary>
+        /// <summary>
+        /// A transaction this node's wallet sent left the pool unmined before its time (the producer's precheck or the pool's
+        /// upkeep found it could no longer be valid): its wallet record is marked failed, and a reserve account gets back what
+        /// sending it took from its available balance (ReserveAccount.UpdateOnlyBalance, as TransactionData.SubmitOwnRecover
+        /// takes it); an ordinary account's balance is read again from its state, as UpdateWalletTXTask does for a failed one.
+        /// </summary>
+        public static void UndoLocalWalletEffect(Transaction tx)
+        {
+            try
+            {
+                var txs = GetAll();
+                var local = txs.FindOne(x => x.Hash == tx.Hash);
+                if (local == null || local.TransactionStatus != TransactionStatus.Pending)
+                    return;
+                local.TransactionStatus = TransactionStatus.Failed;
+                txs.UpdateSafe(local);
+                if (ReserveAccount.GetReserveAccountSingle(tx.FromAddress) != null)
+                {
+                    ReserveAccount.UpdateOnlyBalanceAdd(tx.FromAddress, tx.Fee + tx.Amount);
+                }
+                else if (AccountData.GetSingleAccount(tx.FromAddress) is { } account
+                         && StateData.GetSpecificAccountStateTrei(account.Address) is { } stateTrei)
+                {
+                    // As UpdateWalletTXTask does for a failed one: it no longer finds this one pending.
+                    account.Balance = stateTrei.Balance;
+                    AccountData.GetAccounts().UpdateSafe(account);
+                }
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Undoing the wallet's record of {tx.Hash} failed: {ex.Message}", "TransactionData.UndoLocalWalletEffect()");
+            }
+        }
+
         public static void ReleasePrivateMempoolNullifiersForTx(string txHash) =>
             MempoolNullifierTracker.ReleaseClaimsForTxHash(txHash);
 
@@ -1029,6 +1063,7 @@ namespace VerifiedXCore.Data
                                 collection.DeleteManySafe(x => x.Hash == tx.Hash);
                                 ReleasePrivateMempoolNullifiersForTx(tx.Hash); // its nullifier claims go with it
                                 MempoolEvictionUtility.NoteRemoved(tx);
+                                UndoLocalWalletEffect(tx);
                                 if (SameBlockDebitGuard.IsReserveRecover(tx) && tx.FromAddress != null)
                                     cut.Release(tx.FromAddress); // its reserve's other transactions are candidates again
                                 continue;

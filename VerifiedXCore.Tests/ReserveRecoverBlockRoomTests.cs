@@ -519,19 +519,23 @@ namespace VerifiedXCore.Tests
             MempoolSizeUtility.MaxCandidatesCheckedPerBlock = 10;
             try
             {
+                // Each within the admission size limit, taken by a peer a few seconds inside the rule, and dead by the
+                // producer's pass after the wait.
                 var now = TimeUtil.GetTime();
-                var dying = Enumerable.Range(0, 30).Select(i =>
+                var unlock = TimeUtil.GetReserveTime(-3) + 4;
+                var dying = Enumerable.Range(0, 40).Select(i =>
                 {
                     var r = NewReserve();
                     return Sign(new Transaction
                     {
                         FromAddress = r.Address, ToAddress = AccountData.GetHumanAddress(NewKey().Pub), Amount = (0.1M).ToNormalizeDecimal(), Nonce = 0,
-                        TransactionType = TransactionType.TX, UnlockTime = TimeUtil.GetReserveTime(-3) - 5, // was a few seconds inside the rule
-                        Data = JsonConvert.SerializeObject(new { Pad = new string('p', 40_000) }),
+                        TransactionType = TransactionType.TX, UnlockTime = unlock,
+                        Data = JsonConvert.SerializeObject(new { Pad = new string('p', 28_000) }),
                     }, r.Vault, now - 3000 + i);
                 }).ToList();
+                foreach (var tx in dying) Assert.True(await PeerTakes(tx));
+                while (TimeUtil.GetReserveTime(-3) <= unlock) await Task.Delay(200);
                 Assert.All(dying, tx => Assert.NotNull(ClockRules.ProducerRefusal(tx)));
-                foreach (var tx in dying) Pooled(tx);
                 Assert.True(dying.Sum(MempoolSizeUtility.CandidateBytes) > MempoolSizeUtility.PriorityLaneBytes);
                 var payment = OtherSend(0);
                 Assert.True(await PeerTakes(payment));
@@ -664,6 +668,29 @@ namespace VerifiedXCore.Tests
 
             Assert.False(InPool(stale));
             Assert.False(VerifiedXCore.Privacy.MempoolNullifierTracker.IsClaimedByPendingTx(key));
+        }
+
+        /// <summary>
+        /// This node's own Recover(), sent by its wallet (TransactionData.SubmitOwnRecover), runs past its ten minutes unmined:
+        /// the pool's upkeep removes it, marks its wallet record failed and gives its reserve back the fee it took.
+        /// </summary>
+        [Fact]
+        public async Task ThisNodesOwnExpiredRecover_IsMarkedFailed_AndItsReserveGetsTheFeeBack()
+        {
+            await ReserveAccount.SaveReserveAccount(new ReserveAccount { Address = _owner.Address, PublicKey = _owner.Vault.Pub, RecoveryAddress = _owner.RecoveryAddress, AvailableBalance = 1000M });
+            var recover = Recover(_owner, 0, signedAt: TimeUtil.GetTime() - 597);
+            recover.TransactionRating = TransactionRating.A;
+            recover.TransactionStatus = TransactionStatus.Pending;
+            await TransactionData.SubmitOwnRecover(recover); // no peer here: it waits in this node's pool
+            Assert.True(InPool(recover));
+            Assert.Equal(1000M - recover.Fee, ReserveAccount.GetReserveAccountSingle(_owner.Address)!.AvailableBalance);
+
+            while (TimeUtil.GetTime() - 600 <= SameBlockDebitGuard.RecoverSignatureTime(recover)) await Task.Delay(200);
+            await StartupService.ClearStaleMempool();
+
+            Assert.False(InPool(recover));
+            Assert.Equal(1000M, ReserveAccount.GetReserveAccountSingle(_owner.Address)!.AvailableBalance);
+            Assert.Equal(TransactionStatus.Failed, TransactionData.GetAll().FindOne(x => x.Hash == recover.Hash)!.TransactionStatus);
         }
 
         /// <summary>The rest of the pool is taken a sender at a time: one sender's backlog of earlier dates does not all come first.</summary>

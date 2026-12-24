@@ -21,7 +21,7 @@ namespace VerifiedXCore.Services
         public static readonly IReadOnlyList<string> Dying = new[]
         {
             nameof(TimestampStale), nameof(ReserveUnlockTimeRefusal), nameof(BtcMessageTooOld), nameof(BtcAcceptanceTooOld),
-            nameof(TopicVotingEnded), nameof(CallBackPassed), nameof(RecoverExpired),
+            nameof(TopicVotingEnded), nameof(CallBackClock), nameof(CallBackPassed), nameof(RecoverExpired),
         };
 
         /// <summary>The clock reads a transaction refused now can pass by waiting, which can kill none that was valid.</summary>
@@ -63,11 +63,17 @@ namespace VerifiedXCore.Services
             ? DateTimeOffset.FromUnixTimeSeconds(LedgerIntegrityRules.NowForAgeRules(blockTime)).UtcDateTime > votingEndDate.ToUniversalTime()
             : DateTime.UtcNow > votingEndDate;
 
-        /// <summary>The payment a CallBack() names settled at <paramref name="confirmTimestamp"/>, by the block's time or this node's clock.</summary>
-        public static bool CallBackPassed(long confirmTimestamp, long? blockTime)
+        /// <summary>This node's clock for <see cref="CallBackPassed"/>, read before the CallBack()'s payment is looked up.</summary>
+        public static long CallBackClock() => TimeUtil.GetTime();
+
+        /// <summary>
+        /// The payment a CallBack() names settled at <paramref name="confirmTimestamp"/>: by the block's time in a block, else by
+        /// <paramref name="now"/> (<see cref="CallBackClock"/>) unless blocks are being downloaded.
+        /// </summary>
+        public static bool CallBackPassed(long confirmTimestamp, long? blockTime, long now)
         {
             if (blockTime != null) return confirmTimestamp <= LedgerIntegrityRules.NowForAgeRules(blockTime);
-            if (Globals.BlocksDownloadSlim.CurrentCount != 0 && Globals.BlocksDownloadV2Slim.CurrentCount != 0) return confirmTimestamp <= TimeUtil.GetTime();
+            if (Globals.BlocksDownloadSlim.CurrentCount != 0 && Globals.BlocksDownloadV2Slim.CurrentCount != 0) return confirmTimestamp <= now;
             return false;
         }
 
@@ -122,7 +128,8 @@ namespace VerifiedXCore.Services
                 && ReadVote(data)?.TopicUID is { } topicUid && TopicTrei.GetSpecificTopic(topicUid) is { } topic
                 && TopicVotingEnded(topic.VotingEndDate, next >= Globals.PathAuditRulesHeight, null))
                 return "Voting for this topic has ended.";
-            if (MempoolEvictionUtility.CallBackDeadline(tx) is { } settles && CallBackPassed(settles, null))
+            var callBackNow = CallBackClock();
+            if (MempoolEvictionUtility.CallBackDeadline(tx) is { } settles && CallBackPassed(settles, null, callBackNow))
                 return "This TX has already passed and can no longer be called back.";
             if (SameBlockDebitGuard.IsReserveRecover(tx) && SameBlockDebitGuard.RecoverSignatureTime(tx) is { } signedAt && RecoverExpired(signedAt, null))
                 return "Recover request has expired.";

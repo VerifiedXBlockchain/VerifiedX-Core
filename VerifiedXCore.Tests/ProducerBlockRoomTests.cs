@@ -212,7 +212,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A reserve with its Recover() waiting and, beside it, its other RESERVE transactions filling more than the 1 MB (they
-        /// sort first). A block carries the Recover() as the reserve's only transaction; the others hold no room of the proposal.
+        /// sort first). A block carries the Recover() as the reserve's only transaction; the others are withheld from the cut
+        /// (MempoolSizeUtility.BlockCut) and hold no room of the proposal.
         /// </summary>
         [Theory]
         [InlineData(false)] // mainnet's heights
@@ -242,10 +243,12 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Below Globals.TypeDefinedFieldsHeight RESERVE transactions naming Mint() of one contract count as creations of it, and
-        /// a block keeps one: the closing passes leave the others out, and their room goes to the payments.
+        /// a block keeps one: the others wait for a later block before their full check (ProposalPrecheck), and their room goes
+        /// to the payments. (The refill of room the closing passes leave is BridgeLockCeilingTests'
+        /// ALockTheClosingPassesLeaveOut_GivesBackItsRoomUnderTheCeiling, which fails without the refill.)
         /// </summary>
         [Fact]
-        public async Task TransactionsTheClosingPassesLeaveOut_GiveTheirRoomToTheRest()
+        public async Task SecondCreationsOfAContract_GiveTheirRoomToTheRest()
         {
             Globals.TypeDefinedFieldsHeight = long.MaxValue;
             await Start();

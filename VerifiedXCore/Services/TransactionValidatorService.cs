@@ -3218,6 +3218,7 @@ namespace VerifiedXCore.Services
                                             // in mainnet or testnet history has such a call-back.
                                             if (!hash.All(Uri.IsHexDigit))
                                                 return (txResult, "A call-back names a transaction hash in hex.");
+                                            var callBackNow = ClockRules.CallBackClock(); // read before the lookups, as it always was
 
                                             var rTx = ReserveTransactions.GetTransactions(hash);
                                             // A row of a RESERVE transaction (Register, CallBack, Recover) is never written by the
@@ -3291,7 +3292,7 @@ namespace VerifiedXCore.Services
                                             // across the unlock time, the first block would otherwise still carry a
                                             // call-back of a payment whose time had passed. The clock is read only at
                                             // admission, so that a call-back past its time is not sent.
-                                            if (ClockRules.CallBackPassed(rTx.ConfirmTimestamp, blockTime))
+                                            if (ClockRules.CallBackPassed(rTx.ConfirmTimestamp, blockTime, callBackNow))
                                                 return (txResult, blockTime != null
                                                     ? "This TX had passed by its block's time and can no longer be called back."
                                                     : "This TX has already passed and can no longer be called back.");
