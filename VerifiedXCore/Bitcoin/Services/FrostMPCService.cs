@@ -996,7 +996,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         continue;
                     }
                     run.Excluded.TryAdd(address, reason);
-                    if (SaidNoRoom(address, reason)) droppedForRoom.Add(address);
+                    if (SaidNoRoom(address, reason)) droppedForRoom.Add(address); else droppedForRoom.Remove(address);
                     if (outcome.Proven.Contains(address))
                         RecentDkgFailures[address] = (TimeUtil.GetTime() + DkgFailureMemorySeconds, reason);
                     LogUtility.Log($"[FROST MPC] DKG attempt {attempt}: dropping {address} — {reason}", "FrostMPCService.CoordinateDKGCeremony");

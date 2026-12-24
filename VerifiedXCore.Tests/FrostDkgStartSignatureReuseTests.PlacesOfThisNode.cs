@@ -612,6 +612,36 @@ namespace VerifiedXCore.Tests
             Assert.InRange(over, hasRoomAt, hasRoomAt + 200);                      // well before the fee counts no more
         }
 
+        /// <summary>
+        /// A validator that is dropped for want of a place, comes back after a wait and then fails the ceremony by its own output is dropped for
+        /// that: it does not come back with those that only had no room, as the fee is paid.
+        /// </summary>
+        [Fact]
+        public async Task OneThatHadNoRoom_AndThenFailed_DoesNotComeBackWithTheFee()
+        {
+            using var waits = new Waits();
+            var owner = FundedKey();
+            using var room = new FewPlaces(owner.Address) { Paid = 0M };
+            var all = Enumerable.Range(0, 5).Select(i => new VBTCValidator { ValidatorAddress = $"xD{i}", IPAddress = "127.0.0.1" }).ToList();
+            var (paid, failed) = (0, 0);
+            using var attempts = new EachAttempt((n, participants) =>
+            {
+                var here = participants.Select(p => p.ValidatorAddress).ToHashSet();
+                var attempt = new FrostMPCService.DkgAttempt { Error = "failed" };
+                if (waits.Seconds == 0)
+                    foreach (var full in here.Where(a => a is "xD0" or "xD1")) { attempt.Failed[full] = "refused the DKG start (HTTP 429)"; attempt.Busy.Add(full); attempt.AtItsMost.Add(full); }
+                else if (here.Contains("xD0")) { failed++; attempt.Began = true; attempt.Failed["xD0"] = "gave a share that does not match its commitment"; attempt.Proven.Add("xD0"); }
+                else if (paid == 0) { attempt.Failed["xD2"] = FrostMPCService.PriorityFeeNeededFailure; attempt.Busy.Add("xD2"); }
+                else { attempt.Began = true; attempt.Failed["xD3"] = "did not finish the key ceremony"; }
+                return attempt;
+            });
+            var run = await FrostMPCService.CoordinateDKGCeremony(FrostDkgAttestation.NewContractUid(owner.Address), owner.Address, all, 51, participantShortfall: AllOfFour,
+                payPriorityFee: () => { paid++; room.Paid = FrostSessionStorage.DkgPriorityFeePerPlace; return Task.FromResult(true); });
+            FrostMPCService.RecentDkgFailures.Clear();
+            Assert.Equal((null, 1, 1), (run.Result, paid, failed));
+            Assert.StartsWith("gave a share", run.Excluded["xD0"]);
+        }
+
         /// <summary>Validators keep the places of a creation whose fee is paid: its next start waits for none of this node's, as the fee counts for some blocks only.</summary>
         [Fact]
         public async Task OnceItsFeeIsPaid_ACreationWaitsForNoPlaceOfThisNodes()
