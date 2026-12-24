@@ -236,7 +236,8 @@ namespace VerifiedXCore.Models.SmartContracts
             /// <summary>As <see cref="FitReadCopy(SmartContractMain, string, string?)"/>, giving what the copy takes and whether it is a vault's.</summary>
             internal static string? FitReadCopy(SmartContractMain copy, string chainUid, string? code, out long stored, out bool vault)
             {
-                // Asked first: a vault's copy is never counted against the budget of copies sent here, nor left without texts.
+                // Asked first: a vault's copy past its limit is cut, not refused. Sent here, it is counted against the budget like
+                // any other copy (cut or whole), and gives way like any other.
                 vault = (code != null ? VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(chainUid, code)
                     : VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(chainUid)) != null;
                 try { stored = StoredLength(copy); }
@@ -337,8 +338,9 @@ namespace VerifiedXCore.Models.SmartContracts
 
             /// <summary>
             /// The most the copies this wallet keeps of contracts it was sent take as stored, together (<see cref="ReceivedTextBytes"/>):
-            /// forty thousand ordinary NFTs. Past it the oldest of them keep no texts (<see cref="Stub"/>), newest first kept; the
-            /// wallet's own contracts, those it asked for or bought and vaults are not counted and keep theirs.
+            /// forty thousand ordinary NFTs. Past it the oldest of them keep no texts (<see cref="Stub"/>), newest first kept. Copies of
+            /// vaults sent here count like any other; the wallet's own contracts and those it asked for or bought are not counted and
+            /// keep theirs.
             /// </summary>
             public static long ReceivedCopiesBudgetBytes { get; internal set; } = 64L * 1024 * 1024; // tests lower it
 

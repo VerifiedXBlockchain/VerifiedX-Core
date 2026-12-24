@@ -163,6 +163,27 @@ namespace VerifiedXCore.Bitcoin.Models
             return null;
         }
 
+        /// <summary>The most characters of a token's name, and of its description, a record keeps (as a copy kept without texts does).</summary>
+        internal const int MaxRecordedNameChars = 128;
+
+        /// <summary>
+        /// A V1 record of a contract, every text with a bound: an address longer than any address can be
+        /// (VBTCContractV2.MaxRecordedText) is not kept, and the name and description are cut to
+        /// <see cref="MaxRecordedNameChars"/>. A V1 contract's code can compute any of them.
+        /// </summary>
+        internal static TokenizedBitcoin NewRecord(SmartContractMain scMain, TokenizationFeature tknz, string? vfxAddress) => new TokenizedBitcoin
+        {
+            DepositAddress = VBTCContractV2.RecordedText(tknz.DepositAddress),
+            IsPublished = false,
+            RBXAddress = VBTCContractV2.RecordedText(vfxAddress ?? scMain.MinterAddress),
+            SmartContractMainId = scMain.Id,
+            SmartContractUID = scMain.SmartContractUID,
+            TokenDescription = Cut(scMain.Description),
+            TokenName = Cut(scMain.Name),
+        };
+
+        private static string? Cut(string? text) => text is { Length: > MaxRecordedNameChars } ? text[..MaxRecordedNameChars] : text;
+
         public static async Task SaveSmartContract(SmartContractMain scMain, string? scText = null, string? vfxAddress = null)
         {
             var scs = GetDb();
@@ -179,17 +200,7 @@ namespace VerifiedXCore.Bitcoin.Models
                         var tknz = (TokenizationFeature)tknzFeature;
                         if(tknz != null)
                         {
-                            TokenizedBitcoin tokenizedBitcoin = new TokenizedBitcoin
-                            {
-                                DepositAddress = tknz.DepositAddress,
-                                IsPublished = false,
-                                RBXAddress = vfxAddress == null ? scMain.MinterAddress : vfxAddress,
-                                SmartContractMainId = scMain.Id,
-                                SmartContractUID = scMain.SmartContractUID,
-                                TokenDescription = scMain.Description,
-                                TokenName = scMain.Name,
-                            };
-                            scs.InsertSafe(tokenizedBitcoin);
+                            scs.InsertSafe(NewRecord(scMain, tknz, vfxAddress));
                         }
                         else
                         {
@@ -228,17 +239,7 @@ namespace VerifiedXCore.Bitcoin.Models
                         var tknz = (TokenizationFeature)tknzFeature;
                         if (tknz != null)
                         {
-                            TokenizedBitcoin tokenizedBitcoin = new TokenizedBitcoin
-                            {
-                                DepositAddress = tknz.DepositAddress,
-                                IsPublished = false,
-                                RBXAddress = vfxAddress == null ? scMain.MinterAddress : vfxAddress,
-                                SmartContractMainId = scMain.Id,
-                                SmartContractUID = scMain.SmartContractUID,
-                                TokenDescription = scMain.Description,
-                                TokenName = scMain.Name,
-                            };
-                            scs.InsertSafe(tokenizedBitcoin);
+                            scs.InsertSafe(NewRecord(scMain, tknz, vfxAddress));
                         }
                         else
                         {

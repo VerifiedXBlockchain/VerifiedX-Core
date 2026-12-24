@@ -2072,9 +2072,21 @@ namespace VerifiedXCore.Tests
             finally { SetReceivedBudget(prior); }
         }
 
-        /// <summary>A record an earlier build wrote, with the vault's proof in it, is read as before and not written again by the backfill.</summary>
+        private static int BackfillWrites()
+        {
+            var written = 0;
+            VerifiedXCore.Bitcoin.Services.VBTCService.BeforeRecordWriteForTests = _ => Interlocked.Increment(ref written);
+            try { VerifiedXCore.Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts().GetAwaiter().GetResult(); }
+            finally { VerifiedXCore.Bitcoin.Services.VBTCService.BeforeRecordWriteForTests = null; }
+            return written;
+        }
+
+        /// <summary>
+        /// A record an earlier build wrote with the vault's proof in it loses the proof at the next start (once: the start after
+        /// writes nothing), and the details route shows the chain's.
+        /// </summary>
         [Fact]
-        public async Task ARecordWrittenWithItsProof_IsReadAsBefore()
+        public async Task ARecordWrittenWithItsProof_LosesItAtTheNextStart_Once()
         {
             Globals.PathAuditRulesHeight = 0;
             LocalOwner();
@@ -2084,18 +2096,119 @@ namespace VerifiedXCore.Tests
             await Receive(Transfer(_owner, uid, body));
             var record = VBTCContractV2.GetContract(uid)!;
             Assert.Equal(Holders, record.ValidatorAddressesSnapshot); // an honest list, as the contract names it
-            record.DKGProof = "theproof"; // as an earlier build kept it
+            record.DKGProof = "theproof" + new string(' ', 200_000); // as an earlier build kept it, padded
             VBTCContractV2.GetDb().UpdateSafe(record);
 
-            var written = 0;
-            VerifiedXCore.Bitcoin.Services.VBTCService.BeforeRecordWriteForTests = _ => Interlocked.Increment(ref written);
-            try { await VerifiedXCore.Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts(); }
-            finally { VerifiedXCore.Bitcoin.Services.VBTCService.BeforeRecordWriteForTests = null; }
-
-            Assert.Equal(0, written);
-            Assert.Equal("theproof", VBTCContractV2.GetContract(uid)!.DKGProof);
+            Assert.Equal(1, BackfillWrites());
+            Assert.True(string.IsNullOrEmpty(VBTCContractV2.GetContract(uid)!.DKGProof));
+            Assert.Equal(Holders, VBTCContractV2.GetContract(uid)!.ValidatorAddressesSnapshot);
+            Assert.True(RecordBytes() < 2_048, $"{RecordBytes():N0} bytes");
+            Assert.Equal(0, BackfillWrites());
             var details = JObject.Parse(await new VerifiedXCore.Bitcoin.Controllers.VBTCController().GetContractDetails(uid));
             Assert.Equal("theproof", (string)details["Contract"]!["DKGProof"]!);
+        }
+
+        /// <summary>
+        /// A record of a vault this wallet made (its creating transaction is there), written by an earlier build from a list that
+        /// repeats names: the start brings it to each name once and drops its proof, once, and the next start neither writes nor
+        /// finds it different from the chain's vault.
+        /// </summary>
+        [Fact]
+        public async Task AnOwnRecordThatRepeatsNames_IsBoundedOnce_AndThenMatchesTheChain()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            LocalOwner();
+            var uid = NewUid();
+            var repeated = Enumerable.Repeat(Holders, 200).SelectMany(h => h).ToList();
+            var body = VbtcTestContracts.VaultContractData(uid, "xSender", "tb1qfixture", snapshot: repeated, dkgProof: "theproof");
+            State(uid, body);
+            await Receive(Transfer(_owner, uid, body));
+            var record = VBTCContractV2.GetContract(uid)!;
+            record.ValidatorAddressesSnapshot = repeated; // as an earlier build kept it
+            record.DKGProof = "theproof";
+            record.CreateTxHash = "made here";
+            VBTCContractV2.GetDb().UpdateSafe(record);
+
+            Assert.Equal(1, BackfillWrites()); // the bounding only: no attempt to fill it again from the chain's vault
+            var bounded = VBTCContractV2.GetContract(uid)!;
+            Assert.Equal(VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.Canonical(Holders), bounded.ValidatorAddressesSnapshot);
+            Assert.True(string.IsNullOrEmpty(bounded.DKGProof));
+            Assert.Equal("made here", bounded.CreateTxHash); // nothing else of the record changes
+            Assert.Equal(0, BackfillWrites()); // nor at the next start: no attempt, so no "differs from the chain's vault" line
+        }
+
+        /// <summary>
+        /// A V1 contract whose code gives a deposit address, name and description far longer than any: the record of a balance held
+        /// here keeps no such address and cuts the name and description, whichever writer makes it.
+        /// </summary>
+        [Fact]
+        public async Task AV1Record_KeepsNoOverlongAddress_AndCutsItsTexts()
+        {
+            var prior = (long)typeof(SmartContractMain.SmartContractData).GetProperty("ReceivedCopiesBudgetBytes")!.GetValue(null)!;
+            SetReceivedBudget(1); // the copy keeps no texts: the record is read from the chain (ForV1Record)
+            try
+            {
+                Globals.VbtcV1RetirementHeight = 50;
+                LocalOwner();
+                var held = NewUid();
+                var feature = new SmartContractFeatures
+                {
+                    FeatureName = FeatureName.Tokenization,
+                    FeatureFeatures = JObject.FromObject(new TokenizationFeature { AssetName = "v1", AssetTicker = "v1", DepositAddress = "tb1q" + new string('d', 20_000), PublicKeyProofs = "p", ImageBase = "default" }),
+                };
+                var state = new SmartContractStateTrei { SmartContractUID = held, ContractData = VbtcTestContracts.BuildContractData(held, Minter, new List<SmartContractFeatures> { feature }, name: new string('N', 5_000)), MinterAddress = Minter, OwnerAddress = "xSomeoneElse", IsLocked = false, Nonce = 0 };
+                VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Append(state, new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = "xSomeoneElse", Amount = 1M });
+                VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Append(state, new SmartContractStateTreiTokenizationTX { FromAddress = "xSomeoneElse", ToAddress = _owner, Amount = 0.25M });
+                SmartContractStateTrei.SaveSmartContract(state);
+
+                await AccountData.RestoreSmartContractsForAddress(_owner);
+
+                var record = Assert.Single(TokenizedBitcoin.GetDb()!.FindAll().ToList());
+                Assert.Null(record.DepositAddress);
+                Assert.True((record.TokenName?.Length ?? 0) <= TokenizedBitcoin.MaxRecordedNameChars);
+                Assert.Equal(_owner, record.RBXAddress);
+                // The other writer, the same rule.
+                var direct = TokenizedBitcoin.NewRecord(new SmartContractMain { SmartContractUID = held, Name = new string('N', 5_000), Description = new string('D', 5_000), MinterAddress = new string('m', 5_000) },
+                    new TokenizationFeature { DepositAddress = new string('d', 5_000) }, null);
+                Assert.Null(direct.DepositAddress);
+                Assert.Null(direct.RBXAddress);
+                Assert.Equal(TokenizedBitcoin.MaxRecordedNameChars, direct.TokenName.Length);
+                Assert.Equal(TokenizedBitcoin.MaxRecordedNameChars, direct.TokenDescription.Length);
+            }
+            finally { SetReceivedBudget(prior); }
+        }
+
+        /// <summary>The single-contract route shows a copy kept without texts as a whole copy is: its texts and its code, from the chain's contract.</summary>
+        [Fact]
+        public async Task TheSingleContractRoute_ShowsACopyWithoutTexts_WithTheChainsCode()
+        {
+            var prior = (long)typeof(SmartContractMain.SmartContractData).GetProperty("ReceivedCopiesBudgetBytes")!.GetValue(null)!;
+            SetReceivedBudget(1);
+            try
+            {
+                LocalOwner();
+                var uid = NewUid();
+                State(uid, Plain(uid, "the description"));
+                await Receive(Transfer(_owner, uid, Plain(uid, "the description")));
+                Assert.True(KeepsNoTexts(Assert.Single(Copies())));
+
+                var shown = (JObject)JArray.Parse(await new VerifiedXCore.Controllers.SCV1Controller().GetSingleSmartContract(uid))[0];
+                Assert.Equal("the description", (string)shown["SmartContract"]!["Description"]!);
+                Assert.Contains("the description", (string)shown["SmartContractCode"]!);
+                Assert.Equal(_owner, (string)shown["CurrentOwner"]!);
+            }
+            finally { SetReceivedBudget(prior); }
+        }
+
+        /// <summary>The health route names a vault's validators each once, however often its code repeats them.</summary>
+        [Fact]
+        public async Task TheHealthRoute_NamesEachValidatorOnce()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            var uid = NewUid();
+            State(uid, PaddedVault(uid, 6), "xSomeoneElse");
+            var health = JObject.Parse(await new VerifiedXCore.Bitcoin.Controllers.VBTCController().GetContractHealth(uid));
+            Assert.Equal(4, (int)health["TotalOriginalValidators"]!);
         }
 
         /// <summary>A vault received by transfer gets its wallet record from the chain at once, though its copy (read from the transfer's code) lacks the vault's feature.</summary>

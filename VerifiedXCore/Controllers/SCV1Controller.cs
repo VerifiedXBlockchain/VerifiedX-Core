@@ -266,9 +266,9 @@ namespace VerifiedXCore.Controllers
                 foreach (var sc in scs)
                 {
                     var scState = scStateTrei.FindOne(x => x.SmartContractUID == sc.SmartContractUID);
-                    // A copy that keeps no texts names no feature: whether it is a vault, which this list leaves out, is the
-                    // chain's contract's to say.
-                    if (scState != null && sc.TextsOnChain
+                    // A copy that names no feature (one kept without texts, or one an ownership transfer left without them): whether
+                    // it is a vault, which this list leaves out, is the chain's contract's to say.
+                    if (scState != null && (sc.TextsOnChain || sc.Features == null || sc.Features.Count == 0)
                         && (VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV2Contract(scState) || VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV1Contract(scState)))
                         continue;
                     if (scState != null)
@@ -466,14 +466,13 @@ namespace VerifiedXCore.Controllers
                 if (sc == null)
                     return "null";
 
-                // A copy that keeps no texts: the contract as the chain's code reads.
+                // A copy that keeps no texts: the contract and its code as the chain's code reads, shown as a whole copy is.
                 if (sc.TextsOnChain && SmartContractStateTrei.GetSmartContractHeader(id) is { } stubState)
                 {
                     var read = SmartContractMain.ReadStored(stubState.SmartContractUID, stubState.ContractData);
                     read.SmartContractUID = stubState.SmartContractUID;
                     read.Id = sc.Id;
-                    TokenIconFormat.BlankUndrawableIcons(read);
-                    return JsonConvert.SerializeObject(new[] { new { SmartContract = read, SmartContractCode = "", CurrentOwner = stubState.OwnerAddress } });
+                    sc = read;
                 }
 
                 // Before the code is written from it, so neither the contract nor its code carries an icon a wallet may not draw.

@@ -348,21 +348,14 @@ namespace VerifiedXCore.Bitcoin.Models
         }
 
         /// <summary>
-        /// Writes what a vault says of itself (deposit address, validators, FROST group key, threshold, proof, S3C setting, linked
-        /// contract) over those fields of its record, in place: nothing else of the record changes, so a withdrawal saved
-        /// meanwhile stays. Never over a record of a vault this node made or expects (its creating transaction or its FROST
-        /// package is there): its key is what this node expects the chain's to be, and is compared with it. The condition and
-        /// the write are one update of the store. Whether a record was written.
-        /// </summary>
-        /// <summary>
         /// A vault's validator list as a record keeps it: each name once, in the order the contract names them, and at most as many
         /// as a key ceremony can have (FrostDkgAttestation.MaxParticipants). The chain compares the list with the ceremony's
         /// participants after dropping repeats (FrostDkgAttestation.Canonical), so an honest list is kept exactly as it is, and
         /// one padded with repeated names cannot make the record any larger than its ceremony. A list that repeats a name is kept
         /// in the canonical order, as the signers read such a list (FrostMPCService.ResolveAggregationOrder).
         /// The record keeps no key ceremony proof either: no code reads it from the record, and where it is shown
-        /// (GetContractDetails) it is read from the chain's vault. A record written by an earlier build keeps its proof and is
-        /// read as before.
+        /// (GetContractDetails) it is read from the chain's vault. A record an earlier build wrote with a proof, or with a list
+        /// that repeats names, is brought to this form by the start's backfill (<see cref="KeepBounded"/>).
         /// </summary>
         internal static List<string> RecordedValidators(List<string>? validators)
         {
@@ -392,11 +385,45 @@ namespace VerifiedXCore.Bitcoin.Models
         internal static string? RecordedLinkedId(string? linked) =>
             linked != null && !SmartContractMain.SmartContractData.IdTheChainCanHold(linked) ? null : linked;
 
-        public static bool SetVaultFieldsFrom(string smartContractUID, TokenizationV2Feature vault)
+        /// <summary>Whether a record's vault fields are already in the form a record keeps them (no proof, each name once, bounded texts).</summary>
+        internal static bool IsBounded(VBTCContractV2 record) =>
+            string.IsNullOrEmpty(record.DKGProof)
+            && (record.ValidatorAddressesSnapshot ?? new List<string>()).SequenceEqual(RecordedValidators(record.ValidatorAddressesSnapshot), StringComparer.Ordinal)
+            && RecordedText(record.DepositAddress) == record.DepositAddress
+            && RecordedText(record.FrostGroupPublicKey) == record.FrostGroupPublicKey
+            && RecordedLinkedId(record.LinkedContractUID) == record.LinkedContractUID;
+
+        /// <summary>
+        /// Brings a record an earlier build wrote to the form a record keeps (<see cref="IsBounded"/>), from its own fields: its proof
+        /// goes, its list keeps each name once. A record of a vault this node made is brought to it too, since nothing of its key
+        /// changes. Whether it was written.
+        /// </summary>
+        internal static bool KeepBounded(VBTCContractV2 record) => SetVaultFieldsFrom(record.SmartContractUID, new TokenizationV2Feature
+        {
+            DepositAddress = record.DepositAddress, ValidatorAddressesSnapshot = record.ValidatorAddressesSnapshot,
+            FrostGroupPublicKey = record.FrostGroupPublicKey, RequiredThreshold = record.RequiredThreshold, ProofBlockHeight = record.ProofBlockHeight,
+            IsS3C = record.IsS3C, LinkedContractUID = record.LinkedContractUID,
+        }, ownRecordToo: true);
+
+        /// <summary>
+        /// Writes what a vault says of itself (deposit address, validators, FROST group key, threshold, S3C setting, linked
+        /// contract) over those fields of its record, in place and in the form a record keeps them (no proof; see
+        /// <see cref="RecordedValidators"/>): nothing else of the record changes, so a withdrawal saved meanwhile stays. Never over
+        /// a record of a vault this node made or expects (its creating transaction or its FROST package is there), unless
+        /// <paramref name="ownRecordToo"/> (<see cref="KeepBounded"/>, which writes the record's own fields): its key is what this
+        /// node expects the chain's to be, and is compared with it. The condition and the write are one update of the store.
+        /// Whether a record was written.
+        /// </summary>
+        public static bool SetVaultFieldsFrom(string smartContractUID, TokenizationV2Feature vault, bool ownRecordToo = false)
         {
             try
             {
                 var snapshot = RecordedValidators(vault.ValidatorAddressesSnapshot);
+                System.Linq.Expressions.Expression<Func<VBTCContractV2, bool>> which = ownRecordToo
+                    ? x => x.SmartContractUID == smartContractUID
+                    : x => x.SmartContractUID == smartContractUID
+                        && (x.CreateTxHash == null || x.CreateTxHash == "")
+                        && (x.FrostPubkeyPackage == null || x.FrostPubkeyPackage == "");
                 return GetDb().UpdateManySafe(x => new VBTCContractV2
                 {
                     DepositAddress = RecordedText(vault.DepositAddress),
@@ -408,9 +435,7 @@ namespace VerifiedXCore.Bitcoin.Models
                     TotalRegisteredValidators = snapshot.Count,
                     IsS3C = vault.IsS3C,
                     LinkedContractUID = RecordedLinkedId(vault.LinkedContractUID),
-                }, x => x.SmartContractUID == smartContractUID
-                    && (x.CreateTxHash == null || x.CreateTxHash == "")
-                    && (x.FrostPubkeyPackage == null || x.FrostPubkeyPackage == "")) > 0;
+                }, which) > 0;
             }
             catch (Exception ex)
             {

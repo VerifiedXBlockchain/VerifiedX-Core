@@ -387,19 +387,22 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>
-        /// Whether a wallet record says what the chain's vault says of itself: its deposit address, validators, key, threshold,
-        /// proof, S3C setting and linked contract.
+        /// Whether a wallet record says what the chain's vault says of itself, both in the form a record keeps them: its deposit
+        /// address, validators (each once), key, threshold, S3C setting and linked contract, and no proof.
         /// </summary>
         private static bool RecordMatchesVault(VBTCContractV2 record, SmartContractMain vault)
         {
             var tknz = VaultFeature(vault);
             return tknz != null
-                && (record.ValidatorAddressesSnapshot ?? new List<string>()).SequenceEqual(VBTCContractV2.RecordedValidators(tknz.ValidatorAddressesSnapshot), StringComparer.Ordinal)
+                // As sets: every reader takes the names as a set (the signers' identifiers come from the sorted list), and a record
+                // written from the vault itself, or of a vault this node made, may hold them in another order.
+                && FROST.FrostDkgAttestation.Canonical(VBTCContractV2.RecordedValidators(record.ValidatorAddressesSnapshot))
+                    .SequenceEqual(FROST.FrostDkgAttestation.Canonical(VBTCContractV2.RecordedValidators(tknz.ValidatorAddressesSnapshot)), StringComparer.Ordinal)
                 && record.RequiredThreshold == tknz.RequiredThreshold
                 && record.ProofBlockHeight == tknz.ProofBlockHeight
                 && string.Equals(record.DepositAddress, VBTCContractV2.RecordedText(tknz.DepositAddress), StringComparison.Ordinal)
                 && string.Equals(record.FrostGroupPublicKey, VBTCContractV2.RecordedText(tknz.FrostGroupPublicKey), StringComparison.Ordinal)
-                && (string.IsNullOrEmpty(record.DKGProof) || string.Equals(record.DKGProof, tknz.DKGProof, StringComparison.Ordinal))
+                && string.IsNullOrEmpty(record.DKGProof) // a record keeps none (VBTCContractV2.RecordedValidators)
                 && record.IsS3C == tknz.IsS3C
                 && string.Equals(record.LinkedContractUID ?? "", VBTCContractV2.RecordedLinkedId(tknz.LinkedContractUID) ?? "", StringComparison.Ordinal);
         }
@@ -4510,6 +4513,14 @@ namespace VerifiedXCore.Bitcoin.Services
                                 else
                                     SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: KEPT (not-a-vault-on-chain, but the answer is not certain or the record holds this node's own data) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
                                 continue;
+                            }
+                            // A record an earlier build wrote with a proof, a list that repeats names or an overlong text is brought
+                            // to the form a record keeps, from its own fields, once (a record of a vault this node made too).
+                            if (VBTCContractV2.GetContract(scState.SmartContractUID) is { } unbounded && !VBTCContractV2.IsBounded(unbounded))
+                            {
+                                BeforeRecordWriteForTests?.Invoke(scState.SmartContractUID);
+                                if (VBTCContractV2.KeepBounded(unbounded))
+                                    SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: BOUNDED (proof dropped, each name once) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
                             }
                             // A record filled from another contract (a wallet copy whose code gave this vault's id) is filled again
                             // from the vault as the chain has it, when it holds nothing of this node's own.
