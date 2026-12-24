@@ -472,5 +472,41 @@ namespace VerifiedXCore.Tests
             }
             finally { Globals.OutageRowsBoundHeight = prior; }
         }
+
+        /// <summary>
+        /// A seat that was suspended once, came back and served since is suspended by an outage. Of its exit time it has used the
+        /// 400 blocks it was away, not the 800 it served too: it is still a suspended seat at the next change point, not out.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ASeatAnOutageSuspendsAgain_HasTheRestOfItsExitTime_FromTheHeight(bool rule)
+        {
+            var prior = (Globals.CeremonyLivenessHeight, Globals.ExitClockTimeAwayHeight, Globals.SeatSuspendedExitBlocks);
+            try
+            {
+                Globals.CeremonyLivenessHeight = H1;
+                Globals.ExitClockTimeAwayHeight = rule ? H1 : long.MaxValue;
+                Globals.SeatSuspendedExitBlocks = 2_000;
+                await Start();
+                var rows = DbContext.DB_BtcAttest.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection);
+                var (again, firstTime) = (Withholders.First(), Withholders.Last());
+                var row = ValidatorSeats.Row(again.Address)!;
+                (row.ExitClockFromHeight, row.QueuedAtHeight, row.EnteredAtHeight) = (First - 1_200, First - 800, First - 800);
+                if (rule) row.AwayClockFromHeight = First - 1_200;
+                rows.Update(row);
+                var vault = await CreateVault(H1 + 1);
+                await Mine(Stalled(ReportOf(Deposited(vault.Script)), Honest));
+                await AdvanceTo(First);
+                Assert.Equal(SeatState.Suspended, StateOf(again));
+                Assert.Equal(rule ? First - 400 : null, ValidatorSeats.Row(again.Address)!.AwayClockFromHeight);
+                Assert.Equal((First, rule ? First : null), (ValidatorSeats.Row(firstTime.Address)!.ExitClockFromHeight, ValidatorSeats.Row(firstTime.Address)!.AwayClockFromHeight));
+
+                await AdvanceTo(Second);
+                Assert.Equal(rule ? SeatState.Suspended : SeatState.Out, StateOf(again));
+                Assert.Equal(SeatState.Suspended, StateOf(firstTime));
+            }
+            finally { (Globals.CeremonyLivenessHeight, Globals.ExitClockTimeAwayHeight, Globals.SeatSuspendedExitBlocks) = prior; }
+        }
     }
 }

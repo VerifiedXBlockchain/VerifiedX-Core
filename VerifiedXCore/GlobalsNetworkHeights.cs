@@ -206,6 +206,7 @@ namespace VerifiedXCore
             Globals.VaultPinBudgetHeight = Globals.IsTestNet ? Globals.VaultPinBudgetTestnetHeight : Globals.VaultPinBudgetHeight;
             Globals.StoredBodyReadCountHeight = Globals.IsTestNet ? Globals.StoredBodyReadCountTestnetHeight : Globals.StoredBodyReadCountHeight;
             Globals.ClockedReturnReferenceHeight = Globals.IsTestNet ? Globals.ClockedReturnReferenceTestnetHeight : Globals.ClockedReturnReferenceHeight;
+            Globals.ExitClockTimeAwayHeight = Globals.IsTestNet ? Globals.ExitClockTimeAwayTestnetHeight : Globals.ExitClockTimeAwayHeight;
             Globals.VaultAccountingV3Height = Globals.IsTestNet ? Globals.VaultAccountingV3TestnetHeight : Globals.VaultAccountingV3Height;
             Globals.BridgeBurnOutcomeHeight = Globals.IsTestNet ? Globals.BridgeBurnOutcomeTestnetHeight : Globals.BridgeBurnOutcomeHeight;
             Globals.BaseBurnFloorHeight = Globals.IsTestNet ? Globals.BaseBurnFloorTestnetHeight : Globals.BaseBurnFloorHeight;
