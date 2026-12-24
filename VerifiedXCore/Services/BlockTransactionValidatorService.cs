@@ -343,7 +343,7 @@ namespace VerifiedXCore.Services
                                                 sc = SmartContractMain.SmartContractData.GetSmartContract(scUID);
                                                 if(sc?.Features != null)
                                                 {
-                                                    if(sc.Features.Exists(x => x.FeatureName == FeatureName.Tokenization))
+                                                    if(sc.Features.Exists(x => x.FeatureName == FeatureName.Tokenization) && TokenizedBitcoin.RecordsReceivedContracts)
                                                     {
                                                         await TokenizedBitcoin.SaveSmartContract(sc, null, tx.ToAddress);
                                                     }
@@ -1966,7 +1966,7 @@ namespace VerifiedXCore.Services
                                                 sc = SmartContractMain.SmartContractData.GetSmartContract(scUID);
                                                 if (sc?.Features != null)
                                                 {
-                                                    if (sc.Features.Exists(x => x.FeatureName == FeatureName.Tokenization))
+                                                    if (sc.Features.Exists(x => x.FeatureName == FeatureName.Tokenization) && TokenizedBitcoin.RecordsReceivedContracts)
                                                     {
                                                         await TokenizedBitcoin.SaveSmartContract(sc, null, tx.ToAddress);
                                                     }

@@ -380,7 +380,7 @@ namespace VerifiedXCore.Models.SmartContracts
                 {
                     if (!UpdateSmartContract(stub)) continue; // not written: it still takes what it took
                     freed += counts[stub.Id];
-                    VerifiedXCore.Bitcoin.Models.TokenizedBitcoin.DeleteSmartContract(stub.SmartContractUID); // its V1 record held the same texts
+                    DropReceivedV1Record(stub); // its V1 record held the same texts
                     if (LocalSourcePath(stub.SmartContractUID) is { } source && File.Exists(source)) File.Delete(source);
                 }
                 lock (BudgetGate) _receivedTotal = Math.Max(0, total - freed);
@@ -471,6 +471,17 @@ namespace VerifiedXCore.Models.SmartContracts
             {
                 UpdateSmartContract(Stub(held, held.SmartContractUID));
                 if (LocalSourcePath(held.SmartContractUID) is { } source && File.Exists(source)) File.Delete(source);
+                DropReceivedV1Record(held);
+            }
+
+            /// <summary>
+            /// A copy left without its texts takes its V1 record with it, which held the same texts, unless it is the wallet's own
+            /// contract (minted by an address here): records of those stay.
+            /// </summary>
+            private static void DropReceivedV1Record(SmartContractMain copy)
+            {
+                if (!string.IsNullOrEmpty(copy.MinterAddress) && (AccountData.GetSingleAccount(copy.MinterAddress) != null || ReserveAccount.GetReserveAccountSingle(copy.MinterAddress) != null)) return;
+                VerifiedXCore.Bitcoin.Models.TokenizedBitcoin.DeleteSmartContract(copy.SmartContractUID);
             }
 
             /// <remarks>
@@ -483,6 +494,8 @@ namespace VerifiedXCore.Models.SmartContracts
 
                 lock (BudgetGate)
                 {
+                    // A copy read before it was left without its texts, written back since: it stays without them, as stored.
+                    if (!scMain.TextsOnChain && scMain.Id != 0 && scs.FindById(scMain.Id) is { TextsOnChain: true }) return false;
                     // One only sent here and not counted yet (kept before the budget existed) is counted from now on.
                     var counted = scMain.ReceivedTextBytes ?? (!scMain.TextsOnChain && OnlySentHere(scMain) ? 0 : (long?)null);
                     if (counted is long before && !scMain.TextsOnChain)
@@ -494,6 +507,7 @@ namespace VerifiedXCore.Models.SmartContracts
                         if (now > before && !MakeRoom(now - before, exceptId: scMain.Id))
                         {
                             SCLogUtility.Log($"The wallet's copy of contract {scMain.SmartContractUID} keeps no texts: the copies of contracts it was sent take their budget.", "SmartContractMain.UpdateSmartContract()");
+                            DropReceivedV1Record(scMain);
                             scMain = Stub(scMain, scMain.SmartContractUID);
                         }
                     }

@@ -35,6 +35,7 @@ namespace VerifiedXCore.Tests
         private readonly string? _priorCustomPath = Globals.CustomPath;
         private readonly Block _priorLastBlock = Globals.LastBlock;
         private readonly long _priorPathAudit = Globals.PathAuditRulesHeight;
+        private readonly long _priorV1Retirement = Globals.VbtcV1RetirementHeight;
         private readonly int _priorTimeout = Globals.NFTTimeout;
         private readonly bool _priorIgnoreNfts = Globals.IgnoreIncomingNFTs;
         private readonly List<string> _read = new();
@@ -52,6 +53,7 @@ namespace VerifiedXCore.Tests
             Globals.IgnoreIncomingNFTs = false; // the config default
             DbContext.Initialize();
             Globals.LastBlock = new Block { Height = 100 };
+            Globals.VbtcV1RetirementHeight = long.MaxValue; // V1 records are still made below it; the tests of retirement set it
             SmartContractMain.SmartContractData.CreateForTests = text => { lock (_read) _read.Add(text); };
             typeof(SmartContractMain.SmartContractData).GetMethod("ForgetReceivedTotal", BindingFlags.NonPublic | BindingFlags.Static)?.Invoke(null, null);
         }
@@ -65,6 +67,7 @@ namespace VerifiedXCore.Tests
             try { DbContext.CloseDB(); } catch { }
             Globals.LastBlock = _priorLastBlock;
             Globals.PathAuditRulesHeight = _priorPathAudit;
+            Globals.VbtcV1RetirementHeight = _priorV1Retirement;
             Globals.NFTTimeout = _priorTimeout;
             Globals.IgnoreIncomingNFTs = _priorIgnoreNfts;
             Globals.CustomPath = _priorCustomPath;
@@ -1274,9 +1277,9 @@ namespace VerifiedXCore.Tests
             finally { SetReceivedBudget(prior); }
         }
 
-        /// <summary>Where the chain's code of a copy without texts cannot be read, a transfer still names its main asset.</summary>
+        /// <summary>Where the chain's code of a copy without texts cannot be read, its transfer is refused with a message to try again, not sent naming one asset.</summary>
         [Fact]
-        public async Task ACopyWithoutTexts_WhoseCodeCannotBeRead_StillNamesItsMainAsset()
+        public async Task ACopyWithoutTexts_WhoseCodeCannotBeRead_IsRefusedATransfer_ToBeTriedAgain()
         {
             var uid = NewUid();
             var body = ComputedDescription(uid);
@@ -1288,9 +1291,93 @@ namespace VerifiedXCore.Tests
             state.ContractData = "not a contract body";
             SmartContractStateTrei.UpdateSmartContract(state);
 
-            var named = await NFTAssetFileUtility.GetAssetListFromSmartContract(stub);
+            var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => NFTAssetFileUtility.GetAssetListFromSmartContract(stub));
+            Assert.Contains("try again", refused.Message);
+        }
 
-            Assert.Equal(new[] { stub.SmartContractAsset!.Name }, named);
+        /// <summary>
+        /// From the V1 retirement height the wallet makes no V1 record for a contract it receives or restores; below it one is made,
+        /// and a copy that then loses its texts takes its V1 record with it.
+        /// </summary>
+        [Fact]
+        public async Task V1Records_AreNotMadeFromRetirement_AndGoWithTheirCopysTexts()
+        {
+            LocalOwner();
+            // Below the height (the fixture's): a record is made, and goes when the copy keeps no texts.
+            var before = NewUid();
+            var v1 = VbtcTestContracts.BuildContractData(before, Minter, new List<SmartContractFeatures> { V1Feature() });
+            State(before, v1);
+            await Receive(Transfer(_owner, before, v1));
+            Assert.Equal(before, Assert.Single(TokenizedBitcoin.GetDb()!.FindAll().ToList()).SmartContractUID);
+            typeof(SmartContractMain.SmartContractData).GetMethod("KeepWithoutTexts", BindingFlags.NonPublic | BindingFlags.Static)!
+                .Invoke(null, new object[] { SmartContractMain.SmartContractData.GetSmartContract(before)! });
+            Assert.Empty(TokenizedBitcoin.GetDb()!.FindAll());
+
+            // From the height: none, received or restored.
+            Globals.VbtcV1RetirementHeight = 50;
+            var received = NewUid();
+            var receivedBody = VbtcTestContracts.BuildContractData(received, Minter, new List<SmartContractFeatures> { V1Feature() });
+            State(received, receivedBody);
+            await Receive(Transfer(_owner, received, receivedBody));
+            var restored = NewUid();
+            State(restored, VbtcTestContracts.BuildContractData(restored, Minter, new List<SmartContractFeatures> { V1Feature() }));
+            await AccountData.RestoreSmartContractsForAddress(_owner);
+            await BringInLine(_owner, restored);
+
+            Assert.Empty(TokenizedBitcoin.GetDb()!.FindAll());
+            Assert.NotNull(SmartContractMain.SmartContractData.GetSmartContract(received));
+            Assert.NotNull(SmartContractMain.SmartContractData.GetSmartContract(restored));
+        }
+
+        /// <summary>
+        /// A vault whose copy here lacks the vault's feature (or keeps no texts) and has no record gets its record from the chain at
+        /// the next catch-up, for an owner here and for a next owner here.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ACatchUp_MakesAVaultsMissingRecord_ThoughItsCopyLacksTheFeature(bool nextOwner)
+        {
+            Globals.PathAuditRulesHeight = 0;
+            LocalOwner();
+            var uid = NewUid();
+            var vault = VbtcTestContracts.VaultContractData(uid, Minter, "tb1qfixture");
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+            {
+                SmartContractUID = uid, ContractData = vault, MinterAddress = Minter, OwnerAddress = nextOwner ? "xRBXsomereserve" : _owner,
+                NextOwner = nextOwner ? _owner : null, IsLocked = nextOwner, Nonce = 0,
+            });
+            var partial = SmartContractMain.GenerateSmartContractInMemory(vault);
+            partial.Features = new List<SmartContractFeatures>(); // as a copy read from a transfer's code is
+            SmartContractMain.SmartContractData.SaveSmartContract(partial, null);
+            Assert.Null(VBTCContractV2.GetContract(uid));
+
+            await BringInLine(_owner, uid);
+
+            Assert.Equal("tb1qfixture", VBTCContractV2.GetContract(uid)?.DepositAddress);
+        }
+
+        /// <summary>A copy read before it was left without its texts, written back afterwards, stays without them and is not counted again.</summary>
+        [Fact]
+        public async Task ACopyWrittenBackAfterItLostItsTexts_StaysWithoutThem()
+        {
+            LocalOwner();
+            var uid = NewUid();
+            var body = Collection(uid, 2_000);
+            State(uid, body);
+            await Receive(Transfer(_owner, uid, body));
+            var readEarlier = Assert.Single(Copies());
+            Assert.False(KeepsNoTexts(readEarlier));
+            typeof(SmartContractMain.SmartContractData).GetMethod("KeepWithoutTexts", BindingFlags.NonPublic | BindingFlags.Static)!
+                .Invoke(null, new object[] { SmartContractMain.SmartContractData.GetSmartContract(uid)! });
+
+            SmartContractMain.SmartContractData.UpdateSmartContract(readEarlier); // as an evolve that read the copy before would
+
+            var copy = Assert.Single(Copies());
+            Assert.True(KeepsNoTexts(copy));
+            Assert.Null(ReceivedBytes(copy));
+            var total = (long)typeof(SmartContractMain.SmartContractData).GetMethod("ReceivedTotal", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, null)!;
+            Assert.Equal(0, total);
         }
 
         /// <summary>
@@ -1544,8 +1631,8 @@ namespace VerifiedXCore.Tests
 
             Assert.Equal(kept, Assert.Single(Copies()).SmartContractUID);
             Assert.Empty(TokenizedBitcoin.GetDb()!.FindAll());
-            var (held, _) = await HeldWhile(async () => { await StartupService.UpdateSCOwnership(); return 0; });
-            Assert.True(held < 4_000_000, $"{held}"); // the next start holds no such id
+            await StartupService.UpdateSCOwnership(); // the next pass finds none of them
+            Assert.Equal(kept, Assert.Single(Copies()).SmartContractUID);
         }
 
         /// <summary>A token's copy that keeps no texts still shows the token, with its name, ticker and decimals, in the balances.</summary>

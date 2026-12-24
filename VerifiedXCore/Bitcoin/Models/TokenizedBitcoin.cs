@@ -261,6 +261,13 @@ namespace VerifiedXCore.Bitcoin.Models
             }
 
         }
+        /// <summary>
+        /// Whether this wallet still makes a V1 record for a contract it receives or restores: not from Globals.VbtcV1RetirementHeight
+        /// (V1 vBTC is retired; a record would only hold a received contract's texts outside every bound). Records the wallet
+        /// already has stay.
+        /// </summary>
+        public static bool RecordsReceivedContracts => (Globals.LastBlock?.Height ?? 0) + 1 < Globals.VbtcV1RetirementHeight;
+
         public static void DeleteSmartContract(string scUID) => DeleteRecords(x => x.SmartContractUID == scUID);
 
         /// <summary>The records under the store ids <paramref name="ids"/> (the start pass's removal of ids no contract can have).</summary>

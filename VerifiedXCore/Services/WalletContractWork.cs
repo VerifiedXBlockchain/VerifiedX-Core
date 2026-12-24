@@ -236,16 +236,16 @@ namespace VerifiedXCore.Services
                 if (VBTCContractV2.GetContract(uid) != null || VBTCContractV2.HasLocalClaim(uid) != true) return;
                 if (SmartContractStateTrei.GetSmartContractHeader(uid) is not { } state) return;
                 var held = SmartContractMain.SmartContractData.GetSmartContract(uid);
-                var contract = held ?? AccountData.ReadForRestore(state.SmartContractUID, state.ContractData);
-                if (contract?.Features?.Exists(f => f.FeatureName == FeatureName.TokenizationV2) == true)
+                // Whether it is a vault is asked of the chain, not of the copy, which can keep no texts or lack the feature; the
+                // record is filled from the vault as the chain has it.
+                if (VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(uid, state.ContractData) is { } chainVault)
                 {
-                    // Filled from the vault as the chain has it, not from this wallet's copy (held), which can be of another
-                    // contract whose code gave this id.
-                    if (VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(uid, state.ContractData) is not { } chainVault) return;
-                    if (held == null) SmartContractMain.SmartContractData.SaveReadCopy(contract, uid, state.ContractData);
+                    if (held == null) SmartContractMain.SmartContractData.SaveReadCopy(AccountData.ReadForRestore(state.SmartContractUID, state.ContractData), uid, state.ContractData);
                     await VBTCContractV2.SaveSmartContract(chainVault, null, state.OwnerAddress).ConfigureAwait(false);
+                    return;
                 }
-                else if (state.NextOwner == address && contract?.Features?.Exists(f => f.FeatureName == FeatureName.Tokenization) == true)
+                var contract = held ?? AccountData.ReadForRestore(state.SmartContractUID, state.ContractData);
+                if (state.NextOwner == address && TokenizedBitcoin.RecordsReceivedContracts && contract?.Features?.Exists(f => f.FeatureName == FeatureName.Tokenization) == true)
                 {
                     // The V1 record takes the copy's id and texts: from a fresh read, under the chain's id and within the size of
                     // a copy of this code, as a copy is kept.

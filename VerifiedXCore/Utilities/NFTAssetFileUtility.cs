@@ -608,8 +608,10 @@ namespace VerifiedXCore.Utilities
                 }
                 catch (Exception ex)
                 {
-                    // The copy's own asset, as before, rather than no transfer at all.
-                    SCLogUtility.Log($"The assets of contract {sc.SmartContractUID} could not be read from the chain ({ex.Message}); only its main asset is named.", "NFTAssetFileUtility.GetAssetListFromSmartContract()");
+                    // Refused rather than sent naming its main asset alone, which its next owner could never complete: the owner
+                    // can try again.
+                    SCLogUtility.Log($"The assets of contract {sc.SmartContractUID} could not be read from the chain: {ex.Message}", "NFTAssetFileUtility.GetAssetListFromSmartContract()");
+                    throw new InvalidOperationException($"The assets of contract {sc.SmartContractUID} could not be read from the chain; please try again.", ex);
                 }
             }
 
