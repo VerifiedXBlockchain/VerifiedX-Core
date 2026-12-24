@@ -90,7 +90,7 @@ namespace VerifiedXCore.Bitcoin.Models
             SearchedForTests?.Invoke(baseBurnTxHash);
             var n = NormalizeBurn(baseBurnTxHash);
             if (n.Length == 0 || DbContext.DB_VBTCWithdrawalRequests == null) return null; // no store at all holds nothing
-            // A store that cannot be read throws: "no exit recorded" is an answer only from a store read in full.
+            // A store that cannot be read throws: "no exit recorded" is an answer only from a look-up that ran to its end.
             return NodeStateFaultException.OnRead("the bridge exit records", () =>
                 InIdOrder(BridgeBurnIndex.RecordsOf(GetCollection(), BurnField, n).Where(x => NormalizeBurn(x.BaseBurnTxHash) == n)).FirstOrDefault());
         }
@@ -124,7 +124,7 @@ namespace VerifiedXCore.Bitcoin.Models
         }
 
         /// <summary>
-        /// Exits whose BaseBurnTxHash starts with the given prefix (case-insensitive). Used to
+        /// Exits whose BaseBurnTxHash starts with the given prefix (case-insensitive, eight hex digits or more). Used to
         /// resolve the synthetic "btcexit_{burn[..16]}_{sc[..8]}" signing reference back to the
         /// consensus-recorded exit.
         /// </summary>
@@ -139,6 +139,9 @@ namespace VerifiedXCore.Bitcoin.Models
             // One of several burns in a transaction is named with its position (BaseBridgeService.BurnSigningPrefix):
             // the hash's prefix and that exact position must both match, and a bare prefix names a bare hash.
             var (prefixHash, prefixPosition) = VerifiedXCore.Bitcoin.Services.BaseBridgeService.SplitBurnId(p);
+            // Text that is no hex, or very few digits, names no burn, and up to every exit would be read for it. A reference has
+            // 14 hex digits or more; one cut to eight still finds its exit, so that the caller can say it is not written in full.
+            if (prefixHash.Length < 8 || !prefixHash.All(Uri.IsHexDigit)) return new List<VBTCBridgeBtcExitState>();
             try
             {
                 return InIdOrder(BridgeBurnIndex.RecordsBeginning(GetCollection(), BurnField, prefixHash)

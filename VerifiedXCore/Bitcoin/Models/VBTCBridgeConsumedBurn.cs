@@ -77,7 +77,7 @@ namespace VerifiedXCore.Bitcoin.Models
             var n = Normalize(hash);
             if (n.Length == 0 || DbContext.DB_VBTCWithdrawalRequests == null) return false; // no store at all holds nothing
             if (IsConsumed(n)) return true;
-            // A store that cannot be read throws (NodeStateFaultException.OnRead): "unused" is an answer only from stores read in full.
+            // A store that cannot be read throws (NodeStateFaultException.OnRead): "unused" is an answer only from look-ups that ran to their end.
             // A FAILED exit restored its locks and paid nothing: the burn is still redeemable.
             if (NodeStateFaultException.OnRead("the bridge exit records", () => BridgeBurnIndex.RecordsNaming(VBTCBridgeBtcExitState.GetCollection(), VBTCBridgeBtcExitState.BurnField, n)
                     .Any(x => Overlaps(Normalize(x.BaseBurnTxHash), n) && !x.IsFailedRecord)))

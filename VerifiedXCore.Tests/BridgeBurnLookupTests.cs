@@ -103,6 +103,32 @@ namespace VerifiedXCore.Tests
                 }
         }
 
+        /// <summary>A signing reference comes from another node. One whose burn part is no hash, or fewer than eight digits of one, finds no exit, and nothing is read for it.</summary>
+        [Theory]
+        [InlineData("")]
+        [InlineData(":1")]
+        [InlineData(" :1")]
+        [InlineData("0x")]
+        [InlineData("0X:1")]
+        [InlineData("0x0x")]
+        [InlineData("0x0x:1")]
+        [InlineData("\u200b")] // the database compares as if these were not there
+        [InlineData("\u200b:1")]
+        [InlineData("0x\u00ad:1")]
+        [InlineData("\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000:1")]
+        [InlineData("a")]
+        [InlineData("0xaaaaaaa:1")]
+        [InlineData("gggggggggggggggg:1")]
+        [InlineData("%")]
+        public void ASigningReferenceWithoutAHash_FindsNoExit_AndReadsNothing(string reference)
+        {
+            foreach (var burn in new[] { "0x" + new string('a', 64), "0x" + new string('a', 64) + ":1" })
+                VBTCBridgeBtcExitState.GetCollection().Insert(new VBTCBridgeBtcExitState { BaseBurnTxHash = burn, ExitTxHash = "tx" });
+            var reads = BridgeStoreReads.Open();
+            Assert.Empty(reads.During(() => Assert.Empty(VBTCBridgeBtcExitState.FindByBurnHashPrefix(reference))));
+            Assert.Equal("0x" + new string('a', 64) + ":1", Assert.Single(VBTCBridgeBtcExitState.FindByBurnHashPrefix("0xaaaaaaaa:1")).BaseBurnTxHash);
+        }
+
         /// <summary>Many burns asked for at once, as the Base watcher does: their own records, not the store.</summary>
         [Fact]
         public void ManyBurnsAtOnce_ReadOnlyTheirOwnRecords()
@@ -120,7 +146,10 @@ namespace VerifiedXCore.Tests
 
         // ── The same answers ────────────────────────────────────────────────────────────────────────────────
 
-        /// <summary>Every record of the four stores, and the answers of the look-ups as they were: each record judged, in the order of the store.</summary>
+        /// <summary>
+        /// Every record of the four stores, and the answers that judging each of them gives, in the order of the store. For a
+        /// burn's id these are the answers from before the indexes; the redeemed burns' look-ups then read "%" and "_" as patterns.
+        /// </summary>
         private sealed class Everything
         {
             private readonly List<VBTCBridgeBtcExitState> _exits = VBTCBridgeBtcExitState.GetCollection().FindAll().ToList();
@@ -245,7 +274,7 @@ namespace VerifiedXCore.Tests
             var together = VBTCBridgeConsumedBurn.RedeemedAtHeights(asked);
             foreach (var burn in asked) Assert.Equal(all.RedeemedAt(burn), together.TryGetValue(burn, out var at) ? at : null);
             foreach (var id in ids)
-                foreach (var reference in Forms(id).Select(f => f.Trim()).SelectMany(f => new[] { f, BaseBridgeService.BurnSigningPrefix(f) }).Append(id[..3]))
+                foreach (var reference in Forms(id).Select(f => f.Trim()).SelectMany(f => new[] { f, BaseBridgeService.BurnSigningPrefix(f) }).Append(id[..8]))
                     Assert.Equal(all.NamedBy(reference), VBTCBridgeBtcExitState.FindByBurnHashPrefix(reference).Select(x => x.BaseBurnTxHash).ToList());
         }
 
