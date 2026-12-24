@@ -1078,6 +1078,17 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             return FeesPaid(leader, tip - DkgTicketBlocks + 1 + ahead, tip);
         }
 
+        /// <summary>The same, and what still counts after each later block in which some of it stops counting: less each time, and nothing at the last.</summary>
+        public static List<decimal> LeaderTicketsAhead(string leader, int ahead)
+        {
+            if (TicketFeesForTests != null) return new() { TicketFeesForTests(leader), 0M };
+            var tip = Globals.LastBlock?.Height ?? 0;
+            var counts = new List<decimal> { 0M };
+            for (var h = tip; h > tip - DkgTicketBlocks + ahead; h--)
+                if (FeesPaid(leader, h, h) is > 0M and var paid) counts.Insert(0, counts[0] + paid);
+            return counts;
+        }
+
         /// <summary>The fees <paramref name="address"/> paid in the blocks from <paramref name="from"/> to <paramref name="to"/> that this node holds.</summary>
         internal static decimal FeesPaid(string address, long from, long to) => FeesPaid(from, to).TryGetValue(address, out var paid) ? paid : 0M;
 

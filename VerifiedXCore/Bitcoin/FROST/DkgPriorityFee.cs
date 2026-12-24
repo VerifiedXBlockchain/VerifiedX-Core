@@ -43,8 +43,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>The most an owner can choose.</summary>
         public const decimal Most = 20M;
 
-        /// <summary>The most transactions a fee is carried by: one more where it is signed in two shares (<see cref="Templates"/>).</summary>
-        internal static readonly int MostTransactions = Split(Most).Count + 1;
+        /// <summary>The most transactions a fee is carried by: more than the highest needs, as one is signed in shares (<see cref="Shares"/>), and fewer than a sender may have waiting.</summary>
+        internal const int MostTransactions = 40;
 
         /// <summary>The blocks the coordinator waits for a sent priority fee to be mined before it gives up on it.</summary>
         internal static int MinedWithinBlocks = 10;
@@ -69,14 +69,38 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>
         /// The fee transactions an owner signs: each from its own address to itself, nothing sent, a part of the priority fee (or of the
         /// higher <paramref name="fee"/> it chose) as its fee, its next nonces, built (its hash is what the owner signs). Of a fee it chose,
-        /// those for what it did not pay already come first: the rest are sent only as far as what it paid counts no more by then.
+        /// those for what it did not pay already come first (<see cref="Shares"/>): the rest are sent only as far as what it paid counts no more by then.
         /// </summary>
         public static List<Transaction> Templates(string owner, decimal? fee = null)
         {
             var all = fee ?? Models.FrostSessionStorage.DkgPriorityFeePerPlace;
-            var missing = all > Models.FrostSessionStorage.DkgPriorityFeePerPlace
-                ? ToSend(all - Models.FrostSessionStorage.LeaderTicketAhead(owner, MinedWithinBlocks)) : all;
-            return Templates(owner, all - missing < LeastPerTransaction ? Split(all) : Split(missing).Concat(Split(all - missing)));
+            return Templates(owner, all > Models.FrostSessionStorage.DkgPriorityFeePerPlace
+                ? Shares(all, Models.FrostSessionStorage.LeaderTicketsAhead(owner, MinedWithinBlocks)) : Split(all));
+        }
+
+        /// <summary>
+        /// The parts of a fee signed some time before it is sent, cut where more of it comes to be missing: what the owner paid counts
+        /// <paramref name="counts"/> now and after each block in which some of it stops counting, down to nothing. The first of them that add
+        /// up to what is missing when it is sent then come to no more than that, but for a step where little stops counting at a time: about a
+        /// hundredth of a VFX, and more (never as much as one of them) where the owner paid something in twenty of the blocks or more.
+        /// </summary>
+        internal static List<decimal> Shares(decimal all, IReadOnlyList<decimal> counts)
+        {
+            // The smallest step with which they are not too many: an owner may have paid something in each of the blocks that count.
+            for (var step = Models.FrostSessionStorage.DkgFeeStep; ; step += Models.FrostSessionStorage.DkgFeeStep)
+            {
+                var (parts, upTo) = (new List<decimal>(), 0M);
+                foreach (var paid in counts.Where(paid => paid < all))
+                {
+                    var missing = ToSend(all - paid);
+                    if (missing <= upTo) continue;
+                    if (upTo > 0M) missing = Math.Max(missing, upTo + step);
+                    if (all - missing < LeastPerTransaction) missing = all;
+                    parts.AddRange(Split(missing - upTo));
+                    upTo = missing;
+                }
+                if (parts.Count <= MostTransactions) return parts;
+            }
         }
 
         /// <summary>What is sent for a fee of which <paramref name="missing"/> is missing: no less than a block takes, and with no more decimals than a fee has.</summary>

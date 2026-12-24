@@ -504,15 +504,79 @@ namespace VerifiedXCore.Tests
                 Assert.All(parts, part => Assert.True(part is > 0M and < 1M && decimal.Round(part, 8) == part, $"{fee}: {part}"));
                 Assert.InRange(parts.Count, 1, DkgPriorityFee.MostTransactions);
             }
-            // Signed in two shares, what is missing and the rest (Templates), it is within what is taken.
-            foreach (var cents in Enumerable.Range(1, 1_999))
-                Assert.InRange(DkgPriorityFee.Split(cents / 100M).Count + DkgPriorityFee.Split(DkgPriorityFee.Most - cents / 100M).Count, 1, DkgPriorityFee.MostTransactions);
             Assert.Null(DkgPriorityFee.ChoiceRefusal(1M));
             Assert.Null(DkgPriorityFee.ChoiceRefusal(20M));
             Assert.NotNull(DkgPriorityFee.ChoiceRefusal(0.99M));
             Assert.NotNull(DkgPriorityFee.ChoiceRefusal(20.01M));
             Assert.NotNull(DkgPriorityFee.ChoiceRefusal(-1M));
             Assert.NotNull(DkgPriorityFee.ChoiceRefusal(1.000000001M));
+        }
+
+        /// <summary>
+        /// A fee signed before it is sent: whatever its owner paid in the blocks that count, and however much of that has stopped counting by then,
+        /// the first of its transactions that add up to what is missing come to no more than that, but for a step.
+        /// </summary>
+        [Fact]
+        public void AFeeSignedBeforehand_IsCutWhereMoreOfItComesToBeMissing()
+        {
+            var random = new Random(1041);
+            for (var round = 0; round < 5_000; round++)
+            {
+                var all = 1M + random.Next(1, 1_900) / 100M;
+                var payments = random.Next(0, 41);                                                       // one in each of the forty blocks at the most
+                var counts = new List<decimal> { 0M };
+                for (var i = 0; i < payments; i++)
+                    counts.Insert(0, counts[0] + (random.Next(3) switch { 0 => random.Next(1, 100_000) / 100_000_000M, 1 => random.Next(1, 100) / 100M, _ => random.Next(1, 2_000_000_000 / (payments * 10)) / 10_000_000M }));
+                var parts = DkgPriorityFee.Shares(all, counts);
+                Assert.Equal(all, parts.Sum());
+                Assert.InRange(parts.Count, 1, DkgPriorityFee.MostTransactions);
+                Assert.All(parts, part => Assert.True(part is >= DkgPriorityFee.LeastPerTransaction and < 1M && decimal.Round(part, 8) == part, $"{part}"));
+                foreach (var missing in counts.Select(paid => all - paid).Where(missing => missing > 0M))
+                {
+                    var sent = 0M;
+                    foreach (var part in parts) if (sent < missing) sent += part;
+                    Assert.InRange(sent - missing, 0M, payments < 20 ? FrostSessionStorage.DkgFeeStep + DkgPriorityFee.LeastPerTransaction : DkgPriorityFee.MostPerTransaction);
+                }
+            }
+        }
+
+        /// <summary>
+        /// What an owner's earlier fees count for falls while the creation it signed a fee for is under way: what is missing when the fee is sent is
+        /// paid, and no more. They are 0.6 VFX, then an ordinary transaction's, then 0.4, in blocks of their own; it chose 2.
+        /// </summary>
+        [Theory]
+        [InlineData("all count", 0.99999)]
+        [InlineData("the first counts no more", 1.59999)]
+        [InlineData("the ordinary one neither", 1.6)]
+        [InlineData("none does", 2)]
+        public async Task OfAFeeSignedBeforehand_OnlyWhatIsMissingWhenItIsSentIsPaid(string how, decimal missing)
+        {
+            FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
+            var key = NewKey();
+            Holds(key.Address, 100M);
+            using var chain = new Miner(key.Address);
+            foreach (var paid in new[] { 0.6M, 0.00001M, 0.4M })
+            {
+                await chain.Mine(true, Signed(new Transaction
+                {
+                    FromAddress = key.Address, ToAddress = key.Address, Amount = 0M.ToNormalizeDecimal(), Fee = paid, Nonce = chain.Mined.Count,
+                    Timestamp = TimeUtil.GetTime(), TransactionType = TransactionType.TX,
+                }, key));
+                for (var i = 0; i < 3; i++) await chain.Mine();
+            }
+            var fee = SignedFee(key, 2M);
+            Assert.Null(DkgPriorityFee.Refusal(fee, key.Address));
+            decimal Counts() => FrostSessionStorage.LeaderTicketAhead(key.Address, DkgPriorityFee.MinedWithinBlocks);
+            Assert.Equal(1.00001M, Counts());
+            for (var i = 0; 2M - Counts() < missing; i++)
+            {
+                Assert.True(i < FrostSessionStorage.DkgTicketBlocks, how);
+                await chain.Mine();
+            }
+            Assert.Equal(missing, 2M - Counts());
+            var before = chain.Paid;
+            Assert.True(await chain.Until(DkgPriorityFee.SendAndWaitAsync(fee)));
+            Assert.InRange(chain.Paid - before, missing, missing + (how == "the ordinary one neither" ? FrostSessionStorage.DkgFeeStep : 0M));
         }
 
         /// <summary>

@@ -317,7 +317,7 @@ namespace VerifiedXCore.Tests
             Assert.Contains("to itself", Refused(f => f[1].ToAddress = NewKey().Address));
             Assert.Contains("transfer of nothing", Refused(f => f[1].Amount = 0.1M));
             Assert.Contains("one nonce after another", Refused(f => f[1].Nonce = 0));
-            Assert.Contains("at most", Refused(f => { for (var i = 0; i < 30; i++) f.Add(f[0]); }));
+            Assert.Contains("at most", Refused(f => { for (var i = 0; i < DkgPriorityFee.MostTransactions; i++) f.Add(f[0]); }));
             fee[0].Fee = 0.9M;                                                                 // its hash no longer its content's
             Assert.Contains("hash", DkgPriorityFee.Refusal(fee, owner.Address));
         }
