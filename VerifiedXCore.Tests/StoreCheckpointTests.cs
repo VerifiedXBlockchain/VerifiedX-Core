@@ -138,8 +138,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A commit that finds the log long runs LiteDB's own checkpoint, which throws while the log writer is late: with
-        /// LiteDB's setting the block is stored and its state marked as failed. With the stores as they are opened now the
-        /// same block is applied in full.
+        /// LiteDB's setting the block is stored, and its state is marked as failed or lacks the write unmarked. With the stores
+        /// as they are opened now the same block, on the same log, is applied in full, in the files too.
         /// </summary>
         [Theory]
         [InlineData("queued", true)]
@@ -152,13 +152,14 @@ namespace VerifiedXCore.Tests
             StateTreiStatusService.SetSynced(Tip);
             StoreCheckpoint.DuePages = 0;                            // the step after the block meets the late writer too
             var db = DbContext.DB_AccountStateTrei;
-            if (litedbsOwnCheckpoints) db.CheckpointSize = 1;
-            Commits(db, 1);
-            StoreCheckpoint.Try(db);
-            Assert.Equal(1, Rows(db).Count());                       // a page in the cache
+            var file = FileOf(DbContext.RSRV_DB_ASTATE_TREI);
+            // The same log in both: longer than LiteDB lets one get, so its own setting is off as the stores are opened.
+            Rows(db).InsertBulk(Enumerable.Range(1_000, 5_000).Select(i => new BsonDocument { ["_id"] = i, ["Pad"] = new string('x', 2_000) }));
+            Assert.True(SpinWait.SpinUntil(() => LogPages(file) > LiteDbsOwnPages, 10_000), $"{LogPages(file)} pages");
             var block = NextBlock(null, null, Transfer());
             var release = state == "queued" ? HoldTheLogWriter(db) : HoldAWrittenPage(db);
-            if (state == "queued") try { Commits(db, 1); } catch (Exception) when (litedbsOwnCheckpoints) { }
+            if (state == "queued") Commits(db, 1);
+            if (litedbsOwnCheckpoints) Assert.ThrowsAny<Exception>(() => db.CheckpointSize = LiteDbsOwnPages);
 
             var accepted = await BlockValidatorService.ValidateBlock(Relayed(block), false);
             release();
@@ -166,16 +167,30 @@ namespace VerifiedXCore.Tests
             {
                 // What the setting is for: the block is stored, and its state is not taken as whole.
                 Assert.Equal(block.Height, BlockchainData.GetHeight());
-                Assert.False(accepted && StateTreiStatusService.IsSynced() && Received() == 1M);
+                Assert.True(accepted);
+                // Late: the write landed, and its state is marked as lacking it. Not given back: nothing is marked, and the write is not read.
+                Assert.Equal(state == "queued" ? (1M, false, true) : (0M, true, false), (Received(), StateTreiStatusService.IsSynced(), StateTreiStatusService.NeedsRepair()));
                 return;
             }
             Assert.True(accepted);
             Assert.True(StateTreiStatusService.IsSynced());
             Assert.False(StateTreiStatusService.NeedsRepair());
             Assert.Equal(1M, Received());
+            Assert.Null(StoreCheckpoint.OnDisk(db));
+            var copy = CopyOfTheFiles();                             // what a process that ended now would come back with
+            try
+            {
+                using var state2 = new LiteDatabase(Path.Combine(copy, Path.GetFileName(file)));
+                using var blocks = new LiteDatabase(Path.Combine(copy, DbContext.RSRV_DB_NAME));
+                Assert.Equal(1M, state2.GetCollection<AccountStateTrei>(DbContext.RSRV_ASTATE_TREI).FindOne(x => x.Key == _receiver.Address).Balance);
+                Assert.True(blocks.GetCollection(DbContext.RSRV_BLOCKS).Exists(Query.EQ("Height", block.Height)));
+            }
+            finally { Directory.Delete(copy, true); }
             Assert.Null(StoreCheckpoint.Try(db));
             Assert.Equal(1M, Received());
         }
+
+        private const int LiteDbsOwnPages = 1_000;
 
         // ── The step between blocks ──────────────────────────────────────────────────────────────
 
