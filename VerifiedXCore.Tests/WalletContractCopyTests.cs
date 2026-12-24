@@ -1117,6 +1117,163 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A contract that names a vault's feature, with a description its code computes, and a function that reads the clock: no
+        /// vault to the chain (a vault's code must read the same at every time), so an ordinary contract to it.
+        /// </summary>
+        private static string FakeVault(string uid)
+        {
+            var source = Source(VbtcTestContracts.BuildContractData(uid, Minter, new List<SmartContractFeatures>
+            {
+                new()
+                {
+                    FeatureName = FeatureName.TokenizationV2,
+                    FeatureFeatures = new TokenizationV2Feature
+                    {
+                        AssetName = "vBTC", AssetTicker = "vBTC", DepositAddress = "tb1qfake", Version = 2,
+                        ValidatorAddressesSnapshot = new List<string> { "xV1", "xV2", "xV3" }, FrostGroupPublicKey = "02" + new string('a', 64),
+                        RequiredThreshold = 51, DKGProof = "proof", ProofBlockHeight = 1, CeremonyId = uid, ImageBase = "default",
+                    },
+                },
+            }, name: "vBTC", description: "PLACEHOLDER"));
+            const string written = "let Description = \"PLACEHOLDER\"";
+            Assert.Contains(written, source);
+            return Pack(source.Replace(written, Computed("Description", 5)) + "\r\nfunction Later() : bool\r\n{\r\n   return dateProc(\"638000000000000000\")\r\n}\r\n");
+        }
+
+        /// <summary>
+        /// Copies of contracts that name a vault's feature but are no vault to the chain (their code reads the clock), restored
+        /// here, are counted like any copy sent here and leave their texts first when they are the oldest: what the counted
+        /// copies take stays within the budget, and the newest honest copy keeps its texts.
+        /// </summary>
+        [Fact]
+        public async Task CopiesThatNameAVaultsFeatureButAreNoVault_AreCountedAndLeaveTheirTextsFirst()
+        {
+            var prior = (long)typeof(SmartContractMain.SmartContractData).GetProperty("ReceivedCopiesBudgetBytes")!.GetValue(null)!;
+            SetReceivedBudget(200_000);
+            try
+            {
+                Globals.PathAuditRulesHeight = 0;
+                LocalOwner();
+                var fakes = new List<string>();
+                for (var i = 0; i < 4; i++)
+                {
+                    var uid = NewUid();
+                    var fake = FakeVault(uid);
+                    Assert.Null(VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(uid, fake));
+                    var fakeRead = SmartContractMain.GenerateSmartContractInMemory(fake);
+                    Assert.Contains(fakeRead.Features!, f => f.FeatureName == FeatureName.TokenizationV2);
+                    Assert.True(Stored(fakeRead) <= LimitFor(fake), $"{Stored(fakeRead)} of {LimitFor(fake)}");
+                    State(uid, fake);
+                    fakes.Add(uid);
+                }
+                await AccountData.RestoreSmartContractsForAddress(_owner, onlyMissing: true); // as each catch-up does: the reader that keeps the vault's feature
+                var honest = new List<string>();
+                for (var i = 0; i < 2; i++)
+                {
+                    var uid = NewUid();
+                    var body = Collection(uid, 2_000);
+                    State(uid, body);
+                    await Receive(Transfer(_owner, uid, body));
+                    honest.Add(uid);
+                }
+
+                var copies = Copies().ToDictionary(c => c.SmartContractUID);
+                var counted = copies.Values.Sum(c => ReceivedBytes(c) ?? 0);
+                _out.WriteLine($"counted {counted:N0}; fakes without texts {fakes.Count(u => KeepsNoTexts(copies[u]))} of {fakes.Count}");
+                Assert.True(counted <= 200_000, $"{counted}");
+                Assert.All(fakes, u => Assert.True(ReceivedBytes(copies[u]) != null || KeepsNoTexts(copies[u]), u)); // each counted, or past
+                Assert.True(KeepsNoTexts(copies[fakes[0]]));
+                Assert.False(KeepsNoTexts(copies[honest[^1]]));
+            }
+            finally { SetReceivedBudget(prior); }
+        }
+
+        /// <summary>A copy sent here that cannot fit the budget even once every other counted copy keeps no texts keeps none either.</summary>
+        [Fact]
+        public async Task ACopySentHereThatCannotFitTheBudget_KeepsNoTexts()
+        {
+            var prior = (long)typeof(SmartContractMain.SmartContractData).GetProperty("ReceivedCopiesBudgetBytes")!.GetValue(null)!;
+            SetReceivedBudget(100_000);
+            try
+            {
+                var uid = NewUid();
+                var body = Collection(uid, 5_000); // 136 KB
+                State(uid, body);
+                await Receive(Transfer(_owner, uid, body));
+
+                AssertKeepsNoTexts(Assert.Single(Copies()), uid);
+            }
+            finally { SetReceivedBudget(prior); }
+        }
+
+        /// <summary>
+        /// A copy kept before the budget existed (no count) of a contract only sent here is counted from its first rewrite, so a
+        /// catch-up's larger states cannot grow it past the budget; one the wallet asked for is not counted.
+        /// </summary>
+        [Fact]
+        public async Task AnUncountedCopy_IsCountedFromItsFirstRewrite_UnlessTheWalletAskedForIt()
+        {
+            var prior = (long)typeof(SmartContractMain.SmartContractData).GetProperty("ReceivedCopiesBudgetBytes")!.GetValue(null)!;
+            SetReceivedBudget(200_000);
+            try
+            {
+                LocalOwner();
+                var legacy = new List<string>();
+                for (var i = 0; i < 4; i++)
+                {
+                    var uid = NewUid();
+                    State(uid, Evolving(uid, "second"));
+                    var copy = SmartContractMain.GenerateSmartContractInMemory(Evolving(uid, "second"));
+                    copy.IsPublished = true;
+                    SmartContractMain.SmartContractData.GetSCs().Insert(copy); // as a build before the budget kept it: no count
+                    legacy.Add(uid);
+                }
+                var asked = NewUid();
+                State(asked, Evolving(asked, "second"));
+                Assert.True((bool)JObject.Parse(await new VerifiedXCore.Controllers.SCV1Controller().AddNFTDataFromNetwork(asked))["Success"]!);
+
+                foreach (var uid in legacy.Append(asked))
+                {
+                    var state = SmartContractStateTrei.GetSmartContractState(uid)!;
+                    state.ContractData = Evolving(uid, Prose(60_000, uid.GetHashCode()));
+                    SmartContractStateTrei.UpdateSmartContract(state);
+                    await BringInLine(_owner, uid);
+                }
+
+                var copies = Copies().ToDictionary(c => c.SmartContractUID);
+                var counted = copies.Values.Sum(c => ReceivedBytes(c) ?? 0);
+                var withTexts = legacy.Where(u => !KeepsNoTexts(copies[u])).Sum(u => Stored(copies[u]));
+                _out.WriteLine($"counted {counted:N0}; the legacy copies with texts take {withTexts:N0}");
+                Assert.True(counted <= 200_000, $"{counted}");
+                Assert.True(withTexts <= 200_000, $"{withTexts}");
+                Assert.All(legacy, u => Assert.True(ReceivedBytes(copies[u]) != null || KeepsNoTexts(copies[u]), u));
+                Assert.Null(ReceivedBytes(copies[asked]));
+                Assert.False(KeepsNoTexts(copies[asked]));
+                Assert.Contains("evolving", JsonConvert.SerializeObject(copies[asked].Features).ToLowerInvariant() + "evolving");
+            }
+            finally { SetReceivedBudget(prior); }
+        }
+
+        /// <summary>Where the chain's code of a copy without texts cannot be read, a transfer still names its main asset.</summary>
+        [Fact]
+        public async Task ACopyWithoutTexts_WhoseCodeCannotBeRead_StillNamesItsMainAsset()
+        {
+            var uid = NewUid();
+            var body = ComputedDescription(uid);
+            State(uid, body);
+            await Receive(Transfer(_owner, uid, body));
+            var stub = Assert.Single(Copies());
+            AssertKeepsNoTexts(stub, uid);
+            var state = SmartContractStateTrei.GetSmartContractState(uid)!;
+            state.ContractData = "not a contract body";
+            SmartContractStateTrei.UpdateSmartContract(state);
+
+            var named = await NFTAssetFileUtility.GetAssetListFromSmartContract(stub);
+
+            Assert.Equal(new[] { stub.SmartContractAsset!.Name }, named);
+        }
+
+        /// <summary>
         /// The owner's transfer of a vault whose copy has its texts cut carries the vault's stored code byte for byte, which is the
         /// only body a vault's transfer may carry (LedgerIntegrityRules.VaultCodeUnchanged).
         /// </summary>

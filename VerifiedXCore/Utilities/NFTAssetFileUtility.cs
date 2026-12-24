@@ -600,9 +600,17 @@ namespace VerifiedXCore.Utilities
             // its transfer carries too.
             if (sc.TextsOnChain && SmartContractStateTrei.GetSmartContractHeader(sc.SmartContractUID) is { } onChain)
             {
-                var read = SmartContractMain.ReadStored(onChain.SmartContractUID, onChain.ContractData);
-                read.SmartContractUID = onChain.SmartContractUID;
-                sc = read;
+                try
+                {
+                    var read = SmartContractMain.ReadStored(onChain.SmartContractUID, onChain.ContractData);
+                    read.SmartContractUID = onChain.SmartContractUID;
+                    sc = read;
+                }
+                catch (Exception ex)
+                {
+                    // The copy's own asset, as before, rather than no transfer at all.
+                    SCLogUtility.Log($"The assets of contract {sc.SmartContractUID} could not be read from the chain ({ex.Message}); only its main asset is named.", "NFTAssetFileUtility.GetAssetListFromSmartContract()");
+                }
             }
 
             if (sc.SmartContractAsset != null)

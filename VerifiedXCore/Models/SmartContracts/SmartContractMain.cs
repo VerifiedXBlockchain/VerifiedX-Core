@@ -43,6 +43,9 @@ namespace VerifiedXCore.Models.SmartContracts
         /// </summary>
         public bool TextsOnChain { get; set; }
 
+        /// <summary>A copy of a contract this wallet asked for or bought (SmartContractData.SaveReadCopy): never counted against the budget.</summary>
+        public bool KeptOnRequest { get; set; }
+
         public class SmartContractData
         {
             public static LiteDB.ILiteCollection<SmartContractMain> GetSCs()
@@ -343,12 +346,13 @@ namespace VerifiedXCore.Models.SmartContracts
 
             /// <summary>
             /// Makes room for a copy of <paramref name="bytes"/> sent to this wallet: past the budget the oldest copies counted
-            /// against it keep no texts, until a tenth of it is free, so the store is read for this once in a while only.
+            /// against it keep no texts, until a tenth of it is free, so the store is read for this once in a while only. Whether
+            /// the copy fits now; where it does not, its caller keeps it without texts.
             /// </summary>
-            private static void MakeRoom(long bytes, long exceptId = 0)
+            private static bool MakeRoom(long bytes, long exceptId = 0)
             {
                 var total = ReceivedTotal();
-                if (total + bytes <= ReceivedCopiesBudgetBytes) return;
+                if (total + bytes <= ReceivedCopiesBudgetBytes) return true;
                 var target = ReceivedCopiesBudgetBytes * 9 / 10 - bytes;
                 var stubs = new List<SmartContractMain>();
                 long freed = 0;
@@ -356,7 +360,6 @@ namespace VerifiedXCore.Models.SmartContracts
                 {
                     if (total - freed <= target) break;
                     if (sc.ReceivedTextBytes is not > 0 || sc.TextsOnChain || sc.Id == exceptId) continue;
-                    if (sc.Features?.Exists(f => f?.FeatureName == FeatureName.TokenizationV2) == true) continue; // a vault's, counted by an earlier build
                     stubs.Add(Stub(sc, sc.SmartContractUID));
                     freed += sc.ReceivedTextBytes.Value;
                 }
@@ -368,7 +371,17 @@ namespace VerifiedXCore.Models.SmartContracts
                 }
                 lock (BudgetGate) _receivedTotal = Math.Max(0, total - freed);
                 SCLogUtility.Log($"The wallet's copies of contracts it was sent took {total} bytes: {stubs.Count} of the oldest keep no texts now.", "SmartContractMain.MakeRoom()");
+                return total - freed + bytes <= ReceivedCopiesBudgetBytes;
             }
+
+            /// <summary>
+            /// Whether a copy not counted yet is one this wallet was only sent (kept before the budget existed): not asked for or
+            /// bought, not minted by an address here, not a vault. Such a copy is counted from the first time it is rewritten.
+            /// </summary>
+            private static bool OnlySentHere(SmartContractMain copy) =>
+                !copy.KeptOnRequest && !copy.TextsOnChain && !string.IsNullOrEmpty(copy.SmartContractUID)
+                && (string.IsNullOrEmpty(copy.MinterAddress) || (AccountData.GetSingleAccount(copy.MinterAddress) == null && ReserveAccount.GetReserveAccountSingle(copy.MinterAddress) == null))
+                && VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(copy.SmartContractUID) == null;
 
             /// <summary>
             /// What the texts of a copy take as the store writes them. The copy's own fields that read the state (IsLocked,
@@ -417,9 +430,15 @@ namespace VerifiedXCore.Models.SmartContracts
                     keep.ReceivedTextBytes = stored;
                     scText = null;
                 }
+                else if (solicited) keep.KeptOnRequest = true;
                 lock (BudgetGate)
                 {
-                    if (keep.ReceivedTextBytes is long bytes) MakeRoom(bytes);
+                    // No room even once the oldest counted copies keep no texts: this one keeps none either.
+                    if (keep.ReceivedTextBytes is long bytes && !MakeRoom(bytes))
+                    {
+                        SCLogUtility.Log($"The wallet keeps no texts of contract {chainUid}: the copies of contracts it was sent take their budget.", "SmartContractMain.SaveReadCopy()");
+                        keep = Stub(keep, chainUid);
+                    }
                     if (!SaveSmartContract(keep, scText))
                     {
                         ErrorLogUtility.LogError($"The wallet's copy of contract {chainUid} was not written.", "SmartContractMain.SaveReadCopy()");
@@ -447,12 +466,19 @@ namespace VerifiedXCore.Models.SmartContracts
 
                 lock (BudgetGate)
                 {
-                    if (scMain.ReceivedTextBytes is long before && !scMain.TextsOnChain)
+                    // One only sent here and not counted yet (kept before the budget existed) is counted from now on.
+                    var counted = scMain.ReceivedTextBytes ?? (!scMain.TextsOnChain && OnlySentHere(scMain) ? 0 : (long?)null);
+                    if (counted is long before && !scMain.TextsOnChain)
                     {
                         long now;
                         try { now = StoredLength(scMain); } catch { now = before; }
                         scMain.ReceivedTextBytes = now;
-                        if (now > before) MakeRoom(now - before, exceptId: scMain.Id);
+                        // No room for what it grew by even once the oldest counted copies keep no texts: it keeps none either.
+                        if (now > before && !MakeRoom(now - before, exceptId: scMain.Id))
+                        {
+                            SCLogUtility.Log($"The wallet's copy of contract {scMain.SmartContractUID} keeps no texts: the copies of contracts it was sent take their budget.", "SmartContractMain.UpdateSmartContract()");
+                            scMain = Stub(scMain, scMain.SmartContractUID);
+                        }
                     }
                     scs.UpdateSafe(scMain);
                     ForgetReceivedTotal();
