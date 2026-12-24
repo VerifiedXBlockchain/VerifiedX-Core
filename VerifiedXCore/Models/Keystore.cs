@@ -63,7 +63,7 @@ namespace VerifiedXCore.Models
 
                         KeyRows.Save(DbContext.DB_Wallet, () => accounts.Insert(account));
                         keystore.IsUsed = true;
-                        KeyRows.Update(DbContext.DB_Keystore, () => keystores.Update(keystore));
+                        KeyRows.SaveChange(DbContext.DB_Keystore, () => keystores.Update(keystore));
 
                         return account;
                     }

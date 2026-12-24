@@ -30,7 +30,7 @@ namespace VerifiedXCore.Data
         }
 
         /// <summary>As <see cref="Save(LiteDatabase, Action)"/>, for an update of a row that must be there.</summary>
-        internal static void Update(LiteDatabase? db, Func<bool> update) =>
+        internal static void SaveChange(LiteDatabase? db, Func<bool> update) =>
             Save(db, () => { if (!update()) throw new KeyNotSavedException("its row is gone."); });
     }
 }

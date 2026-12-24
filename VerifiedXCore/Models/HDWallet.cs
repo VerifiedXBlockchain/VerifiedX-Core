@@ -138,7 +138,7 @@ namespace VerifiedXCore.Models
 
                     // Continue new-address derivation after the last used index.
                     hdw.Nonce = highestActiveIndex + 1;
-                    KeyRows.Update(DbContext.DB_HD_Wallet, () => hd.Update(hdw));
+                    KeyRows.SaveChange(DbContext.DB_HD_Wallet, () => hd.Update(hdw));
 
                     scanningOther = otherSeed != null;
                     if (otherSeed != null)
@@ -244,7 +244,7 @@ namespace VerifiedXCore.Models
             {
                 var hd = GetHDWalletData();
                 hdw.Nonce += 1;
-                KeyRows.Update(DbContext.DB_HD_Wallet, () => hd.Update(hdw));
+                KeyRows.SaveChange(DbContext.DB_HD_Wallet, () => hd.Update(hdw));
             }
         }
 

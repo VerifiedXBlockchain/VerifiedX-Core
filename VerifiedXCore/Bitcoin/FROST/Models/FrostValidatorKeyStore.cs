@@ -215,7 +215,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                         return false;
                     }
                     keyStore.Id = existing.Id;
-                    KeyRows.Update(DbContext.DB_vBTC, () => db.Update(ForDisk(keyStore)));
+                    KeyRows.SaveChange(DbContext.DB_vBTC, () => db.Update(ForDisk(keyStore)));
                 }
 
                 LogUtility.Log($"[FROST KeyStore] Saved key package for contract {keyStore.SmartContractUID}, validator {keyStore.ValidatorAddress}", 
@@ -360,7 +360,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                     var oldUID = record.SmartContractUID;
                     record.SmartContractUID = newSmartContractUID;
                     opened.SmartContractUID = newSmartContractUID;
-                    KeyRows.Update(DbContext.DB_vBTC, () => db.Update(record));
+                    KeyRows.SaveChange(DbContext.DB_vBTC, () => db.Update(record));
                     LogUtility.Log($"[FROST KeyStore] Updated SCUID from {oldUID} → {newSmartContractUID} for validator {record.ValidatorAddress}",
                         "FrostValidatorKeyStore.UpdateSmartContractUID");
 
