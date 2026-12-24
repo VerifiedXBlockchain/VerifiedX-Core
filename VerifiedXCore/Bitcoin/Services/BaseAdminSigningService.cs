@@ -129,15 +129,15 @@ namespace VerifiedXCore.Bitcoin.Services
                             return Fail($"{seat} is kept on the V6 list (a seat, a seat an outage suspended, or a suspended seat on its way back); name it in NotSigningOnBase if it no longer signs on Base");
                         // From the Base list rule a removal may not leave fewer than the floor on the contract (what the members'
                         // veto cancels), unless the operator names the validators it removes as no longer signing.
-                        // A validator change pending on the contract can run beside it, before or after: what it removes counts as gone.
+                        // A validator change pending on the contract can run beside it, before or after.
                         var ejectedNow = BaseSignerSetPolicy.EjectionsAt(signingTip).Keys.ToHashSet(StringComparer.Ordinal);
                         if (unnamed.Any(t => !ejectedNow.Contains(t.ToLowerInvariant()))
                             && BaseSignerSetPolicy.FloorV6(VerifiedXCore.Services.ValidatorSeats.ChangePointAtOrBelow(signingTip)) is int floor)
                         {
-                            if (await BaseValidatorSyncService.StandingChangeRemovesAsync() is not { } changeRemoves)
+                            if (await BaseValidatorSyncService.StandingChangeAsync() is not { } standing)
                                 return Fail("Could not read the Base contract's pending validator change");
                             var onList = targets.Where(t => view.Validators.Contains(t, StringComparer.OrdinalIgnoreCase)).ToList();
-                            if (view.Validators.Count - onList.Count - BaseSignerSetPolicy.AlsoRemoved(view.Validators, onList, changeRemoves) < floor)
+                            if (BaseSignerSetPolicy.LeastLeftBy(view.Validators, onList, standing.Remove, standing.Add.Count) < floor)
                                 return Fail($"The removal would leave fewer than {floor} validators on the V6 list (two thirds of the seats' reference), counting the pending validator change; name them in NotSigningOnBase if they no longer sign on Base");
                         }
                     }
