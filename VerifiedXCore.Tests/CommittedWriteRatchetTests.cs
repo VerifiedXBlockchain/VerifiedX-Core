@@ -12,7 +12,7 @@ namespace VerifiedXCore.Tests
 {
     /// <summary>
     /// The finality commitment's set hash (CheckpointAccumulator) and the snapshots read a committed row's changes by its write
-    /// height: a write that does not stamp LastModifiedHeight with StateWriteContext.StampHeight is seen only when its bucket is
+    /// height: a write that does not stamp LastModifiedHeight with StateWriteContext.WriteHeight is seen only when its bucket is
     /// read again, and a restored node would miss it. Every write was checked when the set hash came in (20 Dec 2026). The write
     /// calls of each file that handles a committed row's class are held to <see cref="CommittedWriteBaseline"/>: a file with one
     /// more, or a new such file, fails here until the new write is checked to stamp and the entry raised. A file with fewer must
@@ -76,7 +76,7 @@ namespace VerifiedXCore.Tests
             {
                 var allowed = CommittedWriteBaseline.Allowed.TryGetValue(file, out var a) ? a : 0;
                 if (n > allowed)
-                    problems.Add($"{file}: {n} writes, the list allows {allowed}. Check each new write to a committed row stamps LastModifiedHeight with StateWriteContext.StampHeight (the checkpoint set hash and the snapshots read changes by it), then raise the entry (VFX_WRITE_COMMITTED_BASELINE=1).");
+                    problems.Add($"{file}: {n} writes, the list allows {allowed}. Check each new write to a committed row stamps LastModifiedHeight with StateWriteContext.WriteHeight (the checkpoint set hash and the snapshots read changes by it), then raise the entry (VFX_WRITE_COMMITTED_BASELINE=1).");
                 else if (n < allowed)
                     problems.Add($"{file}: {n} writes, the list still allows {allowed}. Lower the entry (VFX_WRITE_COMMITTED_BASELINE=1).");
             }
