@@ -98,40 +98,56 @@ namespace VerifiedXCore.Services
         /// Why <paramref name="tx"/>, judged now by this node's clock outside a block, fails one of the <see cref="Dying"/> rules,
         /// or null: each read from the transaction and at most one state row, as VerifyTX reads it.
         /// </summary>
-        public static string? ProducerRefusal(Transaction tx)
+        public static string? ProducerRefusal(Transaction tx) => ProducerRefusal(tx, ReadClockFacts(tx));
+
+        /// <summary>What <see cref="ProducerRefusal(Transaction, ClockFacts)"/> reads of a transaction's Data, read once from its text.</summary>
+        internal sealed record ClockFacts(string? Function, string? BtcMessage, string? BtcToMessage, string? TopicUid, string? CallBackHash, long? RecoverSignedAt, bool IsRecover);
+
+        /// <summary>The fields of <paramref name="tx"/>'s Data the clock rules read, each read as VerifyTX reads it.</summary>
+        internal static ClockFacts ReadClockFacts(Transaction tx)
+        {
+            var function = FunctionOf(tx, out var data);
+            string? Text(string name) => data?[name]?.Type == JTokenType.String ? (string?)data[name] : null;
+            var topic = tx.TransactionType == TransactionType.VOTE && function == "TopicVote()" && data != null ? ReadVote(data)?.TopicUID : null;
+            var callBack = tx.TransactionType == TransactionType.RESERVE && function == "CallBack()" ? Text("Hash") : null;
+            var isRecover = SameBlockDebitGuard.IsReserveRecover(tx);
+            return new ClockFacts(function, tx.TransactionType == TransactionType.ADNR ? Text("Message") : null, tx.TransactionType == TransactionType.ADNR ? Text("BTCToMessage") : null,
+                topic, callBack, isRecover ? SameBlockDebitGuard.RecoverSignatureTime(tx) : null, isRecover);
+        }
+
+        /// <summary><see cref="ProducerRefusal(Transaction)"/> from what was read of the transaction's Data once (<see cref="ReadClockFacts"/>).</summary>
+        internal static string? ProducerRefusal(Transaction tx, ClockFacts f)
         {
             if (TimestampStale(tx))
                 return "The timestamp of this transaction is too old or too far in the future.";
             var next = (Globals.LastBlock?.Height ?? 0) + 1;
-            var function = FunctionOf(tx, out var data);
+            var function = f.Function;
             if ((tx.FromAddress ?? "").StartsWith("xRBX") && tx.UnlockTime != null
                 && (tx.TransactionType != TransactionType.RESERVE || function is not ("Register()" or "CallBack()" or "Recover()"))
                 && ReserveUnlockTimeRefusal(tx, null) is { } unlocksTooSoon)
                 return unlocksTooSoon;
-            if (tx.TransactionType == TransactionType.ADNR && data != null)
+            if (tx.TransactionType == TransactionType.ADNR)
             {
                 var signerOwnsAddress = next >= Globals.BtcNameSignerOwnsAddressHeight;
-                if (function == "BTCAdnrCreate()" && data["Message"]?.Type == JTokenType.String)
+                if (function == "BTCAdnrCreate()" && f.BtcMessage is { } message)
                 {
-                    var message = (string)data["Message"]!;
                     long signed;
                     var parsed = signerOwnsAddress ? Bitcoin.Services.BtcNameSignatures.TryParse(message, out signed, out _, out _) : long.TryParse(message, out signed);
                     if (parsed && BtcMessageTooOld(signed, null, false))
                         return "Signature message is too old. Please resubmit a new tx.";
                 }
-                if (function == "BTCAdnrTransfer()" && signerOwnsAddress && data["BTCToMessage"]?.Type == JTokenType.String
-                    && Bitcoin.Services.BtcNameSignatures.TryParse((string)data["BTCToMessage"]!, out var accepted, out _, out _)
+                if (function == "BTCAdnrTransfer()" && signerOwnsAddress && f.BtcToMessage is { } toMessage
+                    && Bitcoin.Services.BtcNameSignatures.TryParse(toMessage, out var accepted, out _, out _)
                     && BtcAcceptanceTooOld(accepted, null, false))
                     return "The receiving BTC address's signature is too old. Please sign again.";
             }
-            if (tx.TransactionType == TransactionType.VOTE && function == "TopicVote()" && data != null
-                && ReadVote(data)?.TopicUID is { } topicUid && TopicTrei.GetSpecificTopic(topicUid) is { } topic
+            if (f.TopicUid is { } topicUid && TopicTrei.GetSpecificTopic(topicUid) is { } topic
                 && TopicVotingEnded(topic.VotingEndDate, next >= Globals.PathAuditRulesHeight, null))
                 return "Voting for this topic has ended.";
             var callBackNow = CallBackClock();
-            if (MempoolEvictionUtility.CallBackDeadline(tx) is { } settles && CallBackPassed(settles, null, callBackNow))
+            if (f.CallBackHash is { Length: > 0 } paymentHash && MempoolEvictionUtility.CallBackDeadlineOf(paymentHash) is { } settles && CallBackPassed(settles, null, callBackNow))
                 return "This TX has already passed and can no longer be called back.";
-            if (SameBlockDebitGuard.IsReserveRecover(tx) && SameBlockDebitGuard.RecoverSignatureTime(tx) is { } signedAt && RecoverExpired(signedAt, null))
+            if (f.IsRecover && f.RecoverSignedAt is { } signedAt && RecoverExpired(signedAt, null))
                 return "Recover request has expired.";
             return null;
         }

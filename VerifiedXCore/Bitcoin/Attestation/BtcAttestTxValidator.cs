@@ -46,10 +46,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <item>a burn attestation: <see cref="MostCharsOfABurnClaim"/> for the claim and <see cref="MostCharsPerSeatSignature"/>
         /// for each seat's signature it carries;</item>
         /// <item>an exit control: 512 characters (a burn's hash, an action, a fee rate and one EVM signature);</item>
-        /// <item>a payment booking: 64 KB (the withdrawal request's text, a 30 KB transaction at most, and the validators'
-        /// attestations);</item>
-        /// <item>a vault re-key: Globals.MaxVbtcVaultTxSizeBytes (256 KB: a key ceremony's proof of up to
-        /// FrostDkgAttestation.MaxParticipants, about 221 KB).</item>
+        /// <item>a payment booking: <see cref="MostBookingChars"/>;</item>
+        /// <item>a vault re-key: <see cref="MostRekeyChars"/>, taken, as a report is, before the lanes' parts.</item>
         /// </list>
         /// Node-local: a block is judged as before.
         /// </summary>
@@ -72,14 +70,27 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static int? MostDataChars(TransactionType type) => type switch
         {
             TransactionType.VBTC_V2_BTC_REPORT or TransactionType.VBTC_V2_BTC_REORG or TransactionType.VBTC_V2_BTC_STALLED_REPORT => null,
-            TransactionType.VBTC_V2_VAULT_REKEY => Globals.MaxVbtcVaultTxSizeBytes,
-            TransactionType.VBTC_V2_PAYMENT_BOOKED => 64 * 1024,
+            TransactionType.VBTC_V2_VAULT_REKEY => MostRekeyChars,
+            TransactionType.VBTC_V2_PAYMENT_BOOKED => MostBookingChars,
             TransactionType.VBTC_V2_BURN_ATTESTATION => MostCharsOfABurnClaim + 512 * MostCharsPerSeatSignature,
             TransactionType.FINALITY_VOTES => Globals.FinalityTxMaxChars,
             TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL => 512,
             _ => null,
         };
 
+        /// <summary>
+        /// A vault re-key: its key ceremony's proof for FrostDkgAttestation.MaxParticipants (512), each with its attestation
+        /// (about 260 characters) and, for an S3C vault's move, its possession terms (about 230): 390,357 characters measured
+        /// with the writers at 512, and room above it. Blocks hold every attestation transaction to BtcAttestRules.MaxReportTxBytes
+        /// (512 KB); Globals.MaxVbtcVaultTxSizeBytes is a vault creation's and a vault transfer's, not a re-key's.
+        /// </summary>
+        public const int MostRekeyChars = 448 * 1024;
+        /// <summary>
+        /// A payment booking: the attestations of up to 512 holders of the vault's key (258 characters each measured; 344 of a
+        /// 512-holder key were 89,887 characters with a small request) and the booked request, a transaction of up to 30 KB
+        /// written inside the booking's text with its quotes escaped (about 36 KB): 168 KB, and room above it.
+        /// </summary>
+        public const int MostBookingChars = 192 * 1024;
         /// <summary>A finality vote in a votes transaction: its text (at most 512 characters), its signature and their field names.</summary>
         public const int MostCharsPerVote = 768;
         /// <summary>A burn attestation's claim, epoch and field names.</summary>

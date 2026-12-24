@@ -492,6 +492,9 @@ namespace VerifiedXCore.Services
                 // Evidence at admission: the cheap structural checks first (size, form, kind, window, the signer's bond, the
                 // offence's record), before the sender's account and signature, and long before the check's own signature and
                 // membership reads below. Node-local: a block is judged as before, by SlashingEvidence.Check.
+                // A Recover() larger than a wallet writes one is not taken into a mempool or a proposal (node-local).
+                if (blockHeight == null && !blockVerify && !blockDownloads && SameBlockDebitGuard.RecoverOverItsSize(txRequest) is { } recoverTooLarge)
+                    return (false, recoverTooLarge);
                 if (txRequest.TransactionType == TransactionType.VALIDATOR_EVIDENCE && blockHeight == null && !blockVerify && !blockDownloads
                     && SlashingEvidence.AdmissionRefusal(txRequest, (Globals.LastBlock?.Height ?? 0) + 1) is { Refusal: { } admissionRefusal } admissionVerdict)
                 {

@@ -601,13 +601,16 @@ namespace VerifiedXCore.Services
         /// (<paramref name="taken"/>'s <see cref="State.Leaving"/>, from RecoveryTokens.Leaving). Such a transaction and the
         /// Recover() do not share a block (<see cref="DropSameBlockOverspends"/>), so it waits for a later block.
         /// </summary>
-        internal static bool TouchesEntryARecoverLeaves(Transaction tx, State taken, long height)
+        internal static bool TouchesEntryARecoverLeaves(Transaction tx, State taken, long height, IEnumerable<(DebitKey Key, decimal Amount)>? debits = null, DebitKey? credit = null, bool creditRead = false)
         {
             if (taken.Leaving.Count == 0 || tx == null) return false;
-            if (GetDebits(tx, height).Any(d => taken.Leaving.Contains(Canonical(d.Key, taken.CanonicalUids))))
+            if ((debits ?? GetDebits(tx, height)).Any(d => taken.Leaving.Contains(Canonical(d.Key, taken.CanonicalUids))))
                 return true;
-            return TokenCredit(tx, height) is { } entry && taken.LeavesTheRow(entry);
+            return (creditRead ? credit : TokenCredit(tx, height)) is { } entry && taken.LeavesTheRow(entry);
         }
+
+        /// <summary>The token entry <paramref name="tx"/>'s apply credits (a transfer's payee's, a mint's owner's), as <see cref="TouchesEntryARecoverLeaves"/> reads it.</summary>
+        internal static DebitKey? TokenCreditOf(Transaction tx, long height) => TokenCredit(tx, height);
 
         /// <summary>
         /// The token entry a transaction's apply credits, read as the apply reads it (StateData.TokenTransfer and TokenMint): a
@@ -751,6 +754,32 @@ namespace VerifiedXCore.Services
                 return true;
             return RecoverSignatureTime(incoming) is { } incomingSigned && incomingSigned > waitingSigned.Value;
         }
+
+        /// <summary>
+        /// The most characters of Data a mempool and a proposal take for a Recover(): its fields as a wallet writes them
+        /// (Function, RecoveryAddress, RecoverySigScript of about 185 characters, SignatureTime: about 300 characters, the
+        /// largest of them measured 930 bytes as a whole transaction) with room to spare, <see cref="MostRecoverChars"/>, and the
+        /// token ids it names (RecoveryTokens, at most 100 of each list), each with its quotes and comma. Node-local: a block is
+        /// judged as before.
+        /// </summary>
+        internal static string? RecoverOverItsSize(Transaction tx)
+        {
+            if (string.IsNullOrEmpty(tx?.Data) || !IsReserveRecover(tx)) return null;
+            var named = 0;
+            try
+            {
+                if (JObject.Parse(tx.Data)[RecoveryTokens.Field] is JObject tokens)
+                    foreach (var list in new[] { "Take", "Leave" })
+                        if (tokens[list] is JArray ids)
+                            named += ids.Take(RecoveryTokens.MaxNames).Sum(id => Math.Min(RecoveryTokens.MaxIdLength, id.ToString().Length) + 4);
+            }
+            catch (Exception) { return null; } // one that does not read is refused by its own rules
+            var most = MostRecoverChars + named;
+            return tx.Data.Length > most ? $"A Recover() carries at most {most} characters of data." : null;
+        }
+
+        /// <summary>The characters of a Recover()'s Data besides the token ids it names (<see cref="RecoverOverItsSize"/>).</summary>
+        internal const int MostRecoverChars = 4_096;
 
         /// <summary>A Recover()'s SignatureTime, null when it has none it can be read as.</summary>
         internal static long? RecoverSignatureTime(Transaction tx)

@@ -865,6 +865,8 @@ namespace VerifiedXCore.Data
             var collection = DbContext.DB_Mempool.GetCollection<Transaction>(DbContext.RSRV_TRANSACTION_POOL);
 
             var memPoolTxList = collection.FindAll().ToList();
+            // What the producer read of each row's text, kept while the row waits: the rest are dropped.
+            CandidateFacts.KeepOnly(new HashSet<string>(memPoolTxList.Where(x => x.Hash != null).Select(x => x.Hash), StringComparer.Ordinal));
 
             // ===== DEDUPLICATION FIX =====
             // Remove duplicate TXs by hash from the mempool before processing.
@@ -984,19 +986,28 @@ namespace VerifiedXCore.Data
             void Recount() => budget.Holds(approvedMemPoolList, cut.LaneOf, cut.SizeOf);
 
             string lastDeadReason = "";
-            ProposalPrecheck.Verdict Precheck(Transaction tx)
+            // A candidate's precheck: what it reads of the row's Data comes from its CandidateFacts, read once from the text. Once
+            // its lane's share of prechecks that led to no full check is used (LaneBudget.PrecheckShareUsed), whether a candidate
+            // can still be valid is left to its full check: the lane goes on with full checks, never stops with time left.
+            ProposalPrecheck.Verdict Precheck(Transaction tx, bool judgeDeath)
             {
                 PrecheckingForTests?.Invoke(tx);
                 // One already in a block queued above the tip is left alone, as the loop leaves it.
                 if (queuedMempoolTxList.Exists(q => q.Hash == tx.Hash))
                     return ProposalPrecheck.Verdict.Waits;
-                var dead = precheck.DeadReason(tx);
-                if (dead != null)
+                var facts = CandidateFacts.Of(tx);
+                if (facts.DeadAtThisTip() is { } known)
                 {
+                    lastDeadReason = known; // found dead at this tip already, by an earlier proposal
+                    return ProposalPrecheck.Verdict.Dead;
+                }
+                if (judgeDeath && precheck.DeadReason(tx, facts) is { } dead)
+                {
+                    facts.Dead(dead);
                     lastDeadReason = dead; // logged as it is removed (RemoveDead)
                     return ProposalPrecheck.Verdict.Dead;
                 }
-                if (SameBlockDebitGuard.TouchesEntryARecoverLeaves(tx, leaving, proposedHeight))
+                if (SameBlockDebitGuard.TouchesEntryARecoverLeaves(tx, leaving, proposedHeight, facts.Debits, facts.TokenCredit, creditRead: true))
                     return ProposalPrecheck.Verdict.Waits; // a Recover() taken names the token entry it debits or credits
                 if (contractReads.Leaves(tx))
                 {
@@ -1004,7 +1015,7 @@ namespace VerifiedXCore.Data
                     return ProposalPrecheck.Verdict.Waits; // the block's contract read allowance is spent for it
                 }
                 // (Not one that replaces an approved transaction at its sender and nonce: the replacement is judged in full.)
-                if (LedgerIntegrityRules.CreatedContractUid(tx, proposedHeight) is { } uid)
+                if (facts.CreatedAt(tx, proposedHeight) is { } uid)
                 {
                     if (created.Contains(uid) && !approvedMemPoolList.Any(a => a.FromAddress == tx.FromAddress && a.Nonce == tx.Nonce))
                         return ProposalPrecheck.Verdict.Waits; // the block creates that contract already
@@ -1069,32 +1080,38 @@ namespace VerifiedXCore.Data
                 return dropped.Count > 0 || again.Count > 0;
             }
 
-            // Candidates the precheck finds dead, by lane: removed from the pool once the lanes are done, while their lane has time
-            // for it in the half of its time that is not for full checks (LaneBudget.MayRemove). Those it does not reach stay for
-            // a later proposal or the pool's upkeep: removing them never takes a full check's time.
-            var deadRows = MempoolSizeUtility.Lanes.Select(_ => new List<(Transaction Tx, string Reason)>()).ToArray();
+            // Candidates the precheck finds dead: removed from the pool once the lanes are done, within an allowance of their own
+            // that nothing else uses (MempoolSizeUtility.MinRemovalsPerBlock always, then up to MaxRemovalsPerBlock or
+            // RemovalMsPerBlock). Until then, and for anything a dead row's sender still has waiting, they count for nobody
+            // (DoubleSpendReplayCheck leaves them out). Those the allowance does not reach stay for a later proposal, their verdict
+            // kept with their facts while this tip stands.
+            var deadRows = new List<(Transaction Tx, string Reason)>();
+            var deadHashes = new HashSet<string>(StringComparer.Ordinal);
             void RemoveDead()
             {
-                foreach (var lane in MempoolSizeUtility.Lanes)
-                    foreach (var (tx, reason) in deadRows[(int)lane])
+                var removalStarted = ProposalMilliseconds();
+                for (var i = 0; i < deadRows.Count && i < MempoolSizeUtility.MaxRemovalsPerBlock; i++)
+                {
+                    if (i >= MempoolSizeUtility.MinRemovalsPerBlock && ProposalMilliseconds() - removalStarted >= MempoolSizeUtility.RemovalMsPerBlock)
+                        break;
+                    var (tx, reason) = deadRows[i];
+                    try
                     {
-                        if (!budget.MayRemove(lane))
-                            break;
-                        var started = ProposalMilliseconds();
-                        try
-                        {
-                            LogUtility.Log($"[ProcessTxPool] Removing {tx.Hash}: {reason}", "TransactionData.ProcessTxPool()");
-                            if (collection.DeleteManySafe(x => x.Hash == tx.Hash) > 0)
-                                MempoolEvictionUtility.NoteRemoved(tx); // off admission's byte total
-                            ReleasePrivateMempoolNullifiersForTx(tx.Hash); // its nullifier claims go with it
-                        }
-                        catch (Exception ex)
-                        {
-                            ErrorLogUtility.LogError($"Removing {tx.Hash} failed: {ex.Message}", "TransactionData.ProcessTxPool()");
-                        }
-                        budget.TookWithoutACheck(lane, ProposalMilliseconds() - started);
+                        LogUtility.Log($"[ProcessTxPool] Removing {tx.Hash}: {reason}", "TransactionData.ProcessTxPool()");
+                        if (collection.DeleteManySafe(x => x.Hash == tx.Hash) > 0)
+                            MempoolEvictionUtility.NoteRemoved(tx); // off admission's byte total
+                        ReleasePrivateMempoolNullifiersForTx(tx.Hash); // its nullifier claims go with it
                     }
+                    catch (Exception ex)
+                    {
+                        ErrorLogUtility.LogError($"Removing {tx.Hash} failed: {ex.Message}", "TransactionData.ProcessTxPool()");
+                    }
+                }
             }
+
+            // Candidates whose full check found them spending more than their balance beside their sender's other waiting
+            // transactions: they wait for a later proposal, and count for their sender as ones the block did not take.
+            var overspendWaits = new HashSet<string>(StringComparer.Ordinal);
 
             // From Globals.ContractBlockReadBudgetHeight the rest lane's candidates that may read contract code (the block's read
             // allowance, PoolContractReads) come after its others, the best paid first (BestPaidReadsFirst): whether one may read
@@ -1130,7 +1147,7 @@ namespace VerifiedXCore.Data
                             continue;
                     }
                     var size = cut.SizeOf(tx);
-                    if (!budget.HasRoom(lane, size, ownPart, beforeTheParts))
+                    if (!budget.HasRoom(lane, size, ownPart, beforeTheParts, MempoolSizeUtility.AheadOfRecovers(tx)))
                         continue;
                     // Keyed as the per-sender turns are (a private transaction has no sender of its own); the Bitcoin
                     // attestation's transactions share one sender name and are not counted.
@@ -1141,9 +1158,7 @@ namespace VerifiedXCore.Data
                     {
                         if (!mayRead.TryGetValue(tx, out var reads))
                         {
-                            var reading = ProposalMilliseconds();
-                            mayRead[tx] = reads = LedgerIntegrityRules.MayReadContractCode(tx, proposedHeight);
-                            budget.TookWithoutACheck(lane, ProposalMilliseconds() - reading);
+                            mayRead[tx] = reads = CandidateFacts.Of(tx).MayReadCode; // read once from its text
                             if (reads) readers.Add(tx);
                         }
                         if (reads)
@@ -1153,7 +1168,7 @@ namespace VerifiedXCore.Data
                     cut.Offered(tx);
                     budget.LookedAt(lane);
                     ProposalPrecheck.Verdict verdict;
-                    try { verdict = Precheck(tx); }
+                    try { verdict = Precheck(tx, judgeDeath: !budget.PrecheckShareUsed(lane, ownPart)); }
                     catch (Exception ex)
                     {
                         // A precheck that cannot judge a candidate leaves it to its full check; it never costs the proposal.
@@ -1163,13 +1178,17 @@ namespace VerifiedXCore.Data
                     switch (verdict)
                     {
                         case ProposalPrecheck.Verdict.Dead:
-                            deadRows[(int)lane].Add((tx, lastDeadReason)); // removed when the lanes are done (RemoveDead)
+                            deadRows.Add((tx, lastDeadReason)); // removed when the lanes are done (RemoveDead)
+                            deadHashes.Add(tx.Hash);
                             if (SameBlockDebitGuard.IsReserveRecover(tx) && tx.FromAddress != null)
                                 cut.Release(tx.FromAddress); // its reserve's other transactions are candidates again
                             break;
                         case ProposalPrecheck.Verdict.Held:
                             leftOutForClaims.Add(tx); // offered again if a claim is given back (Settle)
                             heldUnchecked.Add(tx.Hash); // not taken without its full check (TakeLeftOut)
+                            break;
+                        case ProposalPrecheck.Verdict.Waits:
+                            CandidateFacts.Of(tx).WaitedAt = CandidateFacts.TipNow(); // behind its lane's others from the next proposal
                             break;
                     }
                     if (verdict != ProposalPrecheck.Verdict.Check)
@@ -1194,7 +1213,9 @@ namespace VerifiedXCore.Data
                     else
                     {
                         if (PrivateTransactionTypes.IsPrivateTransaction(tx.TransactionType)) privateFailed++;
-                        if (sender != null && !collection.Exists(t => t.Hash == tx.Hash))
+                        if (sender != null && overspendWaits.Contains(tx.Hash))
+                            CountLeftOut(sender); // waits beside its sender's other transactions
+                        else if (sender != null && !collection.Exists(t => t.Hash == tx.Hash))
                         {
                             CountLeftOut(sender); // failed its check and left the pool
                             if (SameBlockDebitGuard.IsReserveRecover(tx))
@@ -1718,8 +1739,16 @@ namespace VerifiedXCore.Data
                                 {
                                     // NEW-07: the proposal applies the same-block debit guard itself (DropSameBlockOverspends,
                                     // which defers); here it would DELETE a valid transaction whose sibling overspends.
-                                    var dblspndChk = await DoubleSpendReplayCheck(tx, skipDebitGuard: true);
+                                    var dblspndChk = await DoubleSpendReplayCheck(tx, skipDebitGuard: true, except: deadHashes);
                                     var isCraftedIntoBlock = await HasTxBeenCraftedIntoBlock(tx);
+                                    // Spending more than the balance only beside its sender's other waiting transactions (not one a
+                                    // block already carries): it is not invalid, and waits for a later proposal.
+                                    if (dblspndChk && !isCraftedIntoBlock && !Globals.MemBlocks.ContainsKey(tx.Hash))
+                                    {
+                                        LogUtility.Log($"[ProcessTxPool] Skipping {tx.Hash} for this block: beside its sender's other waiting transactions it spends more than its balance", "TransactionData.ProcessTxPool()");
+                                        overspendWaits.Add(tx.Hash);
+                                        continue;
+                                    }
                                     using var reading = contractReads.Begin(tx); // settled at the end of this turn, by whether it was taken
                                     // One already in a block, or spent twice, is deleted below whatever its code says.
                                     (bool, string) txVerify = reading.ReadsCode && (dblspndChk || isCraftedIntoBlock) ? (false, "") : await TransactionValidatorService.VerifyTX(tx);
@@ -2172,7 +2201,7 @@ namespace VerifiedXCore.Data
         private static Func<Transaction, Transaction?> WholeRowOf(LiteDB.ILiteCollection<Transaction> pool) => row => pool.FindById(row.Id);
 
         /// <param name="beside">Plain transfers of the sender's that a peer is sent before it and that are not in this node's mempool yet: counted as waiting ones.</param>
-        public static async Task<bool> DoubleSpendReplayCheck(Transaction tx, bool skipDebitGuard = false, IEnumerable<Transaction>? beside = null)
+        public static async Task<bool> DoubleSpendReplayCheck(Transaction tx, bool skipDebitGuard = false, IEnumerable<Transaction>? beside = null, ISet<string>? except = null)
         {
             bool result = false;
             AccountStateTrei? stateTreiAcct = null;
@@ -2195,6 +2224,9 @@ namespace VerifiedXCore.Data
             // The sender's waiting rows without their Data: counted and summed here, and read whole below only where a check
             // reads a row's Data.
             var txs = WaitingRows(mempool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash);
+            // Rows the producer found dead in its pass, not yet removed, count for nobody.
+            if (except != null && except.Count > 0)
+                txs.RemoveAll(x => x.Hash != null && except.Contains(x.Hash));
             if (beside != null)
                 txs.AddRange(beside.Where(x => txs.All(waits => waits.Hash != x.Hash)).ToList()
                     .Select(x => new WaitingRow(x.Id, x.Hash, x.FromAddress, x.TransactionType, x.Amount, x.Fee, x.Nonce, x.Signature, x.TransactionRating)));

@@ -354,28 +354,12 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// With the block's contract read allowance in force, valid Recover()s whose Data carries contract code fill the priority
-        /// lane; past the first ones they do not fit the allowance and wait for a later block. Their room and their priority
-        /// places go to the owner's Recover() and a payment.
+        /// With the block's contract read allowance in force, a Recover() whose Data carries contract code is larger than a wallet
+        /// writes one (SameBlockDebitGuard.RecoverOverItsSize): no mempool takes it, so none takes the priority lane's room or the
+        /// allowance. The owner's Recover() and a payment are proposed.
         /// </summary>
-        [Theory]
-        [InlineData(2_000)]
-        [InlineData(10)] // they use none of the block's full checks
-        public async Task CandidatesLeftForTheReadAllowance_GiveTheirRoomAndPlaceToTheRest(int checks)
-        {
-            var priorChecks = MempoolSizeUtility.MaxCandidatesCheckedPerBlock;
-            MempoolSizeUtility.MaxCandidatesCheckedPerBlock = checks;
-            try
-            {
-                await HeldByTheReadAllowance();
-            }
-            finally
-            {
-                MempoolSizeUtility.MaxCandidatesCheckedPerBlock = priorChecks;
-            }
-        }
-
-        private async Task HeldByTheReadAllowance()
+        [Fact]
+        public async Task ARecoverCarryingContractCode_IsNotTaken_AndTheOwnersIsProposed()
         {
             Globals.StoredReadOncePerBlockHeight = Globals.StoredBodyReadCountHeight = Globals.StoredReadBudgetHeight = Globals.ContractTextReadCountHeight = 1;
             Globals.VbtcV1RetirementHeight = Globals.ContractReadLimitsHeight = Globals.ContractRunLimitsHeight = 1;
@@ -384,24 +368,11 @@ namespace VerifiedXCore.Tests
             Globals.ContractBlockReadBudgetHeight = 1;
             await Start();
             var minter = AKey();
-            var made = 0;
-            string Code() => Pack(NEW29_ContractCodeTests.Source(VbtcTestContracts.BuildContractData(Guid.NewGuid().ToString("N") + ":" + Now, minter.Address, null, description: "n" + made++)) + new string('\n', 1_000_000));
+            string Code() => Pack(NEW29_ContractCodeTests.Source(VbtcTestContracts.BuildContractData(Guid.NewGuid().ToString("N") + ":" + Now, minter.Address, null, description: "n")) + new string('\n', 1_000_000));
             var now = Now;
-            var held = new List<Transaction>();
-            var refused = 0;
-            while (true)
-            {
-                // The lane's bytes so far; the last Recover() is sized to leave about 350 of the 1 MB.
-                var left = MempoolSizeUtility.PriorityLaneBytes - TransactionData.GetPool().FindAll().Where(MempoolSizeUtility.InPriorityLane).Sum(MempoolSizeUtility.CandidateBytes) - 350;
-                if (left < 1_000) break;
-                var size = (int)Math.Min(29_900, left);
-                if (left - size is > 0 and < 5_000) size -= 5_000; // never leave a corner too small for one more
-                var tx = Recover(AReserve(0.1M), signedAt: now, timestamp: now - 3000 + held.Count, size: size, code: Code());
-                if (await PeerTakes(tx)) held.Add(tx); else if (++refused > 3) break;
-            }
-            Assert.True(held.Count >= 30);
-            // What the rest's rounding to 1.00 MB leaves over, filled by an older payment.
-            Assert.True(await PeerTakes(Pay(Funded(), 0, timestamp: now - 2900, size: 5_242)));
+            var heavy = Recover(AReserve(0.1M), signedAt: now, timestamp: now - 3000, size: 29_900, code: Code());
+            Assert.NotNull(SameBlockDebitGuard.RecoverOverItsSize(heavy));
+            Assert.False(await PeerTakes(heavy));
             var owners = Recover(AReserve());
             Assert.True(await PeerTakes(owners));
             var payment = Pay(Funded(), 0);
@@ -412,7 +383,6 @@ namespace VerifiedXCore.Tests
             var hashes = block.Transactions.Select(t => t.Hash).ToHashSet();
             Assert.Contains(owners.Hash, hashes);
             Assert.Contains(payment.Hash, hashes);
-            Assert.True(held.Count(t => !hashes.Contains(t.Hash)) > 0); // some waited for the allowance
         }
 
         // ── Lanes: what one lane's candidates fail or wait for costs no other lane ─────────────────────────────────────────
@@ -831,8 +801,9 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// 29 other reserves' Recover()s (five of them near the 30 KB cap) wait beside an owner's, and the other two lanes are
-        /// full to the corners: the priority lane's quarter of the block holds them all, the owner's among them.
+        /// 29 other reserves' Recover()s (five of them near the most a mempool takes of one) wait beside an owner's, and the other
+        /// two lanes are full to the corners: the priority lane's quarter of the block holds them all, the owner's among them. A
+        /// Recover() padded past that most is not taken at all.
         /// </summary>
         [Fact]
         public async Task ManyRecoversBesideFullLanes_AllFitThePriorityLane()
@@ -844,7 +815,8 @@ namespace VerifiedXCore.Tests
                 var token = TokenUid(1);
                 Token(token);
                 var now = Now;
-                var sizes = new[] { 29_800, 29_800, 29_800, 29_800, 9_000 }.Concat(Enumerable.Repeat(0, 24)).ToArray();
+                Assert.False(await PeerTakes(Recover(AReserve(), 0, timestamp: now - 3001, size: 29_800)));
+                var sizes = new[] { 4_500, 4_500, 4_500, 4_500, 3_000 }.Concat(Enumerable.Repeat(0, 24)).ToArray();
                 for (var i = 0; i < sizes.Length; i++) Assert.True(await PeerTakes(Recover(AReserve(), 0, timestamp: now - 3000 + i, size: sizes[i])));
                 foreach (var size in Enumerable.Repeat(29_000, 13).Concat(Enumerable.Repeat(0, 40))) Assert.True(await PeerTakes(Transfer(Holder(token), token, AKey().Address, now - 2000, size)));
                 foreach (var size in Enumerable.Repeat(29_000, 18).Concat(Enumerable.Repeat(0, 60))) Assert.True(await PeerTakes(Pay(Funded(), 0, now - 1000, size)));

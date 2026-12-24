@@ -246,12 +246,11 @@ namespace VerifiedXCore.Tests
                 holderTransfer.TransactionRating = TransactionRating.A;
                 var holderLock = LockFrom(_key, _pub, _holder, 50_000_000, nonce: 1, timestamp: now - 20); // 1.5 + 0.5: the ceiling
                 // The other sender's lock is its second transaction of the contract, as the holder's is: the rest lane takes a
-                // contract's rows a sender at a time, starting at the sender the previous block's hash chooses; the other's first
-                // is dated so that the holder's turn comes first.
-                var holderFirst = VerifiedXCore.Utilities.MempoolSizeUtility.StartOf(Globals.LastBlock?.Hash, Contract, 2) == 0;
+                // contract's rows a sender at a time, the first place to the sender this node saw first (the holder's rows are
+                // put in the pool first).
                 var otherTransfer = new Transaction
                 {
-                    Timestamp = holderFirst ? now - 25 : now - 35, FromAddress = other.Address, ToAddress = _holder, Amount = 0.0M, Fee = 0.00001M, Nonce = 0,
+                    Timestamp = now - 25, FromAddress = other.Address, ToAddress = _holder, Amount = 0.0M, Fee = 0.00001M, Nonce = 0,
                     TransactionType = TransactionType.VBTC_V2_TRANSFER,
                     Data = JsonConvert.SerializeObject(new { Function = "TransferVBTCV2()", ContractUID = Contract, FromAddress = other.Address, ToAddress = _holder, Amount = 0.1M }),
                 };
@@ -432,10 +431,9 @@ namespace VerifiedXCore.Tests
                 contract.SCStateTreiTokenizationTXes!.Add(new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = other, Amount = 5.0M });
                 SmartContractStateTrei.UpdateSmartContract(contract);
 
-                var holderFirst = VerifiedXCore.Utilities.MempoolSizeUtility.StartOf(Globals.LastBlock?.Hash, Contract, 2) == 0;
-                var holderLock = LockFrom(_key, _pub, _holder, 50_000_000, nonce: 0, timestamp: holderFirst ? now - 30 : now - 20);   // 1.5 + 0.5: the ceiling
+                var holderLock = LockFrom(_key, _pub, _holder, 50_000_000, nonce: 0, timestamp: now - 30);   // 1.5 + 0.5: the ceiling; seen first
                 var stranger = new PrivateKey("secp256k1");
-                var badlySigned = LockFrom(k, pub, other, 40_000_000, nonce: 0, timestamp: holderFirst ? now - 20 : now - 30);        // held for that room
+                var badlySigned = LockFrom(k, pub, other, 40_000_000, nonce: 0, timestamp: now - 20);        // held for that room
                 badlySigned.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(badlySigned.Hash, stranger,
                     "04" + Convert.ToHexString(stranger.publicKey().toString()).ToLowerInvariant());
                 var replacement = new Transaction

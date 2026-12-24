@@ -235,28 +235,31 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The rest lane takes its candidates a group at a time (the contract or token each calls) and, in a group, a sender at a
-        /// time: each group's first comes before any group's second. Where the turns start is read from the previous block's
-        /// hash, so that the same group does not come first in every block. A plain payment's Data names no contract: its group is its sender's.
+        /// time: each group's first comes before any group's second. The groups take their places alternately by when this node
+        /// first saw one of their rows and by the lowest SHA-256 of the previous block's hash and the group, so the group seen
+        /// first leads whatever the hash and the next changes from block to block. A plain payment's Data names no contract:
+        /// its group is its sender's.
         /// </summary>
         [Fact]
-        public void TheRestLane_TakesGroupsInTurns_StartingWhereThePreviousBlockSays()
+        public void TheRestLane_TakesGroupsInTurns_ByArrivalAndByAHashNobodyChooses()
         {
             var now = TimeUtil.GetTime();
             var height = Globals.LastBlock.Height + 1;
             var rows = new List<Transaction>();
-            foreach (var token in new[] { "aa:1", "bb:1", "cc:1" })
+            foreach (var token in new[] { "aa:1", "bb:1", "cc:1", "dd:1" })
                 for (var i = 0; i < 3; i++)
                     rows.Add(TokenCall(Funded(), token, "xSomeone", now - 100 + rows.Count)); // each group's rows one after another
 
-            var firstGroups = new HashSet<string>();
+            var secondGroups = new HashSet<string>();
             for (var seed = 0; seed < 20; seed++)
             {
                 var order = MempoolSizeUtility.TakeInTurns(rows, height, $"hash{seed}");
                 Assert.Equal(rows.Count, order.Count);
-                Assert.Equal(3, order.Take(3).Select(t => MempoolSizeUtility.GroupsOf(t, height).Single()).Distinct().Count()); // one of each group first
-                firstGroups.Add(MempoolSizeUtility.GroupsOf(order[0], height).Single());
+                Assert.Equal(4, order.Take(4).Select(t => MempoolSizeUtility.GroupsOf(t, height).Single()).Distinct().Count()); // one of each group first
+                Assert.Equal("aa:1", MempoolSizeUtility.GroupsOf(order[0], height).Single()); // the group seen first
+                secondGroups.Add(MempoolSizeUtility.GroupsOf(order[1], height).Single());
             }
-            Assert.True(firstGroups.Count > 1);
+            Assert.True(secondGroups.Count > 1);
 
             var payment = OtherSend(0);
             payment.Data = JsonConvert.SerializeObject(new { ContractUID = "aa:1" });
@@ -342,22 +345,33 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// The priority lane takes the Recover()s waiting a reserve at a time, starting at a reserve the previous block's hash
-        /// chooses: which comes first changes from block to block.
+        /// The priority lane gives the Recover()s waiting their places alternately by when this node first saw them, oldest first,
+        /// and by the lowest SHA-256 of the previous block's hash and the reserve: the first, third, fifth places go to the oldest
+        /// in turn whatever the hash, and Recover()s added later, once the hash is known, take none of those places from them.
+        /// The other half changes from block to block.
         /// </summary>
         [Fact]
-        public void TheRecoversWaiting_StartAtADifferentReserveEachBlock()
+        public void TheRecoversWaiting_TakePlacesByArrivalAndByAHashNobodyChooses()
         {
             var now = TimeUtil.GetTime();
-            var recovers = Enumerable.Range(0, 10).Select(i => { var tx = Recover(NewReserve(), 0, timestamp: now - 100 + i); tx.TransactionRating = TransactionRating.A; return tx; }).ToList();
-            var firsts = new HashSet<string>();
+            Transaction Rated(Transaction tx) { tx.TransactionRating = TransactionRating.A; return tx; }
+            var waiting = Enumerable.Range(0, 10).Select(i => Rated(Recover(NewReserve(), 0, timestamp: now - 100 + i))).ToList(); // in the order seen
+            var added = Enumerable.Range(0, 8).Select(i => Rated(Recover(NewReserve(), 0, timestamp: now + i))).ToList();
+            var secondPlaces = new HashSet<string>();
             for (var seed = 0; seed < 20; seed++)
-            {
-                var lane = new MempoolSizeUtility.BlockCut(recovers, $"hash{seed}").Order(MempoolSizeUtility.Lane.Priority);
-                Assert.Equal(recovers.Count, lane.Count);
-                firsts.Add(lane[0].Hash);
-            }
-            Assert.True(firsts.Count > 1);
+                foreach (var pool in new[] { waiting, waiting.Concat(added).ToList() })
+                {
+                    var lane = new MempoolSizeUtility.BlockCut(pool, $"hash{seed}").Order(MempoolSizeUtility.Lane.Priority).ToList();
+                    Assert.Equal(pool.Count, lane.Count);
+                    // Every other place, from the first, goes to the oldest not yet placed.
+                    for (var place = 0; place < lane.Count; place += 2)
+                    {
+                        var oldestLeft = pool.Where(x => lane.IndexOf(x) >= place).OrderBy(MempoolSizeUtility.ArrivalKey).First();
+                        Assert.Equal(oldestLeft.Hash, lane[place].Hash);
+                    }
+                    if (pool == waiting) secondPlaces.Add(lane[1].Hash);
+                }
+            Assert.True(secondPlaces.Count > 1);
         }
 
         /// <summary>

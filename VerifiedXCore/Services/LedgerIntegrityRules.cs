@@ -100,6 +100,13 @@ namespace VerifiedXCore.Services
         {
             if (tx?.Data == null) return null;
             if (height >= Globals.TypeDefinedFieldsHeight && !ContractFunctionTypes.Contains(tx.TransactionType)) return null;
+            return CreationNamedInText(tx);
+        }
+
+        /// <summary>The contract <paramref name="tx"/>'s Data names as created, read from its text whatever the height (<see cref="CreatedContractUid"/> applies the height).</summary>
+        internal static string? CreationNamedInText(Transaction tx)
+        {
+            if (tx?.Data == null) return null;
             try
             {
                 var (_, _, uid, function, _) = TransactionUtility.GetSCTXFunctionAndUID(tx);

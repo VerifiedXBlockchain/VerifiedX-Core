@@ -211,8 +211,13 @@ namespace VerifiedXCore.Utilities
             {
                 return null; // validation refuses Data it cannot read
             }
-            if (string.IsNullOrEmpty(hash)) return null;
-            var row = ReserveTransactions.GetTransactions(hash);
+            return string.IsNullOrEmpty(hash) ? null : CallBackDeadlineOf(hash);
+        }
+
+        /// <summary>When the reserve payment <paramref name="paymentHash"/> settles (<see cref="CallBackDeadline"/>), read from its row.</summary>
+        internal static long? CallBackDeadlineOf(string paymentHash)
+        {
+            var row = ReserveTransactions.GetTransactions(paymentHash);
             if (row == null) return null;
             // A payment no longer pending (settled, called back or recovered) can no longer be called back: its time has passed.
             return row.ReserveTransactionStatus == ReserveTransactionStatus.Pending ? row.ConfirmTimestamp : long.MinValue;
@@ -621,6 +626,7 @@ namespace VerifiedXCore.Utilities
         {
             if (string.IsNullOrEmpty(tx.Hash)) return;
             ArrivedAtUtc.TryRemove(tx.Hash, out _);
+            Data.CandidateFacts.Forget(tx.Hash);
             // Under the lock a recount holds: a recount between taking the size entry and taking the size off would leave the
             // row out of the new total, and the subtraction would then take it off a second time.
             lock (AdmissionStatsLock)
@@ -642,6 +648,7 @@ namespace VerifiedXCore.Utilities
             lock (AdmissionStatsLock) _cachedSizeBytes += SizeOf(tx);
             if (!string.IsNullOrEmpty(tx.Hash))
                 ArrivedAtUtc[tx.Hash] = DateTime.UtcNow;
+            Data.CandidateFacts.Note(tx); // what the producer reads of its text, read once
         }
 
         private static readonly object AdmissionStatsLock = new();
@@ -687,6 +694,7 @@ namespace VerifiedXCore.Utilities
                         SizeByHash.TryRemove(gone, out _);
                     foreach (var gone in ArrivedAtUtc.Keys.Where(h => !live.Contains(h)).ToList())
                         ArrivedAtUtc.TryRemove(gone, out _);
+                    Data.CandidateFacts.KeepOnly(live);
                     _cachedSizeBytes = rows.Sum(SizeOf);
                     _cachedSizeAtUtc = DateTime.UtcNow;
                 }
