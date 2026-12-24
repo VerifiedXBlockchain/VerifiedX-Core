@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Numerics;
@@ -131,6 +132,41 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public void InputsThatShareACode_AreToldApartByTheirBytes()
+        {
+            var comparer = (IEqualityComparer<byte[]>)Activator.CreateInstance(typeof(Ecdsa).GetNestedType("WholeInputs", BindingFlags.NonPublic)!, true)!;
+            var byCode = new Dictionary<int, int>();
+            for (var i = 0; ; i++) // a code has 32 bits: two of some 80,000 inputs share one
+            {
+                var inputs = Drawn(i);
+                if (byCode.TryAdd(comparer.GetHashCode(inputs), i)) continue;
+                var other = Drawn(byCode[comparer.GetHashCode(inputs)]);
+                Keep(other);
+                Assert.True(IsKept((byte[])other.Clone()));
+                Assert.False(IsKept(inputs));
+                return;
+            }
+        }
+
+        private static byte[] Drawn(int i)
+        {
+            var inputs = new byte[160];
+            SHA256.HashData(BitConverter.GetBytes(i)).CopyTo(inputs, 0);
+            return inputs;
+        }
+
+        [Fact]
+        public void WhatIsKeptForASignature_IsNotChangedByLaterChecks()
+        {
+            var inputsOf = typeof(Ecdsa).GetMethod("InputsOf", BindingFlags.NonPublic | BindingFlags.Static)!;
+            var key = _key.publicKey();
+            var signed = Enumerable.Range(0, 50).Select(i => (Hash: HashOf($"m{i}"), Signature: SignatureService.SignDeterministic($"m{i}", _key))).ToList();
+            var inputs = signed.Select(s => (byte[])((byte[])inputsOf.Invoke(null, new object[] { s.Hash, s.Signature.r, s.Signature.s, key.point })!).Clone()).ToList();
+            foreach (var (hash, signature) in signed) Assert.True(Ecdsa.verifyHash(hash, signature, key));
+            Assert.All(inputs, i => Assert.True(IsKept(i)));
+        }
+
+        [Fact]
         public void ARefusedSignature_IsNotKept()
         {
             var signature = SignatureService.SignDeterministic("m", _key);
@@ -237,6 +273,13 @@ namespace VerifiedXCore.Tests
             });
             Assert.Equal(0, wrong);
             Assert.InRange(Ecdsa.RightKeptForTests, 1, 2 * Ecdsa.RightKeptPerHalf);
+        }
+
+        [Fact]
+        public void NothingIsMadeWhenTheTypeStarts_SoItsStartCannotFail()
+        {
+            // A type whose start fails throws at every use until the process ends, and each signature would be refused.
+            Assert.Null(typeof(Ecdsa).TypeInitializer);
         }
 
         [Fact]

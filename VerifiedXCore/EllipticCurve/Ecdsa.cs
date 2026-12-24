@@ -111,8 +111,13 @@ namespace VerifiedXCore.EllipticCurve
         /// The calculation is the same each time, so the inputs it answered "right" for are kept, and found again when all 160
         /// bytes are equal. Only the calculation is saved: how the signature is spelled, whose key it is and every rule that
         /// depends on a height are judged each time, outside. A refusal is not kept; it is calculated each time.
+        /// In a class of its own: were it ever not made, only reading and adding would fail, and each check is calculated. As a
+        /// field of <see cref="Ecdsa"/> it would take the whole type with it. So no static field there has a starting value.
         /// </summary>
-        private static readonly TwoGenerationCache<byte[], bool> _right = new(RightKeptPerHalf, new WholeInputs());
+        private static class Kept
+        {
+            internal static readonly TwoGenerationCache<byte[], bool> Right = new(RightKeptPerHalf, new WholeInputs());
+        }
 
         /// <summary>
         /// Signatures kept in each of the two halves: more than a full pool (10,000) and the largest block (3,000) together, so
@@ -140,7 +145,7 @@ namespace VerifiedXCore.EllipticCurve
             try
             {
                 BeforeKeptForTests?.Invoke();
-                return _right.TryGet(inputs, out _);
+                return Kept.Right.TryGet(inputs, out _);
             }
             catch (Exception ex)
             {
@@ -154,7 +159,7 @@ namespace VerifiedXCore.EllipticCurve
             try
             {
                 BeforeKeptForTests?.Invoke();
-                _right.Set(inputs, true);
+                Kept.Right.Set(inputs, true);
             }
             catch (Exception ex)
             {
@@ -169,9 +174,9 @@ namespace VerifiedXCore.EllipticCurve
         /// <summary>1 once a failure of the signatures found right has been logged.</summary>
         internal static int KeptFailureLogged;
         /// <summary>Tests only: forgets every signature found right, as a node just started.</summary>
-        internal static void ForgetRightForTests() => _right.Clear();
+        internal static void ForgetRightForTests() => Kept.Right.Clear();
         /// <summary>Tests only: how many signatures the two halves hold; one that is in both counts twice.</summary>
-        internal static int RightKeptForTests => _right.ValuesForTests().Count;
+        internal static int RightKeptForTests => Kept.Right.ValuesForTests().Count;
 
         // ── The calculation ──────────────────────────────────────────────────────────────────────────────────
 
