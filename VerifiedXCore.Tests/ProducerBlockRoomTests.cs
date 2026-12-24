@@ -1000,5 +1000,41 @@ namespace VerifiedXCore.Tests
             }
             finally { RestoreLanes(); }
         }
+
+        /// <summary>
+        /// The largest Recover() an honest wallet writes: 100 distinct tokens to take and 100 to leave, each id at its longest
+        /// (128 characters), signed by the recovery key over both lists. The mempool takes it and the proposal carries it; the
+        /// same with an extra field is over the most a Recover() carries, and the mempool does not take it.
+        /// </summary>
+        [Fact]
+        public async Task TheLargestHonestRecover_IsTakenAndProposed_AndOneLargerIsNot()
+        {
+            await Start();
+            TokenEntryRules();
+            string Id(int i) => i.ToString("x4") + new string('a', RecoveryTokens.MaxIdLength - 4);
+            var named = new RecoveryTokens(Enumerable.Range(0, RecoveryTokens.MaxNames).Select(Id), Enumerable.Range(RecoveryTokens.MaxNames, RecoveryTokens.MaxNames).Select(Id));
+            Assert.Equal(2 * RecoveryTokens.MaxNames, named.Take.Concat(named.Leave).Distinct().Count());
+            Transaction Of(Reserve r, bool padded)
+            {
+                var now = Now;
+                var sig = SignatureService.CreateSignature(RecoveryTokens.SignedMessage(now, r.Recovery.Address, r.Address, named), r.Recovery.Priv, r.Recovery.Pub);
+                return Sign(new Transaction
+                {
+                    FromAddress = r.Address, ToAddress = "Reserve_Base", Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.RESERVE,
+                    Data = padded
+                        ? JsonConvert.SerializeObject(new { Function = "Recover()", RecoveryAddress = r.Recovery.Address, RecoverySigScript = sig, SignatureTime = now, Tokens = new { named.Take, named.Leave }, Pad = new string('p', 8_000) })
+                        : JsonConvert.SerializeObject(new { Function = "Recover()", RecoveryAddress = r.Recovery.Address, RecoverySigScript = sig, SignatureTime = now, Tokens = new { named.Take, named.Leave } }),
+                }, r.Vault);
+            }
+            var largest = Of(AReserve(), padded: false);
+            var larger = Of(AReserve(), padded: true);
+            Assert.True(largest.Data.Length > 25_000);
+            Assert.Null(SameBlockDebitGuard.RecoverOverItsSize(largest));
+            Assert.NotNull(SameBlockDebitGuard.RecoverOverItsSize(larger));
+
+            Assert.True(await PeerTakes(largest));
+            Assert.False(await PeerTakes(larger));
+            Assert.Contains(await TransactionData.ProcessTxPool(), t => t.Hash == largest.Hash);
+        }
     }
 }

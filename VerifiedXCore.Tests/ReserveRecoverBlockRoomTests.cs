@@ -268,18 +268,18 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A proposal's clock as on a slow machine: a precheck that judges whether a candidate can still be valid costs
-        /// <paramref name="precheckMs"/>, removing a candidate from the pool <paramref name="removalMs"/>, and a full check that
-        /// passes <paramref name="fullCheckMs"/>.
+        /// <paramref name="precheckMs"/>, removing a candidate from the pool <paramref name="removalMs"/>, and every full check,
+        /// whatever it finds, <paramref name="fullCheckMs"/>.
         /// </summary>
         private static IDisposable SlowRemovalsAndChecks(long precheckMs = 5, long fullCheckMs = 25, long removalMs = 25)
         {
-            var (priorClock, priorRemoved, priorRefusal, priorPrecheck) = (TransactionData.ProposalMilliseconds, MempoolEvictionUtility.NoteRemovedForTests, TransactionData.FullCheckRefusalForTests, TransactionData.PrecheckingForTests);
+            var (priorClock, priorRemoved, priorChecking, priorPrecheck) = (TransactionData.ProposalMilliseconds, MempoolEvictionUtility.NoteRemovedForTests, TransactionData.FullCheckingForTests, TransactionData.PrecheckingForTests);
             long clock = 0;
             TransactionData.ProposalMilliseconds = () => Interlocked.Read(ref clock);
             MempoolEvictionUtility.NoteRemovedForTests = () => Interlocked.Add(ref clock, removalMs);
-            TransactionData.FullCheckRefusalForTests = _ => { Interlocked.Add(ref clock, fullCheckMs); return null; };
+            TransactionData.FullCheckingForTests = _ => Interlocked.Add(ref clock, fullCheckMs);
             TransactionData.PrecheckingForTests = _ => Interlocked.Add(ref clock, precheckMs);
-            return new Restore(() => (TransactionData.ProposalMilliseconds, MempoolEvictionUtility.NoteRemovedForTests, TransactionData.FullCheckRefusalForTests, TransactionData.PrecheckingForTests) = (priorClock, priorRemoved, priorRefusal, priorPrecheck));
+            return new Restore(() => (TransactionData.ProposalMilliseconds, MempoolEvictionUtility.NoteRemovedForTests, TransactionData.FullCheckingForTests, TransactionData.PrecheckingForTests) = (priorClock, priorRemoved, priorChecking, priorPrecheck));
         }
 
         private static List<string> LaneOrder(MempoolSizeUtility.Lane lane) =>
@@ -363,30 +363,38 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The priority lane gives the Recover()s waiting their places alternately by when this node first saw them, oldest first,
-        /// and by the lowest SHA-256 of the previous block's hash and the reserve: the first, third, fifth places go to the oldest
-        /// in turn whatever the hash, and Recover()s added later, once the hash is known, take none of those places from them.
-        /// The other half changes from block to block.
+        /// and by the lowest SHA-256 of the previous block's hash and the reserve: the first, third, fifth places go to the first
+        /// seen in turn whatever the hash, and Recover()s added later, once the hash is known, take none of those places from them.
+        /// The other half changes from block to block. They are taken in the opposite order of their timestamps: when they came
+        /// counts, not what they say.
         /// </summary>
         [Fact]
         public void TheRecoversWaiting_TakePlacesByArrivalAndByAHashNobodyChooses()
         {
             var now = TimeUtil.GetTime();
             Transaction Rated(Transaction tx) { tx.TransactionRating = TransactionRating.A; return tx; }
-            var waiting = Enumerable.Range(0, 10).Select(i => Rated(Recover(NewReserve(), 0, timestamp: now - 100 + i))).ToList(); // in the order seen
-            var added = Enumerable.Range(0, 8).Select(i => Rated(Recover(NewReserve(), 0, timestamp: now + i))).ToList();
+            // Seen newest timestamp first.
+            var waiting = Enumerable.Range(0, 10).Select(i => Rated(Recover(NewReserve(), 0, timestamp: now - i))).ToList();
+            var added = Enumerable.Range(0, 8).Select(i => Rated(Recover(NewReserve(), 0, timestamp: now - 100 - i))).ToList();
+            var seen = waiting.Concat(added).Select(t => t.Hash).ToList();
+            foreach (var tx in waiting) Pooled(tx);
+            var waitingRows = TransactionData.GetPool().FindAll().ToList();
+            foreach (var tx in added) Pooled(tx);
+            var allRows = TransactionData.GetPool().FindAll().ToList();
+            Assert.True(waiting.Last().Timestamp < waiting.First().Timestamp);
             var secondPlaces = new HashSet<string>();
             for (var seed = 0; seed < 20; seed++)
-                foreach (var pool in new[] { waiting, waiting.Concat(added).ToList() })
+                foreach (var pool in new[] { waitingRows, allRows })
                 {
                     var lane = new MempoolSizeUtility.BlockCut(pool, $"hash{seed}").Order(MempoolSizeUtility.Lane.Priority).ToList();
                     Assert.Equal(pool.Count, lane.Count);
-                    // Every other place, from the first, goes to the oldest not yet placed.
+                    // Every other place, from the first, goes to the first seen of those not yet placed.
                     for (var place = 0; place < lane.Count; place += 2)
                     {
-                        var oldestLeft = pool.Where(x => lane.IndexOf(x) >= place).OrderBy(MempoolSizeUtility.ArrivalKey).First();
-                        Assert.Equal(oldestLeft.Hash, lane[place].Hash);
+                        var firstSeenLeft = pool.Where(x => lane.FindIndex(l => l.Hash == x.Hash) >= place).OrderBy(x => seen.IndexOf(x.Hash)).First();
+                        Assert.Equal(firstSeenLeft.Hash, lane[place].Hash);
                     }
-                    if (pool == waiting) secondPlaces.Add(lane[1].Hash);
+                    if (pool == waitingRows) secondPlaces.Add(lane[1].Hash);
                 }
             Assert.True(secondPlaces.Count > 1);
         }

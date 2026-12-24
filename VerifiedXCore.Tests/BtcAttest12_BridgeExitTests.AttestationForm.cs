@@ -308,24 +308,6 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// The largest Recover() an honest wallet writes, naming 100 tokens to take and 100 to leave, each id at its longest, is
-        /// within the most a mempool and a proposal take of one; the same with an extra field is not.
-        /// </summary>
-        [Fact]
-        public void TheLargestHonestRecover_IsWithinItsMostSize()
-        {
-            var reserve = NewKey();
-            string Id(int i) => (i.ToString("x") + new string('a', 128)).Substring(0, 128);
-            object Data(bool padded) => padded
-                ? new { Function = "Recover()", RecoveryAddress = reserve.Address, RecoverySigScript = Signed(reserve), SignatureTime = TimeUtil.GetTime(), Tokens = new { Take = Enumerable.Range(0, 100).Select(Id), Leave = Enumerable.Range(100, 100).Select(Id) }, Pad = new string('p', 8_000) }
-                : new { Function = "Recover()", RecoveryAddress = reserve.Address, RecoverySigScript = Signed(reserve), SignatureTime = TimeUtil.GetTime(), Tokens = new { Take = Enumerable.Range(0, 100).Select(Id), Leave = Enumerable.Range(100, 100).Select(Id) } };
-            VfxTx Recover(bool padded) => new() { FromAddress = "xRBX" + reserve.Address[1..], ToAddress = "Reserve_Base", TransactionType = TransactionType.RESERVE, Data = JsonConvert.SerializeObject(Data(padded)) };
-            Assert.True(Recover(false).Data.Length > 25_000);
-            Assert.Null(SameBlockDebitGuard.RecoverOverItsSize(Recover(false)));
-            Assert.NotNull(SameBlockDebitGuard.RecoverOverItsSize(Recover(true)));
-        }
-
-        /// <summary>
         /// A burn attestation may carry an entry of a slashed seat, whose signature a block never reads (BurnAttestations.Refusal):
         /// a mempool and a proposal hold that signature to its one spelling too, so it cannot carry any text.
         /// </summary>

@@ -60,14 +60,18 @@ namespace VerifiedXCore.Tests
                     Assert.True(await Admit(tx));
                     payments.Add(tx);
                 }
-                var taken = 0;
+                var votes = new List<Transaction>();
                 foreach (var seat in all.Take(32))
-                    if (await Admit(Tx(Finality.ToData(new[] { Vote(seat, 60, 61) })))) taken++;
-                Assert.True(taken > 0);
+                {
+                    var tx = Tx(Finality.ToData(new[] { Vote(seat, 60, 61) }));
+                    if (await Admit(tx)) votes.Add(tx);
+                }
+                Assert.Equal(32, votes.Count); // every seat's vote, as its writer gives it
 
                 var chosen = await TransactionData.ProcessTxPool();
 
                 Assert.All(payments, p => Assert.Contains(chosen, t => t.Hash == p.Hash));
+                Assert.All(votes, v => Assert.Contains(chosen, t => t.Hash == v.Hash));
             }
             finally { Globals.CanonicalSignatureHeight = priorSig; }
         }
