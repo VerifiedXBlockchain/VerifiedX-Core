@@ -120,9 +120,76 @@ namespace VerifiedXCore.Tests
                 }
             }
 
-            var (entries, bytes) = VBTCService.KeptVaultFactsForTests();
-            Assert.InRange(entries, 1, vaults.Count * 2); // one for each kind of read at most
-            Assert.True(bytes <= entries * VBTCService.VaultFactsBytes(Deposit, Holders), $"{bytes:N0} bytes kept for {entries} vaults");
+            // Each vault kept whole, with exactly its three holders: an admission read keeps one entry a vault, of an honest
+            // three-holder vault's weight, and its holders are then answered from it without the code being run.
+            var one = VBTCService.VaultFactsBytes(Deposit, Holders);
+            Assert.Equal((vaults.Count, vaults.Count * one), VBTCService.KeptVaultFactsForTests());
+            var runs = 0;
+            var prior = SmartContractMain.DecompileForTests;
+            SmartContractMain.DecompileForTests = _ => System.Threading.Interlocked.Increment(ref runs);
+            try
+            {
+                foreach (var uid in vaults) Assert.Equal(Holders, VBTCService.ResolveContractSnapshot(uid));
+            }
+            finally { SmartContractMain.DecompileForTests = prior; }
+            Assert.Equal(0, runs);
+        }
+
+        /// <summary>A refused bridge lock read as a block's check reads it: under the block's clock, at the block's height.</summary>
+        private async Task<bool> LockInABlock(string uid, long height)
+        {
+            var time = TimeUtil.GetTime();
+            using (ContractClock.ForBlock(time, height))
+                return (await TransactionValidatorService.VerifyTX(StrangersBridgeLock(uid), false, true, false, null, false, height, time)).Item1;
+        }
+
+        /// <summary>A refused bridge lock as admission reads it.</summary>
+        private async Task<bool> LockAtAdmission(string uid)
+        {
+            using (ElectrumCheckScope.Enter(ElectrumCheckMode.PeerAdmission))
+                return (await TransactionValidatorService.VerifyTX(StrangersBridgeLock(uid))).Item1;
+        }
+
+        /// <summary>
+        /// The same vaults read at admission (run limits on) and in a block's check below the run-limits height (off) are kept
+        /// under one key each: each vault twice, each entry whole, and the two together within one table's byte bound, at the
+        /// production bound and at a lowered one.
+        /// </summary>
+        [Fact]
+        public async Task AdmissionAndBlockReads_OfTheSameVaults_StayWithinOneByteBound()
+        {
+            var priorRunLimits = Globals.ContractRunLimitsHeight;
+            var priorBound = VBTCService.VaultFactsWeightPerGenerationForTests;
+            var height = Globals.LastBlock.Height + 1;
+            var one = VBTCService.VaultFactsBytes(Deposit, Holders);
+            try
+            {
+                Globals.ContractRunLimitsHeight = height + 1_000; // a block here reads without the run limits, admission with them
+                var vaults = Enumerable.Range(0, 5).Select(_ => StoreVault(Enumerable.Repeat(Holders, 2_000).SelectMany(h => h))).ToList();
+
+                foreach (var uid in vaults)
+                {
+                    Assert.False(await LockAtAdmission(uid));
+                    Assert.False(await LockInABlock(uid, height));
+                }
+                Assert.Equal((2 * vaults.Count, 2 * vaults.Count * one), VBTCService.KeptVaultFactsForTests());
+
+                VBTCService.ForgetVaultFactsForTests();
+                VBTCService.VaultFactsWeightPerGenerationForTests = 3 * one;
+                foreach (var uid in vaults)
+                {
+                    Assert.False(await LockAtAdmission(uid));
+                    Assert.True(VBTCService.KeptVaultFactsForTests().Bytes <= 2 * 3 * one);
+                    Assert.False(await LockInABlock(uid, height));
+                    Assert.True(VBTCService.KeptVaultFactsForTests().Bytes <= 2 * 3 * one);
+                }
+                Assert.InRange(VBTCService.KeptVaultFactsForTests().Entries, 4, 6); // the count alone would keep all 10
+            }
+            finally
+            {
+                VBTCService.VaultFactsWeightPerGenerationForTests = priorBound;
+                Globals.ContractRunLimitsHeight = priorRunLimits;
+            }
         }
 
         /// <summary>
