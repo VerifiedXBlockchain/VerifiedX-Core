@@ -189,9 +189,11 @@ namespace VerifiedXCore
             Globals.CoinsInValueOrderHeight = Globals.IsTestNet ? Globals.CoinsInValueOrderTestnetHeight : Globals.CoinsInValueOrderHeight;
             Globals.MarkedReportCountsOnHeight = Globals.IsTestNet ? Globals.MarkedReportCountsOnTestnetHeight : Globals.MarkedReportCountsOnHeight;
             Globals.SeatReturnsUnpacedHeight = Globals.IsTestNet ? Globals.SeatReturnsUnpacedTestnetHeight : Globals.SeatReturnsUnpacedHeight;
+            Globals.SeatRollCallHeight = Globals.IsTestNet ? Globals.SeatRollCallTestnetHeight : Globals.SeatRollCallHeight;
             Globals.RecoveryTokensNamedHeight = Globals.IsTestNet ? Globals.RecoveryTokensNamedTestnetHeight : Globals.RecoveryTokensNamedHeight;
             Globals.RecoveryOverflowStaysHeight = Globals.IsTestNet ? Globals.RecoveryOverflowStaysTestnetHeight : Globals.RecoveryOverflowStaysHeight;
             Globals.BtcEventProofHeight = Globals.IsTestNet ? Globals.BtcEventProofTestnetHeight : Globals.BtcEventProofHeight;
+            Globals.ContractSendsPerReadHeight = Globals.IsTestNet ? Globals.ContractSendsPerReadTestnetHeight : Globals.ContractSendsPerReadHeight;
             Globals.OutageRowsBoundHeight = Globals.IsTestNet ? Globals.OutageRowsBoundTestnetHeight : Globals.OutageRowsBoundHeight;
             Globals.CommitmentAccumulatorHeight = Globals.IsTestNet ? Globals.CommitmentAccumulatorTestnetHeight : Globals.CommitmentAccumulatorHeight;
             Globals.BaseListReferenceRuleHeight = Globals.IsTestNet ? Globals.BaseListReferenceRuleTestnetHeight : Globals.BaseListReferenceRuleHeight;
@@ -304,6 +306,11 @@ namespace VerifiedXCore
             Globals.DrawnCommitteeHeight = Math.Max(Globals.DrawnCommitteeHeight, Math.Max(Globals.SeatRolesHeight, Math.Max(Globals.MembershipChainHeight, Globals.VreeActivationHeight)));
             Globals.FinalityVoteHeight = Math.Max(Globals.FinalityVoteHeight, Math.Max(Globals.SeatRolesHeight, Math.Max(Globals.SlashableMessageV2Height, Globals.EvidenceRecordHeight)));
             Globals.FinalityEnforceHeight = Math.Max(Globals.FinalityEnforceHeight, Globals.FinalityVoteHeight);
+            // The seats' roll call replaces how a finality outage is judged, tells who is online by the finality votes heard, and
+            // brings suspended seats back at once; the attestation outage, which also reads what the committee carried, has
+            // ended by then: on any network.
+            Globals.SeatRollCallHeight = Math.Max(Globals.SeatRollCallHeight, Math.Max(Globals.FinalityEnforceHeight,
+                Math.Max(Globals.SeatReturnsUnpacedHeight, Globals.BtcEventProofHeight)));
             Globals.FinalitySlashBurnHeight = Math.Max(Globals.FinalitySlashBurnHeight, Math.Max(Globals.FinalityVoteHeight, Globals.SlashBurnHeight));
             Globals.FinalitySlashBurnHeight = Math.Max(Globals.FinalitySlashBurnHeight, Globals.SlashEjectionCapHeight);
             Globals.BaseBridgeV6Height = Math.Max(Globals.BaseBridgeV6Height, Globals.SeatRolesHeight);
@@ -795,9 +802,11 @@ namespace VerifiedXCore
             Globals.CoinsInValueOrderHeight = CustomTestNetReportV4RulesHeight;
             Globals.MarkedReportCountsOnHeight = CustomTestNetReportV4RulesHeight;
             Globals.SeatReturnsUnpacedHeight = CustomTestNetReportV4RulesHeight;
+            Globals.SeatRollCallHeight = CustomTestNetReportV4RulesHeight;
             Globals.RecoveryTokensNamedHeight = CustomTestNetReportV4RulesHeight;
             Globals.RecoveryOverflowStaysHeight = CustomTestNetReportV4RulesHeight;
             Globals.BtcEventProofHeight = CustomTestNetReportV4RulesHeight;
+            Globals.ContractSendsPerReadHeight = CustomTestNetReportV4RulesHeight;
             // END v2 marigold
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;
             Globals.SeatAgeBlocks = CustomTestNetSeatAgeBlocks;

@@ -1874,6 +1874,17 @@ namespace VerifiedXCore
         public static long SeatReturnsUnpacedHeight = long.MaxValue;
         public const long SeatReturnsUnpacedTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height what the block committee carried no longer decides on its own who is online (SeatRollCall). A seat is
+        /// suspended, for silence or for a finality outage, only when seats making up more than half of the reference signed that
+        /// they did not hear from it either, each in its own heartbeat before the change point; in a finality outage a seat is
+        /// judged by how regularly it voted lately, not by one vote since the last final checkpoint. A seat stays a candidate
+        /// for the committee at its last address on chain, and is among an epoch's producers, however long before it a block last
+        /// carried its heartbeat. A change point's roll calls are read from this height on, so at the first change points from it nobody is
+        /// suspended whom the seats did not have time to name. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long SeatRollCallHeight = long.MaxValue;
+        public const long SeatRollCallTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a reserve's Recover() may name the tokens to bring first and the entries of a full recovery address
         /// that go onto the reserve's row to make room for them, signed by the recovery key (Services.RecoveryTokens). No debit
         /// or credit of an entry it names shares its block (SameBlockDebitGuard). Unset (long.MaxValue) on mainnet and testnet.
@@ -1896,6 +1907,15 @@ namespace VerifiedXCore
         /// </summary>
         public static long BtcEventProofHeight = long.MaxValue;
         public const long BtcEventProofTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height what contract code sends with the language's send() is kept for that one read of the code and
+        /// dropped with it (VerifiedXCore.Trillium.TrilliumRepl): in a block from its own height, and outside one (admission,
+        /// the API, a key ceremony) from the next block's. Below it the texts went into one table for the whole process that
+        /// was never emptied, and a second send of a key it held threw, so the same code read differently on a node that had
+        /// read it before and on one just started. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long ContractSendsPerReadHeight = long.MaxValue;
+        public const long ContractSendsPerReadTestnetHeight = long.MaxValue;
         /// <summary>
         /// From this height a seat's attestation-outage record (Bitcoin.Attestation.BtcReportOutage) speaks only for the
         /// suspension it was written at. It goes when its seat leaves that suspension (out, or a request to leave served), as

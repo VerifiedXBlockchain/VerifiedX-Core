@@ -656,6 +656,10 @@ namespace VerifiedXCore.Services
                 .GroupBy(d => Canonical(d.Key, state.CanonicalUids));
             foreach (var debit in byKey)
             {
+                // The rule holds only on a vault the chain watches (PositionRefusal answers null for any other), so the
+                // balance, which for another contract's owner runs the contract's code for its deposit address, is not
+                // asked there: the answer is the same without it.
+                if (!Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(debit.Key.ContractUid)) continue;
                 var refusal = Bitcoin.Attestation.BtcVaultLedger.PositionRefusal(debit.Key.ContractUid, debit.Key.Holder, state.BalanceOf(debit.Key), debit.Sum(d => d.Amount), isTransfer, judgedAt);
                 if (refusal != null)
                     return $"{MinimumPositionPrefix}: {refusal}";

@@ -2143,7 +2143,8 @@ namespace VerifiedXCore.Data
         /// <summary>Reads a row passed to the debit guard without its Data whole, by its id (null when it is gone).</summary>
         private static Func<Transaction, Transaction?> WholeRowOf(LiteDB.ILiteCollection<Transaction> pool) => row => pool.FindById(row.Id);
 
-        public static async Task<bool> DoubleSpendReplayCheck(Transaction tx, bool skipDebitGuard = false)
+        /// <param name="beside">Plain transfers of the sender's that a peer is sent before it and that are not in this node's mempool yet: counted as waiting ones.</param>
+        public static async Task<bool> DoubleSpendReplayCheck(Transaction tx, bool skipDebitGuard = false, IEnumerable<Transaction>? beside = null)
         {
             bool result = false;
             AccountStateTrei? stateTreiAcct = null;
@@ -2166,6 +2167,9 @@ namespace VerifiedXCore.Data
             // The sender's waiting rows without their Data: counted and summed here, and read whole below only where a check
             // reads a row's Data.
             var txs = WaitingRows(mempool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash);
+            if (beside != null)
+                txs.AddRange(beside.Where(x => txs.All(waits => waits.Hash != x.Hash)).ToList()
+                    .Select(x => new WaitingRow(x.Id, x.Hash, x.FromAddress, x.TransactionType, x.Amount, x.Fee, x.Nonce, x.Signature, x.TransactionRating)));
 
             // A reserve's Recover() takes the place of its reserve's other waiting transactions when it enters the pool
             // (MempoolEvictionUtility.GiveWayToRecover): what they spend is not added to it. The debit guard below still

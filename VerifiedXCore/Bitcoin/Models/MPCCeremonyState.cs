@@ -96,6 +96,15 @@ namespace VerifiedXCore.Bitcoin.Models
         /// </summary>
         public string? ErrorMessage { get; set; }
 
+        /// <summary>The priority fee its owner chose, in VFX, when more than the usual one (DkgPriorityFee); null for the usual one.</summary>
+        public decimal? PriorityFee { get; set; }
+
+        /// <summary>
+        /// For a ceremony that failed because validators it needs had every place taken: the priority fee that would have won it places there
+        /// (FrostDkgRun.PriorityFeeThatWins). Nothing pays it unless the owner begins again with it.
+        /// </summary>
+        public decimal? PriorityFeeThatWins { get; set; }
+
         /// <summary>
         /// Current round of DKG ceremony (1, 2, or 3)
         /// </summary>
