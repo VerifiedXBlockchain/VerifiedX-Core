@@ -261,13 +261,18 @@ namespace VerifiedXCore.Bitcoin.Models
             }
 
         }
-        public static void DeleteSmartContract(string scUID)
+        public static void DeleteSmartContract(string scUID) => DeleteRecords(x => x.SmartContractUID == scUID);
+
+        /// <summary>The records under the store ids <paramref name="ids"/> (the start pass's removal of ids no contract can have).</summary>
+        public static void DeleteRecordsById(IEnumerable<long> ids) { foreach (var id in ids) DeleteRecords(x => x.Id == id); }
+
+        private static void DeleteRecords(System.Linq.Expressions.Expression<Func<TokenizedBitcoin, bool>> which)
         {
             try
             {
                 var scs = GetDb();
 
-                scs.DeleteManySafe(x => x.SmartContractUID == scUID);
+                scs.DeleteManySafe(which);
             }
             catch (Exception ex)
             {

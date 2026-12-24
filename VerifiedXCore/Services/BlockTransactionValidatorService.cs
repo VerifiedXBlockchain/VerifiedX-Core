@@ -365,7 +365,8 @@ namespace VerifiedXCore.Services
                                             }
                                         }
 
-                                        if (sc?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true && VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(scUID) is { } chainVault)
+                                        // Asked of the chain, not of the copy: a copy made from the transfer's code does not read the vault's feature.
+                                        if (VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(scUID) is { } chainVault)
                                         {
                                             // Ensure the local vBTC V2 record exists for the recipient (insert-only;
                                             // existing rows get owner-synced by StateData.TransferSmartContract).
@@ -1987,7 +1988,8 @@ namespace VerifiedXCore.Services
                                             }
                                         }
 
-                                        if (sc?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) == true && VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(scUID) is { } chainVault)
+                                        // Asked of the chain, not of the copy: a copy made from the transfer's code does not read the vault's feature.
+                                        if (VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(scUID) is { } chainVault)
                                         {
                                             // Ensure the local vBTC V2 record exists for the recipient (insert-only;
                                             // existing rows get owner-synced by StateData.TransferSmartContract).

@@ -1745,14 +1745,16 @@ namespace VerifiedXCore.Services
             // One copy read at a time, keeping only its id and the names of its features (all this pass looks at). A copy or V1 record
             // an earlier build saved under an id its code computed, longer than the chain can hold one under, goes; it is not kept
             // in the list.
-            var tooLong = new List<string>();
+            // Only their store ids and source paths are kept, not the ids themselves.
+            var tooLong = new List<(long Id, string? Source)>();
             var scList = SmartContractMain.SmartContractData.GetCopySummaries(sc =>
             {
-                if (!SmartContractMain.SmartContractData.IdTheChainCanHold(sc.SmartContractUID)) { tooLong.Add(sc.SmartContractUID); return false; }
-                return true;
+                if (SmartContractMain.SmartContractData.IdTheChainCanHold(sc.SmartContractUID)) return true;
+                tooLong.Add((sc.Id, SmartContractMain.SmartContractData.LocalSourcePath(sc.SmartContractUID)));
+                return false;
             });
-            foreach (var uid in tooLong) SmartContractMain.SmartContractData.DeleteSmartContract(uid);
-            var tooLongV1 = new List<string>();
+            foreach (var (id, source) in tooLong) SmartContractMain.SmartContractData.DeleteCopyById(id, source);
+            var tooLongV1 = new List<long>();
             List<TokenizedBitcoin>? vBTCList = null;
             if (TokenizedBitcoin.GetDb() is { } v1Records)
             {
@@ -1760,10 +1762,10 @@ namespace VerifiedXCore.Services
                 foreach (var r in v1Records.FindAll())
                 {
                     if (SmartContractMain.SmartContractData.IdTheChainCanHold(r.SmartContractUID)) vBTCList.Add(new TokenizedBitcoin { SmartContractUID = r.SmartContractUID });
-                    else tooLongV1.Add(r.SmartContractUID);
+                    else tooLongV1.Add(r.Id);
                 }
             }
-            foreach (var uid in tooLongV1) TokenizedBitcoin.DeleteSmartContract(uid);
+            TokenizedBitcoin.DeleteRecordsById(tooLongV1);
             if (tooLong.Count + tooLongV1.Count > 0)
                 SCLogUtility.Log($"Removed {tooLong.Count} copies and {tooLongV1.Count} V1 records kept under ids no contract on the chain can have.", "StartupService.UpdateSCOwnership()");
             if(scList != null)

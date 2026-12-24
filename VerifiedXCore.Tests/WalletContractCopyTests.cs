@@ -1427,7 +1427,8 @@ namespace VerifiedXCore.Tests
             var kept = NewUid();
             State(kept, Plain(kept));
             SmartContractMain.SmartContractData.SaveSmartContract(SmartContractMain.GenerateSmartContractInMemory(Plain(kept)), null);
-            for (var i = 0; i < 3; i++)
+            const int legacy = 8;
+            for (var i = 0; i < legacy; i++)
             {
                 var computedId = new string((char)('a' + i), 2_031_616);
                 var copy = SmartContractMain.GenerateSmartContractInMemory(Plain(NewUid()));
@@ -1435,14 +1436,71 @@ namespace VerifiedXCore.Tests
                 SmartContractMain.SmartContractData.GetSCs().Insert(copy); // as an earlier build kept it
                 TokenizedBitcoin.GetDb()!.Insert(new TokenizedBitcoin { SmartContractUID = computedId, RBXAddress = _owner, DepositAddress = "tb1qfixture", TokenName = "v1", TokenDescription = "v1" });
             }
-            Assert.Equal(4, SmartContractMain.SmartContractData.GetSCs().Count());
+            Assert.Equal(legacy + 1, SmartContractMain.SmartContractData.GetSCs().FindAll().Count()); // read once: the store's page cache is warm
+            Assert.Equal(legacy, TokenizedBitcoin.GetDb()!.FindAll().Count());
 
-            await StartupService.UpdateSCOwnership();
+            // The first pass, which removes them, holds them one at a time: all 16 ids would take 65 MB.
+            var (first, _) = await HeldWhile(async () => { await StartupService.UpdateSCOwnership(); return 0; });
+            _out.WriteLine($"the first pass held at most {first / 1e6:N0} MB");
+            Assert.True(first < 24_000_000, $"{first}");
 
             Assert.Equal(kept, Assert.Single(Copies()).SmartContractUID);
             Assert.Empty(TokenizedBitcoin.GetDb()!.FindAll());
             var (held, _) = await HeldWhile(async () => { await StartupService.UpdateSCOwnership(); return 0; });
             Assert.True(held < 4_000_000, $"{held}"); // the next start holds no such id
+        }
+
+        /// <summary>A token's copy that keeps no texts still shows the token, with its name, ticker and decimals, in the balances.</summary>
+        [Fact]
+        public async Task ATokensCopyWithoutTexts_StillShowsInTheBalances()
+        {
+            LocalOwner();
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = _owner, Balance = 1M, Nonce = 0 });
+            var uid = NewUid();
+            var body = VbtcTestContracts.TokenContractData(uid, Minter, 1_000, decimals: 3, tokenName: "Fixture Token");
+            State(uid, body);
+            var copy = SmartContractMain.GenerateSmartContractInMemory(body);
+            SmartContractMain.SmartContractData.SaveSmartContract(copy, null);
+            typeof(SmartContractMain.SmartContractData).GetMethod("KeepWithoutTexts", BindingFlags.NonPublic | BindingFlags.Static)!
+                .Invoke(null, new object[] { SmartContractMain.SmartContractData.GetSmartContract(uid)! });
+            Assert.True(KeepsNoTexts(Assert.Single(Copies())));
+
+            var answer = JObject.Parse(await new VerifiedXCore.Controllers.V2Controller().GetBalances());
+
+            var token = answer.SelectTokens("$..TokenAccounts[*]").Single(t => (string)t["SmartContractUID"]! == uid);
+            Assert.Equal("Fixture Token", (string)token["TokenName"]!);
+            Assert.Equal("FXT", (string)token["TokenTicker"]!);
+            Assert.Equal(3, (int)token["DecimalPlaces"]!);
+        }
+
+        /// <summary>Adding an NFT named with another spelling of its id keeps the copy under the chain's own spelling.</summary>
+        [Fact]
+        public async Task AddingAnNftByAnotherSpellingOfItsId_KeepsItUnderTheChainsId()
+        {
+            LocalOwner();
+            var uid = NewUid();
+            State(uid, Plain(uid));
+            if (SmartContractStateTrei.GetSmartContractState(uid.ToUpperInvariant()) == null) return; // the store tells spellings apart here: nothing to show
+
+            var answer = JObject.Parse(await new VerifiedXCore.Controllers.SCV1Controller().AddNFTDataFromNetwork(uid.ToUpperInvariant()));
+
+            Assert.True((bool)answer["Success"]!, answer.ToString());
+            Assert.Equal(uid, Assert.Single(Copies()).SmartContractUID);
+        }
+
+        /// <summary>A vault received by transfer gets its wallet record from the chain at once, though its copy (read from the transfer's code) lacks the vault's feature.</summary>
+        [Fact]
+        public async Task AVaultReceivedByTransfer_GetsItsRecordAtOnce()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            LocalOwner();
+            var uid = NewUid();
+            var vault = VbtcTestContracts.VaultContractData(uid, "xSender", "tb1qfixture");
+            State(uid, vault);
+
+            await Receive(Transfer(_owner, uid, vault));
+
+            Assert.Equal("tb1qfixture", VBTCContractV2.GetContract(uid)?.DepositAddress);
         }
 
         // ── The source file is named by the whole id ─────────────────────────────────────────────────────────────

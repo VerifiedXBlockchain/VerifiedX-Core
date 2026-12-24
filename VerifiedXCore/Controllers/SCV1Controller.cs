@@ -1250,7 +1250,8 @@ namespace VerifiedXCore.Controllers
             if (sc == null)
             {
                 // On a task of its own: the read runs before the save's first wait, and the wait below must start at once.
-                var create = Task.Run(() => SmartContractMain.SmartContractData.CreateReadCopyAsync(scState.ContractData, scUID));
+                var chainUid = scState.SmartContractUID; // the chain's spelling, not the caller's
+                var create = Task.Run(() => SmartContractMain.SmartContractData.CreateReadCopyAsync(scState.ContractData, chainUid));
                 if (await Task.WhenAny(create, Task.Delay(TimeSpan.FromSeconds(Globals.NFTTimeout))) != create)
                 {
                     SCLogUtility.Log("Failed to decompile smart contract for transfer in time.", "SCV1Controller.AddNFTDataFromNetwork()");
@@ -1260,7 +1261,7 @@ namespace VerifiedXCore.Controllers
                 // The answer says what was saved: a body that does not read, or whose copy would be past its size, leaves none.
                 if (!await create)
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"NFT was not created. Its contract could not be read." });
-                if (SmartContractMain.SmartContractData.GetSmartContract(scUID)?.TextsOnChain == true)
+                if (SmartContractMain.SmartContractData.GetSmartContract(chainUid)?.TextsOnChain == true)
                     return JsonConvert.SerializeObject(new { Success = true, Message = $"NFT Created. Its texts are longer than a wallet copy keeps: they are read from the chain." });
 
                 return JsonConvert.SerializeObject(new { Success = true, Message = $"NFT Created." });

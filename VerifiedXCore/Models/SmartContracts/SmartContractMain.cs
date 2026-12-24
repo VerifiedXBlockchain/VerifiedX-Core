@@ -251,9 +251,9 @@ namespace VerifiedXCore.Models.SmartContracts
                 CutVaultCopyTexts(copy);
                 copy.TextsOnChain = true;
                 try { stored = StoredLength(copy); } catch { }
-                if (stored > limit)
-                    SCLogUtility.Log($"The wallet's copy of vault {chainUid} takes {stored} bytes with its texts cut, past the {limit} of its code.", "SmartContractMain.FitReadCopy()");
-                return null;
+                // Past it even cut (a proof or validator list the chain bounds only from Globals.ContractTextBoundHeight): its copy
+                // keeps no texts either, and its routes read the vault from the chain (its record is the chain's in any case).
+                return stored <= limit ? null : $"it takes {stored} bytes with its texts cut, more than the {limit} a copy of this vault's code may take";
             }
 
             private static string? Cut(string? text) => text != null && text.Length > VaultCopyTextChars ? text[..VaultCopyTextChars] : text;
@@ -322,6 +322,16 @@ namespace VerifiedXCore.Models.SmartContracts
                     FileSize = read.SmartContractAsset.FileSize,
                 },
                 TextsOnChain = true,
+                // A token's name, ticker and decimals, cut, which the balances route shows for it.
+                Features = read.Features?.Where(f => f?.FeatureName == FeatureName.Token && f.FeatureFeatures is TokenFeature).Select(f => new SmartContractFeatures
+                {
+                    FeatureName = FeatureName.Token,
+                    FeatureFeatures = new TokenFeature
+                    {
+                        TokenName = Short(((TokenFeature)f.FeatureFeatures).TokenName), TokenTicker = Short(((TokenFeature)f.FeatureFeatures).TokenTicker),
+                        TokenDecimalPlaces = ((TokenFeature)f.FeatureFeatures).TokenDecimalPlaces,
+                    },
+                }).ToList() is { Count: > 0 } token ? token : null,
             };
 
             /// <summary>
@@ -356,16 +366,20 @@ namespace VerifiedXCore.Models.SmartContracts
                 var target = ReceivedCopiesBudgetBytes * 9 / 10 - bytes;
                 var stubs = new List<SmartContractMain>();
                 long freed = 0;
+                long planned = 0;
+                var counts = new Dictionary<long, long>();
                 foreach (var sc in GetSCs().FindAll()) // the oldest first
                 {
-                    if (total - freed <= target) break;
+                    if (total - planned <= target) break;
                     if (sc.ReceivedTextBytes is not > 0 || sc.TextsOnChain || sc.Id == exceptId) continue;
                     stubs.Add(Stub(sc, sc.SmartContractUID));
-                    freed += sc.ReceivedTextBytes.Value;
+                    counts[sc.Id] = sc.ReceivedTextBytes.Value;
+                    planned += sc.ReceivedTextBytes.Value;
                 }
                 foreach (var stub in stubs)
                 {
-                    UpdateSmartContract(stub);
+                    if (!UpdateSmartContract(stub)) continue; // not written: it still takes what it took
+                    freed += counts[stub.Id];
                     VerifiedXCore.Bitcoin.Models.TokenizedBitcoin.DeleteSmartContract(stub.SmartContractUID); // its V1 record held the same texts
                     if (LocalSourcePath(stub.SmartContractUID) is { } source && File.Exists(source)) File.Delete(source);
                 }
@@ -460,7 +474,7 @@ namespace VerifiedXCore.Models.SmartContracts
             /// A copy counted against the budget of copies sent here is measured again (a catch-up or an evolve gives it the chain's
             /// states, which can take more than it did), and room is made for what it grew by.
             /// </remarks>
-            public static void UpdateSmartContract(SmartContractMain scMain)
+            public static bool UpdateSmartContract(SmartContractMain scMain)
             {
                 var scs = GetSCs();
 
@@ -480,20 +494,26 @@ namespace VerifiedXCore.Models.SmartContracts
                             scMain = Stub(scMain, scMain.SmartContractUID);
                         }
                     }
-                    scs.UpdateSafe(scMain);
+                    var written = scs.UpdateSafe(scMain);
                     ForgetReceivedTotal();
+                    return written;
                 }
             }
 
-            public static void DeleteSmartContract(string scUID)
+            public static void DeleteSmartContract(string scUID) => DeleteCopies(x => x.SmartContractUID == scUID, LocalSourcePath(scUID));
+
+            /// <summary>The copies under the store id <paramref name="id"/>, and the source at <paramref name="source"/> (the start pass's removal of ids no contract can have).</summary>
+            internal static void DeleteCopyById(long id, string? source) => DeleteCopies(x => x.Id == id, source);
+
+            private static void DeleteCopies(System.Linq.Expressions.Expression<Func<SmartContractMain, bool>> which, string? source)
             {
                 try
                 {
                     var scs = GetSCs();
 
-                    scs.DeleteManySafe(x => x.SmartContractUID == scUID);
+                    scs.DeleteManySafe(which);
                     // Its source goes with it: a contract sent back and forth would otherwise leave one for each time it came.
-                    if (LocalSourcePath(scUID) is { } source && File.Exists(source)) File.Delete(source);
+                    if (source != null && File.Exists(source)) File.Delete(source);
                     ForgetReceivedTotal();
                 }
                 catch(Exception ex)

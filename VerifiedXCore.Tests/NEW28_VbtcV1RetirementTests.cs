@@ -201,6 +201,41 @@ namespace VerifiedXCore.Tests
             Assert.NotEqual(LedgerIntegrityRules.VbtcV1RetiredMessage, inBlock.Item2);   // other rules may still apply
         }
 
+        /// <summary>
+        /// Below the retirement height a V1 coin transfer is judged from the chain's contract alone: the same verdict whether this
+        /// node's wallet holds no copy of the contract, a whole copy, or one that keeps no texts.
+        /// </summary>
+        [Theory]
+        [InlineData("TransferCoin")]
+        [InlineData("TransferCoinMulti")]
+        public async Task BelowTheRetirementHeight_ACoinTransfersVerdict_DoesNotDependOnTheWalletsCopy(string kind)
+        {
+            const string signatureInput = "an input signed by its holder";
+            var tx = kind == "TransferCoin" ? V1Action(kind, TransactionType.TKNZ_TX)
+                : Tx(new { Function = "TransferCoinMulti()", Inputs = new[] { new { SCUID = V1, FromAddress = _owner.Address, Amount = 0.5M,
+                    Signature = VerifiedXCore.Services.SignatureService.CreateSignature(signatureInput + _other.Address + _owner.Address, _owner.Key, _owner.Pub) } },
+                    Amount = 0.5M, SignatureInput = signatureInput }, TransactionType.TKNZ_TX);
+            async Task<string> Verdict()
+            {
+                var (ok, why) = await TransactionValidatorService.VerifyTX(tx, false, true, false, null, false, _gate - 1);
+                return $"{ok} {why}";
+            }
+
+            var absent = await Verdict();
+            var whole = SmartContractMain.GenerateSmartContractInMemory(V1Body(V1));
+            SmartContractMain.SmartContractData.SaveSmartContract(whole, null);
+            var withWholeCopy = await Verdict();
+            SmartContractMain.SmartContractData.DeleteSmartContract(V1);
+            var reduced = new SmartContractMain { SmartContractUID = V1, Name = "vBTC Token", MinterAddress = _owner.Address, IsPublished = true };
+            typeof(SmartContractMain).GetProperty("TextsOnChain")?.SetValue(reduced, true);
+            SmartContractMain.SmartContractData.SaveSmartContract(reduced, null); // a copy without texts or features
+            var withReducedCopy = await Verdict();
+
+            Assert.DoesNotContain("has no features", absent);
+            Assert.Equal(absent, withWholeCopy);
+            Assert.Equal(absent, withReducedCopy);
+        }
+
         [Fact]
         public async Task AtTheRetirementHeight_ANewV1ContractIsRefused()
         {
