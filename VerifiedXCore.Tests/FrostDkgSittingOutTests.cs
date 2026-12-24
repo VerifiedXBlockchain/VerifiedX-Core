@@ -420,6 +420,40 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The ceremony lacks one that asks for the fee, and others that have no room for a reason no fee answers. Those are asked again
+        /// before the fee is paid, also with an owner's few attempts: it was paid for nothing where they refuse once more.
+        /// </summary>
+        [Theory]
+        [InlineData(5)]
+        [InlineData(10)]
+        [InlineData(20)]
+        [InlineData(40)]
+        [InlineData(162)]
+        [InlineData(350)]
+        [InlineData(512)]
+        public async Task TheFeeWaitsForOthersWithoutRoom_ThatAreNeededToo(int n)
+        {
+            foreach (var signed in new[] { null, Delegated(FrostMPCService.MaxPreSignedDkgAttempts) })
+                foreach (var asking in new[] { 1, new Network(n).Spare + 1 })
+                {
+                    Network Asking(int noRoomTimes)
+                    {
+                        var network = new Network(n);
+                        foreach (var a in network.Names(0, asking)) network.FullFrom[a] = 1;
+                        foreach (var a in network.Names(asking, network.Spare + 1)) network.Acting[a] = new Queue<Does>(Enumerable.Repeat(Does.HasNoRoom, noRoomTimes));
+                        ForgetFailures();
+                        return network;
+                    }
+                    Assert.Null((await Asking(100).Create(mayPay: false, signed: signed)).Result);
+
+                    var forAMoment = Asking(1);
+                    foreach (var a in forAMoment.Acting.Keys.ToList()) { forAMoment.Acting.Remove(a); forAMoment.HasNoRoomAt[a] = 1; }
+                    var run = await forAMoment.Create(signed: signed);
+                    Assert.True(run.Result != null && forAMoment.Paid <= 1 && run.Attempts <= 4, $"n={n} asking={asking}: {run.Error} after {run.Attempts}, paid {forAMoment.Paid}");
+                }
+        }
+
+        /// <summary>
         /// One validator that asks for the fee, or that has no room, is not paid for while the floor holds without it; and where the fee
         /// cannot be paid, those that asked are asked once more, and the creation goes on if a place came free.
         /// </summary>

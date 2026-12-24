@@ -539,7 +539,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     var asking = back.Count(sits => sits.Value.Why == DkgSitsOut.AskedForFee);
                     var paid = false;
-                    if (asking > 0 && !feeAsked)
+                    // Where some that had no room are needed too, the fee waits for them: refused by those again, it would be paid for
+                    // nothing. Not where no attempt can be spared to ask them first.
+                    var othersFirst = back.Any(sits => sits.Value.Why == DkgSitsOut.NoRoom) && attempt + 1 < attempts && !NoneToSpare();
+                    if (asking > 0 && !feeAsked && !othersFirst)
                     {
                         // Validators whose places were full and that asked for the priority fee: it is sent once, only here, where the
                         // ceremony cannot do without them (a validator's word that its places are full is not checked) and has an
