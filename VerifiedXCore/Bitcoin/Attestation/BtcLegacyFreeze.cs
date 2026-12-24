@@ -80,9 +80,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// Reads the code of every vault made between the two heights that this node has not read yet, from its start and until the second
-        /// height is reached: a vault's code can take half a second, and a block that names many whose code no node had read would hold up
-        /// every node at once, at the height or after a start. The answers are those a block at the height gives; one that is not here yet is
-        /// read when it is asked for. Ends at once on a network with no height in between.
+        /// height is reached and a pass from then on missed none: a vault's code can take half a second, and a block that names many whose
+        /// code no node had read would hold up every node at once, at the height or after a start. The answers are those a block at the
+        /// height gives; one that is not here yet is read when it is asked for. Ends at once on a network with no height in between.
         /// </summary>
         public static async Task KeepReadAheadAsync()
         {
@@ -90,17 +90,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 var last = (Globals.LastBlock?.Height ?? 0) >= Globals.ContractTextReadCountHeight; // then no more are made, and those that were are in state
                 // The list, and each vault's code, is one unit of background work, so a close of the stores waits for one of them at most. A
-                // fault of this node is no answer, and nothing is kept of it: the next pass reads again, or whoever asks.
+                // fault of this node is no answer, and nothing is kept of it: the next pass reads again, or whoever asks. A pass that missed
+                // one, for a fault or for a close under way, is not the last.
+                var missed = false;
                 void Unit(Action read)
                 {
-                    try { VerifiedXCore.Data.DbBackgroundWork.Run(read); }
-                    catch (Exception ex) { ErrorLogUtility.LogError($"A vault's code could not be read ahead: {ex.Message}", "BtcLegacyFreeze.KeepReadAheadAsync()"); }
+                    try { if (!VerifiedXCore.Data.DbBackgroundWork.Run(read)) missed = true; }
+                    catch (Exception ex) { missed = true; ErrorLogUtility.LogError($"A vault's code could not be read ahead: {ex.Message}", "BtcLegacyFreeze.KeepReadAheadAsync()"); }
                 }
                 var vaults = new List<string>();
                 Unit(() => vaults = BtcAttestStore.VaultsWithAKeyMadeBetween(Globals.StoredReadBudgetHeight, Globals.ContractTextReadCountHeight));
                 foreach (var vault in vaults)
                     Unit(() => IsFrozenForItsCode(vault, Globals.ContractTextReadCountHeight));
-                if (last) return;
+                if (last && !missed) return;
                 await Task.Delay(ReadAheadEveryMs);
             }
         }

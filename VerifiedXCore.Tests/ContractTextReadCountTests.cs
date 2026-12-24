@@ -1063,6 +1063,50 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// From the second height on the read ahead ends once a pass has read every vault. One it could not read, for a fault of the node or
+        /// because the stores were being closed, is read at the next pass, not left to the first block that asks.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task WhatTheReadAheadMissedPastTheHeight_IsReadAtTheNextPass(bool closing)
+        {
+            await Start();
+            Globals.BitcoinAttestationHeight = 1;
+            var (holder, every) = (Casters[0], BtcLegacyFreeze.ReadAheadEveryMs);
+            (Globals.StoredReadBudgetHeight, Globals.ContractTextReadCountHeight) = (Tip - 1, Tip);                       // the second height is reached
+            var (first, second) = (Watched(holder, madeAt: Tip - 1), Watched(holder, madeAt: Tip - 1));
+            var (failing, code, faults, reads) = (!closing, SmartContractStateTrei.GetSmartContractState(first)!.ContractData, 0, 0);
+            SmartContractMain.DecompileForTests = body =>
+            {
+                if (Volatile.Read(ref failing) && body == code) { Interlocked.Increment(ref faults); throw new System.IO.IOException("the disk"); }
+                Interlocked.Increment(ref reads);
+            };
+            BtcLegacyFreeze.ReadAheadEveryMs = 20;
+            bool Unread(string vault) => BtcLegacyFreeze.HasCodeToRead(vault, Tip);
+            Task ahead;
+            try
+            {
+                using (closing ? DbBackgroundWork.BeginClose() : default(IDisposable))
+                {
+                    ahead = Task.Run(BtcLegacyFreeze.KeepReadAheadAsync);
+                    for (var i = 0; i < 1_000 && Volatile.Read(ref faults) < 3 && !ahead.IsCompleted && !(closing && i > 20); i++) await Task.Delay(10);
+                    Assert.False(ahead.IsCompleted);
+                    Assert.Equal((true, closing), (Unread(first), Unread(second)));                                    // the other one was not held up by the fault
+                }
+                Volatile.Write(ref failing, false);
+                await ahead.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.Equal((false, false, 2), (Unread(first), Unread(second), Volatile.Read(ref reads)));
+            }
+            finally
+            {
+                SmartContractMain.DecompileForTests = null;
+                BtcLegacyFreeze.ReadAheadEveryMs = every;
+                Globals.StoredReadBudgetHeight = Globals.ContractTextReadCountHeight;                                  // ends one still going
+            }
+        }
+
         /// <summary>A royalty contract with 25 dated states and 25 more assets, and a token when <paramref name="token"/>: the largest the node's own code writes.</summary>
         internal static string Largest(string uid, string minter, bool token, int properties, int each, int description)
         {
