@@ -14,7 +14,7 @@ namespace VerifiedXCore.Tests
     /// <summary>
     /// From WithdrawalMatchBudgetHeight matching waiting requests to kept payments counts for the block's budget: on a vault the
     /// holder of its key made short, where each request is matched to the payments one by one, a block matches no more than its
-    /// budget allows and the rest wait, held back, and cannot be cancelled before they are tried. Below the height, as before;
+    /// budget allows and the rest wait, held back; a held one's cancel is taken and closes it at its vault's turn. Below the height, as before;
     /// and at devnet's heights for the shortfall share and the payout bound, the same results as matching one by one.
     /// </summary>
     public partial class VaultReadsOncePerPassTests
@@ -190,17 +190,23 @@ namespace VerifiedXCore.Tests
                     var mostPerBlock = (budget / (payments + BtcWithdrawals.PinMatchCharge) + 2) * payments;
                     Assert.All(shape.LookedPerBlock, looked => Assert.True(looked <= mostPerBlock, $"{looked} payments looked at in a block, at most {mostPerBlock}"));
                     Assert.True(held > 0, "no request was held back");
-                    // A request held back before it was matched is not cancelled before it is tried.
+                    // A request held back before it was matched can be cancelled: its cancel is taken, and closes it at its vault's turn.
                     var heldOne = shape.Requests.First(r => Row(r, shape.Vault).WaitingReason == BtcWithdrawals.PinBudgetWaitingReason);
-                    var (ok, why) = await Verify(Cancel(Signers[0], shape.Vault, heldOne.Hash), Tip + 1);
-                    Assert.False(ok);
-                    Assert.Contains("held back", why);
-                    // And the wallet's views say so: not cancellable now, held back.
-                    Assert.False(BtcVaultView.CanCancel(shape.Vault, heldOne.Hash));
+                    var cancel = Cancel(Signers[0], shape.Vault, heldOne.Hash);
+                    var (ok, why) = await Verify(cancel, Tip + 1);
+                    Assert.True(ok, why);
+                    // And the wallet's views say so: cancellable, held back; then, its cancel taken, not cancellable again.
+                    Assert.True(BtcVaultView.CanCancel(shape.Vault, heldOne.Hash));
                     var view = Newtonsoft.Json.Linq.JObject.FromObject(BtcVaultView.Withdrawal(shape.Vault, heldOne.Hash)!);
-                    Assert.False((bool)view["CanCancel"]!);
+                    Assert.True((bool)view["CanCancel"]!);
                     Assert.True((bool)view["HeldBack"]!);
                     Assert.Contains("held it back", view.ToString());
+                    BtcWithdrawals.ApplyCancel(cancel, Tip + 1);
+                    Assert.False(BtcVaultView.CanCancel(shape.Vault, heldOne.Hash));
+                    view = Newtonsoft.Json.Linq.JObject.FromObject(BtcVaultView.Withdrawal(shape.Vault, heldOne.Hash)!);
+                    Assert.False((bool)view["CanCancel"]!);
+                    Assert.True((bool)view["CancelTaken"]!);
+                    Assert.Contains("Its requester has cancelled it", view.ToString());
                     // A row no longer waiting keeps no held height.
                     Assert.All(shape.Requests.Select(r => Row(r, shape.Vault)).Where(r => r.State != VaultWithdrawalState.Waiting), r => Assert.Null(r.HeldSinceVfxHeight));
                 }
@@ -271,7 +277,7 @@ namespace VerifiedXCore.Tests
         [Theory]
         [InlineData(60)]
         [InlineData(200)]
-        public async Task AHeldRow_IsTriedWithinAFewBlocks_HoweverManyRowsAreHeldAfterIt_AndCanThenBeCancelled(int floodPerBlock)
+        public async Task AHeldRow_IsTriedWithinAFewBlocks_HoweverManyRowsAreHeldAfterIt(int floodPerBlock)
         {
             var prior = DevnetMatchHeights();
             (Globals.VaultShortfallSharedFromStartHeight, Globals.TakeoverPayoutBoundHeight) = (1, 1);
@@ -306,19 +312,12 @@ namespace VerifiedXCore.Tests
                 {
                     var row = Row(tracked, shape.Vault);
                     if (!(row.State == VaultWithdrawalState.Waiting && row.WaitingReason == BtcWithdrawals.PinBudgetWaitingReason)) break;
-                    Assert.False((await Verify(Cancel(Signers[0], shape.Vault, tracked.Hash), Tip + 1)).Ok); // held: not yet
                     var more = Enumerable.Range(0, floodPerBlock).Select(n => RequestBy(Signers[0], shape.Vault, 10_000, 40 + n % 8)).ToArray();
                     await ValidThenApply(Next(retry: false), more);
                 }
                 var tried = Row(tracked, shape.Vault);
                 Assert.True(blocks < bound, $"still held after {bound} blocks ({ahead} held before it)");
                 Assert.True(BtcAttestStore.WithdrawalsOf(shape.Vault, VaultWithdrawalState.Waiting).Count(w => w.WaitingReason == BtcWithdrawals.PinBudgetWaitingReason) > 50, "the flood is not held");
-                // Tried: paid, fixed, or waiting for something else, when its requester may cancel it.
-                if (tried.State == VaultWithdrawalState.Waiting)
-                {
-                    var (ok, why) = await Verify(Cancel(Signers[0], shape.Vault, tracked.Hash), Tip + 1);
-                    Assert.True(ok, why);
-                }
             }
             finally { RestoreMatchHeights(prior); }
         }

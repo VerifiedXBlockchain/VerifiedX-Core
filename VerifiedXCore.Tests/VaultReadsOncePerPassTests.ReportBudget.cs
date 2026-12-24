@@ -566,6 +566,12 @@ namespace VerifiedXCore.Tests
                 var (ok, why) = await Verify(cancel, height);
                 Assert.True(ok, why);
                 await Apply(height, cancel);
+                // From the height the block's start held it back: its cancel is taken, and closes it at its vault's next turn.
+                if (fromTheHeight)
+                {
+                    Assert.Equal(height, Row(mine, vault.Uid).CancelRequestedAtVfxHeight);
+                    for (var blocks = 0; blocks < 3 && Row(mine, vault.Uid).State == VaultWithdrawalState.Waiting; blocks++) await Apply(Next(retry: false));
+                }
                 Assert.Equal(VaultWithdrawalState.Cancelled, Row(mine, vault.Uid).State);
             }
             finally { RestoreBudgetHeights(prior); }
@@ -816,7 +822,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task ARowHeldBackBeforeTheHeight_IsHeldFromIt_ForItsCancelItsVaultAndItsTurn()
+        public async Task ARowHeldBackBeforeTheHeight_IsHeldFromIt_ForItsVaultAndItsTurn_AndItsCancelIsTaken()
         {
             var prior = BudgetHeights();
             try
@@ -834,26 +840,21 @@ namespace VerifiedXCore.Tests
                 Assert.Null(held.HeldSinceVfxHeight);
                 var activation = Tip + 1;
                 Globals.WithdrawalMatchBudgetHeight = activation;
-                // Held since the height: cancellable in the block of the height (as a row held in that block), not after it.
+                // Held since the height, and cancellable in every block from it: its cancel is taken (and the pool keeps no cancel back).
                 Assert.Equal(activation, BtcWithdrawals.HeldSince(held));
-                Assert.False(BtcWithdrawals.HeldFromCancel(held, activation));
-                Assert.True(BtcWithdrawals.HeldFromCancel(held, activation + 1));
                 var cancel = Cancel(Signers[0], vault.Uid, txs.Single(t => Row(t, vault.Uid).Ref == held.Ref).Hash);
                 Assert.True((await Verify(cancel, activation)).Ok);
                 var (ok, why) = await Verify(cancel, activation + 1);
-                Assert.False(ok);
-                Assert.True(BtcWithdrawals.IsHeldBackRefusal(why), why);
-                // And a cancel refused so stays in the pool, for when the row has been tried.
+                Assert.True(ok, why);
                 cancel.TransactionRating = TransactionRating.A;
                 VerifiedXCore.Extensions.DbExtensions.InsertSafe(VerifiedXCore.Data.TransactionData.GetPool(), cancel);
                 var lastBlock = Globals.LastBlock;
                 try
                 {
                     Globals.LastBlock = new VerifiedXCore.Models.Block { Height = activation, Hash = lastBlock.Hash, Timestamp = lastBlock.Timestamp };
-                    Assert.DoesNotContain(await VerifiedXCore.Data.TransactionData.ProcessTxPool(), t => t.Hash == cancel.Hash);
+                    Assert.Contains(await VerifiedXCore.Data.TransactionData.ProcessTxPool(), t => t.Hash == cancel.Hash);
                 }
                 finally { Globals.LastBlock = lastBlock; }
-                Assert.Contains(VerifiedXCore.Data.TransactionData.GetPool().FindAll(), t => t.Hash == cancel.Hash);
                 VerifiedXCore.Data.TransactionData.GetPool().DeleteAll();
             }
             finally { RestoreBudgetHeights(prior); }
@@ -926,7 +927,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task FromTheHeight_ACancelOfARowHeldBackInItsBlock_IsSettledByAPaymentKeptInThatBlock_NotRefunded()
+        public async Task FromTheHeight_ACancelOfARowHeldBackInItsBlock_IsSettledAtItsVaultsTurnByAPaymentKeptInThatBlock_NotRefunded()
         {
             const int payments = 6, outputsEach = 1_500;
             var prior = BudgetHeights();
@@ -961,10 +962,15 @@ namespace VerifiedXCore.Tests
                 var headers = _btc.HeaderHexes(BtcAttestStore.GetMeta()!.TipHeight + 1, at + BtcAttestRules.Depth);
                 var report = Signed(BtcBlockScanner.BuildForward(_btc.Block(at), at, headers, BtcAttestRules.EpochOf(height)).Single());
                 Assert.True((await Verify(report, height)).Ok);
+                var spendable = (await VerifiedXCore.Bitcoin.Services.VBTCService.TryGetAvailableTransparentVbtcBalance(vault.Uid, Signers[0].Address)).availableBalance;
                 await Apply(height, report, cancel);
+                // Its cancel is taken; at its vault's next turn it is matched first, and the payment settles it.
+                Assert.Equal(height, Row(mine, vault.Uid).CancelRequestedAtVfxHeight);
+                for (var blocks = 0; blocks < 3 && Row(mine, vault.Uid).State == VaultWithdrawalState.Waiting; blocks++) await Apply(Next(retry: false));
                 var row = Row(mine, vault.Uid);
                 Assert.Equal(VaultWithdrawalState.Settled, row.State);
                 Assert.Equal(pay.GetHash().ToString(), row.SettledTxid);
+                Assert.Equal(spendable, (await VerifiedXCore.Bitcoin.Services.VBTCService.TryGetAvailableTransparentVbtcBalance(vault.Uid, Signers[0].Address)).availableBalance); // not refunded
             }
             finally { RestoreBudgetHeights(prior); }
         }

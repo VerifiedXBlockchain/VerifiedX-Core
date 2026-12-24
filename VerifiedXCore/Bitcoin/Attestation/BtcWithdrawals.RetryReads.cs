@@ -579,10 +579,31 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (_pinBudget == null || vfxHeight % BtcAttestRules.TakeRetryBlocks == 0) return; // that block retries every waiting row
             var exitsToo = vfxHeight >= Globals.CoinsInValueOrderHeight;
+            var inTurn = ExitsFirst(HeldInTurn(HeldRows(vfxHeight, db).Where(w => !w.IsBridgeExit || exitsToo), vfxHeight), vfxHeight).ToList();
+            // From Globals.WithdrawalMatchBudgetHeight each vault's held rows to close (a cancel taken, a window passed), in the order above:
+            // all of them at the vault's first turn its matching has room for, on the one read of its kept payments.
+            var toClose = vfxHeight < Globals.WithdrawalMatchBudgetHeight ? null
+                : inTurn.Where(w => !w.IsBridgeExit && (w.CancelRequestedAtVfxHeight != null || PastItsWindow(w, vfxHeight)))
+                    .GroupBy(w => w.SmartContractUID ?? "", StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
+            var done = new HashSet<string>(StringComparer.Ordinal);
             using (RetryReadsOnce(db))
-                foreach (var held in ExitsFirst(HeldInTurn(HeldRows(vfxHeight, db).Where(w => !w.IsBridgeExit || exitsToo), vfxHeight), vfxHeight))
+                foreach (var held in inTurn)
                 {
+                    if (done.Contains(held.Ref)) continue;
                     BeginRowReads();
+                    // The vault's first turn its matching has room for (none once it has spent its share, the held vaults' half or the block's budget).
+                    if (toClose != null && !held.IsBridgeExit && toClose.TryGetValue(held.SmartContractUID ?? "", out var closing)
+                        && !MatchSpent(held.SmartContractUID, vfxHeight, db))
+                    {
+                        toClose.Remove(held.SmartContractUID ?? "");
+                        foreach (var row in closing.Take(ClosedPerTurn))
+                        {
+                            BeginRowReads();
+                            CloseInTurn(row, vfxHeight, db);
+                            done.Add(row.Ref);
+                        }
+                        if (done.Contains(held.Ref)) continue;
+                    }
                     if (!held.IsBridgeExit && PinBudgetSpent(vfxHeight, db))
                     {
                         // From Globals.WithdrawalMatchBudgetHeight not matched either (ClaimRememberedPayment does nothing then): it stays held.
@@ -594,6 +615,37 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     TryPin(held, vfxHeight, db);
                 }
         }
+
+        /// <summary>
+        /// The most held rows of one vault closed at its turn (<see cref="RetryHeldByPinBudget"/>), each one look-up among the vault's
+        /// kept payments read once, and at most <see cref="CloseCharge"/> of writes; the rest at its turn in a later block.
+        /// </summary>
+        internal const int ClosedPerTurn = 100;
+
+        /// <summary>Whether a waiting row's window has passed, as the block's start closes rows (BtcWithdrawals.PastTheirWindow).</summary>
+        private static bool PastItsWindow(VaultWithdrawalRow row, long vfxHeight) =>
+            row.State == VaultWithdrawalState.Waiting && row.RequestVfxHeight < vfxHeight - VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.EXPIRY_BLOCKS;
+
+        /// <summary>
+        /// A held row closed at its vault's turn (from Globals.WithdrawalMatchBudgetHeight), matched to the vault's kept payments first,
+        /// though the vault's read of them spent its share: settled when one pays it. Otherwise one whose cancel was taken is cancelled
+        /// and refunded in full; one past its window is no longer held, and the next block's start closes it as any row past its window
+        /// (refunded, or kept while it waits for a withdrawal that pays less to stop moving). Neither is fixed on coins here.
+        /// </summary>
+        private static void CloseInTurn(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db)
+        {
+            if (row.State != VaultWithdrawalState.Waiting) return;
+            VaultShortfall? figure = null;
+            if (ClaimRememberedPayment(row, vfxHeight, db, ref figure, evenIfSpent: true)) return;
+            if (row.CancelRequestedAtVfxHeight != null)
+            {
+                ChargeMatch(row.SmartContractUID, CloseCharge);
+                Close(row, VaultWithdrawalState.Cancelled, vfxHeight, db, CancelledWhy);
+            }
+            else NoteWaiting(row, PastItsWindowReason, vfxHeight, db);
+        }
+
+        private const string PastItsWindowReason = "its window passed while the block's budget held it back; Bitcoin shows no payment of it";
 
         /// <summary>
         /// From Globals.WithdrawalMatchBudgetHeight: the exits' parts of <paramref name="rows"/> first, then the rest, each in the order

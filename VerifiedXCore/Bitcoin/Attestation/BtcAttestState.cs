@@ -435,6 +435,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// (BtcWithdrawals.HeldInTurn). Null on every other row and before the height, so such a row reads, and commits, as it did.
         /// </summary>
         public long? HeldSinceVfxHeight { get; set; }
+        /// <summary>
+        /// From Globals.WithdrawalMatchBudgetHeight: the block its requester's cancel was taken in, for a held row
+        /// (BtcWithdrawals.ApplyCancel). From then on it is never fixed on coins: at its vault's turn among the held rows it is matched
+        /// to the vault's kept payments first, settled when one pays it, and otherwise cancelled and refunded in full. Null on every
+        /// other row and before the height, so such a row reads, and commits, as it did.
+        /// </summary>
+        public long? CancelRequestedAtVfxHeight { get; set; }
         /// <summary>The coins its live transactions spend, each once, in the order they name them.</summary>
         public List<string> LiveCoins() => Pins.Where(p => !p.Dead).SelectMany(p => p.Inputs).Distinct(StringComparer.Ordinal).ToList();
         public string? SettledTxid { get; set; }

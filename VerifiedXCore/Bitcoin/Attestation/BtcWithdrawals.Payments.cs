@@ -930,8 +930,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// kept and still claimable: settled by it, nothing fixed. True when it did.
         /// </summary>
         /// <remarks><paramref name="evenIfSpent"/>: matched though the block's budget is spent (still counted), for the parts of an exit tried in full (TryPinExit).</remarks>
-        /// <remarks><paramref name="seenWithin"/>: only the payments kept in that many blocks (a cancel of a row held back this block).</remarks>
-        private static bool ClaimRememberedPayment(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db, ref VaultShortfall? figure, bool evenIfSpent = false, long? seenWithin = null)
+        private static bool ClaimRememberedPayment(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db, ref VaultShortfall? figure, bool evenIfSpent = false)
         {
             if (!BtcAttestRules.PaysByDestination(vfxHeight) || row.State != VaultWithdrawalState.Waiting || row.IsSweep || string.IsNullOrEmpty(row.DestinationScriptHex)) return false;
             // The vault's figures are read once (the caller keeps them): nothing is written until a payment pays the row.
@@ -942,13 +941,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var budgeted = MatchBudgeted(vfxHeight, db);
             if (budgeted && !evenIfSpent && MatchSpent(row.SmartContractUID, vfxHeight, db)) return false;
             if (budgeted) ClaimsMatchedForTests++;
-            var kept = PaymentsSeenSince(row.SmartContractUID, vfxHeight - (seenWithin ?? BtcAttestRules.RememberedPaymentBlocks), vfxHeight, db);
+            var kept = PaymentsSeenSince(row.SmartContractUID, vfxHeight - BtcAttestRules.RememberedPaymentBlocks, vfxHeight, db);
             if (budgeted || MatchCountedOutsidePass(vfxHeight, db))
             {
                 // The vault's kept payments, counted for the vault's share once a pass (_chargedPayments), however often a node reads
-                // them in it. Outside a pass (an exit's own routes, a cancel) each is counted, but nothing is held back (its exit is tried
+                // them in it. Outside a pass (an exit's own routes) each is counted, but nothing is held back (its exit is tried
                 // in full there).
-                var seenFrom = vfxHeight - (seenWithin ?? BtcAttestRules.RememberedPaymentBlocks);
+                var seenFrom = vfxHeight - BtcAttestRules.RememberedPaymentBlocks;
                 if (!budgeted || (_chargedPayments ??= new HashSet<string>(StringComparer.Ordinal)).Add($"{seenFrom}|{row.SmartContractUID}"))
                     ChargeMatch(row.SmartContractUID, SizeOf(kept));
                 ChargeMatch(row.SmartContractUID, PinMatchCharge + OpenPaymentsTo(row, kept, db));
