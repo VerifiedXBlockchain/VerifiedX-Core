@@ -826,6 +826,91 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Candidates put back for their group share a few checks of their own, taken a group at a time: with room for 6 such
+        /// checks, three groups of 25 failing token transfers each have 20 checked, then 2 more each, and the last 3 of each
+        /// wait in the pool for a later block; the payment after them is taken.
+        /// </summary>
+        [Fact]
+        public async Task CandidatesPutBackForTheirGroup_ShareAFewChecks_ATurnPerGroup()
+        {
+            var prior = MempoolSizeUtility.MaxDeferredChecksPerBlock;
+            MempoolSizeUtility.MaxDeferredChecksPerBlock = 6;
+            try
+            {
+                var now = TimeUtil.GetTime();
+                var groups = new List<List<Transaction>>();
+                for (var g = 0; g < 3; g++)
+                {
+                    var token = $"cd:{10 + g}";
+                    SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+                    {
+                        SmartContractUID = token, MinterAddress = _otherAddress, OwnerAddress = _otherAddress, ContractData = "x",
+                        TokenDetails = new VerifiedXCore.Models.SmartContracts.TokenDetails { ContractOwner = _otherAddress, TokenName = "T", TokenTicker = "T" },
+                    });
+                    // The groups' candidates come one after another in the pool's order, the last group's last.
+                    var group = Enumerable.Range(0, 25).Select(i => TokenCall(Funded(), token, AccountData.GetHumanAddress(NewKey().Pub), now - 3000 + g * 100 + i)).ToList();
+                    foreach (var tx in group) Pooled(tx);
+                    groups.Add(group);
+                }
+                var payment = OtherSend(0);
+                Assert.True(await PeerTakes(payment));
+
+                var chosen = await TransactionData.ProcessTxPool();
+
+                Assert.Equal(new[] { payment.Hash }, chosen.Select(x => x.Hash));
+                Assert.All(groups, group => Assert.Equal(25 - MempoolSizeUtility.MaxLeftOutPerGroupPerBlock - 2, group.Count(InPool)));
+            }
+            finally
+            {
+                MempoolSizeUtility.MaxDeferredChecksPerBlock = prior;
+            }
+        }
+
+        private static Transaction Paying((PrivateKey Key, string Pub, string Address) from, long timestamp, int padding = 0)
+        {
+            var tx = BadlySigned(from, 0, timestamp, padding);
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, from.Key, from.Pub);
+            return tx;
+        }
+
+        /// <summary>
+        /// Once checking has taken a third of a block's time, the producer starts no refill: what it approved goes through the
+        /// closing passes and is proposed, and the payment a refill would have brought waits. With time left, the refill takes it.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AProposalOutOfTime_StartsNoRefill_AndProposesWhatItApproved(bool outOfTime)
+        {
+            var prior = TransactionData.ProposalMilliseconds;
+            var calls = 0;
+            TransactionData.ProposalMilliseconds = () => calls++ == 0 || !outOfTime ? 0 : Globals.BlockTime / 3;
+            try
+            {
+                var now = TimeUtil.GetTime();
+                var early = Paying(Funded(), now - 60);
+                Pooled(early);
+                var failing = Enumerable.Range(0, 40).Select(i => BadlySigned(Funded(), 0, now - 50 + i, 27_000)).ToList();
+                foreach (var tx in failing) Pooled(tx);
+                var late = Paying(Funded(), now, 27_000); // too large for what the cut leaves
+                Pooled(late);
+                var cut = MempoolSizeUtility.SizeMempoolDown(TransactionData.GetPool().FindAll().ToList());
+                Assert.Contains(cut, x => x.Hash == early.Hash);
+                Assert.DoesNotContain(cut, x => x.Hash == late.Hash);
+
+                var chosen = await TransactionData.ProcessTxPool();
+
+                var expected = outOfTime ? new[] { early.Hash } : new[] { early.Hash, late.Hash };
+                Assert.Equal(expected.OrderBy(h => h, StringComparer.Ordinal), chosen.Select(x => x.Hash).OrderBy(h => h, StringComparer.Ordinal));
+                Assert.True(InPool(late)); // proposed or waiting, it stays in the pool until a block takes it
+            }
+            finally
+            {
+                TransactionData.ProposalMilliseconds = prior;
+            }
+        }
+
+        /// <summary>
         /// Mints of a contract the state already holds, from many senders: the precheck removes them as the full check refuses
         /// them (LedgerIntegrityRules.CreationRefusedByState), using none of the block's checks.
         /// </summary>

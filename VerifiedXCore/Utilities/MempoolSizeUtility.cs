@@ -112,6 +112,12 @@ namespace VerifiedXCore.Utilities
         /// </summary>
         public const int MaxLeftOutPerGroupPerBlock = 20;
 
+        /// <summary>
+        /// The most full checks one proposal gives the candidates put back for their group, all groups together; the rest wait
+        /// for a later block. Node-local. Replaceable for tests.
+        /// </summary>
+        internal static int MaxDeferredChecksPerBlock = 100;
+
         /// <summary>How many times one proposal refills its cut: its work does not grow with the number of small rows that wait. Node-local.</summary>
         public const int MaxRefillsPerBlock = 16;
 

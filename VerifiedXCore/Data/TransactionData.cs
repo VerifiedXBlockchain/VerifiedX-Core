@@ -838,6 +838,9 @@ namespace VerifiedXCore.Data
             }).OrderBy(x => x.price).Select(x => x.tx).ToList();
         }
 
+        /// <summary>The clock a proposal's checking time is read by, in milliseconds (ProcessTxPool). Replaceable for tests.</summary>
+        internal static Func<long> ProposalMilliseconds = () => Environment.TickCount64;
+
         /// <summary>Test seam: runs as the producer's precheck of each candidate begins (an exception from it is the precheck's).</summary>
         internal static Action<Transaction>? PrecheckingForTests;
 
@@ -994,22 +997,38 @@ namespace VerifiedXCore.Data
             bool GroupUsedItsChecks(Transaction tx) => GroupsOf(tx).Any(key => groupLeftOut.GetValueOrDefault(key) >= MempoolSizeUtility.MaxLeftOutPerGroupPerBlock);
             bool ApprovedRow(Transaction t) => approvedMemPoolList.Any(a => ReferenceEquals(a, t));
 
+            // A proposal's checking stops starting refills once it has taken a third of a block's time (producer-only work, so
+            // the clock is this node's): what is approved by then goes through the closing passes and is proposed.
+            var checkingStartedMs = ProposalMilliseconds();
+            bool OutOfTime() => ProposalMilliseconds() - checkingStartedMs >= Globals.BlockTime / 3;
+
             IEnumerable<Transaction> CutWithRefills()
             {
                 foreach (var tx in CutAndRefills())
                     yield return tx;
                 if (stopped || deferred.Count == 0)
                     yield break;
-                // The candidates put back for their group: behind every other, while checks and room are left.
+                // The candidates put back for their group: behind every other, MaxDeferredChecksPerBlock of them at most for all
+                // groups together, the rest waiting for a later block. Taken a group at a time, starting with a different one each
+                // block, so that no group's are always last.
+                var groups = deferred.GroupBy(tx => GroupsOf(tx).FirstOrDefault() ?? "", StringComparer.OrdinalIgnoreCase)
+                    .OrderBy(g => g.Key, StringComparer.OrdinalIgnoreCase).Select(g => new Queue<Transaction>(g)).ToList();
+                var turn = (int)(proposedHeight % groups.Count);
                 var bytes = Closed().Sum(cut.SizeOf);
-                foreach (var tx in deferred)
+                var deferredChecks = 0;
+                while (groups.Any(g => g.Count > 0))
                 {
-                    if (checkedCount >= MempoolSizeUtility.MaxCandidatesCheckedPerBlock)
+                    var queue = groups[turn];
+                    turn = (turn + 1) % groups.Count;
+                    if (queue.Count == 0) continue;
+                    var tx = queue.Dequeue();
+                    if (checkedCount >= MempoolSizeUtility.MaxCandidatesCheckedPerBlock || deferredChecks >= MempoolSizeUtility.MaxDeferredChecksPerBlock || OutOfTime())
                         yield break;
                     var size = cut.SizeOf(tx);
                     if (bytes + size > MempoolSizeUtility.PriorityLaneBytes)
                         continue;
                     checkedCount++;
+                    deferredChecks++;
                     yield return tx;
                     if (ApprovedRow(tx)) bytes += size;
                 }
@@ -1176,8 +1195,8 @@ namespace VerifiedXCore.Data
                         if (checkedCount >= MempoolSizeUtility.MaxCandidatesCheckedPerBlock)
                             yield break;
                     }
-                    if (++refills > MempoolSizeUtility.MaxRefillsPerBlock)
-                        yield break; // a proposal's work does not grow with the number of small rows that wait
+                    if (++refills > MempoolSizeUtility.MaxRefillsPerBlock || OutOfTime())
+                        yield break; // a proposal's work does not grow with the number of small rows that wait, nor past its time
                     try
                     {
                         // What the block keeps so far: the closing passes over what was approved (at most MaxClosingRunsPerBlock
