@@ -555,6 +555,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // The rows fixed on coins whose values are not on them yet: noted at a block's start without reading every fixed row.
             try { withdrawals.EnsureIndex(CoinsToNoteIndexName, CoinsToNoteIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal coin values index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            // The rows still waiting, the oldest first: a block's start reads as many past their window as it closes, not all there are.
+            try { withdrawals.EnsureIndex(WaitingSinceIndexName, WaitingSinceIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal waiting-since index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             // The rows with a transaction among their pins: a spend Bitcoin shows is matched to them, not to every row of its vault.
             try { withdrawals.EnsureIndex(PinTxidIndexName, PinTxidIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal pin index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
@@ -1227,6 +1230,38 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         public static List<VaultWithdrawalRow> WaitingWithdrawalsRequestedBefore(long vfxHeight, LiteDatabase? db = null) =>
             (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Find(x => x.State == VaultWithdrawalState.Waiting && x.RequestVfxHeight < vfxHeight).ToList();
+
+        /// <summary>
+        /// The index on the rows still waiting: for a request the block it was made in, for a bridge exit's part -1 less its block
+        /// (so each kind is read without the other), null for every row that waits for nothing.
+        /// </summary>
+        internal const string WaitingSinceIndexExpression = "IIF($.State = 'Waiting', IIF($.IsBridgeExit = true, -1 - $.RequestVfxHeight, $.RequestVfxHeight), null)";
+        internal const string WaitingSinceIndexName = "WaitingSince";
+
+        /// <summary>
+        /// The first <paramref name="most"/> or more of the requests still waiting that were made from <paramref name="fromVfxHeight"/>
+        /// on and before <paramref name="vfxHeight"/>, the oldest first, then by reference: read in that order through
+        /// <see cref="WaitingSinceIndexExpression"/>, all that were made in the block of the last one with it, and no others. The
+        /// same rows whether or not this node's index exists. Bridge exits are not among them (<see cref="WaitingExitPartsBefore"/>).
+        /// </summary>
+        internal static List<VaultWithdrawalRow> OldestWaitingRequests(long fromVfxHeight, long vfxHeight, int most, LiteDatabase? db = null)
+        {
+            if (vfxHeight <= Math.Max(0, fromVfxHeight)) return new List<VaultWithdrawalRow>();
+            var col = (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals);
+            var rows = col.Query().Where(DbQuery.Between(WaitingSinceIndexExpression, Math.Max(0, fromVfxHeight), vfxHeight - 1))
+                .OrderBy(BsonExpression.Create(WaitingSinceIndexExpression)).Limit(most).ToList();
+            if (rows.Count == most) rows.AddRange(col.Find(DbQuery.EQ(WaitingSinceIndexExpression, rows[^1].RequestVfxHeight)));
+            return InRequestOrder(rows);
+        }
+
+        /// <summary>Every bridge exit's part still waiting whose exit was made before <paramref name="vfxHeight"/>, in the same order, read without the requests.</summary>
+        internal static List<VaultWithdrawalRow> WaitingExitPartsBefore(long vfxHeight, LiteDatabase? db = null) =>
+            vfxHeight <= 0 ? new List<VaultWithdrawalRow>()
+                : InRequestOrder((db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Find(DbQuery.Between(WaitingSinceIndexExpression, -vfxHeight, -1L)));
+
+        private static List<VaultWithdrawalRow> InRequestOrder(IEnumerable<VaultWithdrawalRow> rows) =>
+            rows.GroupBy(x => x.Ref, StringComparer.Ordinal).Select(g => g.First())
+                .OrderBy(x => x.RequestVfxHeight).ThenBy(x => x.Ref, StringComparer.Ordinal).ToList();
 
         /// <summary>
         /// Whether any row of this layer was written by a block above <paramref name="vfxHeight"/>. Every write here

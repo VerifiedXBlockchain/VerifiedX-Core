@@ -512,6 +512,37 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Tests only: the requests one block's start closes from Globals.CoinsInValueOrderHeight, when not as many as a block may carry.</summary>
         internal static int? ClosedPerBlockForTests { get; set; }
 
+        /// <summary>
+        /// The rows still waiting past their window at a block's start, the oldest first, then by reference. From
+        /// Globals.CoinsInValueOrderHeight the requests among them are read <paramref name="page"/> at a time, and no more once
+        /// <paramref name="closesMore"/> says the block closes none: what is left to the next blocks is not read by this one. A bridge
+        /// exit's parts are all read, as every block looks at each of them. Before it all of them at once.
+        /// </summary>
+        internal static IEnumerable<VaultWithdrawalRow> PastTheirWindow(long vfxHeight, int page, Func<bool> closesMore, LiteDatabase? db)
+        {
+            var before = vfxHeight - VBTCWithdrawalRequest.EXPIRY_BLOCKS;
+            if (vfxHeight < Globals.CoinsInValueOrderHeight)
+            {
+                foreach (var row in BtcAttestStore.WaitingWithdrawalsRequestedBefore(before, db).OrderBy(w => w.RequestVfxHeight).ThenBy(w => w.Ref, StringComparer.Ordinal))
+                    yield return row;
+                yield break;
+            }
+            var exits = new Queue<VaultWithdrawalRow>(BtcAttestStore.WaitingExitPartsBefore(before, db));
+            var from = 0L;
+            while (closesMore() && BtcAttestStore.OldestWaitingRequests(from, before, page, db) is { Count: > 0 } requests)
+            {
+                foreach (var row in requests)
+                {
+                    while (exits.TryPeek(out var exit) && (exit.RequestVfxHeight < row.RequestVfxHeight
+                               || exit.RequestVfxHeight == row.RequestVfxHeight && string.CompareOrdinal(exit.Ref, row.Ref) < 0))
+                        yield return exits.Dequeue();
+                    yield return row;
+                }
+                from = requests[^1].RequestVfxHeight + 1;
+            }
+            foreach (var exit in exits) yield return exit;
+        }
+
         /// <summary>Before a block's transactions: requests that were never pinned and are past their window are closed and refunded.</summary>
         public static void OnBlockStart(long vfxHeight, LiteDatabase? db = null)
         {
@@ -527,8 +558,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // what becomes of one withdrawal can end the wait of the requests kept for it all at once.
                 var closed = 0;
                 var most = vfxHeight >= Globals.CoinsInValueOrderHeight ? ClosedPerBlockForTests ?? VerifiedXCore.Services.BlockWithdrawalCap.MaxWithdrawalsPerBlock : int.MaxValue;
-                foreach (var row in BtcAttestStore.WaitingWithdrawalsRequestedBefore(vfxHeight - VBTCWithdrawalRequest.EXPIRY_BLOCKS, db)
-                             .OrderBy(w => w.RequestVfxHeight).ThenBy(w => w.Ref, StringComparer.Ordinal))
+                foreach (var row in PastTheirWindow(vfxHeight, most, () => closed < most, db))
                 {
                     if (!row.IsBridgeExit)
                     {
