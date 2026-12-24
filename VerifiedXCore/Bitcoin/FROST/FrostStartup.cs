@@ -947,15 +947,23 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // The leader is known now: a start it already used, its own places, and its network's. A re-key's
                             // leader is an active vBTC validator (re-keys have places of their own, which nobody else may take).
                             // An S3C vault's move is led by its owner (BtcVaultKeys.MoveLeaderRefusal); any other re-key by a validator.
-                            var dkgLeaderRefusal = (string.IsNullOrEmpty(request.RekeyOf) ? FrostSessionStorage.LeaderBalanceRefusal(request.LeaderAddress)
-                                    : VerifiedXCore.Bitcoin.Services.VBTCChainView.GetVault(request.RekeyOf)?.Feature.IsS3C == true
-                                        ? VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MoveLeaderRefusal(request.RekeyOf, request.LeaderAddress, leaderSignedStart)
-                                        : FrostSessionStorage.RekeyLeaderRefusal(request.LeaderAddress))
+                            var dkgMayNotLead = string.IsNullOrEmpty(request.RekeyOf) ? FrostSessionStorage.LeaderBalanceRefusal(request.LeaderAddress)
+                                : VerifiedXCore.Bitcoin.Services.VBTCChainView.GetVault(request.RekeyOf)?.Feature.IsS3C == true
+                                    ? VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MoveLeaderRefusal(request.RekeyOf, request.LeaderAddress, leaderSignedStart)
+                                    : FrostSessionStorage.RekeyLeaderRefusal(request.LeaderAddress);
+                            var dkgLeaderRefusal = dkgMayNotLead
                                 ?? FrostSessionStorage.DkgStartRefusal(DkgSessionsBesideHeld(), dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, replacesHeld: replacesHeld);
                             // Every creation's place taken: for a start its leader signed in full, its own limits as if there
                             // were room, then the place of the leader that holds least on chain for each place, if this leader
                             // holds more. Given up once this start's session is kept.
                             DKGSession? dkgPlaceTaken = null;
+                            void NoteRefusedForRoom(string why)
+                            {
+                                // Not one that does not name this validator: it is never taken here, and somebody sending such starts
+                                // on, of attempts this validator sat out, would use up the room its leader's own are kept in.
+                                if (leaderSignedStart && request.ParticipantAddresses.Contains(Globals.ValidatorAddress ?? "") && why != FrostSessionStorage.DkgStartUsedReason && why != FrostSessionStorage.DkgStartsOfLeaderFullReason)
+                                    FrostSessionStorage.NoteDkgStartAskedForFee(request.SessionId, dkgNow, request.LeaderAddress, contentSigner);
+                            }
                             if (dkgLeaderRefusal == FrostSessionStorage.DkgRoomFullReason && leaderSignedStart)
                                 dkgLeaderRefusal = FrostSessionStorage.DkgStartRefusal(DkgSessionsBesideHeld(), dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, countRoom: false, replacesHeld: replacesHeld)
                                     ?? ((dkgPlaceTaken = FrostSessionStorage.DkgPlaceToTake(DkgSessionsBesideHeld(), dkgNow, request.LeaderAddress)) == null ? FrostSessionStorage.DkgFullRoomRefusal(DkgSessionsBesideHeld(), dkgNow, request.LeaderAddress) : null);
@@ -964,15 +972,14 @@ namespace VerifiedXCore.Bitcoin.FROST
                             else if (dkgLeaderRefusal == FrostSessionStorage.RekeyRoomFullReason && leaderSignedStart
                                 && VerifiedXCore.Bitcoin.Attestation.BtcVaultKeyService.HoldsTurn(request.RekeyOf, request.LeaderAddress, Globals.LastBlock?.Height ?? 0))
                                 dkgLeaderRefusal = FrostSessionStorage.DkgStartRefusal(DkgSessionsBesideHeld(), dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, countRoom: false, replacesHeld: replacesHeld)
-                                    ?? ((dkgPlaceTaken = FrostSessionStorage.RekeyPlaceToTake(DkgSessionsBesideHeld(), dkgNow, request.LeaderAddress)) == null ? FrostSessionStorage.RekeyRoomFullReason : null);
+                                    ?? ((dkgPlaceTaken = FrostSessionStorage.RekeyPlaceToTake(DkgSessionsBesideHeld(), dkgNow, request.LeaderAddress, request.RekeyOf)) == null ? FrostSessionStorage.RekeyRoomFullReason : null);
                             if (dkgLeaderRefusal != null)
                             {
                                 // A copy of this very start, sent at the same moment, may have been opened since the check above.
                                 if (await AnsweredAsAlreadyOpen()) return;
-                                // The one refusal its coordinator answers by coming back here with a new start, the fee paid: this one is
-                                // remembered, so that a copy of it does not take the place the fee was paid for.
-                                if (dkgLeaderRefusal.StartsWith(DkgPriorityFee.Marker, StringComparison.Ordinal))
-                                    FrostSessionStorage.NoteDkgStartAskedForFee(request.SessionId, dkgNow, request.LeaderAddress, contentSigner);
+                                // Refused for want of the fee or of a place, its coordinator comes back here with a new start: this one is
+                                // remembered, so that a copy of it does not take the place that one, and the fee, are for.
+                                if (dkgMayNotLead == null) NoteRefusedForRoom(dkgLeaderRefusal);
                                 LogUtility.Log($"[FROST] DKG start refused for leader {request.LeaderAddress} from {dkgSource}: {dkgLeaderRefusal}", "FrostStartup.DKGStart");
                                 context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new
@@ -1118,6 +1125,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                     FrostSessionStorage.DkgKeep.LeaderSignedOneRuns => (StatusCodes.Status409Conflict, "This leader runs a ceremony for this UID that it signed in full; a start for it without that signature is not the leader's."),
                                     _ => (StatusCodes.Status409Conflict, "Session already exists"),
                                 };
+                                if (outcome is FrostSessionStorage.DkgKeep.LeaderPlacesFull or FrostSessionStorage.DkgKeep.RoomFull) NoteRefusedForRoom(reason);
                                 context.Response.StatusCode = status;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = reason }));
                                 return;
