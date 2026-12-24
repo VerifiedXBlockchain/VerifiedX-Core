@@ -719,11 +719,12 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// The budget a judged read has (StoredReadBudgetHeight) and the rule that refuses code which catches a limit of it
         /// (ContractTextReadCountHeight) belong together: a network with the first and not the second can judge a contract by
-        /// another answer than its apply has. Mainnet, which has neither yet, gives both the same height, and a network that set the
-        /// first before the second existed has the second set. It comes before none of the heights it counts with, on any network.
+        /// another answer than its apply has. So do the limits of one run (ContractRunLimitsHeight), which the rules for a vault's
+        /// code read it within. Mainnet, which has none of them yet, gives all three the same height, and a network that set the
+        /// others before the read count existed has that set. It comes before none of the heights it counts with, on any network.
         /// </summary>
         [Fact]
-        public void TheReadCount_StartsWithTheReadBudgetOnMainnet_AndIsSetWhereverTheBudgetIs()
+        public void TheReadCount_StartsWithTheRunLimitsAndTheReadBudgetOnMainnet_AndIsSetWhereverTheBudgetIs()
         {
             void HoldsHere()
             {
@@ -735,6 +736,7 @@ namespace VerifiedXCore.Tests
             Globals.IsCustomTestNet = false;
             Globals.ApplyNetworkHeights();
             Assert.Equal(Globals.StoredReadBudgetHeight, Globals.ContractTextReadCountHeight);
+            Assert.Equal(Globals.ContractRunLimitsHeight, Globals.ContractTextReadCountHeight);
             HoldsHere();
             StartTestnetNode(new Config.Config { TestNet = true });
             HoldsHere();

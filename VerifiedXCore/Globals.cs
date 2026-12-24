@@ -1665,8 +1665,8 @@ namespace VerifiedXCore
         /// run limit stops refuses the transaction (ContractReadScope). Below it those reads run with each run's own limits
         /// only. Not a tightening rule by itself: the runs of a judged read share one limit while each run of the apply's read has
         /// its own, so for code that catches a limit the two can differ, and a node with this rule can accept what one without it
-        /// refuses. From <see cref="ContractTextReadCountHeight"/> such code is refused: a network that sets this height sets that
-        /// one too, both at the same block.
+        /// refuses. <see cref="ContractTextReadCountHeight"/> keeps the two alike: a network that has reached neither gives both the
+        /// same height.
         /// Unset (long.MaxValue) on mainnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long StoredReadBudgetHeight = long.MaxValue;
@@ -1829,9 +1829,11 @@ namespace VerifiedXCore
         /// watch is refused unread for those (BtcLegacyFreeze), which is so only from <see cref="BitcoinAttestationHeight"/>: this
         /// height must not come before that one, nor before those whose limits and budgets it counts with
         /// (<see cref="ContractReadLimitsHeight"/>, <see cref="ContractRunLimitsHeight"/>, <see cref="StoredReadBudgetHeight"/>) or that make a
-        /// vault's code plain (<see cref="PathAuditRulesHeight"/>). A network that has reached neither this height nor
-        /// <see cref="StoredReadBudgetHeight"/> gives both the same one. Unset (long.MaxValue) on mainnet until the release that
-        /// activates it. Testnet value in GlobalsNetworkHeights.
+        /// vault's code plain (<see cref="PathAuditRulesHeight"/>). A network that has reached none of this height,
+        /// <see cref="ContractRunLimitsHeight"/> and <see cref="StoredReadBudgetHeight"/> gives all three the same one. Not a tightening
+        /// rule: what counts for fewer reads from it can fill a block a node without it refuses, so every node of a network has it
+        /// before the height, not its block producers alone. Unset (long.MaxValue) on mainnet until the release that activates it.
+        /// Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long ContractTextReadCountHeight = long.MaxValue;
         public const long ContractTextReadCountTestnetHeight = 462_800L;
