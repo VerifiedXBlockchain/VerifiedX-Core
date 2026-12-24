@@ -26,6 +26,7 @@ namespace VerifiedXCore.Bitcoin.Models
         public string S3CContractUID { get; set; } = string.Empty;
         public string RequesterAddress { get; set; } = string.Empty;   // holds S3C vBTC, signs, owns companion
         public decimal RequestedAmount { get; set; }
+        public decimal? PriorityFee { get; set; }                     // the companion's creation: chosen by its owner, null for the usual one
         public string EvmDestination { get; set; } = string.Empty;     // where vBTC.b mints (user-supplied)
 
         public S3CAutoBridgeStatus Status { get; set; } = S3CAutoBridgeStatus.ResolvingCompanion;
