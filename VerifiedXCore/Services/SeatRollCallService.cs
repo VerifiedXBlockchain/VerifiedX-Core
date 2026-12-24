@@ -16,6 +16,8 @@ namespace VerifiedXCore.Services
         /// <summary>The most votes for one checkpoint this node passes on, and to how many of the committee it sends each.</summary>
         internal const int MostRelayed = 16;
         internal const int RelayTargets = 2;
+        /// <summary>The most turns of the loop, a checkpoint, in which it sends them: the first, and again while members do not take them.</summary>
+        internal const int RelayTries = 3;
         /// <summary>Epochs finality trails the tip by before votes are passed on: more than it does while every vote is carried in time.</summary>
         internal const int StalledEpochs = 4;
         /// <summary>A tip that moved more than this many blocks between two looks (seconds apart) was behind: votes sent meanwhile were not heard.</summary>
@@ -26,7 +28,10 @@ namespace VerifiedXCore.Services
         private static readonly ConcurrentDictionary<string, long> LifeSeen = new(StringComparer.Ordinal);
         /// <summary>The checkpoints voted for while this node was behind.</summary>
         private static readonly ConcurrentDictionary<long, bool> Missed = new();
-        private static long _listeningFrom = -1, _highestTip = -1, _prunedAtEpoch = -1, _relayedTarget = -1, _mempoolReadAt = -1;
+        private static long _listeningFrom = -1, _highestTip = -1, _prunedAtEpoch = -1, _relayTarget = -1, _mempoolReadAt = -1;
+        private static int _relayTries;
+        /// <summary>The votes for <see cref="_relayTarget"/> still to pass on, each with the members that took it; null before they are chosen.</summary>
+        private static List<(FinalityVotePool.Received Vote, HashSet<string> TakenBy)>? _toRelay;
 
         /// <summary>The validators whose registration or heartbeat waits in this node's mempool. Test seam.</summary>
         internal static Func<IEnumerable<string>> WaitingLife = () => TransactionData.GetPool() is { } pool
@@ -199,10 +204,11 @@ namespace VerifiedXCore.Services
         // ── Votes no block carries ──────────────────────────────────────────────────────────────────────────
 
         /// <summary>
-        /// While finality is stalled: once a checkpoint, passes on to the committee votes this node heard in time that no block
+        /// While finality is stalled: for each checkpoint, passes on to the committee votes this node heard in time that no block
         /// carries yet. A seat heard by the others keeps its place, so one that sent its votes to everyone but the committee
         /// would hold finality up and never be named. Which votes and to whom is drawn at random by each node, a few each, so
-        /// together they cover every vote and no member is flooded. Returns how many were sent.
+        /// together they cover every vote and no member is flooded. A vote too few members took is sent again at the next turns
+        /// of the loop, <see cref="RelayTries"/> in all. Returns how many were sent.
         /// </summary>
         internal static async Task<int> RelayOnceAsync()
         {
@@ -211,21 +217,29 @@ namespace VerifiedXCore.Services
             var self = Globals.ValidatorAddress;
             if (string.IsNullOrEmpty(self)) return 0;
             var target = NewestHeardTarget(tip);
-            if (target <= _relayedTarget) return 0;
-            _relayedTarget = target;
+            if (target > _relayTarget) (_relayTarget, _relayTries, _toRelay) = (target, 0, null);
+            else if (target < _relayTarget || _relayTries >= RelayTries || _toRelay?.Count == 0) return 0;
             if (Finality.LastFinal() is not { } final || FinalityVote.EpochOf(tip) - final.Epoch < StalledEpochs) return 0;
             var committee = (CasterMembershipStore.GetForHeight(tip + 1)?.Casters.Where(c => c.Address != self).Select(c => c.PeerIP)
                     ?? Globals.BlockCasters.Where(c => c.ValidatorAddress != self).Select(c => c.PeerIP))
                 .Where(ip => !string.IsNullOrEmpty(ip)).Select(ip => ip!.Replace("::ffff:", "")).Distinct().ToList();
             if (committee.Count == 0) return 0;
-            var countable = new Countable();
-            var look = new Finality.VotingLook(target);
-            var votes = FinalityVotePool.ForTarget(target).Where(r => HeardInTime(r.Vote.Voter, target, look, countable) && countable.Counts(r.Vote)
-                    && !Finality.VoteCarried(target, r.Vote.Voter))
-                .OrderBy(_ => Random.Shared.Next()).Take(MostRelayed).ToList();
-            var sends = votes.SelectMany(v => committee.OrderBy(_ => Random.Shared.Next()).Take(RelayTargets)
-                .Select(ip => FinalityVoteService.Post(ip, Newtonsoft.Json.JsonConvert.SerializeObject(new FinalityVoteMessage { Text = v.Vote.Text, Signature = v.Signature })))).ToList();
-            await Task.WhenAll(sends);
+            if (_toRelay == null)
+            {
+                var countable = new Countable();
+                var look = new Finality.VotingLook(target);
+                _toRelay = FinalityVotePool.ForTarget(target).Where(r => HeardInTime(r.Vote.Voter, target, look, countable) && countable.Counts(r.Vote))
+                    .Where(r => !Finality.VoteCarried(target, r.Vote.Voter)).OrderBy(_ => Random.Shared.Next()).Take(MostRelayed)
+                    .Select(r => (r, new HashSet<string>(StringComparer.Ordinal))).ToList();
+            }
+            else _toRelay.RemoveAll(v => Finality.VoteCarried(target, v.Vote.Vote.Voter));
+            _relayTries++;
+            var wanted = Math.Min(RelayTargets, committee.Count);
+            var sends = _toRelay.SelectMany(v => committee.Where(ip => !v.TakenBy.Contains(ip)).OrderBy(_ => Random.Shared.Next()).Take(wanted - v.TakenBy.Count)
+                .Select(ip => (v.TakenBy, Ip: ip, Answer: FinalityVoteService.Post(ip, Newtonsoft.Json.JsonConvert.SerializeObject(new FinalityVoteMessage { Text = v.Vote.Vote.Text, Signature = v.Vote.Signature }))))).ToList();
+            await Task.WhenAll(sends.Select(s => s.Answer));
+            foreach (var (takenBy, ip, answer) in sends) if (answer.Result != null) takenBy.Add(ip);
+            _toRelay.RemoveAll(v => v.TakenBy.Count >= wanted);
             return sends.Count;
         }
 
@@ -234,7 +248,8 @@ namespace VerifiedXCore.Services
             Votes.Clear();
             LifeSeen.Clear();
             Missed.Clear();
-            _listeningFrom = _highestTip = _prunedAtEpoch = _relayedTarget = _mempoolReadAt = -1;
+            _listeningFrom = _highestTip = _prunedAtEpoch = _relayTarget = _mempoolReadAt = -1;
+            (_relayTries, _toRelay) = (0, null);
         }
     }
 }

@@ -35,7 +35,7 @@ namespace VerifiedXCore.Tests
             await Carry(60, 61, _seats);
             await Carry(61, 62, _seats);
             var (carried, leftOut) = (_seats.Take(6).ToList(), _seats.Skip(6).ToList());
-            await RunTerm(carried, leftOut, Voting.Regular, 63, 1_181, carryOthersVotes: false);
+            await RunTerm(carried, leftOut, Voting.Regular, 63, 1_188, carryOthersVotes: false);
 
             // The votes for checkpoint 117 go to the committee once they were all due; those a block carried do not. Once.
             Globals.BlockCasters = new System.Collections.Concurrent.ConcurrentBag<Peers>(new[] { "5.5.5.1", "5.5.5.2", "5.5.5.3" }.Select((ip, i) => new Peers { PeerIP = ip, ValidatorAddress = _seats[i + 3].Address }));
@@ -52,6 +52,64 @@ namespace VerifiedXCore.Tests
 
             await Through(1_200);
             Assert.Equal(10, Seated(_seats));
+        }
+
+        /// <summary>
+        /// The votes no block carries are to reach two members each. Those too few took are sent again at the next turns, to members
+        /// that did not take them, three turns in all for a checkpoint; one a block carries meanwhile is not. While this node knows
+        /// no committee, no turn is used.
+        /// </summary>
+        [Fact]
+        public async Task AVoteTheCommitteeDidNotTake_IsSentAgain_AFewTimes()
+        {
+            await Network(10, Start);
+            await Carry(60, 61, _seats);
+            await Carry(61, 62, _seats);
+            var (carried, leftOut) = (_seats.Take(6).ToList(), _seats.Skip(6).OrderBy(s => s.Address, StringComparer.Ordinal).ToList());
+            var sent = new List<(string Voter, string Ip)>();
+            Func<string, string, bool> takes = (_, _) => false;
+            FinalityVoteService.Post = (ip, json) =>
+            {
+                var voter = JObject.Parse(json).Value<string>("Text")!.Split('|')[^1];
+                lock (sent) sent.Add((voter, ip));
+                return Task.FromResult(takes(voter, ip) ? "held" : null);
+            };
+            async Task<List<(string Voter, string Ip)>> Turn()
+            {
+                sent.Clear();
+                await FinalityVoteService.StepAsync();
+                return sent.OrderBy(x => x.Voter, StringComparer.Ordinal).ThenBy(x => x.Ip, StringComparer.Ordinal).ToList();
+            }
+            Task VotesHeardAt(long tip) => RunTerm(carried, leftOut, Voting.Regular, 63, tip + 1, carryOthersVotes: false);   // the first block at which all votes for a checkpoint were due
+            void Committee(int members) => Globals.BlockCasters = new System.Collections.Concurrent.ConcurrentBag<Peers>(
+                Enumerable.Range(1, members).Select(i => new Peers { PeerIP = $"5.5.5.{i}", ValidatorAddress = _seats[i + 2].Address }));
+            List<(string, string)> ToBoth(IEnumerable<Seat> seats) => seats.SelectMany(s => new[] { (s.Address, "5.5.5.1"), (s.Address, "5.5.5.2") }).ToList();
+            try
+            {
+                await VotesHeardAt(1_157);
+                for (var i = 0; i < 4; i++) Assert.Empty(await Turn());
+                Committee(3);
+                for (var i = 0; i < SeatRollCallService.RelayTries; i++)
+                    Assert.Equal(leftOut.SelectMany(s => new[] { s.Address, s.Address }), (await Turn()).Select(x => x.Voter));
+                Assert.Empty(await Turn());
+
+                // One member takes them, but not the first seat's: the others' go to the other member only.
+                await VotesHeardAt(1_167);
+                Committee(2);
+                takes = (voter, ip) => ip == "5.5.5.1" && voter != leftOut[0].Address;
+                Assert.Equal(ToBoth(leftOut), await Turn());
+                takes = (_, _) => true;
+                Assert.Equal(ToBoth(leftOut.Take(1)).Concat(leftOut.Skip(1).Select(s => (s.Address, "5.5.5.2"))), await Turn());
+                Assert.Empty(await Turn());
+
+                // A block carries one of them after the first turn.
+                await VotesHeardAt(1_177);
+                takes = (_, _) => false;
+                Assert.Equal(ToBoth(leftOut), await Turn());
+                await Apply(1_178, VotesTx(new[] { Vote(leftOut[0], 62, 116) }, 1_178));
+                Assert.Equal(ToBoth(leftOut.Skip(1)), await Turn());
+            }
+            finally { Globals.BlockCasters = new System.Collections.Concurrent.ConcurrentBag<Peers>(); }
         }
 
         /// <summary>
