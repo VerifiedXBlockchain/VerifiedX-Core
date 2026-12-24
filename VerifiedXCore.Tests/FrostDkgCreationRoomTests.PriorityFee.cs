@@ -421,18 +421,19 @@ namespace VerifiedXCore.Tests
             ceremonies[state.CeremonyId] = state;
             void Cancel() => new VerifiedXCore.Bitcoin.Controllers.VBTCController().CancelCeremony(state.CeremonyId, key.Address).Wait();
             if (how == "cancelled while a part of an earlier fee waits") chain.Then = _ => Cancel();
-            var (attempts, asked, cancelling, answeredBeforeItEntered) = (0, 0, Task.CompletedTask, false);
+            var (attempts, asked, answeredBeforeItEntered) = (0, 0, false);
+            var cancelling = new System.Threading.Thread(Cancel);                              // another request's: a thread of its own
             bool StillWanted()
             {
                 var held = VerifiedXCore.Bitcoin.Controllers.VBTCController.StillHeld(state.CeremonyId, state);
                 if (attempts != 1) return held;
-                // Asked before the fee is checked, and once more as it enters the mempool.
+                // Asked as the next attempt begins, then before the fee is checked, and once more as it enters the mempool.
                 asked++;
-                if (asked == 1 && how == "cancelled while the fee is checked") Cancel();
-                if (asked == 2 && how == "cancelled as the fee enters the mempool")
+                if (asked == 2 && how == "cancelled while the fee is checked") Cancel();
+                if (asked == 3 && how == "cancelled as the fee enters the mempool")
                 {
-                    cancelling = Task.Run(Cancel);
-                    answeredBeforeItEntered = cancelling.Wait(300);
+                    cancelling.Start();
+                    answeredBeforeItEntered = cancelling.Join(300);
                 }
                 return held;
             }
@@ -457,7 +458,7 @@ namespace VerifiedXCore.Tests
                 var run = await chain.Until(FrostMPCService.CoordinateDKGCeremony(state.CeremonyId, key.Address, validators, 51,
                     participantShortfall: n => n >= 15 ? null : $"Only {n} validator(s) are reachable",
                     stillWanted: StillWanted));
-                await cancelling.WaitAsync(TimeSpan.FromSeconds(30));
+                if (how == "cancelled as the fee enters the mempool") Assert.True(cancelling.Join(30_000));
                 Assert.False(answeredBeforeItEntered);
                 Assert.Equal(cancelled ? 1 : 2, attempts);
 
