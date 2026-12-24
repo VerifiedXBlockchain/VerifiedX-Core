@@ -534,20 +534,56 @@ namespace VerifiedXCore.Bitcoin.Services
                 || VerifiedXCore.Trillium.ContractReadWork.CheckFailed(V2CheckKey(plain, digest));
         }
 
-        /// <summary>What a vault's code says of the vault, from the read that found it to be one.</summary>
+        /// <summary>
+        /// What a vault's code says of the vault, from the read that found it to be one. Holders: each named once, in the order
+        /// the code first names it. Every reader of them asks only whether there are any and who is among them
+        /// (<see cref="ResolveContractSnapshot"/>), which a name given again does not change.
+        /// </summary>
         private sealed record VaultFacts(bool Budgeted, bool IsS3C, string? DepositAddress, string[]? Holders);
+
+        /// <summary>
+        /// The most bytes of vault facts one generation of <see cref="_vaultFacts"/> holds (both together: twice this). Facts
+        /// that alone weigh more than <see cref="MaxKeptVaultFactsBytes"/> are not kept: they are read again when asked.
+        /// </summary>
+        internal const long VaultFactsBytesPerGeneration = 16L * 1024 * 1024;
+
+        /// <summary>
+        /// The most a vault's facts weigh and are kept (<see cref="VaultFactsBytes"/>): its key ceremony's most holders
+        /// (FrostDkgAttestation.MaxParticipants), each named in up to 64 characters, and a deposit address of up to 256.
+        /// A vault created under the ceremony rules (FrostDkgAttestation.Validate) never weighs more.
+        /// </summary>
+        internal const long MaxKeptVaultFactsBytes = FactsOverheadBytes + StringOverheadBytes + 2 * 256 + VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.MaxParticipants * (HolderOverheadBytes + 2 * 64);
+
+        private const long FactsOverheadBytes = 64, StringOverheadBytes = 32, HolderOverheadBytes = 8 + StringOverheadBytes;
+
+        /// <summary>About what the facts take in memory: each text's characters (two bytes each) and its object, and a holder's place in the list.</summary>
+        internal static long VaultFactsBytes(string? depositAddress, IReadOnlyCollection<string?>? holders) =>
+            FactsOverheadBytes + StringOverheadBytes + 2L * (depositAddress?.Length ?? 0)
+            + (holders == null ? 0 : holders.Sum(h => HolderOverheadBytes + 2L * (h?.Length ?? 0)));
 
         /// <summary>
         /// The facts of vaults read before, by the digest of their code and whether its runs had limits, as for the V2 cache: a vault's code is plain (LedgerIntegrityRules.VaultCodeIsPlain),
         /// so it says the same every time, and one lock, vote or transfer after another does not run it again to be told.
+        /// Bounded in bytes as well as in entries.
         /// </summary>
-        private static readonly VerifiedXCore.Utilities.TwoGenerationCache<(string Digest, bool RunLimited), VaultFacts> _vaultFacts = new(1_024);
+        private static readonly VerifiedXCore.Utilities.TwoGenerationCache<(string Digest, bool RunLimited), VaultFacts> _vaultFacts =
+            new(1_024, VaultFactsBytesPerGeneration, f => VaultFactsBytes(f.DepositAddress, f.Holders) is var bytes && bytes <= MaxKeptVaultFactsBytes ? bytes : long.MaxValue);
+
+        /// <summary>Tests only: how many vault facts are kept, and what they weigh.</summary>
+        internal static (int Entries, long Bytes) KeptVaultFactsForTests()
+        {
+            var kept = _vaultFacts.ValuesForTests();
+            return (kept.Count, kept.Sum(f => VaultFactsBytes(f.DepositAddress, f.Holders)));
+        }
+
+        /// <summary>Tests only: forgets every vault's kept facts, as a start does.</summary>
+        internal static void ForgetVaultFactsForTests() => _vaultFacts.Clear();
 
         private static VaultFacts? KeepVaultFacts(string digest, bool budgeted, bool runLimited, SmartContractMain? scMain)
         {
             if (scMain?.Features?.FirstOrDefault(f => f != null && f.FeatureName == FeatureName.TokenizationV2)?.FeatureFeatures is not TokenizationV2Feature feature)
                 return null;
-            var facts = new VaultFacts(budgeted, feature.IsS3C, feature.DepositAddress, feature.ValidatorAddressesSnapshot?.ToArray());
+            var facts = new VaultFacts(budgeted, feature.IsS3C, feature.DepositAddress, feature.ValidatorAddressesSnapshot?.Distinct(StringComparer.Ordinal).ToArray());
             _vaultFacts.Set((digest, runLimited), facts);
             return facts;
         }

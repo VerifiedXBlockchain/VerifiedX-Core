@@ -1,0 +1,256 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading.Tasks;
+using Newtonsoft.Json;
+using VerifiedXCore.Bitcoin.Services;
+using VerifiedXCore.Data;
+using VerifiedXCore.EllipticCurve;
+using VerifiedXCore.Extensions;
+using VerifiedXCore.Models;
+using VerifiedXCore.Models.SmartContracts;
+using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// What VBTCService keeps of a vault it has read (its deposit address, whether it is S3C, its holders) names each holder
+    /// once, whatever the vault's code repeats, and the table is bounded in bytes: facts heavier than any vault its key
+    /// ceremony could make are answered and not kept. Every reader answers as it did: who the holders are does not change.
+    /// </summary>
+    [Collection("DbContextSequential")]
+    public class VaultFactsBoundTests : IDisposable
+    {
+        private const string Deposit = "tb1pvaultfactsdeposit0000000000000000000000000000000000000";
+        private readonly string _tempRoot;
+        private readonly string? _priorCustomPath = Globals.CustomPath;
+        private readonly Block _priorLastBlock = Globals.LastBlock;
+        private readonly long _priorPathAudit = Globals.PathAuditRulesHeight;
+        private readonly string _priorValidatorAddress = Globals.ValidatorAddress;
+        private readonly bool _priorIsBlockCaster = Globals.IsBlockCaster;
+        private readonly (PrivateKey Key, string Pub, string Address) _owner = NewKey();
+        private readonly (PrivateKey Key, string Pub, string Address) _stranger = NewKey();
+
+        public VaultFactsBoundTests()
+        {
+            _tempRoot = Path.Combine(Path.GetTempPath(), $"vault_facts_bound_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
+            Directory.CreateDirectory(_tempRoot);
+            Globals.CustomPath = _tempRoot;
+            DbContext.Initialize();
+            Globals.LastBlock = new Block { Height = 10_000, Timestamp = TimeUtil.GetTime() };
+            Globals.PathAuditRulesHeight = 1; // a vault's code is plain, and its facts are kept
+            Globals.ValidatorAddress = "";
+            Globals.IsBlockCaster = false;
+            foreach (var k in new[] { _owner, _stranger })
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = k.Address, Balance = 100M, Nonce = 0 });
+            VBTCService.ForgetVaultFactsForTests();
+        }
+
+        public void Dispose()
+        {
+            VBTCService.ForgetVaultFactsForTests();
+            Globals.PathAuditRulesHeight = _priorPathAudit;
+            Globals.LastBlock = _priorLastBlock;
+            Globals.ValidatorAddress = _priorValidatorAddress;
+            Globals.IsBlockCaster = _priorIsBlockCaster;
+            try { DbContext.CloseDB(); } catch { }
+            Globals.CustomPath = _priorCustomPath;
+            try { Directory.Delete(_tempRoot, recursive: true); } catch { }
+        }
+
+        private static (PrivateKey Key, string Pub, string Address) NewKey()
+        {
+            var key = new PrivateKey("secp256k1");
+            var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
+            return (key, pub, AccountData.GetHumanAddress(pub));
+        }
+
+        private static readonly string[] Holders = { "xVaultFactsHolderA", "xVaultFactsHolderB", "xVaultFactsHolderC" };
+
+        private string StoreVault(IEnumerable<string> snapshot)
+        {
+            var uid = Guid.NewGuid().ToString("N") + ":1786715889";
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+            {
+                SmartContractUID = uid, ContractData = VbtcTestContracts.VaultContractData(uid, _owner.Address, Deposit, snapshot: snapshot),
+                MinterAddress = _owner.Address, OwnerAddress = _owner.Address, SCStateTreiTokenizationTXes = new List<SmartContractStateTreiTokenizationTX>(),
+            });
+            return uid;
+        }
+
+        private Transaction StrangersBridgeLock(string uid)
+        {
+            const long sats = 1_000_000;
+            var tx = new Transaction
+            {
+                Timestamp = TimeUtil.GetTime(), FromAddress = _stranger.Address, ToAddress = _stranger.Address, Amount = 0.0M, Fee = 0, Nonce = 0,
+                TransactionType = TransactionType.VBTC_V2_BRIDGE_LOCK,
+                Data = JsonConvert.SerializeObject(new
+                {
+                    Function = "VBTCBridgeLock()", ContractUID = uid, LockId = Guid.NewGuid().ToString("N"),
+                    Amount = sats / 100_000_000M, AmountSats = sats, EvmDestination = "0x" + new string('1', 40),
+                }),
+            };
+            tx.Fee = VerifiedXCore.Services.FeeCalcService.CalculateTXFee(tx);
+            tx.Build();
+            tx.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, _stranger.Key, _stranger.Pub);
+            return tx;
+        }
+
+        /// <summary>
+        /// Bridge locks from someone who holds nothing on vaults whose code repeats their holder list thousands of times: each is
+        /// refused, and what is kept of each vault names its three holders once, not the list as the code repeats it.
+        /// </summary>
+        [Fact]
+        public async Task RefusedLocksOnVaultsThatRepeatTheirHolders_KeepEachHolderOnce()
+        {
+            var repeated = Enumerable.Repeat(Holders, 2_000).SelectMany(h => h).ToList();
+            var vaults = Enumerable.Range(0, 5).Select(_ => StoreVault(repeated)).ToList();
+
+            foreach (var uid in vaults)
+            {
+                using (ElectrumCheckScope.Enter(ElectrumCheckMode.PeerAdmission))
+                {
+                    var (ok, why) = await TransactionValidatorService.VerifyTX(StrangersBridgeLock(uid));
+                    Assert.False(ok);
+                    Assert.Contains("Insufficient vBTC balance", why); // refused after the vault was read as one, and as not S3C
+                }
+            }
+
+            var (entries, bytes) = VBTCService.KeptVaultFactsForTests();
+            Assert.InRange(entries, 1, vaults.Count * 2); // one for each kind of read at most
+            Assert.True(bytes <= entries * VBTCService.VaultFactsBytes(Deposit, Holders), $"{bytes:N0} bytes kept for {entries} vaults");
+        }
+
+        /// <summary>
+        /// The holders and cancellation voters of a vault that repeats its holders: the same set as its code names, the first
+        /// time and from what is kept, and the same as where nothing is kept (below the plain-code rule).
+        /// </summary>
+        [Fact]
+        public void AVaultThatRepeatsItsHolders_HasTheSameHoldersAndVoters_AsItsCodeNames()
+        {
+            var uid = StoreVault(Enumerable.Repeat(Holders, 50).SelectMany(h => h));
+            var state = SmartContractStateTrei.GetSmartContractState(uid)!;
+            var named = ((TokenizationV2Feature)SmartContractMain.ReadStored(state).Features!
+                .Single(f => f.FeatureName == FeatureName.TokenizationV2).FeatureFeatures).ValidatorAddressesSnapshot!;
+            Assert.Equal(150, named.Count);
+            var expected = new HashSet<string>(named);
+
+            Globals.PathAuditRulesHeight = long.MaxValue; // nothing kept: the code's own list
+            Assert.Equal(named, VBTCService.ResolveContractSnapshot(uid));
+            Assert.Equal(expected, VBTCService.ResolveCancellationVoterSet(uid, 10));
+            Assert.Equal(0, VBTCService.KeptVaultFactsForTests().Entries);
+            Globals.PathAuditRulesHeight = 1;
+
+            var first = VBTCService.ResolveContractSnapshot(uid);
+            Assert.Equal(Holders, first); // each once, in the order the code first names it
+            Assert.Equal(1, VBTCService.KeptVaultFactsForTests().Entries);
+            Assert.Equal(expected, VBTCService.ResolveCancellationVoterSet(uid, 10));
+            var kept = VBTCService.ResolveContractSnapshot(uid);
+            Assert.Equal(Holders, kept);
+            Assert.All(named, h => Assert.Contains(h, kept));
+            Assert.DoesNotContain(_stranger.Address, kept);
+        }
+
+        /// <summary>An honest vault, each holder named once: its holders read exactly as its code lists them, cold and kept, and its facts are kept.</summary>
+        [Fact]
+        public void AnHonestVault_ReadsItsHoldersAsListed_AndIsKept()
+        {
+            var listed = new[] { "xVaultFactsHolderC", "xVaultFactsHolderA", "xVaultFactsHolderB" };
+            var uid = StoreVault(listed);
+
+            Assert.Equal(listed, VBTCService.ResolveContractSnapshot(uid));
+            Assert.Equal(listed, VBTCService.ResolveContractSnapshot(uid));
+            Assert.Equal(Deposit, VBTCService.ResolveDepositAddress(SmartContractStateTrei.GetSmartContractState(uid)!, null));
+            Assert.False(VBTCService.ResolveContractIsS3C(uid));
+            var (entries, bytes) = VBTCService.KeptVaultFactsForTests();
+            Assert.Equal(1, entries);
+            Assert.Equal(VBTCService.VaultFactsBytes(Deposit, listed), bytes);
+        }
+
+        /// <summary>
+        /// A vault naming more distinct holders than any key ceremony has: its holders are answered in full every time, and
+        /// nothing of it is kept.
+        /// </summary>
+        [Fact]
+        public void FactsHeavierThanAnyCeremonysVault_AreAnswered_AndNotKept()
+        {
+            var many = Enumerable.Range(0, VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.MaxParticipants + 100)
+                .Select(i => "xVaultFactsHolder" + i.ToString("D6") + new string('h', 64)).ToList();
+            Assert.True(VBTCService.VaultFactsBytes(Deposit, many) > VBTCService.MaxKeptVaultFactsBytes);
+            var uid = StoreVault(many);
+
+            Assert.Equal(many, VBTCService.ResolveContractSnapshot(uid));
+            Assert.Equal(new HashSet<string>(many), VBTCService.ResolveCancellationVoterSet(uid, 10));
+            Assert.Equal(many, VBTCService.ResolveContractSnapshot(uid));
+            Assert.Equal(0, VBTCService.KeptVaultFactsForTests().Entries);
+        }
+
+        /// <summary>The largest facts a ceremony's vault can have are kept.</summary>
+        [Fact]
+        public void TheLargestFactsACeremonysVaultCanHave_AreKept()
+        {
+            var most = Enumerable.Range(0, VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.MaxParticipants)
+                .Select(i => ("xVaultFactsHolder" + i.ToString("D6") + new string('h', 64))[..64]).ToList();
+            Assert.True(VBTCService.VaultFactsBytes(new string('a', 256), most) <= VBTCService.MaxKeptVaultFactsBytes);
+            var uid = StoreVault(most);
+            Assert.Equal(most, VBTCService.ResolveContractSnapshot(uid));
+            Assert.Equal(1, VBTCService.KeptVaultFactsForTests().Entries);
+        }
+    }
+
+    /// <summary>The weighed bound of <see cref="TwoGenerationCache{TKey, TValue}"/>, and its count bound unchanged without one.</summary>
+    public class TwoGenerationCacheWeightTests
+    {
+        [Fact]
+        public void AWeighedCache_NeverHoldsMoreThanTwoGenerationsOfWeight()
+        {
+            var cache = new TwoGenerationCache<int, string>(1_000, 100, s => s.Length);
+            for (var i = 0; i < 500; i++)
+            {
+                cache.Set(i, new string('x', 1 + i % 30));
+                Assert.True(cache.ValuesForTests().Sum(v => v.Length) <= 200);
+            }
+            Assert.True(cache.TryGet(499, out var last) && last.Length == 1 + 499 % 30); // the newest is kept
+        }
+
+        [Fact]
+        public void AValueHeavierThanAGeneration_IsNotKept_AndWhatItsKeyHeldIsDropped()
+        {
+            var cache = new TwoGenerationCache<string, string>(10, 100, s => s.Length, StringComparer.Ordinal);
+            cache.Set("a", "small");
+            cache.Set("b", "other");
+            cache.Set("a", new string('x', 101));
+            Assert.False(cache.TryGet("a", out _));
+            Assert.True(cache.TryGet("b", out var b) && b == "other");
+        }
+
+        [Fact]
+        public void ReplacingAValue_CountsOnlyTheNewWeight()
+        {
+            var cache = new TwoGenerationCache<string, string>(10, 100, s => s.Length, StringComparer.Ordinal);
+            cache.Set("a", new string('x', 60));
+            cache.Set("b", new string('y', 30));
+            cache.Set("a", new string('z', 60)); // 60 + 30: the first 60 is no longer held, so this generation stays
+            cache.Set("c", new string('w', 50)); // turns that generation old, with "b" in it
+            Assert.True(cache.TryGet("b", out _));
+            Assert.True(cache.TryGet("a", out var a) && a[0] == 'z');
+        }
+
+        [Fact]
+        public void WithoutAWeight_TheCountAloneBoundsIt()
+        {
+            var cache = new TwoGenerationCache<int, string>(2);
+            cache.Set(1, new string('x', 10_000));
+            cache.Set(2, new string('x', 10_000));
+            cache.Set(3, new string('x', 10_000));
+            Assert.True(cache.TryGet(1, out _)); // in the old generation: still held
+            cache.Set(4, "x");
+            cache.Set(5, "x");
+            Assert.False(cache.TryGet(2, out _));
+        }
+    }
+}
