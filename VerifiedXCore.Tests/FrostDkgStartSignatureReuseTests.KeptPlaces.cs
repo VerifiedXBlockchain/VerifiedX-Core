@@ -65,22 +65,26 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The coordinator's own loop, and this validator's own start route in the place of every validator that does not fail: all are full,
-        /// the fee is paid once, and as many validators as the floor can spare fail at the last step, one attempt after another.
+        /// the fee is paid once, and as many validators as the floor can spare fail at the last step, one attempt after another. Or, once
+        /// the fee counts no more, a few validators more count on the network, and each of them has places for fewer ceremonies.
         /// </summary>
         [Theory]
-        [InlineData(40, true)]
-        [InlineData(162, true)]
-        [InlineData(162, false)] // the owner's own node, not a web wallet's coordinator
-        [InlineData(512, true)]
-        public async Task ACreationThatPaid_CompletesWithAsManySlowFailingValidatorsAsTheFloorCanSpare(int n, bool webWallet)
+        [InlineData(40, true, false)]
+        [InlineData(162, true, false)]
+        [InlineData(162, false, false)] // the owner's own node, not a web wallet's coordinator
+        [InlineData(512, true, false)]
+        [InlineData(500, true, true)]
+        public async Task ACreationThatPaid_CompletesWithAsManySlowFailingValidatorsAsTheFloorCanSpare(int n, bool webWallet, bool moreCount)
         {
             using var server = await ParticipantServer();
             using var gate = Gate(atTheHeight: true);
             using var checks = new CountedChecks();
             var owner = Signers[3];
             using var room = new FewPlaces(owner.Address) { Paid = 0M };
-            FrostSessionStorage.CeremonyValidatorsForTests = () => n;
+            var count = n;
+            FrostSessionStorage.CeremonyValidatorsForTests = () => count;
             OthersTakeEveryFreePlace();
+            var places = FrostSessionStorage.DkgPlaces(rekey: false);
             var needed = FrostDkgAttestation.RequiredParticipants(n, FrostDkgAttestation.PublicParticipationShare);
             var all = Enumerable.Range(0, n).Select(i => new VBTCValidator { ValidatorAddress = $"xK{i:D3}", IPAddress = "127.0.0.1" }).ToList();
             var failing = all.Skip(needed).Select(v => v.ValidatorAddress).ToHashSet(StringComparer.Ordinal);
@@ -89,7 +93,9 @@ namespace VerifiedXCore.Tests
             {
                 now += seconds;
                 TimePasses(seconds);
-                if (paid > 0 && now - paidAt >= FeeCountsSeconds) room.Paid = 0M;
+                if (paid == 0 || now - paidAt < FeeCountsSeconds) return;
+                room.Paid = 0M;
+                while (moreCount && FrostSessionStorage.DkgPlaces(rekey: false) == places) count++;
             }
 
             FrostMPCService.AttemptRunnerForTests = async (_, _, participants, _, _) =>
@@ -99,7 +105,7 @@ namespace VerifiedXCore.Tests
                 checks.Now += 60_000;
                 var (start, sign) = NextStart(webWallet, owner);
                 var (status, body) = await TryStart(server, StartedFrom, start);
-                Assert.True(PlacesTaken() <= FrostSessionStorage.DkgPlaces(rekey: false));
+                Assert.True(PlacesTaken() <= places);
                 if (status != HttpStatusCode.OK)
                 {
                     Assert.Contains(DkgPriorityFee.Marker, body);
@@ -659,6 +665,8 @@ namespace VerifiedXCore.Tests
         {
             private readonly HttpMessageInvoker _server;
             private readonly bool _older;
+            private readonly System.Collections.Concurrent.ConcurrentQueue<(string Path, HttpStatusCode Status)> _answers = new();
+            public int Answered(string step, HttpStatusCode status) => _answers.Count(a => a.Path.EndsWith("/" + step, StringComparison.Ordinal) && a.Status == status);
             /// <summary>So many requests are lost on the way first.</summary>
             public int Lost;
             /// <summary>An answer is on its way for so long.</summary>
@@ -667,8 +675,9 @@ namespace VerifiedXCore.Tests
             protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel)
             {
                 if (Interlocked.Decrement(ref Lost) >= 0) throw new System.IO.IOException("lost on the way");
-                var answer = await _server.SendAsync(request, cancel);
+                var answer = await _server.SendAsync(request, cancel).WaitAsync(cancel); // a cancelled request ends here at once, and is only told so there
                 if (_older) answer.Headers.Remove(KeptDkgPlace.Header);
+                _answers.Enqueue((request.RequestUri!.AbsolutePath, answer.StatusCode));
                 await Task.Delay(Late, cancel);
                 return answer;
             }
@@ -677,6 +686,7 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// The validators of one creation as its coordinator meets them, with the library's own key: every one of them takes part and finishes.
         /// Or, with one that sits out, they ask for the fee at the first attempt, and one of them is busy in the second, at its end or its start.
+        /// That one takes every start and does nothing more, should the creation run with it.
         /// </summary>
         private sealed class AWholeCeremony : HttpMessageHandler
         {
@@ -788,8 +798,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The coordinator's own loop: beside each attempt after the fee a start goes to the validator that sits out, once the others have
-        /// answered theirs, also when one of them refused it. It is given up before the next attempt begins, and with the last one that
-        /// validator is told that the creation has its key.
+        /// answered theirs, also when one of them refused it. It is given up before the next attempt begins, and after the last one that
+        /// validator is told that the creation has its key, for each start it took: the place may be the earlier one's.
         /// </summary>
         [Theory]
         [InlineData("result")]
@@ -799,12 +809,7 @@ namespace VerifiedXCore.Tests
             using var server = await ParticipantServer();                                   // the validators' registered keys
             using var gate = Gate(atTheHeight: true);
             var (owner, sitsOut, uid) = (Signers[3], Signers[2], FrostDkgAttestation.NewContractUid(Signers[3].Address));
-            var key = FrostCoordinatorKeys.NewFor(uid)!;
-            var signed = Enumerable.Range(0, 8).Select(i =>
-            {
-                var from = DelegatedStart(i == 0 ? uid : FrostDkgAttestation.NewContractUid(owner.Address), owner, key, sessionId: FrostDkgLeaderAuth.NewSessionId(owner.Address));
-                return new PreSignedLeaderAuth { Coordinator = key, SessionId = from.SessionId, ContractUid = from.SmartContractUID, StartTimestamp = from.Timestamp, StartSignature = from.LeaderSignature, DelegationSignature = from.DelegationSignature };
-            }).ToList();
+            var signed = Attempts(owner, uid, 8);
             var (prior, priorCeremony, priorLibrary, priorNetwork) = (FrostMPCService.SigningHttpForTests, FrostMPCService.CeremonyHttpForTests, Globals.FrostFFIAvailable, Globals.BTCNetwork);
             try
             {
@@ -816,12 +821,14 @@ namespace VerifiedXCore.Tests
                 var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, ceremony.Validators(), 51, preSignedAuths: signed, participantShortfall: k => k >= 3 ? null : $"Only {k}", payPriorityFee: () => Task.FromResult(true));
                 Assert.True(run.Result != null, $"{run.Error} {string.Join("; ", run.Excluded.Values)}");
                 Assert.Equal((3, 3), (run.Attempts, run.Result!.ParticipantAddresses.Count));
-                Assert.True(SpinWait.SpinUntil(() => ceremony.Came.Any(c => c.By == sitsOut.Address && c.Abort is { Finished: true }), TimeSpan.FromSeconds(5)));
+                Assert.True(SpinWait.SpinUntil(() => ceremony.Came.Count(c => c.By == sitsOut.Address && c.Abort is { Finished: true }) >= 2, TimeSpan.FromSeconds(5)));
 
                 var came = ceremony.Came.ToList();
                 var itsOwn = came.Where(c => c.By == sitsOut.Address).ToList();
-                Assert.Equal(new[] { (signed[1].SessionId, "start"), (signed[1].SessionId, "ABORT"), (signed[2].SessionId, "start"), (signed[2].SessionId, "FINISHED") },
-                    itsOwn.Select(c => c.Start != null ? (c.Start.SessionId, "start") : (c.Abort!.SessionId, c.Abort.Finished ? "FINISHED" : "ABORT")));
+                Assert.Equal(new[] { (signed[1].SessionId, "start"), (signed[1].SessionId, "ABORT"), (signed[2].SessionId, "start") },
+                    itsOwn.Take(3).Select(c => c.Start != null ? (c.Start.SessionId, "start") : (c.Abort!.SessionId, c.Abort.Finished ? "FINISHED" : "ABORT")));
+                Assert.All(itsOwn.Skip(3), c => Assert.True(c.Abort is { Finished: true }));
+                Assert.Equal(new[] { signed[1].SessionId, signed[2].SessionId }.OrderBy(s => s, StringComparer.Ordinal), itsOwn.Skip(3).Select(c => c.Abort!.SessionId).OrderBy(s => s, StringComparer.Ordinal));
                 Assert.All(itsOwn.Where(c => c.Start != null), c =>
                 {
                     Assert.Equal(Signers.Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal), c.Start!.ParticipantAddresses.OrderBy(a => a, StringComparer.Ordinal));
@@ -836,6 +843,54 @@ namespace VerifiedXCore.Tests
                 (Globals.FrostFFIAvailable, Globals.BTCNetwork) = (priorLibrary, priorNetwork);
                 FrostMPCService.RecentDkgFailures.Clear();
             }
+        }
+
+        /// <summary>
+        /// A validator that took its place and was dropped later keeps it for the start it took: it is told that the creation has its key as
+        /// well, and not before that. Anybody told sooner could pass it on to those whose place the creation still needs.
+        /// </summary>
+        [Fact]
+        public async Task TheCoordinator_TellsADroppedValidatorToo_OnceTheCreationHasItsKey()
+        {
+            using var server = await ParticipantServer();                                   // the validators' registered keys
+            using var gate = Gate(atTheHeight: true);
+            var (owner, dropped, uid) = (Signers[3], Signers[2], FrostDkgAttestation.NewContractUid(Signers[3].Address));
+            var signed = Attempts(owner, uid, 8);
+            var (prior, priorCeremony, priorLibrary, priorNetwork) = (FrostMPCService.SigningHttpForTests, FrostMPCService.CeremonyHttpForTests, Globals.FrostFFIAvailable, Globals.BTCNetwork);
+            try
+            {
+                var ceremony = new AWholeCeremony(Signers.Where(s => s != dropped), dropped, busyAt: "none");
+                (Globals.FrostFFIAvailable, Globals.BTCNetwork) = (true, FrostDkgAttestation.ConsensusNetwork);
+                FrostMPCService.RecentDkgFailures.Clear();
+                FrostMPCService.UnshownDkgFailures.Clear();
+                FrostMPCService.SigningHttpForTests = FrostMPCService.CeremonyHttpForTests = new HttpClient(ceremony) { Timeout = TimeSpan.FromSeconds(10) };
+                var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, ceremony.Validators(), 51, preSignedAuths: signed, participantShortfall: k => k >= 3 ? null : $"Only {k}", payPriorityFee: () => Task.FromResult(true));
+                Assert.True(run.Result != null, $"{run.Error} {string.Join("; ", run.Excluded.Values)}");
+                Assert.Equal((3, dropped.Address), (run.Attempts, Assert.Single(run.Excluded).Key));
+                bool Finished((string By, FrostDKGStartRequest? Start, FrostDKGAbortRequest? Abort) c) => c.Abort is { Finished: true };
+                Assert.True(SpinWait.SpinUntil(() => ceremony.Came.Count(Finished) >= 3, TimeSpan.FromSeconds(5))); // the older one knows no such message
+                var came = ceremony.Came.ToList();
+                Assert.Equal(signed[1].SessionId, Assert.Single(came, c => c.By == dropped.Address && Finished(c)).Abort!.SessionId);
+                Assert.True(came.FindIndex(Finished) > came.FindLastIndex(c => c.Start != null), "told before the last attempt began");
+            }
+            finally
+            {
+                (FrostMPCService.SigningHttpForTests, FrostMPCService.CeremonyHttpForTests) = (prior, priorCeremony);
+                (Globals.FrostFFIAvailable, Globals.BTCNetwork) = (priorLibrary, priorNetwork);
+                FrostMPCService.RecentDkgFailures.Clear();
+                FrostMPCService.UnshownDkgFailures.Clear();
+            }
+        }
+
+        /// <summary>What the owner of a web wallet signs for a creation of so many attempts, and its coordinator's key.</summary>
+        private List<PreSignedLeaderAuth> Attempts(V owner, string uid, int count)
+        {
+            var key = FrostCoordinatorKeys.NewFor(uid)!;
+            return Enumerable.Range(0, count).Select(i =>
+            {
+                var from = DelegatedStart(i == 0 ? uid : FrostDkgAttestation.NewContractUid(owner.Address), owner, key, sessionId: FrostDkgLeaderAuth.NewSessionId(owner.Address));
+                return new PreSignedLeaderAuth { Coordinator = key, SessionId = from.SessionId, ContractUid = from.SmartContractUID, StartTimestamp = from.Timestamp, StartSignature = from.LeaderSignature, DelegationSignature = from.DelegationSignature };
+            }).ToList();
         }
 
         /// <summary>
@@ -886,6 +941,43 @@ namespace VerifiedXCore.Tests
             finally { (FrostMPCService.SigningHttpForTests, FrostMPCService.HoldPlacesAgainAfter) = (prior, priorAgain); }
         }
 
+        /// <summary>
+        /// A start to hold a place is still being looked at when the attempt is over: the word that gives it up finds nothing there, so the start
+        /// must not take its place after that. The fee pays for one, and the creation's next start would be asked for a second.
+        /// </summary>
+        [Fact]
+        public async Task APlaceIsNotHeld_OnceTheAttemptIsOver()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            using var steps = new StartSteps();
+            var owner = FundedKey();
+            using var room = new FewPlaces(owner.Address);
+            OthersTakeEveryFreePlace();
+            var uid = FrostDkgAttestation.NewContractUid(owner.Address);
+            var key = FrostCoordinatorKeys.NewFor(uid)!;
+            var from = DelegatedStart(uid, owner, key, sessionId: FrostDkgLeaderAuth.NewSessionId(owner.Address));
+            var signed = new PreSignedLeaderAuth { Coordinator = key, SessionId = from.SessionId, ContractUid = uid, StartTimestamp = from.Timestamp, StartSignature = from.LeaderSignature, DelegationSignature = from.DelegationSignature };
+            var validators = Signers.Select(s => new VBTCValidator { ValidatorAddress = s.Address, IPAddress = "45.33.0.7" }).ToList();
+            var prior = FrostMPCService.SigningHttpForTests;
+            try
+            {
+                var way = new ToTheServer(server, older: false);
+                FrostMPCService.SigningHttpForTests = new HttpClient(way);
+                var here = validators.Where(v => v.ValidatorAddress == Globals.ValidatorAddress).ToList();
+                steps.Hold("before-note", 1);
+                var letGo = FrostMPCService.HoldPlaces(from.SessionId, uid, owner.Address, validators.Except(here).ToList(), here, 51, signed);
+                await steps.Reached("before-note", 1);
+                await letGo(false);
+                Assert.Equal(1, way.Answered("abort", HttpStatusCode.NotFound));
+                steps.Release("before-note", 1);
+                Assert.False(SpinWait.SpinUntil(() => FrostSessionStorage.DKGSessions.ContainsKey(from.SessionId), TimeSpan.FromSeconds(1)));
+                await Taken(server, NextStart(true, owner).Start);
+            }
+            finally { FrostMPCService.SigningHttpForTests = prior; }
+        }
+
         /// <summary>The coordinator's own start, sent to this validator's own route: the answer says that it keeps places, a repeated start's and a refusal's too.</summary>
         [Theory]
         [InlineData(false, false)]
@@ -915,7 +1007,7 @@ namespace VerifiedXCore.Tests
                     _opened.Add(from.SessionId);
                     Assert.Equal(full ? validators.Count : 0, failed.Values.Count(why => why == FrostMPCService.PriorityFeeNeededFailure));
                     Assert.Equal(full ? validators.Count : 0, failed.Count);
-                    Assert.Equal(older ? 0 : validators.Count, attempt.KeepPlaces.Count);
+                    Assert.Equal((older ? 0 : validators.Count, older || full ? 0 : validators.Count), (attempt.KeepPlaces.Count, attempt.TookPlace.Count));
                 }
             }
             finally { FrostMPCService.SigningHttpForTests = prior; }

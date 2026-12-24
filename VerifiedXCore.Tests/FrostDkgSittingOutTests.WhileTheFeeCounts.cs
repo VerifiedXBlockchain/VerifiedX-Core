@@ -59,12 +59,14 @@ namespace VerifiedXCore.Tests
             {
                 var paidAt = _paidAt + (Behind.TryGetValue(a, out var behind) ? behind : 0);
                 var counts = height >= paidAt && height < paidAt + FrostSessionStorage.DkgTicketBlocks;
-                var kept = !Older.Contains(a) && _place.TryGetValue(a, out var since) && height - since <= FrostSessionStorage.DKG_PLACE_KEPT_SECONDS / 12;
+                var kept = HasPlace(a, height);
                 if (busy && NoRoomIn.TryGetValue(a, out var attempts) && attempts.Contains(Asked.Count)) return "refused the DKG start (HTTP 429)";
                 if (!counts && !kept && !Roomy.Contains(a)) return FrostMPCService.PriorityFeeNeededFailure;
                 _place[a] = height;
                 return null;
             }
+
+            private bool HasPlace(string a, long height) => !Older.Contains(a) && _place.TryGetValue(a, out var since) && height - since <= FrostSessionStorage.DKG_PLACE_KEPT_SECONDS / 12;
 
             private Task<FrostMPCService.DkgAttempt> Run(string uid, string session, List<VBTCValidator> participants, PreSignedLeaderAuth? auth, bool wholeSet)
             {
@@ -77,9 +79,11 @@ namespace VerifiedXCore.Tests
                         attempt.Failed[a] = why;
                         attempt.Busy.Add(a);
                     }
-                // Asked once the others have answered: for half a minute, and, busy then, again a little later.
+                // Asked once the others have answered: for a few seconds after a refusal, else for half a minute. Later in the attempt a start
+                // refused for want of a place is not taken any more (FrostSessionStorage.DKG_FEE_ASKED_SECONDS): only one that has the
+                // creation's place, and was too busy to look at the start, takes it then.
                 foreach (var a in Held[^1])
-                    if (Refuses(a, height + 1) is { } why && why != FrostMPCService.PriorityFeeNeededFailure && attempt.Failed.Count == 0) Refuses(a, height + 4, busy: false);
+                    if (Refuses(a, height) != null && attempt.Failed.Count == 0) Refuses(a, height + 2, busy: !HasPlace(a, height + 2));
                 if (attempt.Failed.Count > 0)
                 {
                     BlocksPass(1);

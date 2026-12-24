@@ -282,6 +282,8 @@ namespace VerifiedXCore.Bitcoin.Services
             public readonly HashSet<string> RefusedStart = new(StringComparer.Ordinal);
             /// <summary>The ones that said in their answer to the start that they keep a place the fee was paid for (<see cref="KeptDkgPlace.Header"/>).</summary>
             public readonly HashSet<string> KeepPlaces = new(StringComparer.Ordinal);
+            /// <summary>Of <see cref="KeepPlaces"/>: the ones that took the start, or one of their own beside it (<see cref="HoldPlaces"/>).</summary>
+            public readonly HashSet<string> TookPlace = new(StringComparer.Ordinal);
             public string? Error;
             /// <summary>The hash of the start every participant opened its session with (reports are signed over it).</summary>
             public string? StartBodyHash;
@@ -497,6 +499,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var feeAsked = payPriorityFee == null;                         // the fee is asked of the owner once, whether it could be paid or not
             var feePaid = false;
             var keepPlaces = new HashSet<string>(StringComparer.Ordinal);  // said that a place the fee was paid for stays the ceremony's when it counts no more
+            var tookPlace = new Dictionary<string, (string SessionId, PreSignedLeaderAuth? Auth)>(StringComparer.Ordinal); // the last start of a failed attempt that each of those took
             string? ShortfallOf(int count) => count < FrostDkgAttestation.MinParticipants
                 ? $"Only {count} validator(s) remain; a key ceremony needs at least {FrostDkgAttestation.MinParticipants}."
                 : participantShortfall?.Invoke(count);
@@ -612,6 +615,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 keepPlaces.UnionWith(outcome.KeepPlaces);
                 if (outcome.Result != null)
                 {
+                    // One that was dropped, or sat the last attempt out, keeps the place of the last start it took: that is free now too. It is
+                    // not told before the creation has its key: it could pass that on, to a validator whose place the creation still needs.
+                    foreach (var took in tookPlace.Where(t => outcome.Result.ParticipantAddresses?.Contains(t.Key) != true).GroupBy(t => t.Value, t => t.Key))
+                        _ = AbortDkgAttempt(took.Key.SessionId, leaderAddress, validators.Where(v => took.Contains(v.ValidatorAddress)).ToList(), took.Key.Auth, finished: true);
                     run.Result = outcome.Result;
                     run.ContractUID = contractUid;
                     run.Error = null;
@@ -622,6 +629,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     return Ended();
                 }
 
+                foreach (var address in outcome.TookPlace) tookPlace[address] = (sessionId, auth);
                 run.Error = outcome.Error ?? "The key ceremony failed.";
                 // No fee wins a place for a start that a web wallet's owner signed alone (FrostSessionStorage.DkgPlaceToTake).
                 var feeWinsAPlace = auth == null || auth.Coordinator != null;
@@ -849,7 +857,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 // Start: FROST DKG needs every participant from here on.
                 await BroadcastDKGStart(sessionId, contractUid, leaderAddress, validators, threshold, preSignedAuth, attempt.Failed, rekeyOf, attempt.Busy, attempt);
-                if (holdPlaceAt is { Count: > 0 }) letGo = HoldPlaces(sessionId, contractUid, leaderAddress, validators, holdPlaceAt, threshold, preSignedAuth);
+                if (holdPlaceAt is { Count: > 0 }) letGo = HoldPlaces(sessionId, contractUid, leaderAddress, validators, holdPlaceAt, threshold, preSignedAuth, attempt.TookPlace);
                 if (attempt.Failed.Count > 0)
                 {
                     attempt.Error = $"{attempt.Failed.Count} of {validators.Count} validators did not join the key ceremony.";
@@ -1056,7 +1064,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var failures = new System.Collections.Concurrent.ConcurrentDictionary<string, string>();
             var noRoom = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>();
             var refused = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>();
-            var keepPlaces = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>();
+            var keepPlaces = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(); // whether it took the start
             var tasks = (onlyTo == null ? validators : new List<VBTCValidator> { onlyTo }).Select(async validator =>
             {
                 var saidBusy = false;
@@ -1075,7 +1083,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     // Asked again on a reset or a "busy" answer: the same start is answered the same way twice. No attempt waits for one
                     // whose place is only held (HoldPlaces): it is asked for nearly as long as a refused start may still be taken.
                     var response = await SendRetryingBusy(_httpClient, () => new HttpRequestMessage(HttpMethod.Post, url) { Content = JsonContent.Create(startRequest) }, tries: onlyTo == null ? 3 : 12, cancel: cancel, busy: () => saidBusy = true);
-                    if (response.Headers.Contains(KeptDkgPlace.Header)) keepPlaces[validator.ValidatorAddress] = true;
+                    if (response.Headers.Contains(KeptDkgPlace.Header)) keepPlaces[validator.ValidatorAddress] = response.IsSuccessStatusCode;
                     if (!response.IsSuccessStatusCode)
                     {
                         var errorBody = await response.Content.ReadAsStringAsync();
@@ -1103,6 +1111,7 @@ namespace VerifiedXCore.Bitcoin.Services
             NoteNoRoom(noRoom, busy, null);
             attempt?.RefusedStart.UnionWith(refused.Keys);
             attempt?.KeepPlaces.UnionWith(keepPlaces.Keys);
+            attempt?.TookPlace.UnionWith(keepPlaces.Where(k => k.Value).Select(k => k.Key));
             if (onlyTo == null) LogUtility.Log($"[FROST MPC] DKG Start broadcast: {validators.Count - failures.Count}/{validators.Count} joined",
                 "FrostMPCService.BroadcastDKGStart");
         }
@@ -1120,20 +1129,27 @@ namespace VerifiedXCore.Bitcoin.Services
         /// attempt's session, that names it beside the attempt's participants. None of its rounds follows, so the attempt neither waits for
         /// them nor fails by them; a validator that keeps places (<see cref="KeptDkgPlace"/>) has one for the creation when it is needed.
         /// Called once the attempt's participants have answered its own start: before, one of these could send its start on to them.
-        /// What is returned gives those starts up, or, told that the creation has its key, the places.
+        /// What is returned gives those starts up, or, told that the creation has its key, the places. Whoever took one is added to
+        /// <paramref name="tookPlace"/> before that is done.
         /// </summary>
-        internal static Func<bool, Task> HoldPlaces(string sessionId, string contractUid, string leaderAddress, List<VBTCValidator> validators, List<VBTCValidator> holdPlaceAt, int threshold, PreSignedLeaderAuth? preSignedAuth)
+        internal static Func<bool, Task> HoldPlaces(string sessionId, string contractUid, string leaderAddress, List<VBTCValidator> validators, List<VBTCValidator> holdPlaceAt, int threshold, PreSignedLeaderAuth? preSignedAuth, HashSet<string>? tookPlace = null)
         {
             var (over, held, since) = (new CancellationTokenSource(), new DkgAttempt(), System.Diagnostics.Stopwatch.StartNew());
             var asked = Task.WhenAll(holdPlaceAt.Select(async v =>
             {
                 // Asked while the attempt runs, until it takes the start or refuses it for good: a place not renewed in one slow attempt
-                // may not be kept any more in the next (FrostSessionStorage.DKG_PLACE_KEPT_SECONDS).
+                // may not be kept any more in the next (FrostSessionStorage.DKG_PLACE_KEPT_SECONDS). One that has no place free takes it
+                // within half a minute or not in this attempt (FrostSessionStorage.DKG_FEE_ASKED_SECONDS); one that was not reached, or was
+                // too busy to look at the start, at any time.
                 for (var again = true; again; )
                 {
                     var answer = new DkgAttempt();
                     await BroadcastDKGStart(sessionId, contractUid, leaderAddress, validators.Append(v).ToList(), threshold, preSignedAuth, answer.Failed, attempt: answer, onlyTo: v, cancel: over.Token);
-                    lock (held) held.KeepPlaces.UnionWith(answer.KeepPlaces);
+                    lock (held)
+                    {
+                        held.KeepPlaces.UnionWith(answer.KeepPlaces);
+                        tookPlace?.UnionWith(answer.TookPlace);
+                    }
                     again = answer.Failed.Count > answer.RefusedStart.Count;
                     if (again) await Task.Delay(HoldPlacesAgainAfter, over.Token);
                 }

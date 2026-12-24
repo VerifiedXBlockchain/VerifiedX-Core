@@ -194,23 +194,25 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public const string FinishedSessionIdPrefix = "FINISHED.";
 
         /// <summary>
+        /// Whether no ceremony runs under this id, neither for a key nor to sign: a start's leader message is "{id}.{leader}.{timestamp}", and
+        /// so reads another signature of the leader under it. An earlier build's key recovery request was signed over
+        /// "frost-recovery.{address}.{timestamp}", and what gives a key ceremony up, or says that a creation has its key, is signed over
+        /// "ABORT.{sessionId}.{leader}.{timestamp}" or "FINISHED." in its place.
+        /// </summary>
+        public static bool IsReserved(string? sessionId) => string.Equals(sessionId, LegacyRecoverySessionId, StringComparison.Ordinal)
+            || sessionId?.StartsWith(AbortSessionIdPrefix, StringComparison.Ordinal) == true || sessionId?.StartsWith(FinishedSessionIdPrefix, StringComparison.Ordinal) == true;
+
+        /// <summary>
         /// Why a start's session id is refused: a tagged id names another leader, or comes without the leader's signature
         /// over the whole start (every tagged id is made on the leader's own node, which always signs: an unsigned copy
         /// under it, carried to a finished ceremony before the leader's start arrived, held the id; fourth review,
         /// round 8), or a re-key's id is not tagged with its leader. Untagged ids (a web wallet's pre-signed creations,
-        /// older coordinators) are taken for creations, except <see cref="LegacyRecoverySessionId"/> and ids beginning
-        /// <see cref="AbortSessionIdPrefix"/> or <see cref="FinishedSessionIdPrefix"/>.
+        /// older coordinators) are taken for creations, except reserved ones (<see cref="IsReserved"/>).
         /// </summary>
         public static string? SessionIdRefusal(string? sessionId, string? leaderAddress, bool rekey, bool bodySigned, string? coordinatorAddress = null)
         {
             var id = sessionId ?? "";
-            // A key recovery request from a build before this one was signed over "frost-recovery.{address}.{timestamp}",
-            // which is also a start's leader message under this id: no ceremony runs under it.
-            if (string.Equals(id, LegacyRecoverySessionId, StringComparison.Ordinal))
-                return "This session id is reserved.";
-            // A key ceremony abort is signed over "ABORT.{sessionId}.{leader}.{timestamp}", which is also a start's leader
-            // message under the id "ABORT.{sessionId}": no ceremony runs under such an id.
-            if (id.StartsWith(AbortSessionIdPrefix, StringComparison.Ordinal) || id.StartsWith(FinishedSessionIdPrefix, StringComparison.Ordinal))
+            if (IsReserved(id))
                 return "This session id is reserved.";
             var tagged = IsTagged(id);
             if (tagged && !string.Equals(id.Substring(0, 16), LeaderTag(leaderAddress), StringComparison.Ordinal))

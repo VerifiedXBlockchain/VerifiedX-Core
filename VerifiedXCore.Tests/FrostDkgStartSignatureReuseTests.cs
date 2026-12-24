@@ -133,7 +133,7 @@ namespace VerifiedXCore.Tests
         [Theory]
         [InlineData(false, "ABORT.")]
         [InlineData(true, "FINISHED.")]
-        public async Task ALeadersAbortSignature_IsNotAKeyCeremonyStart(bool finished, string prefix)
+        public async Task ALeadersAbortSignature_IsNoCeremonysStart(bool finished, string prefix)
         {
             var client = await Participant();
             var uid = "vault-" + Guid.NewGuid().ToString("N");
@@ -152,6 +152,21 @@ namespace VerifiedXCore.Tests
             Assert.Equal(HttpStatusCode.Forbidden, status);
             Assert.Contains("reserved", body);
             Assert.True(FrostSessionStorage.DKGSessions.ContainsKey(real.SessionId));
+
+            // Nor a signing session's, whose start carries the same leader message.
+            var signing = new FrostSigningStartRequest { SessionId = prefix + earlier, SmartContractUID = uid, LeaderAddress = Leader.Address, Timestamp = t, LeaderSignature = abortSignature, SignerAddresses = new List<string> { Leader.Address }, RequiredThreshold = 51 };
+            using var request = new HttpRequestMessage(HttpMethod.Post, "/frost/sign/start") { Content = new StringContent(JsonConvert.SerializeObject(signing), Encoding.UTF8, "application/json") };
+            var answer = await client.SendAsync(request);
+            Assert.Equal(HttpStatusCode.Forbidden, answer.StatusCode);
+            Assert.Contains("reserved", await answer.Content.ReadAsStringAsync());
+
+            // Whose headers are refused before a large body is read.
+            FrostSigningPreAuth.Add(request, signing);
+            var large = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+            large.Connection.RemoteIpAddress = IPAddress.Parse("203.0.113.9");
+            large.Request.Path = "/frost/sign/start";
+            foreach (var header in request.Headers) large.Request.Headers[header.Key] = header.Value.Single();
+            Assert.Contains("not a signing session's", FrostSigningPreAuth.Check(large, "203.0.113.0").Refusal);
         }
 
         [Fact]

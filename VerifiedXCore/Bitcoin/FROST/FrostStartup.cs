@@ -956,10 +956,11 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 : VerifiedXCore.Bitcoin.Services.VBTCChainView.GetVault(request.RekeyOf)?.Feature.IsS3C == true
                                     ? VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MoveLeaderRefusal(request.RekeyOf, request.LeaderAddress, leaderSignedStart)
                                     : FrostSessionStorage.RekeyLeaderRefusal(request.LeaderAddress);
-                            // A place its leader's last start took here with a paid fee is this start's: it needs no other, and no fee.
+                            // A place its leader's last start took here with a paid fee is this start's: it needs no other, and no fee,
+                            // also in a room that has fewer places by now (FrostSessionStorage.DkgPlaces).
                             var dkgOwnPlace = FrostSessionStorage.KeptPlaceFor(request.LeaderAddress, leaderSignedStart, request.RekeyOf, dkgNow);
                             var dkgLeaderRefusal = dkgMayNotLead
-                                ?? FrostSessionStorage.DkgStartRefusal(DkgSessionsBesideHeld().Where(s => !ReferenceEquals(s, dkgOwnPlace)), dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, replacesHeld: replacesHeld);
+                                ?? FrostSessionStorage.DkgStartRefusal(DkgSessionsBesideHeld().Where(s => !ReferenceEquals(s, dkgOwnPlace)), dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, countRoom: dkgOwnPlace == null, replacesHeld: replacesHeld);
                             // Every creation's place taken: for a start its leader signed in full, its own limits as if there
                             // were room, then the place of the leader that holds least on chain for each place, if this leader
                             // holds more. Given up once this start's session is kept.
@@ -1112,6 +1113,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // restarting supersedes its own stale sessions. A start refused here leaves nothing behind, so the
                             // leader's own copy of it is taken when another copy of it was not.
                             if (StartStepForTests is { } beforeNote) await beforeNote("before-note", request.SessionId);
+                            // Its sender does not wait for the answer any more: it has given the start up (POST /frost/dkg/abort), which found
+                            // nothing to end here yet, and kept now the start would hold its place for two minutes with nobody to go on with it.
+                            if (context.RequestAborted.IsCancellationRequested) return;
                             bool Settles(DKGSession kept) => SettleDkgPlace(dkgPlaceTaken, kept, request.LeaderAddress);
                             var outcome = FrostSessionStorage.KeepDkgStart(session, Settles, dkgNow, out var superseded);
                             // A copy with other content, unsigned and under this leader, that got here first: the signed start,
@@ -2610,8 +2614,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "The signing start's timestamp is too far from this validator's clock." }));
                                 return;
                             }
-                            // An earlier build's key recovery signature reads as a leader's signature under this id.
-                            if (string.Equals(request.SessionId, FrostDkgLeaderAuth.LegacyRecoverySessionId, StringComparison.Ordinal))
+                            // A signature the leader gave for something else reads as a leader's signature under this id.
+                            if (FrostDkgLeaderAuth.IsReserved(request.SessionId))
                             {
                                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "This session id is reserved." }));
