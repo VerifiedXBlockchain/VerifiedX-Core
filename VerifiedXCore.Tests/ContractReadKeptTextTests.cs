@@ -513,6 +513,31 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The check whether a contract is a vault judges its text once, before the code runs: when the text can no longer be read by the time
+        /// it has run (what was kept of it is gone, the node is out of memory), no "not a vault" is kept of that.
+        /// </summary>
+        [Fact]
+        public void AVaultsText_IsNotJudgedAgainAfterItsCodeRan()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            var uid = NewUid();
+            var body = VbtcTestContracts.VaultContractData(uid, "xSender", "tb1qfixture");
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = body, MinterAddress = "xSender", OwnerAddress = "xSomeone", IsLocked = false, Nonce = 0 });
+            ForgetVaultAnswers();
+            var ran = 0;
+            SmartContractMain.DecompileForTests = text =>
+            {
+                if (text != body || ran++ > 0) return;
+                LedgerIntegrityRules.ForgetStoredFeatureReads();
+                LedgerIntegrityRules.ParseFactsForTests = again => { if (again == body) throw new InsufficientMemoryException(); };
+            };
+            try { Record.Exception(() => VerifiedXCore.Bitcoin.Services.VBTCChainView.GetVault(uid)); }
+            finally { SmartContractMain.DecompileForTests = null; LedgerIntegrityRules.ParseFactsForTests = null; }
+            Assert.True(ran > 0, "the code ran");
+            Assert.NotNull(VerifiedXCore.Bitcoin.Services.VBTCChainView.GetVault(uid));
+        }
+
+        /// <summary>
         /// Reading a vault's text fails on this node (it runs out of memory, say): the check then keeps "not a vault" for it,
         /// and the backfill must not take that as what the code is.
         /// </summary>
@@ -533,6 +558,34 @@ namespace VerifiedXCore.Tests
 
             Assert.True(faults > 0, "the text's read failed");
             Assert.NotNull(VBTCContractV2.GetContract(uid));
+        }
+
+        /// <summary>
+        /// The same when the fault passes: the text reads again while the backfill still asks, or by the next backfill. What the check
+        /// answered while it failed is not kept, so the vault is one again without a restart.
+        /// </summary>
+        [Theory]
+        [InlineData(1)]
+        [InlineData(int.MaxValue)]
+        public async Task TheStartupBackfill_KeepsAVaultsRecord_WhenReadingItsTextFailedOnThisNodeForAWhile(int times)
+        {
+            Globals.PathAuditRulesHeight = 0;
+            var uid = NewUid();
+            var body = VbtcTestContracts.VaultContractData(uid, "xSender", "tb1qfixture");
+            OwnedHere(body, uid);
+            HoldCopy(body);
+            await VBTCContractV2.SaveSmartContract(SmartContractMain.GenerateSmartContractInMemory(body)!, null, _owner.Address);
+            ForgetVaultAnswers();
+            var faults = 0;
+            LedgerIntegrityRules.ParseFactsForTests = text => { if (text == body && faults < times) { faults++; throw new OutOfMemoryException(); } };
+            try { await VerifiedXCore.Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts(); }
+            finally { LedgerIntegrityRules.ParseFactsForTests = null; }
+            Assert.True(faults > 0, "the text's read failed");
+            Assert.NotNull(VBTCContractV2.GetContract(uid));
+
+            await VerifiedXCore.Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts();
+            Assert.NotNull(VBTCContractV2.GetContract(uid));
+            Assert.True(VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV2Contract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = body }));
         }
 
         /// <summary>

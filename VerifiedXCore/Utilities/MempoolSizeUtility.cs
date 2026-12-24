@@ -95,6 +95,9 @@ namespace VerifiedXCore.Utilities
             long sizeCount = 0;
 
             var eligible = mempoolTxs.Where(x => x.TransactionRating != null && x.TransactionRating != TransactionRating.F).ToList();
+            var next = (Globals.LastBlock?.Height ?? 0) + 1;
+            // Of vault withdrawals no more than the block may carry, before they take its space (Globals.CoinsInValueOrderHeight).
+            eligible = VerifiedXCore.Services.BlockWithdrawalCap.WithinPool(eligible, next);
 
             // The priority lane first, from the same space: within a rating the pool is taken oldest first, and a sender
             // chooses its timestamp, so these could otherwise be kept out of blocks. One per sender (the Bitcoin
@@ -105,7 +108,6 @@ namespace VerifiedXCore.Utilities
             var lane = TakeEvidence(eligible, PriorityLaneBytes, out var laneBytes);
             eligible = eligible.Where(x => x.TransactionType != TransactionType.VALIDATOR_EVIDENCE).ToList();
             var laneSenders = new HashSet<string>(StringComparer.Ordinal);
-            var next = (Globals.LastBlock?.Height ?? 0) + 1;
             // Stalled reports among themselves: most signers with no credit yet first, then by report hash, never by the
             // timestamp their sender chose.
             var stalledOrder = eligible.Where(x => x.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT)

@@ -379,7 +379,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>Tests only: runs between the backfill's look at an existing record and its write to it.</summary>
         internal static Action<string>? BeforeRecordWriteForTests;
 
-        private static TokenizationV2Feature? VaultFeature(SmartContractMain vault)
+        internal static TokenizationV2Feature? VaultFeature(SmartContractMain vault)
         {
             var feature = vault.Features?.FirstOrDefault(f => f != null && f.FeatureName == FeatureName.TokenizationV2)?.FeatureFeatures;
             return feature as TokenizationV2Feature
@@ -483,9 +483,9 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 // Under the rule the text is judged first, and code that is not timeless is not run at all: what it
                 // answers once it may not answer again (a per-process table, the clock), and the answer is cached.
-                if (plain && !VerifiedXCore.Services.LedgerIntegrityRules.ContractCodeIsTimeless(scState.ContractData))
+                if (plain && !VerifiedXCore.Services.LedgerIntegrityRules.ContractCodeIsTimeless(scState.ContractData, out var fault))
                 {
-                    _vbtcV2ContractCache[(scState.SmartContractUID, runLimited)] = (digest, plain, true, false, false);
+                    if (fault == null) _vbtcV2ContractCache[(scState.SmartContractUID, runLimited)] = (digest, plain, true, false, false);
                     return false;
                 }
                 if (!budgeted && DecompileFailureHeld(failureKey))
@@ -493,7 +493,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 scMain = SmartContractMain.GenerateSmartContractInMemory(scState.ContractData, out units);
                 isV2 = scMain?.Features?.Any(f => f != null && f.FeatureName == FeatureName.TokenizationV2) == true;
                 if (isV2 && plain)
-                    isV2 = VerifiedXCore.Services.LedgerIntegrityRules.VaultCodeIsPlain(scMain, scState.ContractData);
+                    isV2 = VerifiedXCore.Services.LedgerIntegrityRules.VaultCodeIsPlain(scMain);
             }
             catch (VerifiedXCore.Trillium.ContractReadLimitException) when (forItself)
             {
@@ -1533,8 +1533,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (string.IsNullOrEmpty(scUid) || candidates.Any(c => c.ScUid == scUid))
                         continue;
 
-                    // A vault frozen at the enforcement height can send nothing: with it in the plan the whole transfer would be refused.
-                    if (Attestation.BtcLegacyFreeze.Active(NextBlockHeight) && Attestation.BtcLegacyFreeze.IsLegacyVault(scUid))
+                    // A frozen vault can send nothing: with it in the plan the whole transfer would be refused.
+                    if (Attestation.BtcLegacyFreeze.IsFrozen(scUid, NextBlockHeight))
                         continue;
 
                     var balResult = await TryGetAvailableTransparentVbtcBalance(scUid, fromAddress);
@@ -1635,6 +1635,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 var balResult = await TryGetAvailableTransparentVbtcBalance(input.SCUID, fromAddress);
                 if (!balResult.success)
                     return (false, balResult.error ?? $"Balance lookup failed for contract {input.SCUID}.");
+
+                if (Attestation.BtcLegacyFreeze.IsFrozen(input.SCUID, NextBlockHeight))
+                    return (false, $"No vBTC can be transferred from {input.SCUID}: the vault is frozen.");
 
                 var available = balResult.availableBalance - VBTCWithdrawalRequest.GetIncompleteWithdrawalAmount(fromAddress, input.SCUID);
                 if (pendingByContract.TryGetValue(input.SCUID, out var pendingOut))
@@ -2155,8 +2158,8 @@ namespace VerifiedXCore.Bitcoin.Services
                             continue;
                     }
 
-                    // A vault frozen at the enforcement height can pay nothing: with it in the plan the whole request would be refused.
-                    if (Attestation.BtcLegacyFreeze.Active(NextBlockHeight) && Attestation.BtcLegacyFreeze.IsLegacyVault(scUid))
+                    // A frozen vault can pay nothing: with it in the plan the whole request would be refused.
+                    if (Attestation.BtcLegacyFreeze.IsFrozen(scUid, NextBlockHeight))
                         continue;
 
                     var balResult = await TryGetAvailableTransparentVbtcBalance(scUid, requestorAddress);
@@ -2265,6 +2268,9 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 if (balResult.availableBalance < input.Amount)
                     return (false, $"Insufficient vBTC balance for withdrawal input {input.SCUID}. Available: {balResult.availableBalance}, Requested: {input.Amount}");
+
+                if (Attestation.BtcLegacyFreeze.IsFrozen(input.SCUID, NextBlockHeight))
+                    return (false, $"No vBTC can be withdrawn from {input.SCUID}: the vault is frozen.");
             }
 
             return (true, string.Empty);

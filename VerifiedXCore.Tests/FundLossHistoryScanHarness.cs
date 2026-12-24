@@ -240,7 +240,7 @@ namespace VerifiedXCore.Tests
                         if (main?.Features?.Any(x => x != null && x.FeatureName == FeatureName.TokenizationV2) != true) continue;
                         vaults++;
                         var timeless = LedgerIntegrityRules.ContractCodeIsTimeless(body);
-                        var plain = timeless && LedgerIntegrityRules.VaultCodeIsPlain(main, body);
+                        var plain = timeless && LedgerIntegrityRules.VaultCodeIsPlain(main);
                         if (!plain)
                         {
                             notPlain++;
