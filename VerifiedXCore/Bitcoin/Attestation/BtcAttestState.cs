@@ -501,6 +501,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         [BsonIgnore] internal bool IsMatchingView { get; set; }
         /// <summary>Node-local, never stored: of a matching view, how many outputs the payment has whole (what reading it counts).</summary>
         [BsonIgnore] internal int? WholeOutputCount { get; set; }
+        /// <summary>Node-local, never stored: of a matching view, how many coins the payment spent (its view names none).</summary>
+        [BsonIgnore] internal int? WholeInputCount { get; set; }
+        /// <summary>Node-local, never stored: of a matching view of one destination, each output's place among the payment's outputs of at least dust (-1 for one it sums).</summary>
+        [BsonIgnore] internal int[]? WholePlaces { get; set; }
+        /// <summary>Node-local, never stored: of a matching view, the packed payment it was made from (a claim through the view is made there too).</summary>
+        [BsonIgnore] internal object? PackedOrigin { get; set; }
 
         public static string IdOf(string txid, string scUID) => $"{txid}|{scUID}";
     }

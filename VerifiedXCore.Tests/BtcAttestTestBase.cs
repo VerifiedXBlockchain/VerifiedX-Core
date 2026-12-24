@@ -121,7 +121,7 @@ namespace VerifiedXCore.Tests
         {
             try { DbContext.CloseDB(); } catch { }
             KeptPaymentsCache.ClearForTests(); // nothing kept in memory of this test's stores
-            KeptPaymentsCache.MaxBytesForTests = null;
+            (KeptPaymentsCache.MaxBytesForTests, KeptPaymentsCache.BlockMaxBytesForTests) = (null, null);
             StateWriteContext.Clear();
             BtcChainRules.OverrideForTests = null;
             BtcAttestRules.DepthOverride = null;

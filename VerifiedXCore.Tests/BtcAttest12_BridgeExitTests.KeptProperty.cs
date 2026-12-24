@@ -50,6 +50,10 @@ namespace VerifiedXCore.Tests
             var log = new List<string>();
             var prior = (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.WithdrawalMatchBudgetHeight, Globals.VreeActivationHeight,
                 Globals.ExitHolderControlHeight, Globals.ExitCancelBeforePinHeight, BtcWithdrawalSigner.SettleBlocksOverride);
+            // What is kept in memory: as it comes, nothing (every read from the store), or a little of each (vaults let go and read again).
+            (KeptPaymentsCache.MaxBytesForTests, KeptPaymentsCache.BlockMaxBytesForTests) = (seed % 3) switch { 1 => (1L, 1L), 2 => (200_000L, 200_000L), _ => ((long?)null, (long?)null) };
+            BtcWithdrawals.CheckKeptAgainstStoreForTests = true;
+            BtcWithdrawals.KeptMismatchesForTests.Clear();
             try
             {
                 BtcWithdrawalSigner.SettleBlocksOverride = 10;
@@ -227,11 +231,14 @@ namespace VerifiedXCore.Tests
                     }
                     Check(log.LastOrDefault() ?? "start");
                 }
+                // Every row matched on what a read of the store gives, however much was kept.
+                Assert.True(BtcWithdrawals.KeptMismatchesForTests.Count == 0, $"seed {seed}: {string.Join("; ", BtcWithdrawals.KeptMismatchesForTests.Take(3))}");
                 File.AppendAllText(Path.Combine(Path.GetTempPath(), "exit-kept-property-seeds.log"),
                     $"seed {seed} {(fromTheHeight ? "from" : "below")}: {exits.Count} exits, {exits.Sum(e => e.Paid.Count)} parts paid ({paidWhileHeld} while held), {cancelsTaken} holders' cancels taken, {refunds} burns refunded\n");
             }
             finally
             {
+                (KeptPaymentsCache.MaxBytesForTests, KeptPaymentsCache.BlockMaxBytesForTests, BtcWithdrawals.CheckKeptAgainstStoreForTests) = (null, null, false);
                 (BtcWithdrawals.PinBudgetStartsUsedForTests, BtcWithdrawals.ReportBudgetForTests) = (null, null);
                 (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.WithdrawalMatchBudgetHeight, Globals.VreeActivationHeight,
                     Globals.ExitHolderControlHeight, Globals.ExitCancelBeforePinHeight, BtcWithdrawalSigner.SettleBlocksOverride) = prior;

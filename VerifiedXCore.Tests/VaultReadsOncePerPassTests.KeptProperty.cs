@@ -58,6 +58,10 @@ namespace VerifiedXCore.Tests
             var rng = new Random(seed);
             var fromTheHeight = seed % 2 == 0;
             var log = new List<string>();
+            // What is kept in memory: as it comes, nothing (every read from the store), or a little of each (vaults let go and read again).
+            (KeptPaymentsCache.MaxBytesForTests, KeptPaymentsCache.BlockMaxBytesForTests) = (seed % 3) switch { 1 => (1L, 1L), 2 => (200_000L, 200_000L), _ => ((long?)null, (long?)null) };
+            BtcWithdrawals.CheckKeptAgainstStoreForTests = true;
+            BtcWithdrawals.KeptMismatchesForTests.Clear();
             var prior = BudgetHeights();
             BtcAttestRules.StuckPinBlocksOverride = 40; // pinned withdrawals stop moving within a history: takeovers happen
             try
@@ -238,11 +242,14 @@ namespace VerifiedXCore.Tests
                     }
                     Check(log.LastOrDefault() ?? "start");
                 }
+                // Every row matched on what a read of the store gives, however much was kept.
+                Assert.True(BtcWithdrawals.KeptMismatchesForTests.Count == 0, $"seed {seed}: {string.Join("; ", BtcWithdrawals.KeptMismatchesForTests.Take(3))}");
                 File.AppendAllText(Path.Combine(Path.GetTempPath(), "kept-property-seeds.log"),
                     $"seed {seed} {(fromTheHeight ? "from" : "below")}: {asked.Count} requests, {asked.Count(a => a.PaidTxid != null)} paid ({paidWaiting} while waiting, {paidHeld} held), cancels {cancelsHeld} taken to its turn, {cancelsClosed} closed at once, takeovers {asked.Count(a => BtcAttestStore.Withdrawal(BtcWithdrawals.RefOf(a.Hash, a.Vault))!.Pins.Count(p => p.Dead) > 0)} rows with a dead fix; end states {string.Join(",", asked.Select(a => BtcAttestStore.Withdrawal(BtcWithdrawals.RefOf(a.Hash, a.Vault))!.State).GroupBy(s => s).Select(g => $"{g.Key}={g.Count()}"))}\n");
             }
             finally
             {
+                (KeptPaymentsCache.MaxBytesForTests, KeptPaymentsCache.BlockMaxBytesForTests, BtcWithdrawals.CheckKeptAgainstStoreForTests) = (null, null, false);
                 BtcAttestRules.StuckPinBlocksOverride = null;
                 (BtcWithdrawals.ReportBudgetForTests, BtcWithdrawals.PinBudgetStartsUsedForTests) = (null, null);
                 RestoreBudgetHeights(prior);

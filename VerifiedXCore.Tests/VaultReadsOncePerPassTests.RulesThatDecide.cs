@@ -152,7 +152,7 @@ namespace VerifiedXCore.Tests
                     if (block % 5 == 4) BtcAttestStore.NoteScriptsWritten();
                 }
             }
-            Assert.Empty(different);
+            Assert.True(different.Count == 0, $"{different.Count} different: " + string.Join("\n", different.Take(6).Select(d => d.Length > 40 ? d[40..] : d)));
         }
 
         [Fact]
@@ -171,6 +171,52 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(units + BtcWithdrawals.PinMatchCharge, BtcWithdrawals.VaultMatchUsedForTests(vault.Uid));
             }
             finally { RestoreBudgetHeights(prior); }
+        }
+
+        [Fact]
+        public async Task TheViewsOfOneDestination_GiveWhatWholeViewsGive_ItsAmountsFeeWhatLeftTheVaultAndThePayingOutput()
+        {
+            await Start();
+            var rng = new Random(2026);
+            string Hex(int bytes) { var b = new byte[bytes]; rng.NextBytes(b); return Convert.ToHexString(b).ToLowerInvariant(); }
+            var own = new[] { Hex(34), Hex(22) };
+            var destinations = new[] { Hex(22), Hex(25), Hex(34).ToUpperInvariant(), "6a", "ABcd", own[0] };
+            string[] scripts = destinations.Concat(own).Concat(new[] { "", "0", "zz", Hex(25), Hex(23) }).ToArray();
+            long[] sats = { 0, 1, 545, 546, 547, 1_000, 9_300, 10_000, 100_000 };
+            const string vault = "viewsvault:1";
+            for (var n = 0; n < 60; n++)
+            {
+                var outputs = Enumerable.Range(0, 1 + rng.Next(30)).Select(_ => new BtcTxOutput { ScriptHex = scripts[rng.Next(scripts.Length)], Sats = sats[rng.Next(sats.Length)] }).ToList();
+                BtcAttestStore.SavePayment(new VaultPaymentRow
+                {
+                    Txid = Hex(32), SmartContractUID = vault, TxHex = "00", InputSats = outputs.Sum(o => o.Sats) + rng.Next(0, 3) * 700 - (rng.Next(6) == 0 ? 5_000 : 0),
+                    Inputs = Enumerable.Range(0, rng.Next(3)).Select(i => Hex(32) + ":" + i).ToList(), Outputs = outputs,
+                    BitcoinHeight = 100 + rng.Next(5), SeenAtVfxHeight = Tip, ClaimedByRef = rng.Next(5) == 0 ? "someone" : null,
+                });
+            }
+            var ownSet = own.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var from = Tip + 1 - BtcAttestRules.RememberedPaymentBlocks;
+            var whole = BtcAttestStore.PaymentsOfSeenSince(vault, from).Select(KeptPaymentsCache.ViewOf).ToList();
+            KeptPaymentsCache.OffForTests = true;
+            var set = KeptPaymentsCache.PackedSeenSince(vault, from, Tip + 1, null);
+            KeptPaymentsCache.OffForTests = false;
+            var different = new List<string>();
+            foreach (var destination in destinations)
+            {
+                var reduced = KeptPaymentsCache.Reduced(set, destination, ownSet);
+                Assert.Equal(whole.Count, reduced.Count);
+                for (var i = 0; i < whole.Count; i++)
+                {
+                    var (w, r) = (whole[i], reduced[i]);
+                    var (wf, rf) = (BtcWithdrawals.PaymentOutputs.Of(w.Outputs, w.InputSats), BtcWithdrawals.PaymentOutputs.Of(r.Outputs, r.InputSats));
+                    var row = new VaultWithdrawalRow { Ref = "r", SmartContractUID = vault, DestinationScriptHex = destination, AmountSats = 10_000, State = VaultWithdrawalState.Waiting };
+                    string Of(BtcWithdrawals.PaymentOutputs f, VaultPaymentRow v) =>
+                        $"{f.CouldPay(row)}|{string.Join(",", f.AmountsTo(destination).Select(a => a.Amount))}|{f.LeftTheVault(v.Outputs, ownSet)}|{(f.Paid(row, v.Outputs, Tip + 1, null, ownSet) is { } paid ? KeptPaymentsCache.WholeOutputOf(v, BtcAttestStore.Payment(v.Txid, vault)!, paid).Sats : -1)}";
+                    var (a, b) = (Of(wf, w), Of(rf, r));
+                    if (a != b) different.Add($"{destination} payment {i}: whole {a}, views {b}");
+                }
+            }
+            Assert.True(different.Count == 0, $"{different.Count} different: " + string.Join("\n", different.Take(6).Select(d => d.Length > 40 ? d[40..] : d)));
         }
     }
 }

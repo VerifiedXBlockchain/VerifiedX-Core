@@ -1039,8 +1039,9 @@ namespace VerifiedXCore.Tests
             var from = Tip + 1 - BtcAttestRules.RememberedPaymentBlocks;
             foreach (var m in made) Assert.Single(KeptPaymentsCache.SeenSince(m.Uid, from, Tip + 1, null));
             Assert.Equal(1, KeptPaymentsCache.SizeForTests.Transactions);
-            var views = made.Select(m => KeptPaymentsCache.SeenSince(m.Uid, from, Tip + 1, null).Single()).ToList();
-            Assert.All(views, v => Assert.Same(views[0].Outputs, v.Outputs));
+            // Each vault's views of it are made when asked (matching makes them for one destination at a time), from the one packed copy.
+            Assert.All(made, m => Assert.Equal(501, KeptPaymentsCache.SeenSince(m.Uid, from, Tip + 1, null).Single().Outputs.Count));
+            Assert.Equal(1, KeptPaymentsCache.SizeForTests.Transactions);
         }
 
         [Fact]

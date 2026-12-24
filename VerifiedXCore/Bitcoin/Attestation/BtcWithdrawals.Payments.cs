@@ -942,7 +942,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var budgeted = MatchBudgeted(vfxHeight, db);
             if (budgeted && !evenIfSpent && MatchSpent(row.SmartContractUID, vfxHeight, db)) return false;
             if (budgeted) ClaimsMatchedForTests++;
-            var kept = PaymentsSeenSince(row.SmartContractUID, vfxHeight - BtcAttestRules.RememberedPaymentBlocks, vfxHeight, db);
+            var set = PaymentsSeenSince(row.SmartContractUID, vfxHeight - BtcAttestRules.RememberedPaymentBlocks, vfxHeight, db);
+            // What matching this row reads of them: the views of its destination (KeptPaymentsCache.Reduced), the same answers as whole ones.
+            var kept = KeptPaymentsCache.Reduced(set, row.DestinationScriptHex!, OwnScriptsOf(row.SmartContractUID, db));
+            if (CheckKeptAgainstStoreForTests) CheckKeptAgainstStore(row, kept, vfxHeight, db);
             if (budgeted || MatchCountedOutsidePass(vfxHeight, db))
             {
                 // The vault's kept payments, counted for the vault's share once a pass (_chargedPayments), however often a node reads
@@ -950,7 +953,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // in full there).
                 var seenFrom = vfxHeight - BtcAttestRules.RememberedPaymentBlocks;
                 if (!budgeted || (_chargedPayments ??= new HashSet<string>(StringComparer.Ordinal)).Add($"{seenFrom}|{row.SmartContractUID}"))
-                    ChargePaymentsRead(row.SmartContractUID, SizeOf(kept));
+                    ChargePaymentsRead(row.SmartContractUID, SizeOf(set));
                 ChargeMatch(row.SmartContractUID, PinMatchCharge + OpenPaymentsTo(row, kept, db));
             }
             if (!PaymentIndexOffForTests) return ClaimRememberedPaymentIndexed(row, kept, vfxHeight, db, ref figure);
@@ -1015,7 +1018,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 whole = BtcAttestStore.Payment(payment.Txid, payment.SmartContractUID, db)
                     ?? throw new System.IO.IOException($"Kept payment {payment.Id} matched to withdrawal {row.Ref} is gone from the store.");
                 paid = KeptPaymentsCache.WholeOutputOf(payment, whole, paid);
-                payment.ClaimedByRef = row.Ref; // the view, as the pass holds it
+                payment.ClaimedByRef = row.Ref; // the view, as the pass holds it, and what it was made from
+                KeptPaymentsCache.NoteClaimed(payment);
             }
             whole.ClaimedByRef = row.Ref;
             BtcAttestStore.SavePayment(whole, db);
@@ -1028,12 +1032,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// many. A read larger than the share spends it, and the vault's rows after it wait for the next block (MatchHeldBack);
         /// another vault's rows are not held back by it.
         /// </summary>
-        private static int SizeOf(List<VaultPaymentRow> kept)
-        {
-            long outputs = 0;
-            foreach (var payment in kept) outputs += (payment.WholeOutputCount ?? payment.Outputs?.Count ?? 0) + (payment.Inputs?.Count ?? 0); // as read whole
-            return (int)Math.Min(kept.Count + (outputs + OutputsPerUnit - 1) / OutputsPerUnit, int.MaxValue);
-        }
+        private static int SizeOf(KeptPaymentsCache.KeptSet kept) =>
+            (int)Math.Min(kept.PaymentCount + (kept.Items + OutputsPerUnit - 1) / OutputsPerUnit, int.MaxValue); // as read whole
 
         /// <summary>
         /// How many outputs (or coins) of kept payments read count as one unit of the block's budget (<see cref="SizeOf"/>). Measured in
@@ -1292,6 +1292,31 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             finally { row.ShortfallShareSats = share; }
             return null;
+        }
+
+        /// <summary>
+        /// Tests only: every time a row is matched, the views it is matched on are compared with those a read of the store gives now (a
+        /// node with nothing kept in memory), field for field. Never on a node.
+        /// </summary>
+        internal static bool CheckKeptAgainstStoreForTests;
+        internal static long KeptChecksForTests;
+        internal static readonly List<string> KeptMismatchesForTests = new();
+
+        private static void CheckKeptAgainstStore(VaultWithdrawalRow row, List<VaultPaymentRow> kept, long vfxHeight, LiteDatabase? db)
+        {
+            static string Text(IEnumerable<VaultPaymentRow> views) => string.Join("\n", views.Select(p =>
+                $"{p.Id}|{p.InputSats}|{p.BitcoinHeight}|{p.SeenAtVfxHeight}|{p.ClaimedByRef}|{p.Dropped}|{p.WholeOutputCount}|{p.WholeInputCount}|{string.Join(",", p.WholePlaces ?? Array.Empty<int>())}|"
+                + string.Join(",", p.Outputs.Select(o => $"{o.Sats}:{o.ScriptHex}"))));
+            var off = KeptPaymentsCache.OffForTests;
+            KeptPaymentsCache.OffForTests = true;
+            try
+            {
+                var cold = KeptPaymentsCache.Reduced(KeptPaymentsCache.PackedSeenSince(row.SmartContractUID, vfxHeight - BtcAttestRules.RememberedPaymentBlocks, vfxHeight, db),
+                    row.DestinationScriptHex!, OwnScriptsOf(row.SmartContractUID, db));
+                KeptChecksForTests++;
+                if (Text(cold) != Text(kept)) KeptMismatchesForTests.Add($"{row.Ref} at {vfxHeight}: {kept.Count} kept, {cold.Count} read");
+            }
+            finally { KeptPaymentsCache.OffForTests = off; }
         }
 
         /// <summary>Tests only: <see cref="PaidOutput"/> output by output, as before it was worked out once for the outputs.</summary>

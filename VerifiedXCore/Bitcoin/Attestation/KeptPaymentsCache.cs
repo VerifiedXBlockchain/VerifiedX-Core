@@ -28,7 +28,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
     internal static class KeptPaymentsCache
     {
         /// <summary>One transaction's matching outputs, packed: each a value and its script's bytes, no object of its own.</summary>
-        private sealed class PackedOutputs
+        internal sealed class PackedOutputs
         {
             public long[] Sats = Array.Empty<long>();
             /// <summary>Every output's script bytes, one after another; <see cref="Ends"/> gives where each ends.</summary>
@@ -41,7 +41,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>A vault's kept payment, packed (its outputs those of its transaction, kept once for every vault).</summary>
-        private sealed class PackedPayment
+        internal sealed class PackedPayment
         {
             public string Id = "", Txid = "", SmartContractUID = "";
             /// <summary>Its coins spent, 32 bytes of txid then 4 of output each, or as given when one is not of that form.</summary>
@@ -60,17 +60,48 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public long AllKeys;
             public long SeenFrom;
             public List<PackedPayment> Payments = new();
+            public KeptSet? Set;
             public long Bytes;
             public LinkedListNode<string> Use = null!;
         }
 
-        /// <summary>A vault's kept payments as one block's matching reads them (objects), read or unpacked once in the block.</summary>
-        private sealed class BlockRead
+        /// <summary>
+        /// A vault's kept payments in the window, packed, as a block's matching asks for them (<see cref="PackedSeenSince"/>): the rows of the
+        /// cache's entry, or of the block's own read. Matching never makes objects of all of them: it asks for the views of one destination
+        /// at a time (<see cref="Reduced"/>).
+        /// </summary>
+        internal sealed class KeptSet
+        {
+            internal List<PackedPayment> Payments = new();
+            /// <summary>How many payments, and how many outputs and coins they hold as stored whole: what reading them counts (BtcWithdrawals.SizeOf).</summary>
+            public long PaymentCount, Items;
+            internal (string Destination, HashSet<string> Own, long Version, List<VaultPaymentRow> Views)? Last;
+            internal static KeptSet Of(List<PackedPayment> payments) => new()
+            {
+                Payments = payments, PaymentCount = payments.Count,
+                Items = payments.Sum(p => (long)p.WholeOutputCount + (p.Inputs != null ? p.Inputs.Length / 36 : p.OddInputs!.Count)),
+            };
+        }
+
+        /// <summary>A vault's kept payments read for one block and not kept from block to block (<see cref="BlockMaxBytes"/>).</summary>
+        private sealed class BlockEntry
         {
             public long AllKeys;
             public long SeenFrom;
-            public List<VaultPaymentRow> Views = new();
+            public KeptSet Set = new();
+            public long Bytes;
+            public LinkedListNode<string> Use = null!;
         }
+
+        /// <summary>
+        /// The most all vaults' kept payments read for a block and not kept in the cache may take together, counted as they are packed and
+        /// before each is: the least recently used are let go first. With <see cref="MaxBytes"/> and the views of one destination at a time
+        /// it bounds what matching holds of kept payments in a block. A vault whose payments alone are more is read for each ask.
+        /// </summary>
+        public const long BlockMaxBytes = 96L << 20;
+        /// <summary>Tests only: a smaller block limit than <see cref="BlockMaxBytes"/>.</summary>
+        internal static long? BlockMaxBytesForTests;
+        private static long BlockLimit => BlockMaxBytesForTests ?? BlockMaxBytes;
 
         public const long MaxBytes = 64L << 20;
         /// <summary>Tests only: a smaller limit than <see cref="MaxBytes"/>.</summary>
@@ -93,8 +124,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// the next block's are asked for; a transaction's outputs are made once for every vault of it.
         /// </summary>
         private static long _blockHeight = long.MinValue;
-        private static readonly Dictionary<string, BlockRead> _thisBlock = new(StringComparer.Ordinal);
-        private static readonly Dictionary<string, List<BtcTxOutput>> _outputsThisBlock = new(StringComparer.Ordinal);
+        private static readonly Dictionary<string, BlockEntry> _thisBlock = new(StringComparer.Ordinal);
+        private static readonly LinkedList<string> _blockUses = new();
+        private static long _blockBytes;
+        /// <summary>Tests only: the most the block's reads have taken together since the last <see cref="ClearForTests"/>.</summary>
+        internal static long BlockPeakBytesForTests;
         /// <summary>Moves on with every kept payment written, of any vault: a read with a write in between is not kept.</summary>
         private static long _writes;
         private static long _bytes;
@@ -110,11 +144,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static void BlockEnded()
         {
-            lock (Gate) { _thisBlock.Clear(); _outputsThisBlock.Clear(); _blockHeight = long.MinValue; }
+            lock (Gate) ClearBlock();
         }
 
+        private static void ClearBlock() { _thisBlock.Clear(); _blockUses.Clear(); _blockBytes = 0; _blockHeight = long.MinValue; }
+
         /// <summary>Tests only: how many vaults' reads the block holds for its matching (none once its apply has ended).</summary>
-        internal static int BlockReadsForTests { get { lock (Gate) return _thisBlock.Count + _outputsThisBlock.Count; } }
+        internal static int BlockReadsForTests { get { lock (Gate) return _thisBlock.Count; } }
 
         /// <summary>Tests only: every read goes to the store, as before.</summary>
         internal static bool OffForTests;
@@ -125,22 +161,39 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static (long Bytes, int Transactions) SizeForTests { get { lock (Gate) return (_bytes, _byTxid.Count); } }
 
         /// <summary>
-        /// The vault's kept payments seen from <paramref name="seenFrom"/>, as matching views (<see cref="BtcAttestStore.PaymentsOfSeenSince"/>),
-        /// for the block at <paramref name="vfxHeight"/>.
+        /// Tests only: the vault's kept payments seen from <paramref name="seenFrom"/> as whole matching views, every output of each
+        /// (<see cref="BtcAttestStore.PaymentsOfSeenSince"/>), from what <see cref="PackedSeenSince"/> holds. Matching itself never makes them.
         /// </summary>
-        public static List<VaultPaymentRow> SeenSince(string scUID, long seenFrom, long vfxHeight, LiteDatabase? db)
+        internal static List<VaultPaymentRow> SeenSince(string scUID, long seenFrom, long vfxHeight, LiteDatabase? db)
+        {
+            if (OffForTests || (db ?? BtcAttestStore.Db) == null || string.IsNullOrEmpty(scUID))
+            {
+                Interlocked.Increment(ref _storeReads);
+                return BtcAttestStore.PaymentsOfSeenSince(scUID, seenFrom, db);
+            }
+            var set = PackedSeenSince(scUID, seenFrom, vfxHeight, db);
+            lock (Gate) return set.Payments.Select(Unpack).ToList();
+        }
+
+        /// <summary>
+        /// The vault's kept payments seen from <paramref name="seenFrom"/>, packed (<see cref="BtcAttestStore.PaymentsOfSeenSince"/>, in its
+        /// order), for the block at <paramref name="vfxHeight"/>: kept from block to block when they fit the cache (<see cref="MaxBytes"/>),
+        /// else held for the block within <see cref="BlockMaxBytes"/>. A cold read takes the store's rows one at a time, each packed and let
+        /// go before the next. The same set for the same window in a block, so what is made of it is made once.
+        /// </summary>
+        internal static KeptSet PackedSeenSince(string scUID, long seenFrom, long vfxHeight, LiteDatabase? db)
         {
             var store = db ?? BtcAttestStore.Db;
             if (OffForTests || store == null || string.IsNullOrEmpty(scUID))
             {
                 Interlocked.Increment(ref _storeReads);
-                return BtcAttestStore.PaymentsOfSeenSince(scUID, seenFrom, db);
+                return KeptSet.Of(BtcAttestStore.EachPaymentSeenSince(scUID, seenFrom, db).Select(w => Pack(ViewOf(w), store, share: false)).ToList());
             }
             var key = KeyOf(store, scUID);
             long writes;
             lock (Gate)
             {
-                if (vfxHeight != _blockHeight) { _thisBlock.Clear(); _outputsThisBlock.Clear(); _blockHeight = vfxHeight; }
+                if (vfxHeight != _blockHeight) { var height = vfxHeight; ClearBlock(); _blockHeight = height; }
                 if (_byVault.TryGetValue(key, out var kept))
                 {
                     if (kept.AllKeys == BtcAttestStore.AllKeysVersion && kept.SeenFrom <= seenFrom)
@@ -154,71 +207,183 @@ namespace VerifiedXCore.Bitcoin.Attestation
                             var current = kept.Payments.Where(p => p.SeenAtVfxHeight >= seenFrom).ToList();
                             current.TrimExcess();
                             _bytes -= kept.Bytes;
-                            (kept.Payments, kept.SeenFrom, kept.Bytes) = (current, seenFrom, EntryBytes + current.Sum(BytesOf));
+                            (kept.Payments, kept.Set, kept.Bytes) = (current, null, EntryBytes + current.Sum(BytesOf));
                             _bytes += kept.Bytes;
                         }
+                        kept.SeenFrom = seenFrom;
+                        return kept.Set ??= KeptSet.Of(kept.Payments);
                     }
-                    else Remove(key);
+                    Remove(key);
                 }
                 if (_thisBlock.TryGetValue(key, out var read))
                 {
-                    // The same list for the same window, so what is made of it is made once a block (BtcWithdrawals.IndexOf); nobody changes it.
-                    if (read.AllKeys == BtcAttestStore.AllKeysVersion && read.SeenFrom == seenFrom) return read.Views;
-                    if (read.AllKeys == BtcAttestStore.AllKeysVersion && read.SeenFrom < seenFrom)
-                        return read.Views.Where(v => v.SeenAtVfxHeight >= seenFrom).ToList();
-                    _thisBlock.Remove(key);
-                }
-                if (_byVault.TryGetValue(key, out kept))
-                {
-                    var unpacked = kept.Payments.Where(p => p.SeenAtVfxHeight >= seenFrom).Select(Unpack).ToList();
-                    _thisBlock[key] = new BlockRead { AllKeys = kept.AllKeys, SeenFrom = seenFrom, Views = unpacked };
-                    return unpacked;
+                    if (read.AllKeys == BtcAttestStore.AllKeysVersion && read.SeenFrom == seenFrom)
+                    {
+                        _blockUses.Remove(read.Use);
+                        _blockUses.AddLast(read.Use);
+                        return read.Set;
+                    }
+                    RemoveBlock(key);
                 }
                 writes = _writes;
             }
             var allKeys = BtcAttestStore.AllKeysVersion;
             Interlocked.Increment(ref _storeReads);
-            // Row by row: each is cut down to what matching reads of it (no transaction text, the outputs under dust summed), and
-            // packed while all of them could still be kept; the rows themselves are let go as they are read.
-            var views = new List<VaultPaymentRow>();
-            List<PackedPayment>? packed = new();
+            // Row by row: each is cut down to what matching reads of it (no transaction text, the outputs under dust summed) and packed,
+            // and the row let go, before the next is read. What the block holds is counted as it grows, the least recently used vaults
+            // let go first to make room for it (never one kept in the cache).
+            var packed = new List<PackedPayment>();
             long bytes = EntryBytes;
+            var heldForBlock = true;
             foreach (var whole in BtcAttestStore.EachPaymentSeenSince(scUID, seenFrom, db))
             {
-                var view = ViewOf(whole);
-                views.Add(view);
-                if (packed == null) continue;
-                var one = Pack(view, store);
+                var one = Pack(ViewOf(whole), store, share: false);
                 bytes += BytesOf(one) + one.Outputs.Bytes;
-                if (bytes > Limit) packed = null; // more than all may take: not kept, and nothing kept let go for it
-                else packed.Add(one);
+                packed.Add(one);
+                if (!heldForBlock) continue;
+                lock (Gate)
+                {
+                    while (_blockBytes + bytes > BlockLimit && _blockUses.First is { } least) RemoveBlock(least.Value);
+                    if (bytes > BlockLimit) heldForBlock = false;
+                    BlockPeakBytesForTests = Math.Max(BlockPeakBytesForTests, _blockBytes + bytes);
+                }
             }
-            views.TrimExcess();
+            packed.TrimExcess();
+            var set = KeptSet.Of(packed);
             lock (Gate)
             {
-                if (vfxHeight != _blockHeight) { _thisBlock.Clear(); _outputsThisBlock.Clear(); _blockHeight = vfxHeight; }
-                // A transaction's outputs made once in the block for every vault of it, as when unpacked.
-                foreach (var view in views)
-                {
-                    var txKey = TxKey(store, view.Txid);
-                    if (_outputsThisBlock.TryGetValue(txKey, out var made)) view.Outputs = made;
-                    else _outputsThisBlock[txKey] = view.Outputs;
-                }
+                if (vfxHeight != _blockHeight) { var height = vfxHeight; ClearBlock(); _blockHeight = height; }
                 // Not kept when the store may have moved while it was read.
-                if (allKeys != BtcAttestStore.AllKeysVersion || writes != _writes) return views.ToList();
-                _thisBlock[key] = new BlockRead { AllKeys = allKeys, SeenFrom = seenFrom, Views = views };
-                if (packed != null)
+                if (allKeys != BtcAttestStore.AllKeysVersion || writes != _writes) return set;
+                if (bytes <= Limit)
                 {
+                    // Kept from block to block: what the block held for it is the cache's now.
                     var needed = EntryBytes + packed.Sum(p => BytesOf(p) + (_byTxid.ContainsKey(p.TxKey) ? 0 : p.Outputs.Bytes));
                     while (_bytes + needed > Limit && _uses.First is { } least) Remove(least.Value);
                     foreach (var payment in packed) Share(payment);
-                    packed.TrimExcess();
                     var rowBytes = EntryBytes + packed.Sum(BytesOf);
-                    _byVault[key] = new Entry { AllKeys = allKeys, SeenFrom = seenFrom, Payments = packed, Bytes = rowBytes, Use = _uses.AddLast(key) };
+                    _byVault[key] = new Entry { AllKeys = allKeys, SeenFrom = seenFrom, Payments = packed, Set = set, Bytes = rowBytes, Use = _uses.AddLast(key) };
                     _bytes += rowBytes;
                 }
+                else if (heldForBlock)
+                {
+                    while (_blockBytes + bytes > BlockLimit && _blockUses.First is { } least) RemoveBlock(least.Value);
+                    _thisBlock[key] = new BlockEntry { AllKeys = allKeys, SeenFrom = seenFrom, Set = set, Bytes = bytes, Use = _blockUses.AddLast(key) };
+                    _blockBytes += bytes;
+                    BlockPeakBytesForTests = Math.Max(BlockPeakBytesForTests, _blockBytes);
+                }
             }
-            return views;
+            return set;
+        }
+
+        private static void RemoveBlock(string key)
+        {
+            if (!_thisBlock.Remove(key, out var gone)) return;
+            _blockUses.Remove(gone.Use);
+            _blockBytes -= gone.Bytes;
+        }
+
+        /// <summary>
+        /// The kept payments of <paramref name="set"/> as matching a row to <paramref name="destination"/> reads them, one view each, in their
+        /// order: of each payment only its outputs of at least dust to that destination, in their order (each with its place among the
+        /// payment's outputs of at least dust: <see cref="WholeOutputOf"/>), one output summing what it paid to an address of the vault
+        /// (<paramref name="ownScripts"/>) besides those, and one of no script holding the rest of its outputs' value. A payment's fee, what it
+        /// paid each address, what of that is at least dust, and what left the vault come out as from all of its outputs; nothing else of
+        /// them is asked when matching a row to that destination. The views of the last destination asked are kept until a kept payment is
+        /// written. Tests: matching on them gives what matching on whole views gives (KeptPaymentsMatchedAsKeptInMemory_..., the histories).
+        /// </summary>
+        internal static List<VaultPaymentRow> Reduced(KeptSet set, string destination, HashSet<string> ownScripts)
+        {
+            lock (Gate)
+            {
+                if (set.Last is { } last && last.Version == _writes && (ReferenceEquals(last.Own, ownScripts) || last.Own.SetEquals(ownScripts))
+                    && string.Equals(last.Destination, destination, StringComparison.OrdinalIgnoreCase)) return last.Views;
+                var asked = TryBytes(destination);
+                var own = ownScripts.Select(TryBytes).Where(b => b != null).ToList();
+                // What a payment paid the vault besides its outputs to the destination, under an address of the vault that is not the destination
+                // (so it is no output to the destination); under the destination itself, when that is the vault's only address, in pieces under
+                // dust (so none is one of at least dust to it).
+                var ownScript = ownScripts.FirstOrDefault(o => !string.Equals(o, destination, StringComparison.OrdinalIgnoreCase)) ?? ownScripts.FirstOrDefault();
+                var ownIsDestination = ownScript != null && string.Equals(ownScript, destination, StringComparison.OrdinalIgnoreCase);
+                var views = new List<VaultPaymentRow>(set.Payments.Count);
+                foreach (var payment in set.Payments)
+                {
+                    var packed = payment.Outputs;
+                    var outputs = new List<BtcTxOutput>();
+                    var places = new List<int>();
+                    long total = 0, toOwn = 0, toDestination = 0;
+                    var place = 0;
+                    for (var i = 0; i < packed.Sats.Length; i++)
+                    {
+                        var sats = packed.Sats[i];
+                        total += sats;
+                        var odd = packed.Odd != null && packed.Odd.TryGetValue(i, out var o) ? o : null;
+                        var from = i == 0 ? 0 : packed.Ends[i - 1];
+                        var script = new ReadOnlySpan<byte>(packed.Scripts, from, packed.Ends[i] - from);
+                        var isOdd = packed.Odd != null && packed.Odd.ContainsKey(i);
+                        var atLeastDust = sats >= BtcCanonicalWithdrawal.DustSats;
+                        var toAsked = isOdd ? string.Equals(odd, destination, StringComparison.OrdinalIgnoreCase) : asked != null && script.SequenceEqual(asked);
+                        if (atLeastDust && toAsked)
+                        {
+                            outputs.Add(new BtcTxOutput { ScriptHex = destination, Sats = sats });
+                            places.Add(place);
+                            toDestination += sats;
+                        }
+                        else if (isOdd ? odd != null && ownScripts.Contains(odd) : IsAny(script, own)) toOwn += sats;
+                        if (atLeastDust) place++;
+                    }
+                    if (toOwn != 0 && ownScript != null)
+                    {
+                        if (!ownIsDestination || toOwn < BtcCanonicalWithdrawal.DustSats) { outputs.Add(new BtcTxOutput { ScriptHex = ownScript, Sats = toOwn }); places.Add(-1); }
+                        else
+                            for (var left = toOwn; left > 0; left -= BtcCanonicalWithdrawal.DustSats - 1)
+                            {
+                                outputs.Add(new BtcTxOutput { ScriptHex = ownScript, Sats = Math.Min(left, BtcCanonicalWithdrawal.DustSats - 1) });
+                                places.Add(-1);
+                            }
+                    }
+                    outputs.Add(new BtcTxOutput { ScriptHex = "", Sats = total - toDestination - toOwn });
+                    places.Add(-1);
+                    views.Add(new VaultPaymentRow
+                    {
+                        Id = payment.Id, Txid = payment.Txid, SmartContractUID = payment.SmartContractUID, TxHex = "", Inputs = new List<string>(),
+                        InputSats = payment.InputSats, Outputs = outputs, BitcoinHeight = payment.BitcoinHeight, SeenAtVfxHeight = payment.SeenAtVfxHeight,
+                        ReportHash = payment.ReportHash, ReportTimestamp = payment.ReportTimestamp, ClaimedByRef = payment.ClaimedByRef, Dropped = payment.Dropped,
+                        LastModifiedHeight = payment.LastModifiedHeight, IsMatchingView = true, WholeOutputCount = payment.WholeOutputCount,
+                        WholeInputCount = payment.Inputs != null ? payment.Inputs.Length / 36 : payment.OddInputs!.Count, WholePlaces = places.ToArray(),
+                        PackedOrigin = payment,
+                    });
+                }
+                set.Last = (destination, ownScripts, _writes, views);
+                return views;
+            }
+        }
+
+        private static bool IsAny(ReadOnlySpan<byte> script, List<byte[]?> scripts)
+        {
+            foreach (var one in scripts) if (script.SequenceEqual(one)) return true;
+            return false;
+        }
+
+        /// <summary>
+        /// A claim made through a view (BtcWithdrawals.ClaimKept): made on the packed payment it came from too, so the views made of it
+        /// next are as a read would give them, also of a set held by nothing but the pass that read it.
+        /// </summary>
+        internal static void NoteClaimed(VaultPaymentRow view)
+        {
+            if (view.PackedOrigin is not PackedPayment origin) return;
+            lock (Gate) origin.ClaimedByRef = view.ClaimedByRef;
+        }
+
+        /// <summary>A script's bytes when it is hex of whole bytes (either case), as a packed script holds them; else null.</summary>
+        private static byte[]? TryBytes(string? hex)
+        {
+            if (hex == null || hex.Length % 2 != 0) return null;
+            var lower = hex.ToLowerInvariant();
+            if (!IsHex(lower)) return null;
+            var bytes = new byte[lower.Length / 2];
+            for (var c = 0; c < lower.Length; c += 2) bytes[c / 2] = (byte)(Nibble(lower[c]) << 4 | Nibble(lower[c + 1]));
+            return bytes;
         }
 
         /// <summary>The payment takes the outputs kept for its transaction, or its own become them (counted once).</summary>
@@ -264,13 +429,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 _writes++;
                 var keptAt = _byVault.TryGetValue(key, out var kept) ? kept.Payments.FindIndex(p => p.Id == row.Id) : -1;
-                var readAt = _thisBlock.TryGetValue(key, out var read) ? read.Views.FindIndex(v => v.Id == row.Id) : -1;
+                var readAt = _thisBlock.TryGetValue(key, out var read) ? read.Set.Payments.FindIndex(v => v.Id == row.Id) : -1;
                 var inPlace = (kept == null || (keptAt >= 0 && SameButClaim(kept.Payments[keptAt], row)))
-                    && (read == null || (readAt >= 0 && SameButClaim(read.Views[readAt], row)));
+                    && (read == null || (readAt >= 0 && SameButClaim(read.Set.Payments[readAt], row)));
                 if (!inPlace)
                 {
                     Remove(key);
-                    _thisBlock.Remove(key);
+                    RemoveBlock(key);
                     return;
                 }
                 if (kept != null)
@@ -283,7 +448,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     while (_bytes > Limit && _uses.First is { } least && least.Value != key) Remove(least.Value);
                     if (_bytes > Limit) Remove(key);
                 }
-                if (read != null) (read.Views[readAt].ClaimedByRef, read.Views[readAt].Dropped, read.Views[readAt].LastModifiedHeight) = (row.ClaimedByRef, row.Dropped, row.LastModifiedHeight);
+                if (read != null)
+                {
+                    var payment = read.Set.Payments[readAt];
+                    var grown = Str(row.ClaimedByRef) - Str(payment.ClaimedByRef);
+                    (payment.ClaimedByRef, payment.Dropped, payment.LastModifiedHeight) = (row.ClaimedByRef, row.Dropped, row.LastModifiedHeight);
+                    (read.Bytes, _blockBytes) = (read.Bytes + grown, _blockBytes + grown);
+                    while (_blockBytes > BlockLimit && _blockUses.First is { } least && least.Value != key) RemoveBlock(least.Value);
+                    if (_blockBytes > BlockLimit) RemoveBlock(key);
+                }
             }
         }
 
@@ -292,15 +465,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             && kept.BitcoinHeight == row.BitcoinHeight && kept.ReportHash == row.ReportHash && kept.ReportTimestamp == row.ReportTimestamp
             && kept.InputSats == row.InputSats && kept.WholeOutputCount == row.Outputs.Count;
 
-        private static bool SameButClaim(VaultPaymentRow view, VaultPaymentRow row) =>
-            view.Txid == row.Txid && view.SmartContractUID == row.SmartContractUID && view.SeenAtVfxHeight == row.SeenAtVfxHeight
-            && view.BitcoinHeight == row.BitcoinHeight && view.ReportHash == row.ReportHash && view.ReportTimestamp == row.ReportTimestamp
-            && view.InputSats == row.InputSats && view.WholeOutputCount == row.Outputs.Count;
-
         /// <summary>Nothing is kept: a store is opened or closed (BtcAttestStore.EnsureIndexes, DbContext.CloseDB), and in tests.</summary>
         internal static void ForgetAll()
         {
-            lock (Gate) { _byVault.Clear(); _byTxid.Clear(); _uses.Clear(); _thisBlock.Clear(); _outputsThisBlock.Clear(); _bytes = 0; _writes++; }
+            lock (Gate) { _byVault.Clear(); _byTxid.Clear(); _uses.Clear(); ClearBlock(); BlockPeakBytesForTests = 0; _bytes = 0; _writes++; }
         }
 
         /// <summary>Tests only: nothing is kept (<see cref="ForgetAll"/>).</summary>
@@ -309,7 +477,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Tests only: what is kept from block to block stays, what a block read is let go (as at the next block).</summary>
         internal static void NextBlockForTests()
         {
-            lock (Gate) { _thisBlock.Clear(); _outputsThisBlock.Clear(); _blockHeight = long.MinValue; }
+            lock (Gate) ClearBlock();
         }
 
         private static void Remove(string key)
@@ -320,7 +488,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             foreach (var payment in gone.Payments) Release(payment);
         }
 
-        private static PackedPayment Pack(VaultPaymentRow view, LiteDatabase store)
+        private static PackedPayment Pack(VaultPaymentRow view, LiteDatabase store, bool share = true)
         {
             var payment = new PackedPayment
             {
@@ -334,8 +502,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (!TryPackOutpoint(view.Inputs[i], inputs.AsSpan(36 * i, 36))) inputs = null;
             if (inputs != null) payment.Inputs = inputs;
             else payment.OddInputs = view.Inputs.ToList();
-            lock (Gate)
-                if (_byTxid.TryGetValue(payment.TxKey, out var shared)) { payment.Outputs = shared; return payment; }
+            if (share)
+                lock (Gate)
+                    if (_byTxid.TryGetValue(payment.TxKey, out var shared)) { payment.Outputs = shared; return payment; }
             payment.Outputs = PackOutputs(view.Outputs);
             return payment;
         }
@@ -363,20 +532,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>A payment as the block's matching reads it, from its packed form; outputs of one transaction made once a block.</summary>
         private static VaultPaymentRow Unpack(PackedPayment payment)
         {
-            if (!_outputsThisBlock.TryGetValue(payment.TxKey, out var outputs))
+            var packed = payment.Outputs;
+            var outputs = new List<BtcTxOutput>(packed.Sats.Length);
+            for (var i = 0; i < packed.Sats.Length; i++)
             {
-                var packed = payment.Outputs;
-                outputs = new List<BtcTxOutput>(packed.Sats.Length);
-                for (var i = 0; i < packed.Sats.Length; i++)
+                var from = i == 0 ? 0 : packed.Ends[i - 1];
+                outputs.Add(new BtcTxOutput
                 {
-                    var from = i == 0 ? 0 : packed.Ends[i - 1];
-                    outputs.Add(new BtcTxOutput
-                    {
-                        Sats = packed.Sats[i],
-                        ScriptHex = packed.Odd != null && packed.Odd.TryGetValue(i, out var odd) ? odd! : Hex(packed.Scripts.AsSpan(from, packed.Ends[i] - from)),
-                    });
-                }
-                _outputsThisBlock[payment.TxKey] = outputs;
+                    Sats = packed.Sats[i],
+                    ScriptHex = packed.Odd != null && packed.Odd.TryGetValue(i, out var odd) ? odd! : Hex(packed.Scripts.AsSpan(from, packed.Ends[i] - from)),
+                });
             }
             List<string> inputs;
             if (payment.Inputs is { } packedInputs)
@@ -475,7 +640,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         internal static BtcTxOutput WholeOutputOf(VaultPaymentRow view, VaultPaymentRow whole, BtcTxOutput paid)
         {
-            var place = view.Outputs.FindIndex(o => ReferenceEquals(o, paid));
+            var at = view.Outputs.FindIndex(o => ReferenceEquals(o, paid));
+            var place = view.WholePlaces is { } places && at >= 0 ? places[at] : at;
             foreach (var output in whole.Outputs)
                 if (output.Sats >= BtcCanonicalWithdrawal.DustSats && place-- == 0) return output;
             throw new System.IO.IOException($"Kept payment {whole.Id} reads back without the output it was matched on.");
