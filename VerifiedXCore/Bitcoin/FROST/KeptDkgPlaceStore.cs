@@ -25,6 +25,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             public long PaidAt { get; set; }
             public string? SourceIp { get; set; }
             public string? ContentSigner { get; set; }
+            public long SignedAt { get; set; }
         }
 
         public sealed class Row

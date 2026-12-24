@@ -187,6 +187,17 @@ namespace VerifiedXCore.Tests
             await RefusedForTheFee(server, NextStart(webWallet, owner).Start);
         }
 
+        /// <summary>The next start, its attempt timed by the node that coordinates it, which signed it so many seconds ago (<see cref="NextStart"/>).</summary>
+        private (FrostDKGStartRequest Start, Func<string, string> Sign) SignedAgo(bool webWallet, V owner, int seconds)
+        {
+            var (start, sign) = NextStart(webWallet, owner);
+            if (webWallet) start.OwnerTimestamp = start.Timestamp;                  // the owner signed every attempt at once
+            start.Timestamp -= seconds;
+            if (!webWallet) start.LeaderSignature = SignedBy(owner, $"{start.SessionId}.{start.LeaderAddress}.{start.Timestamp}");
+            start.BodySignature = sign(FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(start)));
+            return (start, sign);
+        }
+
         /// <summary>This validator stops and starts again: what it holds in memory is gone.</summary>
         private static void Restart(int stoppedSeconds = 30)
         {
@@ -199,20 +210,30 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// A validator restarts between two attempts of a creation that paid, and others fill its places. The place is the creation's still, though
         /// the fee counts no more: for its next start, and the one after that. Its leader can give it back, and so it can after a second restart.
+        /// No start from before a restart takes it, sent on by a participant: not the one that had it last, nor one before that, nor one that was
+        /// refused for the fee. Where a web wallet's coordinator does not time each attempt, they share one time, and only the last is known.
         /// </summary>
         [Theory]
         [InlineData(true, false)]
         [InlineData(false, false)]
         [InlineData(true, true)]
-        public async Task APlaceKeptForACreationThatPaid_IsItsOwnAfterARestart(bool webWallet, bool duringTheAttempt)
+        [InlineData(true, false, false)]
+        public async Task APlaceKeptForACreationThatPaid_IsItsOwnAfterARestart(bool webWallet, bool duringTheAttempt, bool timed = true)
         {
             using var server = await ParticipantServer();
             using var gate = Gate(atTheHeight: true);
             using var checks = new CountedChecks();
             var (owner, other) = (Signers[3], FundedKey());
-            using var room = new FewPlaces(owner.Address);
+            using var room = new FewPlaces(owner.Address) { Paid = 0M };
             OthersTakeEveryFreePlace();
-            var (start, sign) = NextStart(webWallet, owner);
+            var secondsAgo = 600;
+            (FrostDKGStartRequest Start, Func<string, string> Sign) Next() => timed ? SignedAgo(webWallet, owner, secondsAgo -= 60) : NextStart(webWallet, owner);
+            var (start, sign) = Next();
+            await RefusedForTheFee(server, start);
+            await Abort(server, AbortOf(start, sign));
+            var earlier = new List<FrostDKGStartRequest> { start };
+            room.Paid = FrostSessionStorage.DkgPriorityFeePerPlace;
+            (start, sign) = Next();
             await Taken(server, start);
             room.Paid = 0M;                                                         // it counts no more
             for (var again = 0; again < 3; again++)
@@ -228,13 +249,18 @@ namespace VerifiedXCore.Tests
                 checks.Now += 60_000;
                 await RefusedForTheFee(server, NextStart(webWallet, other).Start);
 
-                // A copy of the start that had it last, sent on by a participant, does not take it.
-                var (copyStatus, copyBody) = await TryStart(server, ForwardedFrom, start);
-                Assert.Equal(HttpStatusCode.TooManyRequests, copyStatus);
-                Assert.Contains(FrostSessionStorage.DkgStartUsedReason, copyBody);
-                Assert.Single(KeptPlaces());
+                earlier.Add(start);
+                foreach (var copied in timed ? earlier : earlier.TakeLast(1))
+                {
+                    checks.Now += 60_000;
+                    var (copyStatus, copyBody) = await TryStart(server, ForwardedFrom, copied);
+                    Assert.Equal(HttpStatusCode.TooManyRequests, copyStatus);
+                    Assert.Contains(FrostSessionStorage.DkgStartUsedReason, copyBody);
+                }
+                Assert.Equal(start.SessionId, Assert.Single(KeptPlaces()).TakenBy);
 
-                (start, sign) = NextStart(webWallet, owner);
+                checks.Now += 60_000;
+                (start, sign) = Next();
                 await Taken(server, start);
             }
             // The creation has its key elsewhere: what this validator is told then holds after a restart too.

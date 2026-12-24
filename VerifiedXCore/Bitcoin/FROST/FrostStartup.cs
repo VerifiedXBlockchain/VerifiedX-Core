@@ -1096,6 +1096,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 ContentSigner = contentSigner,
                                 StartRemoteIp = FrostSigningAuthorization.NormalizeRemoteIp(context.Connection.RemoteIpAddress),
                                 StartBodyHash = startBodyHash,
+                                SignedAt = string.IsNullOrEmpty(request.CoordinatorAddress) || request.OwnerTimestamp.HasValue ? request.Timestamp : 0,
                                 MyParticipantIndex = myParticipantId,
                                 Round1SecretPackage = secretPackage,
                                 ParticipantKeys = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(participantKeys, StringComparer.Ordinal),
