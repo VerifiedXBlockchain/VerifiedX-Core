@@ -880,38 +880,52 @@ namespace VerifiedXCore.Tests
         /// the fold height (one an upgraded node, the other rebuilt), and a vote on that checkpoint carried by a block, which
         /// each counted against its own commitment there: the first commitment from the fold height depends on neither (it
         /// chains from nothing, and hashes only the votes on checkpoints from the height), so they are the same, and so is the
-        /// next one.
+        /// next one. The vote is carried where a block may carry it, the vote delay after its checkpoint and before the fold
+        /// height. (It is put in the votes as a block's counting leaves it, not through the vote's checks, which need a chain of
+        /// signed blocks and seats.)
         /// </summary>
         [Fact]
         public void TwoNodesThatDifferBelowTheFoldHeight_AndAVoteCountedThere_GiveOneCommitmentFromIt()
         {
-            Globals.CheckpointFoldHeight = Gate + 10;
+            Globals.CheckpointFoldHeight = Gate + 20;
+            var carried = Gate + Globals.FinalityVoteDelayBlocks;                                // the first block that may carry it
+            Assert.True(carried < Globals.CheckpointFoldHeight);
+            Assert.True(FinalityVote.EpochOf(Gate) >= FinalityVote.EpochOf(carried) - Globals.FinalityVoteKeepEpochs);
             var mine = Checkpoint(Gate).Commitment;
-            (string First, string Next) Run(bool upgraded)
+            (string Below, string First, string Next) Run(bool upgraded)
             {
                 Checkpoint(Gate);
                 var below = upgraded ? new string('e', 64) : mine;                               // the commitment this node holds there
                 if (upgraded)
                     VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Db!.GetCollection<CheckpointCommitmentRow>(CheckpointCommitment.Collection)
                         .Upsert(new CheckpointCommitmentRow { Height = Gate, Commitment = below, Previous = "", LastModifiedHeight = Gate + 1 });
-                var voter = "xVoter01";
-                VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Db!.GetCollection<FinalityVoteRow>(Finality.VotesCollection).Insert(new FinalityVoteRow
+                CheckpointCommitmentRow? first = null, belowHeight = null;
+                void Pay(long height) => At(height, () => { var a = Account($"xA{height % 20:D3}"); a.Balance += 1M; StateData.GetAccountStateTrei().UpdateSafe(a); });
+                for (var h = Gate + 1; h <= Gate + 29; h++)
                 {
-                    Id = $"{FinalityVote.EpochOf(Gate)}|{voter}", Voter = voter, SourceEpoch = FinalityVote.EpochOf(Gate) - 1, SourceHash = "src",
-                    TargetEpoch = FinalityVote.EpochOf(Gate), TargetHash = "tgt", Commitment = mine, Text = "vote", Signature = "sig",
-                    Counted = below == mine, IncludedAtHeight = Gate + 3, LastModifiedHeight = Gate + 3,
-                });
-                for (var b = 1; b <= 9; b++) At(Gate + b, () => { var a = Account($"xA{b:D3}"); a.Balance += 1M; StateData.GetAccountStateTrei().UpdateSafe(a); });
-                var first = Checkpoint(Gate + 10);
-                At(Gate + 12, () => { var a = Account("xA012"); a.Balance += 1M; StateData.GetAccountStateTrei().UpdateSafe(a); });
-                for (var b = 11; b <= 19; b++) Start(Gate + b);
-                return (first.Commitment, Checkpoint(Gate + 20).Commitment);
+                    if (h == Gate + 11) belowHeight = Checkpoint(Gate + 10);                     // below the fold height: the two differ
+                    else if (h == Gate + 21) first = Checkpoint(Gate + 20);
+                    else Start(h);
+                    if (h == carried)
+                    {
+                        var voter = "xVoter01";
+                        VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Db!.GetCollection<FinalityVoteRow>(Finality.VotesCollection).Insert(new FinalityVoteRow
+                        {
+                            Id = $"{FinalityVote.EpochOf(Gate)}|{voter}", Voter = voter, SourceEpoch = FinalityVote.EpochOf(Gate) - 1, SourceHash = "src",
+                            TargetEpoch = FinalityVote.EpochOf(Gate), TargetHash = "tgt", Commitment = mine, Text = "vote", Signature = "sig",
+                            Counted = below == mine, IncludedAtHeight = carried, LastModifiedHeight = carried,
+                        });
+                    }
+                    Pay(h);
+                }
+                return (belowHeight!.Commitment, first!.Commitment, Checkpoint(Gate + 30).Commitment);
             }
             Fresh();
             var rebuilt = Run(upgraded: false);
             Fresh();
             var upgradedNode = Run(upgraded: true);
-            Assert.Equal(rebuilt, upgradedNode);
+            Assert.NotEqual(rebuilt.Below, upgradedNode.Below);
+            Assert.Equal((rebuilt.First, rebuilt.Next), (upgradedNode.First, upgradedNode.Next));
         }
 
         /// <summary>
