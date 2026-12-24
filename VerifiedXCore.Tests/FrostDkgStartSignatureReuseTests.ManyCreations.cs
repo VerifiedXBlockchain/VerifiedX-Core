@@ -204,7 +204,7 @@ namespace VerifiedXCore.Tests
         private static List<PreSignedLeaderAuth> SignedBeforehand(V owner, string uid, FrostCoordinatorKey? coordinator)
         {
             var at = TimeUtil.GetTime();
-            return Enumerable.Range(0, coordinator == null ? FrostMPCService.MaxPreSignedDkgAttempts : FrostMPCService.MaxDelegatedDkgAttempts).Select(i =>
+            return Enumerable.Range(0, FrostMPCService.PreSignedAttemptsFor(coordinator != null, validators: 40)).Select(i =>
             {
                 var (id, itsUid) = (coordinator == null ? Guid.NewGuid().ToString() : FrostDkgLeaderAuth.NewSessionId(owner.Address), i == 0 ? uid : FrostDkgAttestation.NewContractUid(owner.Address));
                 return new PreSignedLeaderAuth
