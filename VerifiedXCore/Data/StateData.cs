@@ -332,6 +332,10 @@ namespace VerifiedXCore.Data
         public static long StateAppliedThrough => Volatile.Read(ref _stateAppliedThrough);
         private static long _stateAppliedThrough = -1;
 
+        /// <summary>How many times the state was taken back in this process: who keeps what it read from the state begins again when it moves.</summary>
+        internal static long TimesTakenBack => Interlocked.Read(ref _timesTakenBack);
+        private static long _timesTakenBack;
+
         /// <summary>
         /// The state was taken back to, or put back as of, block <paramref name="height"/> (-1: wiped). Lowering always
         /// holds. Raising does not while the state waits for a rebuild or a restore
@@ -342,7 +346,11 @@ namespace VerifiedXCore.Data
         internal static void NoteStateAppliedThrough(long height)
         {
             if (height > StateAppliedThrough && Services.StateTreiStatusService.HoldsStateAppliedThroughDown()) return;
-            if (height < StateAppliedThrough || height < 0) Services.CheckpointAccumulator.StateTakenBackTo(height); // before the state is taken back
+            if (height < StateAppliedThrough || height < 0)
+            {
+                Interlocked.Increment(ref _timesTakenBack);
+                Services.CheckpointAccumulator.StateTakenBackTo(height); // before the state is taken back
+            }
             Volatile.Write(ref _stateAppliedThrough, height);
         }
 

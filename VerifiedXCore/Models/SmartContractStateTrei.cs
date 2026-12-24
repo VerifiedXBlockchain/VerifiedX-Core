@@ -12,6 +12,13 @@ namespace VerifiedXCore.Models
     {
         /// <summary>A throwaway state carrying only the UID and the code, for the checks that read just those two.</summary>
         internal SmartContractStateTrei CodeOnly() => new() { Id = Id, SmartContractUID = SmartContractUID, ContractData = ContractData };
+
+        /// <summary>A throwaway state carrying all the header has, for a view that shows a contract without its ledger.</summary>
+        internal SmartContractStateTrei WithoutLedger() => new()
+        {
+            Id = Id, SmartContractUID = SmartContractUID, ContractData = ContractData, MinterAddress = MinterAddress,
+            OwnerAddress = OwnerAddress, NextOwner = NextOwner, IsLocked = IsLocked,
+        };
     }
 
     public class SmartContractStateTrei
@@ -110,6 +117,60 @@ namespace VerifiedXCore.Models
                 .Select(x => new { x.Id, x.SmartContractUID, x.ContractData, x.MinterAddress, x.OwnerAddress, x.NextOwner, x.IsLocked })
                 .FirstOrDefault();
             return h == null ? null : new SmartContractHeader(h.Id, h.SmartContractUID, h.ContractData, h.MinterAddress, h.OwnerAddress, h.NextOwner, h.IsLocked);
+        }
+
+        /// <summary>
+        /// The name and the expression of the index an owner's contracts are read by, in the order they were made. An owner is whatever
+        /// text a transaction names, and an index key over 1,023 bytes is refused with its write, so the key of an owner longer than any
+        /// address is empty: such a contract is written as before and is found under no owner.
+        /// </summary>
+        internal const string OwnerInOrderIndexName = "OwnerInOrder";
+        internal const string OwnerInOrderIndexExpression = "IIF(LENGTH($.OwnerAddress) <= 128, $.OwnerAddress + '|' + FORMAT($._id, 'D19'), '')";
+
+        private static string OwnerInOrderKey(string owner, long id) => owner + "|" + id.ToString("D19", System.Globalization.CultureInfo.InvariantCulture);
+
+        /// <summary>How many contracts one query of a pass over them takes (<see cref="HeadersAfter"/>).</summary>
+        private const int ContractsAQuery = 64;
+
+        /// <summary>
+        /// The headers of the contracts made after the one with <paramref name="id"/>, in the order they were made, read a few at a
+        /// time as they are asked for: who stops early has read no more. With <paramref name="owner"/>, of its contracts alone, and of
+        /// any whose owner the store sorts among them (it compares without regard to letter case): the caller compares OwnerAddress.
+        /// </summary>
+        public static IEnumerable<SmartContractHeader> HeadersAfter(long id, string? owner = null)
+        {
+            var key = owner == null ? "" : OwnerInOrderKey(owner, id);
+            while (GetSCST() is { } scs)
+            {
+                var from = id;
+                var contracts = owner == null
+                    ? scs.Query().Where(x => x.Id > from).OrderBy(x => x.Id)
+                    : scs.Query().Where(LiteDB.BsonExpression.Create(OwnerInOrderIndexExpression + " BETWEEN @0 AND @1", key, OwnerInOrderKey(owner, long.MaxValue)));
+                var found = contracts.Select(x => new { x.Id, x.SmartContractUID, x.ContractData, x.MinterAddress, x.OwnerAddress, x.NextOwner, x.IsLocked })
+                    .Limit(ContractsAQuery).ToList();
+                foreach (var h in found)
+                    if (h.Id != id) // the one the last query ended with
+                        yield return new SmartContractHeader(h.Id, h.SmartContractUID, h.ContractData, h.MinterAddress, h.OwnerAddress, h.NextOwner, h.IsLocked);
+                if (found.Count < ContractsAQuery) yield break;
+                id = found[^1].Id;
+                if (owner != null) key = OwnerInOrderKey(found[^1].OwnerAddress, id);
+            }
+        }
+
+        /// <summary>Every contract's state with its ledger, in the order they were made, one at a time as they are asked for.</summary>
+        public static IEnumerable<SmartContractStateTrei> StatesInOrder()
+        {
+            var (after, more) = (0L, true);
+            while (more && GetSCST() is { } scs)
+            {
+                more = false;
+                var from = after;
+                foreach (var state in scs.Query().Where(x => x.Id > from).OrderBy(x => x.Id).Limit(ContractsAQuery).ToEnumerable())
+                {
+                    (after, more) = (state.Id, true);
+                    yield return state;
+                }
+            }
         }
 
         /// <summary>

@@ -1363,12 +1363,12 @@ namespace VerifiedXCore.Bitcoin.Services
             // on chain, and the vault contract rows kept before keys were recorded. A key in any of them is kept, also one
             // several contracts carry (left for an operator to bind). Any of them that cannot be read: nothing is deleted.
             var recordedKeys = new HashSet<string>(StringComparer.Ordinal);
+            VerifiedXCore.Bitcoin.FROST.VaultKeys onChain;
             try
             {
+                onChain = VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.OnChainVaultKeys();
                 foreach (var key in attest.GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow>(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts).FindAll())
                     recordedKeys.Add(VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.NormalizeKey(VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.GroupKey(key)));
-                foreach (var (_, groupKey) in VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.OnChainVaultKeys())
-                    recordedKeys.Add(VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.NormalizeKey(groupKey));
                 foreach (var contract in DbContext.DB_vBTC.GetCollection<VBTCContractV2>(DbContext.RSRV_VBTC_V2_CONTRACTS).FindAll())
                     recordedKeys.Add(VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.NormalizeKey(contract.FrostGroupPublicKey));
             }
@@ -1378,7 +1378,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 return 0;
             }
             recordedKeys.Remove("");
-            bool Recorded(string groupKey) => recordedKeys.Contains(VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.NormalizeKey(groupKey));
+            bool Recorded(string groupKey) => recordedKeys.Contains(VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.NormalizeKey(groupKey)) || onChain.Carrying(groupKey).Count > 0;
             var deleted = 0;
             foreach (var records in candidates.GroupBy(r => r.Uid, StringComparer.Ordinal))
             {

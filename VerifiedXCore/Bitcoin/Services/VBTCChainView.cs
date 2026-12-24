@@ -18,6 +18,7 @@ namespace VerifiedXCore.Bitcoin.Services
     {
         public sealed class Vault
         {
+            /// <summary>The contract's state; without its ledger when it comes from a pass (<see cref="ForEachVault"/>).</summary>
             public SmartContractStateTrei State { get; init; } = null!;
             /// <summary>The vault's key and holders. Its display texts are empty here (<see cref="ForMemory"/>): read them from the contract's code.</summary>
             public TokenizationV2Feature Feature { get; init; } = null!;
@@ -60,19 +61,26 @@ namespace VerifiedXCore.Bitcoin.Services
         public static Vault? GetVault(string? scUID) =>
             string.IsNullOrEmpty(scUID) ? null : FromState(SmartContractStateTrei.GetSmartContractState(scUID));
 
-        public static Vault? FromState(SmartContractStateTrei? state)
+        public static Vault? FromState(SmartContractStateTrei? state) => FromState(state, out _);
+
+        /// <summary><see cref="FromState(SmartContractStateTrei?)"/>. <paramref name="failed"/>: null because a read of the code failed, which a later one may not.</summary>
+        internal static Vault? FromState(SmartContractStateTrei? state, out bool failed)
         {
+            failed = false;
             if (state == null || string.IsNullOrEmpty(state.SmartContractUID) || string.IsNullOrEmpty(state.ContractData))
                 return null;
             // One definition of "a vault" for every reader (deposit address, signers, registration for watching).
-            if (!VBTCService.IsVbtcV2Contract(state))
+            if (!VBTCService.IsVbtcV2Contract(state, out failed))
                 return null;
 
-            var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(state.ContractData)));
+            var digest = DigestOf(state.ContractData);
             if (!_cache.TryGetValue(state.SmartContractUID, out var entry) || entry.Digest != digest)
             {
                 if (VBTCService.DecompileFailureHeld("view|" + state.SmartContractUID + "|" + digest))
+                {
+                    failed = true;
                     return null; // a settled failure, until its hold lapses
+                }
                 TokenizationV2Feature? feature = null;
                 string name = "", description = "";
                 try
@@ -86,7 +94,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 catch (Exception ex) when (!VBTCService.DecompileFaultIsNodeLocal(ex))
                 {
                     // (A limit of this node's own reads is no failure of the code: a block's apply reads without it.)
-                    if (ex is not VerifiedXCore.Trillium.ContractReadLimitException) VBTCService.DecompileFailureSettled("view|" + state.SmartContractUID + "|" + digest);
+                    failed = ex is not VerifiedXCore.Trillium.ContractReadLimitException;
+                    if (failed) VBTCService.DecompileFailureSettled("view|" + state.SmartContractUID + "|" + digest);
                     return null; // not cached: asked again next time, or once a settled failure's hold lapses
                 }
                 VBTCService.DecompileSucceeded("view|" + state.SmartContractUID + "|" + digest);
@@ -97,26 +106,114 @@ namespace VerifiedXCore.Bitcoin.Services
             return entry.Feature == null ? null : new Vault { State = state, Feature = entry.Feature, Name = entry.Name, Description = entry.Description };
         }
 
-        /// <summary>Every vBTC V2 contract on chain.</summary>
-        public static List<Vault> AllVaults() =>
-            (SmartContractStateTrei.GetSCST()?.FindAll() ?? Enumerable.Empty<SmartContractStateTrei>())
-                .Select(FromState).Where(v => v != null).Select(v => v!).ToList();
+        private static string DigestOf(string code) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(code)));
 
-        /// <summary>The vBTC V2 contracts on chain that <paramref name="address"/> owns or has ledger rows on.</summary>
-        public static List<Vault> VaultsFor(string address)
+        /// <summary>
+        /// What one answer may take of a pass over contracts. How many there are, and what their code does, is up to whoever makes
+        /// them: one read has limits of its own (Trillium.ContractReadBudget), and this is the limit of all that an answer makes.
+        /// </summary>
+        internal sealed class PassShare
         {
-            if (string.IsNullOrEmpty(address)) return new List<Vault>();
-            return (SmartContractStateTrei.GetSCST()?.FindAll() ?? Enumerable.Empty<SmartContractStateTrei>())
-                .Where(s => s.OwnerAddress == address
-                         || VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Names(s, address))
-                .Select(FromState).Where(v => v != null).Select(v => v!).ToList();
+            /// <summary>The time an answer goes on for.</summary>
+            internal const int MostMs = 1_000;
+            /// <summary>The text of the vaults an answer gives: a key ceremony's proof and its holders can be a few hundred thousand characters.</summary>
+            internal const long MostChars = 8_000_000;
+
+            /// <summary>This process's clock for it. It decides only how far an answer gets. (Tests move it.)</summary>
+            internal static Func<long> ClockMs = () => Environment.TickCount64;
+
+            private readonly long _from = ClockMs();
+            private long _chars;
+            private bool _begun;
+
+            /// <summary>Counts the text of a vault the answer gives.</summary>
+            public void Give(Vault vault) => _chars += 1_000 + vault.Name.Length + vault.Description.Length
+                + (vault.Feature.DKGProof?.Length ?? 0) + (vault.Feature.ValidatorAddressesSnapshot?.Sum(a => (a?.Length ?? 0) + 3L) ?? 0);
+
+            /// <summary>Whether the answer goes on to another contract. The first always is: an answer that found nothing used up would never get further.</summary>
+            public bool Another()
+            {
+                var more = !_begun || (ClockMs() - _from < MostMs && _chars < MostChars);
+                _begun = true;
+                return more;
+            }
         }
 
-        /// <summary>The vBTC V2 contracts on chain owned by <paramref name="address"/>.</summary>
-        public static List<Vault> VaultsOwnedBy(string address) =>
-            string.IsNullOrEmpty(address) ? new List<Vault>()
-                : (SmartContractStateTrei.GetSCST()?.Find(s => s.OwnerAddress == address) ?? Enumerable.Empty<SmartContractStateTrei>())
-                    .Select(FromState).Where(v => v != null).Select(v => v!).ToList();
+        /// <summary>
+        /// Gives <paramref name="take"/> the vBTC V2 contracts on chain made after the contract with the id <paramref name="after"/>, in
+        /// the order they were made, or those of them <paramref name="owner"/> owns, until the answer's share is used up
+        /// (<see cref="PassShare"/>). Returns the id to go on after, or null when there are no more.
+        /// </summary>
+        public static long? ForEachVault(string? owner, long after, Action<Vault> take)
+        {
+            var share = new PassShare();
+            foreach (var contract in SmartContractStateTrei.HeadersAfter(after, owner))
+            {
+                if (!share.Another()) return after;
+                if (owner != null && contract.OwnerAddress != owner) continue;
+                if (FromState(contract.WithoutLedger()) is { } vault)
+                {
+                    share.Give(vault);
+                    take(vault);
+                }
+                after = contract.Id;
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// The vBTC V2 contracts on chain that <paramref name="address"/> owns or has ledger rows on. Found by the address, not by going
+        /// over every contract (from Globals.VaultLedgerHeight; before it the holders are inside each contract's document). A vault the
+        /// chain watches is known as one without reading its code. The others an address has are read, and with <paramref name="views"/>
+        /// the watched ones first: then <see cref="GetVault"/> runs no code for any that is returned. <paramref name="complete"/> is false
+        /// when the answer's share was used up before all were; what was read is kept, so the next answer for the address gets further.
+        /// </summary>
+        public static List<string> VaultsFor(string? address, out bool complete, bool views = false)
+        {
+            complete = true;
+            var vaults = new List<string>();
+            if (string.IsNullOrEmpty(address)) return vaults;
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var (unreadWatched, unread) = (new List<string>(), new List<string>());
+            // Each with a share of its own: what others send the address, of either kind, does not keep the rest from being found.
+            foreach (var contracts in Attestation.VaultLedgerStore.MovedInThisState() ? new[] { Held(address), Owned(address) } : new[] { OwnedOrHeldBeforeTheMove(address) })
+            {
+                var share = new PassShare();
+                foreach (var contract in contracts)
+                {
+                    if (!share.Another()) { complete = false; break; }
+                    if (contract == null || string.IsNullOrEmpty(contract.SmartContractUID) || !seen.Add(contract.SmartContractUID)) continue;
+                    var watched = Attestation.BtcAttestBalance.IsAttestedVault(contract.SmartContractUID);
+                    if (watched && !views) vaults.Add(contract.SmartContractUID);
+                    else if (!AnswerKept(contract)) (watched ? unreadWatched : unread).Add(contract.SmartContractUID);
+                    else if (FromState(contract.CodeOnly()) != null) vaults.Add(contract.SmartContractUID);
+                }
+            }
+            var reads = new PassShare();
+            foreach (var uid in unreadWatched.Concat(unread))
+            {
+                if (!reads.Another()) { complete = false; break; }
+                if (FromState(SmartContractStateTrei.GetSmartContractHeader(uid)?.CodeOnly()) != null) vaults.Add(uid);
+            }
+            return vaults;
+        }
+
+        private static IEnumerable<SmartContractHeader?> Owned(string address) =>
+            SmartContractStateTrei.HeadersAfter(0, address).Select(c => c.OwnerAddress == address ? c : null);
+
+        private static IEnumerable<SmartContractHeader?> Held(string address) =>
+            Attestation.VaultLedgerStore.MovedLedgersNaming(address).Select(uid => uid == null ? null : SmartContractStateTrei.GetSmartContractHeader(uid));
+
+        private static IEnumerable<SmartContractHeader?> OwnedOrHeldBeforeTheMove(string address) =>
+            SmartContractStateTrei.StatesInOrder().Select(s => s.OwnerAddress == address || Attestation.VaultLedgerStore.Names(s, address)
+                ? new SmartContractHeader(s.Id, s.SmartContractUID, s.ContractData, s.MinterAddress, s.OwnerAddress, s.NextOwner, s.IsLocked) : null);
+
+        /// <summary>Whether <see cref="FromState(SmartContractStateTrei?)"/> answers for the contract without running its code.</summary>
+        private static bool AnswerKept(SmartContractHeader contract) =>
+            string.IsNullOrEmpty(contract.ContractData)
+            || (VBTCService.VaultAnswerKept(contract)
+                && (!VBTCService.IsVbtcV2ContractHeader(contract)
+                    || (_cache.TryGetValue(contract.SmartContractUID, out var kept) && kept.Digest == DigestOf(contract.ContractData))));
 
         // ── Withdrawals (tables written by every node from mined REQUEST / COMPLETE / CANCEL transactions) ─────────────
 
