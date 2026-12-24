@@ -1689,7 +1689,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 //    comes from chain state - a web wallet served by another node got "vBTC V2 contract not found".)
 
                 // 3. Generate SC in memory from state data
-                var sc = SmartContractMain.GenerateSmartContractInMemory(scStateTrei.ContractData);
+                var sc = SmartContractMain.ReadStored(scStateTrei);
                 if (sc == null)
                     return JsonConvert.SerializeObject(new { Success = false, Message = "Failed to generate smart contract from state data." });
 
@@ -5049,7 +5049,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     var scStateTrei = SmartContractStateTrei.GetSmartContractState(scUID);
                     if (scStateTrei != null && !string.IsNullOrWhiteSpace(scStateTrei.ContractData))
                     {
-                        var scMainFallback = SmartContractMain.GenerateSmartContractInMemory(scStateTrei.ContractData);
+                        var scMainFallback = SmartContractMain.ReadStored(scStateTrei);
                         var tknzFallback = scMainFallback?.Features?
                             .Where(x => x.FeatureName == FeatureName.TokenizationV2)
                             .Select(x => x.FeatureFeatures)
@@ -5254,7 +5254,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 {
                     try
                     {
-                        var scMainDecompile = SmartContractMain.GenerateSmartContractInMemory(scState.ContractData);
+                        var scMainDecompile = SmartContractMain.ReadStored(scState);
                         if (scMainDecompile?.Features != null)
                         {
                             var tknzFeature = scMainDecompile.Features

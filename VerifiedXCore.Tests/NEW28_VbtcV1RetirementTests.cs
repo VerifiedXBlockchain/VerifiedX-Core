@@ -388,7 +388,8 @@ namespace VerifiedXCore.Tests
                 for (var i = 0; i < 3; i++)
                     Assert.NotEqual(LedgerIntegrityRules.VbtcV1RetiredMessage, (await TransactionValidatorService.VerifyTX(transfer)).Item2);
                 reads = 0;
-                Assert.Null(LedgerIntegrityRules.VbtcV1Frozen(transfer, tip + 1));
+                using (VerifiedXCore.Trillium.ContractReadScope.Suspend())                                   // as admission reads below the read budget
+                    Assert.Null(LedgerIntegrityRules.VbtcV1Frozen(transfer, tip + 1));
                 Assert.Equal(0, reads);                                                        // held at that height: not run again
 
                 // A block read at the same height gets the answer the code gives there: not V1.
@@ -417,7 +418,9 @@ namespace VerifiedXCore.Tests
         {
             var priorClock = VBTCService.DecompileClockMs;
             var priorTip = Globals.LastBlock;
+            var priorRunLimits = Globals.ContractRunLimitsHeight;
             VBTCService.DecompileClockMs = () => 5_000_000;
+            Globals.ContractRunLimitsHeight = 0; // a block reads with the limits admission reads with
             var uid = Guid.NewGuid().ToString("N") + ":1736000003";
             var body = V1Body(uid);
             Save(uid, body);
@@ -425,6 +428,7 @@ namespace VerifiedXCore.Tests
             var reads = 0;
             try
             {
+                using var asAdmission = VerifiedXCore.Trillium.ContractReadScope.Suspend(); // below the read budget
                 SmartContractMain.DecompileForTests = text => { if (text == body) { reads++; throw new FormatException("not base64"); } };
                 for (var i = 0; i < 3; i++)
                     Assert.Null(LedgerIntegrityRules.VbtcV1Frozen(transfer, Globals.LastBlock.Height + 1));
@@ -441,6 +445,7 @@ namespace VerifiedXCore.Tests
                 SmartContractMain.DecompileForTests = null;
                 VBTCService.DecompileClockMs = priorClock;
                 Globals.LastBlock = priorTip;
+                Globals.ContractRunLimitsHeight = priorRunLimits;
             }
         }
 
@@ -494,7 +499,7 @@ namespace VerifiedXCore.Tests
             }
         }
 
-        /// <summary>A contract whose reading does not depend on the height is read once, at any height, as before.</summary>
+        /// <summary>A contract whose reading does not depend on the height is read once, at any height whose reads have the run limits, as before.</summary>
         [Fact]
         public void AContractThatDoesNotEvolve_IsReadOnce_AtAnyHeight()
         {
@@ -502,9 +507,10 @@ namespace VerifiedXCore.Tests
             var body = V1Body(uid);
             Save(uid, body);
             var reads = 0;
-            var priorTip = Globals.LastBlock;
+            var (priorTip, priorRunLimits) = (Globals.LastBlock, Globals.ContractRunLimitsHeight);
             try
             {
+                Globals.ContractRunLimitsHeight = 0;
                 SmartContractMain.DecompileForTests = text => { if (text == body) reads++; };
                 Assert.True(VBTCService.IsVbtcV1Contract(SmartContractStateTrei.GetSmartContractState(uid)));
                 Globals.LastBlock = new Block { Height = priorTip.Height + 5 };
@@ -516,7 +522,7 @@ namespace VerifiedXCore.Tests
             finally
             {
                 SmartContractMain.DecompileForTests = null;
-                Globals.LastBlock = priorTip;
+                (Globals.LastBlock, Globals.ContractRunLimitsHeight) = (priorTip, priorRunLimits);
             }
         }
 

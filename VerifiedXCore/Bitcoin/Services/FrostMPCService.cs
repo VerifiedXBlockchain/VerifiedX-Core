@@ -2845,7 +2845,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         var scStateTreiRec = SmartContractStateTrei.GetSmartContractState(scUID);
                         if (scStateTreiRec != null && !string.IsNullOrEmpty(scStateTreiRec.ContractData))
                         {
-                            var scMainDecompile = SmartContractMain.GenerateSmartContractInMemory(scStateTreiRec.ContractData);
+                            var scMainDecompile = SmartContractMain.ReadStored(scStateTreiRec);
                             if (scMainDecompile?.Features != null)
                             {
                                 var tknzFeature = scMainDecompile.Features
@@ -3184,7 +3184,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     return key != null && key.Generation > 0 ? VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.Holders(key) : null;
                 }
 
-                var scMain = SmartContractMain.GenerateSmartContractInMemory(scStateTreiRec.ContractData);
+                var scMain = SmartContractMain.ReadStored(scStateTreiRec);
                 var tknz = scMain?.Features?
                     .Where(x => x.FeatureName == FeatureName.TokenizationV2)
                     .Select(x => x.FeatureFeatures)

@@ -877,7 +877,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (scState == null)
                     return await SCLogUtility.LogAndReturn($"Could not find smart contract state.", "TokenizationService.WithdrawalCoin()", false);
 
-                var scMain = SmartContractMain.GenerateSmartContractInMemory(scState.ContractData);
+                var scMain = SmartContractMain.ReadStored(scState);
 
                 if (scMain == null)
                     return await SCLogUtility.LogAndReturn($"Could not find smart contract.", "TokenizationService.WithdrawalCoin()", false);

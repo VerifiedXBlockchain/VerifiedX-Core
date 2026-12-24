@@ -272,10 +272,10 @@ namespace VerifiedXCore.Data
 		/// with the date could hold the node for tens of seconds. Over a limit it fails as an unreadable body does, and the
 		/// restore passes over it.
 		/// </summary>
-		internal static SmartContractMain ReadForRestore(string contractData)
+		internal static SmartContractMain ReadForRestore(string scUID, string contractData)
 		{
 			using var scope = VerifiedXCore.Trillium.ContractReadScope.Begin((Globals.LastBlock?.Height ?? 0) + 1);
-			return SmartContractMain.GenerateSmartContractInMemory(contractData);
+			return SmartContractMain.ReadStored(scUID, contractData);
 		}
 
 		/// <remarks><paramref name="onlyMissing"/>: a contract this wallet already holds a copy of is not read again; what is kept beside that copy (a vault's own record) is saved from it where it is missing.</remarks>
@@ -291,7 +291,7 @@ namespace VerifiedXCore.Data
 					try
 					{
 						var held = onlyMissing ? SmartContractMain.SmartContractData.GetSmartContract(sc.SmartContractUID) : null;
-						var scMain = held ?? ReadForRestore(sc.ContractData);
+						var scMain = held ?? ReadForRestore(sc.SmartContractUID, sc.ContractData);
 
 						// vBTC contracts are always MinterManaged, but a minter who transferred
 						// ownership away has no remaining role — only restore for the state-trei owner.
@@ -364,7 +364,7 @@ namespace VerifiedXCore.Data
 							continue;
 
 						var held = onlyMissing ? SmartContractMain.SmartContractData.GetSmartContract(sc.SmartContractUID) : null;
-						var scMain = held ?? ReadForRestore(sc.ContractData);
+						var scMain = held ?? ReadForRestore(sc.SmartContractUID, sc.ContractData);
 
 						if (held == null) SmartContractMain.SmartContractData.SaveSmartContract(scMain, null);
 

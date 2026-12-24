@@ -238,8 +238,11 @@ namespace VerifiedXCore.Tests
             }
 
             // Without a budget the read finishes, and is kept for reads without one ...
-            Assert.StartsWith(RoyaltyRefusal, LedgerIntegrityRules.RoyaltyUnchangedByRewrite(update, Gate - 1));
-            Assert.StartsWith(RoyaltyRefusal, LedgerIntegrityRules.RoyaltyUnchangedByRewrite(update, Gate - 1));
+            using (Trillium.ContractReadScope.Suspend())
+            {
+                Assert.StartsWith(RoyaltyRefusal, LedgerIntegrityRules.RoyaltyUnchangedByRewrite(update, Gate - 1));
+                Assert.StartsWith(RoyaltyRefusal, LedgerIntegrityRules.RoyaltyUnchangedByRewrite(update, Gate - 1));
+            }
             Assert.Equal(4, Reads(stored));
 
             // ... but under the budget in a block the body is read again, and stopped again.
@@ -435,7 +438,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A block below Globals.ContractRunLimitsHeight reads with no limit on each run. Its answer is not taken by a read
-        /// with the limits (admission, a later block), which reads the body itself, and keeps that answer.
+        /// with the limits (admission, a later block), nor theirs by that block: each reads the body itself, once.
         /// </summary>
         [Fact]
         public async Task AnAnswerReadWithoutRunLimits_IsNotTakenByAReadWithThem()
@@ -458,7 +461,7 @@ namespace VerifiedXCore.Tests
 
             var (okAgain, _) = await Admit(update);
             Assert.False(okAgain);
-            var (okOldAgain, _) = await InBlock(update, Globals.ContractRunLimitsHeight - 1); // a stricter read's answer serves it
+            var (okOldAgain, _) = await InBlock(update, Globals.ContractRunLimitsHeight - 1); // the answer it read itself
             Assert.False(okOldAgain);
             Assert.Equal(limited, Reads(stored));
         }
@@ -732,28 +735,15 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A wallet or API read of contract code runs within a budget per read: a body costing more than a read may is
-        /// stopped there, where it ran with no limit before. The budget comes from the request's scope
-        /// (ContractReadBudgetFilter); without one the read runs as it always did.
+        /// A read this node makes for itself (its wallet, an API request, another node or a shop asks) runs within a budget: a body
+        /// costing more than a read may is stopped there. Only a block's judgement and apply read without one.
         /// </summary>
         [Fact]
-        public async Task AnApiRequestsContractRead_RunsWithinABudget()
+        public void AReadThisNodeMakesForItself_RunsWithinABudget()
         {
-            var uid = NewUid();
-            var grown = Grown(uid);
-            SmartContractMain.GenerateSmartContractInMemory(grown);                       // no scope: no budget
-            var filter = new VerifiedXCore.Trillium.ContractReadBudgetFilter();
-            var http = new Microsoft.AspNetCore.Http.DefaultHttpContext();
-            var action = new Microsoft.AspNetCore.Mvc.ActionContext(http, new Microsoft.AspNetCore.Routing.RouteData(), new Microsoft.AspNetCore.Mvc.Abstractions.ActionDescriptor());
-            var executing = new Microsoft.AspNetCore.Mvc.Filters.ActionExecutingContext(action, new List<Microsoft.AspNetCore.Mvc.Filters.IFilterMetadata>(), new Dictionary<string, object?>(), new object());
-            Exception? stopped = null;
-            await filter.OnActionExecutionAsync(executing, () =>
-            {
-                try { SmartContractMain.GenerateSmartContractInMemory(grown); }
-                catch (Exception ex) { stopped = ex; }
-                return Task.FromResult(new Microsoft.AspNetCore.Mvc.Filters.ActionExecutedContext(action, new List<Microsoft.AspNetCore.Mvc.Filters.IFilterMetadata>(), new object()));
-            });
-            Assert.IsType<VerifiedXCore.Trillium.ContractReadLimitException>(stopped);
+            var grown = Grown(NewUid());
+            using (VerifiedXCore.Trillium.ContractReadScope.Suspend()) Assert.NotNull(SmartContractMain.GenerateSmartContractInMemory(grown));
+            Assert.Throws<VerifiedXCore.Trillium.ContractReadLimitException>(() => SmartContractMain.GenerateSmartContractInMemory(grown));
         }
     }
 }
