@@ -388,31 +388,38 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// What finding the declared identity takes is in no count, so it has to stay below what the counted reads of the body take.
-        /// A mint whose code is a million wide spaces took four times as long to judge as one whose code is a name of that length,
-        /// which counts the same; it takes under twice as long.
+        /// What finding the declared identity takes is in no count, so it has to stay small beside the reads of the body, which are.
+        /// Two mints whose code is a million wide spaces and cannot be read: one declares its identity in front of them, where it is
+        /// found at once, one nowhere. All else about them is the same. The second took three times as long to judge as the first.
         /// </summary>
         [Fact]
-        public async Task VX02_Mint_UnreadableBodyOfWhiteSpace_IsJudgedAboutAsFastAsAnyOther()
+        public async Task VX02_Mint_LookingForAnIdentityThatIsNotDeclared_TakesLittleBesideReadingTheBody()
         {
-            var wide = MintTx("Mint()", FreshUidN, Packed("let\n" + new string('\u3000', 1_040_000) + ")"), _attackerB, TransactionType.NFT_MINT);
-            var name = MintTx("Mint()", FreshUidN, Packed("let\n" + new string('a', 1_040_000) + ")"), _attackerB, TransactionType.NFT_MINT);
-            var (wideTook, nameTook) = (TimeSpan.MaxValue, TimeSpan.MaxValue);
-            for (var i = 0; i < 7; i++) // in turn, the best of each: another process may take the computer for a while
-            {
-                nameTook = Min(nameTook, await Judged(name));
-                wideTook = Min(wideTook, await Judged(wide));
-            }
-            Assert.True(wideTook < nameTook * 3, $"{wideTook.TotalMilliseconds:F1} ms, against {nameTook.TotalMilliseconds:F1} ms for a name as long");
+            var wide = "let\n" + new string('\u3000', 1_040_000) + ")";
+            string Declares(string minter) => $"let SmartContractUID = \"{FreshUidN}\"\nlet MinterAddress = \"{minter}\"\n";
+            var nowhere = MintTx("Mint()", FreshUidN, Packed(wide), _attackerB, TransactionType.NFT_MINT);
+            var inFront = MintTx("Mint()", FreshUidN, Packed(Declares(_attackerB.Address) + wide), _attackerB, TransactionType.NFT_MINT);
+            var behind = MintTx("Mint()", FreshUidN, Packed(wide + "\n" + Declares(_thirdC.Address)), _attackerB, TransactionType.NFT_MINT);
 
-            static TimeSpan Min(TimeSpan a, TimeSpan b) => a < b ? a : b;
-            static async Task<TimeSpan> Judged(Transaction mint)
+            Assert.Contains("MinterAddress does not match", (await Judged(behind)).Message); // the search is what judges these
+            var (nowhereTook, inFrontTook) = (TimeSpan.MaxValue, TimeSpan.MaxValue);
+            for (var i = 0; i < 100 && (i < 5 || nowhereTook >= inFrontTook * 2); i++) // the best of each: other work takes the computer for a while
+            {
+                nowhereTook = Shorter(nowhereTook, await Judged(nowhere));
+                inFrontTook = Shorter(inFrontTook, await Judged(inFront));
+            }
+            Assert.True(nowhereTook < inFrontTook * 2, $"{nowhereTook.TotalMilliseconds:F1} ms, against {inFrontTook.TotalMilliseconds:F1} ms where it is found at once");
+
+            static TimeSpan Shorter(TimeSpan best, (bool Ok, string Message, TimeSpan Took) judged)
+            {
+                Assert.True(judged.Ok, judged.Message);
+                return judged.Took < best ? judged.Took : best;
+            }
+            static async Task<(bool Ok, string Message, TimeSpan Took)> Judged(Transaction mint)
             {
                 var watch = System.Diagnostics.Stopwatch.StartNew();
                 var (ok, message) = await TransactionValidatorService.VerifyTX(mint, false, true, false, null, false, Globals.ContractBodyLimitsHeight);
-                watch.Stop();
-                Assert.True(ok, message);
-                return watch.Elapsed;
+                return (ok, message, watch.Elapsed);
             }
         }
 

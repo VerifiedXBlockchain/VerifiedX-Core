@@ -109,49 +109,61 @@ namespace VerifiedXCore.Services
         /// The text each of the two names is given by the first line that declares it: white space at most, <c>let</c>, white
         /// space, the name, <c>=</c> and a text in quotes. White space may hold line breaks everywhere but before <c>let</c>, and
         /// a line ends at '\n' alone. Mints are judged by the answer, so what counts as a declaration may not change.
-        /// Goes over the text once, line by line: this is in no count of what reading a body costs, so it has to stay well below
-        /// that for every text. White space is looked at twice at most, and a quote that is never closed is looked for once.
+        /// This work is in no count of what reading a body costs, so it goes over the text once, white space included.
         /// </summary>
         internal static (string? Uid, string? Minter) DeclaredIn(string text)
         {
             string? uid = null, minter = null;
-            for (var at = 0; at < text.Length; at++) // each time at the start of a line
+            var at = 0;
+            SkipWhiteSpace(text, ref at, out _);
+            while (at < text.Length && (uid == null || minter == null)) // each time at the first word of a line
             {
-                while (at < text.Length && text[at] != '\n' && char.IsWhiteSpace(text[at])) at++;
-                if (IsAt(text, at, "let"))
+                var firstOfLine = false; // whether at is that again, of a later line: the white space just skipped broke the line
+                if (Take(text, ref at, "let") && SkipWhiteSpace(text, ref at, out firstOfLine))
                 {
-                    var name = PastWhiteSpace(text, at + 3);
-                    if (name > at + 3)
+                    var isUid = Take(text, ref at, "SmartContractUID");
+                    if (isUid || Take(text, ref at, "MinterAddress"))
                     {
-                        uid ??= DeclaredText(text, name, "SmartContractUID");
-                        minter ??= DeclaredText(text, name, "MinterAddress");
-                        if (uid != null && minter != null) break;
+                        SkipWhiteSpace(text, ref at, out firstOfLine);
+                        if (Take(text, ref at, "="))
+                        {
+                            SkipWhiteSpace(text, ref at, out firstOfLine);
+                            if (Take(text, ref at, "\""))
+                            {
+                                firstOfLine = false;
+                                var end = text.IndexOf('"', at);
+                                if (end < 0) break; // no quote follows, so no later declaration is whole either
+                                if (isUid) uid ??= text.Substring(at, end - at);
+                                else minter ??= text.Substring(at, end - at);
+                            }
+                        }
                     }
                 }
-                if (at < text.Length && text[at] != '\n') at = text.IndexOf('\n', at);
+                if (firstOfLine) continue;
+                at = text.IndexOf('\n', at); // from here, not past the quotes: a line within them counts too
                 if (at < 0) break;
+                SkipWhiteSpace(text, ref at, out _);
             }
             return (uid, minter);
         }
 
-        /// <summary>The text in quotes that <paramref name="name"/>, if it is at <paramref name="at"/>, is given there; null for none.</summary>
-        private static string? DeclaredText(string text, int at, string name)
+        /// <summary>Moves <paramref name="at"/> past <paramref name="word"/> if it is there.</summary>
+        private static bool Take(string text, ref int at, string word)
         {
-            if (!IsAt(text, at, name)) return null;
-            at = PastWhiteSpace(text, at + name.Length);
-            if (!IsAt(text, at, "=")) return null;
-            at = PastWhiteSpace(text, at + 1);
-            if (!IsAt(text, at, "\"")) return null;
-            var end = text.IndexOf('"', at + 1);
-            return end < 0 ? null : text.Substring(at + 1, end - at - 1);
+            if (!text.AsSpan(at).StartsWith(word)) return false;
+            at += word.Length;
+            return true;
         }
 
-        private static bool IsAt(string text, int at, string word) => text.AsSpan(at).StartsWith(word);
-
-        private static int PastWhiteSpace(string text, int at)
+        /// <summary>Moves <paramref name="at"/> past the white space there; false for none. <paramref name="brokeLine"/>: it held a line break.</summary>
+        private static bool SkipWhiteSpace(string text, ref int at, out bool brokeLine)
         {
-            while (at < text.Length && char.IsWhiteSpace(text[at])) at++;
-            return at;
+            var end = at;
+            while (end < text.Length && char.IsWhiteSpace(text[end])) end++;
+            var skipped = text.AsSpan(at, end - at);
+            brokeLine = skipped.Contains('\n');
+            at = end;
+            return skipped.Length > 0;
         }
 
         /// <summary>
