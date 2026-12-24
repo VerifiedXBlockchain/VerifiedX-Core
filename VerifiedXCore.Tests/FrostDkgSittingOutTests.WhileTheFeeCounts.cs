@@ -220,7 +220,7 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// One that stays full though the fee is paid, whatever it says, is asked first until half of the attempts are used. It is not dropped then: the one that failed
+        /// One that stays full though the fee is paid, whatever it says, is asked first in twelve attempts. It is not dropped then: the one that failed
         /// a ceremony lately comes first, a place is held at the other meanwhile, and it takes part once the ceremony would end without it.
         /// </summary>
         [Theory]
@@ -230,16 +230,16 @@ namespace VerifiedXCore.Tests
         {
             using var network = new Timed(40, slow: 0);
             var (full, known) = (network.All[0].ValidatorAddress, network.All[1].ValidatorAddress);
-            network.NoRoomIn[full] = Enumerable.Range(2, 32).ToArray();
+            network.NoRoomIn[full] = Enumerable.Range(2, 14).ToArray();
             if (names) network.Names[full] = 1.01M;
             FrostMPCService.RecentDkgFailures[known] = (long.MaxValue, "did not finish the key ceremony");
             network.Slow.Add(known);
             foreach (var v in network.All.Skip(2).Take(3)) network.Silent.Add(v.ValidatorAddress);
             var run = await network.Create();
             Assert.True(run.Result != null, $"{run.Error} after {run.Attempts} attempts");
-            Assert.Equal((35, 1, true), (run.Attempts, network.Paid, run.Result!.ParticipantAddresses.Contains(full)));
-            Assert.Equal(new[] { 33 }, Enumerable.Range(0, run.Attempts).Where(i => network.Asked[i].Contains(known)));
-            Assert.Equal((false, true), (network.Asked[33].Contains(full), network.Held[33].Contains(full)));
+            Assert.Equal((16, 1, true), (run.Attempts, network.Paid, run.Result!.ParticipantAddresses.Contains(full)));
+            Assert.Equal(new[] { 14 }, Enumerable.Range(0, run.Attempts).Where(i => network.Asked[i].Contains(known)));
+            Assert.Equal((false, true), (network.Asked[14].Contains(full), network.Held[14].Contains(full)));
         }
 
         /// <summary>
@@ -311,7 +311,7 @@ namespace VerifiedXCore.Tests
         /// while the fee counts, one without room is not asked before the others that sit out.
         /// </summary>
         [Theory]
-        [InlineData(512, 51, 0, 40, 43)] // all that the floor can spare were dropped: every attempt is there for the one without room
+        [InlineData(512, 51, 0, 40, 44)] // all that the floor can spare were dropped: every attempt is there for the one without room
         [InlineData(40, 4, 1, 20, 6)]    // 35 that keep places and one that does not, of 36: those dropped come back with the one without room
         public async Task ThoseFullBeforeTheFee_CountAsLost_UntilTheyComeBack(int n, int full, int older, int refusals, int attempts)
         {

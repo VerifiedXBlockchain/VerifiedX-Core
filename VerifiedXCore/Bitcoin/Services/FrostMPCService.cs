@@ -314,7 +314,7 @@ namespace VerifiedXCore.Bitcoin.Services
             UploadBudget,
             /// <summary>
             /// It had no room for the ceremony (<see cref="DkgAttempt.Busy"/>): it is asked once more, and dropped if it has none then. Once
-            /// the fee is paid, it is asked until half of the attempts there were to spare are used, and not dropped then (<see cref="StayedFull"/>).
+            /// the fee is paid, it is asked first for some attempts more, and not dropped then (<see cref="StayedFull"/>).
             /// </summary>
             NoRoom,
             /// <summary>
@@ -532,6 +532,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var sendWholeSet = false;
             var feeAsked = payPriorityFee == null;                         // the fee is asked of the owner once, whether it could be paid or not
             var feePaid = false;
+            var paidBefore = 0;                                            // the attempt it was paid before
             var keepPlaces = new HashSet<string>(StringComparer.Ordinal);  // said that a place the fee was paid for stays the ceremony's when it counts no more
             var tookPlace = new Dictionary<string, (string SessionId, PreSignedLeaderAuth? Auth)>(StringComparer.Ordinal); // the last start of a failed attempt that each of those took
             var (feeWanted, feeNotPaid) = (false, false);                  // validators it wins a place at were met; it was asked, and could not be paid
@@ -636,7 +637,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     }
                     // Any of them may be a block behind the fee: one that has no room in the attempt after it sits out once more, whatever came before.
                     if (paid) hadNoRoom.Clear();
-                    feePaid |= paid;
+                    if (paid) (feePaid, paidBefore) = (true, attempt);
                     // One dropped for want of room by then did nothing wrong, and used up what the floor can spare: it sits out from now on.
                     if (paid)
                     {
@@ -698,12 +699,12 @@ namespace VerifiedXCore.Bitcoin.Services
                 // No fee wins a place for a start that a web wallet's owner signed alone (FrostSessionStorage.DkgPlaceToTake).
                 var feeWinsAPlace = auth == null || auth.Coordinator != null;
                 bool SaidNoRoom(string address, string reason) => (reason == PriorityFeeNeededFailure || outcome.Busy.Contains(address)) && !outcome.Proven.Contains(address);
-                // Once the fee is paid, one that has no room yet (it may see the fee's block late) is asked before any other that sits out
-                // while more than half of the attempts there were to spare are left: such an attempt is over in seconds. Not where fewer
-                // validators than the floor needs said that they keep places: the others' are the ceremony's only while the fee counts.
-                // Nor one that took the start: that attempt took minutes.
+                // Once the fee is paid, one that has no room yet (it may see the fee's block late) is asked before any other that sits out in the
+                // first twelve attempts, or in half of those there were to spare where that is fewer: an attempt that is refused is over in
+                // seconds. After them those that may take part come first. Not where fewer validators than the floor needs said that they keep
+                // places: the others' are the ceremony's only while the fee counts. Nor one that took the start: that attempt took minutes.
                 // One that names a higher fee than was paid is asked again too: a place comes free there for this one as ceremonies end.
-                var askAgain = feePaid && !outcome.Began && 2 * ToSpare() > attempts - 1 - spare && ShortfallOf(participants.Count(v => keepPlaces.Contains(v.ValidatorAddress) && !CountsAsLost(v.ValidatorAddress))) == null;
+                var askAgain = feePaid && !outcome.Began && attempt - paidBefore < Math.Min(12, (attempts - 1 - spare) / 2) && ShortfallOf(participants.Count(v => keepPlaces.Contains(v.ValidatorAddress) && !CountsAsLost(v.ValidatorAddress))) == null;
                 foreach (var address in running.Select(v => v.ValidatorAddress))
                 {
                     var named = outcome.FeeThatWins.TryGetValue(address, out var wins);
