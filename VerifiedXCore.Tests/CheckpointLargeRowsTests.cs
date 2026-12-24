@@ -130,6 +130,46 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Cheap rows written twice in an epoch, every block full: ten sets of ledger rows, each made in one block and written
+        /// again ten blocks later, over the epoch's last twenty blocks, each block writing as many rows as the budget holds and
+        /// a little less (a budget of 200, 180 rows). A row of one unit written again is folded where it is met, as when it
+        /// was first written, not passed for a unit and folded again later for another: so each block's fold keeps up, and
+        /// nothing is left to the checkpoint. The checkpoint is the one built whole.
+        /// </summary>
+        [Fact]
+        public async Task CheapRowsWrittenTwice_InFullBlocks_LeaveNothingToTheCheckpoint()
+        {
+            const int perBlock = 180, sets = 10;
+            CheckpointAccumulator.FoldBudget = 200;
+            var vault = Uid("vault0");
+            VaultLedgerEntry Row(long i, long h) => new() { Id = VaultLedgerStore.EntryId(vault, "R" + i.ToString("D33")), ContractUid = vault, Address = "R" + i.ToString("D33"), Balance = 0.0001M * (h % 7 + 1), LastModifiedHeight = h };
+            await Apply(Gate + 1);
+            var (taken, built) = (CheckpointAccumulator.LaterTakenInForTests, CheckpointAccumulator.BuiltWholeForTests);
+            var rows = VaultLedgerStore.Entries();
+            var made = new HashSet<long>();
+            for (var h = Gate + 2; h <= Gate + Epoch; h++)
+            {
+                await Apply(h);
+                var i = (int)(h - (Gate + Epoch - 2 * sets));
+                if (i < 0 || i >= 2 * sets) continue;
+                var ids = Enumerable.Range(0, perBlock).Select(k => (long)(i % sets) * perBlock + k).ToList();
+                At(h, () =>
+                {
+                    var fresh = ids.Where(made.Add).ToList();
+                    if (fresh.Count > 0) rows.InsertBulk(fresh.Select(x => Row(x, h)));
+                    var again = ids.Except(fresh).Select(x => Row(x, h)).ToList();
+                    if (again.Count > 0) Assert.Equal(again.Count, rows.Update(again));
+                });
+            }
+            var last = await Apply(Gate + Epoch + 1);
+            Print("the checkpoint", last);
+            Assert.Equal(0, last.Listed);
+            Assert.Equal(0, CheckpointAccumulator.LaterTakenInForTests - taken);
+            Assert.Equal(built, CheckpointAccumulator.BuiltWholeForTests);
+            CommitmentIsTheOneBuiltWhole(Gate + Epoch);
+        }
+
+        /// <summary>
         /// 300 accounts of 1,000 tokens each paid in two blocks of an epoch, then 38 empty blocks: the spare budget of the empty
         /// blocks folds the Pending keys again, so nothing is left to the checkpoint.
         /// </summary>

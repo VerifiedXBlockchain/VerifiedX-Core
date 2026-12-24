@@ -72,6 +72,15 @@ namespace VerifiedXCore.Services
         /// entries) are far below it.
         /// </summary>
         internal static int LargeRowWork = 64;
+        /// <summary>
+        /// The work of a key's rows up to which a fold folds a row where it meets it though its key was folded already in the
+        /// epoch (above it the row is passed for one unit and its key folded once later). Passing costs a unit more than
+        /// folding a row this cheap again, so a cheap row is folded where it is met: a full block of payments writes about
+        /// 3,512 account rows (two each of 1,756 transfers in a block's bytes), and that many rows of six units each are
+        /// within the budget (21,072 of 24,576), so a block that writes again only rows of this work stays within it. A full
+        /// block of ledger rows (about 18,450 of one unit) does too.
+        /// </summary>
+        internal static int FoldWhereMetWork = 6;
         /// <summary>The seeks one read transaction of the rows' store serves (<see cref="ReadKeys"/>).</summary>
         internal const int SeeksPerReadTransaction = 2_000;
         /// <summary>Test seam: false turns the fold off (each checkpoint then reads all its epoch's keys, as before).</summary>
@@ -1196,7 +1205,8 @@ namespace VerifiedXCore.Services
                             // Passed on its place: a row with an entry, or one whose key this epoch's folds folded already (a row
                             // written again in every block is so folded once an epoch where it is met, whatever its size).
                             if (later.FindById(LaterId(sources[s].Tag, at["id"], atKey)) != null
-                                || keptElements.FindById(ElementId(sources[s].Tag, atKey)) is { } e && e.TryGetValue("Folded", out var f) && f.IsInt64 && f.AsInt64 == through)
+                                || keptElements.FindById(ElementId(sources[s].Tag, atKey)) is { } e && e.TryGetValue("Folded", out var f) && f.IsInt64 && f.AsInt64 == through
+                                    && e.TryGetValue("W", out var foldedWork) && foldedWork.IsInt64 && foldedWork.AsInt64 > FoldWhereMetWork)
                             {
                                 rowWork = 1;
                                 buffers[s].Enqueue((height, atPlace, at["id"], null, atKey, rowWork, true));
@@ -1321,7 +1331,9 @@ namespace VerifiedXCore.Services
                         {
                             // Unchanged: marked as folded this epoch all the same. A mark is only a hint (a key it names is passed,
                             // and a passed key is taken in later), so it needs no undo.
-                            if (!(kept!.TryGetValue("Folded", out var was) && was.IsInt64 && was.AsInt64 == through)) { kept["Folded"] = through; elements.Update(kept); }
+                            if (!(kept!.TryGetValue("Folded", out var was) && was.IsInt64 && was.AsInt64 == through
+                                  && kept.TryGetValue("W", out var wasWork) && wasWork.IsInt64 && wasWork.AsInt64 == rowsWork))
+                            { kept["Folded"] = through; kept["W"] = rowsWork; elements.Update(kept); }
                             return rowsWork;
                         }
                         if (old == null && now == null) return rowsWork;
@@ -1329,7 +1341,7 @@ namespace VerifiedXCore.Services
                         if (now != null) { num = MulMod(num, Widen(now)); delta++; }
                         // Numbered within the fold: taken back latest first (two keys the collation takes as one share an element).
                         undo.Insert(new BsonDocument { ["Fold"] = seq, ["N"] = entries++, ["Id"] = id, ["Old"] = kept == null ? BsonValue.Null : kept });
-                        if (now != null) elements.Upsert(new BsonDocument { ["_id"] = id, ["Hash"] = now, ["Bucket"] = BucketOf(id), ["Tag"] = tag, ["Key"] = key, ["Folded"] = through });
+                        if (now != null) elements.Upsert(new BsonDocument { ["_id"] = id, ["Hash"] = now, ["Bucket"] = BucketOf(id), ["Tag"] = tag, ["Key"] = key, ["Folded"] = through, ["W"] = rowsWork });
                         else elements.Delete(id);
                         return rowsWork;
                     }
