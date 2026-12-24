@@ -91,11 +91,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var last = (Globals.LastBlock?.Height ?? 0) >= Globals.ContractTextReadCountHeight; // then no more are made, and those that were are in state
                 // The list, and each vault's code, is one unit of background work, so a close of the stores waits for one of them at most. A
                 // fault of this node is no answer, and nothing is kept of it: the next pass reads again, or whoever asks. A pass that missed
-                // one, for a fault or for a close under way, is not the last.
+                // one, for a fault or for a close under way, is not the last, nor is one that met a state being restored or rebuilt: that
+                // lists none of the vaults, or not all, and nothing fails, so each unit asks for it before and after its read.
                 var missed = false;
                 void Unit(Action read)
                 {
-                    try { if (!VerifiedXCore.Data.DbBackgroundWork.Run(read)) missed = true; }
+                    void Whole() => missed |= !StateTreiStatusService.IsSynced();
+                    try { if (!VerifiedXCore.Data.DbBackgroundWork.Run(() => { Whole(); read(); Whole(); })) missed = true; }
                     catch (Exception ex) { missed = true; ErrorLogUtility.LogError($"A vault's code could not be read ahead: {ex.Message}", "BtcLegacyFreeze.KeepReadAheadAsync()"); }
                 }
                 var vaults = new List<string>();

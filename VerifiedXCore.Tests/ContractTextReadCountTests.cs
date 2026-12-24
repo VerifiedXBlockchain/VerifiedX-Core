@@ -1021,6 +1021,7 @@ namespace VerifiedXCore.Tests
         public async Task TheCodeOfVaultsMadeBetweenTheReadHeights_IsReadBeforeABlockAsks()
         {
             await Start();
+            StateTreiStatusService.SetSynced(Tip);
             Globals.BitcoinAttestationHeight = 1;
             var (holder, to, height, every) = (Casters[0], Casters[1], Tip + 1, BtcLegacyFreeze.ReadAheadEveryMs);
             var read = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
@@ -1070,36 +1071,47 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// From the second height on the read ahead ends once a pass has read every vault. One it could not read, for a fault of the node or
-        /// because the stores were being closed, is read at the next pass, not left to the first block that asks.
+        /// because the stores were being closed, or did not find, because the state was being restored, is read at a later pass, not left to
+        /// the first block that asks.
         /// </summary>
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task WhatTheReadAheadMissedPastTheHeight_IsReadAtTheNextPass(bool closing)
+        [InlineData("fault")]
+        [InlineData("close")]
+        [InlineData("restore")]
+        [InlineData("restore, begun at the first read")]
+        [InlineData("restore, begun at the last read")]
+        public async Task WhatTheReadAheadMissedPastTheHeight_IsReadAtTheNextPass(string missed)
         {
             await Start();
             Globals.BitcoinAttestationHeight = 1;
-            var (holder, every) = (Casters[0], BtcLegacyFreeze.ReadAheadEveryMs);
+            StateTreiStatusService.SetSynced(Tip);
+            var (holder, every, closing, restoring) = (Casters[0], BtcLegacyFreeze.ReadAheadEveryMs, missed == "close", missed.StartsWith("restore"));
             (Globals.StoredReadBudgetHeight, Globals.ContractTextReadCountHeight) = (Tip - 1, Tip);                       // the second height is reached
             var (first, second) = (Watched(holder, madeAt: Tip - 1), Watched(holder, madeAt: Tip - 1));
-            var (failing, code, faults, reads) = (!closing, SmartContractStateTrei.GetSmartContractState(first)!.ContractData, 0, 0);
+            var (failing, code, faults, reads) = (missed == "fault", SmartContractStateTrei.GetSmartContractState(first)!.ContractData, 0, 0);
+            var readMeanwhile = missed is "close" or "restore" ? 0 : missed.EndsWith("last read") ? 2 : 1;
             SmartContractMain.DecompileForTests = body =>
             {
                 if (Volatile.Read(ref failing) && body == code) { Interlocked.Increment(ref faults); throw new System.IO.IOException("the disk"); }
-                Interlocked.Increment(ref reads);
+                if (missed.EndsWith("read") && Volatile.Read(ref reads) == readMeanwhile - 1) StateIsWiped();
+                Interlocked.Increment(ref reads);                                                                        // counted once it is wiped: the test goes on then
             };
-            BtcLegacyFreeze.ReadAheadEveryMs = 20;
+            BtcLegacyFreeze.ReadAheadEveryMs = missed == "restore" ? 0 : 20;                                             // the restore ends in the middle of a pass
             bool Unread(string vault) => BtcLegacyFreeze.HasCodeToRead(vault, Tip);
+            var rows = new[] { first, second }.Select(vault => BtcAttestStore.ScriptRowsForVault(vault).Single()).ToList();
+            void StateIsWiped() { StateTreiStatusService.SetFailed("a snapshot restore is copying the state"); BtcAttestStore.WipeAll(); }
+            if (missed == "restore") StateIsWiped();
             Task ahead;
             try
             {
                 using (closing ? DbBackgroundWork.BeginClose() : default(IDisposable))
                 {
                     ahead = Task.Run(BtcLegacyFreeze.KeepReadAheadAsync);
-                    for (var i = 0; i < 1_000 && Volatile.Read(ref faults) < 3 && !ahead.IsCompleted && !(closing && i > 20); i++) await Task.Delay(10);
-                    Assert.False(ahead.IsCompleted);
-                    Assert.Equal((true, closing), (Unread(first), Unread(second)));                                    // the other one was not held up by the fault
+                    bool Passes(int i) => missed == "fault" ? Volatile.Read(ref faults) >= 3 : i > 20 && Volatile.Read(ref reads) >= readMeanwhile;
+                    for (var i = 0; i < 1_000 && !Passes(i) && !ahead.IsCompleted; i++) await Task.Delay(10);
+                    Assert.Equal((false, readMeanwhile), (ahead.IsCompleted, Volatile.Read(ref reads)));
                 }
+                if (restoring) { rows.ForEach(row => BtcAttestStore.SaveScript(row)); StateTreiStatusService.SetSynced(Tip); }
                 Volatile.Write(ref failing, false);
                 await ahead.WaitAsync(TimeSpan.FromSeconds(10));
                 Assert.Equal((false, false, 2), (Unread(first), Unread(second), Volatile.Read(ref reads)));
