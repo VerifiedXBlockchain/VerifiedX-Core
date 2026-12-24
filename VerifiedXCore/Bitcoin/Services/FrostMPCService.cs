@@ -706,12 +706,16 @@ namespace VerifiedXCore.Bitcoin.Services
                 // places: the others' are the ceremony's only while the fee counts. Nor one that took the start: that attempt took minutes.
                 // One that names a higher fee than was paid is asked again too: a place comes free there for this one as ceremonies end.
                 var askAgain = feePaid && !outcome.Began && attempt - paidBefore < Math.Min(12, (attempts - 1 - spare) / 2) && ShortfallOf(participants.Count(v => keepPlaces.Contains(v.ValidatorAddress) && !CountsAsLost(v.ValidatorAddress))) == null;
+                var paidNow = feeThatWins.Count > 0 ? PaidAlready() : 0M;
                 foreach (var address in running.Select(v => v.ValidatorAddress))
                 {
                     var named = outcome.FeeThatWins.TryGetValue(address, out var wins);
                     if (named) feeThatWins[address] = wins;
-                    // One that refused, or gave the place away, without naming a fee: what it named before stands.
-                    else if (!outcome.Failed.TryGetValue(address, out var said) || !SaidNoRoom(address, said)) feeThatWins.Remove(address);
+                    // It asks for the priority fee once that was paid, and names no amount, as an earlier version does not: this much.
+                    else if (feePaid && outcome.Failed.TryGetValue(address, out var asks) && asks == PriorityFeeNeededFailure) feeThatWins[address] = VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.DkgPriorityFeePerPlace;
+                    // One that refused, or gave the place away, without naming a fee: what it named before stands. Not where that much is paid: it
+                    // is full for another reason then, and no fee answers that.
+                    else if (!outcome.Failed.TryGetValue(address, out var said) || !SaidNoRoom(address, said) || (feeThatWins.TryGetValue(address, out var before) && before <= paidNow)) feeThatWins.Remove(address);
                     if (named) namesItStill.Add(address); else namesItStill.Remove(address);
                     // Not for a re-key, nor for a start its owner signed alone: no fee keeps their places.
                     if (outcome.LostPlace.Contains(address) && feeWinsAPlace && rekeyOf == null) gavePlaceAway.Add(address); else gavePlaceAway.Remove(address);

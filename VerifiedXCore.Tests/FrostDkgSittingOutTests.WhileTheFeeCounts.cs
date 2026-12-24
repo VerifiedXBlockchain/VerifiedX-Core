@@ -56,10 +56,11 @@ namespace VerifiedXCore.Tests
                 Needed = Needed(n);
                 Slow = All.TakeLast(slow ?? n - Needed).Select(v => v.ValidatorAddress).ToList();
                 Globals.LastBlock = new Block { Height = 1_000 };
+                FrostSessionStorage.TicketFeesForTests = _ => Globals.LastBlock.Height >= _paidAt && Globals.LastBlock.Height < _paidAt + FrostSessionStorage.DkgTicketBlocks ? FrostSessionStorage.DkgPriorityFeePerPlace : 0M;
             }
 
             public int Needed { get; }
-            public void Dispose() => (Globals.LastBlock, FrostMPCService.PlacesHeldForTests) = (_prior, null);
+            public void Dispose() => (Globals.LastBlock, FrostMPCService.PlacesHeldForTests, FrostSessionStorage.TicketFeesForTests) = (_prior, null, null);
             private static void BlocksPass(int count) => Globals.LastBlock = new Block { Height = Globals.LastBlock.Height + count };
 
             /// <summary>What a validator says to a start, or null once it takes it: it has the creation's place from then on, unless it is of an older version.</summary>
@@ -88,7 +89,8 @@ namespace VerifiedXCore.Tests
                     {
                         attempt.Failed[a] = why;
                         attempt.Busy.Add(a);
-                        if (why != FrostMPCService.PriorityFeeNeededFailure && Names.TryGetValue(a, out var wins)) attempt.FeeThatWins[a] = wins;
+                        if (why == FrostMPCService.PriorityFeeNeededFailure) { if (!Older.Contains(a)) attempt.FeeThatWins[a] = FrostSessionStorage.DkgPriorityFeePerPlace; }
+                        else if (Names.TryGetValue(a, out var wins)) attempt.FeeThatWins[a] = wins;
                     }
                 // Asked once the others have answered: for a few seconds after a refusal, else for half a minute. Later in the attempt a start
                 // refused for want of a place is not taken any more (FrostSessionStorage.DKG_FEE_ASKED_SECONDS): only one that has the
@@ -352,6 +354,27 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The fee counts no more after those that fail slowly, and one of an older version asks for it again. It names no amount: it asks for what a
+        /// place costs. The owner is told the least that completes the creation, with that one and the one that names more, or with that one alone.
+        /// </summary>
+        [Theory]
+        [InlineData(20, 2, 1.01)]
+        [InlineData(40, 2, 1.01)]
+        [InlineData(162, 2, 1.01)]
+        [InlineData(40, 3, 1.0)] // one that failed is within the floor's spare still
+        public async Task TheFeeToldInTheEnd_CountsOneOfAnOlderVersionThatAsksForItAgain(int n, int slow, double told)
+        {
+            using var network = new Timed(n, slow);
+            var (full, older) = (network.All[0].ValidatorAddress, network.All[1].ValidatorAddress);
+            (network.NoRoomIn[full], network.Names[full]) = (Enumerable.Range(2, 63).ToArray(), 1.01M);
+            network.Older.Add(older);
+            foreach (var v in network.All.Skip(2).Take(n - network.Needed - (slow == 3 ? 4 : slow))) network.Silent.Add(v.ValidatorAddress);
+            var run = await network.Create();
+            Assert.Null(run.Result);
+            Assert.Equal(((decimal?)told, 1), (run.PriorityFeeThatWins, network.Paid));
+        }
+
+        /// <summary>
         /// Until they come back, those dropped before the fee count as lost, as they did. For the attempts there are to spare: these last until
         /// another that has no room has some. For the validators that keep places: where the others need one that keeps none, and its place is the creation's only
         /// while the fee counts, one without room is not asked before the others that sit out.
@@ -376,17 +399,18 @@ namespace VerifiedXCore.Tests
         /// the fee counts, no second one is paid, and the owner is told the one that was named.
         /// </summary>
         [Theory]
-        [InlineData(30, true)]
-        [InlineData(49, true)]
-        [InlineData(50, false)]
-        public async Task OneThatNamesAHigherFeeThanWasPaid_IsAskedAgain_AndItsFeeToldInTheEnd(int refusals, bool done)
+        [InlineData(30, null)]
+        [InlineData(49, null)]
+        [InlineData(50, 1.0)]  // by then the fee counts no more, and it asks for that again
+        [InlineData(63, 1.01)]
+        public async Task OneThatNamesAHigherFeeThanWasPaid_IsAskedAgain_AndItsFeeToldInTheEnd(int refusals, double? told)
         {
             using var network = new Timed(5);
             var a = network.All[0].ValidatorAddress;
             (network.NoRoomIn[a], network.Names[a]) = (Enumerable.Range(2, refusals).ToArray(), 1.01M);
             var run = await network.Create();
-            Assert.True(done == (run.Result != null), $"{run.Error} after {run.Attempts} attempts");
-            Assert.Equal((done ? refusals + 2 : 64, 1, done ? null : (decimal?)1.01M), (run.Attempts, network.Paid, run.PriorityFeeThatWins));
+            Assert.True(told == null == (run.Result != null), $"{run.Error} after {run.Attempts} attempts");
+            Assert.Equal((told == null ? refusals + 2 : 64, 1, (decimal?)told), (run.Attempts, network.Paid, run.PriorityFeeThatWins));
         }
 
         /// <summary>Where every validator is needed, one that sees the fee's block many blocks after the coordinator is asked until it does.</summary>
