@@ -315,7 +315,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// attempt spent on asking the latter once more is one the ceremony may lack in the end. For the same reason no more of them
         /// come back there than the floor needs, those that sat out last first (of those that stayed full, the ones not asked for longest).
         /// Where the attempts are enough, those that stayed full come back a few at a time too, as each of them may cost an attempt again:
-        /// the ones that had no room the fewest times first, and of those the last to say so.
+        /// the ones that had no room the fewest times since the fee was paid first, and of those the last to say so.
         /// </summary>
         private enum DkgSitsOut
         {
@@ -365,7 +365,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         public static int MaxDkgAttempts(int spare) => Math.Max(LeastDkgAttempts, 3 * Math.Min(spare, MostToSpare) + 12);
 
-        /// <summary>The attempts a ceremony has at the least, and those a creation reckons with while it may need the priority fee and has not asked for it.</summary>
+        /// <summary>The attempts a ceremony has at the least, and those after which a creation asks for the priority fee where it may need it.</summary>
         private const int LeastDkgAttempts = 64;
 
         /// <summary>The most that any floor can spare: of as many participants as a ceremony takes, by a re-key's lowest floor.</summary>
@@ -733,8 +733,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var keepPlaces = new HashSet<string>(StringComparer.Ordinal);  // said that a place the fee was paid for stays the ceremony's when it counts no more
             var tookPlace = new Dictionary<string, (string SessionId, PreSignedLeaderAuth? Auth)>(StringComparer.Ordinal); // the last start of a failed attempt that each of those took
             var (feeWanted, feeNotPaid) = (false, false);                  // validators it wins a place at were met; it was asked, and could not be paid
-            var placeGivenAway = false;                                    // some validator gave the ceremony's place to a leader that paid or holds more
-            var refusals = new Dictionary<string, int>(StringComparer.Ordinal); // how often each had no room
+            var stayedFull = new Dictionary<string, int>(StringComparer.Ordinal); // how often each had no room once the fee was paid and it was asked again
             string? ShortfallOf(int count) => count < FrostDkgAttestation.MinParticipants
                 ? $"Only {count} validator(s) remain; a key ceremony needs at least {FrostDkgAttestation.MinParticipants}."
                 : participantShortfall?.Invoke(count);
@@ -745,8 +744,8 @@ namespace VerifiedXCore.Bitcoin.Services
             var fewAttempts = attempts - 1 - spare < 4;
             var order = fewAttempts ? new[] { DkgSitsOut.UploadBudget, DkgSitsOut.AskedForFee, DkgSitsOut.NoRoom, DkgSitsOut.FailedLately, DkgSitsOut.StayedFull } : Enum.GetValues<DkgSitsOut>();
             // When one that sits out comes back, the lowest first (DkgSitsOut).
-            (int Turn, int Refusals, int Since) ComesBack(string address, DkgSitsOut why, int since) => (Array.IndexOf(order, why),
-                !fewAttempts && why == DkgSitsOut.StayedFull ? refusals.GetValueOrDefault(address) : 0,
+            (int Turn, int Times, int Since) ComesBack(string address, DkgSitsOut why, int since) => (Array.IndexOf(order, why),
+                !fewAttempts && why == DkgSitsOut.StayedFull ? stayedFull.GetValueOrDefault(address) : 0,
                 why == DkgSitsOut.StayedFull ? (fewAttempts ? since : -since) : fewAttempts ? -since : 0);
             // Not past the time its owner's signatures are good for, nor once the fee it paid counts no more: neither start would be taken.
             var startsGoodUntil = StartsGoodUntil(preSignedAuths);
@@ -761,11 +760,11 @@ namespace VerifiedXCore.Bitcoin.Services
             // Few starts signed beforehand: none is spent on asking a validator again at once that said its network has too many, if it can be waited for.
             var fewSigned = attempts <= MaxPreSignedDkgAttempts;
             bool CountsAsLost(string address) => sittingOut.TryGetValue(address, out var sits) && sits.Why == DkgSitsOut.StayedFull;
-            // Where a fee may be needed, it is asked for as soon as in a ceremony of 64 attempts: reckoned with all that a large one has, it was asked
-            // for after a hundred of them, when one that its owner signed beforehand is no longer good.
-            int ToSpare() => (!feeAsked && (feeWanted || placeGivenAway) ? Math.Min(attempts, LeastDkgAttempts) : attempts)
-                - run.Attempts - 1 - Math.Max(0, spare - run.Excluded.Count - sittingOut.Keys.Count(CountsAsLost));
-            bool NoneToSpare() => !fewAttempts && ToSpare() <= (feeAsked ? 0 : 2);
+            bool NoneToSpareOf(int count) => !fewAttempts && count - run.Attempts - 1 - Math.Max(0, spare - run.Excluded.Count - sittingOut.Keys.Count(CountsAsLost)) <= (feeAsked ? 0 : 2);
+            bool NoneToSpare() => NoneToSpareOf(attempts);
+            // The fee is asked for as soon as in a ceremony of 64 attempts, by those it wins a place at: all that a large one has may take hours, and one
+            // that its owner signed beforehand is good for an hour. Only that: whoever else has no room may come back while there are attempts.
+            bool FeeIsDue() => NoneToSpareOf(feeAsked ? attempts : Math.Min(attempts, LeastDkgAttempts));
             // Missing in the end, or as often as it is asked, because its network has as many there as it may: no fee wins a place then.
             bool FullForItsNetwork(string address) => saidAtItsMost.Contains(address) && (run.Excluded.ContainsKey(address) || CountsAsLost(address));
             // The least fee with which those that refused for want of a place, and were won with it, would have met the floor. Those that name
@@ -866,18 +865,16 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
                 // No attempt left to spare on more of them taking turns: from here on nobody is left out for the budget, one that has no
                 // room is dropped (once the fee is paid: comes last), and those that asked for the fee come back though the floor holds without them.
-                if (NoneToSpare())
-                {
-                    sendWholeSet = true;
-                    back = back.Union(sittingOut.Where(sits => sits.Value.Why is DkgSitsOut.UploadBudget or DkgSitsOut.AskedForFee)).ToList();
-                }
+                sendWholeSet |= NoneToSpare();
+                if (FeeIsDue())
+                    back = back.Union(sittingOut.Where(sits => sits.Value.Why == DkgSitsOut.AskedForFee || (sendWholeSet && sits.Value.Why == DkgSitsOut.UploadBudget))).ToList();
                 if (back.Count > 0)
                 {
                     var asking = back.Count(sits => sits.Value.Why == DkgSitsOut.AskedForFee);
                     var paid = false;
                     // Where some that had no room are needed too, the fee waits for them: refused by those again, it would be paid for
                     // nothing. Not where no attempt can be spared to ask them first: after a wait for places, there is one.
-                    var othersFirst = back.Any(sits => sits.Value.Why == DkgSitsOut.NoRoom) && (waitedLast || (attempt + 1 < attempts && !NoneToSpare()));
+                    var othersFirst = back.Any(sits => sits.Value.Why == DkgSitsOut.NoRoom) && (waitedLast || (attempt + 1 < attempts && !FeeIsDue()));
                     // Nor is it paid where it cannot complete the ceremony: more is asked by some of those needed. By their last answers: one
                     // that had a place since then, and gave it away, may keep it for the fee.
                     var withTheFee = asking > 0 && !feeAsked ? PaidWithTheFee() : 0M;
@@ -919,7 +916,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 // out until the floor needs it would come when the fee counts no more, and be refused for want of it.
                 var holdPlaceAt = feePaid ? participants.Where(v => sittingOut.ContainsKey(v.ValidatorAddress)).ToList() : new List<VBTCValidator>();
 
-                var attemptsToSpare = !NoneToSpare();
+                var (attemptsToSpare, feeIsDue) = (!NoneToSpare(), FeeIsDue());
                 (run.Attempts, waitedLast) = (attempt, false);
                 // Each attempt's start is progress too: one that fails at its start reaches no round, and the time limits
                 // around the ceremony count from its last progress.
@@ -996,8 +993,6 @@ namespace VerifiedXCore.Bitcoin.Services
                     var asks = feePaid && !named && says == PriorityFeeNeededFailure;
                     if (asks || !feeLapsed || says == null || !SaidNoRoom(address, says)) { gavePlaceAway.Remove(address); asksAgain.Remove(address); }
                     if (lostPlace) gavePlaceAway.Add(address);
-                    placeGivenAway |= lostPlace;
-                    if (says != null && SaidNoRoom(address, says)) refusals[address] = refusals.GetValueOrDefault(address) + 1;
                     if (asks) asksAgain.Add(address);
                 }
                 var (paidAlready, paidWithTheFee) = outcome.FeeThatWins.Count > 0 ? (PaidAlready(), PaidWithTheFee()) : (0M, 0M);
@@ -1009,7 +1004,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     // One that gave the place away for a fee is not asked once more for having been waited for: the fee is paid.
                     var feeKeepsIt = outcome.LostPlace.Contains(address) && !feeAsked && feeWinsAPlace && FeeWins(address);
-                    var mayComeBack = attemptsToSpare && (outcome.AtItsMost.Contains(address) ? !waitsFirst && !hadNoRoom.Contains(address)
+                    var mayComeBack = attemptsToSpare && !(feeKeepsIt && feeIsDue) && (outcome.AtItsMost.Contains(address) ? !waitsFirst && !hadNoRoom.Contains(address)
                         : askAgain || (!feeKeepsIt && waitedFor.Remove(address)) || !hadNoRoom.Contains(address));
                     // One that took the start and had no room after it comes back once, whether or not it refused a start before.
                     var firstAfterTheStart = feePaid && outcome.Began && SaidNoRoom(address, reason) && tookTheStart.Add(address);
@@ -1024,6 +1019,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (why != null)
                     {
                         feeWanted |= why == DkgSitsOut.AskedForFee;
+                        if (why == DkgSitsOut.StayedFull) stayedFull[address] = stayedFull.GetValueOrDefault(address) + 1;
                         sittingOut[address] = (why.Value, reason, attempt);
                         LogUtility.Log($"[FROST MPC] DKG attempt {attempt}: {address} sits out — {reason}", "FrostMPCService.CoordinateDKGCeremony");
                         continue;
