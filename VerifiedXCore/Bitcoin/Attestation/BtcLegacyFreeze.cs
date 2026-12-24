@@ -89,17 +89,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
             while (Globals.StoredReadBudgetHeight < Globals.ContractTextReadCountHeight)
             {
                 var last = (Globals.LastBlock?.Height ?? 0) >= Globals.ContractTextReadCountHeight; // then no more are made, and those that were are in state
-                // A fault of this node is no answer, and nothing is kept of it: the next pass reads again, or whoever asks.
-                void Try(Action read)
+                // The list, and each vault's code, is one unit of background work, so a close of the stores waits for one of them at most. A
+                // fault of this node is no answer, and nothing is kept of it: the next pass reads again, or whoever asks.
+                void Unit(Action read)
                 {
-                    try { read(); }
+                    try { VerifiedXCore.Data.DbBackgroundWork.Run(read); }
                     catch (Exception ex) { ErrorLogUtility.LogError($"A vault's code could not be read ahead: {ex.Message}", "BtcLegacyFreeze.KeepReadAheadAsync()"); }
                 }
-                Try(() =>
-                {
-                    foreach (var vault in BtcAttestStore.VaultsWithAKeyMadeBetween(Globals.StoredReadBudgetHeight, Globals.ContractTextReadCountHeight))
-                        Try(() => IsFrozenForItsCode(vault, Globals.ContractTextReadCountHeight));
-                });
+                var vaults = new List<string>();
+                Unit(() => vaults = BtcAttestStore.VaultsWithAKeyMadeBetween(Globals.StoredReadBudgetHeight, Globals.ContractTextReadCountHeight));
+                foreach (var vault in vaults)
+                    Unit(() => IsFrozenForItsCode(vault, Globals.ContractTextReadCountHeight));
                 if (last) return;
                 await Task.Delay(ReadAheadEveryMs);
             }

@@ -1024,9 +1024,10 @@ namespace VerifiedXCore.Tests
             (Globals.StoredReadBudgetHeight, Globals.ContractTextReadCountHeight) = (height - 1, height + 1);
             var (sound, unsound) = (Watched(holder, madeAt: height - 1), Watched(holder, madeAt: height, code: uid => CatchesALimit(uid, Minter.Address)));
             var (older, later) = (Watched(holder, madeAt: height - 2), Watched(holder, madeAt: height + 1));
-            var faults = 0;
+            var (faults, inNoUnit) = (0, 0);
             SmartContractMain.DecompileForTests = body =>
             {
+                if (DbBackgroundWork.InsideForTests == 0) inNoUnit++;
                 if (faults++ == 0) throw new System.IO.IOException("the disk");
                 read.AddOrUpdate(body, 1, (_, n) => n + 1);
             };
@@ -1035,15 +1036,17 @@ namespace VerifiedXCore.Tests
             {
                 async Task Until(Func<bool> done) { for (var i = 0; i < 1_000 && !done(); i++) await Task.Delay(10); Assert.True(done()); }
                 var ahead = Task.Run(BtcLegacyFreeze.KeepReadAheadAsync);
-                await Until(() => read.ContainsKey(CodeOf(sound)) && read.ContainsKey(CodeOf(unsound)));
+                bool Known(string vault) => !BtcLegacyFreeze.HasCodeToRead(vault, height + 1);
+                await Until(() => Known(sound) && Known(unsound));
                 var made = Watched(holder, madeAt: height);
-                await Until(() => read.ContainsKey(CodeOf(made)));
+                await Until(() => Known(made));
                 Assert.False(ahead.IsCompleted);                                                                    // the height is not reached: more may be made
                 Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null)), false));
                 height++;                                                                                           // the next block is the height's
                 Assert.Equal(new[] { true, true, false, true, true }, new[] { await Taken(sound), await Taken(made), await Taken(unsound), await Taken(older), await Taken(later) });
                 Assert.Equal(new[] { CodeOf(sound), CodeOf(unsound), CodeOf(made) }.ToHashSet(), read.Keys.ToHashSet());
                 Assert.All(read.Values, times => Assert.Equal(1, times));
+                Assert.Equal(0, inNoUnit);                                                                          // a close of the stores waits for each
                 Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null)), false));
                 await ahead.WaitAsync(TimeSpan.FromSeconds(10));
 
