@@ -56,6 +56,9 @@ namespace VerifiedXCore.Bitcoin.FROST
             return carrying;
         }
 
+        /// <summary>Throws when the state is no longer the one these were read from: for who read more of it since.</summary>
+        internal void SameState() => _sameState();
+
         /// <summary>
         /// Every group key carried (<see cref="FrostKeyShareBinding.NormalizeKey"/>), as it is now: what becomes of the state afterwards
         /// takes none out, as it does of the lookups above. The key of a contract that is gone can be among them.
@@ -146,8 +149,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// The state is being rebuilt or restored, or waits for it because writes to it are missing: contracts that are on chain may not be in it.
         /// (Marked before the first is removed.)
         /// </summary>
-        private static bool StateIsPartial() => StateTreiStatusService.GetStatus() is { } status
-            && (status.RebuildInProgress == true || status.RestoreDestroyed == true || status.IncompleteApply == true);
+        private static bool StateIsPartial() => StateTreiStatusService.IsBeingReplaced() || StateTreiStatusService.GetStatus()?.IncompleteApply == true;
 
         /// <summary>The state is <paramref name="state"/> still, and all of it is there: asked after what is read from it.</summary>
         private static bool Whole((object? Store, long TimesTakenBack) state) => !StateIsPartial() && state.Equals(StateNow());

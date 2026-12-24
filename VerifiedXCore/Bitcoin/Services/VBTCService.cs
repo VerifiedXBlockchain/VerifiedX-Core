@@ -1564,26 +1564,34 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>What a plan that found too little adds when this node has not gone over everything the address owns or holds (<see cref="VBTCChainView.VaultsFor"/>).</summary>
         private static string NotAllRead(bool allRead) =>
-            allRead ? "" : " This node has not read every contract of the address yet: try again in a moment, or name the contracts and amounts to use.";
+            allRead ? "" : " This node has not read every contract of the address yet: try again in a moment, or name the contracts and amounts to use (the raw transaction routes take them).";
 
         /// <summary>
         /// Gives <paramref name="take"/> the vaults <paramref name="address"/> owns or holds a balance on that are not frozen: a frozen vault
         /// can pay nothing, and with it in a plan the whole transaction would be refused. Until the plan's share is used up
-        /// (<see cref="VBTCChainView.PassShare.OfItsVaults"/>, and one for the code it runs). Returns whether that was all of them.
+        /// (<see cref="VBTCChainView.PassShare.OfItsVaults"/>, and one for the code it runs). Returns whether every contract of the address
+        /// was read, which asking again gets further with, and what a plan that found too little says of the vaults it did not go over.
         /// </summary>
-        private static async Task<bool> ForEachVaultThatCanPay(string address, Func<string, Task> take)
+        private static async Task<(bool AllRead, string NotGoneOver)> ForEachVaultThatCanPay(string address, Func<string, Task> take)
         {
-            var vaults = VBTCChainView.VaultsFor(address, out var all);
+            var vaults = VBTCChainView.VaultsFor(address, out var allRead);
             var (share, codeReads) = (VBTCChainView.PassShare.OfItsVaults(), new VBTCChainView.PassShare());
+            var over = 0;
             foreach (var scUid in vaults)
             {
-                if (!share.Another()) return false;
-                var unread = codeReads.Another() ? null : new List<string>();
-                if (Attestation.BtcLegacyFreeze.IsFrozen(scUid, NextBlockHeight, unread)) continue;
-                if (unread?.Count > 0) all = false;
-                else await take(scUid);
+                if (!share.Another())
+                    return (allRead, NotAllRead(allRead) + $" The address has more vaults than one plan goes over ({over} of {vaults.Count}): name the contracts and amounts to use (the raw transaction routes take them).");
+                over++;
+                var unread = new List<string>();
+                var frozen = Attestation.BtcLegacyFreeze.IsFrozen(scUid, NextBlockHeight, unread);
+                if (unread.Count > 0)
+                {
+                    if (!codeReads.Another()) { allRead = false; continue; }
+                    frozen = Attestation.BtcLegacyFreeze.IsFrozen(scUid, NextBlockHeight);
+                }
+                if (!frozen) await share.NotCounting(take(scUid)); // (what is done before a server has to be waited for is done, and counted, by then)
             }
-            return all;
+            return (allRead, NotAllRead(allRead));
         }
 
         /// <summary>
@@ -1613,7 +1621,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var candidates = new List<(string ScUid, decimal Available)>();
             // The address's contracts from chain state: the local VBTCContractV2 table holds only this node's wallet's
             // contracts, so for a web wallet served by another node (raw builders) its balances were invisible.
-            var allRead = await ForEachVaultThatCanPay(fromAddress, async scUid =>
+            var (allRead, notGoneOver) = await ForEachVaultThatCanPay(fromAddress, async scUid =>
             {
                 var balResult = await TryGetAvailableTransparentVbtcBalance(scUid, fromAddress);
                 if (!balResult.success)
@@ -1630,7 +1638,7 @@ namespace VerifiedXCore.Bitcoin.Services
             });
 
             if (!candidates.Any())
-                return (false, "No spendable vBTC balance found for this address." + NotAllRead(allRead), allocations);
+                return (false, "No spendable vBTC balance found for this address." + notGoneOver, allocations);
 
             candidates = candidates
                 .OrderByDescending(c => c.Available)
@@ -1655,7 +1663,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (remaining > 0)
             {
                 var totalAvailable = candidates.Sum(c => c.Available);
-                return (false, $"Insufficient combined vBTC balance. Available: {totalAvailable}, Requested: {totalAmount}" + NotAllRead(allRead), allocations);
+                return (false, $"Insufficient combined vBTC balance. Available: {totalAvailable}, Requested: {totalAmount}" + notGoneOver, allocations);
             }
             if (!allRead && allocations.Count > 1)
                 return (false, MayTakeFewer + NotAllRead(allRead), allocations);
@@ -2218,7 +2226,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var candidates = new List<(string ScUid, decimal Available)>();
             // The address's contracts from chain state: the local VBTCContractV2 table holds only this node's wallet's
             // contracts, so for a web wallet served by another node (raw builders) its balances were invisible.
-            var allRead = await ForEachVaultThatCanPay(requestorAddress, async scUid =>
+            var (allRead, notGoneOver) = await ForEachVaultThatCanPay(requestorAddress, async scUid =>
             {
                 if (!concurrencyActive)
                 {
@@ -2240,7 +2248,7 @@ namespace VerifiedXCore.Bitcoin.Services
             });
 
             if (!candidates.Any())
-                return (false, "No spendable vBTC balance found for this address." + NotAllRead(allRead), allocations);
+                return (false, "No spendable vBTC balance found for this address." + notGoneOver, allocations);
 
             candidates = candidates
                 .OrderByDescending(c => c.Available)
@@ -2264,7 +2272,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (remaining > 0)
             {
                 var totalAvailable = candidates.Sum(c => c.Available);
-                return (false, $"Insufficient combined vBTC balance. Available: {totalAvailable}, Requested: {totalAmount}" + NotAllRead(allRead), allocations);
+                return (false, $"Insufficient combined vBTC balance. Available: {totalAvailable}, Requested: {totalAmount}" + notGoneOver, allocations);
             }
             if (!allRead && allocations.Count > 1)
                 return (false, MayTakeFewer + NotAllRead(allRead), allocations);

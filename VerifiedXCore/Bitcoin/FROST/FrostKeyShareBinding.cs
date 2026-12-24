@@ -170,8 +170,9 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>The contracts carrying <paramref name="groupKey"/>, oldest first (<see cref="OrderByCreation"/>).</summary>
-        public static List<Carrier> CarriersOf(string? groupKey, VaultKeys vaultKeys) =>
-            OrderByCreation(vaultKeys.Carrying(groupKey)
+        public static List<Carrier> CarriersOf(string? groupKey, VaultKeys vaultKeys)
+        {
+            var carriers = OrderByCreation(vaultKeys.Carrying(groupKey)
                 .Select(uid => new Carrier
                 {
                     SmartContractUID = uid,
@@ -179,6 +180,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                     CreationOrder = SmartContractStateTrei.GetSmartContractState(uid)?.Id ?? long.MaxValue,
                     CreatedAtHeight = CreatedAtHeight(uid),
                 }));
+            vaultKeys.SameState(); // else one that is gone would come after its copy
+            return carriers;
+        }
 
         /// <summary>
         /// Oldest first. When the chain recorded the block that created every carrier (vaults from the recording height
@@ -401,7 +405,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                     carrying = vaultKeys.Carrying(k.GroupPublicKey);
                     if (carrying.Count > 0) carriers = CarriersOf(k.GroupPublicKey, vaultKeys);
                 }
-                catch (VaultKeyDirectory.NotReadYetException ex) { (report.ChainStateError, vaultKeys) = (ex.Message, new VaultKeys()); } // taken back since the keys were read
+                catch (VaultKeyDirectory.NotReadYetException ex) { (report.ChainStateError, vaultKeys, carrying) = (ex.Message, new VaultKeys(), new List<string>()); } // taken back since the keys were read
                 string? bindTo = null;
                 var underSession = !isContractUid && onChain == null;
 

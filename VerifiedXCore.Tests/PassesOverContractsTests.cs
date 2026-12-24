@@ -9,6 +9,7 @@ using LiteDB;
 using Newtonsoft.Json.Linq;
 using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Bitcoin.Controllers;
+using VerifiedXCore.Bitcoin.ElectrumX;
 using VerifiedXCore.Bitcoin.FROST;
 using VerifiedXCore.Bitcoin.FROST.Models;
 using VerifiedXCore.Bitcoin.Models;
@@ -570,17 +571,68 @@ namespace VerifiedXCore.Tests
             Assert.True((await VBTCService.BuildWithdrawalAllocationPlan(holder, 20M)).Ok);
         }
 
-        /// <summary>Anyone can name an address on their vaults: an answer works through a set number, and then as many as its time allows.</summary>
+        /// <summary>A vault whose code is yet to be read, behind enough others that take their time, is read all the same.</summary>
+        [Fact]
+        public async Task APlan_ReadsTheCodeOfAVaultBehindManyOthers()
+        {
+            await Start();
+            var (owner, holder) = (Casters[0].Address, Casters[1].Address);
+            for (var i = 0; i < 5; i++) Watched(StoredVault(owner, holder));
+            FrozenUnlessTheirCodeReads();
+            for (var asks = 0; !(await VBTCService.BuildTransferAllocationPlan(holder, 5M)).Ok; ) Assert.True(++asks < 12);
+            Watched(StoredVault(owner, holder));
+            VBTCChainView.PassShare.ClockMs = () => Interlocked.Add(ref _now, VBTCChainView.PassShare.MostMs / 8);
+            var ok = false;
+            for (var asks = 0; asks < 3 && !ok; asks++) ok = (await VBTCService.BuildTransferAllocationPlan(holder, 6M)).Ok;
+            Assert.True(ok);
+        }
+
+        /// <summary>The time a Bitcoin server takes to answer is not this node's: an owner of many vaults the chain does not watch gets all of them, and a plan over them.</summary>
+        [Fact]
+        public async Task WaitingForABitcoinServer_IsNoPartOfAnAnswersShare()
+        {
+            await Start();
+            var owner = Casters[2].Address;
+            var vaults = Enumerable.Range(0, 15).Select(_ => StoredVault(owner)).ToList();
+            for (var (complete, asks) = (false, 0); !complete; Assert.True(++asks < 20)) VBTCChainView.VaultsFor(owner, out complete);
+            using var server = new FakeElectrum(("a", true, 1M));
+            var answer = DepositBalanceLookup.QueryServer;
+            DepositBalanceLookup.QueryServer = async (s, address) => { await Task.Delay(20); Interlocked.Add(ref _now, 2_000); return await answer(s, address); };
+            var balances = await Balances(owner);
+            Assert.True((bool)balances["Complete"]!, (string?)balances["Message"]);
+            Assert.Equal((15, 15M), (Listed(balances).Count, (decimal)balances["TotalBalance"]!));
+            Assert.Equal(15, (await VBTCService.BuildTransferAllocationPlan(owner, 15M)).Allocations.Count);
+            Assert.True((await VBTCService.BuildWithdrawalAllocationPlan(owner, 15M)).Ok);
+        }
+
+        /// <summary>While state is rebuilt or restored, contracts are missing from it: no answer says that it has them all.</summary>
+        [Fact]
+        public async Task WhileStateIsReplaced_NoAnswerSaysItIsComplete()
+        {
+            await Start();
+            var owner = Casters[0].Address;
+            StoredVault(owner);
+            var calls = new Func<Task<JObject>>[] { () => Balances(owner), async () => JObject.Parse(await new VBTCController().GetContractList(owner)), async () => JObject.Parse(await new VBTCController().GetContractList()) };
+            foreach (var call in calls) Assert.True((bool)(await call())["Complete"]!);
+            StateTreiStatusService.SetRebuildStarted();
+            foreach (var call in calls)
+            {
+                var answer = await call();
+                Assert.False((bool)answer["Complete"]!);
+                Assert.Contains("ask again in a", (string)answer["Message"]!);
+            }
+        }
+
+        /// <summary>Anyone can name an address on their vaults: an answer works through as many as its time allows, and the next goes on from there.</summary>
         [Fact]
         public async Task WhatIsDoneWithEachVaultOfAnAddress_HasALimitOfItsOwn()
         {
             await Start();
             var (owner, holder) = (Casters[0].Address, Casters[1].Address);
-            const int most = VBTCChainView.PassShare.ItsVaultsAtLeast;
-            var vaults = Enumerable.Range(0, most + 30).Select(_ => { var uid = StoredVault(owner, holder); Watched(uid); return uid; }).ToList();
+            var vaults = Enumerable.Range(0, 30).Select(_ => { var uid = StoredVault(owner, holder); Watched(uid); return uid; }).ToList();
             StateData.NoteStateAppliedThrough(Tip + 1);
             var quick = VBTCChainView.PassShare.ClockMs;
-            Func<long> slow = () => Interlocked.Add(ref _now, VBTCChainView.PassShare.MostMsItsVaults); // each takes all the time there is
+            Func<long> slow = () => Interlocked.Add(ref _now, VBTCChainView.PassShare.MostMsItsVaults / 10); // ten take all the time there is
             VBTCChainView.PassShare.ClockMs = slow;
             VBTCChainView.VaultsFor(holder, out _);                                    // (how far this got is kept: from here on they are found)
             VBTCChainView.PassShare.ClockMs = quick;
@@ -591,21 +643,28 @@ namespace VerifiedXCore.Tests
             Assert.Equal(vaults.OrderBy(u => u, StringComparer.Ordinal), Listed(all));
 
             VBTCChainView.PassShare.ClockMs = slow;
-            var first = await Balances(holder);
-            Assert.False((bool)first["Complete"]!);
-            Assert.Equal((most, (decimal)most), (Listed(first).Count, (decimal)first["TotalBalance"]!));
-            Assert.Equal(Listed(first)[^1], (string)first["Next"]!);
-            Assert.Contains($"after={first["Next"]}", (string)first["Message"]!);
-            var rest = await Balances(holder, (string)first["Next"]!);
-            Assert.True((bool)rest["Complete"]!);
-            Assert.Equal(Listed(all), Listed(first).Concat(Listed(rest)));
+            var (paged, next) = (new List<string>(), (string?)null);
+            for (var answers = 0; answers == 0 || next != null; Assert.True(++answers < 31))
+            {
+                var answer = await Balances(holder, next);
+                var listed = Listed(answer);
+                Assert.InRange(listed.Count, 1, 11);
+                Assert.Equal(listed.Count, (decimal)answer["TotalBalance"]!);
+                next = (string?)answer["Next"];
+                Assert.Equal(next == null, (bool)answer["Complete"]!);
+                if (next != null) Assert.Equal((listed[^1], true), (next, ((string)answer["Message"]!).Contains($"after={next}")));
+                paged.AddRange(listed);
+            }
+            Assert.Equal(Listed(all), paged);
 
-            foreach (var (ok, error) in new[] { await Plan(most + 10M), await Withdrawal(most + 10M), await Plan(2M) })
+            foreach (var (ok, error) in new[] { await Plan(20M), await Withdrawal(20M) })
             {
                 Assert.False(ok);
-                Assert.Contains("name the contracts and amounts to use", error);
+                Assert.Contains("more vaults than one plan goes over", error);
+                Assert.DoesNotContain("try again", error);
             }
-            Assert.True((await Plan(1M)).Ok);
+            Assert.True((await Plan(2M)).Ok);                                          // what it did go over is enough
+            Assert.True((await Withdrawal(2M)).Item1);
 
             async Task<(bool Ok, string Error)> Plan(decimal amount) { var p = await VBTCService.BuildTransferAllocationPlan(holder, amount); return (p.Ok, p.Error); }
             async Task<(bool, string)> Withdrawal(decimal amount) { var p = await VBTCService.BuildWithdrawalAllocationPlan(holder, amount); return (p.Ok, p.Error); }
@@ -710,6 +769,11 @@ namespace VerifiedXCore.Tests
 
             // The first questions have seen the vault and not its copy: no answer, for the binding, a signing or an operator.
             var (first, ms) = Timed(FrostKeyShareBinding.BindSessionShares);
+            for (var asks = 1; !_reads.ContainsKey(BodyOf(vault)); Assert.True(++asks < 4))       // (one of the chain's own comes before it)
+            {
+                Interlocked.Add(ref _now, VaultKeyDirectory.RestFactor * MostMsAStep);
+                (first, ms) = Timed(FrostKeyShareBinding.BindSessionShares);
+            }
             Assert.InRange(ms, ReadMs, MostMsAStep);
             Assert.True(first.ContractsNotReadYet);
             Assert.Equal((0, 1), (first.Bound, first.Failed));
@@ -944,6 +1008,28 @@ namespace VerifiedXCore.Tests
                 Assert.StartsWith("UNKNOWN", FrostKeyShareBinding.Report(Me).Verdict);
             }
             finally { FrostKeyShareBinding.OnChainVaultKeys = priorKeys; }
+            Assert.Equal(share.SmartContractUID, FrostValidatorKeyStore.GetAllKeyPackages().Single(r => r.Id == share.Id).SmartContractUID);
+        }
+
+        /// <summary>The vault gone while an operator's bind judges the carriers: its copy is then not the one created first.</summary>
+        [Fact]
+        public async Task AStateTakenBackWhileCarriersAreJudged_BindsNone()
+        {
+            await Start();
+            var (vault, copy) = (StoredVault(Casters[0].Address, groupKey: Key('7')), StoredVault(Casters[0].Address, groupKey: Key('7')));
+            var share = Share(Key('7'));
+            AskUntilAllAreRead();
+            Assert.Contains("is not the vault for key share", FrostKeyShareBinding.BindByOperator(share.Id, copy).Message);
+            var count = SmartContractMain.DecompileForTests!;
+            SmartContractMain.DecompileForTests = body =>
+            {
+                count(body);
+                StateData.NoteStateAppliedThrough(0);                                  // as a wipe does before it removes the first
+                SmartContractStateTrei.GetSCST().DeleteMany(x => x.SmartContractUID == vault);
+            };
+            var before = Reads;
+            Assert.StartsWith("chain state could not be read", FrostKeyShareBinding.BindByOperator(share.Id, copy).Message);
+            Assert.True(Reads > before);
             Assert.Equal(share.SmartContractUID, FrostValidatorKeyStore.GetAllKeyPackages().Single(r => r.Id == share.Id).SmartContractUID);
         }
 

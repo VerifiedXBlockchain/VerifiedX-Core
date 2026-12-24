@@ -4931,9 +4931,9 @@ namespace VerifiedXCore.Bitcoin.Controllers
         }
 
         /// <summary>
-        /// Get all vBTC V2 balances for an address across all contracts. One answer works through as many as it can in a set time (a
-        /// hundred at least): when more are left it says Complete = false, and the same call with after = its Next goes on from there.
-        /// TotalBalance is that of the contracts in the answer.
+        /// Get all vBTC V2 balances for an address across all contracts. One answer works through as many as it can in a set time
+        /// (which waiting for a Bitcoin server does not count in): when more are left it says Complete = false, and the same call with
+        /// after = its Next goes on from there. TotalBalance is that of the contracts in the answer.
         /// </summary>
         /// <param name="address">VFX address</param>
         /// <param name="after">Optional: the Next of the answer before</param>
@@ -4996,7 +4996,11 @@ namespace VerifiedXCore.Bitcoin.Controllers
                             ledgerBalance = Services.VBTCService.GetOwnerLedgerBalance(scState, address, Globals.LastBlock?.Height ?? 0);
 
                         if (isOwner && !string.IsNullOrEmpty(depositAddress))
-                            (depositBalance, depositStale) = await Services.VBTCService.GetDepositBalanceForDisplay(depositAddress, local, scUID);
+                        {
+                            var deposit = Services.VBTCService.GetDepositBalanceForDisplay(depositAddress, local, scUID);
+                            await share.NotCounting(deposit);
+                            (depositBalance, depositStale) = await deposit;
+                        }
 
                         decimal contractBalance = isOwner ? depositBalance + ledgerBalance : ledgerBalance;
 
@@ -5536,11 +5540,13 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     });
                 });
 
+                var whole = !StateTreiStatusService.IsBeingReplaced();
                 return JsonConvert.SerializeObject(new
                 {
                     Success = true,
-                    Message = next == null ? "Contract list retrieved" : $"Part of the contract list retrieved: ask again with after={next} for more",
-                    Complete = next == null,
+                    Message = next != null ? $"Part of the contract list retrieved: ask again with after={next} for more"
+                        : whole ? "Contract list retrieved" : "This node's state is being rebuilt, so contracts can be missing: ask again in a while",
+                    Complete = next == null && whole,
                     Next = next,
                     Contracts = enriched
                 });

@@ -123,30 +123,34 @@ namespace VerifiedXCore.Bitcoin.Services
             /// <summary>This process's clock for it. It decides only how far an answer gets. (Tests move it.)</summary>
             internal static Func<long> ClockMs = () => Environment.TickCount64;
 
-            private readonly long _from = ClockMs();
-            private readonly int _mostMs, _atLeast;
+            private readonly int _mostMs;
+            private long _from = ClockMs();
             private long _chars;
-            private int _taken;
+            private bool _begun;
 
-            /// <summary><paramref name="atLeast"/>: how many an answer always goes over. (One: an answer that found nothing used up would never get further.)</summary>
-            public PassShare(int mostMs = MostMs, int atLeast = 1) => (_mostMs, _atLeast) = (mostMs, atLeast);
+            public PassShare(int mostMs = MostMs) => _mostMs = mostMs;
 
-            /// <summary>
-            /// The share for what an answer does with each vault an address has: anyone can name an address on their vault, and a Bitcoin
-            /// server may be asked for each. A few are always worked through, however long that server takes: most addresses have fewer.
-            /// </summary>
-            public static PassShare OfItsVaults() => new(MostMsItsVaults, ItsVaultsAtLeast);
-            internal const int MostMsItsVaults = 5_000, ItsVaultsAtLeast = 100;
+            /// <summary>The share for what an answer does with each vault an address has: anyone can name an address on their vault.</summary>
+            public static PassShare OfItsVaults() => new(MostMsItsVaults);
+            internal const int MostMsItsVaults = 5_000;
+
+            /// <summary>Waits for a Bitcoin server's answer, which costs this node nothing and does not count: an owner of many vaults waits for many.</summary>
+            public async Task NotCounting(Task answer)
+            {
+                var from = ClockMs();
+                try { await answer; }
+                finally { _from += ClockMs() - from; }
+            }
 
             /// <summary>Counts the text of a vault the answer gives.</summary>
             public void Give(Vault vault) => _chars += 1_000 + vault.Name.Length + vault.Description.Length
                 + (vault.Feature.DKGProof?.Length ?? 0) + (vault.Feature.ValidatorAddressesSnapshot?.Sum(a => (a?.Length ?? 0) + 3L) ?? 0);
 
-            /// <summary>Whether the answer goes on to another contract.</summary>
+            /// <summary>Whether the answer goes on to another contract. The first always is: an answer that found nothing used up would never get further.</summary>
             public bool Another()
             {
-                var more = _taken < _atLeast || (ClockMs() - _from < _mostMs && _chars < MostChars);
-                if (more) _taken++;
+                var more = !_begun || (ClockMs() - _from < _mostMs && _chars < MostChars);
+                _begun = true;
                 return more;
             }
         }
@@ -264,6 +268,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 read[i] = ChangeOrder.Settled(place, lists[i].Whose, through);
             }
 
+            // Not all of them when the state was being taken back or replaced meanwhile.
+            complete &= StateData.TimesTakenBack == of.TimesTakenBack && !VerifiedXCore.Services.StateTreiStatusService.IsBeingReplaced();
             if (before != null || !complete) _goneOver.Set(address, new GoneOver(of, found, read, complete, failedAt, vaults));
             return vaults.ToList();
         }
