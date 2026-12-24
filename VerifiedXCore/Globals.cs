@@ -1663,8 +1663,11 @@ namespace VerifiedXCore
         /// being verified) that no other budget already counts runs within a ContractReadBudget of its own: a stored body
         /// read for its royalty, its Evolving feature or a sale, and every other read on that path. A read the budget or a
         /// run limit stops refuses the transaction (ContractReadScope). Below it those reads run with each run's own limits
-        /// only. A tightening rule: a node without it accepts every block a node with it does.
-        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// only. Not a tightening rule by itself: the runs of a judged read share one limit while each run of the apply's read has
+        /// its own, so for code that catches a limit the two can differ, and a node with this rule can accept what one without it
+        /// refuses. <see cref="ContractTextReadCountHeight"/> keeps the two alike: a network that has reached neither gives both the
+        /// same height.
+        /// Unset (long.MaxValue) on mainnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long StoredReadBudgetHeight = long.MaxValue;
         public const long StoredReadBudgetTestnetHeight = 420_700L;
@@ -1823,14 +1826,19 @@ namespace VerifiedXCore
         /// for the two reads it gets, not four (LedgerIntegrityRules.CarriedOtherBodyReads). A vault the
         /// chain watches is no longer read to tell whether it is a V1 contract (LedgerIntegrityRules.VbtcV1Frozen) or a vault
         /// (VBTCService.IsKnownVault), so a transfer or withdrawal of it takes none of the block's read work; a contract it does not
-        /// watch is refused unread for those (BtcLegacyFreeze), which is so only from <see cref="BitcoinAttestationHeight"/>: this
-        /// height must not come before that one, nor before those whose limits and budgets it counts with
+        /// watch is refused unread for those (BtcLegacyFreeze), which is so only from <see cref="BitcoinAttestationHeight"/>. One made
+        /// from <see cref="StoredReadBudgetHeight"/> on and before this height is frozen from it unless its code reads as the vault on
+        /// record (BtcLegacyFreeze.IsFrozenForItsCode). This height must not come before the attestation's, nor before those whose
+        /// limits and budgets it counts with
         /// (<see cref="ContractReadLimitsHeight"/>, <see cref="ContractRunLimitsHeight"/>, <see cref="StoredReadBudgetHeight"/>) or that make a
-        /// vault's code plain (<see cref="PathAuditRulesHeight"/>). A network that has reached neither this height nor
-        /// <see cref="StoredReadBudgetHeight"/> should give both the same one. Unset (long.MaxValue) on mainnet and testnet.
+        /// vault's code plain (<see cref="PathAuditRulesHeight"/>). A network that has reached none of this height,
+        /// <see cref="ContractRunLimitsHeight"/> and <see cref="StoredReadBudgetHeight"/> gives all three the same one. Not a tightening
+        /// rule: what counts for fewer reads from it can fill a block a node without it refuses, so every node of a network has it
+        /// before the height, not its block producers alone. Unset (long.MaxValue) on mainnet until the release that activates it.
+        /// Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long ContractTextReadCountHeight = long.MaxValue;
-        public const long ContractTextReadCountTestnetHeight = long.MaxValue;
+        public const long ContractTextReadCountTestnetHeight = 462_800L;
         /// <summary>
         /// From this height fixing a withdrawal, an exit part or a sweep on coins reads a vault's free coins in value order, and
         /// only those it can choose (BtcCanonicalWithdrawal.FreeCoinsFor): it chooses the coins it would from all of them. A
@@ -1840,7 +1848,10 @@ namespace VerifiedXCore
         /// small coins spent the block's budget with one try and its other withdrawals waited, some until they expired.
         /// What the coins of each fixed withdrawal are worth is written on its row (VaultWithdrawalRow.CoinSats), and one that may take
         /// coins of stopped withdrawals chooses them from all of theirs by that. One held back is not closed at the end of its
-        /// window before it has been tried (BtcWithdrawals.HeldBackUntried).
+        /// window before it has been tried (BtcWithdrawals.HeldBackUntried). An exit counts for the budget and is held back by it in
+        /// the block that records it too, and a fixed withdrawal looked through for coins counts once for each transaction it holds.
+        /// And a block carries at most Services.BlockWithdrawalCap.MaxWithdrawalsPerBlock withdrawals, counted by the vaults they
+        /// draw on (one transaction alone is never too many), and closes at most as many requests past their window.
         /// Unset (long.MaxValue) on mainnet and testnet.
         /// </summary>
         public static long CoinsInValueOrderHeight = long.MaxValue;
