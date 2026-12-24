@@ -571,6 +571,47 @@ namespace VerifiedXCore.Tests
             finally { FrostMPCService.PlacesHeldForTests = null; }
         }
 
+        /// <summary>
+        /// Two kinds of validators refuse once the fee is paid: one is at its network's most, others stay full. Whichever has a place first is
+        /// asked in time. Asked alone, those that stayed full used up every attempt there was; and they are not left out for the other, above all not
+        /// where that one would not be enough.
+        /// </summary>
+        [Theory]
+        [InlineData(20, 1, false)]
+        [InlineData(60, 1, false)]
+        [InlineData(300, 1, false)]
+        [InlineData(100, 1, true)]
+        [InlineData(100, 3, true)]
+        public async Task OneAtItsMost_AndThoseThatStayFull_AreAskedInTurns(int hasRoomAt, int stayFull, bool fullOnesHaveRoom)
+        {
+            var owner = FundedKey();
+            using var room = new FewPlaces(owner.Address) { Paid = 0M };
+            using var waits = new Waits();
+            var all = Enumerable.Range(0, 9 + stayFull).Select(i => new VBTCValidator { ValidatorAddress = $"xT{i:D2}", IPAddress = "127.0.0.1" }).ToList();
+            var needed = all.Count - (stayFull + 1) / 2;                           // the one at its most is as good as one that stays full, not as three
+            var (paid, over) = (0, 0.0);
+            using var attempts = new EachAttempt((n, participants) =>
+            {
+                var hasRoom = over >= hasRoomAt;
+                var attempt = new FrostMPCService.DkgAttempt { Error = "start" };
+                foreach (var address in participants.Select(p => p.ValidatorAddress))
+                {
+                    var (one, full) = (address == "xT00", string.CompareOrdinal(address, $"xT{stayFull:D2}") <= 0 && address != "xT00");
+                    if (one && !(hasRoom && !fullOnesHaveRoom)) { attempt.Failed[address] = "refused the DKG start (HTTP 429)"; attempt.AtItsMost.Add(address); }
+                    else if (paid == 0) attempt.Failed[address] = FrostMPCService.PriorityFeeNeededFailure;
+                    else if (full && !(hasRoom && fullOnesHaveRoom)) attempt.Failed[address] = "refused the DKG start (HTTP 429)";
+                }
+                attempt.Busy.UnionWith(attempt.Failed.Keys);
+                over = waits.Seconds + 9 * n;                                      // a refused attempt is over in seconds
+                return attempt.Failed.Count == 0 ? null : attempt;
+            });
+            var run = await FrostMPCService.CoordinateDKGCeremony(FrostDkgAttestation.NewContractUid(owner.Address), owner.Address, all, 51,
+                participantShortfall: n => n >= needed ? null : $"Only {n} of {needed}", payPriorityFee: () => { paid++; room.Paid = FrostSessionStorage.DkgPriorityFeePerPlace; return Task.FromResult(true); });
+            Assert.True(run.Result != null, run.Error);
+            Assert.Equal((1, fullOnesHaveRoom), (paid, !run.Result!.ParticipantAddresses.Contains("xT00")));
+            Assert.InRange(over, hasRoomAt, hasRoomAt + 200);                      // well before the fee counts no more
+        }
+
         /// <summary>Validators keep the places of a creation whose fee is paid: its next start waits for none of this node's, as the fee counts for some blocks only.</summary>
         [Fact]
         public async Task OnceItsFeeIsPaid_ACreationWaitsForNoPlaceOfThisNodes()

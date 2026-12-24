@@ -769,6 +769,14 @@ namespace VerifiedXCore.Bitcoin.Services
                     back.AddRange(next);
                     shortfall = ShortfallOf(participants.Count - sittingOut.Count + back.Count);
                 }
+                // One that stayed full is asked in turns with those at their most, where these would do too: asked alone for as long as it stays full,
+                // it used up the attempts, and a place that came free at the others meanwhile was not asked for.
+                if (shortfall == null && atItsMost.Count > 0 && back.Any(sits => sits.Value.Why == DkgSitsOut.StayedFull && sits.Value.Attempt == run.Attempts)
+                    && ShortfallOf(participants.Count - sittingOut.Count + back.Count(sits => sits.Value.Why != DkgSitsOut.StayedFull) + atItsMost.Count) == null)
+                {
+                    back.RemoveAll(sits => sits.Value.Why == DkgSitsOut.StayedFull);
+                    shortfall = ShortfallOf(participants.Count - sittingOut.Count + back.Count);
+                }
                 // Those chosen first may not be needed beside those chosen last, and each may cost one of the few attempts there are.
                 if (fewAttempts && shortfall == null)
                     foreach (var sooner in back.GroupBy(sits => (sits.Value.Why, sits.Value.Attempt)).ToList())
