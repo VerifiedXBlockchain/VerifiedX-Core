@@ -87,6 +87,15 @@ namespace VerifiedXCore.Tests
                 .Select(l => $"{l.Path}:{l.StartLinePosition.Line + 1}").ToList();
         }
 
+        /// <summary>LiteDB's GetPlan leaves its read open (QueryPlan): the store cannot be closed, and the end of that read ends the process.</summary>
+        [Fact]
+        public void NobodyAsksLiteDbForAPlan()
+        {
+            foreach (var folder in new[] { Source(), Path.Combine(Path.GetDirectoryName(Source())!, "VerifiedXCore.Tests") })
+                foreach (var file in Directory.EnumerateFiles(folder, "*.cs", SearchOption.AllDirectories))
+                    Assert.False(File.ReadAllText(file).Contains("." + "GetPlan()", StringComparison.Ordinal), $"{file} calls GetPlan: use PlanOf (QueryPlan.cs).");
+        }
+
         [Fact]
         public void NoLoopAwaitsInsideAReadOfAStore()
         {

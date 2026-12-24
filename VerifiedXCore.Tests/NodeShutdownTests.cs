@@ -481,6 +481,58 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The loop that goes on looking for the vaults' keys has no way to be told to stop: the exit waits for the step it is
+        /// in, and lets it into the stores no more.
+        /// </summary>
+        [Fact]
+        public async Task AStepOfThePassOverTheVaultsKeys_IsWaitedFor_AndNoneFollows()
+        {
+            await Start();
+            for (var i = 0; i < 200; i++)
+                SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = $"pass{i}:1", ContractData = "c", MinterAddress = "x", OwnerAddress = "x" });
+            var prior = VerifiedXCore.Bitcoin.FROST.VaultKeyDirectory.ClockMs;
+            using var loop = new CancellationTokenSource();
+            using var inStep = new ManualResetEventSlim();
+            using var goOn = new ManualResetEventSlim();
+            var (now, asked, hold) = (0L, 0, false);
+            VerifiedXCore.Bitcoin.FROST.VaultKeyDirectory.ResetForTests();
+            VerifiedXCore.Bitcoin.FROST.VaultKeyDirectory.ClockMs = () =>
+            {
+                Interlocked.Increment(ref asked);
+                if (Volatile.Read(ref hold)) { inStep.Set(); goOn.Wait(); }
+                return Interlocked.Add(ref now, 1_000);              // a step gets through one contract
+            };
+            try
+            {
+                Assert.Throws<VerifiedXCore.Bitcoin.FROST.VaultKeyDirectory.NotReadYetException>(() => VerifiedXCore.Bitcoin.FROST.VaultKeyDirectory.Read());
+                Volatile.Write(ref hold, true);
+                var reading = Task.Run(() => VerifiedXCore.Bitcoin.FROST.VaultKeyDirectory.KeepReadingAsync(loop.Token));
+                Assert.True(inStep.Wait(10_000));
+                var leaving = NodeShutdown.ExitAsync(0, "test");
+                await Task.Delay(1_000);
+                Assert.False(_ended.Task.IsCompleted);
+                Volatile.Write(ref hold, false);
+                goOn.Set();
+                await leaving;
+                await Ended();
+                Assert.True(_markAtTheEnd);
+                var then = Volatile.Read(ref asked);
+                await Task.Delay(6_000);                             // longer than the loop ever waits
+                Assert.False(reading.IsCompleted);
+                Assert.Equal(then, Volatile.Read(ref asked));
+                loop.Cancel();
+                await reading;
+            }
+            finally
+            {
+                goOn.Set();
+                loop.Cancel();
+                VerifiedXCore.Bitcoin.FROST.VaultKeyDirectory.ClockMs = prior;
+                VerifiedXCore.Bitcoin.FROST.VaultKeyDirectory.ResetForTests();
+            }
+        }
+
+        /// <summary>
         /// Read from the source: whoever sets notes aside for a send has begun that send first, in the same block, so a send
         /// refused on the way out leaves its notes spendable.
         /// </summary>
