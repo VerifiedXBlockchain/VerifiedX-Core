@@ -605,6 +605,75 @@ namespace VerifiedXCore.Tests
             Assert.True((await VBTCService.BuildWithdrawalAllocationPlan(owner, 15M)).Ok);
         }
 
+        /// <summary>
+        /// What this node does itself for each vault once a server answered is part of a plan's time, so the same plan goes over the same
+        /// vaults whether the servers are asked or their answers are kept; and it reads the bridge exits once, not for every vault.
+        /// </summary>
+        [Fact]
+        public async Task WhatFollowsABitcoinServersAnswer_CountsInAPlansShare()
+        {
+            await Start();
+            var owner = Casters[2].Address;
+            foreach (var vault in Enumerable.Range(0, 15).Select(_ => StoredVault(owner)).ToList())
+                Assert.True(VBTCWithdrawalRequest.Save(new VBTCWithdrawalRequest
+                {
+                    RequestorAddress = owner, OriginalUniqueId = Guid.NewGuid().ToString("N"), SmartContractUID = vault, TransactionHash = "req-" + vault, Amount = 0.25M, BTCDestination = "bc1qdest", FeeRate = 10,
+                    Timestamp = 1, RequestBlockHeight = 1, Status = VBTCWithdrawalStatus.Completed, IsCompleted = true, BTCTxHash = "aa" + vault[..32], CompletionTimestamp = 2,
+                }));
+            for (var (complete, asks) = (false, 0); !complete; Assert.True(++asks < 20)) VBTCChainView.VaultsFor(owner, out complete);
+            var reads = BridgeStoreReads.Open();
+            using var server = new FakeElectrum(("a", true, 1M));
+            var (answer, priorLookup, ownMs) = (DepositBalanceLookup.QueryServer, CompletedWithdrawalConfirmation.LookupTransaction, 0);
+            DepositBalanceLookup.QueryServer = async (s, address) => { await Task.Delay(5); Interlocked.Add(ref _now, 2_000); return await answer(s, address); };
+            CompletedWithdrawalConfirmation.LookupTransaction = _ =>
+            {
+                Interlocked.Add(ref _now, ownMs);                                      // this node's own work after the first answer
+                return Answer();
+                async Task<CompletedWithdrawalConfirmation.BtcTxFacts?> Answer() { await Task.Delay(5); Interlocked.Add(ref _now, 2_000); return new(); } // (not confirmed: its amount is not added back)
+            };
+            try
+            {
+                foreach (var plan in new Func<Task<(bool Ok, string Error)>>[]
+                {
+                    async () => { var p = await VBTCService.BuildTransferAllocationPlan(owner, 15M); return (p.Ok, p.Error); },
+                    async () => { var p = await VBTCService.BuildWithdrawalAllocationPlan(owner, 15M); return (p.Ok, p.Error); },
+                })
+                {
+                    var made = (Ok: false, Error: "");
+                    ownMs = 100;
+                    var before = Reads;
+                    var exits = await reads.DuringAsync(async () => made = await plan());
+                    Assert.True(made.Ok, made.Error);
+                    Assert.Equal(before, Reads);                                       // no vault's code is run again
+                    Assert.Single(exits, r => r.Collection == VBTCBridgeBtcExitState.CollectionName);
+
+                    ownMs = VBTCChainView.PassShare.MostMsItsVaults / 10;
+                    DepositBalanceLookup.ClearCache();
+                    var asked = await plan();
+                    Assert.False(asked.Ok);
+                    Assert.Contains("(10 of 15)", asked.Error);
+                    Assert.Equal(asked, await plan());                                 // (the deposits are kept now)
+                }
+            }
+            finally { CompletedWithdrawalConfirmation.LookupTransaction = priorLookup; }
+        }
+
+        /// <summary>A vault gone because the state is taken back while an address's contracts are gone over: that answer does not say it has them all.</summary>
+        [Fact]
+        public async Task AStateTakenBackWhileAnAddressIsGoneOver_IsNoCompleteAnswer()
+        {
+            await Start();
+            var owner = Casters[0].Address;
+            var vaults = new[] { StoredVault(owner), StoredVault(owner) };
+            var (count, applied) = (SmartContractMain.DecompileForTests!, StateData.StateAppliedThrough);
+            SmartContractMain.DecompileForTests = body => { count(body); StateData.NoteStateAppliedThrough(applied - 1); };
+            VBTCChainView.VaultsFor(owner, out var complete);
+            Assert.False(complete);
+            SmartContractMain.DecompileForTests = count;
+            Assert.Equal(vaults.OrderBy(u => u), VBTCChainView.VaultsFor(owner, out complete).OrderBy(u => u));
+            Assert.True(complete);
+        }
+
         /// <summary>While state is rebuilt or restored, contracts are missing from it: no answer says that it has them all.</summary>
         [Fact]
         public async Task WhileStateIsReplaced_NoAnswerSaysItIsComplete()
@@ -1011,9 +1080,11 @@ namespace VerifiedXCore.Tests
             Assert.Equal(share.SmartContractUID, FrostValidatorKeyStore.GetAllKeyPackages().Single(r => r.Id == share.Id).SmartContractUID);
         }
 
-        /// <summary>The vault gone while an operator's bind judges the carriers: its copy is then not the one created first.</summary>
-        [Fact]
-        public async Task AStateTakenBackWhileCarriersAreJudged_BindsNone()
+        /// <summary>The vault gone while an operator's bind judges the carriers: its copy is then not the one created first. The report names none of them.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AStateTakenBackWhileCarriersAreJudged_BindsNone(bool report)
         {
             await Start();
             var (vault, copy) = (StoredVault(Casters[0].Address, groupKey: Key('7')), StoredVault(Casters[0].Address, groupKey: Key('7')));
@@ -1028,7 +1099,15 @@ namespace VerifiedXCore.Tests
                 SmartContractStateTrei.GetSCST().DeleteMany(x => x.SmartContractUID == vault);
             };
             var before = Reads;
-            Assert.StartsWith("chain state could not be read", FrostKeyShareBinding.BindByOperator(share.Id, copy).Message);
+            if (report)
+            {
+                var answer = FrostKeyShareBinding.Report(Me);
+                Assert.StartsWith("UNKNOWN", answer.Verdict);
+                var row = Assert.Single(answer.Keys);
+                Assert.Empty(row.ContractsCarryingKey);
+                Assert.Equal((FrostKeyShareBinding.StateSessionNoVault, (string?)null), (row.State, row.BindTo));
+            }
+            else Assert.StartsWith("chain state could not be read", FrostKeyShareBinding.BindByOperator(share.Id, copy).Message);
             Assert.True(Reads > before);
             Assert.Equal(share.SmartContractUID, FrostValidatorKeyStore.GetAllKeyPackages().Single(r => r.Id == share.Id).SmartContractUID);
         }

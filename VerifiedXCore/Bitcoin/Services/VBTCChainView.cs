@@ -113,7 +113,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// What one answer may take of a pass over contracts. How many there are, and what their code does, is up to whoever makes
         /// them: one read has limits of its own (Trillium.ContractReadBudget), and this is the limit of all that an answer makes.
         /// </summary>
-        internal sealed class PassShare
+        public sealed class PassShare
         {
             /// <summary>The time an answer goes on for.</summary>
             internal const int MostMs = 1_000;
@@ -135,10 +135,10 @@ namespace VerifiedXCore.Bitcoin.Services
             internal const int MostMsItsVaults = 5_000;
 
             /// <summary>Waits for a Bitcoin server's answer, which costs this node nothing and does not count: an owner of many vaults waits for many.</summary>
-            public async Task NotCounting(Task answer)
+            public async Task<T> NotCounting<T>(Task<T> answer)
             {
                 var from = ClockMs();
-                try { await answer; }
+                try { return await answer; }
                 finally { _from += ClockMs() - from; }
             }
 
