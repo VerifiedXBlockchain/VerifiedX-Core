@@ -183,6 +183,17 @@ namespace VerifiedXCore.Models
             return null;
         }
 
+        /// <summary>
+        /// The same contracts, for a loop that awaits between them: which they are is read first, then each is read by itself as
+        /// its turn comes, so no read of the store is open while the loop waits (see <see cref="BlocksInOrder"/>). One that is
+        /// gone by then is passed over.
+        /// </summary>
+        internal static IEnumerable<SmartContractStateTrei> OneAtATime(IEnumerable<SmartContractStateTrei> contracts)
+        {
+            foreach (var id in contracts.Select(x => x.Id).Distinct().ToList())
+                if (GetSCST().FindById(id) is { } contract) yield return contract;
+        }
+
         public static void SaveSmartContract(SmartContractStateTrei scMain)
         {
 

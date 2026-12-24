@@ -4460,7 +4460,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: starting — local accounts: {localAddresses.Count}", "VBTCService.BackfillLocalVBTCContracts()");
 
-                foreach (var scState in scStateTrei.Query().ToEnumerable())
+                foreach (var scState in SmartContractStateTrei.OneAtATime(scStateTrei.Query().ToEnumerable()))
                 {
                     try
                     {

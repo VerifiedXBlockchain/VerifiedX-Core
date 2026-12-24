@@ -959,11 +959,10 @@ namespace VerifiedXCore.Utilities
                 Console.WriteLine($"[ResetTreis] Step 3: Replaying {totalBlocks:N0} blocks through UpdateTreis...");
                 LogUtility.Log($"[ResetTreis] Step 3: Starting replay of {totalBlocks:N0} blocks.", "BlockRollbackUtility.ResetTreis");
                 
-                // CRITICAL: Stream blocks lazily from LiteDB ordered by height.
+                // CRITICAL: Read the blocks a page at a time, ordered by height (BlocksInOrder).
                 // DO NOT use .FindAll().OrderBy().ToList() — that loads ALL 6.6M blocks into memory
                 // at once, causing OutOfMemory or hour-long delays before the loop even starts.
-                // LiteDB's Query.All("Height", Ascending) returns an IEnumerable that reads one block
-                // at a time from disk, keeping memory usage flat regardless of chain length.
+                // A page is bounded in heights and in size, keeping memory usage flat regardless of chain length.
                 int processedCount = 0;
                 int failCount = 0;
                 int localFaultCount = 0; // the failures caused by this node's own storage, not by the chain
@@ -982,7 +981,7 @@ namespace VerifiedXCore.Utilities
                 // store leaves state that matches no chain. (Other rebuilds keep their own rule.)
                 var liftsRestoreStop = SnapshotRestoreUtility.StateDestroyedByFailedRestore || StateTreiStatusService.GetStatus()?.RestoreDestroyed == true;
 
-                foreach (var block in blockCollection.Find(LiteDB.Query.All("Height", LiteDB.Query.Ascending)))
+                foreach (var block in BlocksInOrder.Read(blockCollection))
                 {
                     if (liftsRestoreStop && block.Height != previousHeight + 1) // from genesis (height 0), then every height
                     {

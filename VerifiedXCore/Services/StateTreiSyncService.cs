@@ -49,10 +49,7 @@ namespace VerifiedXCore.Services
                             {
                                 var heightSpan = currentRunHeight + interval;
                                 
-                                var blocks = blockChain.Query()
-                                .Where(x => x.Height >= currentRunHeight && x.Height < heightSpan)
-                                .Limit((int)heightSpan - (int)currentRunHeight)
-                                .ToEnumerable();
+                                var blocks = BlocksInOrder.Read(blockChain, currentRunHeight - 1, heightSpan - 1).Take((int)interval);
 
                                 foreach (Block block in blocks)
                                 {

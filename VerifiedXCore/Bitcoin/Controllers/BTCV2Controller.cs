@@ -986,7 +986,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
             if(client == null)
                 return JsonConvert.SerializeObject(new { Success = false, Message = $"Could not connect to bitcoin network. Please ensure you are not blocking connections to the BTC Network.", TotalBalance = 0.0M, SmartContractList = new List<object>() });
 
-            foreach (var scState in scs)
+            foreach (var scState in SmartContractStateTrei.OneAtATime(scs))
             {
                 try
                 {

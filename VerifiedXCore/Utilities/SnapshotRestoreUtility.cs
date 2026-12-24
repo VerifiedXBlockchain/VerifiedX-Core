@@ -172,10 +172,7 @@ namespace VerifiedXCore.Utilities
                 long replayFails = 0;
                 int walletTxInserts = 0;
 
-                var replayBlocks = blockStore.Query()
-                    .Where(x => x.Height > slot.Height && x.Height <= targetHeight)
-                    .OrderBy(x => x.Height)
-                    .ToEnumerable();
+                var replayBlocks = BlocksInOrder.Read(blockStore, slot.Height, targetHeight);
 
                 // Reserve rows must be finalized per replayed block (mirroring ReserveService's
                 // live cadence) so replayed CallBack()/Recover() TXs see the same row statuses

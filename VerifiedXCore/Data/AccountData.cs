@@ -346,7 +346,7 @@ namespace VerifiedXCore.Data
 
 			if (contractsWithBalance.Any())
 			{
-				foreach (var sc in contractsWithBalance)
+				foreach (var sc in SmartContractStateTrei.OneAtATime(contractsWithBalance))
 				{
 					// Skip only if actually restored as owner above — a minter-matched contract
 					// that was transferred away must still fall through to the balance check.
