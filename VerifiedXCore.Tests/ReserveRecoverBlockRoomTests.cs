@@ -226,9 +226,15 @@ namespace VerifiedXCore.Tests
 
             var cut = new MempoolSizeUtility.BlockCut(new List<Transaction> { evidence, second, owners, payment });
             Assert.Equal(new[] { owners.Hash }, cut.Refill(1000, 1).Select(x => x.Hash)); // at most the rows asked for: the lane's first
-            // The next refill: no evidence, and the sender who had its priority place gets none again (it would come first).
-            Assert.Equal(new[] { payment.Hash, second.Hash }, cut.Refill(1000, 10).Select(x => x.Hash));
+            // The next refill, the block having kept the owner's first: no evidence, and no second priority place for the sender
+            // (it would come first).
+            Assert.Equal(new[] { payment.Hash, second.Hash }, cut.Refill(1000, 10, served: new HashSet<string> { _owner.Address }).Select(x => x.Hash));
             Assert.Empty(cut.Refill(0, 10)); // each is offered once
+
+            // A sender whose priority place the block did not keep (its first failed) gets one in the refill.
+            var again = new MempoolSizeUtility.BlockCut(new List<Transaction> { evidence, second, owners, payment });
+            Assert.Equal(new[] { owners.Hash }, again.Refill(1000, 1).Select(x => x.Hash));
+            Assert.Equal(new[] { second.Hash, payment.Hash }, again.Refill(1000, 10, served: new HashSet<string>()).Select(x => x.Hash));
 
             var first = new MempoolSizeUtility.BlockCut(new List<Transaction> { evidence, second, owners, payment }).First();
             Assert.Equal(new[] { owners.Hash, payment.Hash, second.Hash }, first.Select(x => x.Hash)); // the first cut alike
@@ -430,8 +436,7 @@ namespace VerifiedXCore.Tests
             {
                 // 30 KB each: about 34 in the first cut, the rest of the 50 in refills.
                 var now = TimeUtil.GetTime();
-                var reserve = NewReserve();
-                var dead = Enumerable.Range(0, 80).Select(i => Recover(reserve, i, signedAt: now - 700, timestamp: now - 3000 + i, padding: 30_000)).ToList();
+                var dead = Enumerable.Range(0, 80).Select(i => Recover(NewReserve(), 0, signedAt: now - 700, timestamp: now - 3000 + i, padding: 30_000)).ToList();
                 foreach (var tx in dead) tx.TransactionRating = TransactionRating.A;
                 TransactionData.GetPool().InsertBulk(dead);
                 Assert.InRange(MempoolSizeUtility.SizeMempoolDown(dead).Count, 30, 40);
@@ -448,6 +453,31 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>A RESERVE transaction of the owner's whose data names Mint(): as a wallet signs one, it passes validation (it moves nothing).</summary>
+        /// <summary>
+        /// A sender whose candidates fail their checks: after MaxLeftOutPerSenderPerBlock of them its later ones wait for the
+        /// next block unchecked, and the room goes to others.
+        /// </summary>
+        [Fact]
+        public async Task ASendersFailingCandidates_AreCheckedAFewTimesABlock_NotForEveryOneItSent()
+        {
+            var now = TimeUtil.GetTime();
+            var row = StateData.GetSpecificAccountStateTrei(_otherAddress)!;
+            var failing = Enumerable.Range(0, 10).Select(i => Sign(new Transaction
+            {
+                FromAddress = _otherAddress, ToAddress = AccountData.GetHumanAddress(NewKey().Pub), Amount = (1M).ToNormalizeDecimal(), Nonce = i, TransactionType = TransactionType.TX,
+            }, _other, now - 100 + i)).ToList();
+            foreach (var tx in failing) Pooled(tx);
+            row.Balance = 0M; // its balance spent since they were taken
+            StateData.GetAccountStateTrei().UpdateSafe(row);
+            var owners = Recover(_owner, 0);
+            Assert.True(await PeerTakes(owners));
+
+            var chosen = await TransactionData.ProcessTxPool();
+
+            Assert.Equal(new[] { owners.Hash }, chosen.Select(x => x.Hash));
+            Assert.Equal(10 - MempoolSizeUtility.MaxLeftOutPerSenderPerBlock, failing.Count(InPool));
+        }
+
         private Transaction ReserveCreationRow(long nonce, string uid) => Sign(new Transaction
         {
             FromAddress = _owner.Address, ToAddress = "Reserve_Base", Amount = 0M, Nonce = nonce, TransactionType = TransactionType.RESERVE,

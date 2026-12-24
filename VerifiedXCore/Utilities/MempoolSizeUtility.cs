@@ -97,6 +97,14 @@ namespace VerifiedXCore.Utilities
         /// </summary>
         internal static int MaxCandidatesCheckedPerBlock = 2_000;
 
+        /// <summary>
+        /// How many of a sender's candidates one proposal may check and not take (they failed and left the pool, wait for a
+        /// later block, or were left out by the closing passes) before its later ones wait for the next block unchecked: a
+        /// sender whose transactions fail (its balance spent by the block before, its reserve swept) or cannot share a block
+        /// costs the producer this many checks, not one for every transaction it sent. Node-local.
+        /// </summary>
+        public const int MaxLeftOutPerSenderPerBlock = 3;
+
         /// <summary>The size a candidate counts for, as the cut measures it.</summary>
         public static long CandidateBytes(Transaction tx) => JsonConvert.SerializeObject(tx).Length;
 
@@ -106,7 +114,10 @@ namespace VerifiedXCore.Utilities
         /// One block's cut of the pool, ordered and measured once. <see cref="First"/> is the 1 MB the block is built from;
         /// <see cref="Refill"/> gives, from the transactions not yet offered and in the same order, more candidates for the
         /// room left once those offered were checked. Each transaction is offered at most once, evidence only in the first
-        /// cut (a block takes at most <see cref="MaxEvidencePerBlock"/>), and a sender at most one priority place.
+        /// cut (a block takes at most <see cref="MaxEvidencePerBlock"/>), and a sender at most one priority place, counted
+        /// only where the place was given (a refill is told which senders' places the block kept).
+        /// <para>A reserve with a Recover() waiting offers its Recover() alone: a block carries a Recover() as its reserve's only
+        /// transaction, so the reserve's other transactions would only hold room the proposal then leaves empty. They wait.</para>
         /// </summary>
         public sealed class BlockCut
         {
@@ -115,12 +126,14 @@ namespace VerifiedXCore.Utilities
             private readonly List<Transaction> _restOrder;
             private readonly Dictionary<Transaction, long> _sizes = new(ReferenceEqualityComparer.Instance);
             private readonly HashSet<Transaction> _offered = new(ReferenceEqualityComparer.Instance);
-            private readonly HashSet<string> _laneSenders = new(StringComparer.Ordinal);
 
             public BlockCut(List<Transaction> mempoolTxs)
             {
                 _eligible = mempoolTxs.Where(x => x.TransactionRating != null && x.TransactionRating != TransactionRating.F).ToList();
                 var rest = _eligible.Where(x => x.TransactionType != TransactionType.VALIDATOR_EVIDENCE).ToList();
+                var recovering = new HashSet<string>(rest.Where(x => x.TransactionType == TransactionType.RESERVE && IsRecover(x)).Select(x => x.FromAddress ?? ""), StringComparer.Ordinal);
+                if (recovering.Count > 0)
+                    rest = rest.Where(x => x.FromAddress == null || !recovering.Contains(x.FromAddress) || (x.TransactionType == TransactionType.RESERVE && IsRecover(x))).ToList();
                 var next = (Globals.LastBlock?.Height ?? 0) + 1;
                 // Stalled reports among themselves: most signers with no credit yet first, then by report hash, never by the
                 // timestamp their sender chose.
@@ -142,13 +155,19 @@ namespace VerifiedXCore.Utilities
                 return size;
             }
 
-            public List<Transaction> First() => Cut(0, int.MaxValue, withEvidence: true);
+            public List<Transaction> First() => Cut(0, int.MaxValue, withEvidence: true, served: null);
 
-            /// <summary>Candidates not yet offered for the room <paramref name="bytesTaken"/> leaves of the 1 MB, at most <paramref name="maxRows"/>.</summary>
-            public List<Transaction> Refill(long bytesTaken, int maxRows) => maxRows <= 0 ? new List<Transaction>() : Cut(bytesTaken, maxRows, withEvidence: false);
+            /// <summary>
+            /// Candidates not yet offered for the room <paramref name="bytesTaken"/> leaves of the 1 MB, at most
+            /// <paramref name="maxRows"/>. A sender of <paramref name="served"/> (one whose priority place the block kept) gets
+            /// no second one; any other sender may have one, also when an earlier cut offered it one that the block did not keep.
+            /// </summary>
+            public List<Transaction> Refill(long bytesTaken, int maxRows, ISet<string>? served = null) =>
+                maxRows <= 0 ? new List<Transaction>() : Cut(bytesTaken, maxRows, withEvidence: false, served);
 
-            private List<Transaction> Cut(long bytesTaken, int maxRows, bool withEvidence)
+            private List<Transaction> Cut(long bytesTaken, int maxRows, bool withEvidence, ISet<string>? served)
             {
+                var laneSenders = new HashSet<string>(served ?? (IEnumerable<string>)Array.Empty<string>(), StringComparer.Ordinal);
                 // The priority lane first, from the same space: within a rating the pool is taken oldest first, and a sender
                 // chooses its timestamp, so these could otherwise be kept out of blocks. One per sender (the Bitcoin
                 // attestation's sender-less transactions are bounded by their one-per-block rules and validator signatures);
@@ -162,11 +181,13 @@ namespace VerifiedXCore.Utilities
                 {
                     if (lane.Count >= maxRows) break;
                     if (_offered.Contains(tx)) continue;
-                    if (!VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType) && !_laneSenders.Add(tx.FromAddress ?? ""))
+                    var oneASender = !VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType);
+                    if (oneASender && laneSenders.Contains(tx.FromAddress ?? ""))
                         continue;
                     var size = SizeOf(tx);
                     if (laneBytes + size > PriorityLaneBytes)
                         continue;
+                    if (oneASender) laneSenders.Add(tx.FromAddress ?? "");
                     lane.Add(tx);
                     _offered.Add(tx);
                     laneBytes += size;

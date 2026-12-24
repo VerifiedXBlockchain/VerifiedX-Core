@@ -931,30 +931,46 @@ namespace VerifiedXCore.Data
             // cost every producer the reading of all of them, on every block.
             using var contractReads = new PoolContractReads(approvedMemPoolList, (Globals.LastBlock?.Height ?? 0) + 1);
 
-            // The cut is made before its transactions are checked, and those that fail leave the pool: the room they held is
-            // filled from the rest of the cut's order (CutWithRefills), so transactions that fail when checked do not leave the
-            // block empty. Each transaction is checked at most once, and at most MaxCandidatesCheckedPerBlock in all.
+            // The cut is made before its transactions are checked. The room of every candidate the block does not keep - one
+            // that failed and left the pool, one left for a later block (the read allowance, Electrum, a bridge claim), one the
+            // closing passes leave out - is filled from the rest of the cut's order (CutWithRefills), so such candidates do not
+            // leave the block empty. Each transaction is offered at most once, at most MaxCandidatesCheckedPerBlock in all, and a
+            // sender MaxLeftOutPerSenderPerBlock of whose candidates the block did not take is not offered again for this block.
             IEnumerable<Transaction> CutWithRefills()
             {
                 var checkedCount = 0;
+                var leftOut = new Dictionary<string, int>(StringComparer.Ordinal);
+                void CountLeftOut(string sender) => leftOut[sender] = leftOut.GetValueOrDefault(sender) + 1;
+                string? SenderOf(Transaction t) => VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(t.TransactionType) ? null : PrivateTransactionTypes.CutSender(t);
                 for (var batch = sizedMempoolList; batch.Count > 0;)
                 {
                     foreach (var tx in batch)
                     {
+                        // Keyed as the per-sender cuts are (a private transaction has no sender of its own); the Bitcoin
+                        // attestation's transactions share one sender name and are not counted.
+                        var sender = SenderOf(tx);
+                        if (sender != null && leftOut.TryGetValue(sender, out var count) && count >= MempoolSizeUtility.MaxLeftOutPerSenderPerBlock)
+                            continue; // its later candidates wait for the next block, unchecked
                         checkedCount++;
                         yield return tx;
+                        // Failed, or left for a later block; not one already in a block queued above the tip.
+                        if (sender != null && !approvedMemPoolList.Any(a => ReferenceEquals(a, tx)) && !queuedMempoolTxList.Exists(q => q.Hash == tx.Hash))
+                            CountLeftOut(sender);
                     }
                     if (checkedCount >= MempoolSizeUtility.MaxCandidatesCheckedPerBlock)
                         yield break;
                     try
                     {
-                        // The room of the candidates that failed: neither taken nor kept for later, and gone from the pool.
-                        var kept = new HashSet<string>(approvedMemPoolList.Concat(leftOutForClaims).Select(x => x.Hash), StringComparer.Ordinal);
-                        var freed = batch.Where(x => !kept.Contains(x.Hash) && !collection.Exists(t => t.Hash == x.Hash)).Sum(cut.SizeOf);
-                        if (freed == 0)
-                            yield break;
-                        var taken = approvedMemPoolList.Concat(leftOutForClaims).Sum(cut.SizeOf);
-                        var refill = cut.Refill(Math.Max(taken, MempoolSizeUtility.PriorityLaneBytes - freed), MempoolSizeUtility.MaxCandidatesCheckedPerBlock - checkedCount);
+                        // What the block keeps so far: the closing passes over what was approved, and the bridge transactions held
+                        // for a claim. The room of the rest of the batch is the refill's.
+                        var kept = ClosingPasses(approvedMemPoolList).Concat(leftOutForClaims).ToList();
+                        var keptHashes = new HashSet<string>(kept.Select(x => x.Hash), StringComparer.Ordinal);
+                        foreach (var dropped in batch.Where(x => approvedMemPoolList.Any(a => ReferenceEquals(a, x)) && !keptHashes.Contains(x.Hash)))
+                            if (SenderOf(dropped) is { } droppedSender) CountLeftOut(droppedSender); // left out by the closing passes
+                        if (batch.All(x => keptHashes.Contains(x.Hash)))
+                            yield break; // the batch was kept whole: no room a refill could use
+                        var served = new HashSet<string>(kept.Where(MempoolSizeUtility.InPriorityLane).Select(x => x.FromAddress ?? ""), StringComparer.Ordinal);
+                        var refill = cut.Refill(kept.Sum(cut.SizeOf), MempoolSizeUtility.MaxCandidatesCheckedPerBlock - checkedCount, served);
                         batch = BestPaidReadsFirst(RegistrationsInArrivalOrder(refill), (Globals.LastBlock?.Height ?? 0) + 1);
                     }
                     catch (Exception ex)
