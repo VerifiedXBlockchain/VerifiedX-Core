@@ -36,6 +36,7 @@ namespace VerifiedXCore.Data
 
         private readonly long _height;
         private readonly Dictionary<string, bool> _paused = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, string?> _creations = new(StringComparer.OrdinalIgnoreCase);
 
         /// <param name="height">The height of the block the proposal is for.</param>
         public ProposalPrecheck(long height) => _height = height;
@@ -50,6 +51,10 @@ namespace VerifiedXCore.Data
                 return byTheClock;
             if (CallsAPausedToken(tx))
                 return "its token contract is paused";
+            // A creation of a contract the state already holds (another's, a burned one's, a watched vault's, one minted): the
+            // full check refuses it before any code is read (LedgerIntegrityRules.CreationRefusedByState), read once a contract and sender.
+            if (CreationRefused(tx) is { } created)
+                return created;
             // A bridge transaction whose Allocations the block's guard cannot read, or that names a lock it does not draw on, is
             // evicted by the producer's own loop before any claim (TransactionData.ProcessTxPool).
             if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.UnreadableAllocationsRefusal(tx) is { } unreadable)
@@ -61,6 +66,16 @@ namespace VerifiedXCore.Data
                 && AccountStateTrei.GetAccountBalance(tx.FromAddress) < tx.Amount + tx.Fee)
                 return "its sender's balance does not cover its amount and fee";
             return null;
+        }
+
+        private string? CreationRefused(Transaction tx)
+        {
+            if (LedgerIntegrityRules.CreatedContractUid(tx, _height) is not { } uid) return null;
+            // Keyed by what the rule reads besides the state: the contract, the kind of creation and its sender.
+            var key = $"{uid}\u001d{tx.TransactionType}\u001d{TransactionUtility.GetSCTXFunctionAndUID(tx).Item4}\u001d{tx.FromAddress}";
+            if (!_creations.TryGetValue(key, out var refusal))
+                _creations[key] = refusal = LedgerIntegrityRules.CreationRefusedByState(tx, _height);
+            return refusal;
         }
 
         private bool CallsAPausedToken(Transaction tx)

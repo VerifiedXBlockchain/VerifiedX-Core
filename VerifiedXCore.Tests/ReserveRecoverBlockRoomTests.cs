@@ -773,6 +773,170 @@ namespace VerifiedXCore.Tests
             Assert.Equal(real, MempoolEvictionUtility.GetAdmissionStats().sizeBytes);
         }
 
+        private Transaction TokenCall((PrivateKey Key, string Pub, string Address) from, string contract, string to, long timestamp, TransactionType type = TransactionType.FTKN_TX, string function = "TokenTransfer()")
+        {
+            var tx = new Transaction
+            {
+                FromAddress = from.Address, ToAddress = type == TransactionType.FTKN_TX ? to : from.Address, Amount = 0.0M, Nonce = 0, TransactionType = type, Timestamp = timestamp,
+                Data = JsonConvert.SerializeObject(new[] { new { Function = function, ContractUID = contract, FromAddress = from.Address, ToAddress = to, Amount = 1M } }),
+            };
+            tx.Fee = FeeCalcService.CalculateTXFee(tx);
+            tx.Build();
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, from.Key, from.Pub);
+            tx.TransactionRating = TransactionRating.A;
+            return tx;
+        }
+
+        /// <summary>
+        /// The general rule: candidates that name one contract and fail their full check for a reason the precheck does not know
+        /// (here, token transfers from senders holding none of the token). With room for 25 checks, after 20 of the group failed
+        /// the rest of it goes behind every other candidate, and an ordinary payment after them is still checked and taken; the
+        /// group is not dropped, only put back.
+        /// </summary>
+        [Fact]
+        public async Task AGroupWhoseCandidatesKeepFailing_GoesBehindTheOthers_AfterItsShare()
+        {
+            var prior = MempoolSizeUtility.MaxCandidatesCheckedPerBlock;
+            MempoolSizeUtility.MaxCandidatesCheckedPerBlock = 25;
+            try
+            {
+                const string token = "cd:2";
+                SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+                {
+                    SmartContractUID = token, MinterAddress = _otherAddress, OwnerAddress = _otherAddress, ContractData = "x",
+                    TokenDetails = new VerifiedXCore.Models.SmartContracts.TokenDetails { ContractOwner = _otherAddress, TokenName = "T", TokenTicker = "T" },
+                });
+                var now = TimeUtil.GetTime();
+                var group = Enumerable.Range(0, 30).Select(i => TokenCall(Funded(), token, AccountData.GetHumanAddress(NewKey().Pub), now - 3000 + i)).ToList();
+                var precheck = new ProposalPrecheck(Globals.LastBlock.Height + 1);
+                Assert.All(group, tx => Assert.Null(precheck.DeadReason(tx))); // a reason the precheck does not know
+                foreach (var tx in group) Pooled(tx);
+                var payment = OtherSend(0);
+                Assert.True(await PeerTakes(payment));
+
+                var chosen = await TransactionData.ProcessTxPool();
+
+                Assert.Contains(chosen, x => x.Hash == payment.Hash);
+                Assert.True(group.Count(InPool) > 0); // put back, not all checked
+            }
+            finally
+            {
+                MempoolSizeUtility.MaxCandidatesCheckedPerBlock = prior;
+            }
+        }
+
+        /// <summary>
+        /// Mints of a contract the state already holds, from many senders: the precheck removes them as the full check refuses
+        /// them (LedgerIntegrityRules.CreationRefusedByState), using none of the block's checks.
+        /// </summary>
+        [Fact]
+        public async Task MintsOfAContractAlreadyMinted_LeaveThePoolUnchecked()
+        {
+            var prior = MempoolSizeUtility.MaxCandidatesCheckedPerBlock;
+            MempoolSizeUtility.MaxCandidatesCheckedPerBlock = 5;
+            try
+            {
+                const string minted = "ef:3";
+                SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = minted, MinterAddress = _otherAddress, OwnerAddress = _otherAddress, ContractData = "x" });
+                var now = TimeUtil.GetTime();
+                var mints = Enumerable.Range(0, 30).Select(i => TokenCall(Funded(), minted, "x", now - 3000 + i, TransactionType.NFT_MINT, "Mint()")).ToList();
+                Assert.All(mints, tx => Assert.NotNull(new ProposalPrecheck(Globals.LastBlock.Height + 1).DeadReason(tx)));
+                foreach (var tx in mints) Pooled(tx);
+                var payment = OtherSend(0);
+                Assert.True(await PeerTakes(payment));
+
+                var chosen = await TransactionData.ProcessTxPool();
+
+                Assert.Equal(new[] { payment.Hash }, chosen.Select(x => x.Hash));
+                Assert.All(mints, tx => Assert.False(InPool(tx)));
+            }
+            finally
+            {
+                MempoolSizeUtility.MaxCandidatesCheckedPerBlock = prior;
+            }
+        }
+
+        /// <summary>
+        /// From Globals.RecoveryTokensNamedHeight a Recover() may name a token to leave its recovery address, and the closing
+        /// passes then leave out every transfer of that token to the address. Valid, they stay in the pool. With room for 25
+        /// checks, 40 of them settle as one group: after 20 are left out the rest go behind, and a payment after them is taken.
+        /// </summary>
+        [Fact]
+        public async Task TransfersOfATokenARecoverNames_DoNotUseUpTheBlocksChecks()
+        {
+            var prior = (Globals.CsReportV3RulesHeight, Globals.TokenEntryBoundHeight, Globals.RecoveryTokensNamedHeight, MempoolSizeUtility.MaxCandidatesCheckedPerBlock);
+            var next = Globals.LastBlock.Height + 1;
+            Globals.CsReportV3RulesHeight = Globals.TokenEntryBoundHeight = Globals.RecoveryTokensNamedHeight = next;
+            MempoolSizeUtility.MaxCandidatesCheckedPerBlock = 25;
+            try
+            {
+                const string token = "0123456789abcdef0123456789abcd01:1790600001";
+                SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+                {
+                    SmartContractUID = token, MinterAddress = _otherAddress, OwnerAddress = _otherAddress, ContractData = "x",
+                    TokenDetails = new VerifiedXCore.Models.SmartContracts.TokenDetails { ContractOwner = _otherAddress, TokenName = "T", TokenTicker = "T", TokenMintable = true, DecimalPlaces = 2 },
+                });
+                var now = TimeUtil.GetTime();
+                var named = new RecoveryTokens(new[] { "ffffffffffffffffffffffffffffff01:1790600002" }, new[] { token });
+                var sig = SignatureService.CreateSignature(RecoveryTokens.SignedMessage(now, _owner.RecoveryAddress, _owner.Address, named), _owner.Recovery.Key, _owner.Recovery.Pub);
+                var recover = Sign(new Transaction
+                {
+                    FromAddress = _owner.Address, ToAddress = "Reserve_Base", Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.RESERVE,
+                    Data = JsonConvert.SerializeObject(new { Function = "Recover()", RecoveryAddress = _owner.RecoveryAddress, RecoverySigScript = sig, SignatureTime = now, Tokens = new { named.Take, named.Leave } }),
+                }, _owner.Vault, now - 3200);
+                Assert.True(await PeerTakes(recover));
+                var transfers = Enumerable.Range(0, 40).Select(i =>
+                {
+                    var k = NewKey();
+                    var address = AccountData.GetHumanAddress(k.Pub);
+                    StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei
+                    {
+                        Key = address, Balance = 1M, Nonce = 0,
+                        TokenAccounts = new List<TokenAccount> { TokenAccount.CreateTokenAccount(token, "T", "T", 10M, 2, next) },
+                    });
+                    return Sign(new Transaction
+                    {
+                        FromAddress = address, ToAddress = _owner.RecoveryAddress, Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.FTKN_TX,
+                        Data = JsonConvert.SerializeObject(new { Function = "TokenTransfer()", ContractUID = token, FromAddress = address, ToAddress = _owner.RecoveryAddress, Amount = 1M }),
+                    }, k, now - 3000 + i);
+                }).ToList();
+                foreach (var tx in transfers) Assert.True(await PeerTakes(tx));
+                var payment = OtherSend(0);
+                Assert.True(await PeerTakes(payment));
+
+                var chosen = await TransactionData.ProcessTxPool();
+
+                var hashes = chosen.Select(x => x.Hash).ToHashSet();
+                Assert.Contains(recover.Hash, hashes);
+                Assert.Contains(payment.Hash, hashes);
+                Assert.DoesNotContain(transfers, t => hashes.Contains(t.Hash));
+                Assert.All(transfers, t => Assert.True(InPool(t))); // valid: they wait for a later block
+            }
+            finally
+            {
+                (Globals.CsReportV3RulesHeight, Globals.TokenEntryBoundHeight, Globals.RecoveryTokensNamedHeight, MempoolSizeUtility.MaxCandidatesCheckedPerBlock) = prior;
+            }
+        }
+
+        /// <summary>
+        /// Every sender's first comes before any sender's second, whatever their ratings: the second of a pair the block cannot
+        /// take together waits behind every ordinary payment, a small one rated lower among them.
+        /// </summary>
+        [Fact]
+        public void ASendersSecond_ComesAfterEveryOthersFirst_OfAnyRating()
+        {
+            var now = TimeUtil.GetTime();
+            var pairs = Funded();
+            var first = BadlySigned(pairs, 0, now - 100, 0);
+            var second = BadlySigned(pairs, 1, now - 99, 0);
+            var small = BadlySigned(Funded(), 0, now, 0);
+            small.TransactionRating = TransactionRating.C; // as a payment under 0.1 VFX is rated
+
+            var order = MempoolSizeUtility.SizeMempoolDown(new List<Transaction> { first, second, small }).Select(x => x.Hash).ToList();
+
+            Assert.Equal(new[] { first.Hash, small.Hash, second.Hash }, order);
+        }
+
         /// <summary>The rest of the pool is taken a sender at a time: one sender's backlog of earlier dates does not all come first.</summary>
         [Fact]
         public void TheRestOfThePool_IsTakenASenderAtATime()

@@ -105,6 +105,19 @@ namespace VerifiedXCore.Utilities
         /// </summary>
         public const int MaxLeftOutPerSenderPerBlock = 3;
 
+        /// <summary>
+        /// How many of a group's candidates (those naming one contract or token, TransactionData.ProcessTxPool) one proposal may
+        /// check and not take before the rest of the group goes behind every candidate of another group: about a hundred
+        /// groups, each its own paid contract, to use up <see cref="MaxCandidatesCheckedPerBlock"/>. Node-local.
+        /// </summary>
+        public const int MaxLeftOutPerGroupPerBlock = 20;
+
+        /// <summary>How many times one proposal refills its cut: its work does not grow with the number of small rows that wait. Node-local.</summary>
+        public const int MaxRefillsPerBlock = 16;
+
+        /// <summary>How many times one proposal reads its closing passes between refills; it ends with them once more. Node-local.</summary>
+        public const int MaxClosingRunsPerBlock = 8;
+
         /// <summary>The size a candidate counts for, as the cut measures it.</summary>
         public static long CandidateBytes(Transaction tx) => JsonConvert.SerializeObject(tx).Length;
 
@@ -152,9 +165,10 @@ namespace VerifiedXCore.Utilities
                     .ThenByDescending(x => stalledOrder.TryGetValue(x, out var o) ? o.Fresh : 0)
                     .ThenBy(x => stalledOrder.TryGetValue(x, out var o) ? o.Hash : "", StringComparer.Ordinal)
                     .ThenBy(x => x.Timestamp).ToList();
-                // The rest of the pool by rating and then by date received, taken a sender at a time within a rating: each
-                // sender's first, then each one's second, and so on, so that many senders' backlogs of the earliest dates do
-                // not all come before another sender's only transaction. Each private transaction counts as its own sender.
+                // The rest of the pool taken a sender at a time: each sender's first, then each one's second, and so on, and
+                // within a turn by rating and then by date received, so that no sender's second (one of a pair the block
+                // cannot take together, a backlog of the earliest dates) comes before another sender's first of any rating.
+                // Each private transaction counts as its own sender.
                 var turns = new Dictionary<string, int>(StringComparer.Ordinal);
                 _restOrder = rest.OrderBy(x => x.TransactionRating).ThenBy(x => x.Timestamp)
                     .Select((x, i) =>
@@ -164,7 +178,7 @@ namespace VerifiedXCore.Utilities
                         turns[key] = turn + 1;
                         return (Tx: x, Turn: turn, Index: i);
                     })
-                    .OrderBy(t => t.Tx.TransactionRating).ThenBy(t => t.Turn).ThenBy(t => t.Index)
+                    .OrderBy(t => t.Turn).ThenBy(t => t.Tx.TransactionRating).ThenBy(t => t.Index)
                     .Select(t => t.Tx).ToList();
             }
 
