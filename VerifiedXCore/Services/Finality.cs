@@ -197,6 +197,62 @@ namespace VerifiedXCore.Services
         public static bool VotedSince(string voter, long epoch, LiteDatabase? db = null) =>
             Votes(db).Exists(x => x.Voter == voter && x.TargetEpoch > epoch && x.Counted);
 
+        /// <summary>
+        /// The checkpoints a seat's voting is judged over in an outage from Globals.SeatRollCallHeight, the last ones whose votes
+        /// were due, and how many of them it must have voted for in time: two thirds. One vote now and then does not keep a
+        /// seat: finality needs two thirds of the voters at two checkpoints in a row, so voters who each miss no more than a
+        /// third cannot hold it up unless they are half of all voters.
+        /// </summary>
+        public const int RegularVoteTargets = Globals.FinalityOutageEpochs / 2;
+        public const int RegularVotesNeeded = RegularVoteTargets * 2 / 3;
+
+        /// <summary>The newest checkpoint whose votes were all due in the blocks before <paramref name="height"/>.</summary>
+        public static long NewestDueTarget(long height) => FinalityVote.EpochOf(Math.Max(0, height - 1 - Globals.FinalityVoteDelayBlocks)) - 1;
+
+        /// <summary>
+        /// How regularly seats voted over the <see cref="RegularVoteTargets"/> checkpoints up to <paramref name="newest"/>, from chain
+        /// state. A vote is in time when a block carried it before seats vote for the next checkpoint, and it helps finality only
+        /// from the newest source: one from an older source is on another link, which the others do not vote for. In an outage
+        /// every vote read here is still kept (<see cref="LiveVoteFloor"/>).
+        /// </summary>
+        public sealed class VotingLook
+        {
+            private readonly LiteDatabase? _db;
+            private readonly Dictionary<long, long> _sources = new();
+
+            public VotingLook(long newest, LiteDatabase? db = null)
+            {
+                _db = db;
+                var from = LastFinal(db)?.Epoch ?? 0;
+                var justified = Checkpoints(db).Find(x => x.Epoch >= from).Where(x => x.Justified).ToList();
+                for (var target = newest; target > newest - RegularVoteTargets; target--)
+                    _sources[target] = justified.Where(x => x.Epoch < target && x.JustifiedAtHeight <= OpensAt(target)).Select(x => x.Epoch).DefaultIfEmpty(-1).Max();
+            }
+
+            /// <summary>The checkpoints judged, newest first.</summary>
+            public IEnumerable<long> Targets => _sources.Keys.OrderByDescending(t => t);
+
+            /// <summary>The block from which seats vote for a checkpoint.</summary>
+            public static long OpensAt(long target) => FinalityVote.HeightOf(target) + Globals.FinalityVoteDelayBlocks;
+
+            /// <summary>Whether a vote for one of the checkpoints is from its newest source: the newest justified when its voting opened, or a newer one.</summary>
+            public bool FromNewestSource(long target, long source) => _sources.TryGetValue(target, out var newest) && source >= newest;
+
+            /// <summary>Whether a block carried <paramref name="voter"/>'s vote for one of the checkpoints in time, and it counted.</summary>
+            public bool CarriedInTime(string voter, long target) =>
+                Votes(_db).FindById($"{target}|{voter}") is { Counted: true } vote && string.Equals(vote.Voter, voter, StringComparison.Ordinal)
+                && vote.IncludedAtHeight <= OpensAt(target + 1) && FromNewestSource(target, vote.SourceEpoch);
+
+            /// <summary>Whether blocks carried in time <paramref name="voter"/>'s votes for at least <see cref="RegularVotesNeeded"/> of the checkpoints.</summary>
+            public bool VotesRegularly(string voter)
+            {
+                var voted = 0;
+                foreach (var target in _sources.Keys)
+                    if (CarriedInTime(voter, target) && ++voted >= RegularVotesNeeded) return true;
+                return false;
+            }
+        }
+
         /// <summary>Whether a voter's vote for a target counts: it is a voter of the link and its bond holds at the target.</summary>
         internal static bool Countable(string voter, List<string> voters, long targetHeight, LiteDatabase? db) =>
             voters.BinarySearch(voter, StringComparer.Ordinal) >= 0 && ValidatorBond.Holds(ValidatorBond.Row(voter, db), targetHeight, db);

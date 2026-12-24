@@ -82,9 +82,28 @@ namespace VerifiedXCore.Bitcoin.Models
         public long? CompletedTimestamp { get; set; }
 
         /// <summary>
+        /// When the ceremony last went on (an attempt began or a round moved), by this node's clock. Its time limits count
+        /// from this, not from <see cref="InitiatedTimestamp"/>: a ceremony that drops failing validators and runs again may
+        /// take longer than any one limit while still going on.
+        /// </summary>
+        public long? LastProgressTimestamp { get; set; }
+
+        /// <summary>When the ceremony last went on: its last progress, or its start if it has made none.</summary>
+        public long LastActiveAt() => Math.Max(InitiatedTimestamp, LastProgressTimestamp ?? 0);
+
+        /// <summary>
         /// Error message if ceremony failed
         /// </summary>
         public string? ErrorMessage { get; set; }
+
+        /// <summary>The priority fee its owner chose, in VFX, when more than the usual one (DkgPriorityFee); null for the usual one.</summary>
+        public decimal? PriorityFee { get; set; }
+
+        /// <summary>
+        /// For a ceremony that failed because validators it needs had every place taken: the priority fee that would have won it places there
+        /// (FrostDkgRun.PriorityFeeThatWins). Nothing pays it unless the owner begins again with it.
+        /// </summary>
+        public decimal? PriorityFeeThatWins { get; set; }
 
         /// <summary>
         /// Current round of DKG ceremony (1, 2, or 3)

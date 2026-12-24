@@ -16,9 +16,88 @@ namespace VerifiedXCore.Trillium
 		private Compilation _previous;
 		/// <summary>The compile work of the submissions <see cref="_previous"/> holds (counted only within a ContractReadBudget).</summary>
 		private long _compiledWork;
+		/// <summary>What that leaves out of compiling them (LedgerIntegrityRules.CodeMeasure): their nodes and names, the names they declare, and how many they are.</summary>
+		private (long Unmeasured, long Names, long Declared, int Submissions) _compiledRest;
+		/// <summary>How much the body's own built-ins work text over (CodeMeasure.TextWeight): its functions, which later submissions call, can.</summary>
+		private int _bodyTextWeight;
+		/// <summary>Whether the body declares a function by the name of the built-in getProperties: the node's getProperties(X) then runs that.</summary>
+		private bool _ownGetProperties;
 		private bool _showTree;
 		private bool _showProgram;
 		private readonly Dictionary<VariableSymbol, object> _variables = new Dictionary<VariableSymbol, object>();
+
+		/// <summary>
+		/// The table the language's send() writes (global::Trillium.ReadConstants.ReadConstants.SCReadData), as the process
+		/// started with it. It is static and is never emptied, and send() throws on a key already in it, so code that sends
+		/// kept every text it sent until the node restarted, and read differently on a node that had run it before.
+		/// </summary>
+		private static readonly Dictionary<string, string[]> ProcessSendTable = global::Trillium.ReadConstants.ReadConstants.SCReadData;
+
+		/// <summary>Held around every run of code that calls send(): the table is one field for the whole process.</summary>
+		private static readonly object SendTableLock = new object();
+
+		/// <summary>Whether a submission of this session calls send(), which a later one can reach through a function.</summary>
+		private bool _callsSend;
+
+		/// <summary>The texts this session's code sent, where they are kept for the session only (<see cref="SendsKeptForTheRead"/>).</summary>
+		private Dictionary<string, string[]>? _ownSends;
+
+		/// <summary>Whether this session's sends are kept for the session only, decided at its first run of code that sends.</summary>
+		private bool? _sendsKept;
+
+		/// <summary>
+		/// Whether what send() writes is kept for this one read and dropped with it: from Globals.ContractSendsPerReadHeight,
+		/// judged at the block being validated or applied, and outside a block (admission, a key ceremony, the API, the
+		/// wallet) at the next block's height, the one a transaction admitted now is judged at. Every read then starts with
+		/// an empty table, as on a node that has just started. Below it every read writes the process's table, as before:
+		/// a read outside a block left keys there that a later block's read on the same node meets.
+		/// </summary>
+		internal static bool SendsKeptForTheRead(long? blockHeight) =>
+			(blockHeight ?? (Globals.LastBlock?.Height ?? -1) + 1) >= Globals.ContractSendsPerReadHeight;
+
+		/// <summary>
+		/// Held around a run of code that calls send(): takes <see cref="SendTableLock"/>, points the language's table at this
+		/// session's own when its sends are kept for the read, and points it back at the process's table when the run ends.
+		/// </summary>
+		private sealed class SendTableHold : IDisposable
+		{
+			public SendTableHold(TrilliumRepl session)
+			{
+				Monitor.Enter(SendTableLock);
+				try
+				{
+					session._sendsKept ??= SendsKeptForTheRead(VerifiedXCore.Services.ContractClock.BlockHeight); // one table for the whole read
+					if (session._sendsKept == true)
+						global::Trillium.ReadConstants.ReadConstants.SCReadData = session._ownSends ??= new Dictionary<string, string[]>();
+				}
+				catch
+				{
+					Dispose(); // never left holding the lock or another session's table
+					throw;
+				}
+			}
+
+			public void Dispose()
+			{
+				global::Trillium.ReadConstants.ReadConstants.SCReadData = ProcessSendTable;
+				Monitor.Exit(SendTableLock);
+			}
+		}
+
+		private static bool CallsSend(SyntaxNode root)
+		{
+			var pending = new Stack<SyntaxNode>();
+			pending.Push(root);
+			while (pending.Count > 0)
+			{
+				var node = pending.Pop();
+				if (node is CallExpressionSyntax call && call.Identifier.Text == "send") // the language binds its built-ins by name
+					return true;
+				foreach (var child in node.GetChildren())
+					pending.Push(child);
+			}
+			return false;
+		}
         private static string MainFolder = Globals.IsTestNet != true ? "RBX" : "RBXTest";
         public TrilliumRepl()
 		{
@@ -63,7 +142,11 @@ namespace VerifiedXCore.Trillium
 		{
 			_previous = null;
 			_compiledWork = 0;
+			_compiledRest = default;
 			_variables.Clear();
+			_callsSend = false;
+			_ownSends = null;
+			_sendsKept = null;
 			ClearSubmissions();
 		}
 
@@ -175,10 +258,37 @@ namespace VerifiedXCore.Trillium
 			// Within the contract-body rules every run of the read is counted together: this run compiles every earlier
 			// submission again with its own.
 			var budget = ContractReadBudget.Active;
-			var compileWork = budget == null ? 0L : VerifiedXCore.Services.LedgerIntegrityRules.ContractCompileCost(syntaxTree.Root).Work
+			if (_previous == null) budget?.Reading(syntaxTree.Root);
+			var code = default(VerifiedXCore.Services.LedgerIntegrityRules.CodeMeasure);
+			var compileWork = budget == null ? 0L : VerifiedXCore.Services.LedgerIntegrityRules.ContractCompileCost(syntaxTree.Root, out code).Work
 				+ (_previous == null ? budget.TakeBodyCompileWork() : 0); // the body is the first submission
-			var result = compilation.Evaluate(_variables, ContractRunLimits.For(VerifiedXCore.Services.ContractClock.BlockHeight, budget, _compiledWork + compileWork));
-			budget?.AfterRun(result);
+			// Whether the run can call a built-in that works each character of a text over: itself, or through the body's functions.
+			var ownWeight = code.TextWeight;
+			if (_previous == null)
+			{
+				_bodyTextWeight = ownWeight;
+				_ownGetProperties = syntaxTree.Root.Members.OfType<FunctionDeclarationSyntax>().Any(f => f.Identifier.Text == "getProperties");
+			}
+			var textWeight = Math.Max(ownWeight, _bodyTextWeight);
+			// This run's compile goes through every node and name again, and declares every name again for each submission: 256 characters a unit.
+			var rest = (Unmeasured: _compiledRest.Unmeasured + code.Unmeasured, Names: _compiledRest.Names + code.Names, Declared: _compiledRest.Declared + code.Declared, Submissions: _compiledRest.Submissions + 1);
+			var uncompiled = rest.Unmeasured + (rest.Names + rest.Declared * rest.Submissions) / 256;
+			_callsSend |= CallsSend(syntaxTree.Root);
+			EvaluationResult result;
+			EvaluationResult Run() => compilation.Evaluate(_variables, ContractRunLimits.For(VerifiedXCore.Services.ContractClock.BlockHeight, budget, _compiledWork + compileWork, uncompiled, textWeight));
+			try
+			{
+				using (_callsSend ? new SendTableHold(this) : null)
+					result = ForTheOperator ? Run() : ContractOutput.Quietly(Run);
+			}
+			catch (Exception ex)
+			{
+				// The node's own getProperties(X) reads no more than the longest text it can name, whatever else the body has; anything else, up to its limit.
+				var most = _previous != null && ownWeight > 0 && !_ownGetProperties ? _variables.Values.Select(v => (long)((v as string)?.Length ?? 0)).DefaultIfEmpty().Max() : long.MaxValue;
+				budget?.AfterFailedRun(_compiledWork + compileWork, most, textWeight, ex);
+				throw;
+			}
+			budget?.AfterRun(result, textWeight);
 
 			if (!result.Diagnostics.Any())
 			{
@@ -194,6 +304,7 @@ namespace VerifiedXCore.Trillium
 				}
 				_previous = compilation;
 				_compiledWork += compileWork;
+				_compiledRest = rest;
 
 				//SaveSubmission(text);
 			}

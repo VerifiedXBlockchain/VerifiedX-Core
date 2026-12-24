@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
 using VerifiedXCore;
@@ -92,6 +93,141 @@ namespace VerifiedXCore.Tests
             using (ElectrumCheckScope.Enter(mode))
                 return await TransactionValidatorService.VerifyTX(tx);
         }
+
+        /// <summary>
+        /// A transfer naming an ordinary contract of the owner's (a vault's features, but code that reads the clock, so the
+        /// chain does not read it as a vault) whose code gives a long text as its deposit address: the balance is asked for
+        /// that text, and nothing of it is remembered.
+        /// </summary>
+        [Fact]
+        public async Task LocalSubmit_AContractWhoseDepositAddressIsNotAnAddress_LeavesNothingInTheBalanceLookup()
+        {
+            const string ordinary = "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1:1786715889";
+            var body = NEW29_ContractCodeTests.WithCode(VbtcTestContracts.VaultContractData(ordinary, _owner.Address, "tb1q" + new string('q', 20_000)),
+                "function Clock() : bool\n{\n   return dateProc(\"5\")\n}");
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+            {
+                SmartContractUID = ordinary, ContractData = body, MinterAddress = _owner.Address, OwnerAddress = _owner.Address,
+                SCStateTreiTokenizationTXes = new List<SmartContractStateTreiTokenizationTX>(),
+            });
+            using var electrum = new FakeElectrum(("a", true, 0M), ("b", true, 0M));
+            var tx = new Transaction
+            {
+                Timestamp = TimeUtil.GetTime(), FromAddress = _owner.Address, ToAddress = _recipient.Address, Amount = 0.0M, Fee = 0, Nonce = 0,
+                TransactionType = TransactionType.VBTC_V2_TRANSFER,
+                Data = JsonConvert.SerializeObject(new { Function = "TransferVBTCV2()", ContractUID = ordinary, FromAddress = _owner.Address, ToAddress = _recipient.Address, Amount = 0.01M }),
+            };
+            tx.Fee = VerifiedXCore.Services.FeeCalcService.CalculateTXFee(tx);
+            tx.Build();
+            tx.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, _owner.Key, _owner.Pub);
+
+            var (ok, _) = await TransactionValidatorService.VerifyTX(tx);
+
+            Assert.False(ok);
+            Assert.NotEmpty(electrum.Asked); // the text was asked for, as the deposit address
+            Assert.Equal(0, VerifiedXCore.Bitcoin.ElectrumX.DepositBalanceLookup.RememberedCount);
+        }
+
+        /// <summary>An ordinary contract of the owner's: a vault's features, but code that reads the clock, so not a vault.</summary>
+        private string OrdinaryContract(string uid, string depositAddress)
+        {
+            var body = NEW29_ContractCodeTests.WithCode(VbtcTestContracts.VaultContractData(uid, _owner.Address, depositAddress),
+                "function Clock() : bool\n{\n   return dateProc(\"5\")\n}");
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+            {
+                SmartContractUID = uid, ContractData = body, MinterAddress = _owner.Address, OwnerAddress = _owner.Address,
+                SCStateTreiTokenizationTXes = new List<SmartContractStateTreiTokenizationTX>(),
+            });
+            return body;
+        }
+
+        private Transaction OwnerTransferOn(string uid, decimal amount)
+        {
+            var tx = new Transaction
+            {
+                Timestamp = TimeUtil.GetTime(), FromAddress = _owner.Address, ToAddress = _recipient.Address, Amount = 0.0M, Fee = 0, Nonce = 0,
+                TransactionType = TransactionType.VBTC_V2_TRANSFER,
+                Data = JsonConvert.SerializeObject(new { Function = "TransferVBTCV2()", ContractUID = uid, FromAddress = _owner.Address, ToAddress = _recipient.Address, Amount = amount }),
+            };
+            tx.Fee = VerifiedXCore.Services.FeeCalcService.CalculateTXFee(tx);
+            tx.Build();
+            tx.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, _owner.Key, _owner.Pub);
+            return tx;
+        }
+
+        /// <summary>Runs <paramref name="test"/> with the plain-code and smallest-position rules in force, as on a network that has them.</summary>
+        private static async Task WithPositionRules(Func<Task> test)
+        {
+            var (priorPlain, priorPosition) = (Globals.PathAuditRulesHeight, Globals.VaultMinimumPositionHeight);
+            Globals.PathAuditRulesHeight = 1;
+            Globals.VaultMinimumPositionHeight = 1;
+            try { await test(); }
+            finally { (Globals.PathAuditRulesHeight, Globals.VaultMinimumPositionHeight) = (priorPlain, priorPosition); }
+        }
+
+        /// <summary>
+        /// The smallest-position rule holds on watched vaults only: for a debit on another contract it answers without asking
+        /// the balance, so the contract's code is not run for its deposit address there.
+        /// </summary>
+        [Fact]
+        public Task MinimumPosition_OnAContractThatIsNotAWatchedVault_RunsNoCode() => WithPositionRules(async () =>
+        {
+            const string ordinary = "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2:1786715889";
+            var body = OrdinaryContract(ordinary, "tb1q" + new string('q', 2_000));
+            Globals.ValidatorAddress = "xValidator";
+            using var electrum = new FakeElectrum(("a", true, 0M));
+            var reads = 0;
+            VerifiedXCore.Models.SmartContracts.SmartContractMain.DecompileForTests = text => { if (text == body) Interlocked.Increment(ref reads); };
+            try
+            {
+                using (ElectrumCheckScope.Enter(ElectrumCheckMode.PeerAdmission))
+                    Assert.Null(SameBlockDebitGuard.MinimumPositionRefusal(OwnerTransferOn(ordinary, 0.01M)));
+            }
+            finally { VerifiedXCore.Models.SmartContracts.SmartContractMain.DecompileForTests = null; }
+            Assert.Equal(0, reads);
+            Assert.Empty(electrum.Asked);
+            await Task.CompletedTask;
+        });
+
+        /// <summary>
+        /// Many refused debits on an ordinary contract of the sender's, offered by a peer at once to a validator: the contract's
+        /// code is read only in the places admission keeps for contract reads, never more at once.
+        /// </summary>
+        [Fact]
+        public Task PeerAdmission_ManyRefusedDebitsAtOnce_ReadTheContractOnlyInAdmissionsPlaces() => WithPositionRules(async () =>
+        {
+            const string ordinary = "d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3:1786715889";
+            var body = OrdinaryContract(ordinary, "tb1q" + new string('q', 2_000));
+            Globals.ValidatorAddress = "xValidator";
+            using var electrum = new FakeElectrum(("a", true, 0M), ("b", true, 0M));
+            var reading = 0;
+            var most = 0;
+            VerifiedXCore.Models.SmartContracts.SmartContractMain.DecompileForTests = text =>
+            {
+                if (text != body) return;
+                var now = Interlocked.Increment(ref reading);
+                int seen;
+                do { seen = most; } while (now > seen && Interlocked.CompareExchange(ref most, now, seen) != seen);
+                Thread.Sleep(50); // a read that takes a while, as a heavy body's does
+                Interlocked.Decrement(ref reading);
+            };
+            try
+            {
+                using (ElectrumCheckScope.Enter(ElectrumCheckMode.PeerAdmission))
+                    await TransactionValidatorService.VerifyTX(OwnerTransferOn(ordinary, 0.01M)); // the node learns it is no vault
+                most = 0;
+                var debits = Enumerable.Range(1, 16).Select(i => OwnerTransferOn(ordinary, 0.01M + i * 0.00000001M)).ToList();
+                var verdicts = await Task.WhenAll(debits.Select(tx => Task.Run(async () =>
+                {
+                    using (ElectrumCheckScope.Enter(ElectrumCheckMode.PeerAdmission))
+                        try { return (await TransactionValidatorService.VerifyTX(tx)).Item1; }
+                        catch (VerifiedXCore.Data.NodeStateFaultException) { return false; } // not judged now: no place or no allowance
+                })));
+                Assert.DoesNotContain(true, verdicts);
+            }
+            finally { VerifiedXCore.Models.SmartContracts.SmartContractMain.DecompileForTests = null; }
+            Assert.InRange(most, 0, VerifiedXCore.Trillium.ContractAdmissionReads.Places);
+        });
 
         [Fact]
         public async Task LocalSubmit_DepositCovers_Accepted()

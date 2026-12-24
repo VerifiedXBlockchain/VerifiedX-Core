@@ -293,7 +293,7 @@ namespace VerifiedXCore.Arbiter
                                     }
                                 }
 
-                                var scMain = SmartContractMain.GenerateSmartContractInMemory(scState.ContractData);
+                                var scMain = SmartContractMain.ReadStored(scState);
 
                                 if (scMain == null)
                                 {

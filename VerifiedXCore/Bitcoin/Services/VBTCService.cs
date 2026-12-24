@@ -204,13 +204,15 @@ namespace VerifiedXCore.Bitcoin.Services
             return height >= Globals.WithdrawalGateBlockHeightHeight ? height : height - 1;
         }
 
-        // Keyed by SmartContractUID; the stored digest guards against a (never expected) change of
+        // Keyed by SmartContractUID, and by RunLimited: whether each run was within ContractRunLimits.Contract (ReadIsRunLimited). A limit
+        // makes a fault that some built-ins catch, and the code runs on to an answer it does not give without it, so neither
+        // kind of read takes the other's answer. The stored digest guards against a (never expected) change of
         // ContractData under the same UID. Decompiling runs a Trillium REPL, so this is cached.
         // Budgeted: the answer was read within a budget (VerifiedXCore.Trillium.ContractReadScope), or without running the code.
-        // RunLimited: each run was within ContractRunLimits.Contract (all but a block below Globals.ContractRunLimitsHeight),
-        // or the code was not run. An answer is taken only by a read held to no more than it was: a read with fewer limits
-        // can finish where a stricter one stops.
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string DataDigest, bool Plain, bool Budgeted, bool RunLimited, bool IsV2)> _vbtcV2ContractCache = new();
+        // An answer read without one is not taken by a read held to one, which can stop where that finished.
+        // PastLimit: the read went past what one may count, in a block below Globals.ContractTextReadCountHeight (ContractReadUnits.PastLimit).
+        // Its answer is taken in such a block only: anywhere else that read is stopped (ContractReadBudget.Holds).
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<(string Uid, bool RunLimited), (string DataDigest, bool Plain, bool Budgeted, bool IsV2, bool PastLimit)> _vbtcV2ContractCache = new();
 
         /// <summary>
         /// Whether a read now runs each run within ContractRunLimits.Contract: everywhere but a block below
@@ -220,30 +222,13 @@ namespace VerifiedXCore.Bitcoin.Services
             !(VerifiedXCore.Services.ContractClock.BlockHeight is long judged && judged < Globals.ContractRunLimitsHeight);
 
         /// <summary>
-        /// The key a decompile failure is counted and held under. A run the run limits stopped is counted apart (it fails
-        /// only where the limits hold), so a read without the limits never takes it; any other failure fails alike with or
-        /// without them (the limits only end a run sooner).
+        /// The key a decompile failure of a read now is counted and held under: one for the reads this node makes for itself
+        /// (ContractReadScope.ReadsForItself), one for a block's with the run limits, one for a block's without them. The same code can
+        /// fail in one and not in another, whatever the fault says of it: a limit's own can be caught by the code, which then fails on
+        /// what it was left with. So a block never takes a failure that it did not have.
         /// </summary>
-        private static string FailureKey(string kind, string uid, string digest, Exception? stoppedBy = null) =>
-            kind + "|" + uid + "|" + digest + (StoppedByRunLimits(stoppedBy) ? "|run-limits" : "");
-
-        private static bool StoppedByRunLimits(Exception? ex)
-        {
-            for (var e = ex; e != null; e = e.InnerException)
-                if (e is global::Trillium.CodeAnalysis.EvaluationLimitException) return true;
-            return false;
-        }
-
-        /// <summary>Whether a settled failure is held for this read: one the run limits made only for a read with them.</summary>
-        private static bool FailureHeldFor(string key, bool runLimited, long? heightNow = null) =>
-            DecompileFailureHeld(key, heightNow) || (runLimited && DecompileFailureHeld(key + "|run-limits", heightNow));
-
-        /// <summary>The code decompiled: failures before it, of either kind this read could take, count no more.</summary>
-        private static void DecompileSucceededFor(string key, bool runLimited)
-        {
-            DecompileSucceeded(key);
-            if (runLimited) DecompileSucceeded(key + "|run-limits");
-        }
+        private static string FailureKey(string kind, string uid, string digest) =>
+            kind + "|" + uid + "|" + digest + (VerifiedXCore.Trillium.ContractReadScope.ReadsForItself ? "|own" : ReadIsRunLimited ? "" : "|no run limits");
 
         /// <summary>
         /// VX-01: consensus definition of "a vBTC V2 contract" — the contract code stored in the
@@ -273,9 +258,12 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Code that always throws is decompiled at most three times in each hold.
         /// A failure of code that was handed a chain height (<paramref name="readAt"/>) counts, and is held, for that height
         /// alone: code that fails at one height may run at another, and a failure counted at another height starts the count again.
+        /// A failure of a read within a budget (VerifiedXCore.Trillium.ContractReadScope) is not counted: a held one is for reads without,
+        /// a block's apply among them, and the same code may not fail there.
         /// </summary>
         internal static bool DecompileFailureSettled(string key, long? readAt = null)
         {
+            if (VerifiedXCore.Trillium.ContractReadScope.IsOpen) return false;
             var now = DecompileClockMs();
             return _decompileFailures.AddOrUpdate(key, _ => (1, now, readAt),
                 (_, held) => now - held.LastAtMs > DecompileFailureHoldMs || held.ReadAt != readAt ? (1, now, readAt) : (held.Count + 1, now, readAt)).Count >= 3;
@@ -293,9 +281,9 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static void DecompileSucceeded(string key) => _decompileFailures.TryRemove(key, out _);
 
         /// <summary>
-        /// A decompile that failed for a reason of this node, not of the code: its disk. Every run resets the interpreter,
-        /// which creates and deletes its submissions folder, and two decompiles at once race on it (access denied, wrapped
-        /// by the meta-command's reflection call). Passed on rather than answered "not a vault", which left a vault created
+        /// A decompile that failed for a reason of this node, not of the code: its disk. (A runner that is reset creates and
+        /// deletes its submissions folder, and two at once race on it: access denied, wrapped by the meta-command's reflection
+        /// call. A read makes a new one instead.) Passed on rather than answered "not a vault", which left a vault created
         /// in a block unwatched on this node alone, silently: in a block's apply the step fails and the block is flagged
         /// (StateData.NoteApplyStepFailed); in validation the block is not taken now and is asked again. Code that fails on
         /// every node (bad encoding, an interpreter error, running out of memory) is still answered "not a vault": flagging
@@ -346,7 +334,7 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 using var scope = VerifiedXCore.Trillium.ContractReadScope.IsOpen ? null : VerifiedXCore.Trillium.ContractReadScope.Begin(RuleHeight);
                 if (!IsVbtcV2Contract(new SmartContractStateTrei { SmartContractUID = scUID, ContractData = contractData })) return null;
-                var vault = SmartContractMain.GenerateSmartContractInMemory(contractData);
+                var vault = SmartContractMain.ReadStored(scUID, contractData);
                 return vault != null && string.Equals(vault.SmartContractUID, scUID, StringComparison.Ordinal)
                     && vault.Features?.Exists(f => f != null && f.FeatureName == FeatureName.TokenizationV2) == true ? vault : null;
             }
@@ -391,7 +379,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>Tests only: runs between the backfill's look at an existing record and its write to it.</summary>
         internal static Action<string>? BeforeRecordWriteForTests;
 
-        private static TokenizationV2Feature? VaultFeature(SmartContractMain vault)
+        internal static TokenizationV2Feature? VaultFeature(SmartContractMain vault)
         {
             var feature = vault.Features?.FirstOrDefault(f => f != null && f.FeatureName == FeatureName.TokenizationV2)?.FeatureFeatures;
             return feature as TokenizationV2Feature
@@ -433,7 +421,7 @@ namespace VerifiedXCore.Bitcoin.Services
             // Not when the answer came of a read of the text that failed (LedgerIntegrityRules.CannotBeRead): that says nothing of
             // what the code is, and may come of a fault of this node.
             LedgerIntegrityRules.NotTimelessBecause(contractData) != LedgerIntegrityRules.CannotBeRead
-            && _vbtcV2ContractCache.TryGetValue(scUID, out var kept) && !kept.IsV2 && kept.Plain == RuleHeight >= Globals.PathAuditRulesHeight
+            && _vbtcV2ContractCache.TryGetValue((scUID, ReadIsRunLimited), out var kept) && !kept.IsV2 && kept.Plain == RuleHeight >= Globals.PathAuditRulesHeight
             && kept.DataDigest == Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(contractData)));
 
         /// <summary>The same check from a contract's header (it reads only the UID and the code).</summary>
@@ -442,10 +430,26 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>The same check from a contract's header (it reads only the UID and the code).</summary>
         public static bool IsVbtcV1ContractHeader(SmartContractHeader? header) => header != null && IsVbtcV1Contract(header.CodeOnly());
 
+        /// <summary>
+        /// From <see cref="Globals.ContractTextReadCountHeight"/> a vault the chain watches is known without its code being read: it was
+        /// read as one when its creation was applied, with the TokenizationV2 feature and no other, and neither its code nor the contract
+        /// goes away (LedgerIntegrityRules.VaultCodeUnchanged, VaultNotBurned). Outside a block it is known so at every height: what a
+        /// transaction or this node asks of it does not wait on a read that its code may be too much for.
+        /// </summary>
+        internal static bool IsKnownVault(string? scUID, long height) =>
+            (height >= Globals.ContractTextReadCountHeight || !VerifiedXCore.Trillium.ContractReadScope.InBlock) && Attestation.BtcAttestBalance.IsAttestedVault(scUID);
+
+        /// <summary>
+        /// Code whose V2 check was stopped, by digest, in a read this node made for itself (ContractReadScope.ReadsForItself): no vault to
+        /// this node, and not read for that again, however many lists it is in. Never taken by a judgement or an apply.
+        /// </summary>
+        private static readonly VerifiedXCore.Utilities.TwoGenerationCache<string, bool> _overReadLimits = new(4_096, StringComparer.Ordinal);
+
         public static bool IsVbtcV2Contract(SmartContractStateTrei? scState)
         {
             if (scState == null || string.IsNullOrEmpty(scState.SmartContractUID) || string.IsNullOrEmpty(scState.ContractData))
                 return false;
+            if (IsKnownVault(scState.SmartContractUID, RuleHeight)) return true;
 
             var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(scState.ContractData)));
             var plain = RuleHeight >= Globals.PathAuditRulesHeight;
@@ -454,8 +458,8 @@ namespace VerifiedXCore.Bitcoin.Services
             var budgeted = VerifiedXCore.Trillium.ContractReadScope.IsOpen;
             var runLimited = ReadIsRunLimited;
             var failureKey = FailureKey("v2", scState.SmartContractUID, digest);
-            if (_vbtcV2ContractCache.TryGetValue(scState.SmartContractUID, out var cached) && cached.DataDigest == digest && cached.Plain == plain
-                && (cached.Budgeted || !budgeted) && (cached.RunLimited || !runLimited))
+            if (_vbtcV2ContractCache.TryGetValue((scState.SmartContractUID, runLimited), out var cached) && cached.DataDigest == digest && cached.Plain == plain
+                && (cached.Budgeted || !budgeted) && !(cached.PastLimit && VerifiedXCore.Trillium.ContractReadBudget.Holds))
                 return cached.IsV2;
             // From Globals.StoredReadOncePerBlockHeight a body is read once in a block for this check too, whichever contract
             // names it: a later check there takes the first answer (a failure's too, which is not cached), and runs nothing.
@@ -466,38 +470,51 @@ namespace VerifiedXCore.Bitcoin.Services
             // At admission a failure is this judgement's answer to its end, so no later rule reads the code again.
             if (VerifiedXCore.Trillium.ContractReadWork.CheckFailed(checkKey))
                 return false;
+            var forItself = VerifiedXCore.Trillium.ContractReadScope.ReadsForItself;
+            if (forItself && _overReadLimits.TryGet(checkKey, out _))
+                return false;
 
             bool isV2;
             SmartContractMain? scMain;
+            VerifiedXCore.Trillium.ContractReadUnits units;
+            var heightBefore = VerifiedXCore.Services.ContractClock.HeightNow();
+            var mark = VerifiedXCore.Services.ContractClock.HeightMark;
             try
             {
                 // Under the rule the text is judged first, and code that is not timeless is not run at all: what it
                 // answers once it may not answer again (a per-process table, the clock), and the answer is cached.
-                if (plain && !VerifiedXCore.Services.LedgerIntegrityRules.ContractCodeIsTimeless(scState.ContractData))
+                if (plain && !VerifiedXCore.Services.LedgerIntegrityRules.ContractCodeIsTimeless(scState.ContractData, out var fault))
                 {
-                    _vbtcV2ContractCache[scState.SmartContractUID] = (digest, plain, true, true, false);
+                    if (fault == null) _vbtcV2ContractCache[(scState.SmartContractUID, runLimited)] = (digest, plain, true, false, false);
                     return false;
                 }
-                if (!budgeted && FailureHeldFor(failureKey, runLimited))
+                if (!budgeted && DecompileFailureHeld(failureKey))
                     return false; // a settled failure, until its hold lapses
-                scMain = SmartContractMain.GenerateSmartContractInMemory(scState.ContractData);
+                scMain = SmartContractMain.GenerateSmartContractInMemory(scState.ContractData, out units);
                 isV2 = scMain?.Features?.Any(f => f != null && f.FeatureName == FeatureName.TokenizationV2) == true;
                 if (isV2 && plain)
-                    isV2 = VerifiedXCore.Services.LedgerIntegrityRules.VaultCodeIsPlain(scMain, scState.ContractData);
+                    isV2 = VerifiedXCore.Services.LedgerIntegrityRules.VaultCodeIsPlain(scMain);
+            }
+            catch (VerifiedXCore.Trillium.ContractReadLimitException) when (forItself)
+            {
+                _overReadLimits.Set(checkKey, true);
+                return false;
             }
             catch (Exception ex) when (!DecompileFaultIsNodeLocal(ex) && ex is not VerifiedXCore.Trillium.ContractReadLimitException)
             {
                 ErrorLogUtility.LogError($"IsVbtcV2Contract: contract {scState.SmartContractUID} could not be decompiled: {ex.Message}",
                     "VBTCService.IsVbtcV2Contract()");
-                DecompileFailureSettled(FailureKey("v2", scState.SmartContractUID, digest, ex));
+                DecompileFailureSettled(failureKey);
                 if (onceKey != null) VerifiedXCore.Trillium.ContractReadWork.NoteFirstRead(onceKey, 0, false);
                 VerifiedXCore.Trillium.ContractReadWork.NoteCheckFailed(checkKey);
                 return false; // not cached: asked again next time, or once a settled failure's hold lapses
             }
 
-            DecompileSucceededFor(failureKey, runLimited);
-            _vbtcV2ContractCache[scState.SmartContractUID] = (digest, plain, budgeted, runLimited, isV2);
+            DecompileSucceeded(failureKey);
+            _vbtcV2ContractCache[(scState.SmartContractUID, runLimited)] = (digest, plain, budgeted, isV2, units.PastLimit);
             if (isV2 && plain) KeepVaultFacts(digest, budgeted, runLimited, scMain);
+            // The same read answers the V1 check, which counts it where it takes the answer: the code is not run again for that.
+            if (plain && budgeted) KeepV1Answer(scState.SmartContractUID, digest, mark, heightBefore, budgeted, runLimited, DeclaresVbtcV1(scMain), units);
             if (onceKey != null) VerifiedXCore.Trillium.ContractReadWork.NoteFirstRead(onceKey, 0, isV2);
             return isV2;
         }
@@ -508,51 +525,55 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>Whether <see cref="IsVbtcV2Contract"/> has an answer for the contract that it can give on this flow without running its code.</summary>
         internal static bool VaultAnswerKept(SmartContractHeader header)
         {
+            if (IsKnownVault(header.SmartContractUID, RuleHeight)) return true;
             var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(header.ContractData)));
             var plain = RuleHeight >= Globals.PathAuditRulesHeight;
-            return (_vbtcV2ContractCache.TryGetValue(header.SmartContractUID, out var kept) && kept.Plain == plain && kept.DataDigest == digest
-                    && (kept.Budgeted || !VerifiedXCore.Trillium.ContractReadScope.IsOpen) && (kept.RunLimited || !ReadIsRunLimited))
+            return (_vbtcV2ContractCache.TryGetValue((header.SmartContractUID, ReadIsRunLimited), out var kept) && kept.Plain == plain && kept.DataDigest == digest
+                    && (kept.Budgeted || !VerifiedXCore.Trillium.ContractReadScope.IsOpen)
+                    && !(kept.PastLimit && VerifiedXCore.Trillium.ContractReadBudget.Holds))
                 || VerifiedXCore.Trillium.ContractReadWork.CheckFailed(V2CheckKey(plain, digest));
         }
 
         /// <summary>What a vault's code says of the vault, from the read that found it to be one.</summary>
-        private sealed record VaultFacts(bool Budgeted, bool RunLimited, bool IsS3C, string? DepositAddress, string[]? Holders);
+        private sealed record VaultFacts(bool Budgeted, bool IsS3C, string? DepositAddress, string[]? Holders);
 
         /// <summary>
-        /// The facts of vaults read before, by the digest of their code: a vault's code is plain (LedgerIntegrityRules.VaultCodeIsPlain),
+        /// The facts of vaults read before, by the digest of their code and whether its runs had limits, as for the V2 cache: a vault's code is plain (LedgerIntegrityRules.VaultCodeIsPlain),
         /// so it says the same every time, and one lock, vote or transfer after another does not run it again to be told.
         /// </summary>
-        private static readonly VerifiedXCore.Utilities.TwoGenerationCache<string, VaultFacts> _vaultFacts = new(1_024, StringComparer.Ordinal);
+        private static readonly VerifiedXCore.Utilities.TwoGenerationCache<(string Digest, bool RunLimited), VaultFacts> _vaultFacts = new(1_024);
 
         private static VaultFacts? KeepVaultFacts(string digest, bool budgeted, bool runLimited, SmartContractMain? scMain)
         {
             if (scMain?.Features?.FirstOrDefault(f => f != null && f.FeatureName == FeatureName.TokenizationV2)?.FeatureFeatures is not TokenizationV2Feature feature)
                 return null;
-            var facts = new VaultFacts(budgeted, runLimited, feature.IsS3C, feature.DepositAddress, feature.ValidatorAddressesSnapshot?.ToArray());
-            _vaultFacts.Set(digest, facts);
+            var facts = new VaultFacts(budgeted, feature.IsS3C, feature.DepositAddress, feature.ValidatorAddressesSnapshot?.ToArray());
+            _vaultFacts.Set((digest, runLimited), facts);
             return facts;
         }
 
         /// <summary>
         /// What the code of a vault with plain code says of it, its code run only when that is not kept (taken by the V2 cache's
-        /// own terms); null for any other contract, whose code a caller reads for itself as before.
+        /// own terms, or for a vault the chain watches however it was read, SmartContractMain.ReadStored); null for any other contract, whose code a
+        /// caller reads for itself as before.
         /// </summary>
         private static VaultFacts? VaultFactsOf(SmartContractStateTrei scState)
         {
             if (RuleHeight < Globals.PathAuditRulesHeight || !IsVbtcV2Contract(scState)) return null;
             var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(scState.ContractData)));
+            var known = IsKnownVault(scState.SmartContractUID, RuleHeight);
             var (budgeted, runLimited) = (VerifiedXCore.Trillium.ContractReadScope.IsOpen, ReadIsRunLimited);
-            if (_vaultFacts.TryGet(digest, out var kept) && (kept.Budgeted || !budgeted) && (kept.RunLimited || !runLimited)) return kept;
-            return KeepVaultFacts(digest, budgeted, runLimited, SmartContractMain.GenerateSmartContractInMemory(scState.ContractData));
+            if (_vaultFacts.TryGet((digest, runLimited), out var kept) && (known || kept.Budgeted || !budgeted)) return kept;
+            return KeepVaultFacts(digest, budgeted && !known, runLimited, SmartContractMain.ReadStored(scState));
         }
 
         // ReadAt: the chain height the code was handed when it answered (an evolving contract), or null when it was handed
         // none. An answer read at one height is not the answer at another: a block is judged at the block before it, a
         // transaction outside a block at this node's tip.
-        // Budgeted, RunLimited: as for the V2 cache.
+        // The key, Budgeted, Units.PastLimit: as for the V2 cache.
         // Units: what the read spent, counted again when the answer is taken from here (LedgerIntegrityRules.CountStoredRead,
         // from Globals.StoredBodyReadCountHeight), so a node that kept the answer sums a block as one that reads it.
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string DataDigest, long? ReadAt, bool Budgeted, bool RunLimited, bool IsV1, VerifiedXCore.Trillium.ContractReadUnits Units)> _vbtcV1ContractCache = new();
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<(string Uid, bool RunLimited), (string DataDigest, long? ReadAt, bool Budgeted, bool IsV1, VerifiedXCore.Trillium.ContractReadUnits Units)> _vbtcV1ContractCache = new();
 
         /// <summary>
         /// NEW-28: a legacy V1 vBTC (arbiter tokenization) contract - the code stored in the state trei declares the
@@ -581,9 +602,9 @@ namespace VerifiedXCore.Bitcoin.Services
             if (onceKey != null && VerifiedXCore.Services.LedgerIntegrityRules.StoredReadOnce()
                 && VerifiedXCore.Trillium.ContractReadWork.TryAnswered(onceKey, out var answered) && answered is bool knownV1)
                 return knownV1;
-            if (_vbtcV1ContractCache.TryGetValue(scState.SmartContractUID, out var cached) && cached.DataDigest == digest
+            if (_vbtcV1ContractCache.TryGetValue((scState.SmartContractUID, runLimited), out var cached) && cached.DataDigest == digest
                 && (cached.ReadAt == null || cached.ReadAt == VerifiedXCore.Services.ContractClock.HeightNow())
-                && (cached.Budgeted || !budgeted) && (cached.RunLimited || !runLimited))
+                && (cached.Budgeted || !budgeted) && !(cached.Units.PastLimit && VerifiedXCore.Trillium.ContractReadBudget.Holds))
             {
                 VerifiedXCore.Services.LedgerIntegrityRules.CountStoredRead(cached.Units, onceKey, cached.IsV1);
                 return cached.IsV1;
@@ -592,31 +613,38 @@ namespace VerifiedXCore.Bitcoin.Services
             var heightBefore = VerifiedXCore.Services.ContractClock.HeightNow();
             // A settled failure is held for the height the code failed at (or every height, when it was handed none): the
             // answer at another height is the code's own there.
-            if (!budgeted && FailureHeldFor(failureKey, runLimited, heightBefore))
+            if (!budgeted && DecompileFailureHeld(failureKey, heightBefore))
                 return false; // a settled failure, until its hold lapses
             var mark = VerifiedXCore.Services.ContractClock.HeightMark;
             bool isV1;
             VerifiedXCore.Trillium.ContractReadUnits units = default;
             // The stored body this reads counts toward the block's read work (from Globals.StoredBodyReadCountHeight), as the
             // rewrite rules' and a sale completion's reads do: each read had a budget, but nothing bounded a block of them.
+            var forItself = VerifiedXCore.Trillium.ContractReadScope.ReadsForItself;
             try { isV1 = DeclaresVbtcV1(SmartContractMain.GenerateSmartContractInMemory(scState.ContractData, out units)); }
+            catch (VerifiedXCore.Trillium.ContractReadLimitException) when (forItself) { return false; } // as for V2
             catch (Exception ex) when (!DecompileFaultIsNodeLocal(ex) && ex is not VerifiedXCore.Trillium.ContractReadLimitException) // a fault of this node's disk is passed on, as for V2
             {
                 // Counted only when it was read at one height, as an answer is kept (below).
                 var failedAt = VerifiedXCore.Services.ContractClock.HeightHandedSince(mark);
                 if (failedAt == null || (failedAt == heightBefore && VerifiedXCore.Services.ContractClock.HeightNow() == heightBefore))
-                    DecompileFailureSettled(FailureKey("v1", scState.SmartContractUID, digest, ex), failedAt);
+                    DecompileFailureSettled(failureKey, failedAt);
                 VerifiedXCore.Services.LedgerIntegrityRules.CountStoredRead(units, onceKey, false); // the work a failed read spent counts too
                 return false; // not cached: asked again next time, or once a settled failure's hold lapses
             }
-            DecompileSucceededFor(failureKey, runLimited);
+            DecompileSucceeded(failureKey);
             VerifiedXCore.Services.LedgerIntegrityRules.CountStoredRead(units, onceKey, isV1);
 
-            // Kept only when it was read at one height: outside a block the tip can move while the code runs.
+            KeepV1Answer(scState.SmartContractUID, digest, mark, heightBefore, budgeted, runLimited, isV1, units);
+            return isV1;
+        }
+
+        /// <summary>Keeps what a read begun at <paramref name="mark"/> and <paramref name="heightBefore"/> says of the V1 check, when it was read at one height: outside a block the tip can move while the code runs.</summary>
+        private static void KeepV1Answer(string scUID, string digest, long mark, long heightBefore, bool budgeted, bool runLimited, bool isV1, VerifiedXCore.Trillium.ContractReadUnits units)
+        {
             var readAt = VerifiedXCore.Services.ContractClock.HeightHandedSince(mark);
             if (readAt == null || (readAt == heightBefore && VerifiedXCore.Services.ContractClock.HeightNow() == heightBefore))
-                _vbtcV1ContractCache[scState.SmartContractUID] = (digest, readAt, budgeted, runLimited, isV1, units);
-            return isV1;
+                _vbtcV1ContractCache[(scUID, runLimited)] = (digest, readAt, budgeted, isV1, units);
         }
 
         /// <summary>NEW-28: the decompiled contract carries the V1 Tokenization feature and no TokenizationV2 feature.</summary>
@@ -722,7 +750,7 @@ namespace VerifiedXCore.Bitcoin.Services
             try
             {
                 if (VaultFactsOf(scState) is { } facts) return facts.DepositAddress;
-                var scMainDecompile = SmartContractMain.GenerateSmartContractInMemory(scState.ContractData);
+                var scMainDecompile = SmartContractMain.ReadStored(scState);
                 if (scMainDecompile?.Features != null)
                 {
                     var tknzFeature = scMainDecompile.Features
@@ -1505,8 +1533,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (string.IsNullOrEmpty(scUid) || candidates.Any(c => c.ScUid == scUid))
                         continue;
 
-                    // A vault frozen at the enforcement height can send nothing: with it in the plan the whole transfer would be refused.
-                    if (Attestation.BtcLegacyFreeze.Active(NextBlockHeight) && Attestation.BtcLegacyFreeze.IsLegacyVault(scUid))
+                    // A frozen vault can send nothing: with it in the plan the whole transfer would be refused.
+                    if (Attestation.BtcLegacyFreeze.IsFrozen(scUid, NextBlockHeight))
                         continue;
 
                     var balResult = await TryGetAvailableTransparentVbtcBalance(scUid, fromAddress);
@@ -1607,6 +1635,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 var balResult = await TryGetAvailableTransparentVbtcBalance(input.SCUID, fromAddress);
                 if (!balResult.success)
                     return (false, balResult.error ?? $"Balance lookup failed for contract {input.SCUID}.");
+
+                if (Attestation.BtcLegacyFreeze.IsFrozen(input.SCUID, NextBlockHeight))
+                    return (false, $"No vBTC can be transferred from {input.SCUID}: the vault is frozen.");
 
                 var available = balResult.availableBalance - VBTCWithdrawalRequest.GetIncompleteWithdrawalAmount(fromAddress, input.SCUID);
                 if (pendingByContract.TryGetValue(input.SCUID, out var pendingOut))
@@ -2127,8 +2158,8 @@ namespace VerifiedXCore.Bitcoin.Services
                             continue;
                     }
 
-                    // A vault frozen at the enforcement height can pay nothing: with it in the plan the whole request would be refused.
-                    if (Attestation.BtcLegacyFreeze.Active(NextBlockHeight) && Attestation.BtcLegacyFreeze.IsLegacyVault(scUid))
+                    // A frozen vault can pay nothing: with it in the plan the whole request would be refused.
+                    if (Attestation.BtcLegacyFreeze.IsFrozen(scUid, NextBlockHeight))
                         continue;
 
                     var balResult = await TryGetAvailableTransparentVbtcBalance(scUid, requestorAddress);
@@ -2237,6 +2268,9 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 if (balResult.availableBalance < input.Amount)
                     return (false, $"Insufficient vBTC balance for withdrawal input {input.SCUID}. Available: {balResult.availableBalance}, Requested: {input.Amount}");
+
+                if (Attestation.BtcLegacyFreeze.IsFrozen(input.SCUID, NextBlockHeight))
+                    return (false, $"No vBTC can be withdrawn from {input.SCUID}: the vault is frozen.");
             }
 
             return (true, string.Empty);
@@ -2477,7 +2511,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     {
                         try
                         {
-                            var scMainDecompile = SmartContractMain.GenerateSmartContractInMemory(scStateTreiRec.ContractData);
+                            var scMainDecompile = SmartContractMain.ReadStored(scStateTreiRec);
                             if (scMainDecompile?.Features != null)
                             {
                                 var tknzFeature = scMainDecompile.Features
@@ -2916,7 +2950,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 var scState = SmartContractStateTrei.GetSmartContractState(scUID);
                 if (scState == null || string.IsNullOrEmpty(scState.ContractData))
                     return (live, reclaimable);
-                var feature = SmartContractMain.GenerateSmartContractInMemory(scState.ContractData)?.Features?
+                var feature = SmartContractMain.ReadStored(scState)?.Features?
                     .Where(x => x.FeatureName == FeatureName.TokenizationV2).Select(x => x.FeatureFeatures).FirstOrDefault() as TokenizationV2Feature;
                 var snapshot = new HashSet<string>(feature?.ValidatorAddressesSnapshot ?? new List<string>());
                 var validators = (VBTCValidatorRegistry.GetActiveValidators() ?? new List<VBTCValidator>())
@@ -3620,7 +3654,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (scState != null && !string.IsNullOrEmpty(scState.ContractData))
                 {
                     if (VaultFactsOf(scState) is { } facts) return facts.IsS3C;
-                    var scMain = SmartContractMain.GenerateSmartContractInMemory(scState.ContractData);
+                    var scMain = SmartContractMain.ReadStored(scState);
                     var tknz = scMain?.Features?
                         .Where(x => x.FeatureName == FeatureName.TokenizationV2)
                         .Select(x => x.FeatureFeatures)
@@ -3659,7 +3693,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     }
                     else
                     {
-                        var scMain = SmartContractMain.GenerateSmartContractInMemory(scState.ContractData);
+                        var scMain = SmartContractMain.ReadStored(scState);
                         var tknz = scMain?.Features?
                             .Where(x => x.FeatureName == FeatureName.TokenizationV2)
                             .Select(x => x.FeatureFeatures)
@@ -4456,7 +4490,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         }
                         var scMain = SmartContractMain.SmartContractData.GetSmartContract(scState.SmartContractUID);
                         if (scMain?.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) != true)
-                            scMain = SmartContractMain.GenerateSmartContractInMemory(scState.ContractData);
+                            scMain = SmartContractMain.ReadStored(scState);
 
                         if (scMain == null)
                         {
