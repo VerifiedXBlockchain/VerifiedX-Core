@@ -267,6 +267,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var newest = row.Pins.LastOrDefault(p => !p.Dead);
             switch (row.State)
             {
+                case VaultWithdrawalState.Waiting when !row.IsBridgeExit && row.CancelRequestedAtVfxHeight != null:
+                    return $"{what} was cancelled by its requester while its block's budget held it back. It is closed at its vault's turn among the held withdrawals, a block or a few later: paid by the payment if Bitcoin already shows one for it, and then not refunded; otherwise its vBTC is returned in full. Nothing more is fixed for it.";
                 case VaultWithdrawalState.Waiting:
                     return $"{what} is waiting for its Bitcoin transaction to be fixed ({row.WaitingReason ?? "the vault's coins"}). That happens by itself as soon as the vault's coins allow. "
                         + (row.IsBridgeExit

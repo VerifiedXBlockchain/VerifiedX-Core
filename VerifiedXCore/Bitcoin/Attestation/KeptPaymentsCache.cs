@@ -279,6 +279,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     var grown = Str(row.ClaimedByRef) - Str(payment.ClaimedByRef); // the claim's reference is counted as kept
                     (payment.ClaimedByRef, payment.Dropped, payment.LastModifiedHeight) = (row.ClaimedByRef, row.Dropped, row.LastModifiedHeight);
                     (kept.Bytes, _bytes) = (kept.Bytes + grown, _bytes + grown);
+                    // Held to the limit as any entry is: the least recently used others first, then this one if it alone is too large.
+                    while (_bytes > Limit && _uses.First is { } least && least.Value != key) Remove(least.Value);
+                    if (_bytes > Limit) Remove(key);
                 }
                 if (read != null) (read.Views[readAt].ClaimedByRef, read.Views[readAt].Dropped, read.Views[readAt].LastModifiedHeight) = (row.ClaimedByRef, row.Dropped, row.LastModifiedHeight);
             }

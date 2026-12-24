@@ -208,7 +208,7 @@ namespace VerifiedXCore.Tests
                     view = Newtonsoft.Json.Linq.JObject.FromObject(BtcVaultView.Withdrawal(shape.Vault, heldOne.Hash)!);
                     Assert.False((bool)view["CanCancel"]!);
                     Assert.True((bool)view["CancelTaken"]!);
-                    Assert.Contains("Its requester has cancelled it", view.ToString());
+                    Assert.Contains("was cancelled by its requester", view.ToString());
                     // A row no longer waiting keeps no held height.
                     Assert.All(shape.Requests.Select(r => Row(r, shape.Vault)).Where(r => r.State != VaultWithdrawalState.Waiting), r => Assert.Null(r.HeldSinceVfxHeight));
                 }

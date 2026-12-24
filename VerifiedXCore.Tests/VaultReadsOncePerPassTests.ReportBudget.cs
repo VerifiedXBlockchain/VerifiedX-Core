@@ -976,7 +976,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task KeptPaymentsKeptInMemory_AreReadAgainAfterARollbackAWipeOrARestore()
+        public async Task KeptPaymentsKeptInMemory_AreReadAgainAfterARollbackOrAWipe()
         {
             await Start();
             var vault = await CreateVault(Tip + 1, keyHolders: Signers);
@@ -988,10 +988,16 @@ namespace VerifiedXCore.Tests
             var reads = KeptPaymentsCache.StoreReadsForTests;
             Assert.Single(KeptPaymentsCache.SeenSince(vault.Uid, from, Tip + 1, null));
             Assert.Equal(reads, KeptPaymentsCache.StoreReadsForTests); // from memory
-            // A rollback or a restore puts other rows in place under it, and says so (DbContext.Rollback, the snapshot restore).
-            BtcAttestStore.Db.GetCollection<VaultPaymentRow>(BtcAttestStore.Payments).DeleteAll();
-            BtcAttestStore.NoteScriptsWritten();
-            Assert.Empty(KeptPaymentsCache.SeenSince(vault.Uid, from, Tip + 1, null));
+            static string? ClaimOf(List<VaultPaymentRow> rows) => rows.Single().ClaimedByRef;
+            // A claim written in a block's writes that are then taken back (DbContext.Rollback): the claim is gone from what is kept too.
+            BtcAttestStore.Db.BeginTrans();
+            var claimed = BtcAttestStore.PaymentsOf(vault.Uid).Single();
+            claimed.ClaimedByRef = "taken-back";
+            BtcAttestStore.SavePayment(claimed);
+            Assert.Equal("taken-back", ClaimOf(KeptPaymentsCache.SeenSince(vault.Uid, from, Tip + 1, null)));
+            VerifiedXCore.Data.DbContext.Rollback("test", "a block's writes taken back");
+            Assert.Null(ClaimOf(KeptPaymentsCache.SeenSince(vault.Uid, from, Tip + 1, null)));
+            Assert.Null(BtcAttestStore.PaymentsOf(vault.Uid).Single().ClaimedByRef);
             // And a wipe.
             await MineAndReport(Pay(vault.Script, 200_000));
             await MineAndReport(BtcAttestStore.FreeCoinsOf(vault.Uid).Select(c => PaysTheAddress(c, vault.Script, 10_000)).ToArray());
