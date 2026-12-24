@@ -440,7 +440,6 @@ namespace VerifiedXCore.Tests
             using var here = new CeremoniesHere(server);
             here.Add(1, keysHere: false);
             var (owner, turns) = (here.Owners[0], await EveryTurn());
-            const int feeTooOldToWait = Globals.MaxTxAgeSeconds - FrostMPCService.StartsLeftToRunSeconds - FrostMPCService.WaitForPlacesSeconds;
             try
             {
                 (await EveryTurn(isS3C: true)).ForEach(t => t.Dispose());
@@ -454,22 +453,36 @@ namespace VerifiedXCore.Tests
                 var ended = await EndOf(id);
                 Assert.Equal("Failed", (string?)ended["Status"]);
                 Assert.Contains("this one's turn did not come while its owner's signatures were good. Prepare and sign it again.", (string?)ended["ErrorMessage"]);
-
-                // So are the signatures of its fee, for as long as a transaction may wait to be mined. It is sent last, after the ceremony's own waits.
-                here.Add(1, keysHere: false);
-                begun = await CreateFromAWebWallet(here.Owners[1], feeSignedAgo: feeTooOldToWait);
-                Assert.True((bool)begun["Success"]!, begun.ToString());
-                Assert.Contains("this one's turn did not come while its owner's signatures were good.", (string?)(await EndOf((string)begun["CeremonyId"]!))["ErrorMessage"]);
                 Assert.Equal(0, here.Ran);
             }
             finally { turns.ForEach(t => t.Dispose()); }
+        }
 
-            // It is only waited with no longer: where a turn is free, the creation runs.
+        /// <summary>
+        /// The fee that a web wallet's owner signed beforehand is seldom needed. A creation waits its turn though it lapses meanwhile, and
+        /// completes without it.
+        /// </summary>
+        [Theory]
+        [InlineData(-60)]
+        [InlineData(60)]
+        public async Task ACreationWhoseSignedFeeLapses_StillGetsItsTurn(int lapsedFor)
+        {
+            using var reachable = new FrostDkgCreationRoomTests.Reachable();
+            using var server = await ParticipantServer();
+            using var checks = new CountedChecks();
+            using var here = new CeremoniesHere(server) { FirstRoundsTake = TimeSpan.Zero };
             here.Add(1, keysHere: false);
-            var runs = await CreateFromAWebWallet(here.Owners[2], feeSignedAgo: feeTooOldToWait);
-            Assert.True((bool)runs["Success"]!, runs.ToString());
-            await EndOf((string)runs["CeremonyId"]!);
-            Assert.NotEqual(0, here.Ran);
+            var turns = await EveryTurn();
+            try
+            {
+                var id = (string?)(await CreateFromAWebWallet(here.Owners[0], feeSignedAgo: Globals.MaxTxAgeSeconds + lapsedFor))["CeremonyId"];
+                for (var until = DateTime.UtcNow.AddSeconds(20); VBTCController.HeldCeremony(id!)?.WaitsItsTurn != true && DateTime.UtcNow < until;) await Task.Delay(10);
+                Assert.True(VBTCController.HeldCeremony(id!)?.WaitsItsTurn, VBTCController.HeldCeremony(id!)?.ErrorMessage);
+                turns[0].Dispose();
+                var ended = await EndOf(id!);
+                Assert.True((string?)ended["Status"] == "Completed", (string?)ended["ErrorMessage"]);
+            }
+            finally { turns.ForEach(t => t.Dispose()); }
         }
 
         /// <summary>

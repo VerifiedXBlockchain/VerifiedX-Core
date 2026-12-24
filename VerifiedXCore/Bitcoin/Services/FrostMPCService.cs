@@ -728,9 +728,9 @@ namespace VerifiedXCore.Bitcoin.Services
             for (int attempt = 1; attempt <= attempts; attempt++)
             {
                 // Validators don't count a re-key by its network, and refuse a leader that holds too little: neither takes a creation's place. One
-                // that is short of validators already, however many come back, sends no start with this place, and does not wait for it.
+                // short of validators even with those that a wait brings back (at their most for its network) ends here, and does not wait for a place.
                 using var place = rekeyOf != null || !MayLead(ownerAddress) ? null
-                    : await PlaceFor(ownerAddress, everyone.Count > 0 && everyone.All(v => v.IsS3C), preSignedAuths is not { Count: > 0 } || ShortfallOf(everyone.Count - run.Excluded.Count) != null ? null : async () =>
+                    : await PlaceFor(ownerAddress, everyone.Count > 0 && everyone.All(v => v.IsS3C), preSignedAuths is not { Count: > 0 } || ShortfallOf(everyone.Count - run.Excluded.Count + atItsMost.Count) != null ? null : async () =>
                     {
                         var left = LeftToWait();
                         if (left > 0) await Wait(Math.Min(5, left));
@@ -927,7 +927,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 const string places = "Places cost less once fewer ceremonies run.";
                 var noneLeftForIt = !feeAsked && run.Attempts >= attempts && PaidWithTheFee() > paidAlready;     // nothing is sent of a chosen fee that is paid
                 const string noAttemptLeft = "The priority fee was not sent, as no attempt was left to run with it: a web wallet's owner signs more sessions.";
-                var couldNotBe = feeNotPaid ? $"The priority fee of {fee} VFX was to be paid, and was not in time: the owner's account must hold it beside what a leader and a validator must keep, a signed one lapses once the account sends anything else, and it must be mined within a few blocks." : "";
+                var couldNotBe = feeNotPaid ? $"The priority fee of {fee} VFX was to be paid, and was not in time: the owner's account must hold it beside what a leader and a validator must keep, a signed one lapses after {Globals.MaxTxAgeSeconds / 60} minutes, or once the account sends anything else, and it must be mined within a few blocks." : "";
                 if (enough > 0M)
                 {
                     run.PriorityFeeThatWins = enough;

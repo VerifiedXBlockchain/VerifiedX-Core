@@ -300,6 +300,44 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Short only of a validator that has as many of its network's as it takes, a web wallet's creation goes on: it waits for a place of this
+        /// node's (its failed start left one taken, beside seven others) and then for that validator. Its six starts so last for as long as it
+        /// may wait: asked again as soon as its place was free, it had used them before the validator had one.
+        /// </summary>
+        [Fact]
+        public async Task ShortOnlyOfOneAtItsMost_ACreationsFewStartsLastAsLongAsItMayWait()
+        {
+            var others = await PlacesOf(FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE - 1);
+            using var waits = new Waits();
+            FrostMPCService.PlaceLeftFor = TimeSpan.Zero;                          // the place left is taken here, for as long by the seconds waited
+            FrostMPCService.Place? left = null;
+            var leftUntil = 0.0;
+            FrostMPCService.WaitBetweenAttempts = time =>
+            {
+                waits.Seconds += time.TotalSeconds;
+                if (waits.Seconds >= leftUntil) left?.Dispose();
+                return Task.CompletedTask;
+            };
+            try
+            {
+                using var attempts = new Attempts((_, participants) =>
+                {
+                    if (waits.Seconds >= 800) return null;
+                    var refused = Refused(participants[0].ValidatorAddress, networkFull: true);
+                    refused.Begun = true;                                          // the other three took it
+                    (left, leftUntil) = (FrostMPCService.PlaceFor("its own", false, null).Result, waits.Seconds + FrostSessionStorage.DKG_UNPROGRESSED_SECONDS);
+                    return refused;
+                });
+                var owner = FundedKey();
+                var uid = FrostDkgAttestation.NewContractUid(owner.Address);
+                var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, AllFour(), 51, participantShortfall: AllOfFour, preSignedAuths: SignedBeforehand(owner, uid, null));
+                Assert.True(run.Result != null, $"after {waits.Seconds:0} s and {attempts.Asked.Count} starts: {run.Error}");
+            }
+            finally { left?.Dispose(); others.ForEach(p => p.Dispose()); }
+            Assert.Equal(FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE, await PlacesFree());
+        }
+
+        /// <summary>
         /// Of the validators waited for, an owner's few starts are spent on no more than the floor needs, and on those refused last first: the
         /// others were refused for want of a place a while ago, and may be again. As it waits, the creation takes no place of this node's.
         /// </summary>

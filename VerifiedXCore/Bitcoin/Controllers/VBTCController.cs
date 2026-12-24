@@ -111,7 +111,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
         /// <summary>
         /// Waits until a creation may run beside the others this node runs (FrostMPCService.TurnToCreate). Each creation takes its turn before it
         /// looks for its validators, and holds it to its end. Null when it was cancelled meanwhile, or, ended here, when its turn did not
-        /// come in time. <paramref name="signedUntil"/>: until when what its owner signed for it beforehand is good.
+        /// come in time. <paramref name="signedUntil"/>: until when the starts its owner signed beforehand are good.
         /// </summary>
         private static async Task<IDisposable?> ItsTurn(MPCCeremonyState ceremony, long? signedUntil = null)
         {
@@ -4517,10 +4517,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 {
                     try
                     {
-                        var signedUntil = Services.FrostMPCService.StartsGoodUntil(new[] { preSignedAuth }.Concat(retryAuths));
-                        // Its fee is sent only once the ceremony has waited for places (FrostMPCService.WaitForPlacesSeconds), and must be good then.
-                        if (signedFee != null) signedUntil = Math.Min(signedUntil ?? long.MaxValue, signedFee.Min(tx => tx.Timestamp) + Globals.MaxTxAgeSeconds - Services.FrostMPCService.WaitForPlacesSeconds);
-                        using var turn = await ItsTurn(ceremony, signedUntil);
+                        // Not for as long as its signed fee is good: few need one, and the ceremony goes on without one that has lapsed.
+                        using var turn = await ItsTurn(ceremony, Services.FrostMPCService.StartsGoodUntil(new[] { preSignedAuth }.Concat(retryAuths)));
                         if (turn == null) return;
 
                         ceremony.Status = CeremonyStatus.ValidatingValidators;
