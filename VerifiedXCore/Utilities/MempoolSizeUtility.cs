@@ -157,37 +157,45 @@ namespace VerifiedXCore.Utilities
         public static bool TakenBeforeTheParts(Transaction tx) => VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType);
 
         /// <summary>
-        /// The groups a candidate of the rest lane takes its turns in: the contract or token it calls, read only for the types
-        /// that call one (LedgerIntegrityRules.ContractCallTypes), and the one it creates; for a vBTC V2 transaction, each
-        /// contract it draws on; otherwise its type.
+        /// The groups a candidate of the rest lane takes its turns in: for the types that call a contract
+        /// (LedgerIntegrityRules.ContractCallTypes) and the vBTC V2 types, each contract its Data names ("ContractUID", so each
+        /// contract a vBTC transaction draws on); otherwise, or when its Data names none, its type. Read from the text, not
+        /// parsed: the pool's whole rest lane is grouped for every block, and a key that differs from what the full check reads
+        /// only changes whose turn a candidate takes, never what the block may carry.
         /// </summary>
         public static List<string> GroupsOf(Transaction tx, long height)
         {
-            var keys = new List<string>(2);
-            void Add(string? key)
-            {
-                if (!string.IsNullOrEmpty(key) && !keys.Contains(key, StringComparer.OrdinalIgnoreCase)) keys.Add(key); // LiteDB lookups ignore case
-            }
-            try
-            {
-                if (LedgerIntegrityRules.ContractCallTypes.Contains(tx.TransactionType))
-                {
-                    Add(LedgerIntegrityRules.DispatchedCall(tx.Data, height).ContractUID);
-                    Add(LedgerIntegrityRules.CreatedContractUid(tx, height));
-                }
-                else if (tx.TransactionType.ToString().StartsWith("VBTC_V2_", StringComparison.Ordinal))
-                {
-                    foreach (var (key, _) in SameBlockDebitGuard.GetDebits(tx, height))
-                        if (key.Kind != SameBlockDebitGuard.LedgerKind.Native) Add(key.ContractUid);
-                }
-            }
-            catch (Exception ex)
-            {
-                ErrorLogUtility.LogError($"Reading the groups of {tx.Hash} failed: {ex.Message}", "MempoolSizeUtility.GroupsOf()");
-            }
+            var keys = new List<string>(1);
+            if (tx.Data != null && (LedgerIntegrityRules.ContractCallTypes.Contains(tx.TransactionType)
+                || tx.TransactionType.ToString().StartsWith("VBTC_V2_", StringComparison.Ordinal)))
+                foreach (var uid in ContractUidsIn(tx.Data))
+                    if (!keys.Contains(uid, StringComparer.OrdinalIgnoreCase)) keys.Add(uid); // LiteDB lookups ignore case
             if (keys.Count == 0) keys.Add("type " + tx.TransactionType);
             return keys;
         }
+
+        /// <summary>The string values of the "ContractUID" fields in <paramref name="data"/>, read from the text, at most <see cref="MaxGroupsPerCandidate"/>.</summary>
+        private static IEnumerable<string> ContractUidsIn(string data)
+        {
+            const string field = "\"ContractUID\"";
+            var found = 0;
+            for (var at = data.IndexOf(field, StringComparison.Ordinal); at >= 0 && found < MaxGroupsPerCandidate; at = data.IndexOf(field, at + field.Length, StringComparison.Ordinal))
+            {
+                var i = at + field.Length;
+                while (i < data.Length && char.IsWhiteSpace(data[i])) i++;
+                if (i >= data.Length || data[i] != ':') continue;
+                i++;
+                while (i < data.Length && char.IsWhiteSpace(data[i])) i++;
+                if (i >= data.Length || data[i] != '"') continue;
+                var end = data.IndexOf('"', i + 1);
+                if (end <= i + 1) continue;
+                found++;
+                yield return data.Substring(i + 1, end - i - 1);
+            }
+        }
+
+        /// <summary>The most groups one candidate takes turns in.</summary>
+        private const int MaxGroupsPerCandidate = 8;
 
         /// <summary>A place to start at among <paramref name="count"/>, different for each block: read from <paramref name="seed"/> (the previous block's hash) and <paramref name="key"/>.</summary>
         internal static int StartOf(string? seed, string key, int count)
@@ -284,8 +292,8 @@ namespace VerifiedXCore.Utilities
         /// One block's candidates, each in its lane (<see cref="Lane"/>) and ordered once: the evidence a block takes
         /// (<see cref="MaxEvidencePerBlock"/>) and the priority lane's order, one place per sender; the ordinary payments a sender
         /// at a time (each sender's first, then each one's second, and so on, within a turn by rating and then by date
-        /// received); the rest a group at a time (<see cref="TakeInTurns"/>), those that may read contract code last, the best
-        /// paid first (TransactionData.BestPaidReadsFirst). Each transaction is offered at most once (<see cref="Offered"/>).
+        /// received); the rest a group at a time (<see cref="TakeInTurns"/>). Each transaction is offered at most once
+        /// (<see cref="Offered"/>).
         /// <para>A reserve with a Recover() waiting offers its Recover() alone: a block carries a Recover() as its reserve's only
         /// transaction, so the reserve's other transactions would only hold room the proposal then leaves empty. They wait.</para>
         /// </summary>
@@ -298,6 +306,8 @@ namespace VerifiedXCore.Utilities
             /// <summary>The other transactions of reserves with a Recover() waiting, not offered while that Recover() may be taken (<see cref="Release"/>).</summary>
             private readonly Dictionary<string, List<Transaction>> _besideRecover = new(StringComparer.Ordinal);
             private readonly HashSet<Transaction> _withheld = new(ReferenceEqualityComparer.Instance);
+            /// <summary>Each rest-lane candidate's place in the pool's order before the turns (a sender at a time, by rating and date).</summary>
+            private readonly Dictionary<Transaction, int> _arrival = new(ReferenceEqualityComparer.Instance);
 
             /// <param name="seed">What the rest lane's turns start from (<see cref="TakeInTurns"/>): the previous block's hash.</param>
             public BlockCut(List<Transaction> mempoolTxs, string? seed = null)
@@ -348,13 +358,11 @@ namespace VerifiedXCore.Utilities
                     .OrderBy(t => t.Turn).ThenBy(t => t.Tx.TransactionRating).ThenBy(t => t.Index)
                     .Select(t => t.Tx).ToList());
                 var payments = others.Where(x => x.TransactionType == TransactionType.TX).ToList();
-                var readsCode = new HashSet<Transaction>(others.Where(x => x.TransactionType != TransactionType.TX
-                    && next >= Globals.ContractBlockReadBudgetHeight && LedgerIntegrityRules.MayReadContractCode(x, next)), ReferenceEqualityComparer.Instance);
-                var inTurns = TakeInTurns(others.Where(x => x.TransactionType != TransactionType.TX && !readsCode.Contains(x)).ToList(), next, seed);
-                var bestPaid = Data.TransactionData.BestPaidReadsFirst(others.Where(readsCode.Contains).ToList(), next);
                 Assign(Lane.Priority, priority);
                 Assign(Lane.Payments, payments);
-                Assign(Lane.Rest, inTurns.Concat(bestPaid));
+                var restLane = others.Where(x => x.TransactionType != TransactionType.TX).ToList();
+                for (var i = 0; i < restLane.Count; i++) _arrival[restLane[i]] = i;
+                Assign(Lane.Rest, TakeInTurns(restLane, next, seed));
             }
 
             private void Assign(Lane lane, IEnumerable<Transaction> rows)
@@ -375,6 +383,9 @@ namespace VerifiedXCore.Utilities
             /// <summary>The lane a transaction is a candidate of; one the cut was not made with, by its type.</summary>
             public Lane LaneOf(Transaction tx) => _lanes.TryGetValue(tx, out var lane) ? lane
                 : tx.TransactionType == TransactionType.TX ? Lane.Payments : InPriorityLane(tx) || TakenBeforeTheParts(tx) ? Lane.Priority : Lane.Rest;
+
+            /// <summary>A rest-lane candidate's place in the pool's order before the lane's turns.</summary>
+            public int PlaceInThePool(Transaction tx) => _arrival.TryGetValue(tx, out var i) ? i : int.MaxValue;
 
             /// <summary>Whether a candidate may still be offered: not offered yet, and not withheld beside its reserve's Recover().</summary>
             public bool IsOpen(Transaction tx) => !_offered.Contains(tx) && !_withheld.Contains(tx);

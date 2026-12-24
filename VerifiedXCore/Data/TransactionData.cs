@@ -1060,11 +1060,26 @@ namespace VerifiedXCore.Data
                 return dropped.Count > 0 || again.Count > 0;
             }
 
+            // From Globals.ContractBlockReadBudgetHeight the rest lane's candidates that may read contract code (the block's read
+            // allowance, PoolContractReads) come after its others, the best paid first (BestPaidReadsFirst): whether one may read
+            // is read when its turn comes, in the lane's time.
+            var readBudget = proposedHeight >= Globals.ContractBlockReadBudgetHeight;
+            var mayRead = new Dictionary<Transaction, bool>(ReferenceEqualityComparer.Instance);
+            var readers = new List<Transaction>();
+            IEnumerable<(Transaction Tx, bool ReadersTurn)> OrderOf(MempoolSizeUtility.Lane lane)
+            {
+                foreach (var tx in cut.Order(lane))
+                    yield return (tx, false);
+                if (lane == MempoolSizeUtility.Lane.Rest && readBudget)
+                    foreach (var tx in BestPaidReadsFirst(readers.Where(cut.IsOpen).OrderBy(cut.PlaceInThePool).ToList(), proposedHeight))
+                        yield return (tx, true);
+            }
+
             // A lane's candidates in its order, while the lane has time, full checks and rows to look at left (its own part, or
             // what all lanes left) and each fits the room. Each is offered once.
             IEnumerable<Transaction> Fill(MempoolSizeUtility.Lane lane, bool ownPart)
             {
-                foreach (var tx in cut.Order(lane))
+                foreach (var (tx, readersTurn) in OrderOf(lane))
                 {
                     if (!cut.IsOpen(tx))
                         continue;
@@ -1086,6 +1101,18 @@ namespace VerifiedXCore.Data
                     var sender = SenderOf(tx);
                     if (sender != null && leftOut.GetValueOrDefault(sender) >= MempoolSizeUtility.MaxLeftOutPerSenderPerBlock)
                         continue; // its later candidates wait for the next block, unchecked
+                    if (lane == MempoolSizeUtility.Lane.Rest && readBudget && !readersTurn)
+                    {
+                        if (!mayRead.TryGetValue(tx, out var reads))
+                        {
+                            var reading = ProposalMilliseconds();
+                            mayRead[tx] = reads = LedgerIntegrityRules.MayReadContractCode(tx, proposedHeight);
+                            budget.Took(lane, ProposalMilliseconds() - reading);
+                            if (reads) readers.Add(tx);
+                        }
+                        if (reads)
+                            continue; // after the lane's others
+                    }
                     var started = ProposalMilliseconds();
                     cut.Offered(tx);
                     budget.LookedAt(lane);
