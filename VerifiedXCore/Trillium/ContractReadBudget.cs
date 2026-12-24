@@ -110,8 +110,8 @@ namespace VerifiedXCore.Trillium
         /// <summary>
         /// Whether the read counted more than <see cref="MaxUnits"/>, or more steps or text than one run may (<see cref="ContractRunLimits.Contract"/>).
         /// Some built-ins catch the fault of a run that a limit stops, and the code runs on: past those totals a read whose runs share them
-        /// can answer otherwise than one whose runs do not. Only a read not held to this ends so: in a block below
-        /// Globals.ContractTextReadCountHeight.
+        /// can answer otherwise than one whose runs do not. A read gives an answer past them only where it is not held to them: in a
+        /// block below Globals.ContractTextReadCountHeight.
         /// </summary>
         internal bool PastLimit => Units > MaxUnits || PastRunLimits;
 
@@ -119,14 +119,6 @@ namespace VerifiedXCore.Trillium
 
         /// <summary>Whether a read past its limits stops here: always outside a block, and in one from Globals.ContractTextReadCountHeight.</summary>
         internal static bool Holds => !(ContractClock.BlockHeight is long judged && judged < Globals.ContractTextReadCountHeight);
-
-        /// <summary>
-        /// Whether a run failed that can have reached a limit smaller than a run's own (<see cref="ContractRunLimits.Contract"/>), in code that
-        /// can catch the limit that stops a part of it (LedgerIntegrityRules.CatchingBuiltins) and run on: with a run's own limits, as when the
-        /// apply reads it, the same code may not fail. Such code is given less only for text a slow built-in works over (<see cref="BeforeRun"/>).
-        /// Never in a block below Globals.ContractTextReadCountHeight, which is judged as it always was.
-        /// </summary>
-        internal bool LimitMayBeCaught { get; private set; }
 
         /// <summary>Whether the last run was let run less than a run may (<see cref="ContractRunLimits.Contract"/>), for what the read had left.</summary>
         internal bool RunHadLess { get; private set; }
@@ -221,18 +213,20 @@ namespace VerifiedXCore.Trillium
         /// the steps it was let take (or the call work of a run and the <paramref name="compileWork"/> of the code, which count every node
         /// it can evaluate, those of a do-while loop, which only stored code can have, once, where that is less) and
         /// <paramref name="characters"/> of text, or as much as it was let work through. One the read's own limits kept from starting did
-        /// nothing.
+        /// nothing. Past its limits the read is stopped, as after a run that finished, unless <paramref name="fault"/> is a limit's stop already
+        /// or a fault of this node, which no other has. Code that caught a limit it had only here (LedgerIntegrityRules.CatchingBuiltins) and
+        /// then failed is always past them, because its text counts as all it was allowed: as the apply runs it, it may not fail.
         /// </summary>
-        internal void AfterFailedRun(long compileWork, long characters, int textWeight)
+        internal void AfterFailedRun(long compileWork, long characters, int textWeight, Exception fault)
         {
             if (_running is not { } run) return;
             var steps = Add(CallWorkPerRun, compileWork);
-            LimitMayBeCaught |= Holds && Builtins.Catches && characters >= run.MaxTextWork && run.MaxTextWork < ContractRunLimits.Contract.MaxTextWork;
             characters = Math.Min(characters, run.MaxTextWork);
             _failedSteps = Add(_failedSteps, Math.Min(run.MaxSteps, steps));
             _failedText = Add(_failedText, characters);
             _workedText = Add(_workedText, textWeight * characters);
             _builtinWork = Add(_builtinWork, KeyUnits(characters));
+            if (fault is not EvaluationLimitException && !VerifiedXCore.Data.StateData.IsNodeLocalFault(fault)) Hold();
         }
 
         private static long Add(long a, long b) => a > long.MaxValue - b ? long.MaxValue : a + b;

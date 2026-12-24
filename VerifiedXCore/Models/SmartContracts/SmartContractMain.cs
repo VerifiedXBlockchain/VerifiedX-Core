@@ -579,8 +579,7 @@ namespace VerifiedXCore.Models.SmartContracts
             using var budget = VerifiedXCore.Trillium.ContractReadBudget.Begin();
             try { return ReadInMemory(scText, budget); }
             catch (Exception ex) when (ex is VerifiedXCore.Trillium.ContractReadLimitException
-                || (ex is global::Trillium.CodeAnalysis.EvaluationLimitException && budget.RunHadLess)
-                || (budget.LimitMayBeCaught && !StateData.IsNodeLocalFault(ex)))
+                || (ex is global::Trillium.CodeAnalysis.EvaluationLimitException && budget.RunHadLess))
             {
                 RefusedReads.Set(key, (VerifiedXCore.Utilities.TimeUtil.GetTime() + RefusedReadSeconds, Short(ex.Message)));
                 throw new VerifiedXCore.Trillium.ContractReadLimitException(Short(ex.Message));
@@ -652,7 +651,6 @@ namespace VerifiedXCore.Models.SmartContracts
             }
             catch (VerifiedXCore.Trillium.ContractReadLimitException ex) { throw Refused(refusedKey, ex.Message); }
             catch (global::Trillium.CodeAnalysis.EvaluationLimitException ex) { throw Refused(refusedKey, ex.Message); }
-            catch (Exception ex) when (budget.LimitMayBeCaught && !StateData.IsNodeLocalFault(ex)) { throw Refused(refusedKey, Short(ex.Message)); } // it may not fail as the apply runs it
             catch (Exception ex)
             {
                 readUnits = VerifiedXCore.Trillium.ContractReadUnits.Of(budget, VerifiedXCore.Services.LedgerIntegrityRules.BodyTextUnits(scText));

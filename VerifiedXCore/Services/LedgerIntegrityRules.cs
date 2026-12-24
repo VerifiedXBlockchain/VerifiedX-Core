@@ -1788,10 +1788,6 @@ namespace VerifiedXCore.Services
                     if ((runRead || iconRule) && VerifiedXCore.Trillium.ContractRunLimits.StoppedBy(body, out read, out failed) is { } stopped && runRead)
                         return $"Contract code costs more to run than a contract may: {stopped}";
                     if (read?.Features?.Any(f => f != null && f.FeatureName == FeatureName.TokenizationV2) == true) counted.Reads = CarriedBodyReads;
-                    // A run that failed and may have caught a limit it had only here (ContractReadBudget.LimitMayBeCaught) may not fail as the
-                    // apply runs it, which could read of it what no rule judged. Always at admission, in a block from ContractTextReadCountHeight.
-                    if (failed != null && budget?.LimitMayBeCaught == true)
-                        return "Contract code cannot be read within the limits of a read.";
                     // Kept for the rules and the apply that ask the same of it, where no limit can have changed its answer: what they
                     // would read themselves, on any node, is then the same. One can where the read went past what it may count
                     // (ContractReadBudget.PastLimit), or below the height, where a producer's pass over its pool cannot tell.

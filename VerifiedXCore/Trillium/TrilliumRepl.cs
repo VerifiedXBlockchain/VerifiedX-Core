@@ -20,6 +20,8 @@ namespace VerifiedXCore.Trillium
 		private (long Unmeasured, long Names, long Declared, int Submissions) _compiledRest;
 		/// <summary>How much the body's own built-ins work text over (CodeMeasure.TextWeight): its functions, which later submissions call, can.</summary>
 		private int _bodyTextWeight;
+		/// <summary>Whether the body declares a function by the name of the built-in getProperties: the node's getProperties(X) then runs that.</summary>
+		private bool _ownGetProperties;
 		private bool _showTree;
 		private bool _showProgram;
 		private readonly Dictionary<VariableSymbol, object> _variables = new Dictionary<VariableSymbol, object>();
@@ -185,7 +187,11 @@ namespace VerifiedXCore.Trillium
 				+ (_previous == null ? budget.TakeBodyCompileWork() : 0); // the body is the first submission
 			// Whether the run can call a built-in that works each character of a text over: itself, or through the body's functions.
 			var ownWeight = code.TextWeight;
-			if (_previous == null) _bodyTextWeight = ownWeight;
+			if (_previous == null)
+			{
+				_bodyTextWeight = ownWeight;
+				_ownGetProperties = syntaxTree.Root.Members.OfType<FunctionDeclarationSyntax>().Any(f => f.Identifier.Text == "getProperties");
+			}
 			var textWeight = Math.Max(ownWeight, _bodyTextWeight);
 			// This run's compile goes through every node and name again, and declares every name again for each submission: 256 characters a unit.
 			var rest = (Unmeasured: _compiledRest.Unmeasured + code.Unmeasured, Names: _compiledRest.Names + code.Names, Declared: _compiledRest.Declared + code.Declared, Submissions: _compiledRest.Submissions + 1);
@@ -193,11 +199,11 @@ namespace VerifiedXCore.Trillium
 			EvaluationResult result;
 			EvaluationResult Run() => compilation.Evaluate(_variables, ContractRunLimits.For(VerifiedXCore.Services.ContractClock.BlockHeight, budget, _compiledWork + compileWork, uncompiled, textWeight));
 			try { result = ForTheOperator ? Run() : ContractOutput.Quietly(Run); }
-			catch
+			catch (Exception ex)
 			{
-				// The node's own getProperties(X) reads no more than the longest text it can name; anything else, up to its limit.
-				var most = ownWeight > _bodyTextWeight ? _variables.Values.Select(v => (long)((v as string)?.Length ?? 0)).DefaultIfEmpty().Max() : long.MaxValue;
-				budget?.AfterFailedRun(_compiledWork + compileWork, most, textWeight);
+				// The node's own getProperties(X) reads no more than the longest text it can name, whatever else the body has; anything else, up to its limit.
+				var most = _previous != null && ownWeight > 0 && !_ownGetProperties ? _variables.Values.Select(v => (long)((v as string)?.Length ?? 0)).DefaultIfEmpty().Max() : long.MaxValue;
+				budget?.AfterFailedRun(_compiledWork + compileWork, most, textWeight, ex);
 				throw;
 			}
 			budget?.AfterRun(result, textWeight);

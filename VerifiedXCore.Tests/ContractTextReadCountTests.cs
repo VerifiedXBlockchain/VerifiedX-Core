@@ -1128,12 +1128,13 @@ function EvolveStateB() : string {{ return ""2|->n|->d|->|->|->x|->"" + Big }}
             await Start();
             Globals.ContractTextReadCountHeight = Tip + 1;
             var owner = Casters[0];
-            string plain = NewUid(), royalty = NewUid(), token = NewUid(), clocked = NewUid();
+            string plain = NewUid(), royalty = NewUid(), token = NewUid(), clocked = NewUid(), failing = NewUid();
             var mints = new[]
             {
                 Mint(plain, Plain(plain, owner), owner),
                 Mint(royalty, Returning(royalty, owner, Times(2, FeatureName.Royalty), 1_000), owner),
                 Mint(clocked, NEW29_ContractCodeTests.WithCode(Plain(clocked, owner), "var passed = dateProc(\"5\")"), owner),
+                Mint(failing, FailingLate(Plain(failing, owner)), owner),
                 Signed(new VfxTx
                 {
                     ToAddress = owner.Address, TransactionType = TransactionType.FTKN_MINT,
@@ -1498,6 +1499,109 @@ function EvolveStateB() : string {{ return ""2|->n|->d|->|->|->x|->"" + Big }}
             finally { SmartContractMain.DecompileForTests = null; }
         }
 
+        /// <summary>
+        /// The contract in <paramref name="body"/>, whose code fails, for a reason of its own, when it is asked for its id. With
+        /// <paramref name="splits"/> it has a function that splits a text, never called: what a run that failed did is not known, so its text
+        /// counts as split, as much as the read has left.
+        /// </summary>
+        private static string FailingLate(string body, bool splits = false)
+        {
+            var source = NEW29_ContractCodeTests.Source(body);
+            var failing = new System.Text.RegularExpressions.Regex(@"function GetNFTId\(\)[^{]*\{").Replace(source, id =>
+                $"var zero = 0\n{(splits ? "function Split() { getProperties(\"a:b\") }\n" : "")}{id.Value}\nvar never = 1 / zero\n");
+            Assert.NotEqual(source, failing);
+            return Pack(failing);
+        }
+
+        /// <summary>
+        /// Code whose run fails is held to what a read may count as code that finishes: past it, what carries or names the code is refused,
+        /// from the height in a block and always at admission. It was taken for code that cannot be read, and its answer, past the limit,
+        /// was kept for no later check, so one new contract was read five times in a block that counted two.
+        /// </summary>
+        [Fact]
+        public async Task CodeThatFailsPastWhatAReadMayCount_IsRefused_FromTheHeight()
+        {
+            await Start();
+            var now = TimeUtil.GetTime();
+            V owner = Casters[0], second = Casters[1], third = Casters[2], fourth = Casters[3];                     // a node reads only so much for one of them
+            Globals.ContractTextReadCountHeight = long.MaxValue;
+            string within = NewUid(), below = NewUid(), rewritten = Stored(NewUid(), Plain(NewUid(), second), second), stored = NewUid();
+            Stored(stored, FailingLate(Plain(stored, fourth), splits: true), fourth);
+            foreach (var mint in new[] { Mint(within, FailingLate(Plain(within, owner)), owner), Mint(below, FailingLate(Plain(below, owner), splits: true), owner) })
+            {
+                var made = Tip;
+                Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, mint)), false));
+                Assert.Equal(made + 1, Tip);
+            }
+
+            var tip = Tip;
+            var another = NewUid();
+            foreach (var tx in new[]
+            {
+                Mint(another, FailingLate(Plain(another, owner), splits: true), owner),
+                Call("Update()", TransactionType.NFT_TX, rewritten, FailingLate(Plain(rewritten, second), splits: true), second, second.Address),
+                PaymentCarrying(third, owner, FailingLate(Plain(another, third), splits: true)),
+                Call("Burn()", TransactionType.NFT_BURN, stored, null, fourth, fourth.Address),
+            })
+            {
+                Globals.ContractTextReadCountHeight = tip + 2;
+                Assert.Equal((true, "Transaction has been verified."), await TransactionValidatorService.VerifyTX(tx, blockVerify: true, blockHeight: tip + 1, blockTimestamp: now));
+                var (admitted, whyNot) = await TransactionValidatorService.VerifyTX(tx);
+                Globals.ContractTextReadCountHeight = tip + 1;
+                var (ok, why) = await TransactionValidatorService.VerifyTX(tx, blockVerify: true, blockHeight: tip + 1, blockTimestamp: now);
+                Assert.Equal((false, false), (admitted, ok));
+                Assert.All(new[] { whyNot, why }, reason => Assert.Contains($"counts more than {ContractReadBudget.MaxUnits} units", reason));
+                Assert.False(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, tx)), false));
+                Assert.Equal(tip, Tip);
+            }
+            Assert.Throws<ContractReadLimitException>(() => SmartContractMain.GenerateSmartContractInMemory(SmartContractStateTrei.GetSmartContractState(stored)!.ContractData));
+
+            // One whose failed run counts within it is judged as code that cannot be read, as before.
+            var fine = NewUid();
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, Mint(fine, FailingLate(Plain(fine, owner)), owner))), false));
+            Assert.Equal(tip + 1, Tip);
+        }
+
+        /// <summary>
+        /// A run that fails counts as no more than it can have done: the node's own getProperties(Properties) splits that one text, also where
+        /// the code has a call of getProperties of its own, so a small contract whose properties cannot be split still moves.
+        /// </summary>
+        [Theory]
+        [InlineData("size")]
+        [InlineData("a:1<|>a:2")]
+        public async Task AContractWhosePropertiesCannotBeSplit_StillMoves_FromTheHeight(string properties)
+        {
+            await Start();
+            var (height, now, owner) = (Tip + 1, TimeUtil.GetTime(), Casters[0]);
+            foreach (var gate in new[] { height + 1, height })
+            {
+                Globals.ContractTextReadCountHeight = gate;
+                var uid = NewUid();
+                var source = NEW29_ContractCodeTests.Source(Returning(uid, owner, "999:999", 10, "function Traits() : any { return getProperties(Properties) }"));
+                var body = Pack(source.Replace("let Properties = \"a:b\"", $"let Properties = \"{properties}\""));
+                Assert.NotEqual(Pack(source), body);
+                var why = Assert.ThrowsAny<Exception>(() => SmartContractMain.GenerateSmartContractInMemory(body));
+                Assert.IsNotType<ContractReadLimitException>(why);
+                Stored(uid, body, owner);
+                foreach (var tx in new[] { Call("Transfer()", TransactionType.NFT_TX, uid, body, owner, Casters[1].Address), Call("Burn()", TransactionType.NFT_BURN, uid, null, owner, owner.Address) })
+                {
+                    Assert.Equal((true, "Transaction has been verified."), await TransactionValidatorService.VerifyTX(tx, blockVerify: true, blockHeight: height, blockTimestamp: now));
+                    Assert.Equal((true, "Transaction has been verified."), await TransactionValidatorService.VerifyTX(tx));
+                }
+            }
+        }
+
+        /// <summary>A run that fails for a fault of this node counts too, but is not told as a limit's stop: no other node refuses what it read.</summary>
+        [Fact]
+        public void AFaultOfThisNode_IsNotTakenForALimit()
+        {
+            using var budget = ContractReadBudget.Begin();
+            budget.BeforeRun(1, 0, textWeight: 1, ContractRunLimits.Contract);
+            budget.AfterFailedRun(1, long.MaxValue, 1, new InvalidOperationException("the evaluator", new OutOfMemoryException()));
+            Assert.True(budget.PastLimit);
+            Assert.Throws<ContractReadLimitException>(() => budget.AfterFailedRun(1, long.MaxValue, 1, new DivideByZeroException()));
+        }
+
         // ── Code that catches a limit ───────────────────────────────────────────────────────────────────────────
 
         /// <summary>
@@ -1572,7 +1676,7 @@ var q = 1 / (1 - within)
         /// </summary>
         [Theory]
         [InlineData(false, "works through more text, than a run may")]
-        [InlineData(true, "cannot be read within the limits")]
+        [InlineData(true, "counts more than")]
         public async Task CodeThatFailsForALimitItCaught_IsRefused_FromTheHeight(bool splits, string refusal)
         {
             await Start();
@@ -1674,7 +1778,7 @@ return getVotingRules(1 / Zero, ""a"", 1, true)
             foreach (var (ok, why) in new[] { await TransactionValidatorService.VerifyTX(mint, blockVerify: true, blockHeight: tip + 1, blockTimestamp: TimeUtil.GetTime()), await TransactionValidatorService.VerifyTX(mint) })
             {
                 Assert.False(ok);
-                Assert.Contains("cannot be read within the limits", why);
+                Assert.Contains("counts more than", why);
             }
             Assert.False(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, mint)), false));
             Assert.Equal(tip, Tip);
@@ -1725,7 +1829,7 @@ return getVotingRules(1 / Zero, ""a"", 1, true)
         public async Task StoredCodeThatChecksSignatures_CountsForEach_AndForTheirKeys_FromTheHeight()
         {
             await Start();
-            var (height, now, owner) = (Tip + 1, TimeUtil.GetTime(), Casters[0]);
+            var (height, now, owner) = (Tip + 1, TimeUtil.GetTime(), Casters.First(c => !c.Pub.StartsWith("0400"))); // the built-in does not read a key that starts with a zero byte
             string Calling(string builtin, int calls, int message, string signature) => Stored(NewUid(), Returning(NewUid(), owner, "999:999", 10,
                 $"let Message = \"{new string('m', message)}\"\nlet Sig = \"{signature}\"\nfunction Check() {{ {string.Concat(Enumerable.Repeat(builtin + "\n", calls))} }}\nCheck()\nfunction Last() : int {{ return 1 }}"), owner);
             string Checking(int calls, int message) => Calling($"validateSig(Message, \"{owner.Address}\", Sig)", calls, message, SignatureService.CreateSignature(new string('m', message), owner.Key, owner.Pub));
