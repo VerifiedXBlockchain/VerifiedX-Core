@@ -117,7 +117,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// Whether <paramref name="leader"/> holds the turn for this vault's due key at <paramref name="tip"/>: the turns go
         /// round the eligible validators in their order for this key (<see cref="Turn"/>), <see cref="TurnBlocks"/> blocks
         /// each, so exactly one validator holds it at a time, from the block the key fell due. Read from committed state
-        /// only. False for a vault whose key is not due.
+        /// only. False for a vault whose key is not due. An S3C vault's move is led by the owner that opened it and nobody else
+        /// (<see cref="BtcVaultKeys.MoveLeaderRefusal"/>), so the turn is that owner's for as long as the move is open.
         /// </summary>
         public static bool HoldsTurn(string? vaultUid, string? leader, long tip) =>
             !string.IsNullOrEmpty(leader) && string.Equals(TurnHolder(vaultUid, tip), leader, StringComparison.Ordinal);
@@ -130,7 +131,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (string.IsNullOrEmpty(vaultUid)) return null;
             var key = BtcAttestStore.ScriptRowForVault(vaultUid);
-            return key == null || key.RetiredAtVfxHeight != 0 ? null : TurnHolder(key, tip, eligible ?? Eligible(tip));
+            if (key == null || key.RetiredAtVfxHeight != 0) return null;
+            return key.MoveRequestedAtVfxHeight > 0 ? key.MoveRequestedBy : TurnHolder(key, tip, eligible ?? Eligible(tip));
         }
 
         /// <summary>The validator holding the turn for a due key at <paramref name="tip"/>, among <paramref name="eligible"/>.</summary>
