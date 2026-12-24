@@ -276,8 +276,10 @@ namespace VerifiedXCore.Bitcoin.Services
             /// (<see cref="UnshownDkgFailures"/>).
             /// </summary>
             public readonly HashSet<string> Proven = new(StringComparer.Ordinal);
-            /// <summary>Of <see cref="Busy"/>, and of those that asked for the fee: the ones that took longer than <see cref="NoRoomSaidWithin"/> to say so.</summary>
-            public readonly HashSet<string> KeptWaiting = new(StringComparer.Ordinal);
+            /// <summary>Of <see cref="Busy"/>: the ones that took the start and hold the ceremony no more (<see cref="LostItsPlace"/>).</summary>
+            public readonly HashSet<string> LostPlace = new(StringComparer.Ordinal);
+            /// <summary>Of <see cref="Failed"/>: the ones that answered the start with a refusal. Dropped, but not counted (<see cref="UnshownDkgFailures"/>).</summary>
+            public readonly HashSet<string> RefusedStart = new(StringComparer.Ordinal);
             public string? Error;
             /// <summary>The hash of the start every participant opened its session with (reports are signed over it).</summary>
             public string? StartBodyHash;
@@ -296,8 +298,9 @@ namespace VerifiedXCore.Bitcoin.Services
             /// <summary>It had no room for the ceremony (<see cref="DkgAttempt.Busy"/>): it is asked once more, and dropped if it has none then.</summary>
             NoRoom,
             /// <summary>
-            /// Its places are full and it asked for the priority fee (<see cref="PriorityFeeNeededFailure"/>), or it had no room again
-            /// or with no attempt left to ask it once more: the fee is paid first.
+            /// Its places are full and it asked for the priority fee (<see cref="PriorityFeeNeededFailure"/>), or it gave the ceremony's
+            /// place away again (<see cref="DkgAttempt.LostPlace"/>), or once with no attempt left to ask it once more: the fee is paid first.
+            /// Not one that had no room for another reason: its limits for one leader or network, or its checks, are not opened by a fee.
             /// </summary>
             AskedForFee,
             /// <summary>It failed a recent ceremony (<see cref="RecentDkgFailures"/>), and may fail this one.</summary>
@@ -391,10 +394,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// out as one shown at fault is (<see cref="RecentDkgFailures"/>), for <see cref="LeftOutAfter"/>, and like it comes back
         /// before a ceremony falls short. A completed ceremony does not clear the count: one that fails every other time is known.
         /// <para>
-        /// An answer that it has no room, or holds the ceremony no more, is not counted: a leader can bring it about at a validator of
-        /// its choice, with the abort of its own ceremony or a fee, and had others' creations go without that validator. Such an
-        /// answer costs an attempt no longer than the others take. One that kept the ceremony waiting for it is counted
-        /// (<see cref="NoRoomSaidWithin"/>): nothing makes a validator that has no room slow to say so.
+        /// Not counted is what another can bring about at a validator of its choice, to have others' ceremonies go without it: an answer
+        /// that it has no room, is busy, or holds the ceremony no more, however long it took (a leader's abort or fee, or a request
+        /// that holds its session); and a refusal of the start (a key it was made to keep under the ceremony's UID, a tip a block apart).
         /// </para>
         /// </summary>
         internal static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (int Times, long Last)> UnshownDkgFailures = new(StringComparer.Ordinal);
@@ -402,8 +404,6 @@ namespace VerifiedXCore.Bitcoin.Services
         public const long UnshownDkgFailureKeptSeconds = 24 * 3600;
         /// <summary>Failures nearer to the last one counted than this are the same one: a short outage met by several ceremonies at once is one failure.</summary>
         public const long UnshownDkgFailureApartSeconds = 600;
-        /// <summary>How soon a validator that has no room for a ceremony says so, its request sent up to three times two seconds apart (<see cref="SendRetryingBusy"/>).</summary>
-        internal static readonly TimeSpan NoRoomSaidWithin = TimeSpan.FromSeconds(10);
 
         /// <summary>How long a participant that failed <paramref name="times"/> ceremonies, unshown, is left out: an hour from the second, twice as long each time, <see cref="DkgFailureMemorySeconds"/> at most.</summary>
         internal static long LeftOutAfter(int times) => times < 2 ? 0 : Math.Min(DkgFailureMemorySeconds, 3600L << Math.Min(times - 2, 3));
@@ -474,12 +474,12 @@ namespace VerifiedXCore.Bitcoin.Services
             // Participants that did nothing wrong in this ceremony sit out while the participation floor holds without them, and
             // come back before a shortfall is declared, the ones that cost least first (DkgSitsOut). Dropped as failing, as they
             // were, they used up what the floor can spare, and one ordinary failure more ended a ceremony they would have completed.
-            var sittingOut = new Dictionary<string, (DkgSitsOut Why, string Reason)>(StringComparer.Ordinal);
+            var sittingOut = new Dictionary<string, (DkgSitsOut Why, string Reason, int Attempt)>(StringComparer.Ordinal);
             var hadNoRoom = new HashSet<string>(StringComparer.Ordinal);   // came back after having no room: dropped if it has none again
             var now = TimeUtil.GetTime();
             foreach (var v in participants)
                 if (RecentDkgFailures.TryGetValue(v.ValidatorAddress, out var known) && known.Until > now)
-                    sittingOut[v.ValidatorAddress] = (DkgSitsOut.FailedLately, $"failed a recent key ceremony ({known.Reason})");
+                    sittingOut[v.ValidatorAddress] = (DkgSitsOut.FailedLately, $"failed a recent key ceremony ({known.Reason})", 0); // before the first attempt
             if (sittingOut.Count > 0)
                 LogUtility.Log($"[FROST MPC] {sittingOut.Count} validator(s) failed a recent key ceremony and sit out while the participation floor holds without them: " +
                     string.Join(", ", sittingOut.Keys), "FrostMPCService.CoordinateDKGCeremony");
@@ -496,7 +496,6 @@ namespace VerifiedXCore.Bitcoin.Services
             var spare = SpareForTheFloor(participants.Count, participantShortfall);
             var fewAttempts = attempts - 1 - spare < 4;
             var order = fewAttempts ? new[] { DkgSitsOut.UploadBudget, DkgSitsOut.AskedForFee, DkgSitsOut.NoRoom, DkgSitsOut.FailedLately } : Enum.GetValues<DkgSitsOut>();
-            int Turn(DkgSitsOut why) => Array.IndexOf(order, why);
             bool NoneToSpare() => !fewAttempts && attempts - run.Attempts - 1 - Math.Max(0, spare - run.Excluded.Count) <= (feeAsked ? 0 : 2);
             FrostDkgRun Ended()
             {
@@ -514,26 +513,32 @@ namespace VerifiedXCore.Bitcoin.Services
                     break;
                 }
                 participants = participants.Where(v => !run.Excluded.ContainsKey(v.ValidatorAddress)).ToList();
-                int CountWith(int back) => participants.Count(v => !sittingOut.TryGetValue(v.ValidatorAddress, out var sits) || Turn(sits.Why) <= back);
-                var comeBack = -1;
-                var shortfall = ShortfallOf(CountWith(comeBack));
-                while (shortfall != null && comeBack < order.Length - 1) shortfall = ShortfallOf(CountWith(++comeBack));
+                var back = new List<KeyValuePair<string, (DkgSitsOut Why, string Reason, int Attempt)>>();
+                var shortfall = ShortfallOf(participants.Count - sittingOut.Count);
+                foreach (var next in sittingOut.GroupBy(sits => sits.Value.Why).OrderBy(group => Array.IndexOf(order, group.Key)).ToList())
+                {
+                    if (shortfall == null) break;
+                    back.AddRange(next);
+                    shortfall = ShortfallOf(participants.Count - sittingOut.Count + back.Count);
+                }
                 if (shortfall != null)
                 {
                     run.Error = run.Excluded.Count == 0 ? shortfall
                         : $"{shortfall} {run.Excluded.Count} validator(s) were dropped after failing the ceremony.";
                     break;
                 }
-                // No attempt left to spare on more of them taking turns: nobody is left out for the budget from here on, and those
-                // that asked for the fee come back though the floor holds without them.
-                var noneToSpare = NoneToSpare();
-                if (noneToSpare) sendWholeSet = true;
-                var back = sittingOut.Where(sits => Turn(sits.Value.Why) <= comeBack || (noneToSpare && sits.Value.Why is DkgSitsOut.UploadBudget or DkgSitsOut.AskedForFee)).ToList();
+                // No attempt left to spare on more of them taking turns: from here on nobody is left out for the budget, one that has no
+                // room is dropped, and those that asked for the fee come back though the floor holds without them.
+                if (NoneToSpare())
+                {
+                    sendWholeSet = true;
+                    back = back.Union(sittingOut.Where(sits => sits.Value.Why is DkgSitsOut.UploadBudget or DkgSitsOut.AskedForFee)).ToList();
+                }
                 if (back.Count > 0)
                 {
                     var asking = back.Count(sits => sits.Value.Why == DkgSitsOut.AskedForFee);
                     var paid = false;
-                    if (asking > 0)
+                    if (asking > 0 && !feeAsked)
                     {
                         // Validators whose places were full and that asked for the priority fee: it is sent once, only here, where the
                         // ceremony cannot do without them (a validator's word that its places are full is not checked) and has an
@@ -552,7 +557,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     {
                         sittingOut.Remove(address);
                         if (sits.Why == DkgSitsOut.UploadBudget) sendWholeSet = true;
-                        if (sits.Why is DkgSitsOut.NoRoom or DkgSitsOut.AskedForFee) hadNoRoom.Add(address);
+                        else if (sits.Attempt > 0) hadNoRoom.Add(address);
                     }
                     // Any of them may be a block behind the fee: one that has no room in the attempt after it sits out once more, whatever came before.
                     if (paid) hadNoRoom.Clear();
@@ -588,17 +593,19 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
 
                 run.Error = outcome.Error ?? "The key ceremony failed.";
+                // No fee wins a place for a start that a web wallet's owner signed alone (FrostSessionStorage.DkgPlaceToTake).
+                var feeWinsAPlace = auth == null || auth.Coordinator != null;
                 bool SaidNoRoom(string address, string reason) => (reason == PriorityFeeNeededFailure || outcome.Busy.Contains(address)) && !outcome.Proven.Contains(address);
                 foreach (var (address, reason) in outcome.Failed)
                 {
                     var mayComeBack = attemptsToSpare && !hadNoRoom.Contains(address);
                     DkgSitsOut? why = reason == UploadBudgetLeftOutFailure ? (sendWholeSet ? null : DkgSitsOut.UploadBudget)
                         : !SaidNoRoom(address, reason) ? null
-                        : !feeAsked && (reason == PriorityFeeNeededFailure || !mayComeBack) ? DkgSitsOut.AskedForFee
+                        : !feeAsked && feeWinsAPlace && (reason == PriorityFeeNeededFailure || (outcome.LostPlace.Contains(address) && !mayComeBack)) ? DkgSitsOut.AskedForFee
                         : mayComeBack ? DkgSitsOut.NoRoom : null;
                     if (why != null)
                     {
-                        sittingOut[address] = (why.Value, reason);
+                        sittingOut[address] = (why.Value, reason, attempt);
                         LogUtility.Log($"[FROST MPC] DKG attempt {attempt}: {address} sits out — {reason}", "FrostMPCService.CoordinateDKGCeremony");
                         continue;
                     }
@@ -611,8 +618,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 // floor can spare are likely this node's own connection. In a ceremony a web wallet's owner signed alone
                 // anybody can send the rounds' messages, so a participant that refuses them is not counted.
                 var unshown = outcome.Failed.Where(f => !outcome.Proven.Contains(f.Key) && f.Value != UploadBudgetLeftOutFailure
-                    && (!SaidNoRoom(f.Key, f.Value) || outcome.KeptWaiting.Contains(f.Key))).ToList();
-                if (unshown.Count <= spare && (auth == null || auth.Coordinator != null))
+                    && !SaidNoRoom(f.Key, f.Value) && !outcome.RefusedStart.Contains(f.Key)).ToList();
+                if (unshown.Count <= spare && feeWinsAPlace)
                     foreach (var (address, reason) in unshown)
                         if (noted.Add(address)) NoteUnshownDkgFailure(address, reason);
                 if (outcome.Failed.Count == 0)
@@ -635,13 +642,16 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         internal static bool HadNoRoom(System.Net.HttpStatusCode answer, bool started) =>
             answer is System.Net.HttpStatusCode.TooManyRequests or System.Net.HttpStatusCode.ServiceUnavailable
-                || (started && answer is System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.RequestEntityTooLarge);
+                || (started && LostItsPlace(answer));
 
-        /// <summary>Books a step's validators that had no room, each with whether it took its time to say so.</summary>
-        private static void NoteNoRoom(IReadOnlyDictionary<string, bool> noRoom, HashSet<string>? busy, HashSet<string>? keptWaiting)
+        /// <summary>Whether that answer of a validator that took the start says that it holds the ceremony no more, not only that it is busy.</summary>
+        private static bool LostItsPlace(System.Net.HttpStatusCode answer) => answer is System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.RequestEntityTooLarge;
+
+        /// <summary>Books a step's validators that had no room, each with whether it lost the place it had.</summary>
+        private static void NoteNoRoom(IReadOnlyDictionary<string, bool> noRoom, HashSet<string>? busy, HashSet<string>? lostPlace)
         {
             busy?.UnionWith(noRoom.Keys);
-            keptWaiting?.UnionWith(noRoom.Where(v => v.Value).Select(v => v.Key));
+            lostPlace?.UnionWith(noRoom.Where(v => v.Value).Select(v => v.Key));
         }
 
         /// <summary>
@@ -702,8 +712,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         /// <param name="completion">When the answer is returned: <see cref="HttpCompletionOption.ResponseHeadersRead"/> for a
         /// caller that reads the body itself within a bound, so a peer's long reply is never held whole first.</param>
+        /// <param name="busy">Told of each such answer that is asked again: the time may end before the next one.</param>
         internal static async Task<HttpResponseMessage> SendRetryingBusy(HttpClient client, Func<HttpRequestMessage> make, int tries = 3, CancellationToken cancel = default,
-            HttpCompletionOption completion = HttpCompletionOption.ResponseContentRead)
+            HttpCompletionOption completion = HttpCompletionOption.ResponseContentRead, Action? busy = null)
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancel);
             deadline.CancelAfter(client.Timeout);
@@ -720,6 +731,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
                 // "Too many" (429) is asked again as "busy" is: a count of checks or asks full a moment, the caller's share of it back soon.
                 if ((response.StatusCode != System.Net.HttpStatusCode.ServiceUnavailable && response.StatusCode != System.Net.HttpStatusCode.TooManyRequests) || i >= tries) return response;
+                busy?.Invoke();
                 response.Dispose();
                 await Task.Delay(TimeSpan.FromSeconds(2), deadline.Token);
             }
@@ -814,7 +826,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 progressCallback?.Invoke(1, 30);
                 var reader = ReadSigner(leaderAddress, preSignedAuth);
                 var pullsRound2 = new HashSet<string>(StringComparer.Ordinal);
-                var commitments = await CollectDKGRound1Commitments(sessionId, validators, reader, pullsRound2, attempt.Busy, attempt.KeptWaiting);
+                var commitments = await CollectDKGRound1Commitments(sessionId, validators, reader, pullsRound2, attempt.Busy, attempt.LostPlace);
                 foreach (var v in validators.Where(v => !commitments.ContainsKey(v.ValidatorAddress)))
                     attempt.Failed[v.ValidatorAddress] = "did not provide a Round 1 commitment" + (attempt.Busy.Contains(v.ValidatorAddress) ? " (it had no room left for the ceremony)" : "");
                 if (attempt.Failed.Count == 0)
@@ -848,7 +860,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 // Round 2: shares generated by each validator and delivered to each recipient.
                 progressCallback?.Invoke(2, 50);
-                await CoordinateShareDistribution(sessionId, validators, commitments, leaderAddress, preSignedAuth, attempt.Failed, attempt.StartBodyHash, keys, attempt.Proven, pullsRound2, attempt.Busy, reader, attempt.KeptWaiting);
+                await CoordinateShareDistribution(sessionId, validators, commitments, leaderAddress, preSignedAuth, attempt.Failed, attempt.StartBodyHash, keys, attempt.Proven, pullsRound2, attempt.Busy, reader, attempt.LostPlace);
                 if (attempt.Failed.Count > 0)
                 {
                     attempt.Error = $"Round 2 failed for {attempt.Failed.Count} of {validators.Count} validators.";
@@ -860,7 +872,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 // Results: every participant must have finished with the same key and attested it.
                 progressCallback?.Invoke(3, 85);
                 attempt.Result = await AggregateDKGResult(sessionId, contractUid, validators, threshold, leaderAddress, attempt.Failed, rekeyOf,
-                    requirePossession: FrostDkgAttestation.PossessionRequiredAtTip(validators.Count > 0 && validators.All(v => v.IsS3C), rekeyOf), round1Commitments: commitments, reader: reader, proven: attempt.Proven, busy: attempt.Busy, keptWaiting: attempt.KeptWaiting);
+                    requirePossession: FrostDkgAttestation.PossessionRequiredAtTip(validators.Count > 0 && validators.All(v => v.IsS3C), rekeyOf), round1Commitments: commitments, reader: reader, proven: attempt.Proven, busy: attempt.Busy, lostPlace: attempt.LostPlace);
                 if (attempt.Result == null)
                     await AbortDkgAttempt(sessionId, leaderAddress, validators, preSignedAuth);
                 if (attempt.Result == null)
@@ -990,9 +1002,9 @@ namespace VerifiedXCore.Bitcoin.Services
 
             var failures = new System.Collections.Concurrent.ConcurrentDictionary<string, string>();
             var noRoom = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>();
+            var refused = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>();
             var tasks = validators.Select(async validator =>
             {
-                var asked = System.Diagnostics.Stopwatch.StartNew();
                 try
                 {
                     // FIND-007 Fix: Defensive IP validation before HTTP call (last resort)
@@ -1016,7 +1028,8 @@ namespace VerifiedXCore.Bitcoin.Services
                         // (CoordinateDKGCeremony), not by leaving the validator out.
                         failures[validator.ValidatorAddress] = errorBody.Contains(VerifiedXCore.Bitcoin.FROST.DkgPriorityFee.Marker, StringComparison.Ordinal)
                             ? PriorityFeeNeededFailure : $"refused the DKG start (HTTP {(int)response.StatusCode})";
-                        if (HadNoRoom(response.StatusCode, started: false)) noRoom[validator.ValidatorAddress] = asked.Elapsed > NoRoomSaidWithin;
+                        if (HadNoRoom(response.StatusCode, started: false)) noRoom[validator.ValidatorAddress] = false;
+                        else refused[validator.ValidatorAddress] = true;
                     }
                 }
                 catch (Exception ex)
@@ -1029,7 +1042,8 @@ namespace VerifiedXCore.Bitcoin.Services
             await Task.WhenAll(tasks);
 
             foreach (var (address, reason) in failures) failed[address] = reason;
-            NoteNoRoom(noRoom, busy, attempt?.KeptWaiting);
+            NoteNoRoom(noRoom, busy, null);
+            attempt?.RefusedStart.UnionWith(refused.Keys);
             LogUtility.Log($"[FROST MPC] DKG Start broadcast: {validators.Count - failures.Count}/{validators.Count} joined",
                 "FrostMPCService.BroadcastDKGStart");
         }
@@ -1080,7 +1094,7 @@ namespace VerifiedXCore.Bitcoin.Services
             (string Caller, Func<string, string?> Sign)? reader = null,
             HashSet<string>? pullsRound2 = null,
             HashSet<string>? busy = null,
-            HashSet<string>? keptWaiting = null)
+            HashSet<string>? lostPlace = null)
         {
             var commitments = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.Ordinal);
             var noRoom = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
@@ -1095,14 +1109,13 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 var tasks = validators.Select(async validator =>
                 {
-                    var asked = System.Diagnostics.Stopwatch.StartNew();
                     try
                     {
                         var url = $"http://{validator.IPAddress}:{Globals.FrostValidatorPort}/frost/dkg/round1/{sessionId}";
                         var response = await SendRetryingBusy(_httpClient, () => SignedRead(url, VerifiedXCore.Bitcoin.FROST.FrostReadAuth.DkgRound1, sessionId, reader, validator.ValidatorAddress));
                         if (!response.IsSuccessStatusCode)
                         {
-                            if (HadNoRoom(response.StatusCode, started: true)) noRoom[validator.ValidatorAddress] = asked.Elapsed > NoRoomSaidWithin;
+                            if (HadNoRoom(response.StatusCode, started: true)) noRoom[validator.ValidatorAddress] = LostItsPlace(response.StatusCode);
                             return;
                         }
 
@@ -1139,7 +1152,7 @@ namespace VerifiedXCore.Bitcoin.Services
             LogUtility.Log($"[FROST MPC] Collected {commitments.Count}/{validators.Count} commitments",
                 "FrostMPCService.CollectDKGRound1Commitments");
             if (pullsRound2 != null) foreach (var address in pulls.Keys) pullsRound2.Add(address);
-            NoteNoRoom(noRoom, busy, keptWaiting);
+            NoteNoRoom(noRoom, busy, lostPlace);
             return commitments.ToDictionary(kvp => kvp.Key, kvp => kvp.Value, StringComparer.Ordinal);
         }
 
@@ -1225,7 +1238,7 @@ namespace VerifiedXCore.Bitcoin.Services
             IReadOnlySet<string>? pullsRound2 = null,
             HashSet<string>? busy = null,
             (string Caller, Func<string, string?> Sign)? reader = null,
-            HashSet<string>? keptWaiting = null)
+            HashSet<string>? lostPlace = null)
         {
             LogUtility.Log($"[FROST MPC] Coordinating share distribution for {validators.Count} validators (parallel)...",
                 "FrostMPCService.CoordinateShareDistribution");
@@ -1252,7 +1265,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
             var round2Tasks = validators.Select(async validator =>
             {
-                var asked = System.Diagnostics.Stopwatch.StartNew();
+                var saidBusy = false;
                 try
                 {
                     var url = $"http://{validator.IPAddress}:{Globals.FrostValidatorPort}/frost/dkg/round2/{sessionId}";
@@ -1298,7 +1311,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (response == null)
                     {
                         // Asked again on a reset or a "busy" answer (its memory budget, or the session's lock, held a moment).
-                        response = await SendRetryingBusy(_ceremonyHttpClient, () => Make(commitmentPayload, round2Signature, false));
+                        response = await SendRetryingBusy(_ceremonyHttpClient, () => Make(commitmentPayload, round2Signature, false), busy: () => saidBusy = true);
                         responseBody = await response.Content.ReadAsStringAsync();
                     }
                     responseBody ??= await response.Content.ReadAsStringAsync();
@@ -1307,7 +1320,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         LogUtility.Log($"[FROST MPC] DKG Round 2 REJECTED by {validator.ValidatorAddress}: HTTP {(int)response.StatusCode} — {responseBody}",
                             "FrostMPCService.CoordinateShareDistribution");
                         generationFailures[validator.ValidatorAddress] = $"did not generate Round 2 shares (HTTP {(int)response.StatusCode})";
-                        if (HadNoRoom(response.StatusCode, started: true)) noRoom[validator.ValidatorAddress] = asked.Elapsed > NoRoomSaidWithin;
+                        if (HadNoRoom(response.StatusCode, started: true)) noRoom[validator.ValidatorAddress] = LostItsPlace(response.StatusCode);
                         return;
                     }
                     var json = JObject.Parse(responseBody);
@@ -1328,7 +1341,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     LogUtility.Log($"[FROST MPC] Failed to collect Round 2 shares from {validator.ValidatorAddress}: {ex.Message}",
                         "FrostMPCService.CoordinateShareDistribution");
                     generationFailures[validator.ValidatorAddress] = "did not answer Round 2";
-                    if (ex is HttpRequestException && await HoldsItNoMore(sessionId, validator, reader)) noRoom[validator.ValidatorAddress] = asked.Elapsed > NoRoomSaidWithin;
+                    if (ex is HttpRequestException && await HoldsItNoMore(sessionId, validator, reader)) noRoom[validator.ValidatorAddress] = true;
+                    else if (saidBusy) noRoom[validator.ValidatorAddress] = false; // busy to the end of its time: its session held by others' requests
                 }
             });
             await Task.WhenAll(round2Tasks);
@@ -1347,7 +1361,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (!generationFailures.IsEmpty)
             {
                 foreach (var (address, reason) in generationFailures) failed[address] = reason;
-                NoteNoRoom(noRoom, busy, keptWaiting);
+                NoteNoRoom(noRoom, busy, lostPlace);
                 return;
             }
             LogUtility.Log($"[FROST MPC] Collected Round 2 shares from {allGeneratedShares.Count}/{validators.Count} validators. Redistributing...",
@@ -1383,7 +1397,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var accusations = new System.Collections.Concurrent.ConcurrentBag<(string Accuser, string Accused, string? Signature)>();
             var distributeTasks = validators.Select(async validator =>
             {
-                var asked = System.Diagnostics.Stopwatch.StartNew();
+                var saidBusy = false;
                 try
                 {
                     var url = $"http://{validator.IPAddress}:{Globals.FrostValidatorPort}/frost/dkg/shares/{sessionId}";
@@ -1405,11 +1419,11 @@ namespace VerifiedXCore.Bitcoin.Services
                         VerifiedXCore.Bitcoin.FROST.FrostCeremonyPostAuth.Add(request, VerifiedXCore.Bitcoin.FROST.FrostCeremonyPostAuth.SharesStep, sessionId,
                             validator.ValidatorAddress, Encoding.UTF8.GetByteCount(redistributePayload), SignContent);
                         return request;
-                    });
+                    }, busy: () => saidBusy = true);
                     if (!response.IsSuccessStatusCode)
                     {
                         deliveryFailures[validator.ValidatorAddress] = $"did not accept its Round 2 shares (HTTP {(int)response.StatusCode})";
-                        if (HadNoRoom(response.StatusCode, started: true)) noRoom[validator.ValidatorAddress] = asked.Elapsed > NoRoomSaidWithin;
+                        if (HadNoRoom(response.StatusCode, started: true)) noRoom[validator.ValidatorAddress] = LostItsPlace(response.StatusCode);
                         return;
                     }
                     try
@@ -1433,7 +1447,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     LogUtility.Log($"[FROST MPC] Failed to distribute shares to {validator.ValidatorAddress}: {ex.Message}",
                         "FrostMPCService.CoordinateShareDistribution");
                     deliveryFailures[validator.ValidatorAddress] = "did not answer the share delivery";
-                    if (ex is HttpRequestException && await HoldsItNoMore(sessionId, validator, reader)) noRoom[validator.ValidatorAddress] = asked.Elapsed > NoRoomSaidWithin;
+                    if (ex is HttpRequestException && await HoldsItNoMore(sessionId, validator, reader)) noRoom[validator.ValidatorAddress] = true;
+                    else if (saidBusy) noRoom[validator.ValidatorAddress] = false; // busy to the end of its time: its session held by others' requests
                 }
             });
             await Task.WhenAll(distributeTasks);
@@ -1442,7 +1457,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 (accusations.IsEmpty ? "" : $", {accusations.Count} share report(s)"), "FrostMPCService.CoordinateShareDistribution");
 
             foreach (var (address, reason) in deliveryFailures) failed[address] = reason;
-            NoteNoRoom(noRoom, busy, keptWaiting);
+            NoteNoRoom(noRoom, busy, lostPlace);
 
             // Each signed report is settled by the share itself (FrostDkgBlame.DisputedShareIsGood): its dealer reveals the
             // key it sealed it with, and whoever was wrong is dropped. A report without a valid signature drops nobody
@@ -1578,7 +1593,7 @@ namespace VerifiedXCore.Bitcoin.Services
             (string Caller, Func<string, string?> Sign)? reader = null,
             HashSet<string>? proven = null,
             HashSet<string>? busy = null,
-            HashSet<string>? keptWaiting = null)
+            HashSet<string>? lostPlace = null)
         {
             LogUtility.Log($"[FROST MPC] Collecting DKG results from {validators.Count} validators...", "FrostMPCService.AggregateDKGResult");
 
@@ -1587,7 +1602,6 @@ namespace VerifiedXCore.Bitcoin.Services
             var noRoom = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
             var resultTasks = validators.Select(async validator =>
             {
-                var asked = System.Diagnostics.Stopwatch.StartNew();
                 try
                 {
                     var url = $"http://{validator.IPAddress}:{Globals.FrostValidatorPort}/frost/dkg/result/{sessionId}";
@@ -1595,7 +1609,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     var response = await SendRetryingBusy(_httpClient, () => SignedRead(url, VerifiedXCore.Bitcoin.FROST.FrostReadAuth.DkgResult, sessionId, asReader, validator.ValidatorAddress));
                     if (!response.IsSuccessStatusCode)
                     {
-                        if (HadNoRoom(response.StatusCode, started: true)) noRoom[validator.ValidatorAddress] = asked.Elapsed > NoRoomSaidWithin;
+                        if (HadNoRoom(response.StatusCode, started: true)) noRoom[validator.ValidatorAddress] = LostItsPlace(response.StatusCode);
                         return;
                     }
                     var json = JObject.Parse(await response.Content.ReadAsStringAsync());
@@ -1625,7 +1639,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
             foreach (var v in validators.Where(v => !results.ContainsKey(v.ValidatorAddress)))
                 failed[v.ValidatorAddress] = "did not finish the key ceremony";
-            NoteNoRoom(noRoom, busy, keptWaiting);
+            NoteNoRoom(noRoom, busy, lostPlace);
             if (results.IsEmpty)
                 return null;
 

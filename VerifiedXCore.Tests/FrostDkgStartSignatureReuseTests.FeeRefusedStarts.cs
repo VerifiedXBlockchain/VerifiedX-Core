@@ -296,6 +296,67 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A validator (this node's own FROST server) refuses the start for a reason no fee answers: the ceremonies one network may have
+        /// there, the age of the owner's signature, a full room for a start its owner signed alone. The coordinator asks once more, and
+        /// pays nothing; nor does it hold any answer to the start against the validator, one it was brought to by the owner included.
+        /// </summary>
+        [Theory]
+        [InlineData("its network's ceremonies")]
+        [InlineData("an old signature")]
+        [InlineData("a full room, signed alone")]
+        [InlineData("a key under the ceremony's name")]
+        public async Task AStartRefusedForWhatNoFeeAnswers_IsNotPaidFor_NorHeldAgainstTheValidator(string why)
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: false);
+            using var checks = new CountedChecks();
+            var owner = Signers[3];
+            AccountData.GetAccounts().InsertSafe(new Account { Address = owner.Address, PublicKey = owner.Pub, PrivateKey = owner.Key.secret.ToString("x") });
+            using var room = new FewPlaces(owner.Address) { Paid = 0M };
+            var (full, uid) = (Globals.ValidatorAddress, FrostDkgAttestation.NewContractUid(owner.Address));
+            var hasAKey = why.StartsWith("a key");
+            if (why.StartsWith("its network")) for (var i = 0; i < FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE; i++) UnderWayFrom(StartedFrom);
+            if (why.StartsWith("a full")) EveryPlaceTaken();
+            if (hasAKey) FrostValidatorKeyStore.SaveKeyPackage(new FrostValidatorKeyStore { SmartContractUID = uid, ValidatorAddress = full, KeyPackage = "{}", PubkeyPackage = "{}", GroupPublicKey = "aa" });
+            var at = TimeUtil.GetTime() - (why.StartsWith("an old") ? FrostSessionStorage.DKG_START_MAX_AGE_SECONDS + 60 : 0);
+            var auths = why.StartsWith("an old") || why.StartsWith("a full") ? Enumerable.Range(0, 6).Select(_ => FrostDkgLeaderAuth.NewSessionId(owner.Address)).Select(id =>
+                new PreSignedLeaderAuth { SessionId = id, StartTimestamp = at, StartSignature = SignedBy(owner, $"{id}.{owner.Address}.{at}") }).ToList() : null;
+            var validators = Signers.Select((s, i) => new VBTCValidator { ValidatorAddress = s.Address, IPAddress = $"45.33.{i}.7", FrostPublicKey = s.Pub }).ToList();
+            var fullIp = validators.Single(v => v.ValidatorAddress == full).IPAddress;
+            var answers = new List<(HttpStatusCode Status, string Body)>();
+            var prior = FrostMPCService.SigningHttpForTests;
+            FrostMPCService.SigningHttpForTests = new HttpClient(new Handler(async request =>
+            {
+                HttpResponseMessage Answer(HttpStatusCode status, string text) => new(status) { Content = new StringContent(text, Encoding.UTF8, "application/json") };
+                var path = request.RequestUri!.AbsolutePath;
+                if (request.RequestUri.Host != fullIp) return path == "/frost/dkg/start" ? Answer(HttpStatusCode.OK, "{\"Success\":true}") : Answer(HttpStatusCode.NotFound, "{}");
+                var (status, body) = await SendFrom(server, StartedFrom, request.Method.Method, path, body: request.Content == null ? null : await request.Content.ReadAsStringAsync());
+                if (path == "/frost/dkg/start") answers.Add((status, body));
+                return Answer(status, body);
+            })) { Timeout = TimeSpan.FromSeconds(30) };
+            FrostMPCService.UnshownDkgFailures.Clear();
+            var (paid, attempts) = (0, 0);
+            try
+            {
+                var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, validators, 51, preSignedAuths: auths,
+                    participantShortfall: n => n >= validators.Count ? null : $"Only {n} validator(s) are reachable",
+                    payPriorityFee: () => { paid++; room.Paid = FrostSessionStorage.DkgPriorityFeePerPlace; return Task.FromResult(true); });
+                Assert.Null(run.Result);
+                Assert.Contains(full, run.Excluded.Keys);
+                attempts = run.Attempts;
+                Assert.Empty(FrostMPCService.UnshownDkgFailures);
+            }
+            finally
+            {
+                FrostMPCService.SigningHttpForTests = prior;
+                FrostMPCService.UnshownDkgFailures.Clear();
+            }
+            Assert.Equal(0, paid);
+            Assert.All(answers, a => Assert.True(a.Status == (hasAKey ? HttpStatusCode.Conflict : HttpStatusCode.TooManyRequests) && !a.Body.Contains(DkgPriorityFee.Marker), a.Body));
+            Assert.Equal(hasAKey ? 1 : 2, attempts);
+        }
+
+        /// <summary>
         /// A creation that paid nothing has a validator's last free place, and a leader that paid takes it. The coordinator, answered "no
         /// such session", dropped that validator as one that gave no commitment, and the creation ended with its fee never sent. It asks
         /// the validator again now, is told of the fee, pays it once, and has its place.

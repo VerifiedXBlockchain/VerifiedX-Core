@@ -116,12 +116,14 @@ namespace VerifiedXCore.Tests
                         _ => "did not generate Round 2 shares",
                     };
                     if (does is not (Does.Fails or Does.IsOverTheBudget)) attempt.Busy.Add(a);
+                    if (does == Does.LosesItsPlace) attempt.LostPlace.Add(a);
                 }
                 if (atTheStart.Failed.Count == 0)
                     foreach (var a in here.Where(a => !seen && LosesItsPlaceAt.TryGetValue(a, out var at) && Attempts >= at).ToList()) // not once this leader paid
                     {
                         later.Failed[a] = "did not provide a Round 1 commitment (HTTP 404)";
                         later.Busy.Add(a);
+                        later.LostPlace.Add(a);
                         LosesItsPlaceAt.Remove(a);
                         FullFrom[a] = Attempts + 1;
                     }
@@ -328,6 +330,13 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>An owner's attempts, signed for a coordinator that may win a place with the fee.</summary>
+        private static List<PreSignedLeaderAuth> Delegated(int attempts)
+        {
+            var coordinator = VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.NewFor(Guid.NewGuid().ToString());
+            return Enumerable.Range(0, attempts).Select(i => new PreSignedLeaderAuth { SessionId = "s" + i, StartSignature = "x", Coordinator = coordinator }).ToList();
+        }
+
         /// <summary>
         /// A web wallet's owner signs six attempts beforehand. Two validators that had no room, asked once more before the fee is paid, used
         /// them up; the fee goes first there, and the creation completes as it did when they were not asked at all.
@@ -342,10 +351,44 @@ namespace VerifiedXCore.Tests
             var network = new Network(n) { InTurn = true };
             foreach (var a in network.Names(0, 2)) network.Acting[a] = new Queue<Does>(new[] { Does.HasNoRoom, Does.AsksForTheFee });
             foreach (var a in network.Names(2, network.Spare)) network.FullFrom[a] = 3;
-            var signed = Enumerable.Range(0, FrostMPCService.MaxPreSignedDkgAttempts).Select(i => new PreSignedLeaderAuth { SessionId = "s" + i, StartSignature = "x" }).ToList();
+            var signed = Delegated(FrostMPCService.MaxPreSignedDkgAttempts);
             var run = await network.Create(signed: signed);
             Assert.True(run.Result != null, $"{run.Error} after {run.Attempts}");
             Assert.Equal((4, 1), (run.Attempts, network.Paid));
+        }
+
+        /// <summary>
+        /// The fee wins a place in a full room, and nothing else: validators that say again and again that they have no room for another
+        /// reason (their limit for one network, their checks, the start's age) are not answered by it, however many the ceremony lacks. Nor
+        /// does it win one for a start that a web wallet's owner signed alone.
+        /// </summary>
+        [Theory]
+        [InlineData(10)]
+        [InlineData(162)]
+        [InlineData(512)]
+        public async Task NoFeeIsPaid_ForARefusalItCannotAnswer(int n)
+        {
+            foreach (var turns in new[] { false, true })
+            {
+                var network = new Network(n) { InTurn = turns };
+                foreach (var a in network.Names(0, network.Spare + 1)) network.Acting[a] = new Queue<Does>(Enumerable.Repeat(Does.HasNoRoom, 100));
+                ForgetFailures();
+                var run = await network.Create(mayPay: false);
+                Assert.Null(run.Result);
+                Assert.Empty(FrostMPCService.UnshownDkgFailures);
+
+                // A moment only: they are asked again, and it completes.
+                var forAMoment = new Network(n) { InTurn = turns };
+                foreach (var a in forAMoment.Names(0, forAMoment.Spare + 1)) forAMoment.HasNoRoomAt[a] = 1;
+                Assert.Equal(n, (await forAMoment.Create(mayPay: false)).Result!.ParticipantAddresses.Count);
+            }
+            var signed = Enumerable.Range(0, FrostMPCService.MaxPreSignedDkgAttempts).Select(i => new PreSignedLeaderAuth { SessionId = "s" + i, StartSignature = "x" }).ToList();
+            foreach (var does in new[] { Does.LosesItsPlace, Does.AsksForTheFee })
+            {
+                var alone = new Network(n);
+                foreach (var a in alone.Names(0, alone.Spare + 1)) alone.Acting[a] = new Queue<Does>(Enumerable.Repeat(does, 100));
+                Assert.Null((await alone.Create(mayPay: false, signed: signed)).Result);
+            }
         }
 
         /// <summary>
@@ -428,20 +471,55 @@ namespace VerifiedXCore.Tests
                 var others = ids.Where(kv => kv.Key != validators[i].ValidatorAddress).ToDictionary(kv => kv.Value, _ => FrostShareCrypto.Prefix + "00");
                 return (HttpStatusCode.OK, JsonConvert.SerializeObject(new { Success = true, GeneratedShares = JsonConvert.SerializeObject(others) }));
             }));
-            var (failed, busy) = (new Dictionary<string, string>(), new HashSet<string>());
+            var (failed, busy, lostPlace) = (new Dictionary<string, string>(), new HashSet<string>(), new HashSet<string>());
             var (priorCeremony, priorSigning) = (FrostMPCService.CeremonyHttpForTests, FrostMPCService.SigningHttpForTests);
             try
             {
                 FrostMPCService.CeremonyHttpForTests = FrostMPCService.SigningHttpForTests = client;
                 if (step == "result")
-                    Assert.Null(await FrostMPCService.AggregateDKGResult("sid", "uid", validators, 51, "xLeader", failed, reader: ("xLeader", _ => null), busy: busy));
+                    Assert.Null(await FrostMPCService.AggregateDKGResult("sid", "uid", validators, 51, "xLeader", failed, reader: ("xLeader", _ => null), busy: busy, lostPlace: lostPlace));
                 else
                     await FrostMPCService.CoordinateShareDistribution("sid", validators, validators.ToDictionary(v => v.ValidatorAddress, _ => "{}"), "xLeader",
-                        new PreSignedLeaderAuth { ShareDistributionSignature = "signed", ShareDistributionTimestamp = 1 }, failed, busy: busy);
+                        new PreSignedLeaderAuth { ShareDistributionSignature = "signed", ShareDistributionTimestamp = 1 }, failed, busy: busy, lostPlace: lostPlace);
             }
             finally { (FrostMPCService.CeremonyHttpForTests, FrostMPCService.SigningHttpForTests) = (priorCeremony, priorSigning); }
             Assert.Equal(count, failed.Count);
+            Assert.Equal(new[] { "xS000", "xS003", "xS004" }, lostPlace.OrderBy(a => a, StringComparer.Ordinal)); // not those that were busy
             Assert.Equal(validators.Take(hadNoRoom).Select(v => v.ValidatorAddress), busy.OrderBy(a => a, StringComparer.Ordinal));
+        }
+
+        /// <summary>
+        /// A validator whose session is held by others' requests says "busy" each time its wait for it ends, and the time for its tries ends
+        /// before the last of them. It was busy, and is not booked as one that gave no answer.
+        /// </summary>
+        [Theory]
+        [InlineData("round2")]
+        [InlineData("shares")]
+        public async Task AValidatorBusyToTheEndOfItsTime_IsToldFromOneThatGivesNoAnswer(string step)
+        {
+            var validators = Validators(4);
+            for (var i = 0; i < validators.Count; i++) validators[i].IPAddress = $"45.33.{i}.7";
+            var ids = FrostStartup.BuildAddressToIdentifierMap(validators.Select(v => v.ValidatorAddress).ToList());
+            var client = new HttpClient(new Answers(request =>
+            {
+                var i = int.Parse(request.RequestUri!.Host.Split('.')[2]);
+                if (i == 1 && request.RequestUri.AbsolutePath.Contains("/" + step + "/")) return (HttpStatusCode.ServiceUnavailable, "{\"Success\":false}");
+                if (i == 2 && request.RequestUri.AbsolutePath.Contains("/" + step + "/")) throw new TaskCanceledException();
+                var others = ids.Where(kv => kv.Key != validators[i].ValidatorAddress).ToDictionary(kv => kv.Value, _ => FrostShareCrypto.Prefix + "00");
+                return (HttpStatusCode.OK, JsonConvert.SerializeObject(new { Success = true, GeneratedShares = JsonConvert.SerializeObject(others) }));
+            })) { Timeout = TimeSpan.FromSeconds(3) };                                    // asked twice, two seconds apart, and cut off before the third
+            var (failed, busy, lostPlace) = (new Dictionary<string, string>(), new HashSet<string>(), new HashSet<string>());
+            var (priorCeremony, priorSigning) = (FrostMPCService.CeremonyHttpForTests, FrostMPCService.SigningHttpForTests);
+            try
+            {
+                FrostMPCService.CeremonyHttpForTests = FrostMPCService.SigningHttpForTests = client;
+                await FrostMPCService.CoordinateShareDistribution("sid", validators, validators.ToDictionary(v => v.ValidatorAddress, _ => "{}"), "xLeader",
+                    new PreSignedLeaderAuth { ShareDistributionSignature = "signed", ShareDistributionTimestamp = 1 }, failed, busy: busy, lostPlace: lostPlace);
+            }
+            finally { (FrostMPCService.CeremonyHttpForTests, FrostMPCService.SigningHttpForTests) = (priorCeremony, priorSigning); }
+            Assert.Equal(new[] { "xS001", "xS002" }, failed.Keys.OrderBy(a => a, StringComparer.Ordinal));
+            Assert.Equal(new[] { "xS001" }, busy);
+            Assert.Empty(lostPlace);
         }
 
         /// <summary>
@@ -501,21 +579,21 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// What is counted is a failure, and an answer of no room that kept the ceremony waiting. A quick one is not, at any step: the owner of
-        /// another ceremony can bring it about at an honest validator, by aborting its own there. Nor is anything of a ceremony its owner
-        /// signed alone, nor more failures at once than the floor can spare: those are likely the coordinator's own connection.
+        /// What is counted is a validator that gives no answer, or not what it was asked for. An answer that it has no room or is busy is
+        /// not, at any step, nor a refusal of the start: others can bring those about at an honest validator. Nor is anything of a ceremony
+        /// its owner signed alone, nor more failures at once than the floor can spare: those are likely the coordinator's own connection.
         /// </summary>
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
         public async Task WhatIsCounted_IsAFailure_NotWhatAnotherCanBringAbout(bool signedByTheOwnerAlone)
         {
-            FrostMPCService.DkgAttempt Outcome(string address, string reason, bool busy = false, bool slow = false)
+            FrostMPCService.DkgAttempt Outcome(string address, string reason, bool busy = false, bool refusedStart = false)
             {
                 var outcome = new FrostMPCService.DkgAttempt { Error = "failed" };
                 outcome.Failed[address] = reason;
                 if (busy) outcome.Busy.Add(address);
-                if (slow) outcome.KeptWaiting.Add(address);
+                if (refusedStart) outcome.RefusedStart.Add(address);
                 return outcome;
             }
             var outcomes = new Queue<FrostMPCService.DkgAttempt>(new[]
@@ -526,9 +604,8 @@ namespace VerifiedXCore.Tests
                 Outcome("xS004", "refused the DKG start (HTTP 429)", busy: true),
                 Outcome("xS005", FrostMPCService.PriorityFeeNeededFailure, busy: true),
                 Outcome("xS006", FrostMPCService.UploadBudgetLeftOutFailure),
-                Outcome("xS007", "did not generate Round 2 shares (HTTP 404)", busy: true, slow: true),
-                Outcome("xS008", "refused the DKG start (HTTP 429)", busy: true, slow: true),
-                Outcome("xS009", FrostMPCService.PriorityFeeNeededFailure, busy: true, slow: true),
+                Outcome("xS007", "refused the DKG start (HTTP 409)", refusedStart: true),
+                Outcome("xS008", "did not generate Round 2 shares (HTTP 500)"),
             });
             var validators = Validators(162);
             FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth, wholeSet) => Task.FromResult(outcomes.TryDequeue(out var next) ? next
@@ -538,7 +615,7 @@ namespace VerifiedXCore.Tests
                 FrostMPCService.CoordinateDKGCeremony("c", "xOwner", validators, 51, preSignedAuths: signed, participantShortfall: floor, payPriorityFee: () => Task.FromResult(false));
             IReadOnlyList<PreSignedLeaderAuth>? alone = signedByTheOwnerAlone ? Enumerable.Range(0, 6).Select(i => new PreSignedLeaderAuth { SessionId = "s" + i, StartSignature = "x" }).ToList() : null;
             while (outcomes.Count > 0) await Creation(alone);
-            Assert.Equal(signedByTheOwnerAlone ? Array.Empty<string>() : new[] { "xS001", "xS002", "xS007", "xS008", "xS009" }, FrostMPCService.UnshownDkgFailures.Keys.OrderBy(a => a, StringComparer.Ordinal));
+            Assert.Equal(signedByTheOwnerAlone ? Array.Empty<string>() : new[] { "xS001", "xS002", "xS008" }, FrostMPCService.UnshownDkgFailures.Keys.OrderBy(a => a, StringComparer.Ordinal));
 
             ForgetFailures();
             var outage = new FrostMPCService.DkgAttempt { Error = "failed" };
