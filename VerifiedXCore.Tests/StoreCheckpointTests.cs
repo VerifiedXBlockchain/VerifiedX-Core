@@ -30,14 +30,17 @@ namespace VerifiedXCore.Tests
         private readonly bool _priorTimers = Globals.StopAllTimers;
         private readonly bool _priorWarden = Globals.IsWardenMonitoring;
         private readonly Action<int> _priorEnd = NodeShutdown.EndProcess;
-        private readonly (long Due, long Long, TimeSpan Step, TimeSpan LongStep, TimeSpan Durable, TimeSpan Steady, TimeSpan Again, TimeSpan Dead) _prior =
-            (StoreCheckpoint.DuePages, StoreCheckpoint.LongPages, StoreCheckpoint.StepWait, StoreCheckpoint.LongStepWait, StoreCheckpoint.DurableWait, StoreCheckpoint.SteadyFor, StoreCheckpoint.AgainAfter, StoreCheckpoint.WriterDeadAfter);
+        private readonly (long Due, long Long, TimeSpan Step, TimeSpan Durable, TimeSpan Again, TimeSpan Dead) _prior =
+            (StoreCheckpoint.DuePages, StoreCheckpoint.LongPages, StoreCheckpoint.StepWait, StoreCheckpoint.DurableWait, StoreCheckpoint.AgainAfter, StoreCheckpoint.WriterDeadAfter);
         private readonly Func<string, long> _priorFree = StoreCheckpoint.FreeDiskBytes;
         private readonly TaskCompletionSource<int> _ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private string _filesAtTheEnd = "";
 
-        public StoreCheckpointTests()
+        private readonly Xunit.Abstractions.ITestOutputHelper _output;
+
+        public StoreCheckpointTests(Xunit.Abstractions.ITestOutputHelper output)
         {
+            _output = output;
             NodeShutdown.ResetForTests();
             NodeShutdown.EndProcess = code => { _filesAtTheEnd = CopyOfTheFiles(); _ended.TrySetResult(code); };
             Assert.True(Settings.RecordStartAsync().GetAwaiter().GetResult());
@@ -47,7 +50,7 @@ namespace VerifiedXCore.Tests
         public override void Dispose()
         {
             StoreCheckpoint.BeforeCheckpointForTests = null;
-            (StoreCheckpoint.DuePages, StoreCheckpoint.LongPages, StoreCheckpoint.StepWait, StoreCheckpoint.LongStepWait, StoreCheckpoint.DurableWait, StoreCheckpoint.SteadyFor, StoreCheckpoint.AgainAfter, StoreCheckpoint.WriterDeadAfter) = _prior;
+            (StoreCheckpoint.DuePages, StoreCheckpoint.LongPages, StoreCheckpoint.StepWait, StoreCheckpoint.DurableWait, StoreCheckpoint.AgainAfter, StoreCheckpoint.WriterDeadAfter) = _prior;
             StoreCheckpoint.FreeDiskBytes = _priorFree;
             StateData.ApplyStepForTests = null;
             NodeShutdown.EndProcess = _priorEnd;
@@ -256,33 +259,169 @@ namespace VerifiedXCore.Tests
             Assert.Equal(1, BlockValidatorService.ValidateBlockSemaphore.CurrentCount);
         }
 
-        /// <summary>A read that lasts keeps pages in use: a long log is then moved once the read ends, and nothing is lost meanwhile.</summary>
-        [Fact]
-        public void ALongRead_DelaysTheCheckpointOfALongLog_AndDoesNotPreventIt()
+        /// <summary>Another thread's read of each store, begun and not ended, until the returned action.</summary>
+        private static Action HoldAReadOf(params LiteDatabase[] stores)
         {
-            var (db, file) = (DbContext.DB_DNR, FileOf(DbContext.RSRV_DB_DNR));
-            (StoreCheckpoint.DuePages, StoreCheckpoint.LongPages, StoreCheckpoint.SteadyFor) = (10, 40, TimeSpan.FromMilliseconds(200));
-            Commits(db, 60);
             using var reading = new ManualResetEventSlim();
-            using var end = new ManualResetEventSlim();
+            var end = new ManualResetEventSlim();
             var reader = new Thread(() =>
             {
-                using var rows = Rows(db).FindAll().GetEnumerator();
-                rows.MoveNext();
+                var reads = stores.Select(x => Rows(x).FindAll().GetEnumerator()).ToList();
+                reads.ForEach(x => x.MoveNext());
                 reading.Set();
                 end.Wait();
+                reads.ForEach(x => x.Dispose());
             }) { IsBackground = true };
             reader.Start();
             reading.Wait();
-            Assert.True(SpinWait.SpinUntil(() => LogPages(file) >= 60, 10_000));
-            var step = Task.Run(() => StoreCheckpoint.Step(db));
-            Assert.False(step.Wait(1500));                          // the log is on disk in full: it waits for the read
-            end.Set();
-            Assert.True(step.Wait(30_000));
-            reader.Join();
-            Assert.Equal(0, LogPages(file));
+            return () => { end.Set(); reader.Join(); };
+        }
+
+        /// <summary>
+        /// LiteDB's own checkpoint waits a minute for a read under way, and everything else behind it. A read of three stores
+        /// with long logs that lasts ten seconds holds up neither the blocks nor the other reads and commits of those stores,
+        /// and the logs are moved once it ends.
+        /// </summary>
+        [Fact]
+        public async Task AReadThatLastsTenSeconds_HoldsUpNoBlock_AndTheLogsAreMovedAfterwards()
+        {
+            await Start();
+            StateTreiStatusService.SetSynced(Tip);
+            (StoreCheckpoint.DuePages, StoreCheckpoint.LongPages, StoreCheckpoint.AgainAfter) = (10, 40, TimeSpan.Zero);  // tried after every block
+            var stores = new[] { (DbContext.DB_AccountStateTrei, DbContext.RSRV_DB_ASTATE_TREI), (DbContext.DB_DNR, DbContext.RSRV_DB_DNR), (DbContext.DB_Peers, DbContext.RSRV_DB_PEERS_NAME) };
+            foreach (var (db, _) in stores) Commits(db, 60);
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            var end = HoldAReadOf(stores.Select(x => x.Item1).ToArray());
+            foreach (var (db, name) in stores)
+            {
+                Commits(db, 60);
+                Assert.True(SpinWait.SpinUntil(() => LogPages(FileOf(name)) >= 60, 10_000));
+            }
+            var longest = TimeSpan.Zero;
+            var others = Task.Run(() =>
+            {
+                while (clock.Elapsed < TimeSpan.FromSeconds(9.5))
+                    foreach (var (db, _) in stores)
+                    {
+                        var one = System.Diagnostics.Stopwatch.StartNew();
+                        Commits(db, 1);
+                        Rows(db).FindById(0);
+                        if (one.Elapsed > longest) longest = one.Elapsed;
+                        Thread.Sleep(5);
+                    }
+            });
+            var (steps, blocks, first) = (new List<double>(), new List<double>(), true);
+            while (clock.Elapsed < TimeSpan.FromSeconds(10))
+            {
+                var block = first ? NextBlock(null, null, Transfer()) : NextBlock(null, null);
+                first = false;
+                var one = System.Diagnostics.Stopwatch.StartNew();
+                Assert.True(await BlockValidatorService.ValidateBlock(Relayed(block), false));
+                blocks.Add(one.Elapsed.TotalMilliseconds);
+                one.Restart();
+                StoreCheckpoint.StepAll();
+                steps.Add(one.Elapsed.TotalMilliseconds);
+            }
+            await others;
+            foreach (var (_, name) in stores) Assert.True(LogPages(FileOf(name)) >= 60);   // the read kept them
+            end();
+            var figures = $"{blocks.Count} blocks, longest {blocks.Max():0} ms, median {blocks.OrderBy(x => x).ElementAt(blocks.Count / 2):0} ms; step longest {steps.Max():0} ms, median {steps.OrderBy(x => x).ElementAt(steps.Count / 2):0} ms; another commit and read, longest {longest.TotalMilliseconds:0} ms";
+            _output.WriteLine(figures);
+            Assert.True(blocks.Count >= 3 && steps.Max() < 1_000 && longest.TotalMilliseconds < 1_000, figures);
+            Assert.True(StateTreiStatusService.IsSynced());
+            Assert.False(StateTreiStatusService.NeedsRepair());
+            Assert.Equal(1M, Received());
+
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null)), false));
+            foreach (var (db, name) in stores)
+            {
+                Assert.True(LogPages(FileOf(name)) < 10, name);
+                Assert.Equal(50, Rows(db).Count());
+            }
             Assert.False(_ended.Task.IsCompleted);
+        }
+
+        /// <summary>Short reads that overlap, so that the store is never without one: the log is still moved.</summary>
+        [Fact]
+        public void ReadsThatOverlap_DoNotKeepTheLogForever()
+        {
+            var (db, file) = (DbContext.DB_DNR, FileOf(DbContext.RSRV_DB_DNR));
+            (StoreCheckpoint.DuePages, StoreCheckpoint.AgainAfter) = (10, TimeSpan.Zero);
+            Commits(db, 60);
+            Assert.True(SpinWait.SpinUntil(() => LogPages(file) >= 60, 10_000));
+            var stop = false;
+            var readers = Enumerable.Range(0, 4).Select(_ => new Thread(() =>
+            {
+                while (!Volatile.Read(ref stop)) foreach (var row in Rows(db).FindAll()) Thread.SpinWait(200);
+            }) { IsBackground = true }).ToList();
+            readers.ForEach(x => x.Start());
+            var moved = SpinWait.SpinUntil(() => { StoreCheckpoint.Step(db); return LogPages(file) == 0; }, 30_000);
+            Volatile.Write(ref stop, true);
+            readers.ForEach(x => x.Join());
+            Assert.True(moved);
             Assert.Equal(50, Rows(db).Count());
+        }
+
+        /// <summary>Commits from threads that share no lock with the step: each reads back what it wrote, whatever is moved meanwhile.</summary>
+        [Fact]
+        public void CommitsBesideTheCheckpoints_AreReadBack_AndNoneIsLost()
+        {
+            var db = DbContext.DB_Peers;
+            var stop = false;
+            var (last, wrong) = (new int[4], 0);
+            var writers = Enumerable.Range(0, 4).Select(id => new Thread(() =>
+            {
+                while (!Volatile.Read(ref stop))
+                {
+                    Rows(db).Upsert(Row(id, ++last[id]));
+                    if (Rows(db).FindById(id)?["V"].AsInt32 != last[id]) Interlocked.Increment(ref wrong);
+                }
+            }) { IsBackground = true }).ToList();
+            writers.ForEach(x => x.Start());
+            var moved = 0;
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            while (clock.Elapsed < TimeSpan.FromSeconds(5)) if (StoreCheckpoint.Try(db, TimeSpan.Zero) == null) moved++;
+            Volatile.Write(ref stop, true);
+            writers.ForEach(x => x.Join());
+            _output.WriteLine($"{last.Sum()} commits, {moved} checkpoints");
+            Assert.True(moved > 0);
+            Assert.Equal(0, wrong);
+            Assert.False(_ended.Task.IsCompleted);
+            Assert.Null(StoreCheckpoint.Try(db));
+            for (var id = 0; id < 4; id++) Assert.Equal(last[id], Rows(db).FindById(id)["V"].AsInt32);
+        }
+
+        /// <summary>What must be on disk is, while a read lasts: in the store's log, from where the next open takes it.</summary>
+        [Fact]
+        public void AWriteThatMustNotBeLost_DoesNotWaitForARead()
+        {
+            var db = DbContext.DB_Config;
+            Rows(db).Upsert(Row(1, 1));
+            Assert.True(SigningRecord.Durable());
+            var end = HoldAReadOf(db);
+            Rows(db).Upsert(Row(1, 2));
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            Assert.True(SigningRecord.Durable());
+            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(3), $"{clock.ElapsedMilliseconds} ms");
+            var copy = CopyOfTheFiles();
+            try
+            {
+                var read = StoreCheckpoint.Open(Path.Combine(copy, DbContext.RSRV_DB_CONFIG));
+                Assert.Equal(2, Rows(read).FindById(1)["V"].AsInt32);
+                Assert.Null(StoreCheckpoint.Close("the copy", read));
+                var release = HoldTheLogWriter(db);
+                Rows(db).Upsert(Row(1, 3));
+                Assert.False(SigningRecord.Durable());               // not on disk at all
+                release();
+            }
+            finally { end(); Directory.Delete(copy, true); }
+            Assert.True(SigningRecord.Durable());
+
+            Assert.True(db.BeginTrans());                            // not committed: nowhere on disk
+            Rows(db).Upsert(Row(1, 4));
+            Assert.False(SigningRecord.Durable());
+            Assert.True(db.Commit());
+            Assert.True(SigningRecord.Durable());
         }
 
         /// <summary>A log that cannot be moved is reported once it is long, and again only when it has doubled.</summary>
@@ -292,7 +431,7 @@ namespace VerifiedXCore.Tests
             var (db, file) = (DbContext.DB_DNR, FileOf(DbContext.RSRV_DB_DNR));
             (StoreCheckpoint.DuePages, StoreCheckpoint.LongPages, StoreCheckpoint.AgainAfter) = (10, 400, TimeSpan.Zero);
             StoreCheckpoint.BeforeCheckpointForTests = _ => throw new IOException("not now");
-            void GrowTo(long pages) => Assert.True(SpinWait.SpinUntil(() => { Commits(db, 50); return LogPages(file) >= pages; }, 30_000));
+            void GrowTo(long pages) => Assert.True(SpinWait.SpinUntil(() => { Commits(db, 50); return StoreCheckpoint.OnDisk(db) == null && LogPages(file) >= pages; }, 30_000));
             int Reports()
             {
                 Thread.Sleep(300);                                   // the log is written on another thread
@@ -366,7 +505,6 @@ namespace VerifiedXCore.Tests
         public void APageNotGivenBack_KeepsTheCheckpointAway_AndTheRowsStayRight()
         {
             var db = DbContext.DB_DNR;
-            StoreCheckpoint.SteadyFor = TimeSpan.FromMilliseconds(100);
             Commits(db, 50);
             Assert.Null(StoreCheckpoint.Try(db));
             Assert.Equal(50, Rows(db).Count());

@@ -15,32 +15,33 @@ namespace VerifiedXCore.Data
     ///
     /// A checkpoint that meets the last page of a commit while the log writer still holds it is worse than a failure: LiteDB
     /// drops its index of the log and keeps old pages in its cache, and the store then reads rows from before the commit. So
-    /// the writer is first seen idle (<see cref="Settled"/>), and the caller holds the lock the store's writers hold. A
-    /// store that lost its index all the same (it has writers under no common lock) is closed at once and the node ends,
-    /// with its shutdown not marked clean: the file is whole, and is read afresh at the next start.
+    /// the store's own lock is taken first, which every read and commit holds while it lasts, and the writer is seen idle
+    /// under it. A store that lost its index all the same is closed at once and the node ends, with its shutdown not marked
+    /// clean: the file is whole, and is read afresh at the next start.
+    ///
+    /// LiteDB's own way to that lock waits up to a minute for a read under way, and every other read and commit of the store
+    /// waits behind it. So it is asked for here for a moment only (<see cref="HoldUp"/>), and the checkpoint gives way.
     /// </summary>
     internal static class StoreCheckpoint
     {
         private const int PageBytes = 8192;
         /// <summary>A log is moved into its data file from this many pages on (what LiteDB's own setting was).</summary>
         internal static long DuePages = 1_000;
-        /// <summary>A log this long is reported, and its checkpoint may wait for the store's readers.</summary>
+        /// <summary>A log this long is reported, and its checkpoint is tried more than once in a step.</summary>
         internal static long LongPages = 10_000;
-        /// <summary>How long a step between blocks waits for one store's writer, and for a long log.</summary>
-        internal static TimeSpan StepWait = TimeSpan.FromMilliseconds(100);
-        internal static TimeSpan LongStepWait = TimeSpan.FromSeconds(2);
+        /// <summary>How long a store is held up at a time: while its lock is waited for, and while its writer finishes under it.</summary>
+        internal static TimeSpan HoldUp = TimeSpan.FromMilliseconds(20);
+        /// <summary>What all stores together may cost a block without a checkpoint to show for it, and how long a long log is tried for.</summary>
+        internal static TimeSpan StepWait = TimeSpan.FromMilliseconds(60);
         /// <summary>How long a caller that needs its write on disk waits for the writer.</summary>
         internal static TimeSpan DurableWait = TimeSpan.FromSeconds(5);
-        /// <summary>While a read is under way, the log complete on disk and not growing for this long is idle too.</summary>
-        internal static TimeSpan SteadyFor = TimeSpan.FromSeconds(1);
-        /// <summary>A step that did not get through is tried again after this; one that waited for a long read, after the second.</summary>
+        /// <summary>A step that did not get through is tried again after this.</summary>
         internal static TimeSpan AgainAfter = TimeSpan.FromSeconds(10);
-        internal static TimeSpan AgainAfterLongRead = TimeSpan.FromMinutes(30);
         /// <summary>A log writer that owes pages and has written none for this long is taken for dead.</summary>
         internal static TimeSpan WriterDeadAfter = TimeSpan.FromSeconds(60);
         internal static TimeSpan TimerEvery = TimeSpan.FromSeconds(30);
 
-        /// <summary>Test seam: runs once a store was seen idle, before its checkpoint.</summary>
+        /// <summary>Test seam: runs once a store was seen idle, before its checkpoint, with the store's lock held.</summary>
         internal static Action<LiteDatabase>? BeforeCheckpointForTests;
         /// <summary>Test seam: runs after a closing store's last checkpoint, before it is disposed.</summary>
         internal static Action<LiteDatabase>? BeforeDisposeForTests;
@@ -57,23 +58,32 @@ namespace VerifiedXCore.Data
             public (long File, DateTime Since)? Stuck;
             public string LogPath => System.IO.Path.Combine(System.IO.Path.GetDirectoryName(Path!) ?? "", $"{System.IO.Path.GetFileNameWithoutExtension(Path)}-log{System.IO.Path.GetExtension(Path)}");
             public long LogFileBytes { get { var log = new FileInfo(LogPath); return log.Exists ? log.Length : 0; } }
-            public LogWriter? Writer;
+            public Inside? Inside;
         }
 
         /// <summary>
-        /// A store's log writer, which LiteDB keeps to itself: a queue of pages and the task that empties it. Under the lock
-        /// the writer is started under, an ended task and an empty queue mean that every page of every commit made so far is
-        /// in the log file and flushed. The names are those of the LiteDB shipped with the node; a test holds them.
+        /// Two parts of a store that LiteDB keeps to itself. Its lock: a read or a commit holds it shared from its beginning
+        /// until its pages are queued and given back, a checkpoint holds it alone. Its log writer: a queue of pages and the
+        /// task that empties it; under the lock the writer is started under, an ended task and an empty queue mean that every
+        /// page of every commit made so far is in the log file and flushed. The names are those of the LiteDB shipped with
+        /// the node: with another, no store opens.
         /// </summary>
-        private sealed class LogWriter
+        private sealed class Inside
         {
             private const System.Reflection.BindingFlags Any = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
             private readonly object _queue;
             private readonly Func<Task?> _task;
             private readonly Func<int> _length;
 
-            private LogWriter(object writer)
+            public readonly ReaderWriterLockSlim Lock;
+
+            public Inside(LiteDatabase db)
             {
+                var engine = typeof(LiteDatabase).GetField("_engine", Any)!.GetValue(db)!;
+                var locker = engine.GetType().GetField("_locker", Any)!.GetValue(engine)!;
+                Lock = (ReaderWriterLockSlim)locker.GetType().GetField("_transaction", Any)!.GetValue(locker)!;
+                var disk = engine.GetType().GetField("_disk", Any)!.GetValue(engine)!;
+                var writer = disk.GetType().GetProperty("Queue", Any)!.GetValue(disk)!;
                 var type = writer.GetType();
                 var task = type.GetField("_task", Any)!;
                 var length = type.GetProperty("Length", Any)!;
@@ -81,18 +91,6 @@ namespace VerifiedXCore.Data
                 _task = () => (Task?)task.GetValue(writer);
                 _length = () => (int)length.GetValue(writer)!;
                 _ = (_task(), _length());                             // not there: found out now, not at the first use
-            }
-
-            /// <summary>Null when this LiteDB is built otherwise.</summary>
-            public static LogWriter? Of(LiteDatabase db)
-            {
-                try
-                {
-                    var engine = typeof(LiteDatabase).GetField("_engine", Any)!.GetValue(db)!;
-                    var disk = engine.GetType().GetField("_disk", Any)!.GetValue(engine)!;
-                    return new LogWriter(disk.GetType().GetProperty("Queue", Any)!.GetValue(disk)!);
-                }
-                catch (Exception ex) when (ex is NullReferenceException or InvalidCastException or ArgumentNullException) { return null; }
             }
 
             /// <summary>True when every page is written, false while some are not. Throws what ended the writer, if anything did.</summary>
@@ -107,7 +105,7 @@ namespace VerifiedXCore.Data
             }
         }
 
-        private static LogWriter? WriterOf(LiteDatabase db, Known store) => store.Writer ??= LogWriter.Of(db);
+        private static Inside InsideOf(LiteDatabase db, Known store) => store.Inside ??= new Inside(db);
 
         private static readonly ConditionalWeakTable<LiteDatabase, Known> Stores = new();
         private static Known Of(LiteDatabase db) => Stores.GetValue(db, _ => new Known());
@@ -133,7 +131,7 @@ namespace VerifiedXCore.Data
                 try { db.Dispose(); } catch (Exception) { }             // the log stays as it was, for the next try
                 throw new IOException($"The last writes to {path} could not be put into it: {(ex.InnerException ?? ex).Message}", ex);
             }
-            Stores.Add(db, new Known { Path = path, Name = Path.GetFileName(path) });
+            Stores.Add(db, new Known { Path = path, Name = Path.GetFileName(path), Inside = new Inside(db) });
             if (db.CheckpointSize != 0) db.CheckpointSize = 0;
             return db;
         }
@@ -151,76 +149,96 @@ namespace VerifiedXCore.Data
             return new Reading(info["asyncQueueLength"].AsInt32, info["cache"]["pagesInUse"].AsInt32, (uint)info["logFileSize"].AsInt32, info["currentReadVersion"].AsInt32);
         }
 
-        /// <summary>
-        /// Waits until every page committed so far is written and given back: none queued, none in use. A read holds pages
-        /// too, so while one is under way the log on disk being complete and not growing for <see cref="SteadyFor"/> counts
-        /// as well: the checkpoint itself then waits for the read. Null, or what it still waited for.
-        /// </summary>
-        private static string? Settled(LiteDatabase db, Known store, TimeSpan wait, out Reading now)
+        private static bool SeenIdle(Inside inside, TimeSpan wait)
         {
             var clock = System.Diagnostics.Stopwatch.StartNew();
-            (long Log, TimeSpan Since)? steady = null;
-            while (true)
+            while (!inside.AllWritten())
             {
-                now = Read(db);
-                if (now.Queued == 0 && (now.PagesInUse == 0 || now.LogBytes == 0)) return null;
-                if (now.Queued == 0 && store.Path != null && store.LogFileBytes >= now.LogBytes && ReadUnderWay(db))
-                {
-                    if (steady is not { } s || s.Log != now.LogBytes) steady = (now.LogBytes, clock.Elapsed);
-                    else if (clock.Elapsed - s.Since >= SteadyFor) return null;
-                }
-                else steady = null;
-                if (clock.Elapsed >= wait)
-                    return now.Queued > 0 ? $"its log writer has not caught up, {now.Queued} page(s) wait" : "a page of it is still being written or read";
+                if (clock.Elapsed >= wait) return false;
                 Thread.Sleep(1);
             }
-        }
-
-        /// <summary>A transaction of another thread, or one this thread has open besides this query: without one, a page in use is the log writer's.</summary>
-        private static bool ReadUnderWay(LiteDatabase db)
-        {
-            try { return db.GetCollection("$transactions").FindAll().Count() > 1; }
-            catch (Exception) { return true; }                       // the list changed while it was read: there are others
+            return true;
         }
 
         /// <summary>
         /// Puts everything committed to the store so far into its data file, flushed. Null when that is done, or why not;
-        /// it never throws. The caller holds the lock the store's writers hold, where they have one.
+        /// it never throws. No read or commit of the store is held up for longer than <see cref="HoldUp"/> at a time by the
+        /// wait for it.
         /// </summary>
-        internal static string? Try(LiteDatabase? db, TimeSpan? wait = null) => Try(db, wait ?? DurableWait, out _);
+        internal static string? Try(LiteDatabase? db, TimeSpan? wait = null) => Try(db, wait ?? DurableWait, wait ?? DurableWait, out _);
 
-        private static string? Try(LiteDatabase? db, TimeSpan wait, out bool heldByRead)
+        /// <param name="wait">For how long it is tried again when something other than a read is in the way.</param>
+        /// <param name="readWait">The same while a read is under way.</param>
+        private static string? Try(LiteDatabase? db, TimeSpan wait, TimeSpan readWait, out bool heldByRead)
         {
             heldByRead = false;
             if (db == null) return "it is not open";
             var store = Of(db);
-            lock (store.Gate)
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            if (!Monitor.TryEnter(store.Gate, wait > HoldUp ? wait : HoldUp)) return "another checkpoint of it is under way";
+            try
             {
-                string? why = null;
-                for (var attempt = 1; attempt <= 3; attempt++)
+                while (true)
                 {
                     if (store.Lost) return "it was closed: what it read could no longer be trusted";
+                    var why = Once(db, store, out heldByRead, out var final);
+                    if (why == null || final || clock.Elapsed >= (heldByRead ? readWait : wait)) return why;
+                    Thread.Sleep(10);
+                }
+            }
+            finally { Monitor.Exit(store.Gate); }
+        }
+
+        /// <summary>One try. Final: another would not end otherwise.</summary>
+        private static string? Once(LiteDatabase db, Known store, out bool heldByRead, out bool final)
+        {
+            (heldByRead, final) = (false, false);
+            string? lost = null;
+            try
+            {
+                var inside = InsideOf(db, store);
+                SeenIdle(inside, HoldUp);                                // a late writer is waited for before anybody is held up
+                if (!inside.Lock.TryEnterWriteLock(HoldUp)) { heldByRead = true; return "a read of it is under way"; }
+                try
+                {
+                    // Alone with the store: nothing is added to the queue, and no page belongs to a read.
                     var before = default(Reading);
                     try
                     {
-                        if ((why = Settled(db, store, wait, out before)) != null) return why;
+                        if (!SeenIdle(inside, HoldUp)) return "its log writer has not caught up";
+                        before = Read(db);
+                        if (before.PagesInUse != 0 && before.LogBytes != 0) return "a page of it is still being written or read";
                         BeforeCheckpointForTests?.Invoke(db);
                         db.Checkpoint();
                         store.Stuck = null;
                         return null;
                     }
-                    catch (Exception ex)
+                    catch (Exception ex) when (ex is not AggregateException)
                     {
-                        why = (ex.InnerException ?? ex).Message;
-                        if (why.Contains("no pages in use", StringComparison.Ordinal) || IndexDropped(db, before)) { Lose(db, store, why); return why; }
-                        if (ex is AggregateException) { WriterDied(store, why); return why; }       // what ended the writer's task
-                        heldByRead = ex is LiteException { ErrorCode: LiteException.LOCK_TIMEOUT };
-                        if (heldByRead || ex is LockRecursionException) return why;                  // a read (here: this thread's own) holds it
-                        Thread.Sleep(50);
+                        var why = (ex.InnerException ?? ex).Message;
+                        if (!why.Contains("no pages in use", StringComparison.Ordinal) && !IndexDropped(db, before)) return why;
+                        store.Lost = true;
+                        lost = why;
                     }
                 }
+                finally { inside.Lock.ExitWriteLock(); }
+                final = true;
+                Lose(db, store, lost);                                   // LiteDB does not close a store whose lock is held
+                return lost;
+            }
+            catch (AggregateException ex)                                // what ended the writer's task
+            {
+                final = true;
+                var why = (ex.InnerException ?? ex).Message;
+                WriterDied(store, why);
                 return why;
             }
+            catch (LockRecursionException)                               // what this thread has open may be the very write asked for
+            {
+                final = true;
+                return "this thread has a read or a transaction of it open";
+            }
+            catch (Exception ex) { return ex.Message; }
         }
 
         /// <summary>
@@ -235,14 +253,7 @@ namespace VerifiedXCore.Data
             try
             {
                 if (store.Lost) return "its store was closed";
-                if (WriterOf(db, store) is not { } writer) return Try(db, wait);
-                var clock = System.Diagnostics.Stopwatch.StartNew();
-                while (!writer.AllWritten())
-                {
-                    if (clock.Elapsed >= (wait ?? DurableWait)) return $"{store.Name} has not caught up with its writes";
-                    Thread.Sleep(1);
-                }
-                return null;
+                return SeenIdle(InsideOf(db, store), wait ?? DurableWait) ? null : $"{store.Name} has not caught up with its writes";
             }
             catch (AggregateException ex)
             {
@@ -253,10 +264,19 @@ namespace VerifiedXCore.Data
             catch (Exception ex) { return ex.Message; }
         }
 
-        /// <summary>As <see cref="Try(LiteDatabase, TimeSpan?)"/>, for a write nothing may go on without.</summary>
+        /// <summary>
+        /// Puts everything committed to the store so far on disk: into its data file, or, while a read keeps that from it, into
+        /// its log, from where the next open takes it. So a read that lasts holds up no write that must not be lost. Null when
+        /// it is there, or why that is not known. It never throws. The exit does not use it: what is open there may be a
+        /// write that was not finished, and the shutdown is then not clean.
+        /// </summary>
+        internal static string? Secure(LiteDatabase? db) =>
+            Try(db, DurableWait, StepWait, out var heldByRead) is { } why ? heldByRead ? OnDisk(db) : why : null;
+
+        /// <summary>As <see cref="Secure"/>, for a write nothing may go on without.</summary>
         internal static void Require(LiteDatabase? db)
         {
-            if (Try(db) is { } why) throw new IOException($"The write is not known to be on disk: {why}.");
+            if (Secure(db) is { } why) throw new IOException($"The write is not known to be on disk: {why}.");
         }
 
         /// <summary>Rebuilds a store's file (at the start only, before anything else uses it).</summary>
@@ -275,7 +295,6 @@ namespace VerifiedXCore.Data
 
         private static void Lose(LiteDatabase db, Known store, string why)
         {
-            store.Lost = true;
             // At once: a commit made on the old pages would damage the file, which is whole now.
             try { db.Dispose(); }
             catch (Exception ex) { ErrorLogUtility.LogError($"{store.Name} did not close: {(ex.InnerException ?? ex).Message}", "StoreCheckpoint.Lose()"); }
@@ -292,9 +311,8 @@ namespace VerifiedXCore.Data
         // ── The steps ───────────────────────────────────────────────────────────────────────────
 
         /// <summary>
-        /// The lock a store's writers outside a block hold, where they have one. The others (peers, wallet, config, keys,
-        /// settings) are written under several locks or none: a commit that falls between the idle check and the checkpoint
-        /// can still meet it, and is then handled as described above.
+        /// The lock a store's writers outside a block hold, where they have one: the step leaves the store to them. For the
+        /// others (peers, wallet, config, keys, settings) the store's own lock keeps every commit out.
         /// </summary>
         private static object? WritersLock(LiteDatabase db) =>
             ReferenceEquals(db, DbContext.DB_Mempool) ? MempoolEvictionUtility.AdmitLock
@@ -305,43 +323,55 @@ namespace VerifiedXCore.Data
         /// Checkpoints the store if its log is long enough. Never throws, and a store that is busy is left for a later step:
         /// nothing depends on it but the length of the log.
         /// </summary>
-        internal static void Step(LiteDatabase? db)
+        internal static void Step(LiteDatabase? db) => StepTook(db);
+
+        /// <summary>The step, and the time it took when nothing came of it.</summary>
+        private static TimeSpan StepTook(LiteDatabase? db)
         {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
             try
             {
-                if (db == null || !Stores.TryGetValue(db, out var store) || store.Path == null || store.Lost) return;
+                if (db == null || !Stores.TryGetValue(db, out var store) || store.Path == null || store.Lost) return default;
                 var pages = store.LogFileBytes / PageBytes;
-                if (pages < DuePages) { store.SaidLongAt = 0; return; }
+                if (pages < DuePages) { store.SaidLongAt = 0; return default; }
                 if (pages >= LongPages && pages >= 2 * store.SaidLongAt)
                 {
                     store.SaidLongAt = pages;
                     ErrorLogUtility.LogError($"The log of {store.Name} holds {pages:N0} pages ({pages * PageBytes >> 20:N0} MB) that could not be moved into its data file yet. Nothing is lost; reads and the next start after a crash get slower.", "StoreCheckpoint.Step()");
                 }
-                if (DateTime.UtcNow < store.NotBefore) return;
+                if (DateTime.UtcNow < store.NotBefore) return default;
                 var writers = WritersLock(db);
-                if (writers != null && !Monitor.TryEnter(writers, StepWait)) return;
+                if (writers != null && !Monitor.TryEnter(writers, HoldUp)) return clock.Elapsed;
                 try
                 {
-                    var why = Try(db, pages >= LongPages ? LongStepWait : StepWait, out var heldByRead);
-                    store.NotBefore = why == null ? default : DateTime.UtcNow + (heldByRead ? AgainAfterLongRead : AgainAfter);
+                    var wait = pages >= LongPages ? StepWait : TimeSpan.Zero;
+                    var why = Try(db, wait, wait, out _);
+                    store.NotBefore = why == null ? default : DateTime.UtcNow + AgainAfter;
                     if (why != null && DateTime.UtcNow - store.SaidAt > TimeSpan.FromMinutes(10))
                     {
                         store.SaidAt = DateTime.UtcNow;
                         LogUtility.Log($"The log of {store.Name} ({pages:N0} pages) stays for now: {why}.", "StoreCheckpoint.Step()");
                     }
+                    return why == null ? default : clock.Elapsed;
                 }
                 finally { if (writers != null) Monitor.Exit(writers); }
             }
-            catch (Exception ex) { ErrorLogUtility.LogError($"A checkpoint step failed: {ex.Message}", "StoreCheckpoint.Step()"); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"A checkpoint step failed: {ex.Message}", "StoreCheckpoint.Step()"); return clock.Elapsed; }
         }
 
         /// <summary>
         /// Between two blocks, for every store: after a block's state is applied and recorded, with the block lock (or a
-        /// rebuild's or a restore's hold on the state) still held, so nothing writes to the state's stores.
+        /// rebuild's or a restore's hold on the state) still held, so nothing writes to the state's stores. Stores that are
+        /// busy cost the block <see cref="StepWait"/> together, not each.
         /// </summary>
         internal static void StepAll()
         {
-            try { foreach (var store in DbContext.Stores()) Step(store.Db); }
+            try
+            {
+                var lost = TimeSpan.Zero;
+                foreach (var store in DbContext.Stores())
+                    if ((lost += StepTook(store.Db)) >= StepWait) return;    // the others have their turn at the next step
+            }
             catch (Exception ex) { ErrorLogUtility.LogError($"A checkpoint step failed: {ex.Message}", "StoreCheckpoint.StepAll()"); }
         }
 
