@@ -425,8 +425,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     Lowest = PayableSats(row) - BtcCanonicalWithdrawal.DustSats, Highest = OwedSats(row), Floor = PayoutFloor(row, _vfxHeight),
                 };
                 _byRef[row.Ref] = point;
-                _since.Add(point);
-                if (_since.Count * _since.Count > _tree.Length + 64) Build(); // the points looked at one by one stay few
+                _since.Add(point); // built into the tree at the next query (OldestAccepting), all the rows read first at once
             }
 
             public void Remove(string reference)
@@ -440,8 +439,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private static bool Older(Point a, Point b) =>
                 a.Height != b.Height ? a.Height < b.Height : string.CompareOrdinal(a.Ref, b.Ref) < 0;
 
+            private bool _built;
+
+            /// <summary>Tests only: how many times a tree was built, on this thread.</summary>
+            [ThreadStatic] internal static long BuildsForTests;
+
             private void Build()
             {
+                BuildsForTests++;
+                _built = true;
                 var points = _byRef.Values.ToList();
                 points.Sort((a, b) => a.Height != b.Height ? a.Height.CompareTo(b.Height) : string.CompareOrdinal(a.Ref, b.Ref));
                 for (var i = 0; i < points.Count; i++) points[i].Rank = i;
@@ -498,6 +504,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             /// <summary>The oldest live row that accepts an output of <paramref name="output"/> sats paid with a fee that makes it <paramref name="amount"/>; null for none.</summary>
             public string? OldestAccepting(long amount, long output)
             {
+                // Built once at the first query, with every row the report read; again only when rows added since are so many that
+                // looking at them one by one would cost more (each a settlement or a fix of the report, counted).
+                if (!_built || _since.Count * _since.Count > _tree.Length + 64) Build();
                 Point? best = null;
                 foreach (var p in _since)
                 {

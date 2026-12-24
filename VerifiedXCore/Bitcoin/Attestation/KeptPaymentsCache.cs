@@ -215,12 +215,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// What a view takes besides its outputs, as the runtime holds it: the row and its strings, and each coin it spent. Counted at
         /// what the heap was seen to grow by, not by the fields alone.
         /// </summary>
+        /// <remarks>Twice the earlier weights: what the heap was seen to grow by came to about twice what they counted (r1006k).</remarks>
         private static long RowBytesOf(VaultPaymentRow view) =>
-            512 + 2L * (view.Id.Length + view.Txid.Length + view.SmartContractUID.Length + (view.ReportHash?.Length ?? 0))
-            + view.Inputs.Sum(i => 64L + 2L * i.Length);
+            1024 + 4L * (view.Id.Length + view.Txid.Length + view.SmartContractUID.Length + (view.ReportHash?.Length ?? 0))
+            + view.Inputs.Sum(i => 128L + 4L * i.Length);
 
         /// <summary>What a transaction's matching outputs take, the memo matching keeps of them (PaymentOutputs) included.</summary>
-        private static long OutputBytesOf(List<BtcTxOutput> outputs) => 256 + outputs.Sum(o => 128L + 4L * (o.ScriptHex?.Length ?? 0));
+        private static long OutputBytesOf(List<BtcTxOutput> outputs) => 512 + outputs.Sum(o => 256L + 8L * (o.ScriptHex?.Length ?? 0));
 
         /// <summary>
         /// The output of the payment as stored whole that is <paramref name="paid"/> of its matching view: the same output of at least

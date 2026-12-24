@@ -580,7 +580,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (_pinBudget == null || vfxHeight % BtcAttestRules.TakeRetryBlocks == 0) return; // that block retries every waiting row
             var exitsToo = vfxHeight >= Globals.CoinsInValueOrderHeight;
             using (RetryReadsOnce(db))
-                foreach (var held in HeldInTurn(HeldRows(vfxHeight, db).Where(w => !w.IsBridgeExit || exitsToo), vfxHeight))
+                foreach (var held in ExitsFirst(HeldInTurn(HeldRows(vfxHeight, db).Where(w => !w.IsBridgeExit || exitsToo), vfxHeight), vfxHeight))
                 {
                     BeginRowReads();
                     if (!held.IsBridgeExit && PinBudgetSpent(vfxHeight, db))
@@ -593,6 +593,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     }
                     TryPin(held, vfxHeight, db);
                 }
+        }
+
+        /// <summary>
+        /// From Globals.WithdrawalMatchBudgetHeight: the exits' parts of <paramref name="rows"/> first, then the rest, each in the order
+        /// given. An exit is tried with all its parts or held as a whole: tried after a vault's own rows had spent its share, an exit
+        /// with a part on that vault waited behind every row the vault had held before it, one a block. Below the height, as given.
+        /// </summary>
+        internal static IEnumerable<VaultWithdrawalRow> ExitsFirst(IEnumerable<VaultWithdrawalRow> rows, long vfxHeight)
+        {
+            if (vfxHeight < Globals.WithdrawalMatchBudgetHeight) return rows;
+            var all = rows.ToList();
+            return all.Where(r => r.IsBridgeExit).Concat(all.Where(r => !r.IsBridgeExit));
         }
 
         /// <summary>
