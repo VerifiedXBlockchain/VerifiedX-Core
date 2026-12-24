@@ -37,14 +37,18 @@ namespace VerifiedXCore.Tests
         /// 17 token contracts with 500 vote topics each, paused or resumed again in each of 48 blocks, beside the 16,900 ledger
         /// rows of 338 transfers over 25 vaults in each block (the contracts' rows come first in a height).
         /// </summary>
-        [Fact]
-        public async Task LedgerRows_BesideLargeContractsWrittenInEveryBlock_AreFolded_AndTheCheckpointTakesTheContractsOnce()
+        /// <param name="topics">500 (the most a token may have), or about 35 (contracts just above the large-row line).</param>
+        [Theory]
+        [InlineData(500)]
+        [InlineData(35)]
+        public async Task LedgerRows_BesideLargeContractsWrittenInEveryBlock_AreFolded_AndTheCheckpointTakesTheContractsOnce(int topics)
         {
-            const int tokens = 17, rows = 16_900, blocks = 48;
+            const int rows = 16_900, blocks = 48;
+            var tokens = topics >= 500 ? 17 : 17 * 1_096 / 77 + 1;                           // as much work a block as 17 of 500 topics
             SeedVaults(Vaults, new List<string>());
             var heavy = Enumerable.Range(0, tokens).Select(t => Uid($"token{t}")).ToList();
-            foreach (var uid in heavy) SeedToken(uid, Address("token owner"), 500);
-            Assert.True(WorkOfContract(heavy[0]) > CheckpointAccumulator.LargeRowWork);
+            foreach (var uid in heavy) SeedToken(uid, Address("token owner"), topics);
+            Out.WriteLine($"{tokens} contracts of {topics} topics, {WorkOfContract(heavy[0]):N0} units each");
             Print("first checkpoint, built whole", await Apply(Gate + 1));
             var taken = CheckpointAccumulator.LaterTakenInForTests;
             var (built, folds) = (CheckpointAccumulator.BuiltWholeForTests, CheckpointAccumulator.FoldsForTests);
@@ -79,14 +83,17 @@ namespace VerifiedXCore.Tests
         /// Accounts that hold 1,000 tokens each, made before the small ones (so first in a height): a set paid again in every
         /// block, and more written once each block, beside the account rows of 1,756 plain transfers a block, for 48 blocks.
         /// </summary>
-        [Fact]
-        public async Task Payments_BesideLargeAccountsWrittenInEveryBlock_AreFolded_AndTheCheckpointTakesTheAccountsOnce()
+        /// <param name="tokenCount">1,000 (the most an account may hold), or 321 (accounts of 64 units, at the large-row line).</param>
+        [Theory]
+        [InlineData(1_000)]
+        [InlineData(321)]
+        public async Task Payments_BesideLargeAccountsWrittenInEveryBlock_AreFolded_AndTheCheckpointTakesTheAccountsOnce(int tokenCount)
         {
-            const int light = 1_756, tokenCount = 1_000, blocks = 48;
+            const int light = 1_756, blocks = 48;
             var tokenAccounts = Enumerable.Range(0, tokenCount).Select(t => TokenAccount.CreateTokenAccount(Uid($"tok{t}"), $"Token number {t}", $"TK{t}", 5M, 2, Seed)).ToList();
             AccountStateTrei Heavy(int i) => new AccountStateTrei { Id = 1_000_000 + i, Key = Address($"heavy {i}"), Balance = 1M, StateRoot = "root", TokenAccounts = tokenAccounts };
             var work = CheckpointAccumulator.WorkOf(BsonMapper.Global.ToDocument(Heavy(0)));
-            Assert.True(work > CheckpointAccumulator.LargeRowWork);
+            Out.WriteLine($"accounts of {tokenCount:N0} tokens, {work:N0} units each");
             var reused = (int)Math.Ceiling(CheckpointAccumulator.FoldBudget * 3 / 4 / (double)work);       // paid again in every block
             var once = (int)Math.Ceiling(CheckpointAccumulator.FoldBudget / 4 / (double)work) + 8;          // more a block, each once
             var accounts = StateData.GetAccountStateTrei();
@@ -120,6 +127,73 @@ namespace VerifiedXCore.Tests
             Assert.Equal(built, CheckpointAccumulator.BuiltWholeForTests);                   // brought along by the folds, not built whole
             Assert.True(CheckpointAccumulator.FoldsForTests - folds >= blocks);
             CommitmentIsTheOneBuiltWhole(Gate + Epoch);
+        }
+
+        /// <summary>
+        /// 300 accounts of 1,000 tokens each paid in two blocks of an epoch, then 38 empty blocks: the spare budget of the empty
+        /// blocks folds the Pending keys again, so nothing is left to the checkpoint.
+        /// </summary>
+        [Fact]
+        public async Task LargeAccountsWrittenTwice_ThenIdleBlocks_LeaveNothingToTheCheckpoint()
+        {
+            var tokenAccounts = Enumerable.Range(0, 1_000).Select(t => TokenAccount.CreateTokenAccount(Uid($"tok{t}"), $"Token number {t}", $"TK{t}", 5M, 2, Seed)).ToList();
+            AccountStateTrei Heavy(int i) => new AccountStateTrei { Id = 1_000_000 + i, Key = Address($"heavy {i}"), Balance = 1M, StateRoot = "root", TokenAccounts = tokenAccounts };
+            var accounts = StateData.GetAccountStateTrei();
+            At(Seed, () => accounts.InsertBulkSafe(Enumerable.Range(0, 300).Select(Heavy).ToList()));
+            await Apply(Gate + 1);
+            var (taken, built) = (CheckpointAccumulator.LaterTakenInForTests, CheckpointAccumulator.BuiltWholeForTests);
+            for (var h = Gate + 2; h <= Gate + Epoch; h++)
+            {
+                await Apply(h);
+                if (h == Gate + 2 || h == Gate + 10)
+                    At(h, () => { for (var k = 0; k < 300; k++) { var a = Heavy(k); a.Balance = 1M + h; Assert.True(accounts.UpdateSafe(a)); } });
+            }
+            var last = await Apply(Gate + Epoch + 1);
+            Print("the checkpoint", last);
+            Assert.Equal(0, last.Listed);
+            Assert.Equal(0, CheckpointAccumulator.LaterTakenInForTests - taken);
+            Assert.Equal(built, CheckpointAccumulator.BuiltWholeForTests);
+            CommitmentIsTheOneBuiltWhole(Gate + Epoch);
+        }
+
+        /// <summary>
+        /// A large contract the folds passed is burnt, and the next contract made gets its row id again: after a restart (a store
+        /// opened anew gives the highest id again), or as such a store would, without one. The next contract is hashed under its
+        /// own key, though the burnt one's entry is still Pending (a budget with nothing to spare): every checkpoint is the one
+        /// built whole. Blocks applied by UpdateTreis, the rows written at their heights.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ABurntLargeContractsRowId_GivenToTheNextContract_IsHashedUnderItsOwnKey(bool restart)
+        {
+            SmartContractStateTrei Contract(string uid, int kb) => new() { SmartContractUID = uid, OwnerAddress = Address("owner"), MinterAddress = Address("owner"), ContractData = new string('c', kb * 1024) };
+            CheckpointAccumulator.FoldBudget = 2;                                                // no spare budget: the entry stays Pending to the checkpoint
+            await Apply(Gate + 1);
+            var h = Gate + 2;
+            await Apply(h); At(h, () => SmartContractStateTrei.GetSCST().InsertSafe(Contract("uid-large", 80)));
+            var burnt = SmartContractStateTrei.GetSmartContractState("uid-large")!.Id;
+            var passed = CheckpointAccumulator.RowsPassedForTests;
+            for (var i = 0; i < 3; i++)                                                        // written again: Pending, never folded with budget to spare
+            {
+                await Apply(++h);
+                At(h, () => { var c = SmartContractStateTrei.GetSmartContractState("uid-large")!; c.OwnerAddress = Address($"owner {h}"); SmartContractStateTrei.UpdateSmartContract(c); });
+            }
+            Assert.True(CheckpointAccumulator.RowsPassedForTests > passed);                     // it was passed: an entry
+            await Apply(++h);
+            At(h, () => SmartContractStateTrei.DeleteSmartContract(SmartContractStateTrei.GetSmartContractState("uid-large")!));
+            if (restart) { DbContext.CloseDB(); DbContext.Initialize(); await Apply(++h); }
+            At(h, () =>
+            {
+                var next = Contract("uid-next", 1);
+                if (!restart) next.Id = burnt;                                                   // the id a store opened anew would give
+                SmartContractStateTrei.GetSCST().InsertSafe(next);
+            });
+            Assert.Equal(burnt, SmartContractStateTrei.GetSmartContractState("uid-next")!.Id);
+            while (h < Gate + Epoch) await Apply(++h);
+            await ApplyCheckpoint(Gate + Epoch);                                                 // the one built whole
+            for (h = Gate + Epoch + 2; h <= Gate + 2 * Epoch; h++) await Apply(h);
+            await ApplyCheckpoint(Gate + 2 * Epoch);
         }
     }
 }

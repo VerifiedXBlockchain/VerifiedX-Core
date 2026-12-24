@@ -81,6 +81,8 @@ namespace VerifiedXCore.Services
         internal static long KeysFoldedForTests;
         /// <summary>Test seams: the large rows folds passed (LaterCollection), the later keys folds folded with budget left, and those the checkpoint took in.</summary>
         internal static long RowsPassedForTests, LaterFoldedForTests, LaterTakenInForTests;
+        /// <summary>Test seam: runs as a fold writes a later entry.</summary>
+        internal static Action? NoteStepForTests;
         internal static long FoldsTakenInForTests;
         /// <summary>Test seams: the rows a fold read to choose its keys; the rows a checkpoint's update read to list its keys.</summary>
         internal static long RowsChosenFromForTests;
@@ -129,11 +131,20 @@ namespace VerifiedXCore.Services
         {
             var collection = db.GetCollection(LaterCollection);
             var done = IndexedSources.GetOrCreateValue(db);
-            lock (done) { if (!done.Contains(LaterCollection)) { collection.EnsureIndex("State"); done.Add(LaterCollection); } }
+            lock (done) { if (!done.Contains(LaterCollection)) { collection.EnsureIndex("State"); collection.EnsureIndex("Key"); done.Add(LaterCollection); } }
             return collection;
         }
 
-        private static string LaterId(string tag, BsonValue rowId) => tag + "\u0001" + CheckpointCommitment.Canonical(rowId);
+        /// <summary>
+        /// A later entry's name: the row's collection, its id and its key. A store gives a deleted row's id again once it is opened
+        /// anew, so an id alone could name another key's row; with the key, a row under another key is another entry.
+        /// </summary>
+        private static string LaterId(string tag, BsonValue rowId, BsonValue key) =>
+            tag + "\u0001" + CheckpointCommitment.Canonical(rowId) + "\u0001" + CheckpointCommitment.Canonical(key);
+
+        /// <summary>Whether a later entry's row is among <paramref name="rows"/> (its key's, just read), and still larger than <see cref="LargeRowWork"/>.</summary>
+        private static bool StillLarge(IReadOnlyList<BsonDocument> rows, BsonDocument entry) =>
+            rows.Any(r => CheckpointCommitment.Canonical(r["_id"]) == CheckpointCommitment.Canonical(entry["RowId"]) && WorkOf(r) > LargeRowWork);
 
         /// <summary>A later entry's state in the epoch: none yet (Idle), Pending, folded with budget left (Folded), or Pending after that.</summary>
         private static class LaterState
@@ -625,15 +636,16 @@ namespace VerifiedXCore.Services
             }
 
             // spell: a row's key from the fold height, its element taken under the spelling SpelledAs gives.
-            void Refresh(string tag, ILiteCollection<BsonDocument> coll, BsonValue key, BsonDocument? defaults, bool healing, bool spell = false)
+            IReadOnlyList<BsonDocument> Refresh(string tag, ILiteCollection<BsonDocument> coll, BsonValue key, BsonDocument? defaults, bool healing, bool spell = false)
             {
                 KeyReadStepForTests?.Invoke();
                 Flush();
                 var rows = RowsUnder(coll, tag, key);
-                if (spell) key = SpelledAs(tag, key, rows, defaults);
-                var id = ElementId(tag, key);
+                var spelt = spell ? SpelledAs(tag, key, rows, defaults) : key;
+                var id = ElementId(tag, spelt);
                 var kept = elements.FindById(id);
-                Apply(tag, key, id, kept?["Hash"].AsBinary, ElementOf(tag, key, rows, defaults), healing);
+                Apply(tag, spelt, id, kept?["Hash"].AsBinary, ElementOf(tag, spelt, rows, defaults), healing);
+                return rows;
             }
 
             // A key's element as kept and as it is now, taken into the value and the kept elements.
@@ -725,15 +737,18 @@ namespace VerifiedXCore.Services
                     if (!sources.TryGetValue(e["Tag"].AsString, out var ls) || ls.Db() is not { } ldb) continue;
                     var lcoll = Source(ldb, ls.Coll, ls.Tag);
                     var pending = e["State"].AsInt32 is LaterState.Pending or LaterState.PendingAgain;
+                    IReadOnlyList<BsonDocument>? rowsNow = null;
                     if (pending && !listedKeys.Contains(e["Tag"].AsString + "\u0001" + CheckpointCommitment.Canonical(e["Key"]))
                         && takenLater.Add(e["Tag"].AsString + "\u0001" + CheckpointCommitment.Canonical(e["Key"])))
                     {
                         LaterTakenInForTests++;
-                        Refresh(ls.Tag, lcoll, e["Key"], CheckpointCommitment.DefaultFields(ls.Tag, ldb), healing: false, spell: spelling);
+                        rowsNow = Refresh(ls.Tag, lcoll, e["Key"], CheckpointCommitment.DefaultFields(ls.Tag, ldb), healing: false, spell: spelling);
                     }
-                    var gone = !lcoll.Query().Where(BsonExpression.Create("_id = @0", e["RowId"])).Select(BsonExpression.Create("$._id")).ToEnumerable().Any();
-                    if (gone) laterRows.Delete(e["_id"]);
-                    else { e["State"] = LaterState.Idle; laterRows.Update(e); }
+                    // An entry whose row is gone, or is no longer large, is dropped (seen from the rows just read, or for a key
+                    // taken in another way read now); one Folded this epoch was still large then. Another waits, Idle.
+                    var keep = !pending || StillLarge(rowsNow ?? RowsUnder(lcoll, ls.Tag, e["Key"]), e);
+                    if (!keep) laterRows.Delete(e["_id"]);
+                    else { e["State"] = LaterState.Idle; e.Remove("Since"); laterRows.Update(e); }
                     Wrote();
                 }
                 // The keys whose rows were removed (a contract's), each checked against the state now.
@@ -741,7 +756,12 @@ namespace VerifiedXCore.Services
                 foreach (var r in removed.FindAll().ToList())
                 {
                     if (sources.TryGetValue(r["Tag"].AsString, out var s) && s.Db() is { } sdb)
-                        Refresh(s.Tag, Source(sdb, s.Coll, s.Tag), r["Key"], CheckpointCommitment.DefaultFields(s.Tag, sdb), healing: false, spell: spelling);
+                    {
+                        var rowsNow = Refresh(s.Tag, Source(sdb, s.Coll, s.Tag), r["Key"], CheckpointCommitment.DefaultFields(s.Tag, sdb), healing: false, spell: spelling);
+                        // Its later entries whose row went with it are dropped, so the entries stay as many as the large rows there are.
+                        foreach (var e in laterRows.Find(BsonExpression.Create("Key = @0", r["Key"])).ToList())
+                            if (e["Tag"].AsString == s.Tag && !StillLarge(rowsNow, e)) laterRows.Delete(e["_id"]);
+                    }
                     removed.Delete(r["_id"]);
                     Wrote();
                 }
@@ -865,9 +885,10 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// The folds of an earlier epoch, which its checkpoint took in, and the elements they kept, are deleted a part at a time:
-        /// at each fold exactly the fold budget's entries, or what is left of them, oldest first, so that the checkpoint's block
-        /// does not walk them. Each fold makes at most the budget's entries, so the deletions keep up: what is left of an epoch's
-        /// is gone within the next epoch. The folds stay until their entries are gone; none of them is read again (they were
+        /// at each fold twice the fold budget's entries, or what is left of them, oldest first, so that the checkpoint's block
+        /// does not walk them. Each fold makes at most about twice the budget's entries (a unit of work makes at most one, but a
+        /// later key folded with budget to spare makes two: its element and its entry in the set), so the deletions keep up: what
+        /// is left of an epoch's is gone within the next epoch. The folds stay until their entries are gone; none of them is read again (they were
         /// made from another kept value).
         /// </summary>
         private static void DeleteStaleFolds(LiteDatabase d, long through, string throughHash)
@@ -876,7 +897,7 @@ namespace VerifiedXCore.Services
                 .Select(f => f["_id"].AsInt32).OrderBy(x => x).ToList();
             if (stale.Count == 0) return;
             var undo = UndoEntries(d);
-            var left = FoldBudget;
+            var left = 2 * FoldBudget;
             var began = d.BeginTrans();
             try
             {
@@ -1059,8 +1080,12 @@ namespace VerifiedXCore.Services
                 // The large rows a run passed (LaterCollection): the row's collection, id, and its key when first met.
                 var passed = new List<(int Source, BsonValue RowId, BsonValue? Key)>();
                 var later = Later(d);
-                // A row's place, id and write height, read through the folds' index without the rest of the row.
-                var placeOnly = BsonExpression.Create("{ p: " + FoldOrder + ", id: $._id, h: $.LastModifiedHeight }");
+                // A row's place, id and write height (and key), read through the folds' index: the store opens the row's document
+                // and skips the other fields, without building them (about 0.05 ms for a row of a megabyte, against 4 ms whole).
+                // With the key for collections kept by key, so that a row is named by id and key (LaterId).
+                var placeOnly = sources.Select(x => BsonExpression.Create("{ p: " + FoldOrder + ", id: $._id, h: $.LastModifiedHeight"
+                    + (CheckpointCommitment.NaturalKeyOf(x.Tag) is { } natural ? ", k: $." + natural : "") + " }")).ToArray();
+                var keptElements = Elements(d);
 
                 // The rows after a run's cursor through block upTo, of all kept collections merged in the folds' order (by write
                 // height, then collection, then id), taken while their work stays within the allowance (at least one). A large
@@ -1083,7 +1108,7 @@ namespace VerifiedXCore.Services
                         if (done[s] || buffers[s].Count > 0) return;
                         var (from, after) = places[s] is { } place ? (place, true) : StartPlaceOf(s, region.Partial, region.To);
                         const int part = 512;
-                        var listed = colls[s].Query().Where(Within(from, upTo + 1)).Select(placeOnly).Limit(part).ToList();
+                        var listed = colls[s].Query().Where(Within(from, upTo + 1)).Select(placeOnly[s]).Limit(part).ToList();
                         long held = 0;
                         var stopped = false;
                         for (var i = 0; i < listed.Count; i++)
@@ -1095,10 +1120,14 @@ namespace VerifiedXCore.Services
                             var height = at["h"].AsInt64;
                             if (height > upTo) { done[s] = true; stopped = true; break; }
                             long rowWork;
-                            if (later.FindById(LaterId(sources[s].Tag, at["id"])) != null)
+                            var atKey = at.TryGetValue("k", out var listedKey) ? listedKey : at["id"];
+                            // Passed on its place: a row with an entry, or one whose key this epoch's folds folded already (a row
+                            // written again in every block is so folded once an epoch where it is met, whatever its size).
+                            if (later.FindById(LaterId(sources[s].Tag, at["id"], atKey)) != null
+                                || keptElements.FindById(ElementId(sources[s].Tag, atKey)) is { } e && e.TryGetValue("Folded", out var f) && f.IsInt64 && f.AsInt64 == through)
                             {
                                 rowWork = 1;
-                                buffers[s].Enqueue((height, atPlace, at["id"], null, null, rowWork, true));
+                                buffers[s].Enqueue((height, atPlace, at["id"], null, atKey, rowWork, true));
                             }
                             else
                             {
@@ -1177,10 +1206,11 @@ namespace VerifiedXCore.Services
                 }
                 // With budget left, Pending large keys not yet folded this epoch, in the order of their entries, while their rows'
                 // work stays within what is left (at least one). A key folded so and written again stays Pending for the checkpoint.
-                var passedNow = passed.Select(p => LaterId(sources[p.Source].Tag, p.RowId)).ToHashSet(StringComparer.Ordinal);
+                var passedNow = passed.Select(p => LaterId(sources[p.Source].Tag, p.RowId, p.Key!)).ToHashSet(StringComparer.Ordinal);
                 var fromLater = spent < FoldBudget
-                    ? later.Find(BsonExpression.Create("State = @0", LaterState.Pending)).Where(e => !passedNow.Contains(e["_id"].AsString))
-                        .OrderBy(e => e["_id"].AsString, StringComparer.Ordinal).ToList()
+                    ? later.Find(BsonExpression.Create("State = @0 OR State = @1", LaterState.Pending, LaterState.PendingAgain)).Where(e => !passedNow.Contains(e["_id"].AsString))
+                        .OrderBy(e => e["State"].AsInt32 == LaterState.Pending ? 0 : 1).ThenBy(e => e.TryGetValue("Since", out var since) ? since.AsInt64 : 0L)
+                        .ThenBy(e => e["_id"].AsString, StringComparer.Ordinal).ToList()
                     : new List<BsonDocument>();
                 if (written.Count == 0 && passed.Count == 0 && fromLater.Count == 0 && Signature(merged) == before) return;
 
@@ -1194,25 +1224,33 @@ namespace VerifiedXCore.Services
                 var began = d.BeginTrans();
                 try
                 {
-                    // Folds a key's element from its rows now; the rows' work.
+                    // Folds a key's element from its rows now; the rows' work. The rows read are left in lastRows.
+                    IReadOnlyList<BsonDocument> lastRows = Array.Empty<BsonDocument>();
                     long Fold(string tag, ILiteCollection<BsonDocument> coll, BsonValue taken, BsonDocument? defaults)
                     {
                         KeysFoldedForTests++;
                         FoldStepForTests?.Invoke();
                         var rows = RowsUnder(coll, tag, taken);
+                        lastRows = rows;
                         var rowsWork = rows.Sum(WorkOf);
                         var key = SpelledAs(tag, taken, rows, defaults);
                         var id = ElementId(tag, key);
                         var kept = elements.FindById(id);
                         var old = kept?["Hash"].AsBinary;
                         var now = ElementOf(tag, key, rows, defaults);
-                        if (old != null && now != null && old.AsSpan().SequenceEqual(now)) return rowsWork;
+                        if (old != null && now != null && old.AsSpan().SequenceEqual(now))
+                        {
+                            // Unchanged: marked as folded this epoch all the same. A mark is only a hint (a key it names is passed,
+                            // and a passed key is taken in later), so it needs no undo.
+                            if (!(kept!.TryGetValue("Folded", out var was) && was.IsInt64 && was.AsInt64 == through)) { kept["Folded"] = through; elements.Update(kept); }
+                            return rowsWork;
+                        }
                         if (old == null && now == null) return rowsWork;
                         if (old != null) { den = MulMod(den, Widen(old)); delta--; }
                         if (now != null) { num = MulMod(num, Widen(now)); delta++; }
                         // Numbered within the fold: taken back latest first (two keys the collation takes as one share an element).
                         undo.Insert(new BsonDocument { ["Fold"] = seq, ["N"] = entries++, ["Id"] = id, ["Old"] = kept == null ? BsonValue.Null : kept });
-                        if (now != null) elements.Upsert(new BsonDocument { ["_id"] = id, ["Hash"] = now, ["Bucket"] = BucketOf(id), ["Tag"] = tag, ["Key"] = key });
+                        if (now != null) elements.Upsert(new BsonDocument { ["_id"] = id, ["Hash"] = now, ["Bucket"] = BucketOf(id), ["Tag"] = tag, ["Key"] = key, ["Folded"] = through });
                         else elements.Delete(id);
                         return rowsWork;
                     }
@@ -1231,24 +1269,31 @@ namespace VerifiedXCore.Services
                         Fold(tag, src.Coll, key, src.Defaults);
                     }
                     // The later entries, each change kept beside it for taking the fold back.
+                    void Drop(string id)
+                    {
+                        var was = later.FindById(id);
+                        if (was == null) return;
+                        undo.Insert(new BsonDocument { ["Fold"] = seq, ["N"] = entries++, ["Coll"] = LaterCollection, ["Id"] = id, ["Old"] = was });
+                        later.Delete(id);
+                    }
                     void Note(BsonDocument entry)
                     {
+                        NoteStepForTests?.Invoke();
                         var id = entry["_id"].AsString;
                         var was = later.FindById(id);
                         undo.Insert(new BsonDocument { ["Fold"] = seq, ["N"] = entries++, ["Coll"] = LaterCollection, ["Id"] = id, ["Old"] = was == null ? BsonValue.Null : was });
                         later.Upsert(entry);
                     }
-                    foreach (var (s, rowId, firstKey) in passed)
+                    foreach (var (s, rowId, key) in passed)
                     {
-                        var id = LaterId(sources[s].Tag, rowId);
+                        var id = LaterId(sources[s].Tag, rowId, key!);
                         var was = later.FindById(id);
                         var state = was?["State"].AsInt32 ?? LaterState.Idle;
                         if (state is LaterState.Pending or LaterState.PendingAgain) continue;          // Pending already
-                        var key = was?["Key"] ?? firstKey ?? KeyOf(colls[s].FindById(rowId) ?? new BsonDocument(), sources[s].Tag);
                         Note(new BsonDocument
                         {
-                            ["_id"] = id, ["Tag"] = sources[s].Tag, ["RowId"] = rowId, ["Key"] = key,
-                            ["State"] = state == LaterState.Folded ? LaterState.PendingAgain : LaterState.Pending,
+                            ["_id"] = id, ["Tag"] = sources[s].Tag, ["RowId"] = rowId, ["Key"] = key!,
+                            ["State"] = state == LaterState.Folded ? LaterState.PendingAgain : LaterState.Pending, ["Since"] = height,
                         });
                     }
                     foreach (var e in fromLater)
@@ -1263,8 +1308,9 @@ namespace VerifiedXCore.Services
                         }
                         spent += Fold(sources[s].Tag, src.Coll, e["Key"], src.Defaults);
                         LaterFoldedForTests++;
-                        var entry = new BsonDocument(e.ToDictionary(x => x.Key, x => x.Value)) { ["State"] = LaterState.Folded };
-                        Note(entry);
+                        // An entry whose row is gone, or is no longer large, is dropped; another is Folded this epoch.
+                        if (StillLarge(lastRows, e)) Note(new BsonDocument(e.ToDictionary(x => x.Key, x => x.Value)) { ["State"] = LaterState.Folded });
+                        else Drop(e["_id"].AsString);
                     }
                     var to = merged[0].To;
                     var stop = merged[0].Partial;

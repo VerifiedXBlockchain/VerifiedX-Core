@@ -1188,7 +1188,7 @@ namespace VerifiedXCore.Tests
             {
                 var before = CheckpointAccumulator.StaleEntriesDeletedForTests;
                 Start(Gate + b);
-                Assert.InRange(CheckpointAccumulator.StaleEntriesDeletedForTests - before, 0, 50);     // the budget's share, the same on every node
+                Assert.InRange(CheckpointAccumulator.StaleEntriesDeletedForTests - before, 0, 2 * 50); // twice the budget at most, the same on every node
                 var height = Gate + b;
                 At(height, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, 50).Select(i => new AccountStateTrei { Key = $"xNext{height}_{i:D2}", Balance = 1M }).ToList()));
             }
