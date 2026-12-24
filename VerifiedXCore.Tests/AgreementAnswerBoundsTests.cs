@@ -22,12 +22,19 @@ namespace VerifiedXCore.Tests
         private readonly (PrivateKey Key, string Pub, string Address) _caster = NewKey();
         private const long Height = 41;
 
-        public AgreementAnswerBoundsTests() => Globals.CasterWinnerVoteDict = new ConcurrentDictionary<long, ConcurrentDictionary<string, string>>();
+        private readonly Block _priorLastBlock = Globals.LastBlock;
+
+        public AgreementAnswerBoundsTests()
+        {
+            Globals.CasterWinnerVoteDict = new ConcurrentDictionary<long, ConcurrentDictionary<string, string>>();
+            Globals.LastBlock = new Block { Height = Height - 1 }; // a vote more than ten below the tip is not kept
+        }
 
         public void Dispose()
         {
             WinnerVoteStore.PruneBelow(long.MaxValue);
             Globals.CasterWinnerVoteDict = _priorVotes;
+            Globals.LastBlock = _priorLastBlock;
         }
 
         private static (PrivateKey, string, string) NewKey()
