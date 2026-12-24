@@ -29,7 +29,12 @@ namespace VerifiedXCore.Bitcoin.FROST
                     return (false, $"Key package already exists for contract {smartContractUID}; refusing to re-key an existing vault");
             }
 
-            // 2. The contract is already deployed with a FROST group key (local record or chain state).
+            // 2. The contract is on chain. A ceremony runs under a new UID (FrostDkgAttestation.NewContractUid, BtcVaultKeys.NewKeyUid),
+            // before the contract is made, so none is due for one that is there, whatever its code says: it is not read to tell.
+            if (SmartContractStateTrei.GetSmartContractHeader(smartContractUID) != null)
+                return (false, $"Contract {smartContractUID} is already on chain; refusing to re-key an existing contract");
+
+            // 3. It is not there, but a FROST group key of it is known (a later key of a vault, or this node's own record).
             var onChainGroupKey = ResolveOnChainGroupPublicKey(smartContractUID);
             if (!string.IsNullOrEmpty(onChainGroupKey))
                 return (false, $"Contract {smartContractUID} already has an on-chain FROST group key; refusing to re-key an existing vault");
@@ -114,7 +119,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             {
                 var st = SmartContractStateTrei.GetSmartContractState(smartContractUID);
                 if (st == null || string.IsNullOrEmpty(st.ContractData)) return false;
-                var sc = SmartContractMain.GenerateSmartContractInMemory(st.ContractData);
+                var sc = SmartContractMain.ReadStored(st);
                 var feature = sc?.Features?
                     .Where(x => x.FeatureName == FeatureName.TokenizationV2)
                     .Select(x => x.FeatureFeatures)
@@ -249,7 +254,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             {
                 var st = SmartContractStateTrei.GetSmartContractState(smartContractUID);
                 if (st == null || string.IsNullOrEmpty(st.ContractData)) return string.Empty;
-                var sc = SmartContractMain.GenerateSmartContractInMemory(st.ContractData);
+                var sc = SmartContractMain.ReadStored(st);
                 var feature = sc?.Features?
                     .Where(x => x.FeatureName == FeatureName.TokenizationV2)
                     .Select(x => x.FeatureFeatures)

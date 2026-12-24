@@ -897,7 +897,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
                     if (sc == null)
                     {
-                        var scMain = SmartContractMain.GenerateSmartContractInMemory(scState.ContractData);
+                        var scMain = SmartContractMain.ReadStored(scState);
 
                         if (scMain == null)
                             return JsonConvert.SerializeObject(new { Success = false, Message = $"Failed to generate Smart Contract Data: {scUID}" });
@@ -1012,7 +1012,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                             var sc = SmartContractMain.SmartContractData.GetSmartContract(scUID);
                             if (sc == null)
                             {
-                                sc = SmartContractMain.GenerateSmartContractInMemory(scState.ContractData);
+                                sc = SmartContractMain.ReadStored(scState);
                             }
 
                             if (sc != null && sc.Features != null)

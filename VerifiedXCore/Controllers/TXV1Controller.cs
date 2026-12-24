@@ -742,7 +742,7 @@ namespace VerifiedXCore.Controllers
             var scStateTrei = SmartContractStateTrei.GetSmartContractState(scUID);
             if (scStateTrei != null)
             {
-                var sc = SmartContractMain.GenerateSmartContractInMemory(scStateTrei.ContractData);
+                var sc = SmartContractMain.ReadStored(scStateTrei);
                 if (sc != null)
                 {
                     if (sc.IsPublished == true)
@@ -824,7 +824,7 @@ namespace VerifiedXCore.Controllers
             if (scStateTrei == null)
                 return JsonConvert.SerializeObject(new { Success = false, Message = "State trei record cannot be null." });
 
-            var sc = SmartContractMain.GenerateSmartContractInMemory(scStateTrei.ContractData);
+            var sc = SmartContractMain.ReadStored(scStateTrei);
             try
             {
                 var txData = "";

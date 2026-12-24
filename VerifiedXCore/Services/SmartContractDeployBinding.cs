@@ -133,7 +133,7 @@ namespace VerifiedXCore.Services
 
             try
             {
-                decompiled = SmartContractMain.GenerateSmartContractInMemory(body);
+                decompiled = SmartContractMain.ReadCarriedInMemory(body);
             }
             catch
             {

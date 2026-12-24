@@ -27,11 +27,12 @@ namespace VerifiedXCore.Trillium
             blockHeight is long h && h < Globals.ContractRunLimitsHeight ? EvaluationLimits.None : Contract;
 
         /// <summary>
-        /// The limits for a run that compiles <paramref name="compileWork"/>: <see cref="For(long?)"/>, and within a
+        /// The limits for a run that compiles <paramref name="compileWork"/>, and <paramref name="uncompiled"/> units that leaves out, and
+        /// whose text counts <paramref name="textWeight"/> times over: <see cref="For(long?)"/>, and within a
         /// <see cref="ContractReadBudget"/> no more than the read has left (counting the run against it).
         /// </summary>
-        internal static EvaluationLimits For(long? blockHeight, ContractReadBudget? budget, long compileWork) =>
-            budget?.BeforeRun(compileWork, For(blockHeight)) ?? For(blockHeight);
+        internal static EvaluationLimits For(long? blockHeight, ContractReadBudget? budget, long compileWork, long uncompiled, int textWeight) =>
+            budget?.BeforeRun(compileWork, uncompiled, textWeight, For(blockHeight)) ?? For(blockHeight);
 
         /// <summary>
         /// Why a run of <paramref name="body"/> as the node reads it (<see cref="SmartContractMain.GenerateSmartContractInMemory"/>)
@@ -41,13 +42,17 @@ namespace VerifiedXCore.Trillium
         public static string? StoppedBy(string body) => StoppedBy(body, out _);
 
         /// <summary><see cref="StoppedBy(string)"/>, handing back the contract as the run read it (null when it did not).</summary>
-        public static string? StoppedBy(string body, out SmartContractMain? read)
+        public static string? StoppedBy(string body, out SmartContractMain? read) => StoppedBy(body, out read, out _);
+
+        /// <summary><see cref="StoppedBy(string, out SmartContractMain?)"/>, handing back what else the read failed with too.</summary>
+        internal static string? StoppedBy(string body, out SmartContractMain? read, out Exception? failed)
         {
             read = null;
+            failed = null;
             try { read = SmartContractMain.GenerateSmartContractInMemory(body); }
             catch (EvaluationLimitException ex) { return ex.Message; }
             catch (ContractReadLimitException ex) { return ex.Message; }
-            catch { }
+            catch (Exception ex) { failed = ex; }
             return null;
         }
     }

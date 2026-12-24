@@ -44,6 +44,7 @@ namespace VerifiedXCore.Tests
             Globals.CustomPath = _tempRoot;
             Globals.ContractSendsPerReadHeight = Gate;
             TipBelowGate();
+            LedgerIntegrityRules.ForgetStoredFeatureReads(); // and the reads a limit stopped: each test reads its bodies afresh
         }
 
         public void Dispose()
@@ -52,6 +53,7 @@ namespace VerifiedXCore.Tests
             Globals.LastBlock = _priorLastBlock;
             Globals.CustomPath = _priorCustomPath;
             lock (SendTable.SCReadData) SendTable.SCReadData.Remove(Key);
+            LedgerIntegrityRules.ForgetStoredFeatureReads();
             try { Directory.Delete(_tempRoot, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
         }
 

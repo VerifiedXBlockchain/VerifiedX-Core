@@ -1814,11 +1814,20 @@ namespace VerifiedXCore
         /// From this height the read work a block counts (ContractBlockReadBudgetHeight, StoredBodyReadCountHeight) includes
         /// the length of the code read: its characters, its line breaks, its syntax errors and the text its runs work through
         /// (Trillium.ContractReadUnits); what parsing it takes, for stored code as for carried code
-        /// (LedgerIntegrityRules.ParseUnits); and something for each carried string tried as code, whatever is in it. Before it
+        /// (LedgerIntegrityRules.ParseUnits); and something for each carried string tried as code, whatever is in it. So does the
+        /// text the code's functions return, which the node works through once for each feature, the slow built-ins its calls reach,
+        /// a run that fails, and every node, name and function of the code each time it is parsed or compiled. A read that counts more in
+        /// all than a transaction can carry stops there (ContractReadBudget.MaxUnits). Before it
         /// only the compile work, calls and steps of code that parses were counted, so a body padded with line breaks counted
-        /// as a short one, and one with a syntax error or that is no code counted nothing. A vault the
-        /// chain watches is no longer read to tell whether it is a V1 contract (LedgerIntegrityRules.VbtcV1Frozen), so a
-        /// transaction on it takes none of the block's read work. Unset (long.MaxValue) on mainnet and testnet.
+        /// as a short one, and one with a syntax error or that is no code counted nothing. A carried body that is no vault's counts
+        /// for the two reads it gets, not four (LedgerIntegrityRules.CarriedOtherBodyReads). A vault the
+        /// chain watches is no longer read to tell whether it is a V1 contract (LedgerIntegrityRules.VbtcV1Frozen) or a vault
+        /// (VBTCService.IsKnownVault), so a transfer or withdrawal of it takes none of the block's read work; a contract it does not
+        /// watch is refused unread for those (BtcLegacyFreeze), which is so only from <see cref="BitcoinAttestationHeight"/>: this
+        /// height must not come before that one, nor before those whose limits and budgets it counts with
+        /// (<see cref="ContractReadLimitsHeight"/>, <see cref="ContractRunLimitsHeight"/>, <see cref="StoredReadBudgetHeight"/>) or that make a
+        /// vault's code plain (<see cref="PathAuditRulesHeight"/>). A network that has reached neither this height nor
+        /// <see cref="StoredReadBudgetHeight"/> should give both the same one. Unset (long.MaxValue) on mainnet and testnet.
         /// </summary>
         public static long ContractTextReadCountHeight = long.MaxValue;
         public const long ContractTextReadCountTestnetHeight = long.MaxValue;
@@ -2056,7 +2065,8 @@ namespace VerifiedXCore
         /// <summary>
         /// The most carried-body read units a block may hold from <see cref="ContractBlockReadBudgetHeight"/>: about four
         /// seconds on the reference node at the worst. Each body counts once for each of the reads it gets in validation and
-        /// apply (LedgerIntegrityRules.CarriedBodyReads, four), so the bound is on the reading the block costs, not one read of
+        /// apply (LedgerIntegrityRules.CarriedBodyReads, four; from <see cref="ContractTextReadCountHeight"/> two for one that
+        /// is no vault's, CarriedOtherBodyReads), so the bound is on the reading the block costs, not one read of
         /// it. The largest block in the census of the chains (testnet to 108,753, mainnet to 923) held 228,532 units read
         /// once (914,128 counted); a typical NFT mint is 20,000 to 120,000 read once, the node's largest template about
         /// 1,600,000 (6,400,000 counted).
