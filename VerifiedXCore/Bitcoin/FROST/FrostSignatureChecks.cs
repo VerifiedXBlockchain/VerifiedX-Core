@@ -456,18 +456,20 @@ namespace VerifiedXCore.Bitcoin.FROST
             signedBy = null;
             if (signers.Count == 0) { reason = refusal; return false; }
             if (session != null && signers.Any(s => KnownForSession(session, s, message, signature))) { reason = ""; return true; }
+            // A ceremony that is over has few checks left for its own key, or none. A message that comes then is most likely that key's own:
+            // with none left it is not tried against the others, which would charge its sender with a signature that did not verify.
+            if (session is Models.DKGSession over && !UnderWay(over, TimeUtil.GetTime()) && SessionKey(session) is { } own && signers.Contains(own, StringComparer.Ordinal))
+            {
+                var left = TakeForSession(session, own, source.Network, resultRead: ofFinished);
+                if (left == null) { reason = Busy; return false; }
+                GiveBack(left);
+            }
             if (TryReserveFor(source, session, signers) is not { } reserved) { reason = Busy; return false; }
             var (used, failed) = (false, false);
             foreach (var signer in signers)
             {
                 SessionCheck? taken = null;
-                if (session != null && (taken = TakeForSession(session, signer, source.Network, resultRead: ofFinished)) == null)
-                {
-                    used = true;
-                    // The session's own key: the message is most likely its own, and is not charged to its sender as one that did not verify.
-                    if (string.Equals(signer, SessionKey(session), StringComparison.Ordinal)) break;
-                    continue;
-                }
+                if (session != null && (taken = TakeForSession(session, signer, source.Network, resultRead: ofFinished)) == null) { used = true; continue; }
                 if (VerifiedXCore.Services.SignatureService.VerifySignature(signer, message, signature))
                 {
                     signedBy = signer;
@@ -826,6 +828,13 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>
+        /// Whether a key ceremony is under way: started within the leader's window (DKG_LEADER_CAP_WINDOW_SECONDS) and neither finished nor
+        /// given up, however long since its last step here (a slow validator's Round 2, a dispute).
+        /// </summary>
+        private static bool UnderWay(Models.DKGSession ceremony, long nowSeconds) =>
+            !ceremony.IsCompleted && !ceremony.IsAborted && ceremony.StartTimestamp >= nowSeconds - Models.FrostSessionStorage.DKG_LEADER_CAP_WINDOW_SECONDS;
+
+        /// <summary>
         /// Takes one check of <paramref name="signer"/>'s signature for <paramref name="session"/>; null when its minute's
         /// count (<see cref="ChecksPerSessionSignerAMinute"/>), or a count over all sessions (<see cref="AcrossKeys"/>), is
         /// used. <paramref name="network"/> is where the request arrived from (<see cref="Source.Network"/>), counted only for
@@ -847,11 +856,9 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (keys.Placed)
             {
                 // Bound to the ceremony's place: under way, its full counts; finished, a few result reads for a while; else none.
-                // Under way: started within the leader's window (DKG_LEADER_CAP_WINDOW_SECONDS) and neither finished nor
-                // given up, however long since its last step here (a slow validator's Round 2, a dispute).
                 var ceremony = (Models.DKGSession)session;
                 var nowSeconds = TimeUtil.GetTime();
-                if (ceremony.IsCompleted || ceremony.IsAborted || ceremony.StartTimestamp < nowSeconds - Models.FrostSessionStorage.DKG_LEADER_CAP_WINDOW_SECONDS)
+                if (!UnderWay(ceremony, nowSeconds))
                 {
                     if (!resultRead || !ceremony.IsCompleted || ceremony.IsAborted
                         || Math.Max(ceremony.StartTimestamp, ceremony.LastProgressTimestamp) < nowSeconds - FinishedWindowSeconds) return null;

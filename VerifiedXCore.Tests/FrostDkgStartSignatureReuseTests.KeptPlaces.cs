@@ -1234,9 +1234,11 @@ namespace VerifiedXCore.Tests
         /// one, of the creation's coordinator and of its owner are checked all the same, while the ceremony is under way and once it has finished.
         /// </summary>
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task AFormerCoordinatorsMessages_UseNothingOfTheCoordinatorsCount(bool finished)
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        [InlineData(true, true)]
+        public async Task AFormerCoordinatorsMessages_UseNothingOfTheCoordinatorsCount(bool finished, bool ownersWord)
         {
             using var server = await ParticipantServer();
             using var gate = Gate(atTheHeight: false);
@@ -1272,17 +1274,49 @@ namespace VerifiedXCore.Tests
             Assert.False(session.IsAborted);
             Assert.Single(KeptPlaces());
 
-            Assert.Equal(HttpStatusCode.OK, (await Abort(server, At(start, coordinator.Sign, 0))).Status);
+            Assert.Equal(HttpStatusCode.OK, (await Abort(server, At(start, ownersWord ? m => SignedBy(owner, m) : coordinator.Sign, 0))).Status);
             Assert.Equal((!finished, finished ? 0 : 1), (session.IsAborted, KeptPlaces().Count()));
-            Assert.Equal(HttpStatusCode.OK, (await Abort(server, At(start, m => SignedBy(owner, m), 0))).Status);
+        }
+
+        /// <summary>
+        /// A former coordinator opened the id of a creation that the owner's own node leads, before the owner's start came, and reads its session's
+        /// result until no more of its reads are checked: the owner's word is checked all the same, and ends that session. Where the owner's own reads
+        /// used its count, its word is not checked, and its address is not charged with one that did not verify.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AnOwnersWord_IsChecked_UnlessItsOwnReadsLeaveNoCheck(bool openedByAFormerOne)
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var owner = Signers[3];
+            using var room = new FewPlaces(owner.Address);
+            var (start, sign) = NextStart(false, owner);
+            start.Network = VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName;
+            var (its, former) = AFormersStart(start, owner);
+            await Taken(server, openedByAFormerOne ? its : start);
+            var session = FrostSessionStorage.DKGSessions[start.SessionId];
+            var (reader, signs) = openedByAFormerOne ? (former.Address, former.Sign) : (owner.Address, sign);
+            Assert.Equal(reader, session.ContentSigner ?? session.LeaderAddress);
+            var (now, asks) = (TimeUtil.GetTime(), 0);
+            while ((await SendFrom(server, ForwardedFrom, "GET", $"/frost/dkg/result/{start.SessionId}", FreshResultReadBy(reader, signs, start.SessionId, now - asks))).Status != HttpStatusCode.TooManyRequests)
+                Assert.True(++asks <= FrostSignatureChecks.ChecksPerSessionSignerAMinute);
+            Assert.Equal(openedByAFormerOne ? HttpStatusCode.OK : HttpStatusCode.TooManyRequests, (await Abort(server, AbortOf(start, sign))).Status);
+            Assert.Equal(openedByAFormerOne, session.IsAborted);
+            Assert.Equal((0, 0), (FrostSignatureChecks.FailedForTests("own:" + StartedFrom), FrostSignatureChecks.FailedForTests("net:" + RemoteIp.Group(IPAddress.Parse(StartedFrom)))));
         }
 
         /// <summary>
         /// A failed attempt is given up at a validator that had finished it: no check is left there for its coordinator, though one is for an
-        /// owner that is itself a bonded validator. The coordinator's address is not charged with a message that did not verify.
+        /// owner that is itself a bonded validator, and for another such one with a start of its own under the id. The coordinator's address is
+        /// not charged with a message that did not verify.
         /// </summary>
-        [Fact]
-        public async Task AFinishedAttemptGivenUp_IsNotChargedToItsCoordinatorsAddress()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AFinishedAttemptGivenUp_IsNotChargedToItsCoordinatorsAddress(bool anothersStart)
         {
             using var server = await ParticipantServer();
             using var gate = Gate(atTheHeight: true);
@@ -1293,6 +1327,8 @@ namespace VerifiedXCore.Tests
             var (start, sign) = NextStart(true, owner);
             await Taken(server, start);
             FrostSessionStorage.DKGSessions[start.SessionId].IsCompleted = true;
+            Assert.True(FrostConnectionLimits.HoldsLockedBond(Holder.Address));
+            using var inWork = anothersStart ? FrostSessionStorage.WorkOnDkgStart(start.SessionId, owner.Address, Holder.Address) : null;
             for (var i = 0; i < 2 * FrostSignatureChecks.FailuresPerAddressAMinute; i++)
                 Assert.Equal(HttpStatusCode.TooManyRequests, (await Abort(server, AbortOf(start, sign))).Status);
             Assert.Equal((0, 0), (FrostSignatureChecks.FailedForTests("own:" + StartedFrom), FrostSignatureChecks.FailedForTests("net:" + RemoteIp.Group(IPAddress.Parse(StartedFrom)))));
