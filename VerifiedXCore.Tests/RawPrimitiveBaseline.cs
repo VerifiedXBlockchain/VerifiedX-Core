@@ -68,7 +68,6 @@ namespace VerifiedXCore.Tests
             ["Bitcoin/Models/FrostSignedWithdrawalEvidence.cs|json-parse"] = 1,
             ["Bitcoin/Models/TokenizedBitcoin.cs|contract-state"] = 1,
             ["Bitcoin/Models/TokenizedBitcoin.cs|log-write"] = 1,
-            ["Bitcoin/Models/VBTCBridgeConsumedBurn.cs|query-text"] = 2,
             ["Bitcoin/Models/VBTCBridgeLockState.cs|query-text"] = 7,
             ["Bitcoin/Models/VBTCContractV2.cs|contract-state"] = 1,
             ["Bitcoin/Models/VBTCContractV2.cs|json-parse"] = 1,

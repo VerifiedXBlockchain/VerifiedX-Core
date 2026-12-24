@@ -184,6 +184,8 @@ namespace VerifiedXCore.Data
             // A request's UniqueId is looked up under its requester and contract; a requester's other rows are never deleted.
             try { VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.EnsureKeyHashes(DB_VBTCWithdrawalRequests); }
             catch (Exception ex) { ErrorLogUtility.LogError($"Withdrawal request key index: {ex.Message}", caller); }
+            // The bridge's records of a burn, in the same database: looked up by the burn's id, in whatever form it was written.
+            VerifiedXCore.Bitcoin.Models.BridgeBurnIndex.Ensure(DB_VBTCWithdrawalRequests, caller);
         }
 
         /// <summary>Drops <paramref name="collection"/>'s index on <paramref name="expression"/>, if it has one (round 34).</summary>

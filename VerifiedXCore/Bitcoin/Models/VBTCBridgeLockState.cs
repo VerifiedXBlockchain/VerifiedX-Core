@@ -73,12 +73,13 @@ namespace VerifiedXCore.Bitcoin.Models
         public long RemainingAmountSats => AmountSats - UnlockedAmountSats;
 
         public const string CollectionName = "rsrv_vbtc_bridge_locks";
+        /// <summary>The burn whose unlock drew the lock; a lock not drawn holds none.</summary>
+        internal const string BurnField = nameof(ExitBurnTxHash);
 
         public static ILiteCollection<VBTCBridgeLockState> GetCollection()
         {
             var c = DbContext.DB_VBTCWithdrawalRequests.GetCollection<VBTCBridgeLockState>(CollectionName);
             c.EnsureIndex(x => x.OwnerAddress, false);
-            c.EnsureIndex(x => x.ExitBurnTxHash, false); // the locks an exit drew: whether a burn was used reads only these
             c.EnsureIndex(OpenLockIndexName, OpenLockIndexExpression, false); // a vault's open locks: unlocked ones are never read
             c.EnsureIndex(x => x.IsUnlocked, false); // the Bitcoin still locked for vBTC.b (BridgeLockCeiling) reads only these
             c.EnsureIndex(LockVaultIndexName, LockVaultIndexExpression, false); // whether a vault UID has any lock, open or closed
