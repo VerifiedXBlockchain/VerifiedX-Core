@@ -190,13 +190,16 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <summary>The start of the session ids under which a key ceremony abort's signature reads as a start's leader signature.</summary>
         public const string AbortSessionIdPrefix = "ABORT.";
 
+        /// <summary>The same for the leader's word that a creation has its key (<see cref="FrostDKGAbortRequest.Finished"/>).</summary>
+        public const string FinishedSessionIdPrefix = "FINISHED.";
+
         /// <summary>
         /// Why a start's session id is refused: a tagged id names another leader, or comes without the leader's signature
         /// over the whole start (every tagged id is made on the leader's own node, which always signs: an unsigned copy
         /// under it, carried to a finished ceremony before the leader's start arrived, held the id; fourth review,
         /// round 8), or a re-key's id is not tagged with its leader. Untagged ids (a web wallet's pre-signed creations,
         /// older coordinators) are taken for creations, except <see cref="LegacyRecoverySessionId"/> and ids beginning
-        /// <see cref="AbortSessionIdPrefix"/>.
+        /// <see cref="AbortSessionIdPrefix"/> or <see cref="FinishedSessionIdPrefix"/>.
         /// </summary>
         public static string? SessionIdRefusal(string? sessionId, string? leaderAddress, bool rekey, bool bodySigned, string? coordinatorAddress = null)
         {
@@ -207,7 +210,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 return "This session id is reserved.";
             // A key ceremony abort is signed over "ABORT.{sessionId}.{leader}.{timestamp}", which is also a start's leader
             // message under the id "ABORT.{sessionId}": no ceremony runs under such an id.
-            if (id.StartsWith(AbortSessionIdPrefix, StringComparison.Ordinal))
+            if (id.StartsWith(AbortSessionIdPrefix, StringComparison.Ordinal) || id.StartsWith(FinishedSessionIdPrefix, StringComparison.Ordinal))
                 return "This session id is reserved.";
             var tagged = IsTagged(id);
             if (tagged && !string.Equals(id.Substring(0, 16), LeaderTag(leaderAddress), StringComparison.Ordinal))
@@ -227,7 +230,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public static string ContentMessage(string step, string sessionId, string body) => $"DKG-{step}|{sessionId}|{Sha256Hex(body ?? "")}";
     }
 
-    /// <summary>A key ceremony's leader gives up a failed attempt (<c>POST /frost/dkg/abort</c>).</summary>
+    /// <summary>A key ceremony's leader gives up a failed attempt, or says that the creation has its key (<c>POST /frost/dkg/abort</c>).</summary>
     public class FrostDKGAbortRequest
     {
         [JsonBound(Bytes = FrostRequestBodyLimits.NameBytes)]
@@ -237,9 +240,11 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public long Timestamp { get; set; }
         [JsonBound(Bytes = FrostRequestBodyLimits.SignatureBytes)]
         public string LeaderSignature { get; set; } = "";
+        /// <summary>The attempt did not fail: every participant finished it, and no other follows (<see cref="FrostSessionStorage.GiveBackDkgPlace"/>).</summary>
+        public bool Finished { get; set; }
 
-        /// <summary>What the leader signs: distinct from a start's "{sessionId}.{leader}.{timestamp}", so a start's signature does not abort.</summary>
-        public static string Message(string sessionId, string leaderAddress, long timestamp) => $"ABORT.{sessionId}.{leaderAddress}.{timestamp}";
+        /// <summary>What the leader signs: distinct from a start's "{sessionId}.{leader}.{timestamp}", so a start's signature does not abort, and for each of the two things it says.</summary>
+        public static string Message(string sessionId, string leaderAddress, long timestamp, bool finished = false) => $"{(finished ? FrostDkgLeaderAuth.FinishedSessionIdPrefix : FrostDkgLeaderAuth.AbortSessionIdPrefix)}{sessionId}.{leaderAddress}.{timestamp}";
     }
 
     /// <summary>

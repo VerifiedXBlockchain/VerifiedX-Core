@@ -449,13 +449,13 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// coordinator its owner delegated to): under one place in each count, so a signature made by the second is not
         /// first charged as one of the first's that did not verify.
         /// </summary>
-        public static bool CheckedByAny(Source source, IReadOnlyList<string> signers, string message, string signature, out string reason, string refusal, object? session = null)
+        public static bool CheckedByAny(Source source, IReadOnlyList<string> signers, string message, string signature, out string reason, string refusal, object? session = null, bool ofFinished = false)
         {
             if (signers.Count == 0) { reason = refusal; return false; }
             if (session != null && signers.Any(s => KnownForSession(session, s, message, signature))) { reason = ""; return true; }
             var first = signers[0];
             SessionCheck? taken = null;
-            if (session != null && (taken = TakeForSession(session, first, source.Network)) == null) { reason = Busy; return false; }
+            if (session != null && (taken = TakeForSession(session, first, source.Network, resultRead: ofFinished)) == null) { reason = Busy; return false; }
             if (TryReserveFor(source, session, signers) is not { } reserved) { GiveBack(taken); reason = Busy; return false; }
             foreach (var signer in signers)
                 if (VerifiedXCore.Services.SignatureService.VerifySignature(signer, message, signature))
@@ -595,7 +595,7 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         /// <summary>
         /// Checks a signer without a bond or a delegation (a node leading a creation with its own key) may make a minute for
-        /// one key ceremony that has finished, within <see cref="FinishedWindowSeconds"/>: its result reads only. Such a
+        /// one key ceremony that has finished, within <see cref="FinishedWindowSeconds"/>: its result reads, and its word that the creation has its key. Such a
         /// signer costs nothing to make, so its checks are bound to the ceremony's place: the session's and the leader's
         /// counts while the ceremony is under way (started within FrostSessionStorage.DKG_LEADER_CAP_WINDOW_SECONDS, neither
         /// finished nor given up), these after it finished, and none after that window or once it was given up. A ceremony

@@ -130,8 +130,10 @@ namespace VerifiedXCore.Tests
             Assert.False(FrostSessionStorage.DKGSessions[real.SessionId].IsAborted);
         }
 
-        [Fact]
-        public async Task ALeadersAbortSignature_IsNotAKeyCeremonyStart()
+        [Theory]
+        [InlineData(false, "ABORT.")]
+        [InlineData(true, "FINISHED.")]
+        public async Task ALeadersAbortSignature_IsNotAKeyCeremonyStart(bool finished, string prefix)
         {
             var client = await Participant();
             var uid = "vault-" + Guid.NewGuid().ToString("N");
@@ -139,11 +141,11 @@ namespace VerifiedXCore.Tests
             Assert.Equal(HttpStatusCode.OK, (await Post(client, real)).Status);
 
             // The leader's abort of an earlier attempt S is signed over "ABORT.{S}.{leader}.{t}": the leader message of a
-            // start under the session id "ABORT.{S}".
+            // start under the session id "ABORT.{S}". And so is its word that the attempt is finished, under "FINISHED.{S}".
             var earlier = FrostDkgLeaderAuth.NewSessionId(Leader.Address);
             var t = TimeUtil.GetTime();
-            var abortSignature = SignedBy(Leader, FrostDKGAbortRequest.Message(earlier, Leader.Address, t));
-            var forged = UnsignedStart("ABORT." + earlier, uid, Leader, abortSignature, t);
+            var abortSignature = SignedBy(Leader, FrostDKGAbortRequest.Message(earlier, Leader.Address, t, finished));
+            var forged = UnsignedStart(prefix + earlier, uid, Leader, abortSignature, t);
 
             var (status, body) = await Post(client, forged);
 

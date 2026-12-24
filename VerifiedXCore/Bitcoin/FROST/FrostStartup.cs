@@ -687,6 +687,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
+                            // Said in every answer from here on, a refusal too: the coordinator asks a validator again sooner that keeps places.
+                            context.Response.Headers[KeptDkgPlace.Header] = "1";
                             // Room and age, before anything else is looked at (who leads is judged once its signature is checked).
                             var dkgNow = TimeUtil.GetTime();
                             var dkgSource = VerifiedXCore.Utilities.RemoteIp.Group(context.Connection.RemoteIpAddress);
@@ -851,7 +853,6 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 // a count of failed checks of its own (FrostSignatureChecks.NoteKeyEndpoint).
                                 if (leaderSignedStart) FrostSignatureChecks.NoteKeyEndpoint(alreadyOpen, contentSigner, FrostSignatureChecks.Of(context), atStart: true);
                                 context.Response.StatusCode = StatusCodes.Status200OK;
-                                context.Response.Headers[KeptDkgPlace.Header] = "1";
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new
                                 {
                                     Success = true, Message = "DKG ceremony already started with this start", SessionId = request.SessionId,
@@ -859,6 +860,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 }, Formatting.Indented));
                                 return true;
                             }
+                            // The fees of recent blocks say whether the place is kept for this leader's next start: read once a block, and here
+                            // rather than while every other start waits for its place.
+                            if (leaderSignedStart && string.IsNullOrEmpty(request.RekeyOf)) FrostSessionStorage.LeaderTicketNow(request.LeaderAddress);
                             if (await AnsweredAsAlreadyOpen()) return;
                             if (StartStepForTests is { } pastOpenCheck) await pastOpenCheck("past-open-check", request.SessionId);
 
@@ -953,9 +957,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                                     ? VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MoveLeaderRefusal(request.RekeyOf, request.LeaderAddress, leaderSignedStart)
                                     : FrostSessionStorage.RekeyLeaderRefusal(request.LeaderAddress);
                             // A place its leader's last start took here with a paid fee is this start's: it needs no other, and no fee.
-                            var dkgHasPlace = FrostSessionStorage.KeptPlaceFor(request.LeaderAddress, leaderSignedStart, request.RekeyOf, dkgNow) != null;
+                            var dkgOwnPlace = FrostSessionStorage.KeptPlaceFor(request.LeaderAddress, leaderSignedStart, request.RekeyOf, dkgNow);
                             var dkgLeaderRefusal = dkgMayNotLead
-                                ?? FrostSessionStorage.DkgStartRefusal(DkgSessionsBesideHeld(), dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, countRoom: !dkgHasPlace, replacesHeld: replacesHeld);
+                                ?? FrostSessionStorage.DkgStartRefusal(DkgSessionsBesideHeld().Where(s => !ReferenceEquals(s, dkgOwnPlace)), dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, replacesHeld: replacesHeld);
                             // Every creation's place taken: for a start its leader signed in full, its own limits as if there
                             // were room, then the place of the leader that holds least on chain for each place, if this leader
                             // holds more. Given up once this start's session is kept.
@@ -1108,9 +1112,6 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // restarting supersedes its own stale sessions. A start refused here leaves nothing behind, so the
                             // leader's own copy of it is taken when another copy of it was not.
                             if (StartStepForTests is { } beforeNote) await beforeNote("before-note", request.SessionId);
-                            // The fees of recent blocks say whether the place is kept for this leader's next start: read once a block, and here
-                            // rather than while every other start waits for its place.
-                            if (leaderSignedStart && string.IsNullOrEmpty(request.RekeyOf)) FrostSessionStorage.LeaderTicketNow(request.LeaderAddress);
                             bool Settles(DKGSession kept) => SettleDkgPlace(dkgPlaceTaken, kept, request.LeaderAddress);
                             var outcome = FrostSessionStorage.KeepDkgStart(session, Settles, dkgNow, out var superseded);
                             // A copy with other content, unsigned and under this leader, that got here first: the signed start,
@@ -1143,7 +1144,6 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 $"ParticipantId: {myParticipantId}/{maxSigners}, MinSigners: {minSigners}", "FrostStartup.DKGStart.Started");
 
                             context.Response.StatusCode = StatusCodes.Status200OK;
-                            context.Response.Headers[KeptDkgPlace.Header] = "1";
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new
                             {
                                 Success = true,
@@ -2269,7 +2269,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                 /// POST /frost/dkg/abort - the ceremony's leader gives up a failed attempt: the session holds no place here
                 /// from now on and its secrets are dropped (a later attempt runs under a new session and contract UID).
                 /// Signed by the leader over "ABORT.{sessionId}.{leader}.{timestamp}", so no participant can end another's
-                /// ceremony; a finished ceremony is not touched.
+                /// ceremony; a finished ceremony is not touched. Or, over "FINISHED." in its place, that the ceremony gave the
+                /// creation its key at every participant: the place kept for its next attempt is free.
                 /// </summary>
                 endpoints.MapPost("/frost/dkg/abort", async context =>
                 {
@@ -2297,7 +2298,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                         // Signed by the leader, or by the coordinator a web wallet's owner delegated the ceremony to (the session's
                         // content signer, or the refused start's: a copy without the coordinator's signature may have opened the
                         // session since): that coordinator gives up its failed attempts as a leader does.
-                        var abortMessage = FrostDKGAbortRequest.Message(request.SessionId, request.LeaderAddress, request.Timestamp);
+                        var abortMessage = FrostDKGAbortRequest.Message(request.SessionId, request.LeaderAddress, request.Timestamp, request.Finished);
                         // Checked only while the sender's source has room, and counted there when it does not verify
                         // (FrostSignatureChecks).
                         // Every check is counted, a completed ceremony's too, and within the leader's count for the session; a copy
@@ -2312,7 +2313,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // under one place: an abort signed by the coordinator is never charged as a leader's that did not verify.
                             var abortSigners = new[] { refusedStartSigner, session?.ContentSigner, request.LeaderAddress }
                                 .Where(s => !string.IsNullOrEmpty(s)).Select(s => s!).Distinct(StringComparer.Ordinal).ToArray();
-                            dkgAbortVerified = FrostSignatureChecks.CheckedByAny(dkgAbortSource, abortSigners, abortMessage, request.LeaderSignature, out dkgAbortRefusal, "Invalid or old leader signature", session);
+                            dkgAbortVerified = FrostSignatureChecks.CheckedByAny(dkgAbortSource, abortSigners, abortMessage, request.LeaderSignature, out dkgAbortRefusal, "Invalid or old leader signature", session, ofFinished: request.Finished);
                         }
                         if (dkgAbortRefusal == FrostSignatureChecks.Busy)
                         {
@@ -2324,6 +2325,13 @@ namespace VerifiedXCore.Bitcoin.FROST
                         {
                             context.Response.StatusCode = StatusCodes.Status403Forbidden;
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Invalid or old leader signature" }));
+                            return;
+                        }
+                        if (request.Finished)
+                        {
+                            if (session != null) FrostSessionStorage.GiveBackDkgPlace(session);
+                            context.Response.StatusCode = StatusCodes.Status200OK;
+                            await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = true, Aborted = false }));
                             return;
                         }
                         session ??= FrostSessionStorage.GiveUpDkgStartAskedForFee(request.SessionId, request.LeaderAddress);
