@@ -88,8 +88,9 @@ namespace VerifiedXCore.Tests
                 TransactionType.FINALITY_VOTES, TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL })
             {
                 Assert.True(BtcAttestTx.IsAttestationType(type));
-                Assert.InRange(BtcAttestTxValidator.MostDataChars(type)!.Value, 1, MempoolSizeUtility.PartOf(MempoolSizeUtility.PriorityLaneBytes, MempoolSizeUtility.Lane.Priority));
-                Assert.False(MempoolSizeUtility.TakenBeforeTheParts(new VfxTx { TransactionType = type }));
+                Assert.InRange(BtcAttestTxValidator.MostDataChars(type)!.Value, 1, VerifiedXCore.Bitcoin.Attestation.BtcAttestRules.MaxReportTxBytes);
+                // A re-key takes its room from the whole block, as a report does; the others from the priority lane's part.
+                Assert.Equal(type == TransactionType.VBTC_V2_VAULT_REKEY, MempoolSizeUtility.TakenBeforeTheParts(new VfxTx { TransactionType = type }));
             }
         }
 
@@ -127,9 +128,9 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A real bridge exit to Bitcoin waits beside 29 other reserves' Recover()s (five of them near the 30 KB cap) while the
-        /// other two lanes are full to the corners. In the priority lane the casters' bridge transactions and the Recover()s take
-        /// turns by kind: the exit is proposed.
+        /// A real bridge exit to Bitcoin waits beside 84 other reserves' Recover()s (60 of them at the most a Recover() naming no
+        /// tokens carries, more than the priority lane's part holds) while the other two lanes are full to the corners. The
+        /// casters' bridge transactions come before the Recover()s: the exit is proposed.
         /// </summary>
         [Fact]
         public async Task ABridgeExit_IsProposed_BesideManyRecoversAndFullLanes()
@@ -177,7 +178,7 @@ namespace VerifiedXCore.Tests
                     SmartContractUID = token, OwnerAddress = Minter.Address, MinterAddress = Minter.Address, ContractData = "x", Nonce = 0,
                     TokenDetails = new VerifiedXCore.Models.SmartContracts.TokenDetails { TokenName = "T", TokenTicker = "T", ContractOwner = Minter.Address, TokenMintable = true, DecimalPlaces = 2 },
                 });
-                foreach (var (size, i) in new[] { 29_700, 29_700, 29_700, 29_700, 9_000 }.Concat(Enumerable.Repeat(0, 24)).Select((s, i) => (s, i)))
+                foreach (var (size, i) in Enumerable.Repeat(4_400, 60).Concat(Enumerable.Repeat(0, 24)).Select((s, i) => (s, i)))
                 {
                     V key; string reserve;
                     do { key = NewKey(); reserve = ReserveAccount.GetHumanAddress(key.Pub); } while (!reserve.StartsWith("xRBX", StringComparison.Ordinal));
