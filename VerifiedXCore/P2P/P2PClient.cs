@@ -2301,8 +2301,9 @@ namespace VerifiedXCore.P2P
         {
             public int Asked => Took + Refused + Unanswered;
 
-            /// <summary>Every peer asked answered, each refused it, and no inbound peer was handed it: no peer has it.</summary>
-            public bool RefusedByAll => Took == 0 && Refused > 0 && Unanswered == 0 && GivenToInbound == 0;
+            /// <summary>No peer took it, and every peer that answered refused it (some may not have answered). Not proof that no
+            /// peer has it: a peer may refuse and still keep it, refuse one already in a block, or answer so unjudged when full.</summary>
+            public bool EveryAnswerRefused => Took == 0 && Refused > 0;
 
             /// <summary>Why no peer is known to have the transaction, or null when one took it.</summary>
             public string? NoneTookReason()
@@ -2326,7 +2327,7 @@ namespace VerifiedXCore.P2P
         /// "TFVP" refused it. It finishes as soon as one takes it, when every peer has answered, or at
         /// <see cref="RelayAnswerLimit"/> from its start, whichever is first; the limit covers the relay slots too (the 100 ms
         /// slot every relay to the outbound peers takes, and for a validator one of the validator relay's HAL-16 slots).
-        /// Peers connected in to this node are handed it afterwards, without waiting, unless every peer asked refused it.
+        /// Peers connected in to this node are handed it afterwards, without waiting.
         /// For a send whose sender must know whether it went anywhere (TransactionData.RelayOwn).
         /// </summary>
         public static async Task<RelayAnswers> SendTXMempoolAndHear(Transaction txSend)
@@ -2351,6 +2352,7 @@ namespace VerifiedXCore.P2P
             }
 
             var notAsked = 0;
+            var holdsValidatorSlot = false;
             if (outbound.Count > 0)
             {
                 try
@@ -2365,9 +2367,8 @@ namespace VerifiedXCore.P2P
                 try
                 {
                     await ValidatorNode.TakeBroadcastSlot(deadline.Token);
-                    var validatorAsks = validators.Select(node => Ask(node, "SendTxToMempoolVals")).ToList();
-                    asked.AddRange(validatorAsks);
-                    _ = Task.WhenAll(validatorAsks).ContinueWith(_ => ValidatorNode.ReleaseBroadcastSlot());
+                    holdsValidatorSlot = true;
+                    asked.AddRange(validators.Select(node => Ask(node, "SendTxToMempoolVals")));
                 }
                 catch (OperationCanceledException) { notAsked += validators.Count; }
             }
@@ -2384,15 +2385,13 @@ namespace VerifiedXCore.P2P
                 if (IsTake(answer)) took++;
                 else if (answer == "TFVP") refused++;
             }
+            // The validator slot is given back as soon as this relay has its answer, not when the last silent ask ends.
+            if (holdsValidatorSlot) ValidatorNode.ReleaseBroadcastSlot();
             var unanswered = asked.Count - took - refused + notAsked;
             _ = Task.WhenAll(asked).ContinueWith(_ => deadline.Dispose());
 
-            var givenToInbound = 0;
-            if (!(took == 0 && refused > 0 && unanswered == 0))
-            {
-                givenToInbound = Globals.P2PPeerDict.Count + (toValidators ? Globals.P2PValDict.Count : 0);
-                _ = HandToInbound(txSend, toValidators);
-            }
+            var givenToInbound = Globals.P2PPeerDict.Count + (toValidators ? Globals.P2PValDict.Count : 0);
+            _ = HandToInbound(txSend, toValidators);
             return new RelayAnswers(took, refused, unanswered, givenToInbound);
         }
 

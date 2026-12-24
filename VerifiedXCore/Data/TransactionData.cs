@@ -363,43 +363,38 @@ namespace VerifiedXCore.Data
 
         /// <summary>
         /// Sends a transaction this node made out to its peers and waits for their answers (P2PClient.SendTXMempoolAndHear,
-        /// at most P2PClient.RelayAnswerLimit in all). Null when the wallet endpoint answers it as accepted: a peer took it,
-        /// or this node's mempool has it (<paramref name="pooled"/>, what AddToPool answered) and sends it again, though no
-        /// peer took it yet (a peer was slow, silent or absent, or it was handed only to peers connected in to this node).
-        /// Such an answer is marked "not relayed" by the API (NotRelayedAnswer): it must not be read as a failure and sent
-        /// again, which would be a second spend. Otherwise why it was not sent:
-        /// <list type="bullet">
-        /// <item>every peer asked answered and refused it: it is taken out of this node's mempool and its wallet
-        /// (RefusedOwnSends.Forget), so nothing sends it again and a new send of it is no second spend;</item>
-        /// <item>or this node's mempool did not take it and no peer took it.</item>
-        /// </list>
+        /// at most P2PClient.RelayAnswerLimit in all), so the wallet endpoint can say what they did. A transaction this node's
+        /// mempool took (<paramref name="pooled"/>, what AddToPool answered) is answered as accepted whatever the peers
+        /// answered (null), and nothing is taken back because of their answers: a peer that answers it refused it may still
+        /// keep and relay it, it may be in a block already, and a peer at capacity answers so unjudged, so a send taken back
+        /// and sent again could be mined twice. When no peer took it the API marks the answer (NotRelayedAnswer): not relayed,
+        /// waiting in this node's mempool (which sends it again until it expires), the peers' counts, and not to send it
+        /// again. One this node's mempool refused is not relayed at all, and why is returned.
         /// </summary>
         public static async Task<string?> RelayOwn(Transaction transaction, bool pooled) =>
-            (await RelayOwnHeard(transaction, pooled, forgetWhenRefusedByAll: true)).NotSent;
+            (await RelayOwnHeard(transaction, pooled)).NotSent;
+
+        /// <summary>The refusal a wallet endpoint gives for a transaction this node's mempool did not take (it is not relayed).</summary>
+        public const string NotPooledWords = "this node's mempool did not take it, so it was not sent to any peer";
 
         /// <summary>What <see cref="RelayOwnHeard"/> found: whether a peer took it, whether it waits in this node's mempool,
         /// why the wallet endpoint answers it as not sent (null when it is answered as accepted), and why no peer has it.</summary>
         public sealed record OwnRelay(bool Relayed, bool WaitsInMempool, string? NotSent, string? NoneTook);
 
-        internal static async Task<OwnRelay> RelayOwnHeard(Transaction transaction, bool pooled, bool forgetWhenRefusedByAll)
+        internal static async Task<OwnRelay> RelayOwnHeard(Transaction transaction, bool pooled)
         {
+            if (!pooled)
+            {
+                NoteNotRelayed(transaction.Hash, waitsInMempool: false, new VerifiedXCore.P2P.P2PClient.RelayAnswers(0, 0, 0));
+                ErrorLogUtility.LogError($"Transaction {transaction.Hash} of {transaction.FromAddress}: {NotPooledWords}.", "TransactionData.RelayOwn()");
+                return new OwnRelay(false, false, NotPooledWords, NotPooledWords);
+            }
             var answers = await HearPeers(transaction);
             if (answers.NoneTookReason() is not { } noneTook)
-                return new OwnRelay(true, pooled, null, null);
-            // No peer can have it: every peer asked refused it, or this node's mempool refused it and there was no peer.
-            var nobodyHasIt = answers.RefusedByAll || (!pooled && answers.Asked == 0 && answers.GivenToInbound == 0);
-            var forgotten = forgetWhenRefusedByAll && nobodyHasIt && RefusedOwnSends.Forget(transaction);
-            var waits = pooled && !forgotten;
-            var notSent = forgotten && pooled
-                ? $"{noneTook}. Every peer that answered refused it, so this node took it out of its mempool and its wallet: nothing sends it, and it can be sent again"
-                : forgotten
-                    ? $"{noneTook}, and this node's mempool did not take it either: it is marked failed in this node's wallet, and it can be sent again"
-                : !pooled
-                    ? $"{noneTook}, and this node's mempool did not take it either" + (answers.Asked > answers.Refused || answers.GivenToInbound > 0 ? " (a peer that did not answer may still have it)" : "")
-                    : null;
-            NoteNotRelayed(transaction.Hash, waits, answers);
-            ErrorLogUtility.LogError($"Transaction {transaction.Hash} of {transaction.FromAddress}: {notSent ?? $"{noneTook}. {WaitsHereWords}"}.", "TransactionData.RelayOwn()");
-            return new OwnRelay(false, waits, notSent, noneTook);
+                return new OwnRelay(true, true, null, null);
+            NoteNotRelayed(transaction.Hash, waitsInMempool: true, answers);
+            ErrorLogUtility.LogError($"Transaction {transaction.Hash} of {transaction.FromAddress}: {noneTook}. {WaitsHereWords}.", "TransactionData.RelayOwn()");
+            return new OwnRelay(false, true, null, noneTook);
         }
 
         /// <summary>What a not-sent or not-relayed answer says of a transaction no peer took that waits in this node's
@@ -456,7 +451,7 @@ namespace VerifiedXCore.Data
             ReserveAccount.UpdateOnlyBalance(transaction.FromAddress, transaction.Fee + transaction.Amount);
             // A Recover() keeps the answer it had: reported sent only when a peer took it. A second one is no second spend
             // (it replaces the first: MempoolEvictionUtility.GiveWayToRecover), and it stays in the mempool either way.
-            var heard = await RelayOwnHeard(transaction, pooled: true, forgetWhenRefusedByAll: false);
+            var heard = await RelayOwnHeard(transaction, pooled: true);
             return heard.Relayed ? null : $"{heard.NoneTook}. {WaitsHereWords}";
         }
 

@@ -21,9 +21,9 @@ namespace VerifiedXCore.Services
     public static class SmartContractService
     {
         #region MintSmartContractTx
-        /// <param name="onNotSent">Told why, in TransactionData.NotSentMessage's words, when the transaction was not sent
-        /// (TransactionData.RelayOwn: every peer refused it and it was taken out of this node's mempool, or the mempool did
-        /// not take it); null is then returned. One that waits in this node's mempool for a peer is returned.</param>
+        /// <param name="onNotSent">Told why, in TransactionData.NotSentMessage's words, when the transaction was not sent:
+        /// this node's mempool did not take it, so it was not relayed (TransactionData.RelayOwn); null is then returned. One
+        /// the mempool took is returned whatever the peers answered.</param>
         public static async Task<Transaction?> MintSmartContractTx(SmartContractMain scMain, TransactionType txType = TransactionType.NFT_MINT, Action<string>? onNotSent = null)
         {
             Transaction? scTx = null;
@@ -145,9 +145,9 @@ namespace VerifiedXCore.Services
 
         #region Update SC for BTC Tokenize
 
-        /// <param name="onNotSent">Told why, in TransactionData.NotSentMessage's words, when the transaction was not sent
-        /// (TransactionData.RelayOwn: every peer refused it and it was taken out of this node's mempool, or the mempool did
-        /// not take it); null is then returned. One that waits in this node's mempool for a peer is returned.</param>
+        /// <param name="onNotSent">Told why, in TransactionData.NotSentMessage's words, when the transaction was not sent:
+        /// this node's mempool did not take it, so it was not relayed (TransactionData.RelayOwn); null is then returned. One
+        /// the mempool took is returned whatever the peers answered.</param>
         public static async Task<Transaction?> UpdateSmartContractTX(SmartContractMain scMain, Action<string>? onNotSent = null)
         {
             Transaction? scTx = null;
@@ -608,11 +608,7 @@ namespace VerifiedXCore.Services
                             {
                                 scTx.TransactionStatus = TransactionStatus.Pending;
 
-                                if (await WalletService.SendTransaction(scTx, account) is { } transferNotSent)
-                                {
-                                    SCLogUtility.Log(TransactionData.NotSentMessage(scTx, transferNotSent), "SmartContractService.StartTransferSaleSmartContractTX()");
-                                    return null;
-                                }
+                                await WalletService.SendTransaction(scTx, account);
 
                                 return scTx;
                             }
@@ -909,9 +905,9 @@ namespace VerifiedXCore.Services
         #endregion
 
         #region BurnSmartContract
-        /// <param name="onNotSent">Told why, in TransactionData.NotSentMessage's words, when the transaction was not sent
-        /// (TransactionData.RelayOwn: every peer refused it and it was taken out of this node's mempool, or the mempool did
-        /// not take it); null is then returned. One that waits in this node's mempool for a peer is returned.</param>
+        /// <param name="onNotSent">Told why, in TransactionData.NotSentMessage's words, when the transaction was not sent:
+        /// this node's mempool did not take it, so it was not relayed (TransactionData.RelayOwn); null is then returned. One
+        /// the mempool took is returned whatever the peers answered.</param>
         public static async Task<Transaction?> BurnSmartContract(SmartContractMain scMain, Action<string>? onNotSent = null)
         {
             Transaction? scTx = null;
@@ -1018,9 +1014,9 @@ namespace VerifiedXCore.Services
         #endregion
 
         #region BurnSmartContract
-        /// <param name="onNotSent">Told why, in TransactionData.NotSentMessage's words, when the transaction was not sent
-        /// (TransactionData.RelayOwn: every peer refused it and it was taken out of this node's mempool, or the mempool did
-        /// not take it); null is then returned. One that waits in this node's mempool for a peer is returned.</param>
+        /// <param name="onNotSent">Told why, in TransactionData.NotSentMessage's words, when the transaction was not sent:
+        /// this node's mempool did not take it, so it was not relayed (TransactionData.RelayOwn); null is then returned. One
+        /// the mempool took is returned whatever the peers answered.</param>
         public static async Task<Transaction?> BurnSmartContractBypass(string scUID, Action<string>? onNotSent = null)
         {
             Transaction? scTx = null;
@@ -1120,9 +1116,9 @@ namespace VerifiedXCore.Services
         #endregion
 
         #region EvolveSmartContract
-        /// <param name="onNotSent">Told why, in TransactionData.NotSentMessage's words, when the transaction was not sent
-        /// (TransactionData.RelayOwn: every peer refused it and it was taken out of this node's mempool, or the mempool did
-        /// not take it); null is then returned. One that waits in this node's mempool for a peer is returned.</param>
+        /// <param name="onNotSent">Told why, in TransactionData.NotSentMessage's words, when the transaction was not sent:
+        /// this node's mempool did not take it, so it was not relayed (TransactionData.RelayOwn); null is then returned. One
+        /// the mempool took is returned whatever the peers answered.</param>
         public static async Task<Transaction?> EvolveSmartContract(string scUID, string toAddress, Action<string>? onNotSent = null)
         {
             Transaction? scTx = null;
@@ -1242,9 +1238,9 @@ namespace VerifiedXCore.Services
         #endregion
 
         #region DevolveSmartContract
-        /// <param name="onNotSent">Told why, in TransactionData.NotSentMessage's words, when the transaction was not sent
-        /// (TransactionData.RelayOwn: every peer refused it and it was taken out of this node's mempool, or the mempool did
-        /// not take it); null is then returned. One that waits in this node's mempool for a peer is returned.</param>
+        /// <param name="onNotSent">Told why, in TransactionData.NotSentMessage's words, when the transaction was not sent:
+        /// this node's mempool did not take it, so it was not relayed (TransactionData.RelayOwn); null is then returned. One
+        /// the mempool took is returned whatever the peers answered.</param>
         public static async Task<Transaction?> DevolveSmartContract(string scUID, string toAddress, Action<string>? onNotSent = null)
         {
             Transaction? scTx = null;
@@ -1364,9 +1360,9 @@ namespace VerifiedXCore.Services
         #endregion
 
         #region ChangeEvolveStateSpecific
-        /// <param name="onNotSent">Told why, in TransactionData.NotSentMessage's words, when the transaction was not sent
-        /// (TransactionData.RelayOwn: every peer refused it and it was taken out of this node's mempool, or the mempool did
-        /// not take it); null is then returned. One that waits in this node's mempool for a peer is returned.</param>
+        /// <param name="onNotSent">Told why, in TransactionData.NotSentMessage's words, when the transaction was not sent:
+        /// this node's mempool did not take it, so it was not relayed (TransactionData.RelayOwn); null is then returned. One
+        /// the mempool took is returned whatever the peers answered.</param>
         public static async Task<Transaction?> ChangeEvolveStateSpecific(string scUID, string toAddress, int evoState, Action<string>? onNotSent = null)
         {
             Transaction? scTx = null;
@@ -1635,13 +1631,7 @@ namespace VerifiedXCore.Services
                             {
                                 scTx.TransactionStatus = TransactionStatus.Pending;
 
-                                // Not sent (every peer refused it, and it is out of the mempool): the listing is left as it
-                                // was, so the auction tries the sale again.
-                                if (await WalletService.SendTransaction(scTx, account) is { } saleNotSent)
-                                {
-                                    SCLogUtility.Log(TransactionData.NotSentMessage(scTx, saleNotSent), "SmartContractService.StartSaleSmartContractTX()");
-                                    return null;
-                                }
+                                await WalletService.SendTransaction(scTx, account);
 
                                 if(listing != null)
                                 {

@@ -1082,14 +1082,14 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// The node's own exit that no peer answered in time waits in the pool and counts as sent, as before the relay
-        /// waited for answers: the node stops announcing the validator (ExitValidator then stops it). One that every peer
-        /// refused is out of the pool, is not sent, and leaves the node announcing as before.
+        /// The node's own exit waits in the pool and counts as sent whatever the peers answer, no peer in time or every peer
+        /// refusing, as before the relay waited for answers: the node stops announcing the validator (ExitValidator then
+        /// stops it), and nothing of the exit is taken back.
         /// </summary>
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
-        public async Task TheNodesOwnExit_IsSentWhenItWaitsForAPeer_AndNotWhenEveryPeerRefusedIt(bool everyPeerRefused)
+        public async Task TheNodesOwnExit_IsSent_AndWaits_WhateverThePeersAnswer(bool everyPeerRefused)
         {
             var priorAddress = Globals.ValidatorAddress;
             var priorSent = Globals.ValidatorExitSent;
@@ -1106,19 +1106,9 @@ namespace VerifiedXCore.Tests
                 var (sent, hashOrWhy) = await ValidatorService.SendValidatorExit(v.Address);
 
                 var pooledExits = TransactionData.GetPool().Find(x => x.FromAddress == v.Address && x.TransactionType == TransactionType.VBTC_V2_VALIDATOR_EXIT).ToList();
-                if (everyPeerRefused)
-                {
-                    Assert.False(sent);
-                    Assert.Contains("Every peer that answered refused it", hashOrWhy);
-                    Assert.Empty(pooledExits);
-                    Assert.False(Globals.ValidatorExitSent);
-                }
-                else
-                {
-                    Assert.True(sent, hashOrWhy);
-                    Assert.Equal(hashOrWhy, Assert.Single(pooledExits).Hash);
-                    Assert.True(Globals.ValidatorExitSent);
-                }
+                Assert.True(sent, hashOrWhy);
+                Assert.Equal(hashOrWhy, Assert.Single(pooledExits).Hash);
+                Assert.True(Globals.ValidatorExitSent);
             }
             finally
             {

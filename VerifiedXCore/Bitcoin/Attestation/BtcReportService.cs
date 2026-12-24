@@ -934,8 +934,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 await P2PClient.SendTXMempool(tx);
                 return (true, "");
             }
-            if (!pooled)
-                return (false, $"{TransactionData.MempoolRefusedPrefix}: it conflicts with one already waiting, or the mempool is full.");
             return await TransactionData.RelayOwn(tx, pooled) is { } notSent ? (false, TransactionData.NotSentMessage(tx, notSent)) : (true, "");
         }
 

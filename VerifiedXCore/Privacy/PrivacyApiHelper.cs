@@ -205,9 +205,9 @@ namespace VerifiedXCore.Privacy
             if (!result.Item1)
                 return (false, Newtonsoft.Json.JsonConvert.SerializeObject(new { Success = false, Message = result.Item2 }));
 
-            // Not sent: every peer refused it and it is out of the mempool (or the mempool did not take it), so the caller's
-            // rollback of the spend it marked is right. One that waits in the mempool for a peer is answered as broadcast and
-            // marked not relayed by the API (NotRelayedAnswer).
+            // Not sent: this node's mempool did not take it, so it was not relayed and the caller's rollback of the spend
+            // it marked is right. One the mempool took is answered as broadcast whatever the peers answered; the API marks
+            // the answer when no peer took it yet (NotRelayedAnswer).
             if (await BroadcastAdmittedPrivateTxAsync(tx) is { } notSent)
                 return (false, Newtonsoft.Json.JsonConvert.SerializeObject(new { Success = false, Message = TransactionData.NotSentMessage(tx, notSent), Hash = tx.Hash }));
             return (true, Newtonsoft.Json.JsonConvert.SerializeObject(new { Success = true, Message = "Broadcast.", Hash = tx.Hash }));
@@ -215,9 +215,9 @@ namespace VerifiedXCore.Privacy
 
         /// <summary>
         /// The tail of <see cref="BroadcastVerifiedPrivateTxAsync"/>: rating, local mempool, peers. The caller has verified the
-        /// transaction. Waits for the peers' answers (TransactionData.RelayOwn) and returns why it was not sent (every peer
-        /// refused it and it was taken out of the mempool, or the mempool did not take it), or null when it was sent or
-        /// waits in the mempool for a peer (the API then marks the answer not relayed: NotRelayedAnswer).
+        /// transaction. Waits for the peers' answers (TransactionData.RelayOwn) and returns why it was not sent (this node's
+        /// mempool did not take it, so it was not relayed), or null when the mempool took it (the API marks the answer when
+        /// no peer took it yet: NotRelayedAnswer).
         /// </summary>
         public static async Task<string?> BroadcastAdmittedPrivateTxAsync(Transaction tx)
         {

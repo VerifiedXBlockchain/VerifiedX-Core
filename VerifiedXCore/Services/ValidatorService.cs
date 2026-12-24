@@ -1172,12 +1172,9 @@ namespace VerifiedXCore.Services
                 // From here this node does not announce the validator again (see Globals.ValidatorExitSent). Set once
                 // the exit is in the pool: set before, a failure there left the node silent and not exited.
                 if (address == Globals.ValidatorAddress) Globals.ValidatorExitSent = true;
-                // Waiting in the mempool for a peer counts as sent: the node stops, as it did before (ExitValidator).
-                if (await TransactionData.RelayOwn(exitTx, pooled: true) is { } notSent)
-                {
-                    if (address == Globals.ValidatorAddress) Globals.ValidatorExitSent = false; // every peer refused it: it is out of the mempool
-                    return (false, TransactionData.NotSentMessage(exitTx, notSent));
-                }
+                // A pooled exit is answered as sent whatever the peers answer (TransactionData.RelayOwn): the node stops, as
+                // it did before (ExitValidator); the API marks the answer when no peer took it yet.
+                await TransactionData.RelayOwn(exitTx, pooled: true);
                 LogUtility.Log($"Validator {address} exit transaction sent: {exitTx.Hash}", "ValidatorService.SendValidatorExit()");
                 return (true, exitTx.Hash);
             }

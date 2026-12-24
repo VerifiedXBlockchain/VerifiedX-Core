@@ -364,32 +364,21 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A lock every peer refused is out of the mempool: the route says it was not sent, and no lock is recorded or
-        /// minted. One no peer answered in time waits in the mempool, which sends it again: it is recorded and minted.
+        /// A lock no peer took, every peer refusing it or none answering in time, waits in the mempool, which sends it again:
+        /// it is recorded and minted as any lock (nothing of it is taken back because of the peers' answers).
         /// </summary>
         [Theory]
         [InlineData(true)]
         [InlineData(false)]
-        public async Task ALockEveryPeerRefused_IsNotRecorded_AndOneThatWaitsForAPeerIs(bool everyPeerRefused)
+        public async Task ALockNoPeerTook_IsRecorded_AsItWaitsInTheMempool(bool everyPeerRefused)
         {
             TransactionData.HearPeers = _ => Task.FromResult(everyPeerRefused ? new P2PClient.RelayAnswers(0, 3, 0) : new P2PClient.RelayAnswers(0, 1, 2));
 
             var answer = await BridgeToBase();
 
-            if (everyPeerRefused)
-            {
-                Assert.False(answer.Value<bool>("Success"), answer.ToString());
-                Assert.Contains("was not sent", answer.Value<string>("Message"));
-                Assert.Equal(0, Pooled());
-                Assert.Equal(0M, BridgeLockRecord.GetLockedAmount(_holder.Address, Vault));
-                Assert.Empty(_mintsStarted);
-            }
-            else
-            {
-                Assert.True(answer.Value<bool>("Success"), answer.ToString());
-                Assert.Equal(1, Pooled());
-                Assert.NotNull(BridgeLockRecord.GetByLockId(answer.Value<string>("LockId")!));
-            }
+            Assert.True(answer.Value<bool>("Success"), answer.ToString());
+            Assert.Equal(1, Pooled());
+            Assert.NotNull(BridgeLockRecord.GetByLockId(answer.Value<string>("LockId")!));
         }
 
         // ── The REST route bridges as the wallet route does ─────────────────────────────────────────────────

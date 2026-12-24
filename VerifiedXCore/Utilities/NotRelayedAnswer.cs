@@ -12,7 +12,7 @@ namespace VerifiedXCore.Utilities
     /// Marks a wallet API answer about a transaction this node sent during the request that no peer took
     /// (TransactionData.RelayOwn), so a client can tell it from one that was relayed without reading the message:
     /// <c>Relayed: false</c>, <c>WaitsInMempool</c> (this node's mempool has it and sends it again: it must not be sent
-    /// again), its <c>Hash</c>, and the peers' answers (<c>PeersAsked</c>, <c>PeersRefused</c>, <c>PeersNotAnswering</c>,
+    /// again), its <c>Hash</c>, and the peers' answers (<c>PeersAccepted</c>, <c>PeersRefused</c>, <c>PeersSilent</c>,
     /// <c>GivenToInbound</c>). An answer that reads as accepted (one that waits in the mempool is answered so) also gets a
     /// <c>Warning</c>. Called by the API filter every wallet
     /// controller carries (Controllers.ActionFilterController); answers that name no such transaction are left as they are.
@@ -91,9 +91,11 @@ namespace VerifiedXCore.Utilities
         }
 
         /// <summary>The warning an accepted answer carries for a transaction no peer took yet.</summary>
-        public static string Warning(TransactionData.NotRelayedNote note) => note.WaitsInMempool
-            ? $"Transaction {note.Hash} was not yet taken by any peer ({note.Answers.NoneTookReason()}). This node sends it again: do not send it again."
-            : $"Transaction {note.Hash} was not taken by any peer ({note.Answers.NoneTookReason()}), and this node's mempool does not have it: it was not sent.";
+        public static string Warning(TransactionData.NotRelayedNote note) =>
+            !note.WaitsInMempool ? $"Transaction {note.Hash} was not sent: {TransactionData.NotPooledWords}."
+            : note.Answers.EveryAnswerRefused
+                ? $"Transaction {note.Hash}: every peer that answered refused it ({note.Answers.Refused} answered that it failed their checks{(note.Answers.Unanswered > 0 ? $", {note.Answers.Unanswered} did not answer" : "")}); it waits in this node's mempool until it expires; do not send it again."
+                : $"Transaction {note.Hash} was not yet taken by any peer ({note.Answers.NoneTookReason()}). This node sends it again: do not send it again.";
 
         private static void AddFields(JsonObject answer, TransactionData.NotRelayedNote hit)
         {
@@ -105,9 +107,9 @@ namespace VerifiedXCore.Utilities
             answer[Name("WaitsInMempool")] = hit.WaitsInMempool;
             if (!answer.ContainsKey(Name("Hash")))
                 answer[Name("Hash")] = hit.Hash;
-            answer[Name("PeersAsked")] = hit.Answers.Asked;
+            answer[Name("PeersAccepted")] = hit.Answers.Took;
             answer[Name("PeersRefused")] = hit.Answers.Refused;
-            answer[Name("PeersNotAnswering")] = hit.Answers.Unanswered;
+            answer[Name("PeersSilent")] = hit.Answers.Unanswered;
             answer[Name("GivenToInbound")] = hit.Answers.GivenToInbound;
             if (ReadsAsSuccess(answer))
                 answer[Name("Warning")] = Warning(hit);
