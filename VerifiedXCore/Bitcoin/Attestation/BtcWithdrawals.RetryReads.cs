@@ -248,14 +248,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public const int TakeableCoinsPerUnit = 1_000;
         /// <summary>
         /// From Globals.CoinsInValueOrderHeight: the fixed withdrawals one block may read to find coins a try may take
-        /// (<see cref="ReadHeldCoins"/>), all vaults together, one more counted for every <see cref="HeldCoinsPerUnit"/> coins they
-        /// hold, and one for each of those coins read from the store (<see cref="CoinsOfFixed"/>). Counted apart from the rest: they are read once for all of a vault's tries, and one vault's many would otherwise
+        /// (<see cref="ReadHeldCoins"/>), all vaults together, each counted once for every transaction it holds (each raise of its fee
+        /// adds one, and all are read with it), one more for every <see cref="HeldCoinsPerUnit"/> coins those spend, and one for each
+        /// coin read from the store (<see cref="CoinsOfFixed"/>). Counted apart from the rest: they are read once for all of a vault's tries, and one vault's many would otherwise
         /// leave nothing to fix its own withdrawals with, block after block. A vault's are read whole; once the block has read as
         /// many, those of another vault that its free coins cannot pay are held back (<see cref="HeldRowsSpent"/>). The coins a try
         /// then chooses are read from the store, and count as coins read (<see cref="PinCoinReadBudget"/>).
         /// </summary>
         public const int HeldRowsBudget = 10_000;
-        /// <summary>How many coins of fixed withdrawals count as one more of them read for <see cref="HeldRowsBudget"/> (what they are worth is on the withdrawals' rows).</summary>
+        /// <summary>How many coins the transactions of fixed withdrawals spend count as one more of them read for <see cref="HeldRowsBudget"/> (what they are worth is on the withdrawals' rows).</summary>
         public const int HeldCoinsPerUnit = 100;
         /// <summary>
         /// From Globals.CoinsInValueOrderHeight: the coins whose values one block writes on their withdrawals' rows
