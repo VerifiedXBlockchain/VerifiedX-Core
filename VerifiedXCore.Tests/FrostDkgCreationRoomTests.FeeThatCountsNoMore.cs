@@ -55,7 +55,7 @@ namespace VerifiedXCore.Tests
         private static void InThisWallet(V owner, decimal held) =>
             AccountData.GetAccounts().InsertSafe(new Account { Address = owner.Address, PublicKey = owner.Pub, PrivateKey = owner.Key.secret.ToString("x"), Balance = held });
 
-        public enum DroppedFee { IsInNoPool, WaitsInThePool, IsMinedAgainSomeBlocksLater, WasMinedWithAnEmptyBlockAfterIt }
+        public enum DroppedFee { IsInNoPool, WaitsInThePool, IsMinedAgainSomeBlocksLater, WasMinedWithAnEmptyBlockAfterIt, IsMinedInPartInALaterBlock }
 
         /// <summary>
         /// The chain drops the block with the fee once the creation goes on with it. No validator counts the fee then, and nobody puts the
@@ -69,6 +69,8 @@ namespace VerifiedXCore.Tests
         [InlineData(DroppedFee.IsMinedAgainSomeBlocksLater, false)]
         [InlineData(DroppedFee.IsMinedAgainSomeBlocksLater, true)]
         [InlineData(DroppedFee.WasMinedWithAnEmptyBlockAfterIt, false)]
+        [InlineData(DroppedFee.IsMinedInPartInALaterBlock, false)]
+        [InlineData(DroppedFee.IsMinedInPartInALaterBlock, true)]
         public async Task AFeeWhoseBlockIsDropped_IsMinedAgain_AndTheCreationCompletes(DroppedFee after, bool signedBefore)
         {
             FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
@@ -88,6 +90,9 @@ namespace VerifiedXCore.Tests
                     while (paid.Count == 0) paid = chain.Drop(1);
                     if (after == DroppedFee.WaitsInThePool) foreach (var tx in paid) TransactionData.GetPool().InsertSafe(tx);
                     if (after == DroppedFee.IsMinedAgainSomeBlocksLater) chain.LeftOutOf = 7;
+                    if (after != DroppedFee.IsMinedInPartInALaterBlock) return;
+                    await chain.Mine();
+                    await chain.Mine(true, paid.OrderBy(tx => tx.Nonce).First());               // the branch has the first of the two, another node knew it
                 }, signedBefore ? SignedFee(owner) : null));
 
                 Assert.True(run.Result != null, run.Error);

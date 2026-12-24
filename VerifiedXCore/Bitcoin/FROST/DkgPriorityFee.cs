@@ -342,8 +342,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                 triedAt = Globals.LastBlock?.Height;
                 try
                 {
-                    var pool = TransactionData.GetPool();
-                    var gone = dropped.Select(fee => fee.Tx).Where(tx => !pool.Exists(t => t.Hash == tx.Hash)).ToList();
+                    // Those that the branch the node is on holds in another block are mined again already: sent with the rest, they would have it refused.
+                    var (pool, mined) = (TransactionData.GetPool(), InBlocks(dropped.First().Tx.FromAddress).Select(fee => fee.Tx.Hash).ToHashSet(StringComparer.Ordinal));
+                    var gone = dropped.Select(fee => fee.Tx).Where(tx => !mined.Contains(tx.Hash) && !pool.Exists(t => t.Hash == tx.Hash)).ToList();
                     foreach (var tx in gone) (tx.Height, tx.TransactionStatus) = (0, null);    // as they were sent: the block set these
                     if (gone.Count > 0) await SendAsync(gone, stillWanted);
                 }

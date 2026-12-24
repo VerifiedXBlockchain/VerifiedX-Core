@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
+using System.Threading;
 using System.Threading.Tasks;
 using VerifiedXCore.Bitcoin.FROST;
 using VerifiedXCore.Bitcoin.FROST.Models;
@@ -206,6 +207,7 @@ namespace VerifiedXCore.Tests
             private readonly (Block Tip, long Rule, int Poll) _prior = (Globals.LastBlock, Globals.FeeBelowOneVfxHeight, DkgPriorityFee.PollMilliseconds);
             private readonly long _begin = Globals.LastBlock.Height;
             private int _branch;
+            private readonly SemaphoreSlim _one = new(1, 1);                                    // blocks come and go one at a time, whoever asks
             public readonly List<Transaction> Mined = new();
             /// <summary>What happens once a block's transaction is applied.</summary>
             public Action<Transaction>? Then;
@@ -228,6 +230,13 @@ namespace VerifiedXCore.Tests
             public List<Transaction> Waiting() => TransactionData.GetPool().Find(t => t.FromAddress == _payer).Where(t => Mined.All(m => m.Hash != t.Hash)).ToList();
 
             public async Task Mine(bool leaveThePool = true, params Transaction[] transactions)
+            {
+                await _one.WaitAsync();
+                try { await MineOne(leaveThePool, transactions); }
+                finally { _one.Release(); }
+            }
+
+            private async Task MineOne(bool leaveThePool, Transaction[] transactions)
             {
                 var next = new Block { Height = Globals.LastBlock.Height + 1, Hash = $"b-{Globals.LastBlock.Height + 1}-{_branch}-{_payer}", PrevHash = Globals.LastBlock.Hash, Transactions = transactions.ToList() };
                 // What a validator of the block checks of a sender's plain transfers (BlockValidatorService.ValidateBlock): each, and what they take together.
@@ -260,6 +269,13 @@ namespace VerifiedXCore.Tests
             /// payer's account is undone, and their transactions are in no block and not in this node's pool. They are given back.
             /// </summary>
             public List<Transaction> Drop(int count)
+            {
+                _one.Wait();
+                try { return DropLast(count); }
+                finally { _one.Release(); }
+            }
+
+            private List<Transaction> DropLast(int count)
             {
                 var dropped = new List<Transaction>();
                 _branch++;
