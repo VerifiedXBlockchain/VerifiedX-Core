@@ -271,7 +271,7 @@ namespace VerifiedXCore.Tests
         /// The fee is paid. 48 of the 51 validators the floor can spare each give the place away, then say that they have no room, then fail slowly, one
         /// after another; each of the others has no room for a moment in one start of a thousand. Of those that said so as often, the last one comes
         /// back first: with the one that waits longest first, a creation in six used up its attempts. So it is where one of the 48 only says each time
-        /// that its network has as many ceremonies as it may: with all of them together for as long as it does, a creation in six did too.
+        /// that its network has as many ceremonies as it may: with all of them together for as long as it does, a creation in five did.
         /// </summary>
         [Theory]
         [InlineData(false)]
@@ -358,6 +358,45 @@ namespace VerifiedXCore.Tests
                     Assert.True(run.Result != null, $"{run.Error} after {run.Attempts} attempts and {now:0} s");
                     Assert.True(paidBefore > 0);
                 }
+            }
+            finally { (FrostMPCService.WaitBetweenAttempts, FrostSessionStorage.TicketFeesForTests) = (prior, null); }
+        }
+
+        /// <summary>
+        /// One more than the floor can spare stay full, the last to begin so after the place that was waited for came free. From there on they come back
+        /// one at a time again, though starts are still refused: with all of them come those that fail next, and each of them costs an attempt.
+        /// </summary>
+        [Fact]
+        public async Task OnceThePlaceWaitedForIsFree_ThoseThatStayFullComeBackOneByOne()
+        {
+            const int n = 162;
+            var prior = FrostMPCService.WaitBetweenAttempts;
+            try
+            {
+                var (all, waited, paidAt, from, ran, asked) = (Validators(n), false, 0, 0, 0, new List<int>());
+                var full = all.TakeLast(n - Needed(n) + 1).Select((v, i) => (v.ValidatorAddress, i)).ToDictionary(v => v.ValidatorAddress, v => v.i, StringComparer.Ordinal);
+                FrostMPCService.WaitBetweenAttempts = _ => { waited = true; return Task.CompletedTask; };
+                FrostSessionStorage.TicketFeesForTests = _ => paidAt > 0 ? FrostSessionStorage.DkgPriorityFeePerPlace : 0M;
+                FrostMPCService.AttemptRunnerForTests = (uid, _, participants, _, _) =>
+                {
+                    ran++;
+                    var attempt = new FrostMPCService.DkgAttempt { Error = "failed" };
+                    var here = participants.Select(p => p.ValidatorAddress).ToList();
+                    attempt.KeepPlaces.UnionWith(here);
+                    void Refuses(string address, string reason) { attempt.Failed[address] = reason; attempt.Busy.Add(address); }
+                    if (paidAt == 0) here.ForEach(a => Refuses(a, FrostMPCService.PriorityFeeNeededFailure));
+                    else if (!waited && here.Contains(all[0].ValidatorAddress)) { Refuses(all[0].ValidatorAddress, "refused the DKG start (HTTP 429)"); attempt.AtItsMost.Add(all[0].ValidatorAddress); }
+                    if (paidAt > 0 && here.Count == n) from = ran; // all of them are asked: from here on one more is full with each start
+                    if (paidAt > 0 && asked.Count < 8)
+                        here.Where(a => full.TryGetValue(a, out var i) && (i == full.Count - 1 ? waited : ran >= from + i)).ToList().ForEach(a => Refuses(a, "refused the DKG start (HTTP 429)"));
+                    if (waited) asked.Add(here.Count);
+                    if (attempt.Failed.Count == 0) (attempt.Began, attempt.Result) = (true, new FrostDKGResult { TaprootAddress = "tb1q" + uid, ParticipantAddresses = here });
+                    return Task.FromResult(attempt);
+                };
+                var run = await FrostMPCService.CoordinateDKGCeremony("c", "xOwner", all, 51, participantShortfall: k => k >= Needed(n) ? null : $"Only {k} of the {Needed(n)} needed", payPriorityFee: () => { paidAt = ran; return Task.FromResult(true); });
+                Assert.True(run.Result != null, run.Error);
+                Assert.True(waited);
+                Assert.All(asked, count => Assert.Equal(Needed(n), count));
             }
             finally { (FrostMPCService.WaitBetweenAttempts, FrostSessionStorage.TicketFeesForTests) = (prior, null); }
         }

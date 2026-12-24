@@ -316,7 +316,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// come back there than the floor needs, those that sat out last first (of those that stayed full, the ones not asked for longest).
         /// Where the attempts are enough, those that stayed full come back a few at a time too, as each of them may cost an attempt again:
         /// the ones that had no room the fewest times when they were asked again for the fee that was paid, and of those the last to say so.
-        /// Where the ceremony waits for a place at another, they come back together after a while.
+        /// While a place waited for at another is still not free, they come back together after two refused starts.
         /// </summary>
         private enum DkgSitsOut
         {
@@ -725,7 +725,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var (waited, waitedLast) = (0.0, false);                         // for places there, in seconds; and before the attempt to come
             var waitedFor = new HashSet<string>(StringComparer.Ordinal);     // came back after such a wait: asked once more if busy for another reason
             var tookPartLast = new HashSet<string>(StringComparer.Ordinal);  // in the last attempt
-            int? refusedSinceAWait = null;                                   // starts, since the first wait for a place there after the last that began
+            int? refusedSinceAWait = null;                                   // starts refused since the first wait for a place there; none once one began
             // What the owner paid that validators still count once a fee sent now is mined, and what they count with that fee.
             decimal PaidAlready() => VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.LeaderTicketAhead(ownerAddress, DkgPriorityFee.MinedWithinBlocks);
             decimal PaidWithTheFee() => ownerChoseMore ? Math.Max(PaidAlready(), fee) : PaidAlready() + fee;
@@ -751,9 +751,9 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 var full = why == DkgSitsOut.StayedFull;
                 if (fewAttempts) return (Array.IndexOf(order, why), 0, full ? since : -since);
-                // All together once two starts were refused since a wait for a place at another: asked one by one between such waits, they used up the
-                // attempts before it came free. Not sooner: with them come those that fail next, and each of them costs an attempt.
-                return full && (refusedSinceAWait ?? 0) < 2 ? (Array.IndexOf(order, why), stayedFull.GetValueOrDefault(address), -since) : (Array.IndexOf(order, why), 0, 0);
+                // All together once two starts were refused since a wait for a place that is still not free: asked one by one between such waits, they used
+                // up the attempts before it was. Not sooner, nor after that: with them come those that fail next, and each of them costs an attempt.
+                return full && (atItsMost.Count == 0 || (refusedSinceAWait ?? 0) < 2) ? (Array.IndexOf(order, why), stayedFull.GetValueOrDefault(address), -since) : (Array.IndexOf(order, why), 0, 0);
             }
             // Not past the time its owner's signatures are good for, nor once the fee it paid counts no more: neither start would be taken.
             var startsGoodUntil = StartsGoodUntil(preSignedAuths);
