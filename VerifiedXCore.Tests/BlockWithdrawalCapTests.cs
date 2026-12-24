@@ -147,6 +147,22 @@ namespace VerifiedXCore.Tests
             finally { Globals.LastBlock = tip; }
         }
 
+        /// <summary>However much a pool's withdrawals carry in their Data, a producer reads a block's worth of it, and what it takes fits a block.</summary>
+        [Fact]
+        public void AFullPoolOfPaddedRequests_IsCutByReadingABlocksWorthOfData()
+        {
+            var padding = "[" + string.Join(",", Enumerable.Repeat("0", 14_000)) + "]";
+            var data = $"{{\"Function\":\"VBTCWithdrawalRequestMultiV2()\",\"X\":{padding},\"Inputs\":[{{\"SCUID\":\"v:1\",\"Amount\":0.01}}]}}";
+            var pool = Enumerable.Range(0, 1_700).Select(i => Tx($"p{i % 850:D4}", i / 850, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, data)).ToList();
+            pool.AddRange(Enumerable.Range(0, 850).Select(i => Tx($"p{i:D4}", 2, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, null)).Take(3)); // behind two requests each
+            pool.AddRange(Enumerable.Range(0, 200).Select(i => Tx($"u{i:D3}", 0, TransactionType.TX, null)));
+            BlockWithdrawalCap.DataReadForTests = 0;
+            var kept = BlockWithdrawalCap.WithinPool(pool, Gate);
+            Assert.InRange(BlockWithdrawalCap.DataReadForTests, 1, BlockWithdrawalCap.PoolDataRead);
+            Assert.InRange(kept.Count(t => BlockWithdrawalCap.CountOf(t) > 0), 30, 45);                        // of 28 KB each, and the six that go along
+            Assert.Equal(200 + 3, kept.Count(t => BlockWithdrawalCap.CountOf(t) == 0));
+        }
+
         /// <summary>A pool is in no order of nonces: a sender's later transactions wait for the one left out, and nothing before it does, nor what would take its place.</summary>
         [Fact]
         public void APoolInAnyOrder_IsCutWithNoGap()
