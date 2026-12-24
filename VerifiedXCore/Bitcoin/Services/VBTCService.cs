@@ -397,8 +397,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 && (record.ValidatorAddressesSnapshot ?? new List<string>()).SequenceEqual(VBTCContractV2.RecordedValidators(tknz.ValidatorAddressesSnapshot), StringComparer.Ordinal)
                 && record.RequiredThreshold == tknz.RequiredThreshold
                 && record.ProofBlockHeight == tknz.ProofBlockHeight
-                && string.Equals(record.DepositAddress, tknz.DepositAddress, StringComparison.Ordinal)
-                && string.Equals(record.FrostGroupPublicKey, tknz.FrostGroupPublicKey, StringComparison.Ordinal)
+                && string.Equals(record.DepositAddress, VBTCContractV2.RecordedText(tknz.DepositAddress), StringComparison.Ordinal)
+                && string.Equals(record.FrostGroupPublicKey, VBTCContractV2.RecordedText(tknz.FrostGroupPublicKey), StringComparison.Ordinal)
                 && (string.IsNullOrEmpty(record.DKGProof) || string.Equals(record.DKGProof, tknz.DKGProof, StringComparison.Ordinal))
                 && record.IsS3C == tknz.IsS3C
                 && string.Equals(record.LinkedContractUID ?? "", VBTCContractV2.RecordedLinkedId(tknz.LinkedContractUID) ?? "", StringComparison.Ordinal);

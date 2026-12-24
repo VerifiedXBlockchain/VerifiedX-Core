@@ -162,11 +162,11 @@ namespace VerifiedXCore.Bitcoin.Models
                             VBTCContractV2 contract = new VBTCContractV2
                             {
                                 SmartContractUID = scMain.SmartContractUID,
-                                OwnerAddress = vfxAddress ?? scMain.MinterAddress,
-                                DepositAddress = tknz.DepositAddress,
+                                OwnerAddress = RecordedText(vfxAddress ?? scMain.MinterAddress),
+                                DepositAddress = RecordedText(tknz.DepositAddress),
                                 Balance = 0, // Initial balance is 0, calculated from state trei
                                 ValidatorAddressesSnapshot = RecordedValidators(tknz.ValidatorAddressesSnapshot),
-                                FrostGroupPublicKey = tknz.FrostGroupPublicKey,
+                                FrostGroupPublicKey = RecordedText(tknz.FrostGroupPublicKey),
                                 RequiredThreshold = tknz.RequiredThreshold,
                                 DKGProof = null, // read from the chain's vault where it is shown (see RecordedValidators)
                                 ProofBlockHeight = tknz.ProofBlockHeight,
@@ -366,12 +366,23 @@ namespace VerifiedXCore.Bitcoin.Models
         /// </summary>
         internal static List<string> RecordedValidators(List<string>? validators)
         {
-            var named = (validators ?? new List<string>()).Where(a => !string.IsNullOrEmpty(a)).ToList();
+            var named = (validators ?? new List<string>()).Where(a => !string.IsNullOrEmpty(a) && a.Length <= MaxRecordedText).ToList();
             var once = named.Distinct(StringComparer.Ordinal).ToList();
             if (once.Count != named.Count)
                 once = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.Canonical(once);
             return once.Take(VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.MaxParticipants).ToList();
         }
+
+        /// <summary>
+        /// The longest address, key or validator name a record keeps (characters). A vault's own are far shorter: a VFX address is
+        /// 34 characters, a Taproot address 62, a group key 64 or 66 hex digits; a validator's name is an eligible validator's
+        /// address (FrostDkgAttestation). So with RecordedValidators every text a record takes from a vault's code has a bound,
+        /// a few kilobytes in all and at most about 64 KB, whatever the code computes.
+        /// </summary>
+        internal const int MaxRecordedText = 128;
+
+        /// <summary>A vault's address or key as a record keeps it: one longer than <see cref="MaxRecordedText"/> names nothing, and is not kept.</summary>
+        internal static string? RecordedText(string? text) => text is { Length: > MaxRecordedText } ? null : text;
 
         /// <summary>
         /// The linked contract's id as a record keeps it: one longer than any id the chain can hold a contract under
@@ -388,9 +399,9 @@ namespace VerifiedXCore.Bitcoin.Models
                 var snapshot = RecordedValidators(vault.ValidatorAddressesSnapshot);
                 return GetDb().UpdateManySafe(x => new VBTCContractV2
                 {
-                    DepositAddress = vault.DepositAddress,
+                    DepositAddress = RecordedText(vault.DepositAddress),
                     ValidatorAddressesSnapshot = snapshot,
-                    FrostGroupPublicKey = vault.FrostGroupPublicKey,
+                    FrostGroupPublicKey = RecordedText(vault.FrostGroupPublicKey),
                     RequiredThreshold = vault.RequiredThreshold,
                     DKGProof = null,
                     ProofBlockHeight = vault.ProofBlockHeight,

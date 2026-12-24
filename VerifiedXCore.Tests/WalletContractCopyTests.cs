@@ -1039,7 +1039,7 @@ namespace VerifiedXCore.Tests
                 var measured = copies.Values.Where(c => ReceivedBytes(c) != null).Sum(Stored); // as measured here, not only as counted
                 Assert.True(Math.Abs(measured - kept) <= kept / 100, $"{measured} against {kept}");
                 AssertKeepsNoTexts(copies[sent[0]], sent[0]);
-                AssertKeepsNoTexts(copies[sent[1]], sent[1]);
+                Assert.False(KeepsNoTexts(copies[sent[1]])); // only what the newest needed, and a sixty-fourth, was made free
                 Assert.False(KeepsNoTexts(copies[sent[^1]]));
                 Assert.True(Stored(copies[sent[^1]]) > 100_000);
                 Assert.False(KeepsNoTexts(copies[asked]));
@@ -1977,6 +1977,99 @@ namespace VerifiedXCore.Tests
             var details = JObject.Parse(await new VerifiedXCore.Bitcoin.Controllers.VBTCController().GetContractDetails(uids[0]));
             Assert.True((bool)details["Success"]!, details.ToString());
             Assert.Equal(chainFeature.DKGProof, (string)details["Contract"]!["DKGProof"]!);
+        }
+
+        /// <summary>
+        /// A vault whose code gives addresses, a key and validator names far longer than any a vault has: its record keeps none of
+        /// them, so no text of the code makes the record large, and the backfill finds it as the chain's vault says.
+        /// </summary>
+        [Fact]
+        public async Task AVaultsRecord_KeepsNoAddressKeyOrNameLongerThanAnyAVaultHas()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            LocalOwner();
+            var uid = NewUid();
+            var longName = "x" + new string('n', 4_000);
+            var body = VbtcTestContracts.VaultContractData(uid, "xSender", "tb1q" + new string('d', 20_000), groupKey: "02" + new string('a', 20_000),
+                snapshot: Holders.Concat(Enumerable.Range(0, 50).Select(i => longName + i)));
+            State(uid, body);
+
+            await Receive(Transfer(_owner, uid, body));
+
+            var record = VBTCContractV2.GetContract(uid)!;
+            Assert.Null(record.DepositAddress);
+            Assert.Null(record.FrostGroupPublicKey);
+            Assert.Equal(Holders, record.ValidatorAddressesSnapshot);
+            Assert.True(RecordBytes() < 2_048, $"{RecordBytes():N0} bytes");
+            var written = 0;
+            VerifiedXCore.Bitcoin.Services.VBTCService.BeforeRecordWriteForTests = _ => Interlocked.Increment(ref written);
+            try { await VerifiedXCore.Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts(); }
+            finally { VerifiedXCore.Bitcoin.Services.VBTCService.BeforeRecordWriteForTests = null; }
+            Assert.Equal(0, written);
+        }
+
+        /// <summary>
+        /// The wallet's list of NFTs leaves vaults out. A vault's copy that keeps no texts names no feature, so the list asks the
+        /// chain's contract: the vault stays out, and an NFT whose copy keeps no texts is still listed.
+        /// </summary>
+        [Fact]
+        public async Task TheNftList_LeavesOutAVaultWhoseCopyKeepsNoTexts_AndListsAnNftWhoseCopyKeepsNone()
+        {
+            var prior = (long)typeof(SmartContractMain.SmartContractData).GetProperty("ReceivedCopiesBudgetBytes")!.GetValue(null)!;
+            SetReceivedBudget(1); // every copy sent here keeps no texts
+            try
+            {
+                Globals.PathAuditRulesHeight = 0;
+                LocalOwner();
+                var (vault, nft) = (NewUid(), NewUid());
+                var vaultBody = VbtcTestContracts.VaultContractData(vault, "xSender", "tb1qfixture");
+                State(vault, vaultBody);
+                State(nft, Plain(nft));
+                await Receive(Transfer(_owner, vault, vaultBody));
+                await Receive(Transfer(_owner, nft, Plain(nft)));
+                Assert.All(Copies(), c => Assert.True(KeepsNoTexts(c), c.SmartContractUID));
+
+                var listed = await new VerifiedXCore.Controllers.SCV1Controller().GetAllSmartContracts(1, false, false, "");
+                Assert.Contains(nft, listed);
+                Assert.DoesNotContain(vault, listed);
+            }
+            finally { SetReceivedBudget(prior); }
+        }
+
+        /// <summary>
+        /// When the total is full, one more copy reduces only a few of the oldest: what it needs and a sixty-fourth of the total,
+        /// not a tenth of the store at once.
+        /// </summary>
+        [Fact]
+        public async Task OneMoreCopyWhenTheTotalIsFull_ReducesOnlyWhatItNeedsAndALittleMore()
+        {
+            var prior = (long)typeof(SmartContractMain.SmartContractData).GetProperty("ReceivedCopiesBudgetBytes")!.GetValue(null)!;
+            try
+            {
+                LocalOwner();
+                var first = NewUid();
+                State(first, Collection(first, 2_000));
+                await Receive(Transfer(_owner, first, Collection(first, 2_000)));
+                var size = ReceivedBytes(Assert.Single(Copies()))!.Value;
+                SetReceivedBudget(size * 40);
+                for (var i = 1; i < 40; i++)
+                {
+                    var uid = NewUid();
+                    State(uid, Collection(uid, 2_000));
+                    await Receive(Transfer(_owner, uid, Collection(uid, 2_000)));
+                }
+                Assert.DoesNotContain(Copies(), KeepsNoTexts); // 40 fill it exactly
+
+                var last = NewUid();
+                State(last, Collection(last, 2_000));
+                await Receive(Transfer(_owner, last, Collection(last, 2_000)));
+
+                var copies = Copies();
+                Assert.False(KeepsNoTexts(copies.Single(c => c.SmartContractUID == last)));
+                var reduced = copies.Count(KeepsNoTexts);
+                Assert.InRange(reduced, 1, 2); // its own size and a sixty-fourth of the total; a tenth would have been 5
+            }
+            finally { SetReceivedBudget(prior); }
         }
 
         /// <summary>A record an earlier build wrote, with the vault's proof in it, is read as before and not written again by the backfill.</summary>

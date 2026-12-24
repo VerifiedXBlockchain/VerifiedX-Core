@@ -266,6 +266,11 @@ namespace VerifiedXCore.Controllers
                 foreach (var sc in scs)
                 {
                     var scState = scStateTrei.FindOne(x => x.SmartContractUID == sc.SmartContractUID);
+                    // A copy that keeps no texts names no feature: whether it is a vault, which this list leaves out, is the
+                    // chain's contract's to say.
+                    if (scState != null && sc.TextsOnChain
+                        && (VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV2Contract(scState) || VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV1Contract(scState)))
+                        continue;
                     if (scState != null)
                     {
                         var exist = accounts.Exists(x => x.Address == scState.OwnerAddress || x.Address == scState.NextOwner);

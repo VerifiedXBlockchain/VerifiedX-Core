@@ -356,20 +356,27 @@ namespace VerifiedXCore.Models.SmartContracts
             internal static void ForgetReceivedTotal() { lock (BudgetGate) _receivedTotal = null; }
 
             /// <summary>
+            /// What making room frees beyond what the copy needs: a sixty-fourth of the budget, so the oldest copies are reduced
+            /// in a bounded number at a time (about 750 small ones), not a tenth of the store in one go, and seldom.
+            /// </summary>
+            private static long RoomMargin => ReceivedCopiesBudgetBytes / 64;
+
+            /// <summary>
             /// Makes room for a copy of <paramref name="bytes"/> sent to this wallet: past the budget the oldest copies counted
-            /// against it keep no texts, until a tenth of it is free, so the store is read for this once in a while only. Whether
-            /// the copy fits now; where it does not, its caller keeps it without texts.
+            /// against it keep no texts, until what the copy needs and <see cref="RoomMargin"/> are free. Whether the copy fits
+            /// now; where it does not, its caller keeps it without texts.
             /// </summary>
             private static bool MakeRoom(long bytes, long exceptId = 0)
             {
                 var total = ReceivedTotal();
                 if (total + bytes <= ReceivedCopiesBudgetBytes) return true;
-                var target = ReceivedCopiesBudgetBytes * 9 / 10 - bytes;
+                var target = ReceivedCopiesBudgetBytes - RoomMargin - bytes;
                 var stubs = new List<SmartContractMain>();
                 long freed = 0;
                 long planned = 0;
                 var counts = new Dictionary<long, long>();
-                foreach (var sc in GetSCs().FindAll()) // the oldest first
+                // The oldest first.
+                foreach (var sc in GetSCs().FindAll())
                 {
                     if (total - planned <= target) break;
                     // Counted is reducible: any copy with a count above zero, a vault's cut copy too. A copy without texts counts
