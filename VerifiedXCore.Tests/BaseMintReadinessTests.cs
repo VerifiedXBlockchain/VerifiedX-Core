@@ -62,6 +62,9 @@ namespace VerifiedXCore.Tests
         private readonly List<(string LockId, string From)> _mintsStarted = new();
         private readonly SemaphoreSlim _mintStarted = new(0);
 
+        /// <summary>A peer takes what this node sends: what it relays is not what these tests check.</summary>
+        private readonly PeersTakeEverySend _peers = new();
+
         public BaseMintReadinessTests()
         {
             _tempRoot = Path.Combine(Path.GetTempPath(), $"mintready_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
@@ -121,6 +124,7 @@ namespace VerifiedXCore.Tests
 
         public void Dispose()
         {
+            _peers.Dispose();
             NodeHttp.PeerHandlerForTests = _priorHandler;
             BaseBridgeService.EthBalanceForTests = null;
             UserBridgeMintService.MintAfterLockForTests = null;

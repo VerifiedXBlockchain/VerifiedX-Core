@@ -1172,7 +1172,8 @@ namespace VerifiedXCore.Services
                 // From here this node does not announce the validator again (see Globals.ValidatorExitSent). Set once
                 // the exit is in the pool: set before, a failure there left the node silent and not exited.
                 if (address == Globals.ValidatorAddress) Globals.ValidatorExitSent = true;
-                await P2PClient.SendTXMempool(exitTx);
+                if (await TransactionData.RelayOwn(exitTx, pooled: true) is { } notSent)
+                    return (false, TransactionData.NotSentMessage(exitTx, notSent));
                 LogUtility.Log($"Validator {address} exit transaction sent: {exitTx.Hash}", "ValidatorService.SendValidatorExit()");
                 return (true, exitTx.Hash);
             }

@@ -1489,7 +1489,7 @@ namespace VerifiedXCore.Controllers
                 var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
                 if (!ok)
                     return Ok(JsonConvert.SerializeObject(new { Success = false, Message = why }));
-                if (await TransactionData.SubmitOwnTransaction(tx, from, tx.Fee + tx.Amount) is { } notSent)
+                if (await TransactionData.SubmitOwnTransaction(tx, from, tx.Fee + tx.Amount, waitForAPeer: true) is { } notSent)
                     return Ok(JsonConvert.SerializeObject(new { Success = false, Message = notSent }));
                 return Ok(JsonConvert.SerializeObject(new { Success = true, Hash = tx.Hash }));
             }

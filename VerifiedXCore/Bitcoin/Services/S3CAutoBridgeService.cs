@@ -170,7 +170,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 // 3. Submit + complete the S3C withdrawal → companion deposit address.
                 Set(s, S3CAutoBridgeStatus.WithdrawingFromS3C);
                 var (reqOk, reqTxHash) = await VBTCService.RequestWithdrawal(
-                    s.S3CContractUID, s.RequesterAddress, s.PublicDepositAddress!, s.RequestedAmount, FeeRate);
+                    s.S3CContractUID, s.RequesterAddress, s.PublicDepositAddress!, s.RequestedAmount, FeeRate, waitForAPeer: false);
                 if (!reqOk)
                 { Set(s, S3CAutoBridgeStatus.Failed, $"Withdrawal request failed: {reqTxHash}. Funds still in the S3C contract."); return; }
 

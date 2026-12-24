@@ -865,8 +865,13 @@ namespace VerifiedXCore.Controllers
             }
             else
             {
-                var scTx = await SmartContractService.MintSmartContractTx(scMain);
-                if (scTx == null)
+                string? notSent = null;
+                var scTx = await SmartContractService.MintSmartContractTx(scMain, onNotSent: why => notSent = why);
+                if (notSent != null)
+                {
+                    output = notSent;
+                }
+                else if (scTx == null)
                 {
                     output = "Failed to publish smart contract: " + scMain.Name + ". Id: " + id;
                     SCLogUtility.Log($"Failed to publish smart contract: {scMain.SmartContractUID}", "SCV1Controller.MintSmartContract(string id)");
@@ -1019,10 +1024,11 @@ namespace VerifiedXCore.Controllers
             {
                 if (sc.IsPublished == true)
                 {
-                    var tx = await SmartContractService.BurnSmartContract(sc);
+                    string? notSent = null;
+                    var tx = await SmartContractService.BurnSmartContract(sc, onNotSent: why => notSent = why);
 
                     var txJson = JsonConvert.SerializeObject(tx);
-                    output = txJson;
+                    output = notSent ?? txJson;
                 }
             }
 
@@ -1405,10 +1411,11 @@ namespace VerifiedXCore.Controllers
         {
             var output = "";
 
-            var tx = await SmartContractService.BurnSmartContractBypass(scUID);
+            string? notSent = null;
+            var tx = await SmartContractService.BurnSmartContractBypass(scUID, onNotSent: why => notSent = why);
 
             var txJson = JsonConvert.SerializeObject(tx);
-            output = txJson;
+            output = notSent ?? txJson;
                
 
             return output;
@@ -1427,9 +1434,14 @@ namespace VerifiedXCore.Controllers
 
             toAddress = toAddress.ToAddressNormalize();
 
-            var tx = await SmartContractService.EvolveSmartContract(id, toAddress);
+            string? notSent = null;
+            var tx = await SmartContractService.EvolveSmartContract(id, toAddress, onNotSent: why => notSent = why);
 
-            if (tx == null)
+            if (notSent != null)
+            {
+                output = notSent;
+            }
+            else if (tx == null)
             {
                 output = "Failed to Evolve - TX";
             }
@@ -1455,9 +1467,14 @@ namespace VerifiedXCore.Controllers
 
             toAddress = toAddress.ToAddressNormalize();
 
-            var tx = await SmartContractService.DevolveSmartContract(id, toAddress);
+            string? notSent = null;
+            var tx = await SmartContractService.DevolveSmartContract(id, toAddress, onNotSent: why => notSent = why);
 
-            if (tx == null)
+            if (notSent != null)
+            {
+                output = notSent;
+            }
+            else if (tx == null)
             {
                 output = "Failed to Devolve - TX";
             }
@@ -1484,9 +1501,14 @@ namespace VerifiedXCore.Controllers
 
             toAddress = toAddress.ToAddressNormalize();
 
-            var tx = await SmartContractService.ChangeEvolveStateSpecific(id, toAddress, evolveState);
+            string? notSent = null;
+            var tx = await SmartContractService.ChangeEvolveStateSpecific(id, toAddress, evolveState, onNotSent: why => notSent = why);
 
-            if (tx == null)
+            if (notSent != null)
+            {
+                output = notSent;
+            }
+            else if (tx == null)
             {
                 output = "Failed to Change State - TX";
             }

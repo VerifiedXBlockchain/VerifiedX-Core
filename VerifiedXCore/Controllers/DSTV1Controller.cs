@@ -859,6 +859,10 @@ namespace VerifiedXCore.Controllers
                         {
                             output = JsonConvert.SerializeObject(new { Success = true, Message = $"Success! TX ID: {txResult.Item1.Hash}" });
                         }
+                        else
+                        {
+                            output = JsonConvert.SerializeObject(new { Success = false, Message = txResult.Item2 });
+                        }
                     }
                     else
                     {
@@ -894,6 +898,10 @@ namespace VerifiedXCore.Controllers
                     if (txResult.Item1 != null)
                     {
                         output = JsonConvert.SerializeObject(new { Success = true, Message = $"Success! TX ID: {txResult.Item1.Hash}" });
+                    }
+                    else
+                    {
+                        output = JsonConvert.SerializeObject(new { Success = false, Message = txResult.Item2 });
                     }
                 }
                 else

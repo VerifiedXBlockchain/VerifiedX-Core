@@ -95,15 +95,19 @@ namespace VerifiedXCore.Services
                 if (result.Item1 == true)
                 {
                     tokenTx.TransactionStatus = TransactionStatus.Pending;
+                    string? notSent = null;
 
                     if (account != null)
                     {
-                        await WalletService.SendTransaction(tokenTx, account);
+                        notSent = await WalletService.SendTransaction(tokenTx, account);
                     }
                     if (rAccount != null)
                     {
-                        await WalletService.SendReserveTransaction(tokenTx, rAccount, true);
+                        notSent = await WalletService.SendReserveTransaction(tokenTx, rAccount, true);
                     }
+
+                    if (notSent != null)
+                        return (false, TransactionData.NotSentMessage(tokenTx, notSent));
 
                     SCLogUtility.Log($"TX Success. SCUID: {sc.SmartContractUID}", "TokenContractService.TransferToken()");
                     return (true, $"TX Success. SCUID: {sc.SmartContractUID}");
@@ -201,11 +205,15 @@ namespace VerifiedXCore.Services
                 if (result.Item1 == true)
                 {
                     tokenTx.TransactionStatus = TransactionStatus.Pending;
+                    string? notSent = null;
 
                     if (account != null)
                     {
-                        await WalletService.SendTransaction(tokenTx, account);
+                        notSent = await WalletService.SendTransaction(tokenTx, account);
                     }
+
+                    if (notSent != null)
+                        return (false, TransactionData.NotSentMessage(tokenTx, notSent));
 
                     SCLogUtility.Log($"TX Success. SCUID: {sc.SmartContractUID}", "TokenContractService.TokenMint()");
                     return (true, $"TX Success. SCUID: {sc.SmartContractUID}");
@@ -304,15 +312,19 @@ namespace VerifiedXCore.Services
                 if (result.Item1 == true)
                 {
                     tokenTx.TransactionStatus = TransactionStatus.Pending;
+                    string? notSent = null;
 
                     if (account != null)
                     {
-                        await WalletService.SendTransaction(tokenTx, account);
+                        notSent = await WalletService.SendTransaction(tokenTx, account);
                     }
                     if (rAccount != null)
                     {
-                        await WalletService.SendReserveTransaction(tokenTx, rAccount, true);
+                        notSent = await WalletService.SendReserveTransaction(tokenTx, rAccount, true);
                     }
+
+                    if (notSent != null)
+                        return (false, TransactionData.NotSentMessage(tokenTx, notSent));
 
                     SCLogUtility.Log($"TX Success. SCUID: {sc.SmartContractUID}", "TokenContractService.BurnToken()");
                     return (true, $"TX Success. SCUID: {sc.SmartContractUID}");
@@ -406,11 +418,15 @@ namespace VerifiedXCore.Services
                 if (result.Item1 == true)
                 {
                     tokenTx.TransactionStatus = TransactionStatus.Pending;
+                    string? notSent = null;
 
                     if (account != null)
                     {
-                        await WalletService.SendTransaction(tokenTx, account);
+                        notSent = await WalletService.SendTransaction(tokenTx, account);
                     }
+
+                    if (notSent != null)
+                        return (false, TransactionData.NotSentMessage(tokenTx, notSent));
 
                     SCLogUtility.Log($"TX Success. SCUID: {sc.SmartContractUID}", "TokenContractService.BanAddress()");
                     return (true, $"TX Success. SCUID: {sc.SmartContractUID}");
@@ -522,16 +538,20 @@ namespace VerifiedXCore.Services
                 if (result.Item1 == true)
                 {
                     tokenTx.TransactionStatus = TransactionStatus.Pending;
+                    string? notSent = null;
 
                     if (account != null)
                     {
-                        await WalletService.SendTransaction(tokenTx, account);
+                        notSent = await WalletService.SendTransaction(tokenTx, account);
                     }
 
                     if(rAccount != null)
                     {
-                        await WalletService.SendReserveTransaction(tokenTx, rAccount, true);
+                        notSent = await WalletService.SendReserveTransaction(tokenTx, rAccount, true);
                     }
+
+                    if (notSent != null)
+                        return (false, TransactionData.NotSentMessage(tokenTx, notSent));
 
                     SCLogUtility.Log($"TX Success. SCUID: {sc.SmartContractUID}", "TokenContractService.ChangeTokenContractOwnership()");
                     return (true, $"TX Success. SCUID: {sc.SmartContractUID}");
@@ -626,11 +646,15 @@ namespace VerifiedXCore.Services
                 if (result.Item1 == true)
                 {
                     tokenTx.TransactionStatus = TransactionStatus.Pending;
+                    string? notSent = null;
 
                     if (account != null)
                     {
-                        await WalletService.SendTransaction(tokenTx, account);
+                        notSent = await WalletService.SendTransaction(tokenTx, account);
                     }
+
+                    if (notSent != null)
+                        return (false, TransactionData.NotSentMessage(tokenTx, notSent));
 
                     SCLogUtility.Log($"TX Success. SCUID: {sc.SmartContractUID}", "TokenContractService.PauseTokenContract()");
                     return (true, $"TX Success. SCUID: {sc.SmartContractUID}");
@@ -724,11 +748,15 @@ namespace VerifiedXCore.Services
                 if (result.Item1 == true)
                 {
                     tokenTx.TransactionStatus = TransactionStatus.Pending;
+                    string? notSent = null;
 
                     if (account != null)
                     {
-                        await WalletService.SendTransaction(tokenTx, account);
+                        notSent = await WalletService.SendTransaction(tokenTx, account);
                     }
+
+                    if (notSent != null)
+                        return (false, TransactionData.NotSentMessage(tokenTx, notSent));
 
                     SCLogUtility.Log($"TX Success. SCUID: {sc.SmartContractUID}", "TokenContractService.CreateTokenVoteTopic()");
                     return (true, $"TX Success. SCUID: {sc.SmartContractUID}");
@@ -827,15 +855,19 @@ namespace VerifiedXCore.Services
                 if (result.Item1 == true)
                 {
                     tokenTx.TransactionStatus = TransactionStatus.Pending;
+                    string? notSent = null;
 
                     if (account != null)
                     {
-                        await WalletService.SendTransaction(tokenTx, account);
+                        notSent = await WalletService.SendTransaction(tokenTx, account);
                     }
                     if (rAccount != null)
                     {
-                        await WalletService.SendReserveTransaction(tokenTx, rAccount, true);
+                        notSent = await WalletService.SendReserveTransaction(tokenTx, rAccount, true);
                     }
+
+                    if (notSent != null)
+                        return (false, TransactionData.NotSentMessage(tokenTx, notSent));
 
                     SCLogUtility.Log($"TX Success. SCUID: {sc.SmartContractUID}", "TokenContractService.CastTokenVoteTopic()");
                     return (true, $"TX Success. SCUID: {sc.SmartContractUID}");

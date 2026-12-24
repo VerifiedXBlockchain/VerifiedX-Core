@@ -59,6 +59,9 @@ namespace VerifiedXCore.Tests
         private readonly string _groupKey;
         private readonly string _address;
 
+        /// <summary>A peer takes what this node sends: what it relays is not what these tests check.</summary>
+        private readonly PeersTakeEverySend _peers = new();
+
         public ValidatorBondTests()
         {
             _tempRoot = Path.Combine(Path.GetTempPath(), $"valbond_test_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
@@ -86,6 +89,7 @@ namespace VerifiedXCore.Tests
 
         public void Dispose()
         {
+            _peers.Dispose();
             try { DbContext.CloseDB(); } catch { }
             Globals.LastBlock = _priorLastBlock;
             Globals.ValidatorBondHeight = _priorRule;

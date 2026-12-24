@@ -79,6 +79,18 @@ namespace VerifiedXCore.Services
 
         #endregion
 
+        /// <summary>
+        /// Waits for the relay slot every relay of a transaction to the outbound peers takes: one relay every 100 ms. The
+        /// slot paces the relays and is given back by the clock, not by the peers' answers: held until every peer had
+        /// answered, one outbound peer that took a transaction and did not answer kept each later relay waiting that peer's
+        /// whole 10 seconds.
+        /// </summary>
+        internal static async Task TakeRelaySlot()
+        {
+            await BroadcastSemaphore.WaitAsync();
+            _ = Task.Delay(100).ContinueWith(_ => BroadcastSemaphore.Release());
+        }
+
         public static async Task Broadcast(string messageType, Transaction data, string method = "")
         {
             await HubContext.Clients.All.SendAsync("GetMessage", messageType, data);
@@ -96,11 +108,7 @@ namespace VerifiedXCore.Services
 
             if (valNodeList == null || valNodeList.Count() == 0) return;
 
-            // Rate limiting: one relay every 100 ms. The slot paces the relays and is given back by the clock, not by the
-            // peers' answers: held until every peer had answered, one outbound peer that took a transaction and did not
-            // answer kept each later relay waiting that peer's whole 10 seconds.
-            await BroadcastSemaphore.WaitAsync();
-            _ = Task.Delay(100).ContinueWith(_ => BroadcastSemaphore.Release());
+            await TakeRelaySlot();
 
             // Parallel broadcasting with connection health tracking
             var tasks = valNodeList.Select(async val =>

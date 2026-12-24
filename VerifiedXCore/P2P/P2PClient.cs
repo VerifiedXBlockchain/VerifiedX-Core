@@ -2327,6 +2327,8 @@ namespace VerifiedXCore.P2P
                     .Select(x => (Node: x, Method: "SendTxToMempoolVals")));
             }
 
+            if (asked.Count > 0)
+                await ClientCallService.TakeRelaySlot(); // paced as every other relay of a transaction is
             var answers = await Task.WhenAll(asked.Select(async peer =>
             {
                 try
