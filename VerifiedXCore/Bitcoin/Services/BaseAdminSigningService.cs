@@ -126,7 +126,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     {
                         var kept = BaseSignerSetPolicy.KeptForRemovalV6At(signingTip);
                         if (unnamed.FirstOrDefault(t => kept.Contains(t.ToLowerInvariant())) is { } seat)
-                            return Fail($"{seat} is kept on the V6 list (a seat, or a seat an outage suspended); name it in NotSigningOnBase if it no longer signs on Base");
+                            return Fail($"{seat} is kept on the V6 list (a seat, a seat an outage suspended, or a suspended seat on its way back); name it in NotSigningOnBase if it no longer signs on Base");
                         // From the Base list rule a removal may not leave fewer than the floor on the contract (what the members'
                         // veto cancels), unless the operator names the validators it removes as no longer signing.
                         // A validator change pending on the contract can run beside it, before or after: what it removes counts as gone.
