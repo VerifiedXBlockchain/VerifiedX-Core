@@ -1,0 +1,297 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Text;
+using System.Threading.Tasks;
+using VerifiedXCore.Bitcoin.FROST;
+using VerifiedXCore.Bitcoin.FROST.Models;
+using VerifiedXCore.Bitcoin.Models;
+using VerifiedXCore.Bitcoin.Services;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// The places at the validators that this node's own creations hold (FrostMPCService.Place), which a web wallet's creation waits for
+    /// before one of its owner's few signed starts is sent; and what becomes of validators that are asked again after a wait.
+    /// </summary>
+    public partial class FrostDkgStartSignatureReuseTests
+    {
+        private static FrostMPCService.DkgAttempt Completed(string uid, IEnumerable<VBTCValidator> participants) =>
+            new() { Result = new FrostDKGResult { TaprootAddress = "tb1q" + uid, ParticipantAddresses = participants.Select(p => p.ValidatorAddress).ToList() } };
+
+        /// <summary>One attempt after another as <paramref name="attempt"/> says (its number, its participants), from now until the result is disposed of.</summary>
+        private sealed class Attempts : IDisposable
+        {
+            public readonly List<List<string>> Asked = new();
+            public Attempts(Func<int, List<VBTCValidator>, FrostMPCService.DkgAttempt?> attempt)
+            {
+                FrostMPCService.RecentDkgFailures.Clear();
+                FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth, wholeSet) =>
+                {
+                    Asked.Add(participants.Select(p => p.ValidatorAddress).ToList());
+                    return Task.FromResult(attempt(Asked.Count, participants) ?? Completed(uid, participants));
+                };
+            }
+            public void Dispose()
+            {
+                FrostMPCService.AttemptRunnerForTests = null;
+                FrostMPCService.UnshownDkgFailures.Clear();
+            }
+        }
+
+        private static FrostMPCService.DkgAttempt Refused(string address, bool networkFull)
+        {
+            var attempt = new FrostMPCService.DkgAttempt { Error = "start" };
+            attempt.Failed[address] = "refused the DKG start (HTTP 429)";
+            attempt.Busy.Add(address);
+            if (networkFull) attempt.AtItsMost.Add(address);
+            return attempt;
+        }
+
+        private static async Task<List<FrostMPCService.Place>> PlacesOf(int count, string? owner = null, bool isS3C = false)
+        {
+            var places = new List<FrostMPCService.Place>();
+            for (var i = 0; i < count; i++) places.Add(await FrostMPCService.PlaceFor(owner ?? $"another{i}", isS3C, null));
+            return places;
+        }
+
+        /// <summary>How many more places a creation of this node finds.</summary>
+        private static async Task<int> PlacesFree()
+        {
+            var taken = new List<FrostMPCService.Place>();
+            for (var full = false; !full; )
+            {
+                var place = await FrostMPCService.PlaceFor($"free{taken.Count}", false, () => { full = true; return Task.FromResult(false); });
+                taken.Add(place);
+            }
+            taken.ForEach(p => p.Dispose());
+            return taken.Count - 1;
+        }
+
+        /// <summary>
+        /// A web wallet's creation sends no start while this node's creations hold as many places as the validators take from one network, or
+        /// its owner's as many as they take of one leader. It waits for neither others' places of an S3C pool, nor when it holds too little to
+        /// lead (it ends at its start, and is counted nowhere); and one led with its owner's key here is asked again, so it goes on.
+        /// </summary>
+        [Theory]
+        [InlineData("eight of others", 30)]
+        [InlineData("seven of others", 0)]
+        [InlineData("seven of its owner's", 30)]
+        [InlineData("eight of an S3C pool", 0)]
+        [InlineData("eight of others, its owner's key here", 0)]
+        [InlineData("eight of others, its owner holds too little", 0)]
+        public async Task AWebWalletsCreation_WaitsForAPlaceOfThisNodes(string held, int waitsFor)
+        {
+            var owner = held.EndsWith("too little") ? NewKey() : FundedKey();
+            var places = await PlacesOf(held.StartsWith("eight") ? FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE : FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER,
+                held.EndsWith("its owner's") ? owner.Address : null, held.EndsWith("pool"));
+            using var waits = new Waits(seconds => { if (seconds >= waitsFor) places[0].Dispose(); });
+            var free = -1;
+            try
+            {
+                using var attempts = new Attempts((_, _) => { free = PlacesFree().Result; return null; });
+                var uid = FrostDkgAttestation.NewContractUid(owner.Address);
+                var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, AllFour(), 51, participantShortfall: AllOfFour, payPriorityFee: () => Task.FromResult(false),
+                    preSignedAuths: held.EndsWith("key here") ? null : SignedBeforehand(owner, uid, null));
+                Assert.True(run.Result != null, run.Error);
+                Assert.InRange(waits.Seconds, waitsFor, waitsFor == 0 ? 0 : waitsFor + 5);
+                // What is left of the eight as it runs. One that holds too little takes none.
+                Assert.Equal(held.EndsWith("pool") ? 7 : held.EndsWith("its owner's") ? 1 : 0, free);
+            }
+            finally { places.ForEach(p => p.Dispose()); }
+            Assert.Equal(FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE, await PlacesFree());
+        }
+
+        /// <summary>A web wallet's creation that is cancelled as it waits for a place sends no start, and takes no place.</summary>
+        [Fact]
+        public async Task CancelledAsItWaitsForAPlaceOfThisNodes_ItRunsNoAttempt()
+        {
+            var places = await PlacesOf(FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE);
+            var wanted = true;
+            using var waits = new Waits(seconds => { if (seconds >= 10) wanted = false; });
+            try
+            {
+                using var attempts = new Attempts((_, _) => null);
+                var owner = FundedKey();
+                var uid = FrostDkgAttestation.NewContractUid(owner.Address);
+                var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, AllFour(), 51, participantShortfall: AllOfFour, stillWanted: () => wanted, preSignedAuths: SignedBeforehand(owner, uid, null));
+                Assert.Equal((0, "The ceremony was cancelled."), (attempts.Asked.Count, run.Error));
+                Assert.InRange(waits.Seconds, 10, 11);
+            }
+            finally { places.ForEach(p => p.Dispose()); }
+            Assert.Equal(FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE, await PlacesFree());
+        }
+
+        /// <summary>
+        /// A re-key led by an owner who signed its start elsewhere (an S3C vault's move) is not counted by its network: it waits for no
+        /// creation's place, and takes none, nor leaves one when it fails.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ARekeySignedElsewhere_NeitherWaitsForACreationsPlaceNorTakesOne(bool delegated)
+        {
+            using var waits = new Waits();
+            FrostMPCService.PlaceLeftFor = TimeSpan.FromMinutes(2);
+            var places = await PlacesOf(FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE - 1);
+            var free = -1;
+            using var full = await FrostMPCService.PlaceFor("the eighth", false, null);
+            try
+            {
+                using var attempts = new Attempts((_, participants) =>
+                {
+                    full.Dispose();
+                    free = PlacesFree().Result;
+                    var attempt = new FrostMPCService.DkgAttempt { Error = "round 1", Begun = true };
+                    attempt.Failed[participants[0].ValidatorAddress] = "did not provide a Round 1 commitment";
+                    return attempt;
+                });
+                var owner = FundedKey();
+                var uid = FrostDkgAttestation.NewContractUid();
+                var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, AllFour(), 51, participantShortfall: AllOfFour, rekeyOf: "vault",
+                    preSignedAuths: SignedBeforehand(owner, uid, delegated ? CoordinatorKeyFor(uid) : null).Take(1).ToList());
+                Assert.Null(run.Result);
+                Assert.Equal((1, 0.0, 1, 1), (attempts.Asked.Count, waits.Seconds, free, await PlacesFree()));
+            }
+            finally { places.ForEach(p => p.Dispose()); }
+        }
+
+        /// <summary>
+        /// A failed attempt leaves its place taken only where some validator took its start and nobody here can give it up: its owner signed it
+        /// alone. The next attempt, beside seven others of this node, waits for that; and any other does not.
+        /// </summary>
+        [Theory]
+        [InlineData(false, true, true)]
+        [InlineData(false, false, false)]
+        [InlineData(true, true, false)]
+        public async Task AFailedAttempt_LeavesItsPlace_WhereNobodyCanGiveItUp(bool delegated, bool begun, bool waitsForIt)
+        {
+            var places = await PlacesOf(FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE - 1);
+            var ended = System.Diagnostics.Stopwatch.StartNew();
+            using var waits = new Waits();
+            FrostMPCService.PlaceLeftFor = TimeSpan.FromMilliseconds(400);
+            FrostMPCService.WaitBetweenAttempts = time => { waits.Seconds += time.TotalSeconds; return Task.Delay(1); };
+            try
+            {
+                using var attempts = new Attempts((n, participants) =>
+                {
+                    if (n > 1) return null;
+                    // Every one of them took the start or none did, and each of them failed.
+                    var attempt = new FrostMPCService.DkgAttempt { Error = "start", Begun = begun };
+                    foreach (var p in participants) { attempt.Failed[p.ValidatorAddress] = "it had no room left for the ceremony"; attempt.Busy.Add(p.ValidatorAddress); }
+                    ended.Restart();
+                    return attempt;
+                });
+                var owner = FundedKey();
+                var uid = FrostDkgAttestation.NewContractUid(owner.Address);
+                var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, AllFour(), 51, participantShortfall: AllOfFour,
+                    preSignedAuths: SignedBeforehand(owner, uid, delegated ? CoordinatorKeyFor(uid) : null).Take(3).ToList());
+                Assert.True(run.Result != null, run.Error);
+                Assert.Equal((2, waitsForIt), (attempts.Asked.Count, waits.Seconds > 0));
+                if (waitsForIt) Assert.True(ended.ElapsedMilliseconds >= 380, $"{ended.ElapsedMilliseconds} ms");
+            }
+            finally { places.ForEach(p => p.Dispose()); }
+        }
+
+        /// <summary>Whether some validator took a start, as the coordinator sends it: none that refused it, or could not be reached.</summary>
+        [Theory]
+        [InlineData(0, false)]
+        [InlineData(1, true)]
+        [InlineData(4, true)]
+        public async Task AStart_IsBegunWhereSomeValidatorTookIt(int taken, bool begun)
+        {
+            var prior = FrostMPCService.SigningHttpForTests;
+            FrostMPCService.SigningHttpForTests = new HttpClient(new Handler(request => Task.FromResult(new HttpResponseMessage(
+                int.Parse(request.RequestUri!.Host.Split('.')[2]) < taken ? HttpStatusCode.OK : HttpStatusCode.Conflict) { Content = new StringContent("{}", Encoding.UTF8, "application/json") })));
+            try
+            {
+                var owner = FundedKey();
+                var uid = FrostDkgAttestation.NewContractUid(owner.Address);
+                var (attempt, auth) = (new FrostMPCService.DkgAttempt(), SignedBeforehand(owner, uid, null)[0]);
+                await FrostMPCService.BroadcastDKGStart(auth.SessionId, uid, owner.Address, AllFour(), 51, auth, attempt.Failed, null, attempt.Busy, attempt);
+                Assert.Equal((4 - taken, begun), (attempt.Failed.Count, attempt.Begun));
+            }
+            finally { FrostMPCService.SigningHttpForTests = prior; }
+        }
+
+        /// <summary>
+        /// A validator that was waited for, and is busy for another reason when it is asked again (too many signatures to check, say), is asked
+        /// once more; and if it is busy then too, it is dropped. With many attempts or the few that an owner signed.
+        /// </summary>
+        [Theory]
+        [InlineData(1, false)]
+        [InlineData(1, true)]
+        [InlineData(2, true)]
+        public async Task OneThatWasWaitedFor_AndIsThenBusyOnce_IsAskedOnceMore(int timesBusy, bool fewStarts)
+        {
+            using var waits = new Waits();
+            var busy = 0;
+            var full = fewStarts ? 1 : 2;                                          // with many attempts it is asked again before it is waited for
+            using var attempts = new Attempts((n, participants) =>
+                n <= full ? Refused(participants[0].ValidatorAddress, networkFull: true) : busy++ < timesBusy ? Refused(participants[0].ValidatorAddress, networkFull: false) : null);
+            var owner = FundedKey();
+            var uid = FrostDkgAttestation.NewContractUid(owner.Address);
+            var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, AllFour(), 51, participantShortfall: AllOfFour, payPriorityFee: () => Task.FromResult(false),
+                preSignedAuths: fewStarts ? SignedBeforehand(owner, uid, null) : null);
+            Assert.True(run.Result != null == (timesBusy == 1), run.Error);
+            Assert.Equal(full + 2, attempts.Asked.Count);
+        }
+
+        /// <summary>
+        /// Of the validators waited for, an owner's few starts are spent on no more than the floor needs, and on those refused last first: the
+        /// others were refused for want of a place a while ago, and may be again. As it waits, the creation takes no place of this node's.
+        /// </summary>
+        [Fact]
+        public async Task OfThoseWaitedFor_TheFewStartsAskThoseRefusedLast()
+        {
+            var free = int.MaxValue;
+            using var waits = new Waits(_ => free = Math.Min(free, PlacesFree().Result));
+            var all = Enumerable.Range(0, 5).Select(i => new VBTCValidator { ValidatorAddress = $"xW{i}", IPAddress = "127.0.0.1" }).ToList();
+            using var attempts = new Attempts((n, _) => n <= 2 ? Refused(all[n - 1].ValidatorAddress, networkFull: true) : null);
+            var owner = FundedKey();
+            var uid = FrostDkgAttestation.NewContractUid(owner.Address);
+            var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, all, 51, participantShortfall: AllOfFour, preSignedAuths: SignedBeforehand(owner, uid, null).Take(4).ToList());
+            Assert.True(run.Result != null, run.Error);
+            Assert.Equal(FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE, free);
+            Assert.Equal(new[] { "xW1", "xW2", "xW3", "xW4" }, attempts.Asked[2].OrderBy(a => a, StringComparer.Ordinal));
+        }
+
+        /// <summary>
+        /// The priority fee is paid, and then a validator says that this network has as many ceremonies there as it may. The creation waits as
+        /// long as the fee counts at the validators, and no longer: they would ask for it again.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AfterTheFeeIsPaid_ACreationWaitsOnlyWhileItCounts(bool counts)
+        {
+            using var waits = new Waits();
+            var owner = FundedKey();
+            using var room = new FewPlaces(owner.Address) { Paid = 0M };
+            var (paid, all) = (0, AllFour());
+            using var attempts = new Attempts((n, _) =>
+            {
+                if (paid > 0) return waits.Seconds > 0 ? null : Refused(all[1].ValidatorAddress, networkFull: true);
+                var asks = Refused(all[0].ValidatorAddress, networkFull: false);
+                asks.Failed[all[0].ValidatorAddress] = FrostMPCService.PriorityFeeNeededFailure;
+                return asks;
+            });
+            var uid = FrostDkgAttestation.NewContractUid(owner.Address);
+            var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, all, 51, participantShortfall: AllOfFour,
+                payPriorityFee: () => { paid++; if (counts) room.Paid = FrostSessionStorage.DkgPriorityFeePerPlace; return Task.FromResult(true); });
+            Assert.Equal((1, counts, counts), (paid, run.Result != null, waits.Seconds > 0));
+        }
+
+        /// <summary>Which of the refusals that validators of this version and of the last give a start for too many ceremonies is about its network.</summary>
+        [Theory]
+        [InlineData("Too many key ceremonies under way from this network (cap 8). Try again shortly.", true)]
+        [InlineData("Too many open DKG sessions for this leader or its network. Finish or abandon them first.", true)]
+        [InlineData("Too many open DKG sessions for this leader (cap 7). Finish or abandon them first.", false)]
+        [InlineData("Too many open DKG sessions. Try again later.", false)]
+        public void ARefusalAboutItsNetwork_IsKnownByItsWords(string refusal, bool network) =>
+            Assert.Equal(network, FrostSessionStorage.ItsNetworkHasAsManyAsItMay("{\"Success\":false,\"Message\":\"" + refusal + "\"}"));
+    }
+}

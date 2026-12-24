@@ -294,6 +294,8 @@ namespace VerifiedXCore.Bitcoin.Services
             /// <summary>Of <see cref="Failed"/>: the ones with every place taken, each with the fee it says would win one (<see cref="FeeThatWinsIn"/>).</summary>
             public readonly Dictionary<string, decimal> FeeThatWins = new(StringComparer.Ordinal);
             public string? Error;
+            /// <summary>Some of its validators took the start, and hold a place for it until it is given up or lapses.</summary>
+            public bool Begun;
             /// <summary>The hash of the start every participant opened its session with (reports are signed over it).</summary>
             public string? StartBodyHash;
         }
@@ -413,7 +415,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         internal static async Task<IDisposable?> TurnToCreate(string owner, bool isS3C, TimeSpan atMost, Func<bool> stillWanted, Action stillWaiting)
         {
-            if (VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.LeaderBalanceRefusal(owner) != null) return new Turn(null, null);
+            if (!MayLead(owner)) return new Turn(null, null);
             var waited = System.Diagnostics.Stopwatch.StartNew();
             while (!OwnersCreating.TryAdd(owner, true))
             {
@@ -442,6 +444,13 @@ namespace VerifiedXCore.Bitcoin.Services
             return null;
         }
 
+        /// <summary>Whether validators let an owner lead a creation, by what its account holds. They judge it themselves: a read that fails here says nothing.</summary>
+        private static bool MayLead(string owner)
+        {
+            try { return VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.LeaderBalanceRefusal(owner) == null; }
+            catch (Exception) { return true; }
+        }
+
         private sealed class Turn : IDisposable
         {
             private SemaphoreSlim? _creations;
@@ -456,38 +465,49 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>
-        /// Until when each place is held that a failed attempt left at the validators because nobody here can give it up: its owner signed its
-        /// start alone (<see cref="AbortDkgAttempt"/>). By this node's own clock, in milliseconds.
+        /// A place at the validators (the public ones, or an S3C pool's) that one of this node's creations holds: while its attempt runs, and
+        /// for a while after a failed one that nobody here can give up, as its owner signed its start alone (<see cref="AbortDkgAttempt"/>).
         /// </summary>
-        private static readonly List<long> PlacesLeft = new();
-        /// <summary>How long such a place is held. Settable for tests only.</summary>
+        internal sealed class Place : IDisposable
+        {
+            public readonly string Owner;
+            public readonly bool IsS3C;
+            /// <summary>Until when it is held, by this node's own clock, in milliseconds.</summary>
+            public long Until = long.MaxValue;
+            public Place(string owner, bool isS3C) => (Owner, IsS3C) = (owner, isS3C);
+            /// <summary>The attempt that runs in it failed, and its validators hold it still.</summary>
+            public void IsLeft() { lock (Places) Until = Environment.TickCount64 + (long)PlaceLeftFor.TotalMilliseconds; }
+            public void Dispose() { lock (Places) if (Until == long.MaxValue) Places.Remove(this); }
+        }
+
+        /// <summary>See <see cref="Place"/>. Under its own lock.</summary>
+        private static readonly List<Place> Places = new();
+        /// <summary>How long a place is held that a failed attempt left. Settable for tests only.</summary>
         internal static TimeSpan PlaceLeftFor = TimeSpan.FromSeconds(VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.DKG_UNPROGRESSED_SECONDS);
 
-        /// <summary>The creations that hold a turn and no place, as they wait for the places left (<see cref="AfterThePlacesLeft"/>). Under <see cref="PlacesLeft"/>.</summary>
-        private static int _waitForPlacesLeft;
-
         /// <summary>
-        /// Before an attempt of a web wallet's creation: waits (<paramref name="wait"/>, while it says there is time) as long as the places that
-        /// this node's failed attempts left (<see cref="PlacesLeft"/>), beside those its other creations take, are all its network may have.
-        /// Validators would refuse the start, and that costs one of the few its owner signed.
+        /// The place of a creation's attempt. A web wallet's waits for it (<paramref name="wait"/>, while it says there is time) as long as its
+        /// owner, or this node's creations together, hold as many as validators take: they would refuse the start, and that costs one of the
+        /// few its owner signed. Any other's is only counted: refused, it is asked again.
         /// </summary>
-        private static async Task AfterThePlacesLeft(Func<Task<bool>> wait)
+        internal static async Task<Place> PlaceFor(string owner, bool isS3C, Func<Task<bool>>? wait)
         {
-            var waiting = false;
-            bool HasAPlace()
+            while (true)
             {
-                lock (PlacesLeft)
+                lock (Places)
                 {
-                    PlacesLeft.RemoveAll(until => until <= Environment.TickCount64);
-                    var most = VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE;
-                    var others = most - PublicCreations.CurrentCount - 1 - (waiting ? _waitForPlacesLeft - 1 : _waitForPlacesLeft);
-                    var free = PlacesLeft.Count == 0 || others + PlacesLeft.Count < most;
-                    if (free == waiting) (_waitForPlacesLeft, waiting) = (_waitForPlacesLeft + (free ? -1 : 1), !free);
-                    return free;
+                    Places.RemoveAll(p => p.Until <= Environment.TickCount64);
+                    var held = Places.Where(p => p.IsS3C == isS3C).ToList();
+                    if (wait == null || (held.Count < VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE
+                        && held.Count(p => p.Owner == owner) < VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER))
+                    {
+                        var place = new Place(owner, isS3C);
+                        Places.Add(place);
+                        return place;
+                    }
                 }
+                if (!await wait()) wait = null;
             }
-            try { while (!HasAPlace() && await wait()) { } }
-            finally { if (waiting) lock (PlacesLeft) _waitForPlacesLeft--; }
         }
 
         /// <summary>
@@ -657,6 +677,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var gavePlaceAway = new HashSet<string>(StringComparer.Ordinal); // gave the ceremony's place away, by its last answer
             var atItsMost = new Dictionary<string, int>(StringComparer.Ordinal); // dropped because its network has as many there as it may: in which attempt
             var (waited, waitedLast) = (0.0, false);                         // for places there, in seconds; and before the attempt to come
+            var waitedFor = new HashSet<string>(StringComparer.Ordinal);     // came back after such a wait: asked once more if busy for another reason
             // What the owner paid that validators still count once a fee sent now is mined, and what they count with that fee.
             decimal PaidAlready() => VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.LeaderTicketAhead(ownerAddress, DkgPriorityFee.MinedWithinBlocks);
             decimal PaidWithTheFee() => ownerChoseMore ? Math.Max(PaidAlready(), fee) : PaidAlready() + fee;
@@ -706,19 +727,20 @@ namespace VerifiedXCore.Bitcoin.Services
 
             for (int attempt = 1; attempt <= attempts; attempt++)
             {
+                // Validators don't count a re-key by its network, and refuse a leader that holds too little: neither takes a creation's place.
+                using var place = rekeyOf != null || !MayLead(ownerAddress) ? null
+                    : await PlaceFor(ownerAddress, everyone.Count > 0 && everyone.All(v => v.IsS3C), preSignedAuths is not { Count: > 0 } ? null : async () =>
+                    {
+                        var left = LeftToWait();
+                        if (left > 0) await Wait(Math.Min(5, left));
+                        return left > 0 && stillWanted?.Invoke() != false;
+                    });
                 // Cancelled: it runs no more. Run on, it held at each validator the place the owner's next ceremony, and its fee, are for.
                 if (stillWanted?.Invoke() == false)
                 {
                     run.Error = "The ceremony was cancelled.";
                     break;
                 }
-                if (preSignedAuths is { Count: > 0 })
-                    await AfterThePlacesLeft(async () =>
-                    {
-                        var left = LeftToWait();
-                        if (left > 0) await Wait(Math.Min(5, left));
-                        return left > 0 && stillWanted?.Invoke() != false;
-                    });
                 participants = participants.Where(v => !run.Excluded.ContainsKey(v.ValidatorAddress)).ToList();
                 var back = new List<KeyValuePair<string, (DkgSitsOut Why, string Reason, int Attempt)>>();
                 var shortfall = ShortfallOf(participants.Count - sittingOut.Count);
@@ -747,8 +769,10 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (WaitForAPlace(left <= 0 ? 0 : Math.Max(1, left - keptBack), LeftToWait()) is not { } seconds) break;
                     LogUtility.Log($"[FROST MPC] {atItsMost.Count} validator(s) have as many ceremonies from this leader's network as they take. Asking them again in {seconds:0} s.",
                         "FrostMPCService.CoordinateDKGCeremony");
+                    place?.Dispose();                                          // it holds none as it waits
                     await Wait(seconds);
                     waitedLast = true;
+                    waitedFor.UnionWith(atItsMost.Keys);
                     foreach (var (address, refusedIn) in atItsMost)
                         if (run.Excluded.Remove(address, out var why)) sittingOut[address] = (DkgSitsOut.NoRoom, why, refusedIn);
                     atItsMost.Clear();
@@ -834,8 +858,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
 
                 run.Error = outcome.Error ?? "The key ceremony failed.";
-                if (auth is { Coordinator: null } && outcome.Failed.Count < running.Count)
-                    lock (PlacesLeft) PlacesLeft.Add(Environment.TickCount64 + (long)PlaceLeftFor.TotalMilliseconds);
+                if (auth is { Coordinator: null } && outcome.Begun) place?.IsLeft();
                 // No fee wins a place for a start that a web wallet's owner signed alone (FrostSessionStorage.DkgPlaceToTake).
                 var feeWinsAPlace = auth == null || auth.Coordinator != null;
                 bool SaidNoRoom(string address, string reason) => (reason == PriorityFeeNeededFailure || outcome.Busy.Contains(address)) && !outcome.Proven.Contains(address);
@@ -855,7 +878,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 var waitsFirst = fewSigned && rekeyOf == null && LeftToWait() > 0;
                 foreach (var (address, reason) in outcome.Failed)
                 {
-                    var mayComeBack = attemptsToSpare && !hadNoRoom.Contains(address) && !(waitsFirst && outcome.AtItsMost.Contains(address));
+                    var mayComeBack = attemptsToSpare && (outcome.AtItsMost.Contains(address) ? !waitsFirst && !hadNoRoom.Contains(address)
+                        : waitedFor.Remove(address) || !hadNoRoom.Contains(address));
                     DkgSitsOut? why = reason == UploadBudgetLeftOutFailure ? (sendWholeSet ? null : DkgSitsOut.UploadBudget)
                         : !SaidNoRoom(address, reason) ? null
                         : !feeAsked && feeWinsAPlace && !outcome.AtItsMost.Contains(address) && FeeWins(address) && (reason == PriorityFeeNeededFailure || askedForFee.Contains(address) || (outcome.LostPlace.Contains(address) && !mayComeBack)
@@ -1367,6 +1391,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
             foreach (var (address, reason) in failures) failed[address] = reason;
             NoteNoRoom(noRoom, busy, null);
+            if (attempt != null) attempt.Begun = failures.Count < validators.Count;
             attempt?.RefusedStart.UnionWith(refused.Keys);
             attempt?.AtItsMost.UnionWith(atItsMost.Keys);
             if (attempt != null)

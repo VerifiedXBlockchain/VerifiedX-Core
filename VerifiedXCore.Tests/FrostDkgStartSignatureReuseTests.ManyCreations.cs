@@ -35,10 +35,18 @@ namespace VerifiedXCore.Tests
         private sealed class CeremoniesHere : IDisposable
         {
             private readonly HttpClient _prior = FrostMPCService.SigningHttpForTests;
+            /// <summary>
+            /// The one server stands for four validators, and has a fourth signature of one address wait for a second at most, by the real
+            /// clock: it is sent no more at once than it checks, or a busy machine would have it refuse what none of the four would.
+            /// </summary>
+            private readonly System.Threading.SemaphoreSlim _atOnce = new(FrostSignatureChecks.FailuresPerAddressAMinute);
             public readonly List<V> Owners = new();
             public TimeSpan FirstRoundsTake = TimeSpan.FromSeconds(12);
             public int Refused, MostAtOnce, Ran;
             public string? LastRefusal;
+            private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _refusals = new();
+            /// <summary>What the refused starts were told, and how many each.</summary>
+            public string Refusals => string.Join("; ", _refusals.Select(r => $"{r.Value} x {r.Key}"));
 
             public CeremoniesHere(TestServer server)
             {
@@ -47,8 +55,16 @@ namespace VerifiedXCore.Tests
                 FrostMPCService.UnshownDkgFailures.Clear();
                 FrostMPCService.SigningHttpForTests = new HttpClient(new Handler(async request =>
                 {
-                    var (status, body) = await SendFrom(server, StartedFrom, request.Method.Method, request.RequestUri!.AbsolutePath, body: request.Content == null ? null : await request.Content.ReadAsStringAsync());
-                    if (request.RequestUri.AbsolutePath == "/frost/dkg/start" && status != HttpStatusCode.OK) (_, LastRefusal) = (System.Threading.Interlocked.Increment(ref Refused), body);
+                    var sent = request.Content == null ? null : await request.Content.ReadAsStringAsync();
+                    await _atOnce.WaitAsync();
+                    var (status, body) = (HttpStatusCode.OK, "");
+                    try { (status, body) = await SendFrom(server, StartedFrom, request.Method.Method, request.RequestUri!.AbsolutePath, body: sent); }
+                    finally { _atOnce.Release(); }
+                    if (request.RequestUri!.AbsolutePath == "/frost/dkg/start" && status != HttpStatusCode.OK)
+                    {
+                        (_, LastRefusal) = (System.Threading.Interlocked.Increment(ref Refused), body);
+                        _refusals.AddOrUpdate((string?)JObject.Parse(body)["Message"] ?? "", 1, (_, n) => n + 1);
+                    }
                     return new HttpResponseMessage(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
                 })) { Timeout = TimeSpan.FromSeconds(30) };
                 FrostMPCService.AttemptRunnerForTests = async (uid, session, participants, auth, wholeSet) =>
@@ -76,6 +92,9 @@ namespace VerifiedXCore.Tests
                 for (var i = 0; i < owners; i++)
                 {
                     var owner = FundedKey();
+                    // One key in 65,536 cannot sign below Globals.CanonicalReadsHeight. The one server here counts such a start once for each
+                    // of the four validators it stands for, and then checks no more of the others'.
+                    while (SignedBy(owner, "a start") == "ERROR") owner = FundedKey();
                     if (keysHere) AccountData.GetAccounts().InsertSafe(new Account { Address = owner.Address, PublicKey = owner.Pub, PrivateKey = owner.Key.secret.ToString("x"), Balance = 2_000M });
                     Owners.Add(owner);
                 }
@@ -91,18 +110,26 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>A web wallet's creation, prepared here, signed by its owner and executed.</summary>
-        private static async Task<JObject> CreateFromAWebWallet(V owner, bool delegated = true)
+        private static async Task<JObject> CreateFromAWebWallet(V owner, bool delegated = true, int? feeSignedAgo = null)
         {
             var controller = new VBTCController();
             var prepared = JObject.Parse(await controller.PrepareMPCCeremonyRaw(new PrepareMPCCeremonyRawPayload { OwnerAddress = owner.Address }));
             Assert.True((bool)prepared["Success"]!, prepared.ToString());
             string Sign(JToken? message) => SignedBy(owner, (string)message!);
+            var fee = feeSignedAgo == null ? null : prepared["PriorityFeeTransactions"]!.ToObject<List<Transaction>>()!;
+            foreach (var tx in fee ?? new())
+            {
+                tx.Timestamp -= feeSignedAgo!.Value;
+                DkgPriorityFee.Normalize(tx);
+                tx.Hash = tx.GetHash();
+                tx.Signature = SignedBy(owner, tx.Hash);
+            }
             return JObject.Parse(await controller.ExecuteMPCCeremonyRaw(new ExecuteMPCCeremonyRawPayload
             {
                 OwnerAddress = owner.Address, CeremonyId = (string)prepared["CeremonyId"]!, SessionId = (string)prepared["SessionId"]!,
                 StartTimestamp = (long)prepared["StartTimestamp"]!, StartSignature = Sign(prepared["StartMessage"]),
                 ShareDistributionTimestamp = (long)prepared["ShareDistributionTimestamp"]!, ShareDistributionSignature = Sign(prepared["ShareDistributionMessage"]),
-                DelegationSignature = delegated ? Sign(prepared["DelegationMessage"]) : null,
+                DelegationSignature = delegated ? Sign(prepared["DelegationMessage"]) : null, PriorityFeeTransactions = fee,
                 RetrySessions = prepared["RetrySessions"]!.Select(r => new RawCeremonySession
                 {
                     SessionId = (string)r["SessionId"]!, StartTimestamp = (long)r["StartTimestamp"]!, StartSignature = Sign(r["StartMessage"]),
@@ -143,7 +170,7 @@ namespace VerifiedXCore.Tests
             var ended = await Task.WhenAll(begun.Select(b => EndOf((string)b["CeremonyId"]!)));
 
             Assert.True(ended.All(e => (string)e["Status"]! == "Completed"),
-                $"{ended.Count(e => (string)e["Status"]! == "Completed")} of 20 completed, {here.Refused} starts refused; {(string?)ended.FirstOrDefault(e => (string)e["Status"]! != "Completed")?["ErrorMessage"]}");
+                $"{ended.Count(e => (string)e["Status"]! == "Completed")} of 20 completed; refused: {here.Refusals}; {(string?)ended.FirstOrDefault(e => (string)e["Status"]! != "Completed")?["ErrorMessage"]}");
             Assert.Equal((0, FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE), (here.Refused, here.MostAtOnce));
         }
 
@@ -194,7 +221,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Two servers in one network each run as many creations as they may, so that every validator refuses half of them: each asks again
-        /// as places come free, and all complete, whoever leads them. (A hundred times as fast.)
+        /// as places come free, and all complete, whoever leads them. (A hundred times as fast.) For web wallets the other server's are
+        /// ceremonies that hold their places and end one after another: this node counts the places of its own.
         /// </summary>
         [Theory]
         [InlineData("its own key")]
@@ -207,8 +235,14 @@ namespace VerifiedXCore.Tests
             using var gate = Gate(atTheHeight: !start.EndsWith("alone"));
             using var here = new CeremoniesHere(server) { FirstRoundsTake = TimeSpan.FromMilliseconds(500) };
             using var waits = new Waits(speed: 100);
-            here.Add(2 * FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE, keysHere: start == "its own key");
+            here.Add((start == "its own key" ? 2 : 1) * FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE, keysHere: start == "its own key");
+            var others = start == "its own key" ? new() : Enumerable.Range(0, FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE).Select(_ => UnderWayFrom(StartedFrom)).ToList();
 
+            var ending = Task.Run(async () =>
+            {
+                for (var until = DateTime.UtcNow.AddSeconds(60); here.Refused == 0 && DateTime.UtcNow < until; ) await Task.Delay(10);
+                foreach (var other in others) { await Task.Delay(300); other.IsCompleted = true; }
+            });
             var ended = await Task.WhenAll(here.Owners.Select(o => Task.Run(() =>
             {
                 var uid = FrostDkgAttestation.NewContractUid(o.Address);
@@ -216,9 +250,11 @@ namespace VerifiedXCore.Tests
                     preSignedAuths: start == "its own key" ? null : SignedBeforehand(o, uid, start.EndsWith("alone") ? null : CoordinatorKeyFor(uid)));
             })));
 
-            Assert.True(ended.All(e => e.Result != null), $"{ended.Count(e => e.Result != null)} completed, {here.Refused} starts refused ({here.LastRefusal}); {ended.FirstOrDefault(e => e.Result == null)?.Error}");
-            Assert.True(here.Refused > 0);
-            Assert.Equal(FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE, here.MostAtOnce);
+            await ending;
+            Assert.True(ended.All(e => e.Result != null), $"{ended.Count(e => e.Result != null)} completed; refused: {here.Refusals}; {ended.FirstOrDefault(e => e.Result == null)?.Error}");
+            Assert.True(here.Refused > 0, "no start was refused");
+            // As many at once as they may be, and never more: the other server's, as they end, are among them.
+            Assert.InRange(here.MostAtOnce, start == "its own key" ? FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE : 1, FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE);
         }
 
         /// <summary>
@@ -417,6 +453,12 @@ namespace VerifiedXCore.Tests
                 var ended = await EndOf(id);
                 Assert.Equal("Failed", (string?)ended["Status"]);
                 Assert.Contains("this one's turn did not come while its owner's signatures were good. Prepare and sign it again.", (string?)ended["ErrorMessage"]);
+
+                // So are the signatures of its fee, for as long as a transaction may wait to be mined.
+                here.Add(1, keysHere: false);
+                begun = await CreateFromAWebWallet(here.Owners[1], feeSignedAgo: Globals.MaxTxAgeSeconds - FrostMPCService.StartsLeftToRunSeconds);
+                Assert.True((bool)begun["Success"]!, begun.ToString());
+                Assert.Contains("this one's turn did not come while its owner's signatures were good.", (string?)(await EndOf((string)begun["CeremonyId"]!))["ErrorMessage"]);
                 Assert.Equal(0, here.Ran);
             }
             finally { turns.ForEach(t => t.Dispose()); }
@@ -453,6 +495,10 @@ namespace VerifiedXCore.Tests
                 {
                     Assert.NotNull(first);
                     Assert.Null(await TurnOf(owner));                              // while there are seven to be had
+                    var wanted = true;                                             // and one cancelled as it waits for that leaves
+                    var cancelled = FrostMPCService.TurnToCreate(owner, false, TimeSpan.FromMinutes(5), () => wanted, () => { });
+                    wanted = false;
+                    Assert.Null(await cancelled.WaitAsync(TimeSpan.FromSeconds(20)));
                     using var others = await TurnOf(FundedKey().Address);
                     Assert.NotNull(others);
                 }
@@ -472,12 +518,17 @@ namespace VerifiedXCore.Tests
         /// start after it would be refused by every validator), and the creation says that it is to be signed again.
         /// </summary>
         [Theory]
-        [InlineData(1_510, true)]
-        [InlineData(1_700, true)]
-        [InlineData(1_700, false)]
-        [InlineData(0, false)]
-        public async Task AsItsOwnersSignaturesLapse_ACreationWaitsNoLonger_AndPaysNothing(int signedAgo, bool networkFull)
+        [InlineData(1_510, true, false)]
+        [InlineData(1_700, true, false)]
+        [InlineData(1_750, true, false)]
+        [InlineData(1_700, false, false)]
+        [InlineData(0, false, false)]
+        [InlineData(1_750, true, true)]
+        [InlineData(1_750, false, true)]
+        public async Task AsItsOwnersSignaturesLapse_ACreationWaitsNoLonger_AndPaysNothing(int signedAgo, bool networkFull, bool timedByTheCoordinator)
         {
+            var priorLiveness = Globals.CeremonyLivenessHeight;
+            Globals.CeremonyLivenessHeight = timedByTheCoordinator ? 0 : long.MaxValue;
             using var waits = new Waits();
             var (paid, all) = (0, AllFour());
             FrostMPCService.RecentDkgFailures.Clear();
@@ -500,13 +551,20 @@ namespace VerifiedXCore.Tests
                 foreach (var auth in signed) auth.StartTimestamp -= signedAgo;
                 var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, all, 51, participantShortfall: AllOfFour, payPriorityFee: () => { paid++; return Task.FromResult(true); }, preSignedAuths: signed);
                 Assert.Null(run.Result);
-                Assert.Equal(signedAgo > 0 ? 0 : 1, paid);
-                Assert.Equal(signedAgo > 0, run.Error!.Contains("prepare and sign it again"));
-                // The clock stands still as these waits pass: each is no longer than the signatures are good for.
-                Assert.InRange(waits.Seconds, 0, (run.Attempts - 1) * Math.Max(0, FrostSessionStorage.DKG_START_MAX_AGE_SECONDS - signedAgo));
+                // From the liveness height the coordinator times each start as it sends it: they don't lapse as the creation runs.
+                var lapses = signedAgo > 0 && !timedByTheCoordinator;
+                Assert.Equal(lapses || networkFull ? 0 : 1, paid);
+                Assert.Equal(lapses, run.Error!.Contains("prepare and sign it again"));
+                // The clock stands still as these waits pass: each ends half a minute before the signatures are no longer good.
+                if (lapses) Assert.InRange(waits.Seconds, 0, (run.Attempts - 1) * Math.Max(0, FrostSessionStorage.DKG_START_MAX_AGE_SECONDS - signedAgo - 30));
+                else if (networkFull) Assert.True(waits.Seconds > (run.Attempts - 1) * 50, $"{waits.Seconds} s");
                 if (networkFull) Assert.True(waits.Seconds > 0);
             }
-            finally { FrostMPCService.AttemptRunnerForTests = null; }
+            finally
+            {
+                FrostMPCService.AttemptRunnerForTests = null;
+                Globals.CeremonyLivenessHeight = priorLiveness;
+            }
         }
 
         /// <summary>An owner that signed few starts: none is spent on asking a validator again that just said its network has too many there.</summary>
@@ -590,8 +648,11 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>A re-key waits for nothing: validators do not count it by network, and one that says so is left out as before.</summary>
-        [Fact]
-        public async Task ARekey_DoesNotWait()
+        [Theory]
+        [InlineData(null)]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ARekey_DoesNotWait(bool? delegated)
         {
             using var waits = new Waits();
             FrostMPCService.RecentDkgFailures.Clear();
@@ -603,7 +664,8 @@ namespace VerifiedXCore.Tests
             };
             try
             {
-                var run = await FrostMPCService.CoordinateDKGCeremony(FrostDkgAttestation.NewContractUid(), Signers[3].Address, AllFour(), 51, participantShortfall: AllOfFour, rekeyOf: "vault");
+                var run = await FrostMPCService.CoordinateDKGCeremony(FrostDkgAttestation.NewContractUid(), Signers[3].Address, AllFour(), 51, participantShortfall: AllOfFour, rekeyOf: "vault",
+                    preSignedAuths: delegated is not { } by ? null : SignedBeforehand(Signers[3], "a move", by ? CoordinatorKeyFor("a move") : null).Take(FrostMPCService.MaxPreSignedDkgAttempts).ToList());
                 Assert.Equal((2, 0.0), (run.Attempts, waits.Seconds));
                 Assert.DoesNotContain("begin again", run.Error);
             }
@@ -652,6 +714,7 @@ namespace VerifiedXCore.Tests
                     attempt.Busy.Add(a);
                     attempt.AtItsMost.Add(a);
                 }
+                attempt.Begun = mine.Count > 0;
                 void End() { foreach (var place in mine) place[0] = double.MinValue; }
                 if (attempt.Failed.Count == 0)
                 {
