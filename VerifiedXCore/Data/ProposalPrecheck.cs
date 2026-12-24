@@ -44,8 +44,10 @@ namespace VerifiedXCore.Data
         /// <summary>Why <paramref name="tx"/> can no longer be valid, as its full check would find it, or null.</summary>
         public string? DeadReason(Transaction tx)
         {
-            if (tx == null || VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType))
-                return null; // judged by their own rules
+            if (tx == null)
+                return null;
+            if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType))
+                return VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.FormRefusal(tx, _height); // otherwise judged by their own rules
             // Every rule of the full check that a transaction valid when it came can fail by waiting (ClockRules.Dying).
             if (ClockRules.ProducerRefusal(tx) is { } byTheClock)
                 return byTheClock;

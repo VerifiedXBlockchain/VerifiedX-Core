@@ -142,24 +142,26 @@ namespace VerifiedXCore.Utilities
         /// <summary>The lanes in the order a proposal fills them.</summary>
         public static readonly Lane[] Lanes = { Lane.Priority, Lane.Payments, Lane.Rest };
 
-        /// <summary>Each lane's part, in eighths, of the block's room, the full checks, the rows looked at and the time.</summary>
-        private static readonly int[] LaneEighths = { 1, 4, 3 };
+        /// <summary>Each lane's part, in eighths, of the block's room, the full checks, the rows looked at and the time: a quarter, a half, a quarter.</summary>
+        private static readonly int[] LaneEighths = { 2, 4, 2 };
 
         /// <summary>A lane's part of <paramref name="whole"/>.</summary>
         public static long PartOf(long whole, Lane lane) => whole * LaneEighths[(int)lane] / 8;
 
         /// <summary>
-        /// The Bitcoin attestation's own transactions (a report of up to BtcAttestRules.MaxReportTxBytes, finality votes, vault
-        /// re-keys): signed by the validators, bounded by their one-per-block rules, and what the chain's view of Bitcoin and its
-        /// finality wait on. They are the priority lane's first and take their room from the whole block, not from the lane's
-        /// part; the parts divide what they leave. Nor do the lane's parts of the checks and time hold them back.
+        /// Bitcoin reports and rewinds (a report, a rewind, a stalled report): signed by the validators, one a block, up to
+        /// BtcAttestRules.MaxReportTxBytes, and what the chain's view of Bitcoin waits on. They are the priority lane's first and
+        /// take their room from the whole block, not from the lane's part; the parts divide what they leave. Nor do the lane's
+        /// parts of the checks and time hold them back. Every other attestation kind is taken within the lane's part, in its
+        /// canonical form and at most its kind's size (BtcAttestTxValidator.MostDataChars).
         /// </summary>
-        public static bool TakenBeforeTheParts(Transaction tx) => VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType);
+        public static bool TakenBeforeTheParts(Transaction tx) => tx.TransactionType is TransactionType.VBTC_V2_BTC_REPORT
+            or TransactionType.VBTC_V2_BTC_REORG or TransactionType.VBTC_V2_BTC_STALLED_REPORT;
 
         /// <summary>
         /// The groups a candidate of the rest lane takes its turns in: for the types that call a contract
         /// (LedgerIntegrityRules.ContractCallTypes) and the vBTC V2 types, each contract its Data names ("ContractUID", so each
-        /// contract a vBTC transaction draws on); otherwise, or when its Data names none, its type. Read from the text, not
+        /// contract a vBTC transaction draws on); otherwise, or when its Data names none, its type and sender. Read from the text, not
         /// parsed: the pool's whole rest lane is grouped for every block, and a key that differs from what the full check reads
         /// only changes whose turn a candidate takes, never what the block may carry.
         /// </summary>
@@ -170,7 +172,8 @@ namespace VerifiedXCore.Utilities
                 || tx.TransactionType.ToString().StartsWith("VBTC_V2_", StringComparison.Ordinal)))
                 foreach (var uid in ContractUidsIn(tx.Data))
                     if (!keys.Contains(uid, StringComparer.OrdinalIgnoreCase)) keys.Add(uid); // LiteDB lookups ignore case
-            if (keys.Count == 0) keys.Add("type " + tx.TransactionType);
+            // One that names no contract takes its turns with its sender's (a reserve's CallBack(), a name's owner's registrations).
+            if (keys.Count == 0) keys.Add($"{tx.TransactionType} {Privacy.PrivateTransactionTypes.CutSender(tx) ?? "#" + tx.Hash}");
             return keys;
         }
 
@@ -246,19 +249,29 @@ namespace VerifiedXCore.Utilities
         /// <summary>One proposal's use of each lane's part (<see cref="Lane"/>): the room its approved rows hold, rows looked at, full checks, time.</summary>
         public sealed class LaneBudget
         {
-            private readonly long[] _bytes = new long[3], _rows = new long[3], _checks = new long[3], _ms = new long[3];
+            private readonly long[] _bytes = new long[3], _rows = new long[3], _checks = new long[3], _ms = new long[3], _deadMs = new long[3];
             private long _totalBytes, _beforeTheParts;
 
             public long Checks(Lane lane) => _checks[(int)lane];
 
-            /// <summary>Whether a lane may look at no more candidates: in its own part, or (<paramref name="ownPart"/> false) in what all lanes left.</summary>
+            /// <summary>
+            /// Whether a lane may look at no more candidates: in its own part, or (<paramref name="ownPart"/> false) in what all
+            /// lanes left. Prechecks that do not lead to a full check, and removals of the candidates they find dead, take at most
+            /// half of the time (<see cref="TookWithoutACheck"/>), so that full checks always have the other half.
+            /// </summary>
             public bool Spent(Lane lane, bool ownPart)
             {
                 var i = (int)lane;
                 return ownPart
                     ? _checks[i] >= PartOf(MaxCandidatesCheckedPerBlock, lane) || _rows[i] >= PartOf(MaxRowsLookedAtPerBlock, lane) || _ms[i] >= PartOf(ProposalTimeMs, lane)
-                    : _checks.Sum() >= MaxCandidatesCheckedPerBlock || _rows.Sum() >= MaxRowsLookedAtPerBlock || _ms.Sum() >= ProposalTimeMs;
+                        || _deadMs[i] >= PartOf(ProposalTimeMs, lane) / 2
+                    : _checks.Sum() >= MaxCandidatesCheckedPerBlock || _rows.Sum() >= MaxRowsLookedAtPerBlock || _ms.Sum() >= ProposalTimeMs
+                        || _deadMs.Sum() >= ProposalTimeMs / 2;
             }
+
+            /// <summary>Whether a lane's dead candidates may still be removed: in its own part of the time, and in the half of it that is not for full checks.</summary>
+            public bool MayRemove(Lane lane) =>
+                _ms[(int)lane] < PartOf(ProposalTimeMs, lane) && _deadMs[(int)lane] < PartOf(ProposalTimeMs, lane) / 2;
 
             /// <summary>
             /// Whether <paramref name="size"/> more bytes fit the block and, in its own part, the lane's room: its part of what
@@ -273,6 +286,13 @@ namespace VerifiedXCore.Utilities
             public void LookedAt(Lane lane) => _rows[(int)lane]++;
             public void Checked(Lane lane) => _checks[(int)lane]++;
             public void Took(Lane lane, long ms) => _ms[(int)lane] += Math.Max(0, ms);
+
+            /// <summary>Time a lane spent on a precheck that led to no full check, or on removing a candidate found dead.</summary>
+            public void TookWithoutACheck(Lane lane, long ms)
+            {
+                Took(lane, ms);
+                _deadMs[(int)lane] += Math.Max(0, ms);
+            }
             public void Add(Lane lane, long size, bool beforeTheParts = false)
             {
                 if (beforeTheParts) _beforeTheParts += size; else _bytes[(int)lane] += size;
@@ -306,8 +326,12 @@ namespace VerifiedXCore.Utilities
             /// <summary>The other transactions of reserves with a Recover() waiting, not offered while that Recover() may be taken (<see cref="Release"/>).</summary>
             private readonly Dictionary<string, List<Transaction>> _besideRecover = new(StringComparer.Ordinal);
             private readonly HashSet<Transaction> _withheld = new(ReferenceEqualityComparer.Instance);
-            /// <summary>Each rest-lane candidate's place in the pool's order before the turns (a sender at a time, by rating and date).</summary>
-            private readonly Dictionary<Transaction, int> _arrival = new(ReferenceEqualityComparer.Instance);
+            /// <summary>The contracts the pool's contract calls name (<see cref="GroupsOf"/>).</summary>
+            private readonly HashSet<string> _namedByCalls = new(StringComparer.OrdinalIgnoreCase);
+
+            /// <summary>Whether a contract call in the pool names <paramref name="uid"/>: a creation of it may wait there.</summary>
+            public bool IsNamedByAContractCall(string uid) => _namedByCalls.Contains(uid);
+
 
             /// <param name="seed">What the rest lane's turns start from (<see cref="TakeInTurns"/>): the previous block's hash.</param>
             public BlockCut(List<Transaction> mempoolTxs, string? seed = null)
@@ -334,12 +358,22 @@ namespace VerifiedXCore.Utilities
                 // Evidence first and bounded (TakeEvidence); evidence it does not take waits for the next block. Then one priority
                 // place per sender (the Bitcoin attestation's sender-less transactions are bounded by their one-per-block rules
                 // and validator signatures); a sender's further ones are among the rest.
+                // Of the third rank, the casters' bridge transactions first, then the Recover()s a reserve at a time, starting at a
+                // reserve that the previous block's hash chooses: none waits behind the same others in every block.
+                var recovers = laneOrder.Where(x => x.TransactionType == TransactionType.RESERVE && IsRecover(x)).ToList();
+                var reserves = recovers.Select(x => x.FromAddress ?? "").Distinct(StringComparer.Ordinal).OrderBy(r => r, StringComparer.Ordinal).ToList();
+                var firstReserve = StartOf(seed, "recover", reserves.Count);
+                var reserveTurn = reserves.Select((r, i) => (r, i)).ToDictionary(x => x.r, x => (x.i - firstReserve + reserves.Count) % reserves.Count, StringComparer.Ordinal);
+                var inTurn = new HashSet<Transaction>(recovers, ReferenceEqualityComparer.Instance);
+                laneOrder = laneOrder.Where(x => !inTurn.Contains(x) && PriorityLaneRank(x) <= 3)
+                    .Concat(recovers.OrderBy(x => reserveTurn[x.FromAddress ?? ""]).ThenBy(x => x.Timestamp))
+                    .Concat(laneOrder.Where(x => !inTurn.Contains(x) && PriorityLaneRank(x) > 3)).ToList();
                 var priority = TakeEvidence(eligible, PartOf(PriorityLaneBytes, Lane.Priority), out _);
                 var placed = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var tx in laneOrder)
-                    if (TakenBeforeTheParts(tx) || placed.Add(tx.FromAddress ?? ""))
+                    if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType) || placed.Add(tx.FromAddress ?? ""))
                         priority.Add(tx);
-                priority.AddRange(rest.Where(x => TakenBeforeTheParts(x) && !InPriorityLane(x)).OrderBy(x => x.Timestamp));
+                priority.AddRange(rest.Where(x => VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(x.TransactionType) && !InPriorityLane(x)).OrderBy(x => x.Timestamp));
                 var inPriority = new HashSet<Transaction>(priority, ReferenceEqualityComparer.Instance);
                 // A sender at a time: each sender's first, then each one's second, and so on, and within a turn by rating and
                 // then by date received, so that no sender's second (one of a pair the block cannot take together, a backlog of
@@ -361,7 +395,8 @@ namespace VerifiedXCore.Utilities
                 Assign(Lane.Priority, priority);
                 Assign(Lane.Payments, payments);
                 var restLane = others.Where(x => x.TransactionType != TransactionType.TX).ToList();
-                for (var i = 0; i < restLane.Count; i++) _arrival[restLane[i]] = i;
+                foreach (var tx in restLane.Where(x => LedgerIntegrityRules.ContractCallTypes.Contains(x.TransactionType)))
+                    foreach (var uid in GroupsOf(tx, next)) _namedByCalls.Add(uid);
                 Assign(Lane.Rest, TakeInTurns(restLane, next, seed));
             }
 
@@ -382,10 +417,8 @@ namespace VerifiedXCore.Utilities
 
             /// <summary>The lane a transaction is a candidate of; one the cut was not made with, by its type.</summary>
             public Lane LaneOf(Transaction tx) => _lanes.TryGetValue(tx, out var lane) ? lane
-                : tx.TransactionType == TransactionType.TX ? Lane.Payments : InPriorityLane(tx) || TakenBeforeTheParts(tx) ? Lane.Priority : Lane.Rest;
-
-            /// <summary>A rest-lane candidate's place in the pool's order before the lane's turns.</summary>
-            public int PlaceInThePool(Transaction tx) => _arrival.TryGetValue(tx, out var i) ? i : int.MaxValue;
+                : tx.TransactionType == TransactionType.TX ? Lane.Payments
+                : InPriorityLane(tx) || VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType) ? Lane.Priority : Lane.Rest;
 
             /// <summary>Whether a candidate may still be offered: not offered yet, and not withheld beside its reserve's Recover().</summary>
             public bool IsOpen(Transaction tx) => !_offered.Contains(tx) && !_withheld.Contains(tx);

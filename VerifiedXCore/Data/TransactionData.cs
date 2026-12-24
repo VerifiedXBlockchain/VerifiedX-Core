@@ -977,11 +977,13 @@ namespace VerifiedXCore.Data
             var leftOut = new Dictionary<string, int>(StringComparer.Ordinal);
             var createdBy = new Dictionary<string, string>(StringComparer.Ordinal);       // approved creation's hash -> contract
             var created = new HashSet<string>(StringComparer.OrdinalIgnoreCase);          // LiteDB lookups ignore case
+            var readAsCreated = new HashSet<string>(StringComparer.OrdinalIgnoreCase);    // by approved rows of types that create nothing
             void CountLeftOut(string sender) => leftOut[sender] = leftOut.GetValueOrDefault(sender) + 1;
             string? SenderOf(Transaction t) => VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(t.TransactionType) ? null : PrivateTransactionTypes.CutSender(t);
             bool Approved(Transaction t) => approvedMemPoolList.Any(a => ReferenceEquals(a, t));
             void Recount() => budget.Holds(approvedMemPoolList, cut.LaneOf, cut.SizeOf);
 
+            string lastDeadReason = "";
             ProposalPrecheck.Verdict Precheck(Transaction tx)
             {
                 PrecheckingForTests?.Invoke(tx);
@@ -991,7 +993,7 @@ namespace VerifiedXCore.Data
                 var dead = precheck.DeadReason(tx);
                 if (dead != null)
                 {
-                    LogUtility.Log($"[ProcessTxPool] Removing {tx.Hash}: {dead}", "TransactionData.ProcessTxPool()");
+                    lastDeadReason = dead; // logged as it is removed (RemoveDead)
                     return ProposalPrecheck.Verdict.Dead;
                 }
                 if (SameBlockDebitGuard.TouchesEntryARecoverLeaves(tx, leaving, proposedHeight))
@@ -1002,9 +1004,16 @@ namespace VerifiedXCore.Data
                     return ProposalPrecheck.Verdict.Waits; // the block's contract read allowance is spent for it
                 }
                 // (Not one that replaces an approved transaction at its sender and nonce: the replacement is judged in full.)
-                if (LedgerIntegrityRules.CreatedContractUid(tx, proposedHeight) is { } uid && created.Contains(uid)
-                    && !approvedMemPoolList.Any(a => a.FromAddress == tx.FromAddress && a.Nonce == tx.Nonce))
-                    return ProposalPrecheck.Verdict.Waits; // the block creates that contract already
+                if (LedgerIntegrityRules.CreatedContractUid(tx, proposedHeight) is { } uid)
+                {
+                    if (created.Contains(uid) && !approvedMemPoolList.Any(a => a.FromAddress == tx.FromAddress && a.Nonce == tx.Nonce))
+                        return ProposalPrecheck.Verdict.Waits; // the block creates that contract already
+                    // Below Globals.TypeDefinedFieldsHeight a block counts the Data of any type as a creation. One of a type that
+                    // creates nothing (a payment) waits while a contract call in the pool names that contract (it would take the
+                    // creation's place, and the two cannot share a block), and while another such one of it is taken.
+                    if (!LedgerIntegrityRules.ContractFunctionTypes.Contains(tx.TransactionType) && (cut.IsNamedByAContractCall(uid) || readAsCreated.Contains(uid)))
+                        return ProposalPrecheck.Verdict.Waits;
+                }
                 if (PrivateTransactionTypes.IsPrivateTransaction(tx.TransactionType)
                     && (approvedMemPoolList.Count(a => PrivateTransactionTypes.IsPrivateTransaction(a.TransactionType)) >= Globals.MaxPrivateTxPerBlock
                         || privateFailed >= 2 * Globals.MaxPrivateTxPerBlock))
@@ -1040,7 +1049,7 @@ namespace VerifiedXCore.Data
                     if (SenderOf(tx) is { } droppedSender) CountLeftOut(droppedSender);
                     approvedMemPoolList.Remove(tx);
                     VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.Release(tx, poolBridgeState);
-                    if (createdBy.Remove(tx.Hash, out var uid)) created.Remove(uid);
+                    if (createdBy.Remove(tx.Hash, out var uid)) { created.Remove(uid); readAsCreated.Remove(uid); }
                     if (nameClaims.Remove(tx.Hash, out var claim))
                     {
                         if (claim.Name != null) adnrNameList.Remove(claim.Name);
@@ -1060,6 +1069,33 @@ namespace VerifiedXCore.Data
                 return dropped.Count > 0 || again.Count > 0;
             }
 
+            // Candidates the precheck finds dead, by lane: removed from the pool once the lanes are done, while their lane has time
+            // for it in the half of its time that is not for full checks (LaneBudget.MayRemove). Those it does not reach stay for
+            // a later proposal or the pool's upkeep: removing them never takes a full check's time.
+            var deadRows = MempoolSizeUtility.Lanes.Select(_ => new List<(Transaction Tx, string Reason)>()).ToArray();
+            void RemoveDead()
+            {
+                foreach (var lane in MempoolSizeUtility.Lanes)
+                    foreach (var (tx, reason) in deadRows[(int)lane])
+                    {
+                        if (!budget.MayRemove(lane))
+                            break;
+                        var started = ProposalMilliseconds();
+                        try
+                        {
+                            LogUtility.Log($"[ProcessTxPool] Removing {tx.Hash}: {reason}", "TransactionData.ProcessTxPool()");
+                            if (collection.DeleteManySafe(x => x.Hash == tx.Hash) > 0)
+                                MempoolEvictionUtility.NoteRemoved(tx); // off admission's byte total
+                            ReleasePrivateMempoolNullifiersForTx(tx.Hash); // its nullifier claims go with it
+                        }
+                        catch (Exception ex)
+                        {
+                            ErrorLogUtility.LogError($"Removing {tx.Hash} failed: {ex.Message}", "TransactionData.ProcessTxPool()");
+                        }
+                        budget.TookWithoutACheck(lane, ProposalMilliseconds() - started);
+                    }
+            }
+
             // From Globals.ContractBlockReadBudgetHeight the rest lane's candidates that may read contract code (the block's read
             // allowance, PoolContractReads) come after its others, the best paid first (BestPaidReadsFirst): whether one may read
             // is read when its turn comes, in the lane's time.
@@ -1071,7 +1107,7 @@ namespace VerifiedXCore.Data
                 foreach (var tx in cut.Order(lane))
                     yield return (tx, false);
                 if (lane == MempoolSizeUtility.Lane.Rest && readBudget)
-                    foreach (var tx in BestPaidReadsFirst(readers.Where(cut.IsOpen).OrderBy(cut.PlaceInThePool).ToList(), proposedHeight))
+                    foreach (var tx in BestPaidReadsFirst(readers.Where(cut.IsOpen).ToList(), proposedHeight)) // equal prices keep the lane's turns
                         yield return (tx, true);
             }
 
@@ -1107,7 +1143,7 @@ namespace VerifiedXCore.Data
                         {
                             var reading = ProposalMilliseconds();
                             mayRead[tx] = reads = LedgerIntegrityRules.MayReadContractCode(tx, proposedHeight);
-                            budget.Took(lane, ProposalMilliseconds() - reading);
+                            budget.TookWithoutACheck(lane, ProposalMilliseconds() - reading);
                             if (reads) readers.Add(tx);
                         }
                         if (reads)
@@ -1127,9 +1163,7 @@ namespace VerifiedXCore.Data
                     switch (verdict)
                     {
                         case ProposalPrecheck.Verdict.Dead:
-                            if (collection.DeleteManySafe(x => x.Hash == tx.Hash) > 0)
-                                MempoolEvictionUtility.NoteRemoved(tx); // off admission's byte total
-                            ReleasePrivateMempoolNullifiersForTx(tx.Hash); // its nullifier claims go with it
+                            deadRows[(int)lane].Add((tx, lastDeadReason)); // removed when the lanes are done (RemoveDead)
                             if (SameBlockDebitGuard.IsReserveRecover(tx) && tx.FromAddress != null)
                                 cut.Release(tx.FromAddress); // its reserve's other transactions are candidates again
                             break;
@@ -1140,16 +1174,18 @@ namespace VerifiedXCore.Data
                     }
                     if (verdict != ProposalPrecheck.Verdict.Check)
                     {
-                        budget.Took(lane, ProposalMilliseconds() - started);
+                        budget.TookWithoutACheck(lane, ProposalMilliseconds() - started);
                         continue;
                     }
                     budget.Checked(lane);
                     yield return tx;
                     if (Approved(tx))
                     {
+                        // Only a type that creates a contract counts as its creation here, once approved; one of another type that a
+                        // block reads as a creation (below Globals.TypeDefinedFieldsHeight) holds only others of its kind back.
                         if (LedgerIntegrityRules.CreatedContractUid(tx, proposedHeight) is { } uid)
                         {
-                            created.Add(uid);
+                            (LedgerIntegrityRules.ContractFunctionTypes.Contains(tx.TransactionType) ? created : readAsCreated).Add(uid);
                             createdBy[tx.Hash] = uid;
                         }
                         if (SameBlockDebitGuard.IsReserveRecover(tx))
@@ -1917,6 +1953,7 @@ namespace VerifiedXCore.Data
             // transactions in the block, which block validation refuses whatever their order.
             var chosen = Closed();
             contractReads.Settle(chosen);
+            RemoveDead();
             return chosen;
         }
 

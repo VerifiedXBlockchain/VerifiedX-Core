@@ -794,5 +794,69 @@ namespace VerifiedXCore.Tests
             }
             finally { RestoreLanes(); }
         }
+
+        /// <summary>
+        /// Below Globals.TypeDefinedFieldsHeight a block counts a payment whose Data reads as Mint() of a contract as a creation
+        /// of it. Such a payment, offered beside the contract's real mint, does not take the mint's place: the mint is proposed.
+        /// </summary>
+        [Fact]
+        public async Task APaymentWhoseDataReadsAsAMint_DoesNotKeepTheRealMintOut()
+        {
+            try
+            {
+                ClockStandsStill();
+                Globals.TypeDefinedFieldsHeight = long.MaxValue;
+                await Start();
+                var owner = Funded();
+                var uid = Guid.NewGuid().ToString("N") + ":" + Now;
+                var mint = Sign(new Transaction
+                {
+                    FromAddress = owner.Address, ToAddress = owner.Address, Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.NFT_MINT,
+                    Data = JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = uid, Data = VbtcTestContracts.BuildContractData(uid, owner.Address, null, name: "Plain"), MD5List = "" } }),
+                }, owner, Now - 60);
+                Assert.True(await PeerTakes(mint));
+                var payer = Funded();
+                var payment = Sign(new Transaction
+                {
+                    FromAddress = payer.Address, ToAddress = AKey().Address, Amount = (1M).ToNormalizeDecimal(), Nonce = 0, TransactionType = TransactionType.TX,
+                    Data = JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = uid } }),
+                }, payer);
+                Assert.True(await PeerTakes(payment));
+
+                var block = await CraftAndRelay();
+
+                Assert.Contains(block.Transactions, t => t.Hash == mint.Hash);
+            }
+            finally { RestoreLanes(); }
+        }
+
+        /// <summary>
+        /// 29 other reserves' Recover()s (five of them near the 30 KB cap) wait beside an owner's, and the other two lanes are
+        /// full to the corners: the priority lane's quarter of the block holds them all, the owner's among them.
+        /// </summary>
+        [Fact]
+        public async Task ManyRecoversBesideFullLanes_AllFitThePriorityLane()
+        {
+            try
+            {
+                ClockStandsStill();
+                await Start();
+                var token = TokenUid(1);
+                Token(token);
+                var now = Now;
+                var sizes = new[] { 29_800, 29_800, 29_800, 29_800, 9_000 }.Concat(Enumerable.Repeat(0, 24)).ToArray();
+                for (var i = 0; i < sizes.Length; i++) Assert.True(await PeerTakes(Recover(AReserve(), 0, timestamp: now - 3000 + i, size: sizes[i])));
+                foreach (var size in Enumerable.Repeat(29_000, 13).Concat(Enumerable.Repeat(0, 40))) Assert.True(await PeerTakes(Transfer(Holder(token), token, AKey().Address, now - 2000, size)));
+                foreach (var size in Enumerable.Repeat(29_000, 18).Concat(Enumerable.Repeat(0, 60))) Assert.True(await PeerTakes(Pay(Funded(), 0, now - 1000, size)));
+                var owners = Recover(AReserve());
+                Assert.True(await PeerTakes(owners));
+
+                var block = await CraftAndRelay();
+
+                Assert.Contains(block.Transactions, t => t.Hash == owners.Hash);
+                Assert.Equal(sizes.Length + 1, block.Transactions.Count(t => t.TransactionType == TransactionType.RESERVE));
+            }
+            finally { RestoreLanes(); }
+        }
     }
 }

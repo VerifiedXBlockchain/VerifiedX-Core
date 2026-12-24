@@ -35,6 +35,63 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <param name="admission">True when the transaction is being judged for the mempool or for a block proposal,
         /// false in block validation. Only admission reads the mempool.</param>
 
+        /// <summary>
+        /// The most characters of Data a mempool and a proposal take for each attestation kind; null for a Bitcoin report, a
+        /// rewind and a stalled report, which are up to BtcAttestRules.MaxReportTxBytes and take their room from the whole
+        /// block (MempoolSizeUtility.TakenBeforeTheParts). Every other kind is taken within the priority lane's part:
+        /// <list type="bullet">
+        /// <item>a vault re-key: a key ceremony's proof of up to FrostDkgAttestation.MaxParticipants (512, about 221 KB), so
+        /// Globals.MaxVbtcVaultTxSizeBytes (256 KB);</item>
+        /// <item>a payment booking: the withdrawal request's text (a 30 KB transaction at most) and the validators'
+        /// attestations, 64 KB;</item>
+        /// <item>a burn attestation: the claim and one signature of each seat, about 220 characters each, for up to 512
+        /// seats, 128 KB;</item>
+        /// <item>finality votes: Globals.FinalityTxMaxChars (32 KB), which the votes' reader holds them to already;</item>
+        /// <item>an exit control: 1,024 characters, which its reader holds it to already.</item>
+        /// </list>
+        /// Node-local: a block is judged as before.
+        /// </summary>
+        public static int? MostDataChars(TransactionType type) => type switch
+        {
+            TransactionType.VBTC_V2_BTC_REPORT or TransactionType.VBTC_V2_BTC_REORG or TransactionType.VBTC_V2_BTC_STALLED_REPORT => null,
+            TransactionType.VBTC_V2_VAULT_REKEY => Globals.MaxVbtcVaultTxSizeBytes,
+            TransactionType.VBTC_V2_PAYMENT_BOOKED => 64 * 1024,
+            TransactionType.VBTC_V2_BURN_ATTESTATION => 128 * 1024,
+            TransactionType.FINALITY_VOTES => Globals.FinalityTxMaxChars,
+            TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL => 1_024,
+            _ => null,
+        };
+
+        /// <summary>
+        /// Why a mempool or a proposal does not take an attestation transaction in the form it has, or null: its Data is over its
+        /// kind's size (<see cref="MostDataChars"/>), or it is not the canonical text of what it reads to. Reports, rewinds,
+        /// re-keys and payment bookings are read only in their canonical form anyway; a burn attestation, finality votes and an
+        /// exit control are read with fields or spaces their canonical text does not have, which a copy padded by anyone keeps
+        /// valid in a block. Node-local: a block is judged as before.
+        /// </summary>
+        public static string? FormRefusal(Transaction tx, long height)
+        {
+            if (tx?.Data == null || !BtcAttestTx.IsAttestationType(tx.TransactionType)) return null;
+            if (MostDataChars(tx.TransactionType) is int most && tx.Data.Length > most)
+                return $"A {tx.TransactionType} transaction carries at most {most} characters of data.";
+            var canonical = tx.TransactionType switch
+            {
+                TransactionType.VBTC_V2_BURN_ATTESTATION => VerifiedXCore.Bitcoin.Services.BurnAttestations.Parse(tx.Data, height) is { } a
+                    ? VerifiedXCore.Bitcoin.Services.BurnAttestations.ToData(a.Claim, a.Epoch, a.Signatures) : null,
+                TransactionType.FINALITY_VOTES => VerifiedXCore.Services.Finality.Parse(tx.Data, height) is { } votes
+                    ? Newtonsoft.Json.JsonConvert.SerializeObject(new
+                    {
+                        Votes = votes.OrderBy(v => v.Vote.TargetEpoch).ThenBy(v => v.Vote.Voter, StringComparer.Ordinal).Select(v => new { v.Vote.Text, v.Signature }).ToList(),
+                    }) : null,
+                TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL => BtcWithdrawals.ParseExitControl(tx.Data, height) is { } control
+                    ? BtcWithdrawals.ExitControlData(control) : null,
+                _ => null,
+            };
+            // One that does not read at all is refused by its kind's own rules.
+            return canonical != null && !string.Equals(canonical, tx.Data, StringComparison.Ordinal)
+                ? $"A {tx.TransactionType} transaction is taken only in its canonical form." : null;
+        }
+
         /// <summary>The envelope every attestation transaction has: no sender, no value, no fee, the sentinel signature. Null when it has it.</summary>
         internal static string? EnvelopeError(Transaction tx)
         {
@@ -66,6 +123,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return (false, $"This transaction is too large. Max size allowed is {BtcAttestRules.MaxReportTxBytes / 1024} kb.");
             if (!string.Equals(tx.Hash, tx.GetHash(), StringComparison.Ordinal))
                 return (false, "This transaction's hash is not the hash of its content.");
+            // Into a mempool or a proposal only in its kind's canonical form and size; a block is judged as before.
+            if (admission && FormRefusal(tx, height) is { } form)
+                return (false, form);
 
             var blockTime = admission ? null : LedgerIntegrityRules.BlockTime(height, blockTimestamp);
             if (blockTime != null)

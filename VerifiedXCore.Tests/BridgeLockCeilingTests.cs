@@ -203,8 +203,9 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A lock the producer took and its closing passes then leave out gives back its room under the ceiling: the holder's
-        /// vBTC transfer leaves too little for its lock beside it, so the lock is left out; another sender's lock, held back for
-        /// that room, is then proposed. Driven through ProcessTxPool.
+        /// vBTC transfer leaves too little for its lock beside it, so the lock is left out; another sender's lock, held for that
+        /// room when its turn came, is offered again and proposed. Driven through ProcessTxPool; the turns are arranged so that
+        /// the holder's lock comes first.
         /// </summary>
         [Theory]
         [InlineData(false)]
@@ -244,23 +245,31 @@ namespace VerifiedXCore.Tests
                 holderTransfer.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(holderTransfer.Hash, _key, _pub);
                 holderTransfer.TransactionRating = TransactionRating.A;
                 var holderLock = LockFrom(_key, _pub, _holder, 50_000_000, nonce: 1, timestamp: now - 20); // 1.5 + 0.5: the ceiling
-                // The other sender's lock is its second transaction, as the holder's is: the pool is taken a sender at a time.
-                var otherPayment = new Transaction
+                // The other sender's lock is its second transaction of the contract, as the holder's is: the rest lane takes a
+                // contract's rows a sender at a time, starting at the sender the previous block's hash chooses; the other's first
+                // is dated so that the holder's turn comes first.
+                var holderFirst = VerifiedXCore.Utilities.MempoolSizeUtility.StartOf(Globals.LastBlock?.Hash, Contract, 2) == 0;
+                var otherTransfer = new Transaction
                 {
-                    Timestamp = now - 35, FromAddress = other.Address, ToAddress = _holder, Amount = 0.1M, Fee = 0.00001M, Nonce = 0, TransactionType = TransactionType.TX,
+                    Timestamp = holderFirst ? now - 25 : now - 35, FromAddress = other.Address, ToAddress = _holder, Amount = 0.0M, Fee = 0.00001M, Nonce = 0,
+                    TransactionType = TransactionType.VBTC_V2_TRANSFER,
+                    Data = JsonConvert.SerializeObject(new { Function = "TransferVBTCV2()", ContractUID = Contract, FromAddress = other.Address, ToAddress = _holder, Amount = 0.1M }),
                 };
-                otherPayment.Build();
-                otherPayment.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(otherPayment.Hash, other.Key, other.Pub);
-                otherPayment.TransactionRating = TransactionRating.A;
+                otherTransfer.Build();
+                otherTransfer.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(otherTransfer.Hash, other.Key, other.Pub);
+                otherTransfer.TransactionRating = TransactionRating.A;
                 var otherLock = LockFrom(other.Key, other.Pub, other.Address, 40_000_000, nonce: 1, timestamp: now - 10); // does not fit beside it
-                foreach (var tx in new[] { holderTransfer, otherPayment, holderLock, otherLock })
+                foreach (var tx in new[] { holderTransfer, otherTransfer, holderLock, otherLock })
                     TransactionData.GetPool().InsertSafe(tx);
+                var order = new VerifiedXCore.Utilities.MempoolSizeUtility.BlockCut(TransactionData.GetPool().FindAll().ToList(), Globals.LastBlock?.Hash)
+                    .Order(VerifiedXCore.Utilities.MempoolSizeUtility.Lane.Rest).Select(t => t.Hash).ToList();
+                Assert.True(order.IndexOf(holderLock.Hash) < order.IndexOf(otherLock.Hash), "the holder's lock comes first");
                 if (inARefill)
                 {
                     // Payments that fail their full check (a signature of nobody's), older than the rest, together the block's room
                     // but for the four, and one more, the second of one of their senders.
                     static long Size(Transaction t) => VerifiedXCore.Utilities.MempoolSizeUtility.CandidateBytes(t);
-                    var four = new[] { holderTransfer, otherPayment, holderLock }.Sum(t => Size(TransactionData.GetPool().FindOne(x => x.Hash == t.Hash)));
+                    var four = new[] { holderTransfer, otherTransfer, holderLock }.Sum(t => Size(TransactionData.GetPool().FindOne(x => x.Hash == t.Hash)));
                     var failingSenders = Enumerable.Range(0, 35).Select(_ => NewSender(_ => true).Address).ToList();
                     Transaction Failing(int i, long timestamp, long size, int sender)
                     {
@@ -278,15 +287,20 @@ namespace VerifiedXCore.Tests
                     TransactionData.GetPool().InsertSafe(Failing(99, now - 15, 5_300, 34));
                 }
 
+                var prechecked = new List<string>();
+                TransactionData.PrecheckingForTests = tx => prechecked.Add(tx.Hash);
                 var proposed = await TransactionData.ProcessTxPool();
 
                 var hashes = proposed.Select(x => x.Hash).ToHashSet();
                 Assert.Contains(holderTransfer.Hash, hashes);
                 Assert.DoesNotContain(holderLock.Hash, hashes);
                 Assert.Contains(otherLock.Hash, hashes);
+                Assert.True(prechecked.IndexOf(holderLock.Hash) < prechecked.IndexOf(otherLock.Hash));
+                Assert.Equal(2, prechecked.Count(h => h == otherLock.Hash)); // held for the claim, then offered again
             }
             finally
             {
+                TransactionData.PrecheckingForTests = null;
                 Globals.TypeDefinedFieldsHeight = priorTypeDefined;
             }
         }
@@ -398,8 +412,9 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// With nonces enforced (Globals.TXHeightRule4), a replacement at a sender's nonce gives back the replaced lock's room; a
-        /// lock the proposal held for that room before its full check is taken only with that check. Badly signed, it is refused
-        /// and removed, not proposed.
+        /// lock the proposal held for that room before its full check is not taken without that check (TakeLeftOut): it is
+        /// offered again, checked, and, badly signed, refused and removed, not proposed. The holder's lock, the held lock and
+        /// the replacement (a vBTC transfer at the lock's nonce with a higher fee) come in that order.
         /// </summary>
         [Fact]
         public async Task ALockHeldBeforeItsFullCheck_IsNotTakenUncheckedWhenAReplacementFreesItsRoom()
@@ -417,27 +432,37 @@ namespace VerifiedXCore.Tests
                 contract.SCStateTreiTokenizationTXes!.Add(new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = other, Amount = 5.0M });
                 SmartContractStateTrei.UpdateSmartContract(contract);
 
-                var holderLock = LockFrom(_key, _pub, _holder, 50_000_000, nonce: 0, timestamp: now - 30);   // 1.5 + 0.5: the ceiling
+                var holderFirst = VerifiedXCore.Utilities.MempoolSizeUtility.StartOf(Globals.LastBlock?.Hash, Contract, 2) == 0;
+                var holderLock = LockFrom(_key, _pub, _holder, 50_000_000, nonce: 0, timestamp: holderFirst ? now - 30 : now - 20);   // 1.5 + 0.5: the ceiling
                 var stranger = new PrivateKey("secp256k1");
-                var badlySigned = LockFrom(k, pub, other, 40_000_000, nonce: 0, timestamp: now - 20);        // held for that room
+                var badlySigned = LockFrom(k, pub, other, 40_000_000, nonce: 0, timestamp: holderFirst ? now - 20 : now - 30);        // held for that room
                 badlySigned.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(badlySigned.Hash, stranger,
                     "04" + Convert.ToHexString(stranger.publicKey().toString()).ToLowerInvariant());
                 var replacement = new Transaction
                 {
-                    Timestamp = now - 10, FromAddress = _holder, ToAddress = other, Amount = (0.1M).ToNormalizeDecimal(), Fee = 0.001M, Nonce = 0, TransactionType = TransactionType.TX,
+                    Timestamp = now - 10, FromAddress = _holder, ToAddress = other, Amount = 0.0M, Fee = 0.001M, Nonce = 0, TransactionType = TransactionType.VBTC_V2_TRANSFER,
+                    Data = JsonConvert.SerializeObject(new { Function = "TransferVBTCV2()", ContractUID = Contract, FromAddress = _holder, ToAddress = other, Amount = 0.1M }),
                 };
                 replacement.Build();
                 replacement.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(replacement.Hash, _key, _pub);
                 replacement.TransactionRating = TransactionRating.A;
                 foreach (var tx in new[] { holderLock, badlySigned, replacement }) TransactionData.GetPool().InsertSafe(tx);
+                var order = new VerifiedXCore.Utilities.MempoolSizeUtility.BlockCut(TransactionData.GetPool().FindAll().ToList(), Globals.LastBlock?.Hash)
+                    .Order(VerifiedXCore.Utilities.MempoolSizeUtility.Lane.Rest).Select(t => t.Hash).ToList();
+                Assert.Equal(new[] { holderLock.Hash, badlySigned.Hash, replacement.Hash }, order);
 
+                var prechecked = new List<string>();
+                TransactionData.PrecheckingForTests = tx => prechecked.Add(tx.Hash);
                 var proposed = await TransactionData.ProcessTxPool();
 
                 Assert.Contains(proposed, x => x.Hash == replacement.Hash);
-                Assert.DoesNotContain(proposed, x => x.Hash == badlySigned.Hash);
+                Assert.DoesNotContain(proposed, x => x.Hash == badlySigned.Hash || x.Hash == holderLock.Hash);
+                Assert.Equal(2, prechecked.Count(h => h == badlySigned.Hash)); // held, then offered again and checked
+                Assert.DoesNotContain(TransactionData.GetPool().FindAll(), x => x.Hash == badlySigned.Hash); // refused and removed
             }
             finally
             {
+                TransactionData.PrecheckingForTests = null;
                 Globals.TXHeightRule4 = prior;
             }
         }

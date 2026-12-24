@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.SignalR;
@@ -235,7 +236,7 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// The rest lane takes its candidates a group at a time (the contract or token each calls) and, in a group, a sender at a
         /// time: each group's first comes before any group's second. Where the turns start is read from the previous block's
-        /// hash, so that the same group does not come first in every block. A plain payment's Data names no group.
+        /// hash, so that the same group does not come first in every block. A plain payment's Data names no contract: its group is its sender's.
         /// </summary>
         [Fact]
         public void TheRestLane_TakesGroupsInTurns_StartingWhereThePreviousBlockSays()
@@ -259,7 +260,104 @@ namespace VerifiedXCore.Tests
 
             var payment = OtherSend(0);
             payment.Data = JsonConvert.SerializeObject(new { ContractUID = "aa:1" });
-            Assert.Equal(new[] { "type TX" }, MempoolSizeUtility.GroupsOf(payment, height));
+            Assert.Equal(new[] { $"TX {payment.FromAddress}" }, MempoolSizeUtility.GroupsOf(payment, height));
+        }
+
+        /// <summary>
+        /// A proposal's clock that moves only while dead candidates are removed from the pool and while candidates are checked in
+        /// full, 25 ms each, as on a slow machine: prechecks themselves cost next to nothing.
+        /// </summary>
+        private static IDisposable SlowRemovalsAndChecks()
+        {
+            var (priorClock, priorRemoved, priorRefusal) = (TransactionData.ProposalMilliseconds, MempoolEvictionUtility.NoteRemovedForTests, TransactionData.FullCheckRefusalForTests);
+            long clock = 0;
+            TransactionData.ProposalMilliseconds = () => Interlocked.Read(ref clock);
+            MempoolEvictionUtility.NoteRemovedForTests = () => Interlocked.Add(ref clock, 25);
+            TransactionData.FullCheckRefusalForTests = _ => { Interlocked.Add(ref clock, 25); return null; };
+            return new Restore(() => (TransactionData.ProposalMilliseconds, MempoolEvictionUtility.NoteRemovedForTests, TransactionData.FullCheckRefusalForTests) = (priorClock, priorRemoved, priorRefusal));
+        }
+
+        private sealed class Restore : IDisposable { private readonly Action _undo; public Restore(Action undo) => _undo = undo; public void Dispose() => _undo(); }
+
+        /// <summary>
+        /// Payments past their hour, more than a lane's time can remove, sort before the payments that can be taken. Removing
+        /// the dead takes at most half of the lane's time, after its candidates had their turns, so the live payments are
+        /// checked and proposed; the dead ones the time does not reach stay for a later proposal.
+        /// </summary>
+        [Fact]
+        public async Task DeadPaymentsAhead_DoNotTakeTheTimeOfTheLivePayments()
+        {
+            using var slow = SlowRemovalsAndChecks();
+            var now = TimeUtil.GetTime();
+            var dead = Enumerable.Range(0, 300).Select(i => Paying(Funded(), now - Globals.MaxTxAgeSeconds - 400 + i)).ToList();
+            foreach (var tx in dead) Pooled(tx);
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            var payments = Enumerable.Range(0, 5).Select(i => OtherSend(i)).ToList();
+            foreach (var p in payments) Assert.True(await PeerTakes(p));
+
+            var chosen = await TransactionData.ProcessTxPool();
+
+            Assert.Equal(payments.Select(p => p.Hash).OrderBy(h => h, StringComparer.Ordinal), chosen.Select(x => x.Hash).OrderBy(h => h, StringComparer.Ordinal));
+            Assert.InRange(dead.Count(InPool), 1, dead.Count - 1); // some removed, the rest wait
+        }
+
+        /// <summary>
+        /// Recover()s past their time, more than the priority lane's time can remove, sort before the owner's live one: it is
+        /// still checked and proposed.
+        /// </summary>
+        [Fact]
+        public async Task ExpiredRecoversAhead_DoNotTakeTheTimeOfALiveOne()
+        {
+            using var slow = SlowRemovalsAndChecks();
+            var now = TimeUtil.GetTime();
+            var expired = Enumerable.Range(0, 300).Select(i => Recover(NewReserve(), 0, signedAt: now - 700, timestamp: now - 3000 + i)).ToList();
+            foreach (var tx in expired) Pooled(tx);
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            var owners = Recover(_owner, 0);
+            Assert.True(await PeerTakes(owners));
+
+            var chosen = await TransactionData.ProcessTxPool();
+
+            Assert.Equal(new[] { owners.Hash }, chosen.Select(x => x.Hash));
+            Assert.InRange(expired.Count(InPool), 1, expired.Count - 1);
+        }
+
+        /// <summary>
+        /// A candidate of the rest lane that names no contract takes its turns with its sender's: a reserve's CallBack() with that
+        /// reserve's, a name with its owner's, not with every row of its type.
+        /// </summary>
+        [Fact]
+        public void ACandidateThatNamesNoContract_TakesItsTurnsWithItsSender()
+        {
+            var height = Globals.LastBlock.Height + 1;
+            Transaction Row(string from, TransactionType type, object data) => new() { FromAddress = from, TransactionType = type, Hash = Guid.NewGuid().ToString("N"), Data = JsonConvert.SerializeObject(data) };
+            var callBackA = Row("xRBXa", TransactionType.RESERVE, new { Function = "CallBack()", Hash = "h1" });
+            var callBackB = Row("xRBXb", TransactionType.RESERVE, new { Function = "CallBack()", Hash = "h2" });
+            var nameA = Row("xOwnerA", TransactionType.ADNR, new { Function = "AdnrCreate()", Name = "alice" });
+            var nameB = Row("xOwnerB", TransactionType.ADNR, new { Function = "AdnrCreate()", Name = "bob" });
+
+            Assert.NotEqual(MempoolSizeUtility.GroupsOf(callBackA, height), MempoolSizeUtility.GroupsOf(callBackB, height));
+            Assert.NotEqual(MempoolSizeUtility.GroupsOf(nameA, height), MempoolSizeUtility.GroupsOf(nameB, height));
+            Assert.Equal(MempoolSizeUtility.GroupsOf(callBackA, height), MempoolSizeUtility.GroupsOf(Row("xRBXa", TransactionType.RESERVE, new { Function = "CallBack()", Hash = "h3" }), height));
+        }
+
+        /// <summary>
+        /// The priority lane takes the Recover()s waiting a reserve at a time, starting at a reserve the previous block's hash
+        /// chooses: which comes first changes from block to block.
+        /// </summary>
+        [Fact]
+        public void TheRecoversWaiting_StartAtADifferentReserveEachBlock()
+        {
+            var now = TimeUtil.GetTime();
+            var recovers = Enumerable.Range(0, 10).Select(i => { var tx = Recover(NewReserve(), 0, timestamp: now - 100 + i); tx.TransactionRating = TransactionRating.A; return tx; }).ToList();
+            var firsts = new HashSet<string>();
+            for (var seed = 0; seed < 20; seed++)
+            {
+                var lane = new MempoolSizeUtility.BlockCut(recovers, $"hash{seed}").Order(MempoolSizeUtility.Lane.Priority);
+                Assert.Equal(recovers.Count, lane.Count);
+                firsts.Add(lane[0].Hash);
+            }
+            Assert.True(firsts.Count > 1);
         }
 
         /// <summary>

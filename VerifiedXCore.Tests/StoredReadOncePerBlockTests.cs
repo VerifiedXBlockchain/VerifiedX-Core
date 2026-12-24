@@ -95,9 +95,10 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// The producer's pass over its pool counts the same way. Once a transaction that does not fit has used the block's
-        /// allowance up, one that reads only bodies the block has counted already is still taken from the height: a heavy one
-        /// queued ahead no longer holds every later transaction naming a counted vault out. Below it the later one waits.
+        /// The producer's pass over its pool counts the same way. The allowance holds two vaults' reads, not three: the lock
+        /// whose read does not fit waits, and one that reads only bodies the block has counted already is still taken from the
+        /// height. Below it that lock counts its read again. The vaults take their turns from the previous block's hash, so
+        /// what is taken is worked out from the order the lane takes them in.
         /// </summary>
         [Theory]
         [InlineData(true)]
@@ -111,16 +112,32 @@ namespace VerifiedXCore.Tests
             long Read(string vault) => LedgerIntegrityRules.StoredReadUnitsAsJudged(LockBy(Casters[4], "probe", vault), Tip + 1);
             var (a, b, c) = (Read(LockVault), Read(second), Read(third));
             Assert.True(a > 0 && b > 0 && c > 0);
-            Globals.MaxBlockContractReadWork = (a + b + c / 2) * 10 / 9 + 10;   // the producer's nine tenths hold the first two vaults' reads, not the third's
+            Globals.MaxBlockContractReadWork = (a + b + c / 2) * 10 / 9 + 10;   // the producer's nine tenths hold two vaults' reads, not three
             Globals.StoredReadOncePerBlockHeight = rule ? Tip + 1 : long.MaxValue;
             var laterOfFirst = LockBy(Casters[3], "pool-d");
-            foreach (var tx in new[] { LockBy(Casters[0], "pool-a"), LockBy(Casters[1], "pool-b", second), LockBy(Casters[2], "pool-c", third), laterOfFirst })
+            var (first, ofSecond) = (LockBy(Casters[0], "pool-a"), LockBy(Casters[1], "pool-b", second));
+            foreach (var tx in new[] { first, ofSecond, LockBy(Casters[2], "pool-c", third), laterOfFirst })
                 Assert.True(await TransactionData.AddToPool(tx), "the pool refused a lock");
 
+            // In the lane's order: a lock whose vault the block counted already reads nothing more (from the height); any other
+            // is taken while its vault's read fits what is left.
+            var units = new Dictionary<string, long> { [LockVault] = a, [second] = b, [third] = c };
+            string VaultOf(VfxTx t) => units.Keys.Single(v => t.Data!.Contains($"\"{v}\""));
+            var expected = new List<string>();
+            var (used, counted) = (0L, new HashSet<string>());
+            foreach (var t in new VerifiedXCore.Utilities.MempoolSizeUtility.BlockCut(TransactionData.GetPool().FindAll().ToList(), Globals.LastBlock?.Hash)
+                .Order(VerifiedXCore.Utilities.MempoolSizeUtility.Lane.Rest).Where(t => t.TransactionType == TransactionType.VBTC_V2_BRIDGE_LOCK))
+            {
+                var read = rule && counted.Contains(VaultOf(t)) ? 0 : units[VaultOf(t)];
+                if (used + read > Globals.MaxBlockContractReadWork / 10 * 9) continue;
+                used += read;
+                counted.Add(VaultOf(t));
+                expected.Add(t.Hash);
+            }
+
             var approved = (await TransactionData.ProcessTxPool()).Where(t => t.TransactionType == TransactionType.VBTC_V2_BRIDGE_LOCK).ToList();
-            Assert.DoesNotContain(approved, t => t.Data!.Contains(third));                   // it did not fit: the allowance is used
-            Assert.Equal(rule, approved.Any(t => t.Hash == laterOfFirst.Hash));              // a lock of the vault already counted
-            Assert.Equal(rule ? 3 : 2, approved.Count);
+            Assert.Equal(expected.OrderBy(h => h, StringComparer.Ordinal), approved.Select(t => t.Hash).OrderBy(h => h, StringComparer.Ordinal));
+            Assert.Equal(rule ? 3 : 2, approved.Count);                                      // from the height the counted vault's second lock fits too
         }
 
         /// <summary>
