@@ -1547,7 +1547,9 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Whether a decompiled contract is a vault as every node will read it at every time: it carries the
-        /// TokenizationV2 feature and no other, and its code is timeless.
+        /// TokenizationV2 feature and no other. Its code is timeless too, which the caller has asked of its text before it
+        /// ran the code (<see cref="ContractCodeIsTimeless(string?, out Exception?)"/>): asked again here, a fault of this node
+        /// in between would be a "no" the caller keeps.
         ///
         /// "Is this contract a vault" was answered by running the contract's code and looking for the feature. Contract
         /// code can read the clock (dateProc), and the decompiler hands an evolving contract the node's tip height, so
@@ -1556,11 +1558,10 @@ namespace VerifiedXCore.Services
         /// checked), or an S3C vault that stops saying it is one and so may use the bridge (second path audit,
         /// 14 October 2026). With one feature and no outside input the code has nothing to depend on.
         /// </summary>
-        public static bool VaultCodeIsPlain(SmartContractMain? decompiled, string? body) =>
+        public static bool VaultCodeIsPlain(SmartContractMain? decompiled) =>
             decompiled?.Features != null
             && decompiled.Features.Count(f => f != null) == 1
-            && decompiled.Features.Any(f => f != null && f.FeatureName == FeatureName.TokenizationV2)
-            && ContractCodeIsTimeless(body);
+            && decompiled.Features.Any(f => f != null && f.FeatureName == FeatureName.TokenizationV2);
 
         /// <summary>The deposit script a vault creation would register, as hex; null when the transaction creates no vault.</summary>
         public static string? CreatedVaultDepositScript(Transaction tx, long height)

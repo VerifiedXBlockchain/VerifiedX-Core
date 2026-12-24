@@ -791,6 +791,7 @@ namespace VerifiedXCore.Tests
         [InlineData("text")]
         [InlineData("run")]
         [InlineData("text, read by another rule")]
+        [InlineData("text, once the code has run")]
         public async Task AFaultOfThisNodeWhileItReadsAVaultsCode_DoesNotFreezeTheVault(string where)
         {
             await Start();
@@ -807,10 +808,14 @@ namespace VerifiedXCore.Tests
                     Task<(bool, string)> Judged() => inBlock
                         ? TransactionValidatorService.VerifyTX(TransferFrom(holder, to, vault), blockVerify: true, blockHeight: height, blockTimestamp: TimeUtil.GetTime())
                         : TransactionValidatorService.VerifyTX(TransferFrom(holder, to, vault));
-                    if (where == "run") SmartContractMain.DecompileForTests = Fails; else LedgerIntegrityRules.ParseFactsForTests = Fails;
+                    void FailsFromNow(string body) { if (body == code && faults++ == 0) { LedgerIntegrityRules.ForgetStoredFeatureReads(); LedgerIntegrityRules.ParseFactsForTests = Fails; } }
+                    if (where == "run") SmartContractMain.DecompileForTests = Fails;
+                    else if (where.EndsWith("run")) SmartContractMain.DecompileForTests = FailsFromNow;
+                    else LedgerIntegrityRules.ParseFactsForTests = Fails;
                     try
                     {
                         if (where.EndsWith("rule")) Assert.False(LedgerIntegrityRules.ContractCodeIsTimeless(code));
+                        else if (where.EndsWith("has run")) await Xunit.Record.ExceptionAsync(Judged);                          // judged or not, no wrong answer is kept
                         else await Assert.ThrowsAnyAsync<Exception>(Judged);
                     }
                     finally { SmartContractMain.DecompileForTests = null; LedgerIntegrityRules.ParseFactsForTests = null; }

@@ -493,7 +493,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 scMain = SmartContractMain.GenerateSmartContractInMemory(scState.ContractData, out units);
                 isV2 = scMain?.Features?.Any(f => f != null && f.FeatureName == FeatureName.TokenizationV2) == true;
                 if (isV2 && plain)
-                    isV2 = VerifiedXCore.Services.LedgerIntegrityRules.VaultCodeIsPlain(scMain, scState.ContractData);
+                    isV2 = VerifiedXCore.Services.LedgerIntegrityRules.VaultCodeIsPlain(scMain);
             }
             catch (VerifiedXCore.Trillium.ContractReadLimitException) when (forItself)
             {
