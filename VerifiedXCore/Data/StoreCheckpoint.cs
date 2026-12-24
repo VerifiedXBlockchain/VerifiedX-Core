@@ -75,6 +75,9 @@ namespace VerifiedXCore.Data
             private readonly Func<Task?> _task;
             private readonly Func<int> _length;
 
+            private readonly object _log;
+            private readonly System.Reflection.FieldInfo _number;
+
             public readonly ReaderWriterLockSlim Lock;
 
             public Inside(LiteDatabase db)
@@ -82,6 +85,9 @@ namespace VerifiedXCore.Data
                 var engine = typeof(LiteDatabase).GetField("_engine", Any)!.GetValue(db)!;
                 var locker = engine.GetType().GetField("_locker", Any)!.GetValue(engine)!;
                 Lock = (ReaderWriterLockSlim)locker.GetType().GetField("_transaction", Any)!.GetValue(locker)!;
+                _log = engine.GetType().GetField("_walIndex", Any)!.GetValue(engine)!;
+                _number = _log.GetType().GetField("_lastTransactionID", Any)!;
+                _ = (int)_number.GetValue(_log)!;
                 var disk = engine.GetType().GetField("_disk", Any)!.GetValue(engine)!;
                 var writer = disk.GetType().GetProperty("Queue", Any)!.GetValue(disk)!;
                 var type = writer.GetType();
@@ -91,6 +97,22 @@ namespace VerifiedXCore.Data
                 _task = () => (Task?)task.GetValue(writer);
                 _length = () => (int)length.GetValue(writer)!;
                 _ = (_task(), _length());                             // not there: found out now, not at the first use
+            }
+
+            /// <summary>
+            /// Runs a checkpoint and lets the transactions' numbers go on after it, where LiteDB begins them at one again. A
+            /// transaction takes its number before it waits for the store's lock, so one that waited for the checkpoint would
+            /// share it with a later one, in the same log. When one of the two is large enough to be written before its end
+            /// (LiteDB does that from 100,000 pages on, all open transactions together) and is then undone, or cut off by the
+            /// end of the process, the next checkpoint takes its pages for the other's, which was committed, and puts them
+            /// into the data file. At most a hundred transactions are open, so no more numbers than that are given out while
+            /// the checkpoint has the lock: the step is wider than that.
+            /// </summary>
+            public void Checkpoint(LiteDatabase db)
+            {
+                var number = (int)_number.GetValue(_log)!;
+                db.Checkpoint();
+                _number.SetValue(_log, (number is < 0 or > 1_000_000_000 ? 0 : number) + 200);
             }
 
             /// <summary>True when every page is written, false while some are not. Throws what ended the writer, if anything did.</summary>
@@ -118,20 +140,25 @@ namespace VerifiedXCore.Data
         /// again: it keeps the setting and reads the log.
         ///
         /// What the last run left in the log is put into the file before anything is read. LiteDB numbers its transactions from
-        /// one again after a checkpoint, while a commit that waited for that checkpoint keeps its old number: a log can hold two
+        /// one again after a checkpoint (see <see cref="Inside.Checkpoint"/>), so the log of a build that lets it can hold two
         /// of one number, and the index LiteDB builds from it then takes the older one's pages for the newest. A checkpoint does
         /// not use that index, it copies the pages in the order they were written.
         /// </summary>
         internal static LiteDatabase Open(string path, BsonMapper? mapper = null)
         {
             var db = new LiteDatabase(new ConnectionString { Filename = path, Connection = ConnectionType.Direct, ReadOnly = false }, mapper);
-            try { db.Checkpoint(); }                                    // nothing to do for an empty log
+            Inside inside;
+            try
+            {
+                inside = new Inside(db);
+                inside.Checkpoint(db);                                  // nothing to do for an empty log
+            }
             catch (Exception ex)
             {
                 try { db.Dispose(); } catch (Exception) { }             // the log stays as it was, for the next try
                 throw new IOException($"The last writes to {path} could not be put into it: {(ex.InnerException ?? ex).Message}", ex);
             }
-            Stores.Add(db, new Known { Path = path, Name = Path.GetFileName(path), Inside = new Inside(db) });
+            Stores.Add(db, new Known { Path = path, Name = Path.GetFileName(path), Inside = inside });
             if (db.CheckpointSize != 0) db.CheckpointSize = 0;
             return db;
         }
@@ -209,7 +236,7 @@ namespace VerifiedXCore.Data
                         before = Read(db);
                         if (before.PagesInUse != 0 && before.LogBytes != 0) return "a page of it is still being written or read";
                         BeforeCheckpointForTests?.Invoke(db);
-                        db.Checkpoint();
+                        inside.Checkpoint(db);
                         store.Stuck = null;
                         return null;
                     }

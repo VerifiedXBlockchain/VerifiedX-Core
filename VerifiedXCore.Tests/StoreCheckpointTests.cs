@@ -698,6 +698,66 @@ namespace VerifiedXCore.Tests
             Assert.Null(StoreCheckpoint.Close("the store", db));
         }
 
+        /// <summary>
+        /// A large write that began while a checkpoint had the store, and is undone: nothing of it may reach the data file. LiteDB
+        /// writes it to the log before its end once all open transactions together hold 100,000 pages; reads that are open
+        /// count a thousand each, which keeps this one small.
+        /// </summary>
+        [Fact]
+        public void ALargeWriteThatIsUndone_LeavesNothingInTheDataFile_WhateverNumberItHas()
+        {
+            const int count = 9_000;
+            var path = Path.Combine(GetPathUtility.GetDatabasePath(), "undone.db");
+            var db = StoreCheckpoint.Open(path);
+            var (rows, others) = (db.GetCollection("rows"), db.GetCollection("others"));
+            BsonDocument Of(int id, int v) => new() { ["_id"] = id, ["V"] = v, ["Pad"] = new string('x', 7000) };   // a page each
+            rows.Insert(Enumerable.Range(1, count).Select(i => Of(i, 1)));
+            Commits(db, 2);                                          // something for the held reads
+            for (var i = 0; i < 20; i++) rows.FindById(1);
+            var last = Get(Get(db, "_engine"), "_walIndex").GetType().GetField("_lastTransactionID", Any)!;
+            int Last() => (int)last.GetValue(Get(Get(db, "_engine"), "_walIndex"))!;
+            var gate = (ReaderWriterLockSlim)Get(Get(Get(db, "_engine"), "_locker"), "_transaction");
+
+            using var begun = new ManualResetEventSlim();
+            using var go = new ManualResetEventSlim();
+            using var written = new ManualResetEventSlim();
+            using var end = new ManualResetEventSlim();
+            var large = new Thread(() =>
+            {
+                db.BeginTrans();
+                begun.Set();
+                go.Wait();
+                for (var i = 1; i <= count; i++) rows.Update(Of(i, 2));
+                written.Set();
+                end.Wait();
+                db.Rollback();
+            }) { IsBackground = true };
+            var number = 0;
+            StoreCheckpoint.BeforeCheckpointForTests = x =>
+            {
+                if (!ReferenceEquals(x, db) || number != 0) return;
+                large.Start();
+                Assert.True(SpinWait.SpinUntil(() => gate.WaitingReadCount == 1, 10_000));
+                number = Last();                                     // it has its number, and waits
+            };
+            Assert.Null(StoreCheckpoint.Try(db));
+            begun.Wait();
+            Assert.True(number > 0);
+            do others.Insert(new BsonDocument { ["_id"] = Last() }); while (Last() < number + 5);
+            var held = Enumerable.Range(0, 95).Select(_ => HoldAReadOf(db)).ToList();
+            go.Set();
+            written.Wait();
+            Assert.Null(StoreCheckpoint.OnDisk(db));
+            Assert.True(LogPages(path) > 1_000);                     // part of it is in the log
+            end.Set();
+            large.Join();
+            held.ForEach(x => x());
+            Assert.Null(StoreCheckpoint.Try(db));
+            Assert.Equal(0, rows.Count(Query.EQ("V", 2)));
+            Assert.Equal(count, rows.Count(Query.EQ("V", 1)));
+            Assert.Null(StoreCheckpoint.Close("the store", db));
+        }
+
         // ── Nothing goes around it ───────────────────────────────────────────────────────────────
 
         [Fact]
