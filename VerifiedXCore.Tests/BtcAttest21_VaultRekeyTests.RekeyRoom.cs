@@ -225,6 +225,113 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// An S3C vault's move is led by its owner, and the turns go round the public validators: at an S3C validator whose re-key places were
+        /// all taken by other owners' moves, a move gave nobody's place up, however long they were kept. Its owner holds its vault's
+        /// turn while its move is open: it takes a place of an owner that holds two, and where each holds one, that of the vault that
+        /// holds the least Bitcoin, if its own holds more. A move that holds its shares here (<paramref name="finishing"/> of them, or all but
+        /// as many) finishes at once and gives none up, not even where its leader does not hold its turn (<paramref name="finishingOutOfTurn"/>): another
+        /// is asked for its place, also where the shares came after it was chosen.
+        /// </summary>
+        [Theory]
+        [InlineData(2, 0L, 0, true, false)]
+        [InlineData(2, 0L, 2, true, false)]
+        [InlineData(2, 200_000L, 2, true, false)]
+        [InlineData(2, 0L, -1, true, false)]
+        [InlineData(2, 0L, int.MaxValue, false, false)]
+        [InlineData(1, 0L, 0, true, false)]
+        [InlineData(1, 200_000L, 0, false, false)]
+        [InlineData(1, 0L, 5, true, false)]
+        [InlineData(1, 0L, int.MaxValue, false, false)]
+        [InlineData(1, 0L, 1, true, true)]
+        public async Task AnS3CVaultsMove_TakesAPlaceInAFullReKeyRoom(int placesEach, long theirSats, int finishing, bool taken, bool finishingOutOfTurn)
+        {
+            var (priorMove, priorSynced, priorValidator) = (Globals.S3CVaultMoveHeight, Globals.IsChainSynced, Globals.ValidatorAddress);
+            try
+            {
+                var vault = await S3CVaultAndANewPool();
+                await Deposit(NBitcoin.Script.FromHex(BtcAttestStore.ScriptRowForVault(vault)!.ScriptHex), 100_000);
+                Globals.S3CVaultMoveHeight = Tip + 1;
+                await Apply(Tip + 1, MoveBy(Minter, vault));
+                var key = BtcAttestStore.ScriptRowForVault(vault)!;
+                Assert.True(key.RekeyDueSinceVfxHeight > 0);
+                Globals.IsChainSynced = true;
+                Globals.ValidatorAddress = _pool[0].Address;
+                FrostSessionStorage.CeremonyValidatorsForTests = () => 162;
+                FrostSessionStorage.ForgetDkgStarts();
+                FrostSessionStorage.DKGSessions.Clear();
+                FrostSessionStorage.ForgetDueKeys();
+
+                // Every re-key place held by other owners' moves to this validator, each of a vault of its own.
+                var now = TimeUtil.GetTime();
+                var places = FrostSessionStorage.DkgPlaces(rekey: true);
+                if (finishing < 0) finishing += places;
+                var fillers = new List<DKGSession>();
+                for (var i = 0; i < places; i++)
+                {
+                    var (owner, theirs) = ($"xFill{i / placesEach}", $"s3c-fill-{i / placesEach}");
+                    if (i % placesEach == 0)
+                    {
+                        BtcAttestStore.SaveScript(new VaultDepositScriptRow
+                        {
+                            ScriptHex = "5120" + theirs, SmartContractUID = theirs, RekeyDueSinceVfxHeight = key.RekeyDueSinceVfxHeight, MoveRequestedAtVfxHeight = key.MoveRequestedAtVfxHeight,
+                            MoveTo = key.MoveTo, MoveRequestedBy = owner,
+                        });
+                        BtcAttestStore.Db.GetCollection<VaultDepositTotalRow>(BtcAttestStore.Totals).Upsert(new VaultDepositTotalRow { SmartContractUID = theirs, UnspentSats = theirSats });
+                    }
+                    var s = new DKGSession
+                    {
+                        SessionId = Guid.NewGuid().ToString(), SmartContractUID = "rk-" + Guid.NewGuid().ToString("N"), RekeyOf = theirs, LeaderAddress = finishingOutOfTurn && i < finishing ? "xNotTheOwner" : owner, LeaderSigned = true,
+                        ParticipantAddresses = key.MoveTo!.ToList(), RequiredThreshold = FrostDkgAttestation.RekeyThresholdPercent, StartTimestamp = now, LastProgressTimestamp = now, Round1SecretPackage = "secret",
+                    };
+                    if (i < finishing) FrostSessionStorage.MarkDkgStage(s, FrostSessionStorage.DkgStage.SharesIn, now);
+                    Assert.True(FrostSessionStorage.DKGSessions.TryAdd(s.SessionId, s));
+                    fillers.Add(s);
+                }
+                FrostSessionStorage.ForgetDueKeys();
+                Assert.Equal(places, FrostSessionStorage.DkgPlaces(rekey: true)); // no more for all these keys due: the memory gives no more at 162
+
+                var client = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>()).CreateClient();
+                var (status, body) = await PostRekeyStart(client, key, vault, Minter, _pool.Select(p => p.Address).ToList(), new List<string>());
+                Assert.True(status == (taken ? HttpStatusCode.OK : HttpStatusCode.TooManyRequests), $"{status}: {body}");
+                Assert.Equal(taken ? 1 : 0, fillers.Count(f => f.IsAborted));
+                Assert.DoesNotContain(fillers.Take(finishing), f => f.IsAborted);
+                Assert.Equal(places, FrostSessionStorage.DKGSessions.Values.Count(s => FrostSessionStorage.DkgIsUnderWay(s, TimeUtil.GetTime()) && !string.IsNullOrEmpty(s.RekeyOf)));
+
+                // The owner whose place was taken does not take it back.
+                var lost = fillers.FirstOrDefault(f => f.IsAborted);
+                if (lost != null) Assert.NotEqual(Minter.Address, FrostSessionStorage.RekeyPlaceToTake(FrostSessionStorage.DKGSessions.Values, TimeUtil.GetTime(), lost.LeaderAddress, lost.RekeyOf)?.LeaderAddress);
+
+                // One whose shares come after it was chosen keeps its place, and the next gives its own.
+                if (finishing != 0 || !taken) return;
+                Assert.True(FrostSessionStorage.DKGSessions.TryRemove(FrostSessionStorage.DKGSessions.Single(s => s.Value.LeaderAddress == Minter.Address)));
+                FrostSessionStorage.DKGSessions.TryRemove(lost!.SessionId, out _);
+                DKGSession Move(string leader, string of) => new()
+                {
+                    SessionId = Guid.NewGuid().ToString(), RekeyOf = of, LeaderAddress = leader, LeaderSigned = true, ParticipantAddresses = key.MoveTo!.ToList(),
+                    StartTimestamp = now, LastProgressTimestamp = now,
+                };
+                var back = Move(lost.LeaderAddress, lost.RekeyOf!);
+                var mine = Move(Minter.Address, vault);
+                Assert.True(FrostSessionStorage.DKGSessions.TryAdd(back.SessionId, back));
+                var chosen = FrostSessionStorage.RekeyPlaceToTake(FrostSessionStorage.DKGSessions.Values, now, Minter.Address, vault)!;
+                Assert.NotNull(chosen);
+                FrostSessionStorage.MarkDkgStage(chosen, FrostSessionStorage.DkgStage.SharesIn, now);
+                Assert.True(FrostSessionStorage.DKGSessions.TryAdd(mine.SessionId, mine));
+                Assert.True(FrostSessionStorage.SettleDkgPlace(chosen, mine, now, out var gaveUp));
+                Assert.True(gaveUp != null && gaveUp != chosen && gaveUp.IsAborted && !chosen.IsAborted && !mine.IsAborted);
+            }
+            finally
+            {
+                (Globals.S3CVaultMoveHeight, Globals.IsChainSynced, Globals.ValidatorAddress) = (priorMove, priorSynced, priorValidator);
+                FrostSessionStorage.CeremonyValidatorsForTests = null;
+                FrostSessionStorage.DKGSessions.Clear();
+                FrostSessionStorage.ForgetDkgStarts();
+                FrostSessionStorage.ForgetDueKeys();
+                VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.InvalidateCache();
+            }
+        }
+
         private V Signer(string address) => Signers.Single(s => s.Address == address);
 
         private static async Task<(HttpStatusCode Status, string Body)> PostRekeyStart(HttpClient client, VaultDepositScriptRow key, string vault, V leader, List<string> participants, List<string> opened)
