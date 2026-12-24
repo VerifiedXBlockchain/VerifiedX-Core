@@ -464,10 +464,12 @@ namespace VerifiedXCore.Tests
 
             var left = dead.Count(InPool);
             Assert.InRange(left, 0, dead.Count - MempoolSizeUtility.MinRemovalsPerBlock);
+            Assert.True(left > 0, "some wait for a later proposal");
+            var waiting = dead.Where(InPool).ToList();
             prechecked.Clear();
             await TransactionData.ProcessTxPool(); // the same tip
-            Assert.DoesNotContain(dead.Where(InPool), d => prechecked.Contains(d.Hash));
-            Assert.True(dead.Count(InPool) < left || left == 0);
+            Assert.DoesNotContain(waiting, d => prechecked.Contains(d.Hash)); // their verdict was kept
+            Assert.True(dead.Count(InPool) < left);
         }
 
         /// <summary>
