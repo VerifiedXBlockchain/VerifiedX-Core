@@ -522,6 +522,11 @@ namespace VerifiedXCore.Bitcoin.Services
                     back.AddRange(next);
                     shortfall = ShortfallOf(participants.Count - sittingOut.Count + back.Count);
                 }
+                // Those chosen first may not be needed beside those chosen last, and each may cost one of the few attempts there are.
+                if (fewAttempts && shortfall == null)
+                    foreach (var sooner in back.GroupBy(sits => (sits.Value.Why, sits.Value.Attempt)).ToList())
+                        if (ShortfallOf(participants.Count - sittingOut.Count + back.Count - sooner.Count()) == null)
+                            back = back.Except(sooner).ToList();
                 if (shortfall != null)
                 {
                     run.Error = run.Excluded.Count == 0 ? shortfall

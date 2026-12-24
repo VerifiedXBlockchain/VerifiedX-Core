@@ -375,6 +375,14 @@ namespace VerifiedXCore.Tests
             Assert.True(run.Result != null, $"{run.Error} after {run.Attempts}");
             Assert.Equal((n - 3, 3, 1), (run.Result!.ParticipantAddresses.Count, run.Attempts, network.Paid));
 
+            // Nor does one left out for the upload budget, which would come first, where those that asked for the fee are enough.
+            var overTheBudget = new Network(n);
+            overTheBudget.Acting[overTheBudget.Names(0, 1)[0]] = new Queue<Does>(new[] { Does.IsOverTheBudget });           // then it fails
+            foreach (var a in overTheBudget.Names(1, overTheBudget.Spare + 1)) overTheBudget.FullFrom[a] = 2;
+            run = await overTheBudget.Create(signed: Delegated(3));
+            Assert.True(run.Result != null, $"{run.Error} after {run.Attempts}");
+            Assert.Equal((n - 1, 3, 1), (run.Result!.ParticipantAddresses.Count, run.Attempts, overTheBudget.Paid));
+
             // Needed after all, they come back, and no second fee is paid for them.
             var needed = new Network(n);
             foreach (var a in needed.Names(0, 3)) needed.Acting[a] = new Queue<Does>(new[] { Does.AsksForTheFee });
