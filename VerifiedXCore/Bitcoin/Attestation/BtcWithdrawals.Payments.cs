@@ -849,15 +849,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var kept = PaymentsSeenSince(row.SmartContractUID, vfxHeight - (seenWithin ?? BtcAttestRules.RememberedPaymentBlocks), db);
             if (budgeted || MatchCountedOutsidePass(vfxHeight, db))
             {
-                // The vault's kept payments, counted for the vault's share when they are read (and put by destination): once for as
-                // long as the pass holds them, a fix or a settlement included. Outside a pass (an exit's own routes, a cancel) each read
-                // is counted, but nothing is held back (its exit is tried in full there).
-                var reads = budgeted ? RetryReadsOf(row.SmartContractUID, db) : null;
-                if (reads == null || !ReferenceEquals(reads.PaymentsCharged, kept))
-                {
+                // The vault's kept payments, counted for the vault's share once a pass (_chargedPayments), however often a node reads
+                // them in it. Outside a pass (an exit's own routes, a cancel) each is counted, but nothing is held back (its exit is tried
+                // in full there).
+                var seenFrom = vfxHeight - (seenWithin ?? BtcAttestRules.RememberedPaymentBlocks);
+                if (!budgeted || (_chargedPayments ??= new HashSet<string>(StringComparer.Ordinal)).Add($"{seenFrom}|{row.SmartContractUID}"))
                     ChargeMatch(row.SmartContractUID, SizeOf(kept));
-                    if (reads != null) reads.PaymentsCharged = kept;
-                }
                 ChargeMatch(row.SmartContractUID, PinMatchCharge + OpenPaymentsTo(row, kept, db));
             }
             if (!PaymentIndexOffForTests) return ClaimRememberedPaymentIndexed(row, kept, vfxHeight, db, ref figure);

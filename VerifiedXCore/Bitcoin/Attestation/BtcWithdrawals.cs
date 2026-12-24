@@ -612,7 +612,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // in this block: one of them may pay it, and then it is settled by it, not refunded.
                 VaultShortfall? figure = null;
                 if (row != null && vfxHeight >= Globals.WithdrawalMatchBudgetHeight && row.State == VaultWithdrawalState.Waiting
-                    && row.WaitingReason == PinBudgetWaitingReason && row.HeldSinceVfxHeight == vfxHeight
+                    && HeldSince(row) == vfxHeight
                     && ClaimRememberedPayment(row, vfxHeight, db, ref figure, seenWithin: 0))
                     return true;
                 if (row != null && row.State == VaultWithdrawalState.Waiting)
@@ -636,8 +636,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// this block (<see cref="ApplyCancel"/>): it was matched to every earlier one before it was held back.
         /// </remarks>
         internal static bool HeldFromCancel(VaultWithdrawalRow row, long atHeight) =>
-            row.State == VaultWithdrawalState.Waiting && row.WaitingReason == PinBudgetWaitingReason && atHeight >= Globals.WithdrawalMatchBudgetHeight
-            && row.HeldSinceVfxHeight is { } heldSince && heldSince < atHeight;
+            atHeight >= Globals.WithdrawalMatchBudgetHeight && HeldSince(row) is { } heldSince && heldSince < atHeight;
+
+        /// <summary>
+        /// The one rule for whether a row is held back by the block's budget, and since when: a waiting row with
+        /// <see cref="PinBudgetWaitingReason"/> (what the retries and the expiry go by), since <see cref="VaultWithdrawalRow.HeldSinceVfxHeight"/>,
+        /// or, for one held back before Globals.WithdrawalMatchBudgetHeight (which wrote no height), since that height. Null when not held.
+        /// </summary>
+        internal static long? HeldSince(VaultWithdrawalRow row) =>
+            row.State == VaultWithdrawalState.Waiting && row.WaitingReason == PinBudgetWaitingReason
+                ? row.HeldSinceVfxHeight ?? Globals.WithdrawalMatchBudgetHeight
+                : null;
+
+        /// <summary>Whether a refusal is the one for a held-back row's cancel (<see cref="HeldFromCancelMessage"/>): it passes once the row is tried.</summary>
+        internal static bool IsHeldBackRefusal(string? reason) => reason != null && reason.Contains(HeldFromCancelMessage, StringComparison.Ordinal);
 
         internal const string HeldFromCancelMessage = "This withdrawal was held back by its block's budget and is tried again first at the next block's start; it can be cancelled once it has been tried.";
 

@@ -760,5 +760,90 @@ namespace VerifiedXCore.Tests
             }
             finally { RestoreBudgetHeights(prior); }
         }
+
+        /// <summary>
+        /// A vault with kept payments of many outputs and requests that each a coin of its own pays, in one block at a budget whose vault
+        /// share counting the payments again would spend: what the vault's matching counted, and what became of the requests.
+        /// </summary>
+        private async Task<(long Counted, string Outcome)> RequestsOfAVaultWithKeptPaymentsInOneBlock(int payments, int outputsEach, int requests)
+        {
+            var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+            await OwnerBalanceHeld(vault.Uid, vault.Script);
+            await MineAndReport(Pay(null, Enumerable.Range(0, payments).Select(_ => (vault.Script, 400_000L)).ToArray()));
+            await MineAndReport(BtcAttestStore.FreeCoinsOf(vault.Uid).Select(c =>
+            {
+                var outputs = Enumerable.Range(0, outputsEach).Select(_ => (Elsewhere(), 546L)).ToList();
+                outputs.Add((Elsewhere(), c.ValueSats - 2_000 - outputs.Sum(o => o.Item2)));
+                return Pay(new[] { OutPointOf(c) }, outputs.ToArray());
+            }).ToArray());
+            await MineAndReport(Pay(null, Enumerable.Range(0, requests).Select(_ => (vault.Script, 20_000L)).ToArray()));
+            var txs = Enumerable.Range(0, requests).Select(i => Request(vault.Uid, 10_000, 2 + i)).ToArray();
+            await ValidThenApply(Next(retry: false), txs);
+            return (BtcWithdrawals.VaultMatchUsedForTests(vault.Uid), string.Join("\n", txs.Select(t => Row(t, vault.Uid)).Select(r => $"{r.State}|{r.WaitingReason}")));
+        }
+
+        [Fact]
+        public async Task WhatAPassCountsForAVaultsKeptPayments_DoesNotDependOnWhatTheNodeKeptOfThem()
+        {
+            const int payments = 20, outputsEach = 200, requests = 12;
+            var prior = BudgetHeights();
+            try
+            {
+                await Start();
+                BudgetFrom(true, blockBudget: 4_000); // a share of 400: counting the payments (about 120) again at every row would spend it
+                var kept = await RequestsOfAVaultWithKeptPaymentsInOneBlock(payments, outputsEach, requests);
+                BtcWithdrawals.DropKeptBetweenRowsForTests = true;
+                var dropped = await RequestsOfAVaultWithKeptPaymentsInOneBlock(payments, outputsEach, requests);
+                BtcWithdrawals.DropKeptBetweenRowsForTests = false;
+                Assert.Equal(kept.Counted, dropped.Counted);
+                Assert.Equal(kept.Outcome, dropped.Outcome);
+                Assert.DoesNotContain(BtcWithdrawals.PinBudgetWaitingReason, kept.Outcome);
+            }
+            finally { BtcWithdrawals.DropKeptBetweenRowsForTests = false; RestoreBudgetHeights(prior); }
+        }
+
+        [Fact]
+        public async Task ARowHeldBackBeforeTheHeight_IsHeldFromIt_ForItsCancelItsVaultAndItsTurn()
+        {
+            var prior = BudgetHeights();
+            try
+            {
+                await Start();
+                var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+                await OwnerBalanceHeld(vault.Uid, vault.Script);
+                await MineAndReport(Pay(null, Enumerable.Range(0, 20).Select(_ => (vault.Script, 20_000L)).ToArray()));
+                await ValidThenApply(Tip + 1, TransferTo(vault.Uid, 0.01M, Signers[0]));
+                // Below the height: a budget that fixes a few of them and holds the rest back, with no height written on them.
+                BudgetFrom(false, blockBudget: 600);
+                var txs = Enumerable.Range(0, 10).Select(i => RequestBy(Signers[0], vault.Uid, 10_000, 2 + i)).ToArray();
+                await ValidThenApply(Next(retry: false), txs);
+                var held = txs.Select(t => Row(t, vault.Uid)).First(r => r.WaitingReason == BtcWithdrawals.PinBudgetWaitingReason);
+                Assert.Null(held.HeldSinceVfxHeight);
+                var activation = Tip + 1;
+                Globals.WithdrawalMatchBudgetHeight = activation;
+                // Held since the height: cancellable in the block of the height (as a row held in that block), not after it.
+                Assert.Equal(activation, BtcWithdrawals.HeldSince(held));
+                Assert.False(BtcWithdrawals.HeldFromCancel(held, activation));
+                Assert.True(BtcWithdrawals.HeldFromCancel(held, activation + 1));
+                var cancel = Cancel(Signers[0], vault.Uid, txs.Single(t => Row(t, vault.Uid).Ref == held.Ref).Hash);
+                Assert.True((await Verify(cancel, activation)).Ok);
+                var (ok, why) = await Verify(cancel, activation + 1);
+                Assert.False(ok);
+                Assert.True(BtcWithdrawals.IsHeldBackRefusal(why), why);
+                // And a cancel refused so stays in the pool, for when the row has been tried.
+                cancel.TransactionRating = TransactionRating.A;
+                VerifiedXCore.Extensions.DbExtensions.InsertSafe(VerifiedXCore.Data.TransactionData.GetPool(), cancel);
+                var lastBlock = Globals.LastBlock;
+                try
+                {
+                    Globals.LastBlock = new VerifiedXCore.Models.Block { Height = activation, Hash = lastBlock.Hash, Timestamp = lastBlock.Timestamp };
+                    Assert.DoesNotContain(await VerifiedXCore.Data.TransactionData.ProcessTxPool(), t => t.Hash == cancel.Hash);
+                }
+                finally { Globals.LastBlock = lastBlock; }
+                Assert.Contains(VerifiedXCore.Data.TransactionData.GetPool().FindAll(), t => t.Hash == cancel.Hash);
+                VerifiedXCore.Data.TransactionData.GetPool().DeleteAll();
+            }
+            finally { RestoreBudgetHeights(prior); }
+        }
     }
 }

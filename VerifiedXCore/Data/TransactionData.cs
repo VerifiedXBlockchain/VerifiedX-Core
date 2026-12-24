@@ -1554,6 +1554,13 @@ namespace VerifiedXCore.Data
                                         // grow. It stays in the pool; the 60-minute timestamp rule removes it if it never fits.
                                         LogUtility.Log($"[ProcessTxPool] Skipping {tx.Hash} for this block: {txVerify.Item2}", "TransactionData.ProcessTxPool()");
                                     }
+                                    else if (!txVerify.Item1 && VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.IsHeldBackRefusal(txVerify.Item2))
+                                    {
+                                        // A cancel of a withdrawal the block's budget held back since it was admitted is not invalid: it
+                                        // passes once the withdrawal has been tried (at the next block's start). It stays in the pool;
+                                        // the 60-minute timestamp rule removes it if it never does.
+                                        LogUtility.Log($"[ProcessTxPool] Skipping {tx.Hash} for this block: {txVerify.Item2}", "TransactionData.ProcessTxPool()");
+                                    }
                                     else if (!txVerify.Item1 && VerifiedXCore.Bitcoin.Services.BaseBridgeService.IsNotYet(txVerify.Item2))
                                     {
                                         // A bridge exit whose burn Base has no final answer on at this moment (no provider

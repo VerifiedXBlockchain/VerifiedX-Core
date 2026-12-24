@@ -36,8 +36,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public const long MaxBytes = 64L << 20;
         private static readonly object Gate = new();
         private static readonly Dictionary<string, Entry> _byVault = new(StringComparer.Ordinal);
-        private static readonly Dictionary<string, long> _writes = new(StringComparer.Ordinal);
+        /// <summary>Moves on with every kept payment written, of any vault: a read with a write in between is not kept.</summary>
+        private static long _writes;
         private static long _bytes, _clock;
+        /// <summary>What an entry takes besides its views: the entry, its key and the dictionary's slot.</summary>
+        private const long EntryBytes = 512;
 
         /// <summary>Tests only: every read goes to the store, as before.</summary>
         internal static bool OffForTests;
@@ -63,20 +66,30 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     if (ReferenceEquals(kept.Db, store) && kept.AllKeys == BtcAttestStore.AllKeysVersion && kept.SeenFrom <= seenFrom)
                     {
                         kept.LastUse = ++_clock;
-                        return kept.Views.Where(p => p.SeenAtVfxHeight >= seenFrom).ToList();
+                        var current = kept.Views.Where(p => p.SeenAtVfxHeight >= seenFrom).ToList();
+                        if (current.Count < kept.Views.Count)
+                        {
+                            // Those seen before the window are never asked for again: let go of them.
+                            current.TrimExcess();
+                            _bytes -= kept.Bytes;
+                            (kept.Views, kept.SeenFrom, kept.Bytes) = (current, seenFrom, EntryBytes + current.Sum(BytesOf));
+                            _bytes += kept.Bytes;
+                        }
+                        return current.ToList();
                     }
                     Remove(key);
                 }
-                writes = _writes.GetValueOrDefault(key);
+                writes = _writes;
             }
             var allKeys = BtcAttestStore.AllKeysVersion;
             Interlocked.Increment(ref _storeReads);
             var views = BtcAttestStore.PaymentsOfSeenSince(scUID, seenFrom, db).Select(ViewOf).ToList();
-            var bytes = views.Sum(BytesOf);
+            views.TrimExcess();
+            var bytes = EntryBytes + views.Sum(BytesOf);
             lock (Gate)
             {
                 // Not kept when the store may have moved while it was read, or when it alone would take more than all may.
-                if (bytes <= MaxBytes && allKeys == BtcAttestStore.AllKeysVersion && writes == _writes.GetValueOrDefault(key))
+                if (bytes <= MaxBytes && allKeys == BtcAttestStore.AllKeysVersion && writes == _writes)
                 {
                     while (_bytes + bytes > MaxBytes && _byVault.Count > 0) Remove(_byVault.MinBy(e => e.Value.LastUse).Key);
                     _byVault[key] = new Entry { Db = store, AllKeys = allKeys, SeenFrom = seenFrom, Views = views, Bytes = bytes, LastUse = ++_clock };
@@ -94,7 +107,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var key = KeyOf(store, scUID);
             lock (Gate)
             {
-                _writes[key] = _writes.GetValueOrDefault(key) + 1;
+                _writes++;
                 Remove(key);
             }
         }
@@ -135,6 +148,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 for (var left = sum; left > 0; left -= BtcCanonicalWithdrawal.DustSats - 1)
                     outputs.Add(new BtcTxOutput { ScriptHex = script, Sats = Math.Min(left, BtcCanonicalWithdrawal.DustSats - 1) });
             }
+            outputs.TrimExcess(); // what is kept is counted as held (BytesOf)
             return new VaultPaymentRow
             {
                 Id = whole.Id, Txid = whole.Txid, SmartContractUID = whole.SmartContractUID, TxHex = "", Inputs = whole.Inputs, InputSats = whole.InputSats,

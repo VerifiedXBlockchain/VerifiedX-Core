@@ -33,8 +33,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public List<VaultPaymentRow>? Payments;
             /// <summary>The same by destination (<see cref="KeptPaymentsByDestination"/>), kept with the list.</summary>
             public KeptPaymentsByDestination? PaymentsByDestination;
-            /// <summary>The list of <see cref="Payments"/> the vault's share was counted for (ClaimRememberedPayment): not counted again while the pass holds it.</summary>
-            public List<VaultPaymentRow>? PaymentsCharged;
             public long TakeableHeight;
             public List<TakeableFact>? Takeable;
             /// <summary>What they are chosen from, from Globals.CoinsInValueOrderHeight (<see cref="HeldCoinsRead"/>).</summary>
@@ -63,6 +61,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             _retryReads = new Dictionary<string, VaultReads>(StringComparer.Ordinal);
             _retryReadsDb = db;
             _chargedVaults = _chargedTakeable = null;
+            _chargedPayments = null;
             _triedExits = null;
             return new RetryReadsScope(true);
         }
@@ -81,6 +80,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     _retryReadsDb = null;
                     _rowReadsOpen = false;
                     _chargedVaults = _chargedTakeable = null;
+                    _chargedPayments = null;
                     _triedExits = null;
                 }
             }
@@ -119,7 +119,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>A row of the open pass is about to be judged: what the pass keeps may be read until the row writes.</summary>
-        private static void BeginRowReads() => _rowReadsOpen = _retryReads != null;
+        private static void BeginRowReads()
+        {
+            if (DropKeptBetweenRowsForTests && _retryReads != null)
+            {
+                // As a node's own rollback or a cache let go does between two rows: everything kept is read again.
+                _retryReads.Clear();
+                KeptPaymentsCache.ClearForTests();
+                BtcAttestStore.NoteScriptsWritten();
+            }
+            _rowReadsOpen = _retryReads != null;
+        }
+
+        /// <summary>Tests only: before each row of a pass, everything a node keeps is let go (<see cref="BeginRowReads"/>).</summary>
+        internal static bool DropKeptBetweenRowsForTests;
 
         /// <summary>
         /// The row being judged is about to be fixed or settled, or an exit tried: everything kept is dropped and nothing
@@ -341,7 +354,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (_pinBudget == null || vfxHeight < Globals.WithdrawalMatchBudgetHeight) return;
             _pinBudget.HeldVaults = BtcAttestStore.WithdrawalsHeldByPinBudget(db)
-                .Where(w => w.HeldSinceVfxHeight is { } since && since < vfxHeight && !string.IsNullOrEmpty(w.SmartContractUID))
+                .Where(w => HeldSince(w) is { } since && since < vfxHeight && !string.IsNullOrEmpty(w.SmartContractUID))
                 .Select(w => w.SmartContractUID).ToHashSet(StringComparer.Ordinal);
         }
 
@@ -393,6 +406,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             _pinBudget is { HeldVaults: { } held } budget && budget.Height == vfxHeight && ReferenceEquals(budget.Db, db)
             && !string.IsNullOrEmpty(scUID) && held.Contains(scUID) && budget.HeldVaultsMatch >= HeldVaultsMatchShareNow;
         private static PinBudget? _pinBudget;
+        /// <summary>
+        /// From Globals.WithdrawalMatchBudgetHeight: the vaults (and the height their kept payments are read from) whose kept payments the
+        /// open pass has counted (ClaimRememberedPayment). Counted once a pass, whether the pass still holds them or reads them again:
+        /// what a node keeps, drops or reads again (a rollback of its own, a cache let go) never changes what is counted.
+        /// </summary>
+        [ThreadStatic] private static HashSet<string>? _chargedPayments;
+
         /// <summary>The vaults whose free coins the open pass has counted since its last fix.</summary>
         [ThreadStatic] private static HashSet<string>? _chargedVaults;
         /// <summary>The vaults whose fixed withdrawals the open pass has counted, and the coins of those it has read, since it last settled a row or fixed an exit (a withdrawal's fix keeps them).</summary>
@@ -531,7 +551,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var rows = held.ToList();
             var inTurn = HeldInTurnByVault(rows, vfxHeight);
             return vfxHeight >= Globals.WithdrawalMatchBudgetHeight
-                ? ByTurns(rows.OrderBy(w => w.HeldSinceVfxHeight ?? w.RequestVfxHeight).ThenBy(w => w.RequestVfxHeight).ThenBy(w => w.Ref, StringComparer.Ordinal), inTurn)
+                ? ByTurns(rows.OrderBy(w => HeldSince(w) ?? w.RequestVfxHeight).ThenBy(w => w.RequestVfxHeight).ThenBy(w => w.Ref, StringComparer.Ordinal), inTurn)
                 : inTurn;
         }
 
@@ -652,7 +672,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var reads = KeepAcrossWritesOffForTests ? new VaultReads { Version = afterFix } : new VaultReads
                 {
                     Version = afterFix, Scripts = old.Scripts, OwnScripts = old.OwnScripts, SignChecked = old.SignChecked, CannotSign = old.CannotSign,
-                    Payments = old.Payments, PaymentsFrom = old.PaymentsFrom, PaymentsByDestination = old.PaymentsByDestination, PaymentsCharged = old.PaymentsCharged,
+                    Payments = old.Payments, PaymentsFrom = old.PaymentsFrom, PaymentsByDestination = old.PaymentsByDestination,
                 };
                 if (takeableOk && (old.Takeable != null || old.Held != null) && old.TakeableHeight == vfxHeight)
                 {
@@ -745,7 +765,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _retryReads[vault] = new VaultReads
                 {
                     Version = afterWrites, Scripts = old.Scripts, OwnScripts = old.OwnScripts, SignChecked = old.SignChecked, CannotSign = old.CannotSign,
-                    Payments = old.Payments, PaymentsFrom = old.PaymentsFrom, PaymentsByDestination = old.PaymentsByDestination, PaymentsCharged = old.PaymentsCharged,
+                    Payments = old.Payments, PaymentsFrom = old.PaymentsFrom, PaymentsByDestination = old.PaymentsByDestination,
                 };
             KeptAcrossSettlements++;
         }
