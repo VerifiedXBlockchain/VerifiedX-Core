@@ -24,8 +24,8 @@ namespace VerifiedXCore.Bitcoin.FROST
     /// </para>
     /// <para>
     /// It is carried by several transactions (<see cref="Split"/>): a block takes none whose fee is 1 VFX or more
-    /// (LedgerIntegrityRules.FeeBelowOneVfx), so one of 1 VFX was never mined and no fee could be paid. They are sent together, once each
-    /// passes, and one block can take them all: sent one after another, a fee could be paid in part and then not completed. (Once nonces are
+    /// (LedgerIntegrityRules.FeeBelowOneVfx), so one of 1 VFX was never mined and no fee could be paid. They enter the mempool together, once
+    /// each passes, and one block can take them all: sent one after another, a fee could be paid in part and then not completed. (Once nonces are
     /// enforced, Globals.TXHeightRule4, only the first passes and none is sent: they would have to go one a block.)
     /// </para>
     /// </summary>
@@ -270,7 +270,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>
         /// Sends a fee's transactions as a raw transaction is sent (TXV1Controller.SendRawTransaction: verified, rated, checked
         /// against the sender's waiting transactions and the pool, admitted, broadcast): whether they were. All of them or none: each is
-        /// verified before the first is admitted, and none is broadcast unless every one was.
+        /// checked with the others counted in, and they enter the pool in one step (a producer reads it at any time: admitted one after
+        /// another, the first could be mined though a later one was then refused).
         /// </summary>
         private static async Task<bool> SendAsync(IReadOnlyList<Transaction> parts)
         {
@@ -281,15 +282,23 @@ namespace VerifiedXCore.Bitcoin.FROST
                 LogUtility.Log($"[FROST MPC] Priority fee {tx.Hash} not sent: {why}", "DkgPriorityFee.SendAsync");
                 return false;
             }
-            var pool = TransactionData.GetPool();
-            for (var i = 0; i < parts.Count; i++)
+            var (pool, owner, refusal) = (TransactionData.GetPool(), parts[0].FromAddress, "");
+            foreach (var tx in parts)
             {
-                var tx = parts[i];
                 tx.TransactionRating = await TransactionRatingService.GetTransactionRating(tx);
-                if (tx.TransactionRating != TransactionRating.F && TransactionData.PendingOverspendReason(tx) == null && !TransactionData.IsPoolConflict(tx)
-                    && MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out _)) continue;
-                LogUtility.Log($"[FROST MPC] Priority fee {tx.Hash} not admitted to the mempool.", "DkgPriorityFee.SendAsync");
-                foreach (var admitted in parts.Take(i)) pool.DeleteManySafe(t => t.Hash == admitted.Hash);
+                if (tx.TransactionRating == TransactionRating.F || TransactionData.IsPoolConflict(tx)) refusal = $"{tx.Hash} is not one the mempool takes";
+            }
+            // As the last of them is rated beside the others, here and by every peer.
+            var waiting = TransactionData.WaitingRows(pool, t => t.FromAddress == owner && t.TransactionType == TransactionType.TX).Count(t => parts.All(tx => tx.Hash != t.Hash));
+            if (waiting + parts.Count - 1 > TransactionRatingService.MostTransfersWaiting)
+                refusal = "too many of the owner's transactions wait to be mined";
+            // Each beside those before it, by the check a peer makes that is sent them: what is admitted here is what it takes. All of them, as
+            // the check passes over a waiting one that no longer fits: the last alone can pass where one before it does not.
+            for (var i = 0; refusal == "" && i < parts.Count; i++)
+                if (await TransactionData.DoubleSpendReplayCheck(parts[i], beside: parts.Take(i))) refusal = "with those that wait to be mined, they take more than the owner can spend";
+            if (refusal != "" || !MempoolEvictionUtility.TryAdmitTransfersTogether(parts, pool, out refusal))
+            {
+                LogUtility.Log($"[FROST MPC] Priority fee of {owner} not admitted to the mempool: {refusal}", "DkgPriorityFee.SendAsync");
                 return false;
             }
             try

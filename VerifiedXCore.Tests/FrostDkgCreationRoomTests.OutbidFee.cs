@@ -516,6 +516,28 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// How many of the owner's transactions, beside <paramref name="others"/>, a producer sees at once that reads the pool all the while
+        /// <paramref name="work"/> goes on, until one is mined.
+        /// </summary>
+        private static async Task<(T Result, HashSet<int> Seen)> SeenInThePoolDuring<T>(string owner, Miner chain, IEnumerable<Transaction> others, Func<Task<T>> work)
+        {
+            var (seen, known, over) = (new HashSet<int>(), others.Select(t => t.Hash).ToHashSet(), false);
+            var reads = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var reader = Task.Run(() =>
+            {
+                while (!Volatile.Read(ref over))
+                {
+                    var count = TransactionData.GetPool().Find(t => t.FromAddress == owner).Count(t => !known.Contains(t.Hash));
+                    if (chain.Mined.Count == 0) seen.Add(count);                                             // a mined one leaves the pool by itself
+                    reads.TrySetResult();
+                }
+            });
+            await Task.WhenAny(reads.Task, reader);
+            try { return (await work(), seen); }
+            finally { Volatile.Write(ref over, true); await reader; }
+        }
+
+        /// <summary>
         /// The transactions a web wallet's owner signs come back as they were given, from a wallet that reads numbers as JavaScript does (no zeros at
         /// their end, no more digits than a double has): each is taken, before and from the height that asks for one spelling, whatever was paid before.
         /// </summary>
@@ -565,7 +587,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A fee goes out whole, for one block, or not at all: not where one of its transactions is too old or not to be admitted, nor where only
-        /// some could be paid because the rest is the owner's stake. As a web wallet's owner signed it, and from this wallet.
+        /// some could be paid because the rest is the owner's stake. As a web wallet's owner signed it, and from this wallet. Nor does a producer
+        /// that reads the pool meanwhile ever see some of its transactions only.
         /// </summary>
         [Theory]
         [InlineData("", 20)]
@@ -573,6 +596,9 @@ namespace VerifiedXCore.Tests
         [InlineData("has a stake and less than the fee beside it", 0)]
         [InlineData("one is too old", 0)]
         [InlineData("the pool takes only some", 0)]
+        [InlineData("the pool has room for only some", 0)]
+        [InlineData("a payment that waits leaves enough for only some", 0)]
+        [InlineData("payments that wait take more than it holds", 0)]
         [InlineData("cancelled", 0)]
         public async Task AFee_IsSentWhole_OrNotAtAll(string how, decimal paid)
         {
@@ -603,14 +629,38 @@ namespace VerifiedXCore.Tests
                 {
                     FromAddress = key.Address, ToAddress = NewKey().Address, Amount = 0.1M, Fee = 0.00001M, Nonce = i, Timestamp = TimeUtil.GetTime(), TransactionType = TransactionType.TX,
                 }, key)).ToList();
+                foreach (var amount in how.StartsWith("a payment") ? new[] { 90M } : how.StartsWith("payments") ? new[] { 60M, 50M } : new decimal[0])
+                    waiting.Add(Signed(new Transaction
+                    {
+                        FromAddress = key.Address, ToAddress = NewKey().Address, Amount = amount, Fee = 0.00001M, Nonce = 30 + waiting.Count, Timestamp = TimeUtil.GetTime(), TransactionType = TransactionType.TX,
+                    }, key));
                 foreach (var tx in waiting) TransactionData.GetPool().InsertSafe(tx);
+                var full = how == "the pool has room for only some";
+                if (full)
+                    TransactionData.GetPool().InsertBulk(Enumerable.Range(0, Globals.MaxMempoolEntries - 10).Select(i => new Transaction
+                    {
+                        Hash = $"full{i}", FromAddress = "xOthers", ToAddress = "y", Amount = 1M, Fee = 1M, Timestamp = i, TransactionType = TransactionType.TX, TransactionRating = TransactionRating.A,
+                    }));
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+                HashSet<int> seen;
                 try
                 {
                     var wanted = () => how != "cancelled";
-                    var work = webWallet ? DkgPriorityFee.SendAndWaitAsync(fee, stillWanted: wanted) : DkgPriorityFee.PayFromThisWalletAsync(key.Address, fee: 20M, stillWanted: wanted);
-                    Assert.Equal(paid > 0M, waiting.Count > 0 ? await work.WaitAsync(TimeSpan.FromMinutes(1)) : await chain.Until(work));
+                    (var sent, seen) = await SeenInThePoolDuring(key.Address, chain, waiting, () =>
+                    {
+                        var work = webWallet ? DkgPriorityFee.SendAndWaitAsync(fee, stillWanted: wanted) : DkgPriorityFee.PayFromThisWalletAsync(key.Address, fee: 20M, stillWanted: wanted);
+                        return waiting.Count > 0 || full ? work.WaitAsync(TimeSpan.FromMinutes(1)) : chain.Until(work);
+                    });
+                    Assert.Equal(paid > 0M, sent);
                 }
-                finally { Globals.ValidatorBondHeight = priorBonds; }
+                finally
+                {
+                    Globals.ValidatorBondHeight = priorBonds;
+                    if (full) Assert.Equal(Globals.MaxMempoolEntries - 10, TransactionData.GetPool().DeleteManySafe(t => t.FromAddress == "xOthers"));
+                    MempoolEvictionUtility.InvalidateAdmissionStats();
+                }
+                Assert.Contains(0, seen);
+                Assert.All(seen, count => Assert.True(count == 0 || paid > 0M && count == 21, $"{count} of 21 seen in the pool"));
                 Assert.Equal(waiting.Select(t => t.Hash).OrderBy(h => h), chain.Waiting().Select(t => t.Hash).OrderBy(h => h));
                 foreach (var tx in waiting) TransactionData.GetPool().DeleteManySafe(t => t.Hash == tx.Hash);
                 Assert.Equal(paid, chain.Paid);
