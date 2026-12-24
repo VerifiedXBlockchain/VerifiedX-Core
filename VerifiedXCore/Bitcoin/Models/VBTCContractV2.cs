@@ -385,11 +385,13 @@ namespace VerifiedXCore.Bitcoin.Models
         internal static string? RecordedLinkedId(string? linked) =>
             linked != null && !SmartContractMain.SmartContractData.IdTheChainCanHold(linked) ? null : linked;
 
-        /// <summary>Whether a record's vault fields are already in the form a record keeps them (no proof, each name once, bounded texts).</summary>
+        /// <summary>Whether a record is already in the form a record keeps (no proof, each name once, bounded texts, its owner too).</summary>
         internal static bool IsBounded(VBTCContractV2 record) =>
+            VaultFieldsBounded(record) && RecordedText(record.OwnerAddress) == record.OwnerAddress;
+
+        private static bool VaultFieldsBounded(VBTCContractV2 record) =>
             string.IsNullOrEmpty(record.DKGProof)
             && (record.ValidatorAddressesSnapshot ?? new List<string>()).SequenceEqual(RecordedValidators(record.ValidatorAddressesSnapshot), StringComparer.Ordinal)
-            && RecordedText(record.OwnerAddress) == record.OwnerAddress
             && RecordedText(record.DepositAddress) == record.DepositAddress
             && RecordedText(record.FrostGroupPublicKey) == record.FrostGroupPublicKey
             && RecordedLinkedId(record.LinkedContractUID) == record.LinkedContractUID;
@@ -397,14 +399,37 @@ namespace VerifiedXCore.Bitcoin.Models
         /// <summary>
         /// Brings a record an earlier build wrote to the form a record keeps (<see cref="IsBounded"/>), from its own fields: its proof
         /// goes, its list keeps each name once. A record of a vault this node made is brought to it too, since nothing of its key
-        /// changes. Whether it was written.
+        /// changes. The vault's fields it writes back are written by nothing else but the backfill that calls it (and a record's
+        /// first insert). Its owner, which a transfer of the vault changes, is not written back from this read: only an owner
+        /// longer than any address at the moment of the write is replaced, by <paramref name="chainOwner"/> (the state's owner).
+        /// Whether it was written.
         /// </summary>
-        internal static bool KeepBounded(VBTCContractV2 record) => SetVaultFieldsFrom(record.SmartContractUID, new TokenizationV2Feature
+        internal static bool KeepBounded(VBTCContractV2 record, string? chainOwner)
         {
-            DepositAddress = record.DepositAddress, ValidatorAddressesSnapshot = record.ValidatorAddressesSnapshot,
-            FrostGroupPublicKey = record.FrostGroupPublicKey, RequiredThreshold = record.RequiredThreshold, ProofBlockHeight = record.ProofBlockHeight,
-            IsS3C = record.IsS3C, LinkedContractUID = record.LinkedContractUID,
-        }, record.OwnerAddress, ownRecordToo: true);
+            var vault = !VaultFieldsBounded(record) && SetVaultFieldsFrom(record.SmartContractUID, new TokenizationV2Feature
+            {
+                DepositAddress = record.DepositAddress, ValidatorAddressesSnapshot = record.ValidatorAddressesSnapshot,
+                FrostGroupPublicKey = record.FrostGroupPublicKey, RequiredThreshold = record.RequiredThreshold, ProofBlockHeight = record.ProofBlockHeight,
+                IsS3C = record.IsS3C, LinkedContractUID = record.LinkedContractUID,
+            }, ownRecordToo: true);
+            var owner = RecordedText(chainOwner);
+            var uid = record.SmartContractUID;
+            var ownerWritten = false;
+            try
+            {
+                ownerWritten = UpdateFields(x => new VBTCContractV2 { OwnerAddress = owner },
+                    x => x.SmartContractUID == uid && x.OwnerAddress != null && x.OwnerAddress.Length > MaxRecordedText) > 0;
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError(ex.ToString(), "VBTCContractV2.KeepBounded()");
+            }
+            return vault || ownerWritten;
+        }
+
+        /// <summary>The one partial update of records: the fields <paramref name="set"/> names, where <paramref name="where"/> holds as the store writes.</summary>
+        private static int UpdateFields(System.Linq.Expressions.Expression<Func<VBTCContractV2, VBTCContractV2>> set, System.Linq.Expressions.Expression<Func<VBTCContractV2, bool>> where) =>
+            GetDb().UpdateManySafe(set, where);
 
         /// <summary>
         /// Writes what a vault says of itself (deposit address, validators, FROST group key, threshold, S3C setting, linked
@@ -415,8 +440,7 @@ namespace VerifiedXCore.Bitcoin.Models
         /// node expects the chain's to be, and is compared with it. The condition and the write are one update of the store.
         /// Whether a record was written.
         /// </summary>
-        /// <param name="ownerAddress">The record's owner, written again in the form a record keeps it (<see cref="RecordedText"/>).</param>
-        public static bool SetVaultFieldsFrom(string smartContractUID, TokenizationV2Feature vault, string? ownerAddress, bool ownRecordToo = false)
+        public static bool SetVaultFieldsFrom(string smartContractUID, TokenizationV2Feature vault, bool ownRecordToo = false)
         {
             try
             {
@@ -426,10 +450,8 @@ namespace VerifiedXCore.Bitcoin.Models
                     : x => x.SmartContractUID == smartContractUID
                         && (x.CreateTxHash == null || x.CreateTxHash == "")
                         && (x.FrostPubkeyPackage == null || x.FrostPubkeyPackage == "");
-                var owner = RecordedText(ownerAddress);
-                return GetDb().UpdateManySafe(x => new VBTCContractV2
+                return UpdateFields(x => new VBTCContractV2
                 {
-                    OwnerAddress = owner,
                     DepositAddress = RecordedText(vault.DepositAddress),
                     ValidatorAddressesSnapshot = snapshot,
                     FrostGroupPublicKey = RecordedText(vault.FrostGroupPublicKey),

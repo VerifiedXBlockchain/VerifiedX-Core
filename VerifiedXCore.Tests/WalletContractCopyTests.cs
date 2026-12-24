@@ -2102,12 +2102,44 @@ namespace VerifiedXCore.Tests
 
             Assert.Equal(1, BackfillWrites());
             Assert.True(string.IsNullOrEmpty(VBTCContractV2.GetContract(uid)!.DKGProof));
-            Assert.Null(VBTCContractV2.GetContract(uid)!.OwnerAddress);
+            Assert.Equal(_owner, VBTCContractV2.GetContract(uid)!.OwnerAddress); // the chain's owner, not an empty one
             Assert.Equal(Holders, VBTCContractV2.GetContract(uid)!.ValidatorAddressesSnapshot);
             Assert.True(RecordBytes() < 2_048, $"{RecordBytes():N0} bytes");
             Assert.Equal(0, BackfillWrites());
             var details = JObject.Parse(await new VerifiedXCore.Bitcoin.Controllers.VBTCController().GetContractDetails(uid));
             Assert.Equal("theproof", (string)details["Contract"]!["DKGProof"]!);
+        }
+
+        /// <summary>
+        /// Bringing an old record to its bounded form never writes its owner back from the read it started from: an owner set by
+        /// a transfer of the vault between that read and the write stays.
+        /// </summary>
+        [Fact]
+        public async Task BoundingAnOldRecord_LeavesAnOwnerSetMeanwhile()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            LocalOwner();
+            var uid = NewUid();
+            var body = VbtcTestContracts.VaultContractData(uid, "xSender", "tb1qfixture", snapshot: Holders, dkgProof: "theproof");
+            State(uid, body);
+            await Receive(Transfer(_owner, uid, body));
+            var record = VBTCContractV2.GetContract(uid)!;
+            record.DKGProof = "theproof" + new string(' ', 10_000); // an earlier build's record: brought to its form at start
+            record.OwnerAddress = "xOwnerBefore";
+            VBTCContractV2.GetDb().UpdateSafe(record);
+
+            VerifiedXCore.Bitcoin.Services.VBTCService.BeforeRecordWriteForTests = id =>
+            {
+                var now = VBTCContractV2.GetContract(id)!;
+                now.OwnerAddress = "xOwnerAfterTheTransfer"; // as an ownership transfer writes it
+                VBTCContractV2.GetDb().UpdateSafe(now);
+            };
+            try { await VerifiedXCore.Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts(); }
+            finally { VerifiedXCore.Bitcoin.Services.VBTCService.BeforeRecordWriteForTests = null; }
+
+            var after = VBTCContractV2.GetContract(uid)!;
+            Assert.True(string.IsNullOrEmpty(after.DKGProof));
+            Assert.Equal("xOwnerAfterTheTransfer", after.OwnerAddress);
         }
 
         /// <summary>
@@ -2216,7 +2248,7 @@ namespace VerifiedXCore.Tests
             TokenizedBitcoin.GetDb()!.Insert(new TokenizedBitcoin
             {
                 SmartContractUID = uid, RBXAddress = _owner, DepositAddress = new string('d', 300_000),
-                TokenName = new string('N', 300_000), TokenDescription = new string('D', 300_000),
+                TokenName = new string('N', 300_000), TokenDescription = new string('D', 300_000), Balance = 5M, IsPublished = true,
             });
 
             await StartupService.UpdateSCOwnership();
@@ -2227,6 +2259,8 @@ namespace VerifiedXCore.Tests
             Assert.Equal(TokenizedBitcoin.MaxRecordedNameChars, record.TokenName.Length);
             Assert.Equal(TokenizedBitcoin.MaxRecordedNameChars, record.TokenDescription.Length);
             Assert.True(TokenizedBitcoin.IsBounded(record));
+            Assert.Equal(5M, record.Balance); // only its texts were written
+            Assert.True(record.IsPublished);
         }
 
         /// <summary>The single-contract route shows a copy kept without texts as a whole copy is: its texts and its code, from the chain's contract.</summary>

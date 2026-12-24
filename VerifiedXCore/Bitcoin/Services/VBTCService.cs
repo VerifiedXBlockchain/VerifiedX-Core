@@ -4519,7 +4519,7 @@ namespace VerifiedXCore.Bitcoin.Services
                             if (VBTCContractV2.GetContract(scState.SmartContractUID) is { } unbounded && !VBTCContractV2.IsBounded(unbounded))
                             {
                                 BeforeRecordWriteForTests?.Invoke(scState.SmartContractUID);
-                                if (VBTCContractV2.KeepBounded(unbounded))
+                                if (VBTCContractV2.KeepBounded(unbounded, scState.OwnerAddress))
                                     SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: BOUNDED (proof dropped, each name once) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
                             }
                             // A record filled from another contract (a wallet copy whose code gave this vault's id) is filled again
@@ -4531,7 +4531,7 @@ namespace VerifiedXCore.Bitcoin.Services
                                 // one saved meanwhile by another request. A record of a vault this node made or expects (its creating
                                 // transaction or FROST package is there) is never written: its key is what this node expects.
                                 BeforeRecordWriteForTests?.Invoke(scState.SmartContractUID);
-                                if (VaultFeature(heldVault) is { } chainFeature && VBTCContractV2.SetVaultFieldsFrom(scState.SmartContractUID, chainFeature, held.OwnerAddress))
+                                if (VaultFeature(heldVault) is { } chainFeature && VBTCContractV2.SetVaultFieldsFrom(scState.SmartContractUID, chainFeature))
                                     SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: REFILLED (record differed from the chain's vault) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
                                 else
                                     ErrorLogUtility.LogError($"The vault record of {scState.SmartContractUID} differs from the chain's vault and was kept as it is (this node made or expects it, or the write failed).", "VBTCService.BackfillLocalVBTCContracts()");

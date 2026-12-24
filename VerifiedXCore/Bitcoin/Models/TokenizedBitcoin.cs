@@ -189,20 +189,37 @@ namespace VerifiedXCore.Bitcoin.Models
             VBTCContractV2.RecordedText(record.DepositAddress) == record.DepositAddress && VBTCContractV2.RecordedText(record.RBXAddress) == record.RBXAddress
             && Cut(record.TokenName) == record.TokenName && Cut(record.TokenDescription) == record.TokenDescription;
 
-        /// <summary>Brings the record under the store id <paramref name="id"/>, written by an earlier build, to <see cref="NewRecord"/>'s form (the start pass, once).</summary>
+        /// <summary>
+        /// Brings the record under the store id <paramref name="id"/>, written by an earlier build, to <see cref="NewRecord"/>'s form
+        /// (the start pass, once). Only its four texts are written, which nothing changes after a record's insert; its balance,
+        /// solvency and published flag, which other work writes meanwhile, are left as the store has them. The write holds only
+        /// where a text is still over its bound.
+        /// </summary>
         internal static void KeepBounded(long id)
         {
-            var scs = GetDb();
-            if (scs.FindById(id) is not { } record || IsBounded(record)) return;
-            record.DepositAddress = VBTCContractV2.RecordedText(record.DepositAddress);
-            record.RBXAddress = VBTCContractV2.RecordedText(record.RBXAddress)!;
-            record.TokenName = Cut(record.TokenName)!;
-            record.TokenDescription = Cut(record.TokenDescription)!;
-            Rewrite(scs, record);
+            try
+            {
+                var scs = GetDb();
+                if (scs.FindById(id) is not { } record || IsBounded(record)) return;
+                var deposit = VBTCContractV2.RecordedText(record.DepositAddress);
+                var holder = VBTCContractV2.RecordedText(record.RBXAddress);
+                var name = Cut(record.TokenName);
+                var description = Cut(record.TokenDescription);
+                const int most = VBTCContractV2.MaxRecordedText;
+                const int nameMost = MaxRecordedNameChars;
+                UpdateFields(scs, x => new TokenizedBitcoin { DepositAddress = deposit, RBXAddress = holder!, TokenName = name!, TokenDescription = description! },
+                    x => x.Id == id && ((x.DepositAddress != null && x.DepositAddress.Length > most) || (x.RBXAddress != null && x.RBXAddress.Length > most)
+                        || (x.TokenName != null && x.TokenName.Length > nameMost) || (x.TokenDescription != null && x.TokenDescription.Length > nameMost)));
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError(ex.ToString(), "TokenizedBitcoin.KeepBounded()");
+            }
         }
 
-        /// <summary>Writes a record again whole (its texts cut, or its published flag set).</summary>
-        private static void Rewrite(LiteDB.ILiteCollection<TokenizedBitcoin> scs, TokenizedBitcoin record) => scs.UpdateSafe(record);
+        /// <summary>The one partial update of records: the fields <paramref name="set"/> names, where <paramref name="where"/> holds as the store writes.</summary>
+        private static int UpdateFields(LiteDB.ILiteCollection<TokenizedBitcoin> scs, System.Linq.Expressions.Expression<Func<TokenizedBitcoin, TokenizedBitcoin>> set,
+            System.Linq.Expressions.Expression<Func<TokenizedBitcoin, bool>> where) => scs.UpdateManySafe(set, where);
 
         public static async Task SaveSmartContract(SmartContractMain scMain, string? scText = null, string? vfxAddress = null)
         {
@@ -315,8 +332,8 @@ namespace VerifiedXCore.Bitcoin.Models
 
             if (scMain != null)
             {
-                scMain.IsPublished = true;
-                Rewrite(scs, scMain);
+                var recordId = scMain.Id;
+                UpdateFields(scs, x => new TokenizedBitcoin { IsPublished = true }, x => x.Id == recordId); // its flag only
             }
         }
 
