@@ -271,13 +271,14 @@ namespace VerifiedXCore.Tests
     {
         private const int Payments = 1_588;
         private readonly ITestOutputHelper _out;
-        private int _calculated;
+        private int _calculated, _own;
 
         public EcdsaKeptRightBlockTests(ITestOutputHelper output) => _out = output;
 
         public override void Dispose()
         {
             Ecdsa.BeforeLibraryForTests = null;
+            Ecdsa.BeforeOwnArithmeticForTests = null;
             Ecdsa.ForgetRightForTests();
             base.Dispose();
         }
@@ -312,6 +313,7 @@ namespace VerifiedXCore.Tests
             }
             Ecdsa.ForgetRightForTests(); // they were signed here; a node they come to has not seen them
             Ecdsa.BeforeLibraryForTests = () => Interlocked.Increment(ref _calculated);
+            Ecdsa.BeforeOwnArithmeticForTests = () => Interlocked.Increment(ref _own);
 
             var height = Tip + 1;
             var answer = ProofUtility.ComputeVrf(Producer.Pub, height, VrfSeed.ThirdInput(height, Globals.LastBlock.Hash) ?? Globals.LastBlock.Hash).ProofHash;
@@ -329,6 +331,17 @@ namespace VerifiedXCore.Tests
             // Each payment is judged five times, by all the rules, and the block's own signature three times.
             Assert.Equal(5 * carried + 3, building + beforeSigning + atCommit);
             Assert.Equal(carried + 1, _calculated);
+            Assert.Equal(0, _own); // the library answered each one
+
+            // And the block's state was applied whole: every payment left its sender and reached its receiver.
+            Assert.False(StateTreiStatusService.NeedsRepair());
+            Assert.Equal(height, StateData.StateAppliedThrough);
+            foreach (var payment in block.Transactions.Where(t => t.FromAddress != "Coinbase_BlkRwd"))
+            {
+                var from = StateData.GetSpecificAccountStateTrei(payment.FromAddress)!;
+                Assert.Equal((10M - payment.Amount - payment.Fee, 1L), (from.Balance, from.Nonce));
+                Assert.Equal(payment.Amount, StateData.GetSpecificAccountStateTrei(payment.ToAddress)!.Balance);
+            }
         }
     }
 }
