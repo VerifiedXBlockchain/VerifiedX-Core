@@ -124,9 +124,11 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task ADelegatedStart_FromTheLastAttemptOfASlowCreation_IsStillTaken()
         {
-            // An hour for the owner's signatures to come, then every attempt at ten minutes (a stalled attempt takes five or six).
-            const int signaturesWaitSeconds = 3600, longestAttemptSeconds = 600;
-            var slowest = signaturesWaitSeconds + FrostMPCService.MaxDelegatedDkgAttempts * longestAttemptSeconds;
+            // An hour for the owner's signatures to come, then ten minutes for each validator that fails late and can be spared, and for the
+            // last attempt (a stalled attempt takes five or six); the others end at their start, which is asked for half a minute.
+            const int signaturesWaitSeconds = 3600, longestAttemptSeconds = 600, refusedStartSeconds = 30;
+            var late = FrostDkgAttestation.MaxParticipants - FrostDkgAttestation.RequiredParticipants(FrostDkgAttestation.MaxParticipants) + 1;
+            var slowest = signaturesWaitSeconds + late * longestAttemptSeconds + (FrostMPCService.MaxDelegatedDkgAttempts - late) * refusedStartSeconds;
             Assert.True(slowest <= FrostSessionStorage.DKG_DELEGATED_OWNER_SIGNATURE_MAX_AGE_SECONDS);
 
             var client = await Participant();

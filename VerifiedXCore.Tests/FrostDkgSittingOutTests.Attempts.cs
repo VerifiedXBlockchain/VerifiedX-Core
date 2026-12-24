@@ -1,0 +1,104 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using VerifiedXCore.Bitcoin.FROST;
+using VerifiedXCore.Bitcoin.FROST.Models;
+using VerifiedXCore.Bitcoin.Models;
+using VerifiedXCore.Bitcoin.Services;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// A ceremony had 64 attempts whatever its size. Validators that fail one after another cost it one each, so a re-key among 350, whose
+    /// floor spares 70, ended for want of attempts while enough validators for the key were left; and a creation among 512, whose floor
+    /// spares 51, had 12 left for everything else: a few honest validators that had no room for a moment ended one that had paid its fee.
+    /// The attempts follow from what the floor can spare now.
+    /// </summary>
+    public partial class FrostDkgSittingOutTests
+    {
+        /// <summary>
+        /// A re-key at each of its floors (90%, 80% once its key has been due for three days, 67% before the key floor's height): as many
+        /// validators as the floor can spare fail in turn, and it completes with all the others. One more, and it is the floor that ends it.
+        /// </summary>
+        [Theory]
+        [InlineData(40, FrostDkgAttestation.PublicParticipationShare)]
+        [InlineData(40, FrostDkgAttestation.SteppedRekeyParticipationPercent / 100.0)]
+        [InlineData(40, FrostDkgAttestation.RekeyParticipationShare)]
+        [InlineData(350, FrostDkgAttestation.PublicParticipationShare)]
+        [InlineData(350, FrostDkgAttestation.SteppedRekeyParticipationPercent / 100.0)]
+        [InlineData(350, FrostDkgAttestation.RekeyParticipationShare)]
+        [InlineData(512, FrostDkgAttestation.PublicParticipationShare)]
+        [InlineData(512, FrostDkgAttestation.SteppedRekeyParticipationPercent / 100.0)]
+        [InlineData(512, FrostDkgAttestation.RekeyParticipationShare)]
+        public async Task ARekey_CompletesWithAsManyFailingInTurnAsItsFloorCanSpare(int n, double share)
+        {
+            var needed = FrostDkgAttestation.RequiredParticipants(n, share);
+            var (all, spare) = (Validators(n), n - needed);
+            foreach (var count in new[] { spare, spare + 1 })
+            {
+                var failing = all.TakeLast(count).Select(v => v.ValidatorAddress).ToHashSet(StringComparer.Ordinal);
+                ForgetFailures();
+                FrostMPCService.AttemptRunnerForTests = (uid, _, participants, _, _) =>
+                {
+                    var attempt = new FrostMPCService.DkgAttempt { Error = "failed", Began = true };
+                    var here = participants.Select(p => p.ValidatorAddress).ToList();
+                    if (here.FirstOrDefault(failing.Contains) is { } slow) attempt.Failed[slow] = "did not finish the key ceremony";
+                    else attempt.Result = new FrostDKGResult { TaprootAddress = "tb1q" + uid, ParticipantAddresses = here };
+                    return Task.FromResult(attempt);
+                };
+                var run = await FrostMPCService.CoordinateDKGCeremony("k", "xLeader", all, FrostDkgAttestation.RekeyThresholdPercent, participantShortfall: k => k >= needed ? null : $"Only {k} of the {needed} needed", rekeyOf: "vault");
+                Assert.True(run.Result != null == (count == spare), $"{count} failing: {run.Error} after {run.Attempts} attempts");
+                Assert.Equal(spare + 1, run.Attempts);
+                if (count == spare) Assert.Equal((needed, spare), (run.Result!.ParticipantAddresses.Count, run.Excluded.Count));
+                else Assert.Contains($"of the {needed} needed", run.Error);
+            }
+        }
+
+        /// <summary>
+        /// Every validator is full, the creation pays the fee, and as many as its floor can spare fail slowly one after another, while each of
+        /// the others has no room for a moment in one start of a thousand: it completes, led by the owner's node or by a web wallet's coordinator.
+        /// </summary>
+        [Theory]
+        [InlineData(162, false)]
+        [InlineData(162, true)]
+        [InlineData(350, true)]
+        [InlineData(512, false)]
+        [InlineData(512, true)]
+        public async Task ACreationThatPaid_CompletesWithTheSlowOnesTheFloorCanSpare_AndOthersThatHaveNoRoomForAMoment(int n, bool webWallet)
+        {
+            var most = 0;
+            for (var seed = 1; seed <= 12; seed++)
+            {
+                ForgetFailures();
+                using var network = new Timed(n);
+                var random = new Random(seed);
+                foreach (var a in network.All.Select(v => v.ValidatorAddress).Except(network.Slow))
+                    network.NoRoomIn[a] = Enumerable.Range(1, 200).Where(_ => random.Next(1_000) == 0).ToArray();
+                var run = await network.Create(webWallet ? FrostMPCService.PreSignedAttemptsFor(true, n) : null);
+                Assert.True(run.Result != null, $"seed {seed}: {run.Error} after {run.Attempts} attempts");
+                Assert.Equal(1, network.Paid);
+                Assert.True(run.Result!.ParticipantAddresses.Count >= network.Needed);
+                most = Math.Max(most, run.Attempts);
+            }
+            if (n == 512) Assert.True(most > 64, $"{most} attempts at most");
+        }
+
+        /// <summary>The attempts follow what the floor can spare: as many as ever for a small ceremony, enough at every size, and never more than a ceremony of 512 has.</summary>
+        [Fact]
+        public void TheAttempts_FollowWhatTheFloorCanSpare()
+        {
+            for (var n = FrostDkgAttestation.MinParticipants; n <= FrostDkgAttestation.MaxParticipants; n++)
+                foreach (var share in new[] { FrostDkgAttestation.PublicParticipationShare, FrostDkgAttestation.SteppedRekeyParticipationPercent / 100.0, FrostDkgAttestation.RekeyParticipationShare })
+                {
+                    var spare = n - FrostDkgAttestation.RequiredParticipants(n, share);
+                    Assert.True(FrostMPCService.MaxDkgAttempts(spare) >= Math.Max(64, 2 * spare + 12), $"{n} at {share}");
+                }
+            Assert.Equal((64, 64, 165), (FrostMPCService.MaxCreationAttempts(4), FrostMPCService.MaxCreationAttempts(170), FrostMPCService.MaxCreationAttempts(512)));
+            Assert.Equal(FrostMPCService.MaxCreationAttempts(512), FrostMPCService.MaxDelegatedDkgAttempts);
+            Assert.Equal(516, FrostMPCService.MaxDkgAttempts(int.MaxValue));
+            Assert.Equal((64, 165, FrostMPCService.MaxPreSignedDkgAttempts), (FrostMPCService.PreSignedAttemptsFor(true, 100), FrostMPCService.PreSignedAttemptsFor(true), FrostMPCService.PreSignedAttemptsFor(false, 512)));
+        }
+    }
+}

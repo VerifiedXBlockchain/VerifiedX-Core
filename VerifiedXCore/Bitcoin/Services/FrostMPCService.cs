@@ -342,13 +342,26 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static Action<List<VBTCValidator>>? PlacesHeldForTests;
 
         /// <summary>
-        /// Attempts per ceremony: each failed attempt drops the participants that caused it, so the participation floor
-        /// bounds the loop; this caps the time. It was 6: six validators refusing one after another, each only when the
-        /// ones before it had been dropped, spent every attempt while 156 of 162 accepted, and no public vault could be
-        /// created or re-keyed. Now the floor ends a ceremony first: stopping it takes more refusing validators than the
+        /// Attempts per ceremony whose participation floor can spare <paramref name="spare"/> of its participants: each failed attempt
+        /// drops the participants that caused it, so the floor bounds the loop; this caps the time. It was 6: six validators refusing one
+        /// after another, each only when the ones before it had been dropped, spent every attempt while 156 of 162 accepted, and no public
+        /// vault could be created or re-keyed. Now the floor ends a ceremony first: stopping it takes more refusing validators than the
         /// floor leaves room for (the bound the trust model sets), however they take turns.
+        /// <para>
+        /// It was 64 for every size: a re-key's floor spares 70 of 350 and up to 168 of 512, so its attempts ran out first, and a creation's
+        /// spares 51 of 512, which left 12 for all the validators that have no room for a moment. Three for each that the floor can spare:
+        /// one that fails, may say once before that it has no room, and the third is for those it cannot spare, of which there are more to
+        /// refuse a start the larger the ceremony is.
+        /// </para>
         /// </summary>
-        public const int MaxDkgAttempts = 64;
+        public static int MaxDkgAttempts(int spare) => Math.Max(64, 3 * Math.Min(spare, MostToSpare) + 12);
+
+        /// <summary>The most that any floor can spare: of as many participants as a ceremony takes, by a re-key's lowest floor.</summary>
+        private static int MostToSpare => FrostDkgAttestation.MaxParticipants
+            - FrostDkgAttestation.RequiredParticipants(FrostDkgAttestation.MaxParticipants, FrostDkgAttestation.RekeyParticipationShare);
+
+        /// <summary>The most attempts a public vault's creation has (<see cref="MaxDkgAttempts"/>) where <paramref name="validators"/> may take part.</summary>
+        public static int MaxCreationAttempts(int validators) => MaxDkgAttempts(validators - FrostDkgAttestation.RequiredParticipants(validators));
 
         /// <summary>
         /// Attempts of a web wallet's ceremony signed by its owner alone (below the signed-start height): this node holds no
@@ -361,12 +374,12 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Attempts of a web wallet's ceremony whose owner delegated it to a coordinator key on this node (from the signed-start
         /// height): that key gives each failed attempt up on the participants, as a leader's own key does, so the attempts are
         /// bounded by what the owner signs beforehand (three signatures each), not by the room. Six validators taking turns
-        /// spent all six attempts there was. As many as a node's own ceremony has (<see cref="MaxDkgAttempts"/>): with 32,
-        /// above about 320 participants fewer validators than the participation floor leaves room for, taking turns to fail
-        /// one attempt each, spent every attempt before the floor ended the ceremony, and no public vault could be created
-        /// from a web wallet.
+        /// spent all six attempts there was. As many as a node's own ceremony has (<see cref="MaxCreationAttempts"/>): with fewer,
+        /// fewer validators than the participation floor leaves room for, taking turns to fail one attempt each, spent every
+        /// attempt before the floor ended the ceremony, and no public vault could be created from a web wallet. This is what it
+        /// has with as many validators as a ceremony takes.
         /// </summary>
-        public const int MaxDelegatedDkgAttempts = MaxDkgAttempts;
+        public static int MaxDelegatedDkgAttempts => MaxCreationAttempts(FrostDkgAttestation.MaxParticipants);
 
         /// <summary>A signer's answer to Round 2: a few flat fields, the share among them.</summary>
         private static readonly VerifiedXCore.Utilities.JsonShape Round2ShareAnswerShape = new(MaxDepth: 2, MaxItems: 16, MaxContainers: 2, MaxStringBytes: 4096, ObjectRoot: true);
@@ -400,8 +413,11 @@ namespace VerifiedXCore.Bitcoin.Services
             }
         }
 
-        /// <summary>The attempts a web wallet's owner signs beforehand: more when this node holds a coordinator key to give the failed ones up.</summary>
-        public static int PreSignedAttemptsFor(bool delegated) => delegated ? MaxDelegatedDkgAttempts : MaxPreSignedDkgAttempts;
+        /// <summary>
+        /// The attempts a web wallet's owner signs beforehand for a creation among <paramref name="validators"/>: more when this node holds a
+        /// coordinator key to give the failed ones up.
+        /// </summary>
+        public static int PreSignedAttemptsFor(bool delegated, int validators = FrostDkgAttestation.MaxParticipants) => delegated ? MaxCreationAttempts(validators) : MaxPreSignedDkgAttempts;
 
         /// <summary>
         /// Participants that failed a key ceremony coordinated by this node, until when, and why. A later ceremony leaves
@@ -455,7 +471,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// validators did not finish and no vault could be created). Now each attempt that fails names the participants
         /// that caused it (did not join, no or invalid Round 1 commitment, no shares, a bad or unopenable share reported by
         /// its recipients and resolved by FrostDkgBlame, did not finish, a different group key, no valid attestation); they
-        /// are dropped and the ceremony runs again, up to MaxDkgAttempts times, while the remaining participants still meet
+        /// are dropped and the ceremony runs again, up to <see cref="MaxDkgAttempts"/> times, while the remaining participants still meet
         /// <paramref name="participantShortfall"/> (the NEW-26 participation rule). One left out for want of room, or for what an
         /// earlier ceremony showed, is not dropped: it sits out and comes back before the rest fall short (<see cref="DkgSitsOut"/>).
         ///
@@ -501,10 +517,11 @@ namespace VerifiedXCore.Bitcoin.Services
             }
             var fee = priorityFee ?? VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.DkgPriorityFeePerPlace;
             var ownerChoseMore = fee > VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.DkgPriorityFeePerPlace;
-            var attempts = preSignedAuths is { Count: > 0 }
-                ? Math.Min(PreSignedAttemptsFor(preSignedAuths.All(a => a.Coordinator != null)), preSignedAuths.Count)
-                : MaxDkgAttempts;
             var participants = validators.GroupBy(v => v.ValidatorAddress, StringComparer.Ordinal).Select(g => g.First()).ToList();
+            var spare = SpareForTheFloor(participants.Count, participantShortfall);
+            var attempts = preSignedAuths is { Count: > 0 }
+                ? Math.Min(preSignedAuths.All(a => a.Coordinator != null) ? MaxDkgAttempts(spare) : MaxPreSignedDkgAttempts, preSignedAuths.Count)
+                : MaxDkgAttempts(spare);
             var everyone = participants;
             progressCallback?.Invoke(0, 5);
 
@@ -545,7 +562,6 @@ namespace VerifiedXCore.Bitcoin.Services
             // validator the floor can still lose, as they may fail in turn, and two for the fee: the attempt it is asked in, and one
             // for those that do not see it mined yet. Where the attempts are too few for that from the start (an owner's few signed
             // ones), they are used as they come.
-            var spare = SpareForTheFloor(participants.Count, participantShortfall);
             var fewAttempts = attempts - 1 - spare < 4;
             var order = fewAttempts ? new[] { DkgSitsOut.UploadBudget, DkgSitsOut.AskedForFee, DkgSitsOut.NoRoom, DkgSitsOut.FailedLately, DkgSitsOut.StayedFull } : Enum.GetValues<DkgSitsOut>();
             bool CountsAsLost(string address) => sittingOut.TryGetValue(address, out var sits) && sits.Why == DkgSitsOut.StayedFull;

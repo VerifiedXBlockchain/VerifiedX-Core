@@ -558,8 +558,10 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// How old the owner's signature on a web wallet's delegated start may be, in seconds (its
         /// <see cref="FrostDKGStartRequest.OwnerTimestamp"/>; the attempt's own time is aged at <see cref="DKG_START_MAX_AGE_SECONDS"/>).
         /// The owner signs every attempt of a creation at once, so the last one runs after the others: this covers the hour
-        /// the coordinating node waits for those signatures and every attempt of a slow creation (64, at up to ten minutes
-        /// each). Without it, the starts a coordinating node kept from one creation could be sent at any later time.
+        /// the coordinating node waits for those signatures and a slow creation among as many validators as a ceremony takes:
+        /// up to ten minutes for each validator its floor can spare (51 of 512) and for the last attempt, and half a minute for
+        /// each of the others, which end at their start. Without it, the starts a coordinating node kept from one creation could
+        /// be sent at any later time.
         /// </summary>
         public const int DKG_DELEGATED_OWNER_SIGNATURE_MAX_AGE_SECONDS = 12 * 3600;
 
@@ -661,13 +663,14 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>
         /// Most refused starts kept of one leader, and of all. A refusal costs its sender no place and no fee, and each was kept for an
-        /// hour, a thousand a leader, for as many leaders as asked. A coordinator needs its last few only: past its own limit a leader's
-        /// oldest goes, and past the limit of all the oldest of the leader that holds least on chain for each start kept of it. What
-        /// a start is kept for is the place its leader pays <see cref="DkgPriorityFeePerPlace"/> for, so that leader holds more than the
-        /// fee; to have its start forgotten, others must have held as much, when they were refused, for each of all the starts kept here.
+        /// hour, a thousand a leader, for as many leaders as asked. A coordinator needs those of the creation it runs, so a leader has as
+        /// many as that has attempts at most: past its own limit a leader's oldest goes, and past the limit of all the oldest of the leader
+        /// that holds least on chain for each start kept of it. What a start is kept for is the place its leader pays
+        /// <see cref="DkgPriorityFeePerPlace"/> for, so that leader holds more than the fee; to have its start forgotten, others must have
+        /// held as much, when they were refused, for each of all the starts kept here.
         /// Not judged by the network a start came from: anyone may send on a copy from a network of their own.
         /// </summary>
-        internal const int MaxDkgStartsAskedForFeePerLeader = 64;
+        internal static int MaxDkgStartsAskedForFeePerLeader => VerifiedXCore.Bitcoin.Services.FrostMPCService.MaxDelegatedDkgAttempts;
         /// <summary>See <see cref="MaxDkgStartsAskedForFeePerLeader"/>. Settable for tests only.</summary>
         internal static int MaxDkgStartsAskedForFee = 10_000;
 
@@ -961,7 +964,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>Whether a kept place waits for its leader's next start: within its time, and the start that took it last is under way here no more.</summary>
         private static bool WaitsForItsLeader(KeptDkgPlace place, long nowSeconds) => !place.IsAborted && nowSeconds - place.TakenAt <= DKG_PLACE_KEPT_SECONDS
-            && place.Starts < VerifiedXCore.Bitcoin.Services.FrostMPCService.MaxDkgAttempts
+            && place.Starts < VerifiedXCore.Bitcoin.Services.FrostMPCService.MaxCreationAttempts(CeremonyValidatorsNow())
             && !(DKGSessions.TryGetValue(place.TakenBy, out var last) && DkgIsUnderWay(last, nowSeconds));
 
         /// <summary>
