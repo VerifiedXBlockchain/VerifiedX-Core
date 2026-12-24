@@ -187,17 +187,6 @@ namespace VerifiedXCore.Tests
             await RefusedForTheFee(server, NextStart(webWallet, owner).Start);
         }
 
-        /// <summary>The next start, its attempt timed by the node that coordinates it, which signed it so many seconds ago (<see cref="NextStart"/>).</summary>
-        private (FrostDKGStartRequest Start, Func<string, string> Sign) SignedAgo(bool webWallet, V owner, int seconds)
-        {
-            var (start, sign) = NextStart(webWallet, owner);
-            if (webWallet) start.OwnerTimestamp = start.Timestamp;                  // the owner signed every attempt at once
-            start.Timestamp -= seconds;
-            if (!webWallet) start.LeaderSignature = SignedBy(owner, $"{start.SessionId}.{start.LeaderAddress}.{start.Timestamp}");
-            start.BodySignature = sign(FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(start)));
-            return (start, sign);
-        }
-
         /// <summary>This validator stops and starts again: what it holds in memory is gone.</summary>
         private static void Restart(int stoppedSeconds = 30)
         {
@@ -211,14 +200,13 @@ namespace VerifiedXCore.Tests
         /// A validator restarts between two attempts of a creation that paid, and others fill its places. The place is the creation's still, though
         /// the fee counts no more: for its next start, and the one after that. Its leader can give it back, and so it can after a second restart.
         /// No start from before a restart takes it, sent on by a participant: not the one that had it last, nor one before that, nor one that was
-        /// refused for the fee. Where a web wallet's coordinator does not time each attempt, they share one time, and only the last is known.
+        /// refused, before the fee was paid or while another start had the place.
         /// </summary>
         [Theory]
         [InlineData(true, false)]
         [InlineData(false, false)]
         [InlineData(true, true)]
-        [InlineData(true, false, false)]
-        public async Task APlaceKeptForACreationThatPaid_IsItsOwnAfterARestart(bool webWallet, bool duringTheAttempt, bool timed = true)
+        public async Task APlaceKeptForACreationThatPaid_IsItsOwnAfterARestart(bool webWallet, bool duringTheAttempt)
         {
             using var server = await ParticipantServer();
             using var gate = Gate(atTheHeight: true);
@@ -226,18 +214,19 @@ namespace VerifiedXCore.Tests
             var (owner, other) = (Signers[3], FundedKey());
             using var room = new FewPlaces(owner.Address) { Paid = 0M };
             OthersTakeEveryFreePlace();
-            var secondsAgo = 600;
-            (FrostDKGStartRequest Start, Func<string, string> Sign) Next() => timed ? SignedAgo(webWallet, owner, secondsAgo -= 60) : NextStart(webWallet, owner);
-            var (start, sign) = Next();
+            var (start, sign) = NextStart(webWallet, owner);
             await RefusedForTheFee(server, start);
             await Abort(server, AbortOf(start, sign));
             var earlier = new List<FrostDKGStartRequest> { start };
             room.Paid = FrostSessionStorage.DkgPriorityFeePerPlace;
-            (start, sign) = Next();
+            (start, sign) = NextStart(webWallet, owner);
             await Taken(server, start);
             room.Paid = 0M;                                                         // it counts no more
             for (var again = 0; again < 3; again++)
             {
+                checks.Now += 60_000;
+                earlier.Add(NextStart(webWallet, owner).Start);                     // of another creation of its own
+                await RefusedForTheFee(server, earlier.Last());
                 if (!duringTheAttempt) Assert.Equal(HttpStatusCode.OK, (await Abort(server, AbortOf(start, sign))).Status);
                 var before = Assert.Single(KeptPlaces());
                 Restart();
@@ -250,7 +239,7 @@ namespace VerifiedXCore.Tests
                 await RefusedForTheFee(server, NextStart(webWallet, other).Start);
 
                 earlier.Add(start);
-                foreach (var copied in timed ? earlier : earlier.TakeLast(1))
+                foreach (var copied in earlier)
                 {
                     checks.Now += 60_000;
                     var (copyStatus, copyBody) = await TryStart(server, ForwardedFrom, copied);
@@ -260,7 +249,7 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(start.SessionId, Assert.Single(KeptPlaces()).TakenBy);
 
                 checks.Now += 60_000;
-                (start, sign) = Next();
+                (start, sign) = NextStart(webWallet, owner);
                 await Taken(server, start);
             }
             // The creation has its key elsewhere: what this validator is told then holds after a restart too.
@@ -268,6 +257,32 @@ namespace VerifiedXCore.Tests
             Assert.Empty(KeptPlaces());
             Restart();
             Assert.Empty(KeptPlaces());
+        }
+
+        /// <summary>One fee keeps one place. A start of the leader's that had another, there being room, does not take the kept one after a restart, sent on by a participant.</summary>
+        [Fact]
+        public async Task AStartThatHadAnotherPlace_DoesNotTakeTheKeptOneAfterARestart()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var owner = Signers[3];
+            using var room = new FewPlaces(owner.Address);
+            var starts = new[] { NextStart(true, owner), NextStart(true, owner) };
+            foreach (var (start, _) in starts) await Taken(server, start);
+            foreach (var (start, sign) in starts) Assert.Equal(HttpStatusCode.OK, (await Abort(server, AbortOf(start, sign))).Status);
+            Assert.Equal(starts[0].Start.SessionId, Assert.Single(KeptPlaces()).TakenBy);
+            Restart();
+            OthersTakeEveryFreePlace();
+            foreach (var (start, _) in starts)
+            {
+                checks.Now += 60_000;
+                var (status, body) = await TryStart(server, ForwardedFrom, start);
+                Assert.Equal(HttpStatusCode.TooManyRequests, status);
+                Assert.Contains(FrostSessionStorage.DkgStartUsedReason, body);
+            }
+            checks.Now += 60_000;
+            await Taken(server, NextStart(true, owner).Start);
         }
 
         /// <summary>A place is not kept longer for a restart: not past its ten minutes, nor where another leader that paid has it by then; nor without end, where the clock was set back.</summary>
