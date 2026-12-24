@@ -61,7 +61,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Base gas address + ETH balance so the user can fund gas during the BTC-withdrawal window).
         /// </summary>
         public static S3CAutoBridgeState StartAutoBridge(string s3cContractUID, string requesterAddress,
-            decimal amount, string evmDestination)
+            decimal amount, string evmDestination, decimal? priorityFee = null)
         {
             var now = TimeUtil.GetTime();
             var state = new S3CAutoBridgeState
@@ -70,6 +70,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 S3CContractUID = s3cContractUID,
                 RequesterAddress = requesterAddress,
                 RequestedAmount = amount,
+                PriorityFee = priorityFee,
                 EvmDestination = evmDestination,
                 Status = S3CAutoBridgeStatus.ResolvingCompanion,
                 StartedTimestamp = now,
@@ -116,8 +117,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (companion == null)
                 {
                     Set(s, S3CAutoBridgeStatus.CreatingCompanion);
-                    var created = await CreateCompanion(s.RequesterAddress, s.S3CContractUID);
-                    if (created == null) { Set(s, S3CAutoBridgeStatus.Failed, "Companion creation failed (public DKG)."); return; }
+                    string? why = null;
+                    var created = await CreateCompanion(s.RequesterAddress, s.S3CContractUID, s.PriorityFee, reason => why = reason);
+                    if (created == null) { Set(s, S3CAutoBridgeStatus.Failed, "Companion creation failed (public DKG)." + (string.IsNullOrEmpty(why) ? "" : " " + why)); return; }
                     s.PublicScUID = created.Value.scUID;
                     s.PublicDepositAddress = created.Value.depositAddress;
                     s.CompanionCreateTxHash = created.Value.txHash;
@@ -312,12 +314,13 @@ namespace VerifiedXCore.Bitcoin.Services
 
         // §12.2: create a public companion linked to the S3C contract via the live ceremony path
         // (forcePublic so the DKG uses the public pool even on an S3C-configured node).
-        private static async Task<(string scUID, string depositAddress, string? txHash)?> CreateCompanion(string requester, string s3cUID)
+        // The reason its ceremony failed is handed to `failed`: it may name the priority fee that would have won it its places.
+        private static async Task<(string scUID, string depositAddress, string? txHash)?> CreateCompanion(string requester, string s3cUID, decimal? priorityFee, Action<string?> failed)
         {
             try
             {
                 var controller = new VBTCController();
-                var initJson = await controller.InitiateMPCCeremony(requester, forcePublic: true);
+                var initJson = await controller.InitiateMPCCeremony(requester, forcePublic: true, priorityFee: priorityFee);
                 var initObj = JObject.Parse(initJson);
                 if (initObj["Success"]?.ToObject<bool>() != true) return null;
                 var ceremonyId = initObj["CeremonyId"]?.ToObject<string>();
@@ -325,7 +328,11 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 // Wait on the shared in-memory ceremony state until completion.
                 var finished = await WaitForCeremony(ceremonyId);
-                if (finished == false) return null;
+                if (finished == false)
+                {
+                    failed(VBTCController.HeldCeremony(ceremonyId)?.ErrorMessage);
+                    return null;
+                }
                 if (finished == null)
                 {
                     await controller.CancelCeremony(ceremonyId, requester); // no longer waited for: it pays no priority fee from here
