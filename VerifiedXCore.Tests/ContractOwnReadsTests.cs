@@ -120,10 +120,14 @@ namespace VerifiedXCore.Tests
             var reads = CountReads();
             for (var i = 0; i < 2; i++)
             {
-                Assert.Equal(good, Assert.Single(VBTCChainView.VaultsFor(holder.Address)).SmartContractUID);
-                Assert.Equal(good, Assert.Single(VBTCChainView.VaultsOwnedBy(owner.Address)).SmartContractUID);
-                Assert.Contains(VBTCChainView.AllVaults(), v => v.SmartContractUID == good);
-                Assert.DoesNotContain(VBTCChainView.AllVaults(), v => v.SmartContractUID == heavy);
+                Assert.Equal(good, Assert.Single(VBTCChainView.VaultsFor(holder.Address, out var complete)));
+                Assert.True(complete);
+                var (owned, all) = (new List<string>(), new List<string>());
+                Assert.Null(VBTCChainView.ForEachVault(owner.Address, null, v => owned.Add(v.SmartContractUID)));
+                Assert.Null(VBTCChainView.ForEachVault(null, null, v => all.Add(v.SmartContractUID)));
+                Assert.Equal(good, Assert.Single(owned));
+                Assert.Contains(good, all);
+                Assert.DoesNotContain(heavy, all);
                 var plan = await VBTCService.BuildTransferAllocationPlan(holder.Address, 0.5M);
                 Assert.True(plan.Ok, plan.Error);
                 Assert.Equal(good, Assert.Single(plan.Allocations).SCUID);
@@ -202,7 +206,7 @@ namespace VerifiedXCore.Tests
                 Assert.NotNull(FrostSigningAuthorization.ResolveDepositAddressForContract(uid));
                 Assert.NotEmpty(VBTCService.ResolveContractSnapshot(uid));
                 Assert.NotNull(VBTCChainView.GetVault(uid));
-                Assert.Equal(uid, Assert.Single(VBTCChainView.VaultsFor(holder.Address)).SmartContractUID);
+                Assert.Equal(uid, Assert.Single(VBTCChainView.VaultsFor(holder.Address, out _)));
                 Assert.Equal(uid, AccountData.ReadForRestore(uid, state.ContractData).SmartContractUID);
                 Assert.Equal((1, 1), (await VBTCService.BackfillLocalVBTCContracts()) is var (_, involved, created, _) ? (involved, created) : default);
                 Assert.NotNull(VBTCContractV2.GetContract(uid));

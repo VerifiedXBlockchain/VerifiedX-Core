@@ -109,11 +109,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var rows = Entries().Find(x => x.ContractUid == uid)
                 .Where(e => string.Equals(e.ContractUid, uid, StringComparison.Ordinal) && e.Balance != 0M)
                 .OrderBy(e => e.Address, StringComparer.Ordinal)
-                .Select(e => e.Balance > 0M
-                    ? new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = e.Address, Amount = e.Balance }
-                    : new SmartContractStateTreiTokenizationTX { FromAddress = e.Address, ToAddress = "-", Amount = e.Balance })
+                .Select(e => AsRow(e.Address, e.Balance))
                 .ToList();
             rows.AddRange(Pending(contract));
+            return rows;
+        }
+
+        private static SmartContractStateTreiTokenizationTX AsRow(string holder, decimal balance) => balance > 0M
+            ? new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = holder, Amount = balance }
+            : new SmartContractStateTreiTokenizationTX { FromAddress = holder, ToAddress = "-", Amount = balance };
+
+        /// <summary>Those of <see cref="Rows"/> that name the holder <paramref name="address"/>. Moved: no other holder's entry is read.</summary>
+        public static IReadOnlyList<SmartContractStateTreiTokenizationTX> RowsNaming(SmartContractStateTrei? contract, string address)
+        {
+            bool Names(SmartContractStateTreiTokenizationTX row) => row.FromAddress == address || row.ToAddress == address;
+            if (!Moved(contract)) return Rows(contract).Where(Names).ToList();
+            var rows = new List<SmartContractStateTreiTokenizationTX>();
+            if (IsHolder(address) && Stored(contract!, address, out _) is var balance && balance != 0M) rows.Add(AsRow(address, balance));
+            rows.AddRange(Pending(contract!).Where(Names));
             return rows;
         }
 
@@ -217,6 +230,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return false;
         }
 
+        /// <summary>The index (name and expression) a holder's entries are read by in the order they were last changed (<see cref="ChangeOrder"/>).</summary>
+        internal const string HolderIndexName = "HolderByChange";
+        internal const string HolderIndexExpression = "IIF(LENGTH($.Address) <= 128, $.Address + '|' + " + ChangeOrder.HeightExpression + " + '|' + $._id, '')";
+
+        /// <summary>
+        /// The contracts whose moved ledger names <paramref name="address"/> (<see cref="Names"/>), by the UID state stores, read from its
+        /// own entries by <see cref="ChangeOrder.After"/>. Null for an entry that does not name it.
+        /// </summary>
+        internal static IEnumerable<(string Place, string? ContractUid)> MovedLedgersNaming(string address, string place) =>
+            ChangeOrder.After(Entries, HolderIndexExpression, address, place, q => q, e => ChangeOrder.Key(e.Address, e.LastModifiedHeight, e.Id))
+                .Select(r => (r.Place, string.Equals(r.Row.Address, address, StringComparison.Ordinal)
+                    && (r.Row.Balance != 0M || IsClaimant(r.Row.ContractUid, address)) ? r.Row.ContractUid : null));
+
         /// <summary>Whether the contract's ledger names one of <paramref name="addresses"/> (<see cref="Names"/>).</summary>
         public static bool NamesAny(SmartContractStateTrei? contract, ICollection<string> addresses)
         {
@@ -278,8 +304,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>Whether an open claim of the vault names <paramref name="address"/>: a count kept in state from VaultFiguresHeight, read from the vault's open rows before.</summary>
-        private static bool IsClaimant(SmartContractStateTrei contract, string address) =>
-            VaultClaims.Kept ? VaultClaims.IsClaimant(contract.SmartContractUID, address) : BtcVaultLedger.OpenClaimants(contract.SmartContractUID).Contains(address);
+        private static bool IsClaimant(SmartContractStateTrei contract, string address) => IsClaimant(contract.SmartContractUID, address);
+
+        private static bool IsClaimant(string contractUid, string address) =>
+            VaultClaims.Kept ? VaultClaims.IsClaimant(contractUid, address) : BtcVaultLedger.OpenClaimants(contractUid).Contains(address);
 
         private static IEnumerable<string> PendingHolders(SmartContractStateTrei contract) =>
             Pending(contract).SelectMany(r => new[] { r.FromAddress, r.ToAddress }).Where(IsHolder).Distinct(StringComparer.Ordinal)!;
