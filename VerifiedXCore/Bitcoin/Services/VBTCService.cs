@@ -621,8 +621,8 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             if (RuleHeight < Globals.PathAuditRulesHeight || !IsVbtcV2Contract(scState)) return null;
             if (!JudgedBelowTheTextCount && Attestation.BtcAttestBalance.IsAttestedVault(scState.SmartContractUID))
-                // Code that was read and is no vault's names nobody who signs for it: nothing is bridged from it, as from an S3C vault. A run
-                // that failed is not taken for that, whatever failed it: a valid lock is not refused because this node could not run the code now.
+                // Code that is no vault's names nobody who signs for it: nothing is bridged from it, as from an S3C vault. Code this node could not
+                // run now (its memory) is not taken for that: a valid lock is not refused for it.
                 return VBTCChainView.FromState(scState, out var read)?.Feature is { } made
                     ? new VaultFacts(false, made.IsS3C, made.DepositAddress, made.ValidatorAddressesSnapshot?.Distinct(StringComparer.Ordinal).ToArray())
                     : new VaultFacts(false, read, null, null);

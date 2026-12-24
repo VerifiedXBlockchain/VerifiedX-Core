@@ -249,21 +249,23 @@ function getProperties(p : string) : any
 
         /// <summary>
         /// Below the height a judgement that finds no vault lets the code of a watched one be replaced, by code that is no vault's: that reads
-        /// the clock, and so says one thing or another by when it is read, or that has a second feature. It is none to any node, whenever it
-        /// read it first, and nothing is bridged from it.
+        /// the clock, and so says one thing or another by when it is read, that has a second feature, that fails each time, or a text that is no
+        /// code at all. It is none to any node, whenever it read it first, and nothing is bridged from it.
         /// </summary>
         [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public async Task AWatchedVaultsCode_ReplacedByOneThatIsNoVaults_IsNoVaultsOnAnyNode(bool readsTheClock)
+        [InlineData("reads the clock")]
+        [InlineData("has a second feature")]
+        [InlineData("fails")]
+        [InlineData("is no code")]
+        public async Task AWatchedVaultsCode_ReplacedByOneThatIsNoVaults_IsNoVaultsOnAnyNode(string which)
         {
             using var gates = new KeyShareHoldGates();
             using var heights = new ReadHeights();
             var (uid, stillHere) = await VaultWithAHolderGone(PastWhatAJudgedReadHas, hidden: true);
             var now = TimeUtil.GetTime();
             var source = NEW29_ContractCodeTests.Source(VbtcTestContracts.VaultContractData(uid, Minter.Address, BtcAttestStore.ScriptRowForVault(uid)!.DepositAddress, isS3C: true, snapshot: Signers.Select(s => s.Address)));
-            var body = !readsTheClock
-                ? AnswersByALimit(NEW29_ContractCodeTests.Body(source.Replace("function GetNFTFeatures() : string", "function OneFeature() : string")
+            var body = which == "fails" ? NEW29_ContractCodeTests.Body("var x = 1\n") : which == "is no code" ? "this is no contract body!"
+                : which == "has a second feature" ? AnswersByALimit(NEW29_ContractCodeTests.Body(source.Replace("function GetNFTFeatures() : string", "function OneFeature() : string")
                     + "\nlet MultiAssetCount = 0\nfunction GetNFTFeatures() : string\n{\nreturn \"14:2\"\n}\n"), Minter.Address, PastWhatAJudgedReadHas, hidden: true)
                 : NEW29_ContractCodeTests.Body(source.Replace("function GetIsStC() : string", "function NamedStC() : string")
                 + $"\nfunction GetIsStC() : string\n{{\nif(dateProc(\"{DateTimeOffset.FromUnixTimeSeconds(now - 60).UtcDateTime.Ticks}\") == true) {{ return \"true\" }}\nreturn \"false\"\n}}\n");
@@ -503,38 +505,44 @@ function getProperties(p : string) : any
         }
 
         /// <summary>
-        /// An ordinary vault's code that cannot be read at one moment on one node (its memory, say) is not taken for an S3C vault's: a lock
-        /// every other node takes is not refused there.
+        /// A vault's code that cannot be read at one moment on one node, for its memory or for a race, is read again: a lock is judged there as on
+        /// every other node, of an ordinary vault and of an S3C one. A node that stays short of memory refuses no lock of an ordinary vault for it.
         /// </summary>
         [Theory]
-        [InlineData(false, true)]
-        [InlineData(false, false)]
-        [InlineData(true, true)]
-        [InlineData(true, false)]
-        public async Task ALockOfAVaultWhoseCodeCannotBeReadNow_IsNotRefused(bool theText, bool outOfMemory)
+        [InlineData(false, true, 1)]
+        [InlineData(false, true, int.MaxValue)]
+        [InlineData(false, false, 1)]
+        [InlineData(true, true, 1)]
+        [InlineData(true, true, int.MaxValue)]
+        [InlineData(true, false, 1)]
+        public async Task ALockOfAVaultWhoseCodeCannotBeReadNow_IsJudgedAsOnEveryNode(bool theText, bool outOfMemory, int times)
         {
             using var heights = new ReadHeights();
             await Start();
-            var vault = await CreateVault(Tip + 1, keyHolders: Signers);
-            await Deposit(vault.Script, 300_000);
+            var vaults = new[] { await CreateVault(Tip + 1, keyHolders: Signers), await CreateVault(Tip + 1, keyHolders: Signers, isS3C: true) };
+            await Deposit(vaults[0].Script, 300_000);
             for (var i = 0; i < 10; i++) await Apply(Tip + 1);
             Globals.ContractTextReadCountHeight = Tip + 1;
             Restart();
             ForgetTexts();
-            var code = SmartContractStateTrei.GetSmartContractState(vault.Uid)!.ContractData;
-            var faults = 0;
+            var codes = vaults.Select(v => SmartContractStateTrei.GetSmartContractState(v.Uid)!.ContractData).ToList();
+            var faults = new int[2];
             void Fail(string read)
             {
-                if (read != code) return;
-                faults++;
+                var of = codes.IndexOf(read);
+                if (of < 0 || faults[of] >= times) return;
+                faults[of]++;
                 throw outOfMemory ? new OutOfMemoryException() : new InvalidOperationException("collection was modified");
             }
             try
             {
                 if (theText) LedgerIntegrityRules.ParseFactsForTests = Fail; else SmartContractMain.DecompileForTests = Fail;
-                var (ok, why) = await Verify(LockOf(vault.Uid), Tip + 1);
+                var (ok, why) = await Verify(LockOf(vaults[0].Uid), Tip + 1);
                 Assert.True(ok, why);
-                Assert.True(faults > 0);
+                Assert.True(faults[0] > 0);
+                if (!theText && times > 1) return;                                                                    // of an S3C vault it is not answered rightly then
+                await Refused(LockOf(vaults[1].Uid), "bridge is not available for S3C contracts");
+                Assert.True(faults[1] > 0);
             }
             finally { SmartContractMain.DecompileForTests = null; LedgerIntegrityRules.ParseFactsForTests = null; }
         }
