@@ -58,65 +58,44 @@ namespace VerifiedXCore.Models
             }
         }
 
+        /// <summary>
+        /// Whether this process recorded its start, and so cleared the mark of the last clean shutdown: only then is the mark
+        /// its own to set when it ends.
+        /// </summary>
+        internal static bool StartRecorded;
+
+        /// <summary>
+        /// Clears the clean-shutdown mark for the run that begins, on disk before it returns: a commit alone is still in memory,
+        /// and a process that ended before it was written would leave the mark of the run before.
+        /// </summary>
         public static async Task InitiateStartupUpdate()
         {
-            var settingsDb = GetSettingsDb();
-
-            if (settingsDb != null)
+            try
             {
                 var settingRec = GetSettings();
-                if(settingRec != null )
-                {
-                    settingRec.LastStartup = DateTime.Now;
-                    settingRec.CorrectShutdown = false;
-
-                    settingsDb.UpdateSafe(settingRec);
-                }
-                
+                if (settingRec == null) return;
+                settingRec.LastStartup = DateTime.Now;
+                settingRec.CorrectShutdown = false;
+                if (DbContext.SaveOnDisk(DbContext.DB_Settings, () => GetSettingsDb()!.Update(settingRec)) is { } failed)
+                    ErrorLogUtility.LogError($"The start of this run could not be recorded ({failed}): if it does not end cleanly, the next start may not see that.", "Settings.InitiateStartupUpdate()");
+                StartRecorded = true;
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"The start of this run could not be recorded: {ex.Message}", "Settings.InitiateStartupUpdate()");
             }
         }
 
-        public static async Task InitiateShutdownUpdate()
+        /// <summary>
+        /// Marks the shutdown clean. Only NodeShutdown calls it, once every other store is closed; the write is on disk when the
+        /// settings store is closed after it (DbContext.CloseWithAllOnDisk).
+        /// </summary>
+        internal static void MarkCleanShutdown()
         {
-            var settingsDb = GetSettingsDb();
-
-            if (settingsDb != null)
-            {
-                var settingRec = GetSettings();
-                if(settingRec != null )
-                {
-                    settingRec.LastShutdown = DateTime.Now;
-                    settingRec.CorrectShutdown = true;
-
-                    settingsDb.UpdateSafe(settingRec);
-
-                    DbContext.DB_Settings.Commit();
-
-                    await Task.Delay(500);
-                }
-            }
-
-            if(!string.IsNullOrEmpty(Globals.ValidatorAddress))
-            {
-                Globals.LastProofBlockheight = 999_999_999_999_999_999;
-                bool run = true;
-                while (run)
-                {
-                    foreach (var proof in Globals.WinningProofs)
-                    {
-                        if (proof.Value != null)
-                        {
-                            if (proof.Value.Address == Globals.ValidatorAddress)
-                            {
-                                await Task.Delay(10000);
-                                continue;
-                            }
-                        }
-                    }
-
-                    run = false;
-                }
-            }
+            var settingRec = GetSettings() ?? throw new InvalidOperationException("the settings could not be read");
+            settingRec.LastShutdown = DateTime.Now;
+            settingRec.CorrectShutdown = true;
+            if (!GetSettingsDb()!.Update(settingRec)) throw new InvalidOperationException("the settings record was not found");
         }
     }
 }

@@ -700,40 +700,71 @@ namespace VerifiedXCore.Data
             }
         }
 
+        /// <summary>Every open store, by the name of its property here.</summary>
+        internal static List<(string Name, LiteDatabase Db)> Stores() =>
+            typeof(DbContext).GetProperties(System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic)
+                .Where(p => p.PropertyType == typeof(LiteDatabase))
+                .Select(p => (p.Name, Db: (LiteDatabase?)p.GetValue(null)))
+                .Where(x => x.Db != null).Select(x => (x.Name, x.Db!)).ToList();
+
+        /// <summary>
+        /// Runs a checkpoint or a close of a store, again when it throws: the store's own wait for its log writer can fail
+        /// although every commit took effect, and succeeds once the writer has caught up. Null when it went through, or why not.
+        /// A wait for a lock is not repeated: it has waited its time.
+        /// </summary>
+        private static string? Retried(Action step)
+        {
+            for (var attempt = 1; ; attempt++)
+            {
+                try { step(); return null; }
+                catch (Exception ex)
+                {
+                    if (attempt == 10 || ex is LiteException { ErrorCode: LiteException.LOCK_TIMEOUT }) return (ex.InnerException ?? ex).Message;
+                    Thread.Sleep(100);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Makes a write and puts it on disk before it returns. A commit only hands its pages to the store's log writer; a
+        /// checkpoint returns once they are in the data file. Null when it went through, or why not.
+        /// </summary>
+        internal static string? SaveOnDisk(LiteDatabase db, Action write)
+        {
+            try { write(); }
+            catch (Exception ex) { return ex.Message; }
+            return Retried(() => db.Checkpoint());
+        }
+
+        /// <summary>
+        /// Closes a store for good with every commit it returned from on disk: a checkpoint first, which waits for the
+        /// transactions under way, then the close. A close skips its own checkpoint while a transaction is open on another
+        /// thread and drops what its writer still held, so a log that grew after the checkpoint is a failure. Null when it is
+        /// closed with everything on disk, or why not.
+        /// </summary>
+        internal static string? CloseWithAllOnDisk(string name, LiteDatabase db)
+        {
+            long logThen = 0;
+            var file = "";
+            var failed = Retried(() =>
+            {
+                db.Checkpoint();
+                var info = db.GetCollection("$database").FindAll().First();
+                (file, logThen) = (info["name"].AsString, info["logFileSize"].AsInt64);
+            }) ?? Retried(db.Dispose);
+            if (failed != null) return $"{name}: {failed}";
+            var log = new FileInfo(Path.Combine(GetPathUtility.GetDatabasePath(), $"{Path.GetFileNameWithoutExtension(file)}-log{Path.GetExtension(file)}"));
+            return log.Exists && log.Length > logThen ? $"{name}: it was written to while it closed" : null;
+        }
+
         public static void CloseDB()
         {
             Services.StateSnapshotService.StopRebuild(); // no background snapshot copy may read a store being closed
             using var closing = DbBackgroundWork.BeginClose(); // nor any other background work (DbBackgroundWork) while the stores are disposed
-            DB.Dispose();
-            DB_Mempool.Dispose();
-            DB_Wallet.Dispose();
-            DB_HD_Wallet.Dispose();
-            DB_Peers.Dispose();
-            DB_Banlist.Dispose();
-            DB_WorldStateTrei.Dispose();
-            DB_AccountStateTrei.Dispose();
-            DB_Config.Dispose();
-            DB_Assets.Dispose();
-            DB_AssetQueue.Dispose();
-            DB_SmartContractStateTrei.Dispose();
-            DB_Beacon.Dispose();
-            DB_DNR.Dispose();
-            DB_DST.Dispose();
-            DB_DecShopStateTrei.Dispose();
-            DB_Keystore.Dispose();
-            DB_TopicTrei.Dispose();
-            DB_Vote.Dispose();
-            DB_Settings.Dispose();
-            DB_Reserve.Dispose();
-            DB_Blockchain.Dispose();
-            DB_Bitcoin.Dispose();
-            DB_TokenizedWithdrawals.Dispose();
-            DB_VBTCWithdrawalRequests.Dispose();
-            DB_vBTC.Dispose();
-            DB_Shares.Dispose();
-            DB_Privacy.Dispose();
-            DB_BtcAttest.Dispose();
-            DB_Snapshot.Dispose();
+            var failed = new List<string>();
+            foreach (var store in Stores())                      // one that does not close does not keep the others open
+                if (Retried(store.Db.Dispose) is { } why) failed.Add($"{store.Name}: {why}");
+            if (failed.Count > 0) throw new IOException($"{failed.Count} store(s) did not close: {string.Join("; ", failed)}");
         }
 
         public static async Task CheckPoint()

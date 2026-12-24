@@ -109,6 +109,8 @@ namespace VerifiedXCore
             }
 
 
+            NodeShutdown.HandleSignals();
+
             // Start monitoring service if warden_monitoring is enabled
             if (Globals.IsWardenMonitoring)
             {
@@ -1141,26 +1143,11 @@ namespace VerifiedXCore
 
                 if (commandResult == "_EXIT")
                 {
-                    Globals.StopAllTimers = true;
                     Console.WriteLine("Closing and Exiting Wallet Application.");
-                    while (Globals.TreisUpdating)
-                    {
-                        await Task.Delay(100);
-                        //waiting for treis to stop
-                    }
-
-                    await Settings.InitiateShutdownUpdate();
-                    
-                    // Use exit code 99 to signal intentional user exit to warden
                     if (Globals.IsWardenMonitoring)
-                    {
                         Console.WriteLine("Signaling warden to stop...");
-                        Environment.Exit(99);
-                    }
-                    else
-                    {
-                        Environment.Exit(0);
-                    }
+                    // Use exit code 99 to signal intentional user exit to warden
+                    await NodeShutdown.ExitAsync(Globals.IsWardenMonitoring ? 99 : 0, "exit command");
                 }
 
                 Console.WriteLine(commandResult);

@@ -1,5 +1,6 @@
 ﻿using VerifiedXCore.Commands;
 using VerifiedXCore.Models;
+using VerifiedXCore.Services;
 using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -19,33 +20,26 @@ namespace VerifiedXCore.Utilities
                 LogUtility.Log("Send exit has been called. Closing Wallet.", "WindowsUtilities.AdjAutoRestart()");
                 Globals.StopAllTimers = true;
                 await shutDownDelay;
-                while (Globals.TreisUpdating)
+                await NodeShutdown.ExitAsync(0, "restart", () =>
                 {
-                    await Task.Delay(300);
-                    //waiting for treis to stop
-                }
+                    Environment.SetEnvironmentVariable("VFX-Restart", "1", EnvironmentVariableTarget.User);
+                    var exeLocation = Path.GetDirectoryName(Assembly.GetEntryAssembly().Location);
 
-                await Settings.InitiateShutdownUpdate();
+                    var path = exeLocation + @$"{Path.DirectorySeparatorChar}VerifiedXCore.dll";
+                    var command = $"clear; echo 'Hello, World!'; sleep 2; echo 'Goodbye, World!'; screen -S mainnet -p 0 -X stuff \"dotnet {path}^M\"";
 
-                Environment.SetEnvironmentVariable("VFX-Restart", "1", EnvironmentVariableTarget.User);
-                var exeLocation = Path.GetDirectoryName(Assembly.GetEntryAssembly().Location);
+                    var escapedArgs = command.Replace("\"", "\\\"");
 
-                var path = exeLocation + @$"{Path.DirectorySeparatorChar}VerifiedXCore.dll";
-                var command = $"clear; echo 'Hello, World!'; sleep 2; echo 'Goodbye, World!'; screen -S mainnet -p 0 -X stuff \"dotnet {path}^M\"";
-
-                var escapedArgs = command.Replace("\"", "\\\"");
-
-                ProcessStartInfo info = new ProcessStartInfo
-                {
-                    FileName = "/bin/bash",
-                    UseShellExecute = false,
-                    WorkingDirectory = Path.GetDirectoryName(exeLocation),
-                    Arguments = $"-c \"{escapedArgs}\"",
-                };
-                //info.Arguments = path;
-                Process.Start(info);
-
-                Environment.Exit(0);
+                    ProcessStartInfo info = new ProcessStartInfo
+                    {
+                        FileName = "/bin/bash",
+                        UseShellExecute = false,
+                        WorkingDirectory = Path.GetDirectoryName(exeLocation),
+                        Arguments = $"-c \"{escapedArgs}\"",
+                    };
+                    //info.Arguments = path;
+                    Process.Start(info);
+                });
             }
             catch (Exception ex)
             {
@@ -61,33 +55,26 @@ namespace VerifiedXCore.Utilities
                 LogUtility.Log("Send exit has been called. Closing Wallet.", "WindowsUtilities.AdjAutoRestart()");
                 Globals.StopAllTimers = true;
                 await shutDownDelay;
-                while (Globals.TreisUpdating)
+                await NodeShutdown.ExitAsync(0, "restart", () =>
                 {
-                    await Task.Delay(300);
-                    //waiting for treis to stop
-                }
+                    Environment.SetEnvironmentVariable("VFX-Restart", "1", EnvironmentVariableTarget.User);
+                    var exeLocation = Path.GetDirectoryName(Assembly.GetEntryAssembly().Location);
 
-                await Settings.InitiateShutdownUpdate();
+                    var path = exeLocation + @$"{Path.DirectorySeparatorChar}VerifiedXCore.dll";
+                    var command = $"clear; echo 'Hello, World!'; sleep 2; echo 'Goodbye, World!'; screen -S mainnet -p 0 -X stuff \"dotnet {path}^M\"";
 
-                Environment.SetEnvironmentVariable("VFX-Restart", "1", EnvironmentVariableTarget.User);
-                var exeLocation = Path.GetDirectoryName(Assembly.GetEntryAssembly().Location);
+                    var escapedArgs = command.Replace("\"", "\\\"");
 
-                var path = exeLocation + @$"{Path.DirectorySeparatorChar}VerifiedXCore.dll";
-                var command = $"clear; echo 'Hello, World!'; sleep 2; echo 'Goodbye, World!'; screen -S mainnet -p 0 -X stuff \"dotnet {path}^M\"";
-
-                var escapedArgs = command.Replace("\"", "\\\"");
-
-                ProcessStartInfo info = new ProcessStartInfo
-                {
-                    FileName = "/bin/bash",
-                    UseShellExecute = false,
-                    WorkingDirectory = Path.GetDirectoryName(exeLocation),
-                    Arguments = $"-c \"{escapedArgs}\"",
-                };
-                //info.Arguments = path;
-                Process.Start(info);
-
-                Environment.Exit(0);
+                    ProcessStartInfo info = new ProcessStartInfo
+                    {
+                        FileName = "/bin/bash",
+                        UseShellExecute = false,
+                        WorkingDirectory = Path.GetDirectoryName(exeLocation),
+                        Arguments = $"-c \"{escapedArgs}\"",
+                    };
+                    //info.Arguments = path;
+                    Process.Start(info);
+                });
             }
             catch(Exception ex)
             {
@@ -120,33 +107,26 @@ namespace VerifiedXCore.Utilities
                             LogUtility.Log("Send exit has been called. Closing Wallet.", "WindowsUtilities.AdjAutoRestart()");
                             Globals.StopAllTimers = true;
                             await shutDownDelay;
-                            while (Globals.TreisUpdating)
+                            await NodeShutdown.ExitAsync(0, "restart", () =>
                             {
-                                await Task.Delay(300);
-                                //waiting for treis to stop
-                            }
+                                Environment.SetEnvironmentVariable("VFX-Restart", "1", EnvironmentVariableTarget.User);
+                                var exeLocation = Path.GetDirectoryName(Assembly.GetEntryAssembly().Location);
 
-                            await Settings.InitiateShutdownUpdate();
+                                var path = exeLocation + @$"{Path.DirectorySeparatorChar}VerifiedXCore.dll";
+                                var command = $"clear; echo 'Hello, World!'; sleep 2; echo 'Goodbye, World!'; screen -S mainnet -p 0 -X stuff \"dotnet {path}^M\"";
 
-                            Environment.SetEnvironmentVariable("VFX-Restart", "1", EnvironmentVariableTarget.User);
-                            var exeLocation = Path.GetDirectoryName(Assembly.GetEntryAssembly().Location);
+                                var escapedArgs = command.Replace("\"", "\\\"");
 
-                            var path = exeLocation + @$"{Path.DirectorySeparatorChar}VerifiedXCore.dll";
-                            var command = $"clear; echo 'Hello, World!'; sleep 2; echo 'Goodbye, World!'; screen -S mainnet -p 0 -X stuff \"dotnet {path}^M\"";
-
-                            var escapedArgs = command.Replace("\"", "\\\"");
-
-                            ProcessStartInfo info = new ProcessStartInfo
-                            {
-                                FileName = "/bin/bash",
-                                UseShellExecute = false,
-                                WorkingDirectory = Path.GetDirectoryName(exeLocation),
-                                Arguments = $"-c \"{escapedArgs}\"",
-                            };
-                            //info.Arguments = path;
-                            Process.Start(info);
-
-                            Environment.Exit(0);
+                                ProcessStartInfo info = new ProcessStartInfo
+                                {
+                                    FileName = "/bin/bash",
+                                    UseShellExecute = false,
+                                    WorkingDirectory = Path.GetDirectoryName(exeLocation),
+                                    Arguments = $"-c \"{escapedArgs}\"",
+                                };
+                                //info.Arguments = path;
+                                Process.Start(info);
+                            });
                         }
                     }
                     finally

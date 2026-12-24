@@ -1,5 +1,6 @@
 ﻿using VerifiedXCore.Commands;
 using VerifiedXCore.Models;
+using VerifiedXCore.Services;
 using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -61,21 +62,15 @@ namespace VerifiedXCore.Utilities
             LogUtility.Log("Send exit has been called. Closing Wallet.", "WindowsUtilities.ClientRestart()");
             Globals.StopAllTimers = true;
             await shutDownDelay;
-            while (Globals.TreisUpdating)
-            {
-                await Task.Delay(300);
-                //waiting for treis to stop
-            }
-            await Settings.InitiateShutdownUpdate();
             await BaseCommandServices.ConsensusNodeInfo();
-
-            Environment.SetEnvironmentVariable("VFX-Restart", "1", EnvironmentVariableTarget.User);
-            var exeLocation = Path.GetDirectoryName(Assembly.GetEntryAssembly().Location);   
-            var path = exeLocation + @"VerifiedXCore.exe";
-            ProcessStartInfo info = new ProcessStartInfo(path);
-            Process.Start(info);
-
-            Environment.Exit(0);
+            await NodeShutdown.ExitAsync(0, "restart", () =>
+            {
+                Environment.SetEnvironmentVariable("VFX-Restart", "1", EnvironmentVariableTarget.User);
+                var exeLocation = Path.GetDirectoryName(Assembly.GetEntryAssembly().Location);   
+                var path = exeLocation + @"VerifiedXCore.exe";
+                ProcessStartInfo info = new ProcessStartInfo(path);
+                Process.Start(info);
+            });
         }
 
         public static async Task AdjAutoRestart()
@@ -102,23 +97,17 @@ namespace VerifiedXCore.Utilities
                             LogUtility.Log("Send exit has been called. Closing Wallet.", "WindowsUtilities.AdjAutoRestart()");
                             Globals.StopAllTimers = true;
                             await shutDownDelay;
-                            while (Globals.TreisUpdating)
-                            {
-                                await Task.Delay(300);
-                                //waiting for treis to stop
-                            }
-
                             await BaseCommandServices.ConsensusNodeInfo();
-                            await Settings.InitiateShutdownUpdate();
-                            
-                            Environment.SetEnvironmentVariable("VFX-Restart", "1", EnvironmentVariableTarget.User);
-                            var exeLocation = Path.GetDirectoryName(Assembly.GetEntryAssembly().Location);
+                            await NodeShutdown.ExitAsync(0, "restart", () =>
+                            {
 
-                            var path = exeLocation + @"VerifiedXCore.exe";
-                            ProcessStartInfo info = new ProcessStartInfo(path);
-                            Process.Start(info);
+                                Environment.SetEnvironmentVariable("VFX-Restart", "1", EnvironmentVariableTarget.User);
+                                var exeLocation = Path.GetDirectoryName(Assembly.GetEntryAssembly().Location);
 
-                            Environment.Exit(0);
+                                var path = exeLocation + @"VerifiedXCore.exe";
+                                ProcessStartInfo info = new ProcessStartInfo(path);
+                                Process.Start(info);
+                            });
                         }
                     }
                     finally

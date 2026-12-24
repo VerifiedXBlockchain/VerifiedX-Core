@@ -88,22 +88,26 @@ namespace VerifiedXCore.Data
         /// For the length of a close (DbContext.CloseDB, a <c>using</c> scope around the disposal): no new unit enters, and the
         /// units inside are waited for; once the scope ends, units may enter again.
         /// </summary>
-        internal static CloseScope BeginClose()
+        internal static CloseScope BeginClose() => BeginClose(CloseWait, out _);
+
+        /// <summary>As <see cref="BeginClose()"/>, waiting at most <paramref name="wait"/>; <paramref name="left"/>: the units still inside then.</summary>
+        internal static CloseScope BeginClose(TimeSpan wait, out int left)
         {
             lock (Gate)
             {
                 _closing++;
-                var deadline = DateTime.UtcNow + CloseWait;
+                var deadline = DateTime.UtcNow + wait;
                 while (_inside > 0)
                 {
-                    var left = deadline - DateTime.UtcNow;
-                    if (left <= TimeSpan.Zero)
+                    var remaining = deadline - DateTime.UtcNow;
+                    if (remaining <= TimeSpan.Zero)
                     {
-                        ErrorLogUtility.LogError($"{_inside} background unit(s) still inside after {CloseWait.TotalSeconds:0} s; the stores close anyway.", "DbBackgroundWork.BeginClose()");
+                        ErrorLogUtility.LogError($"{_inside} background unit(s) still inside after {wait.TotalSeconds:0} s.", "DbBackgroundWork.BeginClose()");
                         break;
                     }
-                    Monitor.Wait(Gate, left);
+                    Monitor.Wait(Gate, remaining);
                 }
+                left = _inside;
             }
             return new CloseScope();
         }
@@ -113,6 +117,9 @@ namespace VerifiedXCore.Data
         {
             public void Dispose() { lock (Gate) if (_closing > 0) _closing--; }
         }
+
+        /// <summary>Tests: a close that was not ended is over.</summary>
+        internal static void ReopenForTests() { lock (Gate) _closing = 0; }
 
         /// <summary>The units inside now, in tests.</summary>
         internal static int InsideForTests { get { lock (Gate) return _inside; } }

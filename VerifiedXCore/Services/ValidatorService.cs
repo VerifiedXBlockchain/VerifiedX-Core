@@ -160,25 +160,7 @@ namespace VerifiedXCore.Services
                 if (!_processExitCasterDepartureRegistered)
                 {
                     _processExitCasterDepartureRegistered = true;
-                    AppDomain.CurrentDomain.ProcessExit += (_, _) =>
-                    {
-                        if (!Globals.IsBlockCaster)
-                            return;
-                        // Bootstrap seeds never auto-depart: a process exit is not a resignation.
-                        // A coordinated seed shutdown must leave the persisted committee intact so
-                        // the next restart resumes under the existing record — only an explicit
-                        // /depart removes a seed from the committee.
-                        if (Globals.IsLocalBootstrapCaster)
-                            return;
-                        // /maintenance: a planned restart keeps the seat (peers hold it for 10 minutes).
-                        if (CasterSeatService.MaintenanceAnnounced)
-                            return;
-                        try
-                        {
-                            CasterDiscoveryService.BroadcastDeparture().GetAwaiter().GetResult();
-                        }
-                        catch { /* best-effort */ }
-                    };
+                    AppDomain.CurrentDomain.ProcessExit += (_, _) => AnnounceDepartureOnExitAsync().GetAwaiter().GetResult();
                 }
 
                 // Give servers a moment to bind their ports before checking reachability
@@ -197,6 +179,31 @@ namespace VerifiedXCore.Services
                 // Send vBTC V2 registration TX in the background after everything is loaded
                 _ = SendVBTCV2RegistrationTx();
             }
+        }
+
+        private static int _departureAnnounced;
+
+        /// <summary>
+        /// A caster that ends tells its peers, once: as an exit begins, while the stores its key is read from are open
+        /// (NodeShutdown), or as the process ends for a reason that did not go through one.
+        /// </summary>
+        internal static async Task AnnounceDepartureOnExitAsync()
+        {
+            if (!_processExitCasterDepartureRegistered || !Globals.IsBlockCaster)
+                return;
+            // Bootstrap seeds never auto-depart: a process exit is not a resignation.
+            // A coordinated seed shutdown must leave the persisted committee intact so
+            // the next restart resumes under the existing record — only an explicit
+            // /depart removes a seed from the committee.
+            if (Globals.IsLocalBootstrapCaster)
+                return;
+            // /maintenance: a planned restart keeps the seat (peers hold it for 10 minutes).
+            if (CasterSeatService.MaintenanceAnnounced)
+                return;
+            if (Interlocked.Exchange(ref _departureAnnounced, 1) != 0)
+                return;
+            try { await CasterDiscoveryService.BroadcastDeparture(); }
+            catch { /* best-effort */ }
         }
 
         /// <summary>

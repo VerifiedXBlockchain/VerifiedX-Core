@@ -2244,15 +2244,7 @@ namespace VerifiedXCore.Controllers
             LogUtility.Log("Send exit has been called. Closing Wallet.", "V1Controller.SendExit()");
             Globals.StopAllTimers = true;
             await delay;
-            while (Globals.TreisUpdating)
-            {
-                await Task.Delay(300);
-                //waiting for treis to stop
-            }
-            await Settings.InitiateShutdownUpdate();
-
-            
-            Environment.Exit(99);
+            await NodeShutdown.ExitAsync(99, "SendExit");
         }
 
         /// <summary>
@@ -2267,15 +2259,8 @@ namespace VerifiedXCore.Controllers
             LogUtility.Log("Send exit has been called. Closing Wallet.", "V1Controller.SendExit()");
             Globals.StopAllTimers = true;
             await delay;
-            while (Globals.TreisUpdating)
-            {
-                await Task.Delay(300);
-                //waiting for treis to stop
-            }
-            await Settings.InitiateShutdownUpdate();
-
-            Environment.SetEnvironmentVariable("VFX-Restart", "1", EnvironmentVariableTarget.User);
-            Environment.Exit(99);
+            await NodeShutdown.ExitAsync(99, "SetRestartAndExit",
+                () => Environment.SetEnvironmentVariable("VFX-Restart", "1", EnvironmentVariableTarget.User));
         }
 
         [HttpGet("SendExitComplete")]
