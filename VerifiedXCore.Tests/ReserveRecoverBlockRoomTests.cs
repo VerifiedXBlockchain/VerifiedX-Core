@@ -614,7 +614,10 @@ namespace VerifiedXCore.Tests
                 MempoolEvictionUtility.InvalidateAdmissionStats();
                 before = MempoolEvictionUtility.GetAdmissionStats().sizeBytes;
                 await StartupService.ClearStaleMempool();
-                Assert.True(MempoolEvictionUtility.GetAdmissionStats().sizeBytes < before - 20_000);
+                var after = MempoolEvictionUtility.GetAdmissionStats().sizeBytes;
+                Assert.True(after < before - 20_000);
+                MempoolEvictionUtility.NoteRemoved(expiredAgain); // removed by the other path too: nothing more comes off
+                Assert.Equal(after, MempoolEvictionUtility.GetAdmissionStats().sizeBytes);
             }
             finally
             {
@@ -672,10 +675,11 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// This node's own Recover(), sent by its wallet (TransactionData.SubmitOwnRecover), runs past its ten minutes unmined:
-        /// the pool's upkeep removes it, marks its wallet record failed and gives its reserve back the fee it took.
+        /// the pool's upkeep removes it and leaves the wallet as a pool drop leaves it (its record pending until
+        /// UpdateWalletTXTask finds it past its hour; the reserve's balance read again at startup).
         /// </summary>
         [Fact]
-        public async Task ThisNodesOwnExpiredRecover_IsMarkedFailed_AndItsReserveGetsTheFeeBack()
+        public async Task ThisNodesOwnExpiredRecover_IsRemoved_AndTheWalletIsLeftAsAPoolDropLeavesIt()
         {
             await ReserveAccount.SaveReserveAccount(new ReserveAccount { Address = _owner.Address, PublicKey = _owner.Vault.Pub, RecoveryAddress = _owner.RecoveryAddress, AvailableBalance = 1000M });
             var recover = Recover(_owner, 0, signedAt: TimeUtil.GetTime() - 597);
@@ -689,8 +693,8 @@ namespace VerifiedXCore.Tests
             await StartupService.ClearStaleMempool();
 
             Assert.False(InPool(recover));
-            Assert.Equal(1000M, ReserveAccount.GetReserveAccountSingle(_owner.Address)!.AvailableBalance);
-            Assert.Equal(TransactionStatus.Failed, TransactionData.GetAll().FindOne(x => x.Hash == recover.Hash)!.TransactionStatus);
+            Assert.Equal(1000M - recover.Fee, ReserveAccount.GetReserveAccountSingle(_owner.Address)!.AvailableBalance);
+            Assert.Equal(TransactionStatus.Pending, TransactionData.GetAll().FindOne(x => x.Hash == recover.Hash)!.TransactionStatus);
         }
 
         /// <summary>The rest of the pool is taken a sender at a time: one sender's backlog of earlier dates does not all come first.</summary>

@@ -555,16 +555,17 @@ namespace VerifiedXCore.Utilities
             LogUtility.Log($"Recover() {tx.Hash} of {tx.FromAddress} takes the place of its {replaced.Count} other waiting transactions.", "MempoolEvictionUtility.GiveWayToRecover()");
         }
 
-        /// <summary>Takes a transaction deleted from the pool outside admission's own evictions (the producer's and the upkeep's) off the byte total.</summary>
+        /// <summary>
+        /// Takes a transaction deleted from the pool outside admission's own evictions (the producer's and the upkeep's) off the
+        /// byte total, once: by the size the total counted it at (every counted row is measured into SizeByHash), so a second
+        /// removal of the same row, by the other path, takes nothing more off.
+        /// </summary>
         internal static void NoteRemoved(Transaction tx)
         {
-            var size = SizeOf(tx);
-            lock (AdmissionStatsLock) _cachedSizeBytes = Math.Max(0, _cachedSizeBytes - size);
-            if (!string.IsNullOrEmpty(tx.Hash))
-            {
-                SizeByHash.TryRemove(tx.Hash, out _);
-                ArrivedAtUtc.TryRemove(tx.Hash, out _);
-            }
+            if (string.IsNullOrEmpty(tx.Hash)) return;
+            ArrivedAtUtc.TryRemove(tx.Hash, out _);
+            if (SizeByHash.TryRemove(tx.Hash, out var size))
+                lock (AdmissionStatsLock) _cachedSizeBytes = Math.Max(0, _cachedSizeBytes - size);
         }
 
         /// <summary>Counts a transaction just inserted into the mempool toward the byte total and records when it arrived.</summary>

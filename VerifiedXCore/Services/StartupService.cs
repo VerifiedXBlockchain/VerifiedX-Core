@@ -948,10 +948,9 @@ namespace VerifiedXCore.Services
                     if ((SameBlockDebitGuard.IsReserveRecover(tx) && SameBlockDebitGuard.RecoverSignatureTime(tx) is { } signed && currentTime - 600 > signed)
                         || MempoolEvictionUtility.CallBackDeadline(tx) is { } settles && settles <= currentTime)
                     {
-                        // A reserve's transaction: no ordinary account's wallet balance counted it, so none is reset for it; this
-                        // node's own reserve gets back what sending it took.
+                        // A reserve's transaction: no ordinary account's wallet balance counted it, so none is reset for it. The
+                        // wallet is left as a pool drop leaves it (UpdateWalletTXTask, and the reserve balances at startup).
                         pool.DeleteManySafe(x => x.Hash == tx.Hash);
-                        TransactionData.UndoLocalWalletEffect(tx);
                         removed = true;
                     }
 
