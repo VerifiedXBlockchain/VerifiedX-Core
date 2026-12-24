@@ -121,19 +121,20 @@ namespace VerifiedXCore.Bitcoin.Services
         /// applied under (VBTCService.IsVbtcV2Contract), asked again here: a judgement below Globals.ContractTextReadCountHeight that found no
         /// vault let a watched one's code be replaced. Code that reads the clock then says nothing that can be kept: it is no vault's. Nor is
         /// code that fails each time, or whose text can never be read. That is told from a failure of this node (its memory, a race) by trying
-        /// again, three times in all, and a lack of memory or of the disk is never taken for the code's.
+        /// again, three times in all, and is held for a while only (VBTCService.DecompileFailureHoldMs). A lack of memory is never taken for
+        /// the code's failure, nor remembered; a fault of the disk that lasts is passed on.
         /// </summary>
         private static bool ReadCode(SmartContractStateTrei state, (string Uid, bool RunLimited) key, string digest, string failureKey, out (string Digest, TokenizationV2Feature? Feature, string Name, string Description) entry)
         {
             entry = (digest, null, "", "");
-            var nodeFailureKey = failureKey + "|node";
             if (VBTCService.DecompileFailureHeld(failureKey)) return true; // it failed each time: not run again until the hold lapses
-            if (VBTCService.DecompileFailureHeld(nodeFailureKey)) return false;
+            void FailsEachTime() { for (var i = 0; i < 3; i++) VBTCService.DecompileFailureSettled(failureKey); } // it did, three times: held from now on
             var plain = VBTCService.RuleHeight >= Globals.PathAuditRulesHeight;
             Exception? fault = null;
-            if (plain && !VerifiedXCore.Services.LedgerIntegrityRules.ContractCodeIsTimelessReadAgain(state.ContractData, out fault) && fault == null)
+            var why = plain ? VerifiedXCore.Services.LedgerIntegrityRules.NotTimelessBecauseReadAgain(state.ContractData, out fault) : null;
+            if (why != null && fault == null)
             {
-                _cache[key] = entry;
+                if (why == VerifiedXCore.Services.LedgerIntegrityRules.CannotBeRead) FailsEachTime(); else _cache[key] = entry;
                 return true;
             }
             for (int tries = 1, failed = 0; ; tries++)
@@ -147,7 +148,6 @@ namespace VerifiedXCore.Bitcoin.Services
                     var feature = raw as TokenizationV2Feature ?? (raw == null ? null : JsonConvert.DeserializeObject<TokenizationV2Feature>(raw.ToString() ?? ""));
                     entry = (digest, ForMemory(feature), TokenAccount.Cut(sc?.Name ?? "", MaxDisplayChars), TokenAccount.Cut(sc?.Description ?? "", MaxDisplayChars));
                     VBTCService.DecompileSucceeded(failureKey);
-                    VBTCService.DecompileSucceeded(nodeFailureKey);
                     if (fault == null) _cache[key] = entry; // (else this node could not read the text, which might say otherwise)
                     return true;
                 }
@@ -157,8 +157,9 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (ex is VerifiedXCore.Trillium.ContractReadLimitException) return false;
                     if (!VerifiedXCore.Data.StateData.IsNodeLocalFault(ex)) failed++;
                     if (tries < 3) continue;
-                    VBTCService.DecompileFailureSettled(failed == 3 ? failureKey : nodeFailureKey);
-                    return failed == 3;
+                    if (failed < 3) return false;
+                    FailsEachTime();
+                    return true;
                 }
             }
         }

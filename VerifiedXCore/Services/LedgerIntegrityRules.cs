@@ -1390,11 +1390,11 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// As <see cref="ContractCodeIsTimeless(string?, out Exception?)"/>, for a caller that settles by it what a contract is: a text that could
-        /// not be read is read again, three times in all, also when that is what is kept of it. A "no" without a <paramref name="fault"/> is
-        /// then the text's own, on every node alike, and not one failure of this node.
+        /// As <see cref="NotTimelessBecause"/>, for a caller that settles by it what a contract is: a text that could not be read is read
+        /// again, three times in all, also when that is what is kept of it. A reason without a <paramref name="fault"/> is then the text's
+        /// own, on every node alike, and not one failure of this node.
         /// </summary>
-        internal static bool ContractCodeIsTimelessReadAgain(string body, out Exception? fault)
+        internal static string? NotTimelessBecauseReadAgain(string body, out Exception? fault)
         {
             var facts = FactsOf(body);
             for (var more = 2; more > 0 && facts.NotTimeless == CannotBeRead; more--)
@@ -1403,7 +1403,7 @@ namespace VerifiedXCore.Services
                 if (facts.Fault == null) _bodyFacts.Set(BodyDigest(body), facts);
             }
             fault = facts.Fault;
-            return facts.NotTimeless == null;
+            return facts.NotTimeless;
         }
 
         /// <summary><see cref="ContractCodeIsTimeless(string?)"/> for a body whose digest (<see cref="BodyDigest"/>) the caller has.</summary>

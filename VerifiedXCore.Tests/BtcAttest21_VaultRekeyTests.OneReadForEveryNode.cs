@@ -505,17 +505,20 @@ function getProperties(p : string) : any
         }
 
         /// <summary>
-        /// A vault's code that cannot be read at one moment on one node, for its memory or for a race, is read again: a lock is judged there as on
-        /// every other node, of an ordinary vault and of an S3C one. A node that stays short of memory refuses no lock of an ordinary vault for it.
+        /// A vault's code that cannot be read at one moment on one node, for its memory, its disk or a race, is read again: a lock is judged there
+        /// as on every other node, of an ordinary vault and of an S3C one. A node whose memory or disk fails for longer refuses no lock of an
+        /// ordinary vault for it.
         /// </summary>
         [Theory]
-        [InlineData(false, true, 1)]
-        [InlineData(false, true, int.MaxValue)]
-        [InlineData(false, false, 1)]
-        [InlineData(true, true, 1)]
-        [InlineData(true, true, int.MaxValue)]
-        [InlineData(true, false, 1)]
-        public async Task ALockOfAVaultWhoseCodeCannotBeReadNow_IsJudgedAsOnEveryNode(bool theText, bool outOfMemory, int times)
+        [InlineData(false, "memory", 2)]
+        [InlineData(false, "memory", int.MaxValue)]
+        [InlineData(false, "disk", 2)]
+        [InlineData(false, "disk", int.MaxValue)]
+        [InlineData(false, "race", 2)]
+        [InlineData(true, "memory", 2)]
+        [InlineData(true, "memory", int.MaxValue)]
+        [InlineData(true, "race", 2)]
+        public async Task ALockOfAVaultWhoseCodeCannotBeReadNow_IsJudgedAsOnEveryNode(bool theText, string fault, int times)
         {
             using var heights = new ReadHeights();
             await Start();
@@ -532,7 +535,7 @@ function getProperties(p : string) : any
                 var of = codes.IndexOf(read);
                 if (of < 0 || faults[of] >= times) return;
                 faults[of]++;
-                throw outOfMemory ? new OutOfMemoryException() : new InvalidOperationException("collection was modified");
+                throw fault == "memory" ? new OutOfMemoryException() : fault == "disk" ? new System.IO.IOException("disk") : new InvalidOperationException("collection was modified");
             }
             try
             {
@@ -540,11 +543,80 @@ function getProperties(p : string) : any
                 var (ok, why) = await Verify(LockOf(vaults[0].Uid), Tip + 1);
                 Assert.True(ok, why);
                 Assert.True(faults[0] > 0);
-                if (!theText && times > 1) return;                                                                    // of an S3C vault it is not answered rightly then
+                if (!theText && times > 2)                                                                            // of an S3C vault it is not answered rightly then
+                {
+                    if (fault == "disk") Assert.ThrowsAny<System.IO.IOException>(() => VBTCChainView.GetVault(vaults[1].Uid));    // passed on: a block's apply is not done by it
+                    return;
+                }
                 await Refused(LockOf(vaults[1].Uid), "bridge is not available for S3C contracts");
                 Assert.True(faults[1] > 0);
             }
             finally { SmartContractMain.DecompileForTests = null; LedgerIntegrityRules.ParseFactsForTests = null; }
+        }
+
+        /// <summary>
+        /// Code that fails three times in a row, or whose text does, is run no more for a while, and is no vault's to a block. It is asked again
+        /// after that: whatever failed it on this node alone is not kept.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AVaultsCodeThatFailsEachTime_IsHeldForAWhile_AndReadAgain(bool theText)
+        {
+            using var heights = new ReadHeights();
+            await Start();
+            var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+            Restart();
+            ForgetTexts();
+            var code = SmartContractStateTrei.GetSmartContractState(vault.Uid)!.ContractData;
+            var (failing, tries, now, clock) = (true, 0, 5_000_000L, VBTCService.DecompileClockMs);
+            void Fail(string read)
+            {
+                if (read != code || !failing) return;
+                tries++;
+                throw new InvalidOperationException("collection was modified");
+            }
+            bool InABlock()
+            {
+                using (ContractClock.ForBlock(TimeUtil.GetTime(), Tip + 1))
+                using (ContractReadScope.Suspend()) return VBTCChainView.GetVault(vault.Uid) != null;
+            }
+            try
+            {
+                VBTCService.DecompileClockMs = () => now;
+                if (theText) LedgerIntegrityRules.ParseFactsForTests = Fail; else SmartContractMain.DecompileForTests = Fail;
+                for (var i = 0; i < 5; i++) Assert.False(InABlock());
+                Assert.Equal(3, tries);
+                failing = false;
+                Assert.False(InABlock());
+                now += VBTCService.DecompileFailureHoldMs + 1;
+                Assert.True(InABlock());
+            }
+            finally { SmartContractMain.DecompileForTests = null; LedgerIntegrityRules.ParseFactsForTests = null; VBTCService.DecompileClockMs = clock; }
+        }
+
+        /// <summary>A lack of memory is over when it is over: however often a block's reads failed for it, the next is made, and a lock is judged by it.</summary>
+        [Fact]
+        public async Task AfterALackOfMemory_AVaultsCodeIsReadAtOnce()
+        {
+            using var heights = new ReadHeights();
+            await Start();
+            var vaults = new[] { await CreateVault(Tip + 1, keyHolders: Signers), await CreateVault(Tip + 1, keyHolders: Signers, isS3C: true) };
+            await Deposit(vaults[0].Script, 300_000);
+            for (var i = 0; i < 10; i++) await Apply(Tip + 1);
+            Globals.ContractTextReadCountHeight = Tip + 1;
+            Restart();
+            try
+            {
+                SmartContractMain.DecompileForTests = _ => throw new OutOfMemoryException();
+                using (ContractClock.ForBlock(TimeUtil.GetTime(), Tip + 1))
+                using (ContractReadScope.Suspend())
+                    for (var i = 0; i < 4; i++) Assert.All(vaults, v => Assert.Null(VBTCChainView.GetVault(v.Uid)));
+            }
+            finally { SmartContractMain.DecompileForTests = null; }
+            await Refused(LockOf(vaults[1].Uid), "bridge is not available for S3C contracts");
+            var (ok, why) = await Verify(LockOf(vaults[0].Uid), Tip + 1);
+            Assert.True(ok, why);
         }
 
         /// <summary>
