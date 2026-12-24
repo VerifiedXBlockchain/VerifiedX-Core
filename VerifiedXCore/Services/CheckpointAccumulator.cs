@@ -870,7 +870,7 @@ namespace VerifiedXCore.Services
                 var places = new string?[sources.Count];                      // the last row read of each, to read on after it
                 var done = new bool[sources.Count];
                 var written = new List<(long Height, int Source, BsonValue Key, string Place)>();
-                long work = 0;                                                   // of the rows below the block before's height
+                long work = 0;
                 // Read a part at a time, each read whole before the next, so no two reads of one store are open at once. A part
                 // is sized by the work of the last row read from that collection, so that what is read and held ahead of what is
                 // taken stays about PartWork's worth, however large the rows: one row at a time when they are large.
@@ -899,12 +899,13 @@ namespace VerifiedXCore.Services
                     buffers[s] = new Queue<BsonDocument>();
                 }
                 var exhausted = false;
-                // The rows of the block before (at height) are all taken, whatever their work: what one block can write, about
-                // what that block's own apply did, so the folds keep up with the blocks and the checkpoint is left only its own
-                // block's rows. Rows below that height (a backlog, after the folds were taken back or did not run) are taken while
-                // their work stays within the budget, and the rows of the block before only once they are all taken.
+                // Rows in the folds' order, so a backlog (rows below the block before's, after the folds were taken back or did not
+                // run) comes first, taken while their work stays within the budget. Not every row of the block before whatever its
+                // work: a row rewritten in every block would be hashed again at every block's start, where the checkpoint's update
+                // hashes each changed row once, at its last value; what the budget leaves, the next start or the checkpoint takes.
                 while (true)
                 {
+                    if (written.Count > 0 && work >= FoldBudget) break;      // before reading on: no row read past the budget
                     var next = -1;
                     for (var s = 0; s < sources.Count; s++)
                     {
@@ -912,11 +913,10 @@ namespace VerifiedXCore.Services
                         if (buffers[s].Count > 0 && (next < 0 || buffers[s].Peek()["LastModifiedHeight"].AsInt64 < buffers[next].Peek()["LastModifiedHeight"].AsInt64)) next = s;
                     }
                     if (next < 0) { exhausted = true; break; }
-                    var at = buffers[next].Peek()["LastModifiedHeight"].AsInt64;
-                    if (at < height && written.Count > 0 && work >= FoldBudget) break;   // the backlog's budget spent
                     var row = buffers[next].Dequeue();
+                    var at = row["LastModifiedHeight"].AsInt64;
                     written.Add((at, next, KeyOf(row, sources[next].Tag), FoldOrderOf.ExecuteScalar(row).AsString));
-                    if (at < height) work += WorkOf(row);
+                    work += WorkOf(row);
                 }
                 if (written.Count == 0 && partial == null && from >= height) return;
 
