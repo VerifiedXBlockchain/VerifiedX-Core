@@ -247,18 +247,24 @@ function getProperties(p : string) : any
         }
 
         /// <summary>
-        /// Below the height a judgement that finds no vault lets the code of a watched one be replaced, by code that reads the clock too. What
-        /// that says depends on when it is read: it is no vault's to any node, whenever it read it first.
+        /// Below the height a judgement that finds no vault lets the code of a watched one be replaced, by code that is no vault's: that reads
+        /// the clock, and so says one thing or another by when it is read, or that has a second feature. It is none to any node, whenever it
+        /// read it first, and nothing is bridged from it.
         /// </summary>
-        [Fact]
-        public async Task AWatchedVaultsCode_ReplacedByOneThatReadsTheClock_IsNoVaultsOnAnyNode()
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AWatchedVaultsCode_ReplacedByOneThatIsNoVaults_IsNoVaultsOnAnyNode(bool readsTheClock)
         {
             using var gates = new KeyShareHoldGates();
             using var heights = new ReadHeights();
             var (uid, stillHere) = await VaultWithAHolderGone(PastWhatAJudgedReadHas, hidden: true);
             var now = TimeUtil.GetTime();
-            var source = NEW29_ContractCodeTests.Source(VbtcTestContracts.VaultContractData(uid, Minter.Address, BtcAttestStore.ScriptRowForVault(uid)!.DepositAddress, snapshot: Signers.Select(s => s.Address)));
-            var body = NEW29_ContractCodeTests.Body(source.Replace("function GetIsStC() : string", "function NamedStC() : string")
+            var source = NEW29_ContractCodeTests.Source(VbtcTestContracts.VaultContractData(uid, Minter.Address, BtcAttestStore.ScriptRowForVault(uid)!.DepositAddress, isS3C: true, snapshot: Signers.Select(s => s.Address)));
+            var body = !readsTheClock
+                ? AnswersByALimit(NEW29_ContractCodeTests.Body(source.Replace("function GetNFTFeatures() : string", "function OneFeature() : string")
+                    + "\nlet MultiAssetCount = 0\nfunction GetNFTFeatures() : string\n{\nreturn \"14:2\"\n}\n"), Minter.Address, PastWhatAJudgedReadHas, hidden: true)
+                : NEW29_ContractCodeTests.Body(source.Replace("function GetIsStC() : string", "function NamedStC() : string")
                 + $"\nfunction GetIsStC() : string\n{{\nif(dateProc(\"{DateTimeOffset.FromUnixTimeSeconds(now - 60).UtcDateTime.Ticks}\") == true) {{ return \"true\" }}\nreturn \"false\"\n}}\n");
             var update = SignedBy(Minter, Minter.Address, TransactionType.NFT_TX, new[] { new { Function = "Update()", ContractUID = uid, Data = body, MD5List = "NA" } });
             var (ok, why) = await Verify(update, Tip + 1);
@@ -282,8 +288,7 @@ function getProperties(p : string) : any
                     seen.Add((healthy, dueSince > 0, fromTheHeight ? (await Verify(LockOf(uid), Tip + 1)).Why : ""));
                 }
             Assert.Equal(new[] { (3, true), (3, true), (3, true), (3, true) }, seen.Select(s => (s.Healthy, s.Due)));
-            Assert.Equal(seen[2].Lock, seen[3].Lock);
-            Assert.DoesNotContain("S3C", seen[3].Lock);
+            Assert.All(seen.Skip(2), s => Assert.Contains("bridge is not available for S3C contracts", s.Lock));
         }
 
         /// <summary>A block that needs one such vault does not wait for another's code, and the reads no block makes are one at a time.</summary>
@@ -329,6 +334,38 @@ function getProperties(p : string) : any
                 Assert.True(await own && await next);
             }
             finally { held.Set(); SmartContractMain.DecompileForTests = null; }
+        }
+
+        /// <summary>Nor do transactions offered to a node run more than one such read at once, on a network below the heights.</summary>
+        [Fact]
+        public async Task TransactionsOfferedAtOnce_RunOneReadWithoutLimitsAtATime()
+        {
+            using var heights = new ReadHeights();
+            ReadHeights.All(long.MaxValue);
+            await Start();
+            var uids = new List<string>();
+            for (var i = 0; i < 6; i++)
+            {
+                await Apply(Tip + 1, CreationOf(1, out var uid, out _));
+                uids.Add(uid);
+            }
+            Restart();
+            int free = 0, most = 0, reads = 0;
+            var one = new object();
+            try
+            {
+                SmartContractMain.DecompileForTests = _ =>
+                {
+                    if (!(ContractClock.BlockHeight is long at && at < Globals.ContractRunLimitsHeight)) return;
+                    lock (one) { reads++; most = Math.Max(most, ++free); }
+                    System.Threading.Thread.Sleep(200);
+                    lock (one) free--;
+                };
+                var locks = uids.Select(LockOf).ToList();
+                await Task.WhenAll(locks.Select(tx => Task.Factory.StartNew(() => TransactionValidatorService.VerifyTX(tx).GetAwaiter().GetResult(), TaskCreationOptions.LongRunning)));
+                Assert.Equal((uids.Count, 1), (reads, most));
+            }
+            finally { SmartContractMain.DecompileForTests = null; }
         }
 
         /// <summary>Such code runs without limits: once, however many requests ask for the vault after a start.</summary>
@@ -418,6 +455,39 @@ function getProperties(p : string) : any
             finally { SmartContractMain.DecompileForTests = null; }
             await Apply(Tip + 1);
             Assert.Equal((4, 0), Stored(uid));
+        }
+
+        /// <summary>A fault of this node while it reads the code's text for a block is no answer about the vault: the block is not applied by it.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AFaultWhileABlockReadsTheCodesText_StoresNothingOfIt(bool fromTheHeight)
+        {
+            using var gates = new KeyShareHoldGates();
+            using var heights = new ReadHeights();
+            var (uid, stillHere) = await VaultWithAHolderGone(PastWhatAJudgedReadHas);
+            await ToTheBlockBeforeACheck(stillHere);
+            if (fromTheHeight) Globals.ContractTextReadCountHeight = Tip + 1;
+            Restart();
+            var facts = typeof(LedgerIntegrityRules).GetField("_bodyFacts", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetValue(null)!;
+            facts.GetType().GetMethod("Clear")!.Invoke(facts, null);
+            var code = SmartContractStateTrei.GetSmartContractState(uid)!.ContractData;
+            var before = Stored(uid);
+            var priorFailedAt = StateData.BlockStartFailedAtHeight;
+            try
+            {
+                LedgerIntegrityRules.ParseFactsForTests = read => { if (read == code) throw new OutOfMemoryException(); };
+                var block = new Block { Height = Tip + 1, Hash = $"b{Tip + 1}", StateRoot = "root", Timestamp = TimeUtil.GetTime(), Transactions = new List<VfxTx>() };
+                Assert.False(await StateData.UpdateTreis(block));
+                Assert.Equal(block.Height, StateData.BlockStartFailedAtHeight);
+                Assert.Equal(before, Stored(uid));
+            }
+            finally
+            {
+                LedgerIntegrityRules.ParseFactsForTests = null;
+                StateData.BlockStartFailedAtHeight = priorFailedAt;
+                VBTCWithdrawalStoreRebuildService.ClearNeedsStateRebuildForTests();
+            }
         }
 
         /// <summary>A vault whose code answers alike is one read for every reader of it, before the height and from it.</summary>

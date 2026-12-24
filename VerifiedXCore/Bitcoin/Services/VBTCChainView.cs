@@ -38,7 +38,10 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         private static readonly ConcurrentDictionary<string, object> _readingWithoutLimits = new(StringComparer.Ordinal);
 
-        /// <summary>Held besides by such a read that no block makes: a node runs one of them at a time, whatever contracts it is asked for.</summary>
+        /// <summary>
+        /// Held besides by such a read that no block makes, for a request or a transaction offered to this node: it runs one of them at a
+        /// time, whatever contracts it is asked for.
+        /// </summary>
         private static readonly object _ownReadWithoutLimits = new();
 
         /// <summary>The most characters of a vault's name, and of its description, a node keeps in memory.</summary>
@@ -86,22 +89,22 @@ namespace VerifiedXCore.Bitcoin.Services
                 return null;
 
             var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(state.ContractData)));
-            var forABlock = VerifiedXCore.Trillium.ContractReadScope.InBlock;
-            var failureKey = VBTCService.FailureKey("view", state.SmartContractUID, digest); // by who asks: a block takes no failure it did not have
+            var forABlock = VerifiedXCore.Services.ContractClock.BlockHeight != null; // (ContractReadScope.InBlock is so at admission too, below Globals.StoredReadBudgetHeight)
+            var failureKey = VBTCService.FailureKey("view", state.SmartContractUID, digest); // by who asks: a block takes no failure of this node's own reads
             using var asMade = made is long height ? VerifiedXCore.Services.ContractClock.ForBlock(null, height) : null;
             var key = (state.SmartContractUID, VBTCService.ReadIsRunLimited);
             if (!_cache.TryGetValue(key, out var entry) || entry.Digest != digest)
             {
                 if (key.ReadIsRunLimited)
                 {
-                    if (!ReadCode(state, key, digest, failureKey, out entry)) return null;
+                    if (!ReadCode(state, key, digest, failureKey, forABlock, out entry)) return null;
                 }
                 else
                 {
                     var reading = _readingWithoutLimits.GetOrAdd(state.SmartContractUID, _ => new object());
                     lock (forABlock ? reading : _ownReadWithoutLimits)
                     lock (reading)
-                        if ((!_cache.TryGetValue(key, out entry) || entry.Digest != digest) && !ReadCode(state, key, digest, failureKey, out entry)) return null;
+                        if ((!_cache.TryGetValue(key, out entry) || entry.Digest != digest) && !ReadCode(state, key, digest, failureKey, forABlock, out entry)) return null;
                 }
             }
 
@@ -113,7 +116,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// applied under (VBTCService.IsVbtcV2Contract), asked again here: a judgement below Globals.ContractTextReadCountHeight that found no
         /// vault let a watched one's code be replaced. Code that reads the clock then says nothing that can be kept: it is no vault's.
         /// </summary>
-        private static bool ReadCode(SmartContractStateTrei state, (string Uid, bool RunLimited) key, string digest, string failureKey, out (string Digest, TokenizationV2Feature? Feature, string Name, string Description) entry)
+        private static bool ReadCode(SmartContractStateTrei state, (string Uid, bool RunLimited) key, string digest, string failureKey, bool forABlock, out (string Digest, TokenizationV2Feature? Feature, string Name, string Description) entry)
         {
             entry = default;
             if (VBTCService.DecompileFailureHeld(failureKey))
@@ -123,6 +126,8 @@ namespace VerifiedXCore.Bitcoin.Services
             var plain = VBTCService.RuleHeight >= Globals.PathAuditRulesHeight;
             if (plain && !VerifiedXCore.Services.LedgerIntegrityRules.ContractCodeIsTimeless(state.ContractData, out var fault))
             {
+                // A fault of this node says nothing of the code: a block is not judged or applied by it.
+                if (fault != null && forABlock) throw new VerifiedXCore.Data.NodeStateFaultException("This node could not read a vault's code: " + fault.Message, fault);
                 if (fault != null) return false;
                 entry = _cache[key] = (digest, null, "", "");
                 return true;

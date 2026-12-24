@@ -626,7 +626,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (!JudgedBelowTheTextCount && Attestation.BtcAttestBalance.IsAttestedVault(scState.SmartContractUID))
                 return VBTCChainView.FromState(scState)?.Feature is { } made
                     ? new VaultFacts(false, made.IsS3C, made.DepositAddress, made.ValidatorAddressesSnapshot?.Distinct(StringComparer.Ordinal).ToArray())
-                    : new VaultFacts(false, false, null, null); // as every reader of the view takes it: its code says nothing of it
+                    : new VaultFacts(false, true, null, null); // its code says nothing of it, and nobody signs for it: nothing is bridged from it
             var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(scState.ContractData)));
             var known = IsKnownVault(scState.SmartContractUID, RuleHeight);
             var (budgeted, runLimited) = (VerifiedXCore.Trillium.ContractReadScope.IsOpen, ReadIsRunLimited);
