@@ -56,6 +56,7 @@ namespace VerifiedXCore.Tests
 
         public void Dispose()
         {
+            typeof(SmartContractMain.SmartContractData).GetMethod("ForgetRefusedCopies", BindingFlags.NonPublic | BindingFlags.Static)?.Invoke(null, null);
             SmartContractMain.SmartContractData.CreateForTests = null;
             WaitForBackgroundSaves();
             try { DbContext.CloseDB(); } catch { }
@@ -175,7 +176,8 @@ namespace VerifiedXCore.Tests
 
         // The limit as this file states it (SmartContractData.MaxReadCopyBytes and ReadCopyBytesPerCodeChar), measured here as the
         // store writes a copy's texts, so the file also builds and runs against a build without them.
-        private const int LeastLimit = 128 * 1024;
+        private const int LeastLimit = 16 * 1024;
+        private const int FormerFixedLimit = 128 * 1024;
         private static long LimitFor(string code) => Math.Max(LeastLimit, 64L * code.Length);
 
         private static long Stored(SmartContractMain copy)
@@ -252,7 +254,7 @@ namespace VerifiedXCore.Tests
             _out.WriteLine($"stored: {Stored(copy):N0} bytes");
         }
 
-        /// <summary>The largest kind of contract the node itself writes (StoredContractReadBudgetTests) fits a copy six times over.</summary>
+        /// <summary>The largest kind of contract the node itself writes (StoredContractReadBudgetTests) fits a copy of its code many times over.</summary>
         [Fact]
         public async Task ARestore_KeepsTheLargestKindOfContractTheNodeWrites_WithAllItsFeatures()
         {
@@ -265,12 +267,13 @@ namespace VerifiedXCore.Tests
                 SmartContractAsset = new SmartContractAsset { Name = "asset" + i + ".png", Location = "", AssetAuthorName = "artist", FileSize = 1000 + i, Extension = ".png" },
             }).ToList();
             var assets = Enumerable.Range(1, 25).Select(i => new MultiAssetFeature { AssetId = new Guid(i, 0, 0, new byte[8]), AssetAuthorName = "artist", FileName = "extra" + i + ".png", Location = "Asset Folder", Extension = ".png", FileSize = 2000 + i }).ToList();
-            State(uid, VbtcTestContracts.BuildContractData(uid, Minter, new List<SmartContractFeatures>
+            var body = VbtcTestContracts.BuildContractData(uid, Minter, new List<SmartContractFeatures>
             {
                 new() { FeatureName = FeatureName.Royalty, FeatureFeatures = JObject.FromObject(new RoyaltyFeature { RoyaltyType = RoyaltyType.Percent, RoyaltyAmount = 0.05M, RoyaltyPayToAddress = Minter }) },
                 new() { FeatureName = FeatureName.Evolving, FeatureFeatures = JArray.FromObject(evolve) },
                 new() { FeatureName = FeatureName.MultiAsset, FeatureFeatures = JArray.FromObject(assets) },
-            }, name: "Largest", description: new string('d', 4_000)));
+            }, name: "Largest", description: new string('d', 4_000));
+            State(uid, body);
 
             await AccountData.RestoreSmartContractsForAddress(_owner);
 
@@ -279,29 +282,76 @@ namespace VerifiedXCore.Tests
             Assert.Equal(3, copy.Features!.Count);
             var stored = Stored(copy);
             _out.WriteLine($"stored: {stored:N0} bytes");
-            Assert.True(stored * 6 < LeastLimit, $"{stored}");
+            Assert.True(stored * 3 < LimitFor(body), $"{stored} of {LimitFor(body)}");
         }
 
-        [Fact]
-        public async Task AVaultTheChainReadsAsOne_IsKeptPastACopysSize_AndAnOrdinaryContractAsLongIsNot()
+        /// <summary>
+        /// A vault whose code holds or computes texts past what a copy of that code may take: its copy is kept with those texts
+        /// cut (the wallet's vault routes need it; its key, address and ceremony stay whole), on each route that keeps one, and
+        /// its record is still made from the chain's vault. An ordinary contract as long keeps no copy.
+        /// </summary>
+        [Theory]
+        [InlineData("received transfer", false)]
+        [InlineData("received transfer", true)]
+        [InlineData("restore", true)]
+        [InlineData("start backfill", true)]
+        public async Task AVaultsCopyPastItsSize_IsKeptWithItsTextsCut_AndAnOrdinaryContractIsNot(string route, bool computed)
         {
             Globals.PathAuditRulesHeight = 0;
-            var longName = new string('v', 160_000);
+            LocalOwner();
             var vaultUid = NewUid();
-            var vault = Source(VbtcTestContracts.VaultContractData(vaultUid, Minter, "tb1qfixture"));
-            vault = Pack(vault.Replace("let Name = \"vBTC\"", $"let Name = \"{longName}\""));
+            var source = Source(VbtcTestContracts.VaultContractData(vaultUid, Minter, "tb1qfixture"));
+            const string written = "let Name = \"vBTC\"";
+            Assert.Contains(written, source);
+            var vault = Pack(source.Replace(written, computed ? Computed("Name", 9) : $"let Name = \"{new string('v', 160_000)}\""));
             State(vaultUid, vault);
             Assert.NotNull(VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(vaultUid));
+            Assert.True(Stored(SmartContractMain.GenerateSmartContractInMemory(vault)) > LimitFor(vault));
             var plainUid = NewUid();
-            var plain = Plain(plainUid, name: longName);
+            var plain = Plain(plainUid, name: new string('v', 160_000));
             State(plainUid, plain);
 
-            await Receive(Transfer(_owner, vaultUid, vault));
-            await Receive(Transfer(_owner, plainUid, plain));
+            switch (route)
+            {
+                case "received transfer":
+                    await Receive(Transfer(_owner, vaultUid, vault));
+                    await Receive(Transfer(_owner, plainUid, plain));
+                    break;
+                case "restore":
+                    await AccountData.RestoreSmartContractsForAddress(_owner);
+                    break;
+                default:
+                    await VerifiedXCore.Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts();
+                    break;
+            }
 
             var copy = Assert.Single(Copies());
             Assert.Equal(vaultUid, copy.SmartContractUID);
-            Assert.Equal(longName, copy.Name);
+            Assert.Equal(1_024, copy.Name.Length);
+            Assert.True(Stored(copy) <= LimitFor(vault), $"{Stored(copy)}");
+            if (route != "received transfer") Assert.Equal("tb1qfixture", VBTCContractV2.GetContract(vaultUid)?.DepositAddress);
+        }
+
+        /// <summary>Contracts of every kind the node writes fit a copy of their code with room to spare.</summary>
+        [Fact]
+        public void TheKindsOfContractTheNodeWrites_FitACopyOfTheirCode()
+        {
+            var bodies = new List<string>
+            {
+                Plain(NewUid()),
+                Plain(NewUid(), Prose(25_000, 3), name: Prose(2_000, 4)),
+                Collection(NewUid(), 5_000),
+                Collection(NewUid(), 12_000),
+                Evolving(NewUid(), "second"),
+                VbtcTestContracts.VaultContractData(NewUid(), Minter, "tb1qfixture"),
+                VbtcTestContracts.TokenContractData(NewUid(), Minter, 1_000),
+            };
+            foreach (var body in bodies)
+            {
+                var stored = Stored(SmartContractMain.GenerateSmartContractInMemory(body));
+                _out.WriteLine($"code {body.Length:N0} characters, copy {stored:N0} bytes, limit {LimitFor(body):N0}");
+                Assert.True(stored * 3 <= LimitFor(body) * 2, $"{stored} of {LimitFor(body)}");
+            }
         }
 
         private static string Evolving(string uid, string second) => VbtcTestContracts.BuildContractData(uid, Minter, new List<SmartContractFeatures>
@@ -411,7 +461,7 @@ namespace VerifiedXCore.Tests
             Assert.True(MintFits(uid, body));
             var stored = Stored(SmartContractMain.GenerateSmartContractInMemory(body));
             _out.WriteLine($"code {body.Length:N0} characters, copy {stored:N0} bytes ({(double)stored / body.Length:N1} a character)");
-            Assert.True(stored > LeastLimit);
+            Assert.True(stored > FormerFixedLimit);
             State(uid, body);
 
             await Receive(Transfer(_owner, uid, body));
@@ -429,7 +479,7 @@ namespace VerifiedXCore.Tests
             LocalOwner();
             var uid = NewUid();
             var held = SmartContractMain.GenerateSmartContractInMemory(Collection(uid, 5_000, current: 0));
-            Assert.True(Stored(held) > LeastLimit);
+            Assert.True(Stored(held) > FormerFixedLimit);
             SmartContractMain.SmartContractData.SaveSmartContract(held, null);
             State(uid, Collection(uid, 5_000, current: 3));
 
@@ -735,6 +785,135 @@ namespace VerifiedXCore.Tests
             WaitForBackgroundSaves();
 
             Assert.Equal(uid, Assert.Single(Copies()).SmartContractUID);
+        }
+
+        // ── V1 records of contracts whose next owner is here ──────────────────────────────────────────────────────
+
+        /// <summary>A contract an outsider owns whose next owner is an address here (a manual sale, a reserve account's send).</summary>
+        private void NextOwnerHere(string uid, string body) =>
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+            {
+                SmartContractUID = uid, ContractData = body, MinterAddress = Minter, OwnerAddress = "xSomeoneElse", NextOwner = _owner, IsLocked = true, Nonce = 0,
+            });
+
+        /// <summary>
+        /// The catch-up keeps a V1 record for a contract whose next owner is here under the chain's id and within the size of a
+        /// copy of its code: one whose code gives another id at each date and computes its texts leaves none, at any catch-up;
+        /// an ordinary V1 contract leaves one, under its id.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ACatchUp_KeepsV1RecordsOfContractsComingHere_UnderTheChainsId_WithinTheSizeOfACopy(bool computed)
+        {
+            LocalOwner();
+            var dates = new[] { DateTime.UtcNow.AddSeconds(2), DateTime.UtcNow.AddSeconds(4) };
+            var uid = NewUid();
+            string body;
+            if (computed)
+            {
+                var source = Source(IdFromTheClock(uid, dates, v1: true));
+                const string written = "let Description = \"test fixture\"";
+                Assert.Contains(written, source);
+                body = Pack(source.Replace(written, Computed("Description", 9)));
+            }
+            else body = VbtcTestContracts.BuildContractData(uid, Minter, new List<SmartContractFeatures> { V1Feature() });
+            NextOwnerHere(uid, body);
+
+            await BringInLine(_owner, uid);
+            foreach (var date in dates)
+            {
+                await Until(date.AddMilliseconds(300));
+                await BringInLine(_owner, uid);
+            }
+
+            var records = TokenizedBitcoin.GetDb()!.FindAll().ToList();
+            if (computed)
+            {
+                Assert.Empty(records);
+                Assert.Empty(Copies());
+                return;
+            }
+            Assert.Equal(uid, Assert.Single(records).SmartContractUID);
+            // The pass over V1 records drops the copy of one whose owner is not here (its next owner aside), as before.
+            Assert.All(Copies(), c => Assert.Equal(uid, c.SmartContractUID));
+        }
+
+        // ── The source written beside a copy ────────────────────────────────────────────────────────────────────
+
+        private string SourceFile(string uid) => Path.Combine(_tempRoot, Globals.IsTestNet ? "RBXTest" : "RBX", Globals.IsTestNet ? "SmartContractsTestNet" : "SmartContracts", uid.Split(':')[0] + ".trlm");
+
+        private static async Task<bool> Eventually(Func<bool> condition)
+        {
+            for (var i = 0; i < 100 && !condition(); i++) await Task.Delay(50);
+            return condition();
+        }
+
+        /// <summary>
+        /// A contract received, called back (its copy goes at the next pass) and received again leaves one source text: it goes
+        /// with its copy and is written in place.
+        /// </summary>
+        [Fact]
+        public async Task AContractReceivedAgainAndAgain_LeavesOneSourceText_ThatGoesWithItsCopy()
+        {
+            LocalOwner();
+            var uid = NewUid();
+            var body = Plain(uid, "sent back and forth");
+            var file = SourceFile(uid);
+            long? length = null;
+            State(uid, body);
+            for (var round = 0; round < 3; round++)
+            {
+                var owned = SmartContractStateTrei.GetSmartContractState(uid)!;
+                owned.OwnerAddress = _owner;
+                SmartContractStateTrei.UpdateSmartContract(owned);
+                await Receive(Transfer(_owner, uid, body));
+                Assert.True(await Eventually(() => File.Exists(file)), file);
+                length ??= new FileInfo(file).Length;
+                Assert.Equal(length, new FileInfo(file).Length);
+
+                // Called back: the owner is someone else again, and the pass every start and catch-up makes drops the copy.
+                var state = SmartContractStateTrei.GetSmartContractState(uid)!;
+                state.OwnerAddress = "xSomeoneElse";
+                SmartContractStateTrei.UpdateSmartContract(state);
+                await StartupService.UpdateSCOwnership();
+                Assert.Empty(Copies());
+                Assert.False(File.Exists(file));
+            }
+        }
+
+        // ── A refused copy is not read again ────────────────────────────────────────────────────────────────────
+
+        [Fact]
+        public async Task CopiesRefusedOnce_AreNotReadAgain_ByTheNextRestoreOrCatchUp()
+        {
+            LocalOwner();
+            var bodies = new HashSet<string>();
+            for (var i = 0; i < 20; i++)
+            {
+                var uid = NewUid();
+                var body = ComputedDescription(uid);
+                State(uid, body);
+                bodies.Add(body);
+            }
+            var reads = 0;
+            SmartContractMain.DecompileForTests = text => { if (bodies.Contains(text)) Interlocked.Increment(ref reads); };
+            try
+            {
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                await AccountData.RestoreSmartContractsForAddress(_owner);
+                var firstMs = clock.ElapsedMilliseconds;
+                var first = reads;
+                Assert.True(first >= bodies.Count);
+                clock.Restart();
+                await AccountData.RestoreSmartContractsForAddress(_owner, onlyMissing: true);
+                var againMs = clock.ElapsedMilliseconds;
+                await BringInLine(_owner, NewUid());
+                _out.WriteLine($"{bodies.Count} contracts refused: the first restore {firstMs} ms, {first} reads; the next {againMs} ms, {reads - first} reads");
+                Assert.Equal(first, reads);
+                Assert.Empty(Copies());
+            }
+            finally { SmartContractMain.DecompileForTests = null; }
         }
 
         // ── The pass every start makes ──────────────────────────────────────────────────────────────────────────

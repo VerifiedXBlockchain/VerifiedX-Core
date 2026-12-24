@@ -291,6 +291,8 @@ namespace VerifiedXCore.Data
 					try
 					{
 						var held = onlyMissing ? SmartContractMain.SmartContractData.GetSmartContract(sc.SmartContractUID) : null;
+						// A copy of this code was refused here already: not read again (it would be refused again).
+						if (held == null && SmartContractMain.SmartContractData.CopyRefused(sc.SmartContractUID, sc.ContractData)) continue;
 						var scMain = held ?? ReadForRestore(sc.ContractData);
 
 						// vBTC contracts are always MinterManaged, but a minter who transferred
@@ -365,6 +367,8 @@ namespace VerifiedXCore.Data
 							continue;
 
 						var held = onlyMissing ? SmartContractMain.SmartContractData.GetSmartContract(sc.SmartContractUID) : null;
+						// A copy of this code was refused here already: not read again (it would be refused again).
+						if (held == null && SmartContractMain.SmartContractData.CopyRefused(sc.SmartContractUID, sc.ContractData)) continue;
 						var scMain = held ?? ReadForRestore(sc.ContractData);
 
 						if (held == null && !SmartContractMain.SmartContractData.SaveReadCopy(scMain, sc.SmartContractUID, sc.ContractData)) continue; // as above

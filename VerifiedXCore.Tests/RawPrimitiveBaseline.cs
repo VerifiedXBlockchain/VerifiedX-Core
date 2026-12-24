@@ -154,7 +154,6 @@ namespace VerifiedXCore.Tests
             ["Models/SmartContracts/EvolvingFeature.cs|json-parse"] = 3,
             ["Models/SmartContracts/SmartContractMain.cs|contract-state"] = 2,
             ["Models/SmartContracts/SmartContractMain.cs|json-parse"] = 4,
-            ["Models/SmartContracts/SmartContractMain.cs|log-write"] = 1,
             ["Models/TopicTrei.cs|json-parse"] = 1,
             ["Models/Vote.cs|mempool-add"] = 1,
             ["Nodes/BlockcasterNode.cs|json-parse"] = 13,

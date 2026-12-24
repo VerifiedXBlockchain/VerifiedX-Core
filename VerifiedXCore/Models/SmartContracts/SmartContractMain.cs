@@ -163,27 +163,24 @@ namespace VerifiedXCore.Models.SmartContracts
                 {
                     var inserted = scs.InsertSafe(scMain);
                     if (inserted == null || inserted.IsNull) return false;
-                }
-                if(scText != null)
-                {
-                    SaveSCLocaly(scMain, scText);
+                    // The source beside a new copy only: one already there keeps its own.
+                    if (scText != null) SaveSCLocaly(scMain, scText);
                 }
                 return true;
             }
 
             /// <summary>
             /// The least a wallet's copy of a contract read from code the chain holds may take as stored, in bytes, whatever the
-            /// size of that code: six times the largest kind of contract the node writes itself (a royalty, 25 evolve states and
-            /// 25 assets). See <see cref="ReadCopyLimit"/>.
+            /// size of that code: a few times what the texts of an ordinary NFT take. See <see cref="ReadCopyLimit"/>.
             /// </summary>
-            public const int MaxReadCopyBytes = 128 * 1024;
+            public const int MaxReadCopyBytes = 16 * 1024;
 
             /// <summary>
             /// The bytes a copy may take for each character of the code it was read from, past <see cref="MaxReadCopyBytes"/>.
             /// Code the node writes holds its texts as they are, but packed code holds a text repeated in each evolve state in a
             /// few characters: each 258 bytes repeated cost the packing two or three, about 40 bytes of copy for each character
             /// of code at the most (25 states sharing a 5,000-character text take 17). Code that computes its texts takes far
-            /// more, and that is what this bounds.
+            /// more, and that is what this bounds: a copy grows with the fee its code paid.
             /// </summary>
             public const int ReadCopyBytesPerCodeChar = 64;
 
@@ -194,20 +191,76 @@ namespace VerifiedXCore.Models.SmartContracts
             /// </summary>
             public static long ReadCopyLimit(string? code) => Math.Max(MaxReadCopyBytes, (long)ReadCopyBytesPerCodeChar * (code?.Length ?? 0));
 
+            /// <summary>The longest a text of a vault's copy is kept when the whole copy is past its limit (<see cref="FitReadCopy"/>).</summary>
+            public const int VaultCopyTextChars = 1_024;
+
             /// <summary>
-            /// Why a copy read from <paramref name="code"/>, which the chain holds under <paramref name="chainUid"/>, is not kept, or
-            /// null: past <see cref="ReadCopyLimit"/>, unless the chain reads the contract as a vault.
+            /// Fits a copy read from <paramref name="code"/>, which the chain holds under <paramref name="chainUid"/>, within
+            /// <see cref="ReadCopyLimit"/>, or says why it is not kept. A copy past the limit is not kept, unless the chain reads
+            /// the contract as a vault: the wallet's vault routes need its copy, so its texts that no vault rule reads (names,
+            /// description, properties, asset fields; not its key, address, ceremony proof or validators) are cut to
+            /// <see cref="VaultCopyTextChars"/>, and it is kept if that fits. Code the node writes holds its texts as they are
+            /// and never needs the cut; a vault whose code computes them could not be transferred from its copy anyway (a
+            /// vault's transfer carries its stored code exactly).
             /// </summary>
-            internal static string? ReadCopyRefusal(SmartContractMain copy, string chainUid, string? code)
+            internal static string? FitReadCopy(SmartContractMain copy, string chainUid, string? code)
             {
                 long stored;
                 try { stored = StoredLength(copy); }
                 catch (Exception ex) { return $"its size could not be measured: {ex.Message}"; }
                 var limit = ReadCopyLimit(code);
                 if (stored <= limit) return null;
-                if (VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(chainUid) != null) return null;
-                return $"it takes {stored} bytes, more than the {limit} a copy of this contract's code may take";
+                if (VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(chainUid) == null)
+                    return $"it takes {stored} bytes, more than the {limit} a copy of this contract's code may take";
+                CutVaultCopyTexts(copy);
+                try { stored = StoredLength(copy); }
+                catch (Exception ex) { return $"its size could not be measured: {ex.Message}"; }
+                return stored <= limit ? null : $"it takes {stored} bytes with its texts cut, more than the {limit} a copy of this vault's code may take";
             }
+
+            private static string? Cut(string? text) => text != null && text.Length > VaultCopyTextChars ? text[..VaultCopyTextChars] : text;
+
+            private static void CutVaultCopyTexts(SmartContractMain copy)
+            {
+                copy.Name = Cut(copy.Name)!;
+                copy.Description = Cut(copy.Description)!;
+                copy.MinterName = Cut(copy.MinterName)!;
+                copy.MinterAddress = Cut(copy.MinterAddress)!;
+                if (copy.Properties != null)
+                    copy.Properties = copy.Properties.Take(16).ToDictionary(p => Cut(p.Key)!, p => Cut(p.Value)!);
+                if (copy.SmartContractAsset is { } asset)
+                {
+                    asset.Name = Cut(asset.Name)!;
+                    asset.Location = Cut(asset.Location)!;
+                    asset.AssetAuthorName = Cut(asset.AssetAuthorName)!;
+                    asset.Extension = Cut(asset.Extension)!;
+                }
+                foreach (var feature in copy.Features ?? new List<SmartContractFeatures>())
+                {
+                    if (feature?.FeatureFeatures is TokenizationV2Feature vault)
+                    {
+                        vault.AssetName = Cut(vault.AssetName)!;
+                        vault.AssetTicker = Cut(vault.AssetTicker)!;
+                        vault.ImageBase = Cut(vault.ImageBase)!;
+                    }
+                }
+            }
+
+            /// <summary>
+            /// Contracts whose copy was not kept, by id and the digest of their code: a catch-up or restore does not read them again
+            /// until the code under the id changes. Lost at a restart, so the first catch-up after one reads each once.
+            /// </summary>
+            private static readonly VerifiedXCore.Utilities.TwoGenerationCache<string, bool> RefusedCopies = new(4_096, StringComparer.Ordinal);
+
+            private static string RefusedKey(string chainUid, string? code) => chainUid + "|" + VerifiedXCore.Services.LedgerIntegrityRules.BodyDigest(code ?? "");
+
+            /// <summary>Whether a copy of <paramref name="code"/> under <paramref name="chainUid"/> was refused here already (see <see cref="FitReadCopy"/>).</summary>
+            public static bool CopyRefused(string chainUid, string? code) => RefusedCopies.TryGet(RefusedKey(chainUid, code), out _);
+
+            internal static void NoteRefused(string chainUid, string? code) => RefusedCopies.Set(RefusedKey(chainUid, code), true);
+
+            /// <summary>Tests only: forgets the copies refused.</summary>
+            internal static void ForgetRefusedCopies() => RefusedCopies.Clear();
 
             /// <summary>
             /// What the texts of a copy take as the store writes them. The copy's own fields that read the state (IsLocked,
@@ -234,14 +287,15 @@ namespace VerifiedXCore.Models.SmartContracts
             /// Keeps the wallet's copy of the contract the chain holds under <paramref name="chainUid"/>, read from its code: under
             /// that id, whatever id the code gives (code that reads the clock can give another at each read, and a copy under one
             /// of those would never be found again), and only within <see cref="ReadCopyLimit"/> of <paramref name="code"/>, the
-            /// code it was read from (<see cref="ReadCopyRefusal"/>). False when it is not kept; a copy already there under the id
+            /// code it was read from (<see cref="FitReadCopy"/>). False when it is not kept; a copy already there under the id
             /// stays as it is.
             /// </summary>
             public static bool SaveReadCopy(SmartContractMain scMain, string chainUid, string? code, string? scText = null)
             {
                 scMain.SmartContractUID = chainUid;
-                if (ReadCopyRefusal(scMain, chainUid, code) is { } why)
+                if (FitReadCopy(scMain, chainUid, code) is { } why)
                 {
+                    NoteRefused(chainUid, code);
                     SCLogUtility.Log($"The wallet keeps no copy of contract {chainUid}: {why}.", "SmartContractMain.SaveReadCopy()");
                     return false;
                 }
@@ -265,6 +319,8 @@ namespace VerifiedXCore.Models.SmartContracts
                     var scs = GetSCs();
 
                     scs.DeleteManySafe(x => x.SmartContractUID == scUID);
+                    // Its source goes with it: a contract sent back and forth would otherwise leave one for each time it came.
+                    if (LocalSourcePath(scUID) is { } source && File.Exists(source)) File.Delete(source);
                 }
                 catch(Exception ex)
                 {                    
@@ -273,48 +329,51 @@ namespace VerifiedXCore.Models.SmartContracts
             }
             public static void SaveSCLocaly(SmartContractMain scMain, string scText) => VerifiedXCore.Utilities.SafeTask.Forget(SaveSCLocalyAsync(scMain, scText), "SmartContractData.SaveSCLocaly");
 
+            /// <summary>
+            /// Where the source of the copy kept under <paramref name="scUID"/> is written: beside the node's databases when it runs
+            /// from a folder of its own (Globals.CustomPath), as every other store of the node is (GetPathUtility). Null for an id
+            /// that is not a file name.
+            /// </summary>
+            internal static string? LocalSourcePath(string? scUID)
+            {
+                string MainFolder = Globals.IsTestNet != true ? "RBX" : "RBXTest";
+                var databaseLocation = Globals.IsTestNet != true ? "SmartContracts" : "SmartContractsTestNet";
+                string path = "";
+                if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+                {
+                    string homeDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                    path = homeDirectory + Path.DirectorySeparatorChar + "rbx" + Path.DirectorySeparatorChar + databaseLocation + Path.DirectorySeparatorChar;
+                }
+                else
+                {
+                    if (Debugger.IsAttached)
+                    {
+                        path = Directory.GetCurrentDirectory() + Path.DirectorySeparatorChar + "DBs" + Path.DirectorySeparatorChar + databaseLocation + Path.DirectorySeparatorChar;
+                    }
+                    else
+                    {
+                        path = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData) + Path.DirectorySeparatorChar + MainFolder + Path.DirectorySeparatorChar + databaseLocation + Path.DirectorySeparatorChar;
+                    }
+                }
+                if (!string.IsNullOrEmpty(Globals.CustomPath))
+                    path = Globals.CustomPath + MainFolder + Path.DirectorySeparatorChar + databaseLocation + Path.DirectorySeparatorChar;
+                // The UID comes from the contract source (a caller's request or a block), and it names this file.
+                var scName = (scUID ?? "").Split(':');
+                return VerifiedXCore.Utilities.NFTAssetFileUtility.IsSafeScUidFolder(scName[0]) ? path + scName[0] + ".trlm" : null;
+            }
+
             private static async Task SaveSCLocalyAsync(SmartContractMain scMain, string scText)
             {
                 try
                 {
-                    string MainFolder = Globals.IsTestNet != true ? "RBX" : "RBXTest";
-                    var databaseLocation = Globals.IsTestNet != true ? "SmartContracts" : "SmartContractsTestNet";
-                    var text = scText;
-                    string path = "";
-                    if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
-                    {
-                        string homeDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-                        path = homeDirectory + Path.DirectorySeparatorChar + "rbx" + Path.DirectorySeparatorChar + databaseLocation + Path.DirectorySeparatorChar;
-                    }
-                    else
-                    {
-                        if (Debugger.IsAttached)
-                        {
-                            path = Directory.GetCurrentDirectory() + Path.DirectorySeparatorChar + "DBs" + Path.DirectorySeparatorChar + databaseLocation + Path.DirectorySeparatorChar;
-                        }
-                        else
-                        {
-                            path = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData) + Path.DirectorySeparatorChar + MainFolder + Path.DirectorySeparatorChar + databaseLocation + Path.DirectorySeparatorChar;
-                        }
-                    }
-                    // Beside the node's databases when it runs from a folder of its own, as every other store of the node is
-                    // (GetPathUtility).
-                    if (!string.IsNullOrEmpty(Globals.CustomPath))
-                        path = Globals.CustomPath + MainFolder + Path.DirectorySeparatorChar + databaseLocation + Path.DirectorySeparatorChar;
-                    // The UID comes from the contract source (a caller's request or a block), and it names this file.
-                    var scName = (scMain.SmartContractUID ?? "").Split(':');
-                    if (!VerifiedXCore.Utilities.NFTAssetFileUtility.IsSafeScUidFolder(scName[0]))
+                    if (LocalSourcePath(scMain.SmartContractUID) is not { } file)
                     {
                         SCLogUtility.Log($"Refused to save the source of a contract whose UID is not a file name: {scMain.SmartContractUID}", "SmartContractMain.SaveSCLocaly()");
                         return;
                     }
-
-                    if (!Directory.Exists(path))
-                    {
-                        Directory.CreateDirectory(path);
-                    }
-
-                    await File.AppendAllTextAsync(path + scName[0].ToString() + ".trlm", text);
+                    Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+                    // In place: one source for each contract, whatever came before.
+                    await File.WriteAllTextAsync(file, scText);
                 }
                 catch (Exception ex)
                 {
@@ -657,11 +716,13 @@ namespace VerifiedXCore.Models.SmartContracts
                         smartContractMain.Features = featuresList;
                     }
 
+                    budget.Dispose(); // the read is done: whether the contract is a vault is asked within a budget of its own
                     if (chainUid != null)
                     {
                         smartContractMain.SmartContractUID = chainUid; // the local text names the id the copy is kept under
-                        if (ReadCopyRefusal(smartContractMain, chainUid, scText) is { } why)
+                        if (FitReadCopy(smartContractMain, chainUid, scText) is { } why)
                         {
+                            NoteRefused(chainUid, scText);
                             SCLogUtility.Log($"The wallet keeps no copy of contract {chainUid}: {why}.", "SmartContractMain.CreateSmartContractAsync()");
                             return false;
                         }
