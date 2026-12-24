@@ -615,9 +615,10 @@ namespace VerifiedXCore.Tests
                 Assert.StartsWith($"INDEX SEEK({key} =", Plan(db, coll, $"{key} = @0", "x"));
                 // The folds' and the checkpoint's reads in the folds' order: from a place, after one, and between two.
                 var from = Gate.ToString("D20");
-                foreach (var where in new[] { CheckpointAccumulator.FoldOrder + " >= @0", CheckpointAccumulator.FoldOrder + " > @0" })
+                var order = CheckpointAccumulator.OrderOf(tag).Text;
+                foreach (var where in new[] { order + " >= @0", order + " > @0" })
                     Assert.Matches("^INDEX (RANGE )?SCAN\\(FoldPlace ", Plan(db, coll, where, from));
-                var between = db.Execute($"EXPLAIN SELECT $ FROM {coll} WHERE {CheckpointAccumulator.FoldOrder} BETWEEN @0 AND @1",
+                var between = db.Execute($"EXPLAIN SELECT $ FROM {coll} WHERE {order} BETWEEN @0 AND @1",
                     new BsonDocument { ["0"] = from, ["1"] = (Gate + 5).ToString("D20") }).ToList().Single()["index"]["mode"].AsString;
                 Assert.StartsWith("INDEX RANGE SCAN(FoldPlace BETWEEN", between);
             }
@@ -1605,6 +1606,82 @@ namespace VerifiedXCore.Tests
             var dropped = Run(dropFails: false);
             Fresh();
             Assert.Equal(dropped, Run(dropFails: true));
+        }
+
+        /// <summary>
+        /// A store whose folds' order index was made by an earlier build, from the expression for number ids, on a collection
+        /// with text ids: when the stores are opened it is made again from this collection's own order, and a row with an id
+        /// near the store's limit is then taken.
+        /// </summary>
+        [Fact]
+        public void AFoldOrderIndexFromAnEarlierBuild_IsMadeAgainFromTheCollectionsOwnOrder()
+        {
+            string Expression() => DbContext.DB_BtcAttest.GetCollection("$indexes")
+                .FindOne(BsonExpression.Create("collection = @0 AND name = @1", VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Totals, "FoldPlace"))["expression"].AsString;
+            var totals = DbContext.DB_BtcAttest.GetCollection(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Totals);
+            totals.DropIndex("FoldPlace");
+            totals.EnsureIndex("FoldPlace", CheckpointAccumulator.FoldOrder);
+            Assert.Equal(BsonExpression.Create(CheckpointAccumulator.FoldOrder).Source, Expression());
+            DbContext.CloseDB();
+            DbContext.Initialize();
+            Assert.Equal(BsonExpression.Create(CheckpointAccumulator.FoldOrderOfText).Source, Expression());
+            var uid = new string('c', 1_019) + ":1";
+            At(Gate - 5, () => VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.AddSettledExit(uid, 5));
+            Assert.NotNull(DbContext.DB_BtcAttest.GetCollection(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Totals).FindById(uid));
+            Checkpoint(Gate);
+        }
+
+        /// <summary>
+        /// Rows whose key is near the store's limit on a key (an index key must be under 1,023 bytes: the longest text a store
+        /// takes as a key is 1,021 bytes), and keys 20 bytes shorter, at the edge of a place that is twenty digits and the id:
+        /// a vault's total with a contract UID that long as its id, and a contract with that UID as its key. Each is written,
+        /// folded over and written again, with a restart between or none, through its store's own writes; the contract is then
+        /// deleted (totals have no delete). Every write is taken as without the set hash (the row reads back as written, the
+        /// delete removes it), and every checkpoint is the one built whole, the last one brought along, not built whole.
+        /// </summary>
+        [Theory]
+        [InlineData(1_021, true)]
+        [InlineData(1_021, false)]
+        [InlineData(1_002, true)]
+        [InlineData(1_002, false)]
+        [InlineData(1_001, false)]
+        public void RowsWithKeysNearTheStoresLimit_AreWrittenAsWithoutTheSetHash_AndHashedAsTheWholeBuild(int bytes, bool restart)
+        {
+            var uid = new string('c', bytes - 2) + ":1";
+            ILiteCollection<VerifiedXCore.Bitcoin.Attestation.VaultDepositTotalRow> Totals() => DbContext.DB_BtcAttest.GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultDepositTotalRow>(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Totals);
+            Checkpoint(Gate);
+            At(Gate + 1, () =>
+            {
+                VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.AddSettledExit(uid, 5);
+                SmartContractStateTrei.GetSCST().InsertSafe(new SmartContractStateTrei { SmartContractUID = uid, OwnerAddress = "xA001", MinterAddress = "xA001" });
+            });
+            Assert.Equal(5, Totals().FindById(uid).SettledExitSats);
+            Assert.Equal("xA001", SmartContractStateTrei.GetSCST().FindOne(x => x.SmartContractUID == uid).OwnerAddress);
+            for (var b = 2; b <= 3; b++) Start(Gate + b);                                         // folded over
+            At(Gate + 3, () =>
+            {
+                VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.AddSettledExit(uid, 2);
+                var contract = SmartContractStateTrei.GetSCST().FindOne(x => x.SmartContractUID == uid);
+                contract.OwnerAddress = "xA002";
+                Assert.True(SmartContractStateTrei.GetSCST().UpdateSafe(contract));
+            });
+            Start(Gate + 4);
+            Assert.Equal(7, Totals().FindById(uid).SettledExitSats);
+            Assert.Equal("xA002", SmartContractStateTrei.GetSCST().FindOne(x => x.SmartContractUID == uid).OwnerAddress);
+            if (restart) { DbContext.CloseDB(); DbContext.Initialize(); }
+            Start(Gate + 5);
+            Checkpoint(Gate + 10);
+            At(Gate + 12, () =>
+            {
+                VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.AddSettledExit(uid, 1);
+                SmartContractStateTrei.DeleteSmartContract(new SmartContractStateTrei { SmartContractUID = uid });
+            });
+            Assert.Equal(8, Totals().FindById(uid).SettledExitSats);
+            Assert.Null(SmartContractStateTrei.GetSCST().FindOne(x => x.SmartContractUID == uid));
+            for (var b = 13; b <= 19; b++) Start(Gate + b);
+            var whole = CheckpointAccumulator.BuiltWholeForTests;
+            Checkpoint(Gate + 20);
+            Assert.Equal(whole, CheckpointAccumulator.BuiltWholeForTests);                         // brought along, not built whole
         }
 
         /// <summary>

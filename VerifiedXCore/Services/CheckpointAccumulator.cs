@@ -142,7 +142,19 @@ namespace VerifiedXCore.Services
         /// anew, so an id alone could name another key's row; with the key, a row under another key is another entry.
         /// </summary>
         private static string LaterId(string tag, BsonValue rowId, BsonValue key) =>
-            tag + "\u0001" + CheckpointCommitment.Canonical(rowId) + "\u0001" + CheckpointCommitment.Canonical(key);
+            Stored(tag, tag + "\u0001" + CheckpointCommitment.Canonical(rowId) + "\u0001" + CheckpointCommitment.Canonical(key));
+
+        /// <summary>The longest name, in bytes, the set hash's own collections keep as it is (the store refuses a key over 1,023).</summary>
+        private const int LongestStoredName = 1_000;
+
+        /// <summary>
+        /// A name as an id of the set hash's own collections: as it is, or, when longer than <see cref="LongestStoredName"/>
+        /// bytes, the collection, "\u0001#" and the name's SHA-256 in hex (a name as it is never has "#" there), so that no
+        /// key a row's store takes gives an id this store refuses.
+        /// </summary>
+        private static string Stored(string tag, string name) =>
+            Encoding.UTF8.GetByteCount(name) <= LongestStoredName ? name
+                : tag + "\u0001#" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(name)));
 
         /// <summary>Whether a later entry's row is among <paramref name="rows"/> (its key's, just read), and still larger than <see cref="LargeRowWork"/>.</summary>
         private static bool StillLarge(IReadOnlyList<BsonDocument> rows, BsonDocument entry) =>
@@ -190,7 +202,12 @@ namespace VerifiedXCore.Services
                 if (!done.Contains(coll))
                 {
                     collection.EnsureIndex("LastModifiedHeight");
-                    collection.EnsureIndex("FoldPlace", FoldOrder);
+                    // An index of the folds' order made from another expression (by an earlier build) is dropped first: making
+                    // sure of one under the same name would fail, and its keys might refuse a row this one takes.
+                    var order = OrderOf(tag);
+                    var made = db.GetCollection("$indexes").FindOne(BsonExpression.Create("collection = @0 AND name = @1", coll, FoldPlaceIndex));
+                    if (made != null && made["expression"].AsString != order.Expression.Source) collection.DropIndex(FoldPlaceIndex);
+                    collection.EnsureIndex(FoldPlaceIndex, order.Text);
                     if (CheckpointCommitment.NaturalKeyOf(tag) is { } natural) collection.EnsureIndex(natural);
                     done.Add(coll);                                       // only once made: a failure is tried again
                 }
@@ -205,12 +222,40 @@ namespace VerifiedXCore.Services
         /// id, in an index of its own, so that a fold that stopped inside a height goes on from the row after the last it took
         /// without reading again those before. A row's place is its write height in twenty digits, then its id as the store spells it.
         /// The store reads every index's definition again at each query of a collection, so the expression is kept short: each
-        /// part of it costs every query (about 8 KB here, against 2 KB for an index on one field).
+        /// part of it costs every query (about 8 KB here, against 2 KB for an index on one field). This one is for collections
+        /// whose ids are numbers (twenty characters at most).
         /// </summary>
         internal const string FoldOrder = "FORMAT($.LastModifiedHeight, 'D20') + STRING($._id)";
-        private static readonly BsonExpression FoldOrderOf = BsonExpression.Create(FoldOrder);
+        /// <summary>
+        /// The folds' order for collections whose ids are text: the same place for an id of up to 300 characters, and for a longer
+        /// one "1" and its write height alone. No index the set hash adds may refuse a row its store takes, and a place of twenty
+        /// digits and an id near the store's limit on a key (an index key must be under 1,023 bytes, and a character is three
+        /// bytes at most) would be over it. Every place of the first kind begins with "0" (a write height has nineteen digits at
+        /// most), so the folds' reads, which run between such places, never meet a row of the second kind: such rows are not
+        /// folded, and each checkpoint reads those written since the value's last one (<see cref="LongIdsWritten"/>), as before
+        /// the folds. Every id the chain writes in its ordinary course is far shorter, so the order of its rows is the one it was.
+        /// </summary>
+        internal const string FoldOrderOfText = "IIF(LENGTH(STRING($._id)) <= 300, FORMAT($.LastModifiedHeight, 'D20') + STRING($._id), '1' + FORMAT($.LastModifiedHeight, 'D20'))";
+        private const string FoldPlaceIndex = "FoldPlace";
+        /// <summary>Above every place of a row with an id of up to 300 characters, and below every place of a longer one.</summary>
+        private const string AbovePlaces = "1";
+        private static readonly (string Text, BsonExpression Expression) NumberOrder = (FoldOrder, BsonExpression.Create(FoldOrder));
+        private static readonly (string Text, BsonExpression Expression) TextOrder = (FoldOrderOfText, BsonExpression.Create(FoldOrderOfText));
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> NumberIds = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// The folds' order of a collection: <see cref="FoldOrder"/> when its class's id is a number, as the database's mapper
+        /// writes a new row of it, <see cref="FoldOrderOfText"/> otherwise (a collection with no class too).
+        /// </summary>
+        internal static (string Text, BsonExpression Expression) OrderOf(string tag) =>
+            NumberIds.GetOrAdd(tag, t => CheckpointCommitment.RowTypes.TryGetValue(t, out var type)
+                && BsonMapper.Global.ToDocument(type, Activator.CreateInstance(type)).TryGetValue("_id", out var id) && id.IsNumber)
+                ? NumberOrder : TextOrder;
+
+        /// <summary>The rows of a collection with text ids whose id is too long for a place, written after <paramref name="above"/> through <paramref name="through"/>.</summary>
+        private static BsonExpression LongIdsWritten(long above, long through) =>
+            BsonExpression.Create(FoldOrderOfText + " BETWEEN @0 AND @1", AbovePlaces + HeightPlace(above + 1), AbovePlaces + HeightPlace(through));
         private static string HeightPlace(long height) => height.ToString("D20", CultureInfo.InvariantCulture);
-        private static BsonExpression FromPlace(string place, bool after) => BsonExpression.Create(FoldOrder + (after ? " > @0" : " >= @0"), place);
 
         /// <summary>
         /// The work a row costs a fold, in units the budget counts (<see cref="FoldBudget"/>): one, and one more for every 64 values
@@ -300,7 +345,7 @@ namespace VerifiedXCore.Services
         private static string Digest(BigInteger value) =>
             Convert.ToHexString(SHA256.HashData(value.ToByteArray(isUnsigned: true, isBigEndian: false))).ToLowerInvariant();
 
-        internal static string ElementId(string tag, BsonValue key) => tag + "\u0001" + CheckpointCommitment.Canonical(key);
+        internal static string ElementId(string tag, BsonValue key) => Stored(tag, tag + "\u0001" + CheckpointCommitment.Canonical(key));
 
         internal static int BucketOf(string elementId) =>
             BitConverter.ToUInt16(SHA256.HashData(Encoding.UTF8.GetBytes(elementId)), 0) % Buckets;
@@ -619,6 +664,7 @@ namespace VerifiedXCore.Services
 
             SettleFolds(d, meta!);
             var through = meta!["Through"].AsInt64;
+            var keptThrough = through;                                       // the value's own checkpoint, before the folds
             meta["Updating"] = true;
             Meta(d).Upsert(meta);
             var num = BigInteger.One;
@@ -714,7 +760,11 @@ namespace VerifiedXCore.Services
                     var seen = new HashSet<string>(StringComparer.Ordinal);
                     // From the fold height in the folds' order (by write height, then id), the rows the folds left (between and
                     // after their runs); below it by write height, as before.
-                    var listed = checkpoint >= Globals.CheckpointFoldHeight ? Unfolded(coll, KeptSources.Select(x => x.Tag).ToList().IndexOf(tag), regions, sdb.Collation)
+                    // From the fold height also the rows with an id too long for the folds' order, which no fold takes: those
+                    // written since the value's checkpoint.
+                    var listed = checkpoint >= Globals.CheckpointFoldHeight
+                        ? Unfolded(coll, OrderOf(tag), KeptSources.Select(x => x.Tag).ToList().IndexOf(tag), regions, sdb.Collation)
+                            .Concat(OrderOf(tag).Text == FoldOrderOfText ? coll.Find(LongIdsWritten(keptThrough, checkpoint)) : Enumerable.Empty<BsonDocument>())
                         : coll.Find(WrittenAbove(through));
                     // From the fold height every row's key in that order, a key again for each row of it (a key with one row, as nearly
                     // all, comes once): folds take rows a part at a time and know nothing of the parts before, so keys the collation
@@ -847,23 +897,27 @@ namespace VerifiedXCore.Services
         /// A collection's rows not yet folded, in the folds' order: after each run's cursor (<see cref="StartOf"/>), up to the
         /// start of the next run, and after the last one all of them. Each read is ended before the next begins.
         /// </summary>
-        private static IEnumerable<BsonDocument> Unfolded(ILiteCollection<BsonDocument> coll, int source, List<Region> regions, Collation collation)
+        private static IEnumerable<BsonDocument> Unfolded(ILiteCollection<BsonDocument> coll, (string Text, BsonExpression Expression) order, int source, List<Region> regions, Collation collation)
         {
             for (var r = 0; r < regions.Count; r++)
             {
-                if (r + 1 == regions.Count)
+                if (r + 1 == regions.Count && order.Text == FoldOrder)
                 {
-                    foreach (var doc in coll.Find(StartOf(source, regions[r].Partial, regions[r].To))) yield return doc;
+                    foreach (var doc in coll.Find(StartOf(order, source, regions[r].Partial, regions[r].To))) yield return doc;
                     break;
                 }
                 var (from, after) = StartPlaceOf(source, regions[r].Partial, regions[r].To);
                 var first = true;
-                foreach (var doc in coll.Find(Within(from, regions[r + 1].From)))
+                // After the last run, for text ids, up to the places of rows with ids too long for one (read apart).
+                var rows = r + 1 == regions.Count ? coll.Find(BsonExpression.Create(order.Text + " BETWEEN @0 AND @1", from, AbovePlaces))
+                    : coll.Find(Within(order, from, regions[r + 1].From));
+                foreach (var doc in rows)
                 {
-                    if (first && after && IsAt(doc, from, collation)) { first = false; continue; }
+                    if (first && after && IsAt(order, doc, from, collation)) { first = false; continue; }
                     first = false;
                     yield return doc;
                 }
+                if (r + 1 == regions.Count) break;
             }
         }
 
@@ -872,10 +926,10 @@ namespace VerifiedXCore.Services
         /// stopped in; from the next height in the collections before it; from that height in those after; and from the height
         /// after <paramref name="through"/> when no fold stopped inside a height.
         /// </summary>
-        private static BsonExpression StartOf(int source, (long Height, string Tag, BsonValue Key)? partial, long through)
+        private static BsonExpression StartOf((string Text, BsonExpression Expression) order, int source, (long Height, string Tag, BsonValue Key)? partial, long through)
         {
             var (place, after) = StartPlaceOf(source, partial, through);
-            return FromPlace(place, after);
+            return BsonExpression.Create(order.Text + (after ? " > @0" : " >= @0"), place);
         }
 
         private static (string Place, bool After) StartPlaceOf(int source, (long Height, string Tag, BsonValue Key)? partial, long through)
@@ -892,11 +946,11 @@ namespace VerifiedXCore.Services
         /// between the two, so that no row past the end is read. The range takes the place itself too: a read that goes on after
         /// a place skips the row there (<see cref="IsAt"/>).
         /// </summary>
-        private static BsonExpression Within(string place, long below) =>
-            BsonExpression.Create(FoldOrder + " BETWEEN @0 AND @1", place, HeightPlace(below));
+        private static BsonExpression Within((string Text, BsonExpression Expression) order, string place, long below) =>
+            BsonExpression.Create(order.Text + " BETWEEN @0 AND @1", place, HeightPlace(below));
 
-        private static bool IsAt(BsonDocument row, string place, Collation collation) =>
-            collation.Compare(FoldOrderOf.ExecuteScalar(row), (BsonValue)place) == 0;
+        private static bool IsAt((string Text, BsonExpression Expression) order, BsonDocument row, string place, Collation collation) =>
+            collation.Compare(order.Expression.ExecuteScalar(row), (BsonValue)place) == 0;
 
         /// <summary>Test seam: the entries of earlier epochs' folds deleted.</summary>
         internal static long StaleEntriesDeletedForTests;
@@ -1101,7 +1155,7 @@ namespace VerifiedXCore.Services
                 // A row's place, id and write height (and key), read through the folds' index: the store opens the row's document
                 // and skips the other fields, without building them (about 0.05 ms for a row of a megabyte, against 4 ms whole).
                 // With the key for collections kept by key, so that a row is named by id and key (LaterId).
-                var placeOnly = sources.Select(x => BsonExpression.Create("{ p: " + FoldOrder + ", id: $._id, h: $.LastModifiedHeight"
+                var placeOnly = sources.Select(x => BsonExpression.Create("{ p: " + OrderOf(x.Tag).Text + ", id: $._id, h: $.LastModifiedHeight"
                     + (CheckpointCommitment.NaturalKeyOf(x.Tag) is { } natural ? ", k: $." + natural : "") + " }")).ToArray();
                 var keptElements = Elements(d);
 
@@ -1126,7 +1180,7 @@ namespace VerifiedXCore.Services
                         if (done[s] || buffers[s].Count > 0) return;
                         var (from, after) = places[s] is { } place ? (place, true) : StartPlaceOf(s, region.Partial, region.To);
                         const int part = 512;
-                        var listed = colls[s].Query().Where(Within(from, upTo + 1)).Select(placeOnly[s]).Limit(part).ToList();
+                        var listed = colls[s].Query().Where(Within(OrderOf(sources[s].Tag), from, upTo + 1)).Select(placeOnly[s]).Limit(part).ToList();
                         long held = 0;
                         var stopped = false;
                         for (var i = 0; i < listed.Count; i++)
