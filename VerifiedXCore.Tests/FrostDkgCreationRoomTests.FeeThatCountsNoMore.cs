@@ -204,6 +204,35 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The block with the fee is dropped during the last attempt, which is refused for that. A creation led by the owner's own node waits for the
+        /// fee and has one attempt more. A web wallet's owner signed no other start: the creation is over, and the fee is not sent again for it.
+        /// </summary>
+        [Theory]
+        [InlineData(null, 1.0)]
+        [InlineData(2, 0.0)]
+        public async Task AFeeDroppedDuringTheLastAttempt_IsMinedAgainWhereAnotherAttemptCanBeMade(int? signedAttempts, decimal paid)
+        {
+            FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
+            var owner = NewKey();
+            Holds(owner.Address, 10M);
+            using var chain = new Miner(owner.Address);
+            var (last, dropped, priorTime) = (signedAttempts ?? FrostMPCService.MaxDkgAttempts, new List<Transaction>(), Globals.BlockTime);
+            Globals.BlockTime = 1;                                                              // no block comes, and is waited for a moment: the fee counts to the end
+            try
+            {
+                var run = await chain.Until(CreationThatNeedsTheFee(owner, attempt =>
+                {
+                    if (attempt == last) dropped = chain.Drop(1);
+                    return Task.CompletedTask;
+                }, SignedFee(owner), signedAttempts: signedAttempts, hasRoom: () => dropped.Count > 0));
+                Assert.Equal(2, dropped.Count);
+                Assert.Equal((signedAttempts == null, signedAttempts ?? last + 1), (run.Result != null, run.Attempts));
+                Assert.Equal((paid, 0), (chain.Paid, chain.Waiting().Count));
+            }
+            finally { (FrostMPCService.AttemptRunnerForTests, Globals.BlockTime) = (null, priorTime); }
+        }
+
+        /// <summary>
         /// A creation with few attempts left waits many blocks between them. The fee is looked for meanwhile: dropped, it is sent again with the next
         /// block, not once the wait is over.
         /// </summary>

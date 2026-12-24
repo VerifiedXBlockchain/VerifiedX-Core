@@ -807,6 +807,9 @@ namespace VerifiedXCore.Bitcoin.Services
                         if (noted.Add(address)) NoteUnshownDkgFailure(address, reason);
                 if (outcome.Failed.Count == 0)
                     break; // nobody to drop: another attempt would fail the same way
+                // Refused in the last attempt because the chain dropped the fee's block meanwhile: one more is made, once the fee is mined again (above).
+                // Not for a web wallet, whose owner signed no other start: sent again then, the fee would be paid for a ceremony that is over.
+                if (attempt == attempts && attempts == MaxDkgAttempts && preSignedAuths is not { Count: > 0 } && refusedLast.Count > 0 && DkgPriorityFee.Dropped(paidWith).Count > 0) attempts++;
             }
 
             if (stillWanted?.Invoke() != false && (feeThatWins.Count > 0 || gavePlaceAway.Count > 0 || asksAgain.Count > 0))
