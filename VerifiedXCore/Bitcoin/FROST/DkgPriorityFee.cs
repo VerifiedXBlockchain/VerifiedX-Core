@@ -343,7 +343,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                     var pool = TransactionData.GetPool();
                     var gone = dropped.Select(fee => fee.Tx).Where(tx => !pool.Exists(t => t.Hash == tx.Hash)).ToList();
                     foreach (var tx in gone) (tx.Height, tx.TransactionStatus) = (0, null);    // as they were sent: the block set these
-                    if (gone.Count > 0) await SendAsync(gone, stillWanted, again: true);
+                    if (gone.Count > 0) await SendAsync(gone, stillWanted);
                 }
                 catch (Exception ex) { ErrorLogUtility.LogError($"A dropped priority fee could not be sent again: {ex.Message}", "DkgPriorityFee.MinedAgainAsync"); }
             }
@@ -366,10 +366,9 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// against the sender's waiting transactions and the pool, admitted, broadcast): whether they were. All of them or none: each is
         /// checked with the others counted in, and they enter the pool in one step (a producer reads it at any time: admitted one after
         /// another, the first could be mined though a later one was then refused). None where <paramref name="stillWanted"/> says by then that the
-        /// ceremony no longer is: checking them takes a while, and it may be cancelled meanwhile. <paramref name="again"/>: they were sent before
-        /// (<see cref="MinedAgainAsync"/>), and are off the wallet's balance already.
+        /// ceremony no longer is: checking them takes a while, and it may be cancelled meanwhile.
         /// </summary>
-        private static async Task<bool> SendAsync(IReadOnlyList<Transaction> parts, Func<bool>? stillWanted, bool again = false)
+        private static async Task<bool> SendAsync(IReadOnlyList<Transaction> parts, Func<bool>? stillWanted)
         {
             foreach (var tx in parts)
             {
@@ -408,7 +407,8 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
             try
             {
-                foreach (var tx in parts.Where(tx => !again && AccountData.GetSingleAccount(tx.FromAddress) != null))
+                // Not one sent before (MinedAgainAsync) that the wallet still shows: it is off the balance. A rollback gave the amount back and took it out.
+                foreach (var tx in parts.Where(tx => AccountData.GetSingleAccount(tx.FromAddress) != null && TransactionData.GetTxByHash(tx.Hash) == null))
                 {
                     // Shown in the owner's wallet, and off its balance, as any transaction this wallet sends: pending until it
                     // is mined, or given up and its amount back once it is too old to be (TransactionData.UpdateWalletTXTask).

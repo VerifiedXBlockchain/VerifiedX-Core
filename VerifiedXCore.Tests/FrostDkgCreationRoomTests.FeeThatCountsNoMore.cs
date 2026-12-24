@@ -100,6 +100,44 @@ namespace VerifiedXCore.Tests
             finally { FrostMPCService.AttemptRunnerForTests = null; }
         }
 
+        /// <summary>
+        /// A rollback gives the owner's wallet back what the dropped fee paid, and takes the transactions out of it. Sent again they are shown there as
+        /// before: pending, and off the balance.
+        /// </summary>
+        [Fact]
+        public async Task ADroppedFeeThatIsSentAgain_IsInTheOwnersWalletAsBefore()
+        {
+            FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
+            var owner = NewKey();
+            Holds(owner.Address, 10M);
+            InThisWallet(owner, 10M);
+            using var chain = new Miner(owner.Address) { Steadily = true };
+            await chain.Mine();
+            (decimal, int) Wallet() => (AccountData.GetSingleAccount(owner.Address)!.Balance, TransactionData.GetAll().Find(t => t.FromAddress == owner.Address).Count());
+            var (paid, shown) = (new List<Transaction>(), new List<(decimal, int)>());
+            try
+            {
+                chain.OnTip = () => { if (paid.Count > 0 && chain.Waiting().Count > 0) shown.Add(Wallet()); };
+                var run = await chain.Until(CreationThatNeedsTheFee(owner, async attempt =>
+                {
+                    if (attempt != 2) return;
+                    Assert.Equal((9M, 2), Wallet());
+                    while (BlockchainData.GetBlockByHeight(Globals.LastBlock.Height)!.Transactions.Count == 0) chain.Drop(1);
+                    var fee = BlockchainData.GetBlockByHeight(Globals.LastBlock.Height)!.Transactions.ToList();
+                    Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
+                    Assert.Equal((10M, 0), Wallet());
+                    chain.Mined.Clear();
+                    (paid, chain.LeftOutOf) = (fee, 5);
+                }));
+                Assert.True(run.Result != null, run.Error);
+                Assert.Equal((2, 1M), (paid.Count, chain.Paid));
+                Assert.NotEmpty(shown);
+                Assert.All(shown, wallet => Assert.Equal((9M, 2), wallet));
+                Assert.Equal((9M, 2), Wallet());
+            }
+            finally { FrostMPCService.AttemptRunnerForTests = null; }
+        }
+
         /// <summary>A dropped fee that no block takes again is waited for as long as one just sent. Then the creation goes on as one whose fee was not paid, and says so; no other fee is sent.</summary>
         [Fact]
         public async Task AFeeWhoseBlockIsDropped_AndIsNotMinedAgain_IsNotPaidAnew()
