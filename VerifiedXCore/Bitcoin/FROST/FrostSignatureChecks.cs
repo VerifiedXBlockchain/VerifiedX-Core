@@ -446,30 +446,44 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         /// <summary>
         /// <see cref="Checked"/> for a signature any one of <paramref name="signers"/> may have made (a leader's, or the
-        /// coordinator its owner delegated to): under one place in each count, so a signature made by the second is not
-        /// first charged as one of the first's that did not verify.
+        /// coordinator its owner delegated to): under one place in the source's count, so a signature made by the second is not
+        /// first charged as one of the first's that did not verify, and in the session's count of the one that made it alone: whatever
+        /// one of them signs, the others' are checked. <paramref name="signedBy"/> is the one that made it; null for a copy of a
+        /// message that <paramref name="session"/> had checked within the minute, whose signer is not looked for again.
         /// </summary>
-        public static bool CheckedByAny(Source source, IReadOnlyList<string> signers, string message, string signature, out string reason, string refusal, object? session = null)
+        public static bool CheckedByAny(Source source, IReadOnlyList<string> signers, string message, string signature, out string? signedBy, out string reason, string refusal, object? session = null, bool ofFinished = false)
         {
+            signedBy = null;
             if (signers.Count == 0) { reason = refusal; return false; }
             if (session != null && signers.Any(s => KnownForSession(session, s, message, signature))) { reason = ""; return true; }
-            var first = signers[0];
-            SessionCheck? taken = null;
-            if (session != null && (taken = TakeForSession(session, first, source.Network)) == null) { reason = Busy; return false; }
-            if (TryReserveFor(source, session, signers) is not { } reserved) { GiveBack(taken); reason = Busy; return false; }
+            // A ceremony that is over has few checks left for its own key, or none. A message that comes then is most likely that key's own:
+            // with none left it is not tried against the others, which would charge its sender with a signature that did not verify.
+            if (session is Models.DKGSession over && !UnderWay(over, TimeUtil.GetTime()) && SessionKey(session) is { } own && signers.Contains(own, StringComparer.Ordinal))
+            {
+                var left = TakeForSession(session, own, source.Network, resultRead: ofFinished);
+                if (left == null) { reason = Busy; return false; }
+                GiveBack(left);
+            }
+            if (TryReserveFor(source, session, signers) is not { } reserved) { reason = Busy; return false; }
+            var (used, failed) = (false, false);
             foreach (var signer in signers)
+            {
+                SessionCheck? taken = null;
+                if (session != null && (taken = TakeForSession(session, signer, source.Network, resultRead: ofFinished)) == null) { used = true; continue; }
                 if (VerifiedXCore.Services.SignatureService.VerifySignature(signer, message, signature))
                 {
+                    signedBy = signer;
                     Release(reserved);
-                    if (session != null)
-                    {
-                        NoteVerifiedForSession(session, first, message, signature); // an abort is the same for every validator: it earns no place
-                    }
+                    if (session != null) NoteVerifiedForSession(session, signer, message, signature); // an abort is the same for every validator: it earns no place
                     reason = "";
                     return true;
                 }
-            GiveBack(taken);
-            reason = refusal;
+                failed = true;
+                GiveBack(taken);
+            }
+            if (!failed) Release(reserved); // none was checked
+            // Busy, which its sender answers with the same message again, only where nothing is charged for it.
+            reason = used && !failed ? Busy : refusal;
             return false;
         }
 
@@ -595,7 +609,7 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         /// <summary>
         /// Checks a signer without a bond or a delegation (a node leading a creation with its own key) may make a minute for
-        /// one key ceremony that has finished, within <see cref="FinishedWindowSeconds"/>: its result reads only. Such a
+        /// one key ceremony that has finished, within <see cref="FinishedWindowSeconds"/>: its result reads, and its word that the creation has its key. Such a
         /// signer costs nothing to make, so its checks are bound to the ceremony's place: the session's and the leader's
         /// counts while the ceremony is under way (started within FrostSessionStorage.DKG_LEADER_CAP_WINDOW_SECONDS, neither
         /// finished nor given up), these after it finished, and none after that window or once it was given up. A ceremony
@@ -815,6 +829,13 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>
+        /// Whether a key ceremony is under way: started within the leader's window (DKG_LEADER_CAP_WINDOW_SECONDS) and neither finished nor
+        /// given up, however long since its last step here (a slow validator's Round 2, a dispute).
+        /// </summary>
+        private static bool UnderWay(Models.DKGSession ceremony, long nowSeconds) =>
+            !ceremony.IsCompleted && !ceremony.IsAborted && ceremony.StartTimestamp >= nowSeconds - Models.FrostSessionStorage.DKG_LEADER_CAP_WINDOW_SECONDS;
+
+        /// <summary>
         /// Takes one check of <paramref name="signer"/>'s signature for <paramref name="session"/>; null when its minute's
         /// count (<see cref="ChecksPerSessionSignerAMinute"/>), or a count over all sessions (<see cref="AcrossKeys"/>), is
         /// used. <paramref name="network"/> is where the request arrived from (<see cref="Source.Network"/>), counted only for
@@ -836,11 +857,9 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (keys.Placed)
             {
                 // Bound to the ceremony's place: under way, its full counts; finished, a few result reads for a while; else none.
-                // Under way: started within the leader's window (DKG_LEADER_CAP_WINDOW_SECONDS) and neither finished nor
-                // given up, however long since its last step here (a slow validator's Round 2, a dispute).
                 var ceremony = (Models.DKGSession)session;
                 var nowSeconds = TimeUtil.GetTime();
-                if (ceremony.IsCompleted || ceremony.IsAborted || ceremony.StartTimestamp < nowSeconds - Models.FrostSessionStorage.DKG_LEADER_CAP_WINDOW_SECONDS)
+                if (!UnderWay(ceremony, nowSeconds))
                 {
                     if (!resultRead || !ceremony.IsCompleted || ceremony.IsAborted
                         || Math.Max(ceremony.StartTimestamp, ceremony.LastProgressTimestamp) < nowSeconds - FinishedWindowSeconds) return null;
