@@ -109,7 +109,7 @@ namespace VerifiedXCore.Services
         /// The text each of the two names is given by the first line that declares it: white space at most, <c>let</c>, white
         /// space, the name, <c>=</c> and a text in quotes. White space may hold line breaks everywhere but before <c>let</c>, and
         /// a line ends at '\n' alone. Mints are judged by the answer, so what counts as a declaration may not change.
-        /// This work is in no count of what reading a body costs, so it goes over the text once, white space included.
+        /// This work is in no count of what reading a body costs, so it goes over the text a few times at most, however it is written.
         /// </summary>
         internal static (string? Uid, string? Minter) DeclaredIn(string text)
         {
