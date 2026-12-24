@@ -707,6 +707,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 // One that names a higher fee than was paid is asked again too: a place comes free there for this one as ceremonies end.
                 var askAgain = feePaid && !outcome.Began && attempt - paidBefore < Math.Min(12, (attempts - 1 - spare) / 2) && ShortfallOf(participants.Count(v => keepPlaces.Contains(v.ValidatorAddress) && !CountsAsLost(v.ValidatorAddress))) == null;
                 var paidNow = feePaid || feeThatWins.Count > 0 ? PaidAlready() : 0M;
+                // Less than a place's price may count still: the fees of anything else the owner sent.
+                var feeLapsed = feePaid && paidNow < VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.DkgPriorityFeePerPlace;
                 foreach (var address in running.Select(v => v.ValidatorAddress))
                 {
                     var named = outcome.FeeThatWins.TryGetValue(address, out var wins);
@@ -718,8 +720,10 @@ namespace VerifiedXCore.Bitcoin.Services
                     // Not for a re-key, nor for a start its owner signed alone: no fee keeps their places.
                     var lostPlace = outcome.LostPlace.Contains(address) && feeWinsAPlace && rekeyOf == null;
                     // The fee was paid and counts no more, and it asks for one again. An earlier version names no amount: a higher one may be needed.
-                    var asksAgain = feePaid && paidNow == 0M && outcome.Failed.TryGetValue(address, out var asks) && asks == PriorityFeeNeededFailure;
-                    if (lostPlace || asksAgain) gavePlaceAway.Add(address); else gavePlaceAway.Remove(address);
+                    // It says less where it is only busy the next time: what it said before stands.
+                    var asksAgain = feeLapsed && outcome.Failed.TryGetValue(address, out var asks) && asks == PriorityFeeNeededFailure;
+                    if (lostPlace || asksAgain) gavePlaceAway.Add(address);
+                    else if (!feeLapsed || !outcome.Failed.TryGetValue(address, out var says) || !SaidNoRoom(address, says)) gavePlaceAway.Remove(address);
                 }
                 var (paidAlready, paidWithTheFee) = outcome.FeeThatWins.Count > 0 ? (PaidAlready(), PaidWithTheFee()) : (0M, 0M);
                 // Where a fee is named, it must be one that this fee is enough for; and, for one its owner chose, that it did not pay already.

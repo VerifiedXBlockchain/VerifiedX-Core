@@ -50,6 +50,10 @@ namespace VerifiedXCore.Tests
             public readonly List<HashSet<string>> Held = new();
             public int Paid;
             public bool CanPay = true;
+            /// <summary>What the owner's other transactions pay, once the priority fee was.</summary>
+            public decimal OtherFees;
+            /// <summary>Called as an attempt starts, with its number.</summary>
+            public Action<int>? Starts;
 
             public Timed(int n, int? slow = null)
             {
@@ -57,7 +61,7 @@ namespace VerifiedXCore.Tests
                 Needed = Needed(n);
                 Slow = All.TakeLast(slow ?? n - Needed).Select(v => v.ValidatorAddress).ToList();
                 Globals.LastBlock = new Block { Height = 1_000 };
-                FrostSessionStorage.TicketFeesForTests = _ => Globals.LastBlock.Height >= _paidAt && Globals.LastBlock.Height < _paidAt + FrostSessionStorage.DkgTicketBlocks ? FrostSessionStorage.DkgPriorityFeePerPlace : 0M;
+                FrostSessionStorage.TicketFeesForTests = _ => Globals.LastBlock.Height >= _paidAt && Globals.LastBlock.Height < _paidAt + FrostSessionStorage.DkgTicketBlocks ? FrostSessionStorage.DkgPriorityFeePerPlace + OtherFees : Paid > 0 ? OtherFees : 0M;
             }
 
             public int Needed { get; }
@@ -82,6 +86,7 @@ namespace VerifiedXCore.Tests
             {
                 var (height, attempt, here) = (Globals.LastBlock.Height, new FrostMPCService.DkgAttempt { Error = "failed" }, participants.Select(p => p.ValidatorAddress).ToList());
                 Asked.Add(here.ToHashSet(StringComparer.Ordinal));
+                Starts?.Invoke(Asked.Count);
                 WholeSet.Add(wholeSet);
                 attempt.KeepPlaces.UnionWith(here.Where(a => !Older.Contains(a)));
                 foreach (var a in here.Where(Silent.Contains)) attempt.Failed[a] = "did not answer";
@@ -379,6 +384,65 @@ namespace VerifiedXCore.Tests
             Assert.Null(run.Result);
             Assert.Equal((anotherNames ? 1.01M : null, 1), (run.PriorityFeeThatWins, network.Paid));
             Assert.Contains(anotherNames ? "a priority fee of at least 1.01 VFX would have won it places" : "A priority fee may keep them.", run.Error);
+        }
+
+        public enum InTheEnd { AsksForAFee, IsBusy, NamesAFee, AnswersNothing }
+
+        /// <summary>
+        /// That one asked for a fee again is known whatever else the owner paid for meanwhile, and where it is only busy in the last attempt. Not once
+        /// it names a fee, or fails for another reason: that is what the owner is told of then.
+        /// </summary>
+        [Theory]
+        [InlineData(20, true, 0.0001, InTheEnd.AsksForAFee, "a priority fee of at least 1.01 VFX would")]
+        [InlineData(162, true, 0.0001, InTheEnd.AsksForAFee, "a priority fee of at least 1.01 VFX would")]
+        [InlineData(40, false, 0.0001, InTheEnd.AsksForAFee, "A higher priority fee may keep them.")]
+        [InlineData(20, true, 0, InTheEnd.IsBusy, "a priority fee of at least 1.01 VFX would")]
+        [InlineData(162, true, 0.0001, InTheEnd.IsBusy, "a priority fee of at least 1.01 VFX would")]
+        [InlineData(40, false, 0, InTheEnd.IsBusy, "A priority fee may keep them.")]
+        [InlineData(40, true, 0, InTheEnd.NamesAFee, "a priority fee of 1.5 VFX would")]
+        [InlineData(40, false, 0, InTheEnd.AnswersNothing, null)]
+        public async Task TheFeeToldInTheEnd_KnowsThatOneAskedForItAgain(int n, bool anotherNames, double otherFees, InTheEnd does, string? told)
+        {
+            using var network = new Timed(n, slow: 2) { OtherFees = (decimal)otherFees };
+            var (full, older) = (network.All[0].ValidatorAddress, network.All[1].ValidatorAddress);
+            if (anotherNames) (network.NoRoomIn[full], network.Names[full]) = (Enumerable.Range(2, 63).ToArray(), 1.01M);
+            network.Older.Add(older);
+            foreach (var v in network.All.Skip(2).Take(n - network.Needed - 2)) network.Silent.Add(v.ValidatorAddress);
+            network.Starts = attempt =>
+            {
+                if (attempt < 64) return;
+                Assert.Contains(older, network.Asked[^1]);
+                if (does == InTheEnd.AnswersNothing) network.Silent.Add(older);
+                else if (does != InTheEnd.AsksForAFee) network.NoRoomIn[older] = new[] { attempt };
+                if (does == InTheEnd.NamesAFee) network.Names[older] = 1.5M;
+            };
+            var run = await network.Create();
+            Assert.Equal((null, 64, 1), (run.Result, run.Attempts, network.Paid));
+            if (told != null) Assert.Contains(told, run.Error);
+            else Assert.Equal("failed", run.Error);
+        }
+
+        /// <summary>One that gave the place away, and is only busy after that while the fee counts, has no room for another reason: no fee is spoken of.</summary>
+        [Fact]
+        public async Task NoHigherFeeIsSpokenOf_WhereOneThatGaveItsPlaceAwayIsBusyWhileTheFeeCounts()
+        {
+            var (all, attempts, paid) = (Validators(5), 0, 0);
+            var one = all[0].ValidatorAddress;
+            FrostMPCService.AttemptRunnerForTests = (_, _, _, _, _) =>
+            {
+                var attempt = new FrostMPCService.DkgAttempt { Error = "failed", Began = ++attempts == 2 };
+                attempt.Failed[one] = attempts switch { 1 => FrostMPCService.PriorityFeeNeededFailure, 2 => "did not provide a Round 1 commitment (it had no room left for the ceremony)", _ => "refused the DKG start (HTTP 429)" };
+                attempt.Busy.Add(one);
+                if (attempts == 2) attempt.LostPlace.Add(one);
+                return Task.FromResult(attempt);
+            };
+            FrostSessionStorage.TicketFeesForTests = _ => paid;
+            try
+            {
+                var run = await FrostMPCService.CoordinateDKGCeremony("c", "xOwner", all, 51, preSignedAuths: Delegated(3), participantShortfall: k => k >= 5 ? null : $"Only {k}", payPriorityFee: () => { paid++; return Task.FromResult(true); });
+                Assert.Equal((null, 3, 1, "failed"), (run.Result, run.Attempts, paid, run.Error));
+            }
+            finally { FrostSessionStorage.TicketFeesForTests = null; }
         }
 
         /// <summary>One that asks for the fee as it was not paid, or as it sees the block with it late, asks for no other one: the owner is told of none.</summary>
