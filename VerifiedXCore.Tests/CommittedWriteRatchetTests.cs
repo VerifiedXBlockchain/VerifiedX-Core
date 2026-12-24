@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using VerifiedXCore.Services;
@@ -46,6 +47,40 @@ namespace VerifiedXCore.Tests
                 if (writes > 0) counts[rel] = writes;
             }
             return counts;
+        }
+
+        /// <summary>
+        /// A row's write height is stamped with StateWriteContext.WriteHeight, which reports a write made with no block height set;
+        /// StampHeight is the height read that reports nothing. No assignment of a write height (LastModifiedHeight, or a tombstone's
+        /// Height) anywhere in the node reads StampHeight, and the stamping extensions do not read it at all, so a write added later
+        /// cannot go round the report.
+        /// </summary>
+        [Fact]
+        public void No_write_height_is_stamped_with_the_height_read_that_does_not_report()
+        {
+            var source = Path.Combine(Root(), "VerifiedXCore");
+            var problems = new List<string>();
+            static bool ReadsStampHeight(SyntaxNodeOrToken n) => n.AsNode() is { } node && node.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>().Any(i => i.Identifier.Text == "StampHeight");
+            foreach (var path in Directory.EnumerateFiles(source, "*.cs", SearchOption.AllDirectories))
+            {
+                var rel = Path.GetRelativePath(source, path).Replace('\\', '/');
+                if (rel.StartsWith("bin/") || rel.StartsWith("obj/") || rel == "Data/StateWriteContext.cs") continue;
+                var root = CSharpSyntaxTree.ParseText(File.ReadAllText(path)).GetRoot();
+                foreach (var assign in root.DescendantNodes().OfType<AssignmentExpressionSyntax>())
+                {
+                    var target = assign.Left switch
+                    {
+                        MemberAccessExpressionSyntax m => m.Name.Identifier.Text,
+                        IdentifierNameSyntax i => i.Identifier.Text,
+                        _ => "",
+                    };
+                    if ((target == "LastModifiedHeight" || target == "Height" && rel == "Models/StateTombstone.cs") && ReadsStampHeight(assign.Right))
+                        problems.Add($"{rel}:{assign.GetLocation().GetLineSpan().StartLinePosition.Line + 1}: {assign}");
+                }
+                if (rel == "Extensions/StateTreiStampExtensions.cs" && ReadsStampHeight(root))
+                    problems.Add($"{rel}: reads StampHeight");
+            }
+            Assert.True(problems.Count == 0, "Stamp a write with StateWriteContext.WriteHeight, not StampHeight:\n" + string.Join("\n", problems));
         }
 
         [Fact]
