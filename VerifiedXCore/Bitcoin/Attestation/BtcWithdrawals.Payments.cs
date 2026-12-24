@@ -1244,6 +1244,29 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 ClaimByAmountMismatchesForTests.Add($"{row.Ref}: by amount {chose?.Txid}/{output?.Sats}, one by one {first?.Payment.Txid}/{first?.Output.Sats}");
         }
 
+        /// <summary>
+        /// Tests only: the first kept payment of the row's vault in the window (read from the store) that would settle it now, as
+        /// matching one by one finds it, the row left as it was; null when none would. Never on a node.
+        /// </summary>
+        internal static string? KeptPaymentThatPaysForTests(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db = null)
+        {
+            if (!BtcAttestRules.PaysByDestination(vfxHeight) || row.State != VaultWithdrawalState.Waiting || row.IsSweep || string.IsNullOrEmpty(row.DestinationScriptHex)) return null;
+            var share = row.ShortfallShareSats;
+            VaultShortfall? figure = null;
+            try
+            {
+                foreach (var payment in BtcAttestStore.PaymentsOfSeenSince(row.SmartContractUID, vfxHeight - BtcAttestRules.RememberedPaymentBlocks, db)
+                             .Where(p => p.ClaimedByRef == null && !p.Dropped).OrderBy(p => p.BitcoinHeight).ThenBy(p => p.Txid, StringComparer.Ordinal))
+                {
+                    if (!CouldPay(row, payment.Outputs)) continue;
+                    ShareOfWaiting(row, LeftTheVault(row.SmartContractUID, payment.InputSats, payment.Outputs, db), vfxHeight, db, ref figure);
+                    if (OutputByOutput(row, payment.Outputs, payment.InputSats, vfxHeight, db) != null) return payment.Txid;
+                }
+            }
+            finally { row.ShortfallShareSats = share; }
+            return null;
+        }
+
         /// <summary>Tests only: <see cref="PaidOutput"/> output by output, as before it was worked out once for the outputs.</summary>
         private static BtcTxOutput? OutputByOutput(VaultWithdrawalRow row, IReadOnlyList<BtcTxOutput> outputs, long inputSats, long vfxHeight, LiteDatabase? db)
         {
