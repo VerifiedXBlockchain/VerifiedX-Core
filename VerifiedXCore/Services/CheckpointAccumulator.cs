@@ -79,12 +79,13 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// The work of a key's rows up to which a fold folds a row where it meets it though its key was folded already in the
         /// epoch (above it the row is passed for one unit and its key folded once later). Passing costs a unit more than
-        /// folding a row this cheap again, so a cheap row is folded where it is met: a full block of payments writes about
-        /// 3,512 account rows (two each of 1,756 transfers in a block's bytes), and that many rows of six units each are
-        /// within the budget (21,072 of 24,576), so a block that writes again only rows of this work stays within it. A full
-        /// block of ledger rows (about 18,450 of one unit) does too.
+        /// folding a cheap row again. A full block of payments writes about 3,512 account rows (two each of 1,756 transfers in
+        /// a block's bytes), and that many rows of seven units each are about the budget (24,584 of 24,576), so a block that
+        /// writes again only rows of this work stays about within it; a full block of ledger rows (about 18,450 of one unit)
+        /// does too. Of the lines from one to sixteen units, over full blocks of rows of one to 321 units each written in two,
+        /// three or all of an epoch's blocks, this one leaves the fewest keys to the checkpoint.
         /// </summary>
-        internal static int FoldWhereMetWork = 6;
+        internal static int FoldWhereMetWork = 7;
         /// <summary>The seeks one read transaction of the rows' store serves (<see cref="ReadKeys"/>).</summary>
         internal const int SeeksPerReadTransaction = 2_000;
         /// <summary>Test seam: false turns the fold off (each checkpoint then reads all its epoch's keys, as before).</summary>
