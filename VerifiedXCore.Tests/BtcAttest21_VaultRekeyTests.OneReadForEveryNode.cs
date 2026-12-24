@@ -453,6 +453,8 @@ function getProperties(p : string) : any
         [InlineData("the node itself", true, "a race")]
         [InlineData("a transaction offered", false, "a race")]
         [InlineData("a transaction offered", true, "a race")]
+        [InlineData("a transaction offered below the read budget", false, "a race")]
+        [InlineData("a transaction offered below the read budget", true, "a race")]
         public async Task ReadsNoBlockMadeThatFail_DoNotDecideWhatABlockStores(string by, bool theText, string fault)
         {
             using var gates = new KeyShareHoldGates();
@@ -460,7 +462,11 @@ function getProperties(p : string) : any
             var (uid, stillHere) = await VaultWithAHolderGone(PastWhatAJudgedReadHas);
             await ToTheBlockBeforeACheck(stillHere);
             Globals.ContractTextReadCountHeight = Tip + 1;
+            if (by.EndsWith("below the read budget"))
+                Globals.StoredReadBudgetHeight = Globals.ContractTextReadCountHeight = Globals.StoredReadOncePerBlockHeight = Globals.StoredBodyReadCountHeight = Tip + 100;
             Restart();
+            if (by.EndsWith("below the read budget"))
+                using (ContractReadScope.Suspend()) Assert.True(VBTCService.IsVbtcV2Contract(SmartContractStateTrei.GetSmartContractState(uid))); // (which a node keeps)
             ForgetTexts();
             var (code, faults) = (SmartContractStateTrei.GetSmartContractState(uid)!.ContractData, 0);
             void Fail(string read)
@@ -475,11 +481,47 @@ function getProperties(p : string) : any
                 for (var i = 0; i < 4; i++)
                     if (by == "the node itself") Assert.Null(VBTCChainView.GetVault(uid));
                     else Assert.False((await TransactionValidatorService.VerifyTX(LockOf(uid))).Item1);
-                Assert.Equal(fault == "memory" ? 12 : 3, faults);
+                Assert.Equal(fault == "memory" ? 12 : 3, faults);                                                       // held for the next of its kind
             }
             finally { SmartContractMain.DecompileForTests = null; LedgerIntegrityRules.ParseFactsForTests = null; }
             await Apply(Tip + 1);
             Assert.Equal((4, 0), Stored(uid));
+        }
+
+        /// <summary>
+        /// Nor does the block's own rule that no S3C vault moves beside a change of its owner, which is asked once the transaction's judgement
+        /// is over. (The block's read of the text lacks memory here, so nothing of the judgement is kept for it.)
+        /// </summary>
+        [Fact]
+        public async Task AFailureOfAnOfferedTransaction_DoesNotDecideTheBlocksRuleOnMoves()
+        {
+            var prior = Globals.S3CVaultMoveHeight;
+            using var heights = new ReadHeights();
+            try
+            {
+                var vault = await S3CVaultAndANewPool();
+                Globals.S3CVaultMoveHeight = Globals.ContractTextReadCountHeight = Tip + 1;
+                Restart();
+                ForgetTexts();
+                var code = SmartContractStateTrei.GetSmartContractState(vault)!.ContractData;
+                var move = MoveBy(Minter, vault);
+                var transfer = new VfxTx { TransactionType = TransactionType.NFT_TX, FromAddress = Minter.Address, ToAddress = Signers[1].Address, Hash = Guid.NewGuid().ToString("N"),
+                    Data = JsonConvert.SerializeObject(new[] { new { Function = "Transfer()", ContractUID = vault } }) };
+                SmartContractMain.DecompileForTests = read => { if (read == code) throw new InvalidOperationException("collection was modified"); };
+                Assert.False((await TransactionValidatorService.VerifyTX(move)).Item1);
+                SmartContractMain.DecompileForTests = null;
+                ForgetTexts();
+                LedgerIntegrityRules.ParseFactsForTests = read => { if (read == code) throw new OutOfMemoryException(); };
+                using (ContractReadScope.Suspend())                                                                    // as BlockValidatorService.ValidateBlock
+                {
+                    var (ok, why) = await Verify(move, Tip + 1);
+                    Assert.True(ok, why);
+                    var state = new BtcAttestBlockRules.State();
+                    Assert.True(BtcAttestBlockRules.TryRegister(move, state).Ok);
+                    Assert.Equal((false, BtcAttestBlockRules.MoveAndOwnerChangeReason), BtcAttestBlockRules.TryRegister(transfer, state));
+                }
+            }
+            finally { SmartContractMain.DecompileForTests = null; LedgerIntegrityRules.ParseFactsForTests = null; Globals.S3CVaultMoveHeight = prior; }
         }
 
         /// <summary>
