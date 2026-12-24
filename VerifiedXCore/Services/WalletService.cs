@@ -468,9 +468,13 @@ namespace VerifiedXCore.Services
                 var validator = Validators.Validator.GetAll().FindOne(x => x.Address.ToLower() == txRequest.FromAddress.ToLower());
                 ValidatorService.StopValidating(validator);
             }
+            // Recorded in the wallet and charged only once this node's mempool has it: one it refuses is not relayed.
             var pooled = await TransactionData.AddToPool(txRequest);
-            await TransactionData.AddTxToWallet(txRequest, true);
-            await AccountData.UpdateLocalBalance(txRequest.FromAddress, specialAmount == null ? (txRequest.Fee + txRequest.Amount) : specialAmount.Value);
+            if (pooled)
+            {
+                await TransactionData.AddTxToWallet(txRequest, true);
+                await AccountData.UpdateLocalBalance(txRequest.FromAddress, specialAmount == null ? (txRequest.Fee + txRequest.Amount) : specialAmount.Value);
+            }
             return await TransactionData.RelayOwn(txRequest, pooled);
         }
 
@@ -480,7 +484,10 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static async Task<string?> SendReserveTransaction(Transaction txRequest, ReserveAccount account, bool noLockUp = false)
         {
+            // Recorded in the wallet and charged only once this node's mempool has it: one it refuses is not relayed.
             var pooled = await TransactionData.AddToPool(txRequest);
+            if (!pooled)
+                return await TransactionData.RelayOwn(txRequest, pooled);
             await TransactionData.AddTxToWallet(txRequest, true);
             if (txRequest.TransactionType == TransactionType.RESERVE || noLockUp)
             {

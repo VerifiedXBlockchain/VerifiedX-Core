@@ -1054,7 +1054,7 @@ window.doWDBump=function(scUID,owner,hash,cur){
     headers:{'Content-Type':'application/json'},
     body:JSON.stringify({ScUID:scUID,OwnerAddress:owner,RequestHash:hash,FeeRate:String(rate)})
   }).then(function(r){return r.json();}).then(function(d){
-    alert(d.message||(d.success?'Fee bump sent.':'Fee bump failed.'));
+    alert(d.success&&d.relayed===false?relayNote(d):(d.message||(d.success?'Fee bump sent.':'Fee bump failed.')));
     if(d.success){tabLoaded.vbtc=false;loadVBTC();}
   }).catch(function(e){alert('Request failed: '+e);});
 };
@@ -1068,7 +1068,7 @@ window.doWDRelease=function(scUID,owner,hash,cur){
     headers:{'Content-Type':'application/json'},
     body:JSON.stringify({ScUID:scUID,OwnerAddress:owner,RequestHash:hash,FeeRate:String(rate)})
   }).then(function(r){return r.json();}).then(function(d){
-    alert(d.message||(d.success?'Release sent.':'Release failed.'));
+    alert(d.success&&d.relayed===false?relayNote(d):(d.message||(d.success?'Release sent.':'Release failed.')));
     if(d.success){tabLoaded.vbtc=false;loadVBTC();}
   }).catch(function(e){alert('Request failed: '+e);});
 };
@@ -1079,7 +1079,7 @@ window.doWDCancel=function(scUID,owner,hash){
     headers:{'Content-Type':'application/json'},
     body:JSON.stringify({ScUID:scUID,OwnerAddress:owner,RequestHash:hash})
   }).then(function(r){return r.json();}).then(function(d){
-    alert(d.success?'Cancel sent. The vBTC is returned when it is mined.':(d.message||'Cancel failed.'));
+    alert(d.success&&d.relayed===false?relayNote(d):(d.success?'Cancel sent. The vBTC is returned when it is mined.':(d.message||'Cancel failed.')));
     if(d.success){tabLoaded.vbtc=false;loadVBTC();}
   }).catch(function(e){alert('Request failed: '+e);});
 };
@@ -1159,7 +1159,7 @@ window.doBridgeToBase=function(){
     body:JSON.stringify({ScUID:scUID,OwnerAddress:owner,Amount:amt,EvmDestination:evm})
   }).then(function(r){return r.json();}).then(function(d){
     btn.disabled=false;btn.textContent='Bridge to Base';
-    if(d.success){showMsg('br-msg','Bridge lock created! Lock ID: '+(d.lockId||'')+'. Your node will collect validator signatures and submit mintWithProof on Base. Check bridge history for status.','ok');
+    if(d.success){if(d.relayed===false){showMsg('br-msg',relayNote(d),'err');btn.disabled=true;btn.textContent='Accepted, not relayed';return;}showMsg('br-msg','Bridge lock created! Lock ID: '+(d.lockId||'')+'. Your node will collect validator signatures and submit mintWithProof on Base. Check bridge history for status.','ok');
       setTimeout(function(){closeBridge();tabLoaded.vbtc=false;loadVBTC();},3000);
     }else{showMsg('br-msg',d.message||'Bridge failed.','err');}
   }).catch(function(e){btn.disabled=false;btn.textContent='Bridge to Base';showMsg('br-msg',e.message||'Failed.','err');});
@@ -1363,7 +1363,7 @@ window.doSendVFX=function(){
     body:JSON.stringify({From:from,To:to,Amount:amt})
   }).then(function(r){return r.json();}).then(function(d){
     btn.disabled=false;btn.textContent='Send';
-    if(d.success){
+    if(d.success){if(d.relayed===false){showMsg('s-msg',relayNote(d),'err');btn.disabled=true;btn.textContent='Accepted, not relayed';return;}
       showMsg('s-msg','Transaction sent successfully!','ok');
       setTimeout(function(){closeSend();tabLoaded.history=false;if(activeTab==='history')loadHistory();loadAccounts();},2000);
     }else{
@@ -1474,7 +1474,7 @@ window.doWDRequest=function(){
     body:JSON.stringify({ScUID:scUID,OwnerAddress:owner,BTCAddress:btcAddr,Amount:amt,FeeRate:fee})
   }).then(function(r){return r.json();}).then(function(d){
     btn.disabled=false;btn.textContent='Request Withdrawal';
-    if(d.success){
+    if(d.success){if(d.relayed===false){showMsg('wd-msg',relayNote(d),'err');btn.disabled=true;btn.textContent='Accepted, not relayed';return;}
       showMsg('wd-msg',d.attested?'Withdrawal request submitted. Nothing more to do: once it is mined the vault signers pay it, and it completes when Bitcoin confirms it.':'Withdrawal request submitted! Wait for it to be mined, then click Complete Withdrawal.','ok');
       setTimeout(function(){closeWD();tabLoaded.vbtc=false;loadVBTC();},3000);
     }else{
@@ -1563,7 +1563,7 @@ window.doVBTCTransfer=function(){
     body:JSON.stringify({ScUID:scUID,FromAddress:from,ToAddress:to,Amount:amt})
   }).then(function(r){return r.json();}).then(function(d){
     btn.disabled=false;btn.textContent='Send vBTC';
-    if(d.success){
+    if(d.success){if(d.relayed===false){showMsg('vbtc-tx-msg',relayNote(d),'err');btn.disabled=true;btn.textContent='Accepted, not relayed';return;}
       showMsg('vbtc-tx-msg','vBTC sent successfully! TX: '+(d.message||''),'ok');
       setTimeout(function(){closeVBTCTx();tabLoaded.vbtc=false;loadVBTC();},2500);
     }else{
@@ -1790,7 +1790,7 @@ window.doShield=function(){
   fetch('/wallet/api/privacy/shield',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({fromAddress:from,zfxAddress:zfx,amount:String(amt)})})
     .then(function(r){return r.json();}).then(function(d){
       btn.disabled=false;btn.textContent='Shield';
-      if(d.success){
+      if(d.success){if(d.relayed===false){showMsg('sh-msg',relayNote(d),'err');btn.disabled=true;btn.textContent='Accepted, not relayed';return;}
         showMsg('sh-msg','Shield TX broadcast! Hash: '+(d.hash||''),'ok');
         addZfxAddr(zfx);
         setTimeout(function(){closeShield();loadAccounts();loadZfxBalance(zfx);},2500);
@@ -1825,7 +1825,7 @@ window.doUnshield=function(){
   btn.disabled=true;btn.textContent='Unshielding...';
   fetch('/wallet/api/privacy/unshield',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({zfxAddress:zfx,toAddress:to,amount:String(amt),password:pwd||null})}).then(function(r){return r.json();}).then(function(d){
     btn.disabled=false;btn.textContent='Unshield';
-    if(d.success){
+    if(d.success){if(d.relayed===false){showMsg('ush-msg',relayNote(d),'err');btn.disabled=true;btn.textContent='Accepted, not relayed';return;}
       showMsg('ush-msg','Unshield TX broadcast! Hash: '+(d.hash||''),'ok');
       setTimeout(function(){closeUnshield();loadAccounts();loadZfxBalance(zfx);},2500);
     }else{
@@ -1860,7 +1860,7 @@ window.doPrivTransfer=function(){
   btn.disabled=true;btn.textContent='Sending...';
   fetch('/wallet/api/privacy/transfer',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({fromZfxAddress:from,toZfxAddress:to,amount:String(amt),password:pwd||null})}).then(function(r){return r.json();}).then(function(d){
     btn.disabled=false;btn.textContent='Send';
-    if(d.success){
+    if(d.success){if(d.relayed===false){showMsg('ptx-msg',relayNote(d),'err');btn.disabled=true;btn.textContent='Accepted, not relayed';return;}
       showMsg('ptx-msg','Private transfer broadcast! Hash: '+(d.hash||''),'ok');
       setTimeout(function(){closePTx();loadZfxBalance(from);},2500);
     }else{
@@ -2004,7 +2004,7 @@ window.doShieldVbtc=function(){
     body:JSON.stringify({FromAddress:from,ZfxAddress:zfx,ScUID:scUID,Amount:amt})
   }).then(function(r){return r.json();}).then(function(d){
     btn.disabled=false;btn.textContent='Shield vBTC';
-    if(d.success){
+    if(d.success){if(d.relayed===false){showMsg('shvbtc-msg',relayNote(d),'err');btn.disabled=true;btn.textContent='Accepted, not relayed';return;}
       showMsg('shvbtc-msg','Shield TX broadcast! Hash: '+(d.hash||''),'ok');
       setTimeout(function(){closeShieldVbtc();loadAccounts();if(selZfx&&selVbtcPrivSc)loadVbtcPrivBalance(selZfx,selVbtcPrivSc);},2500);
     }else{
@@ -2044,7 +2044,7 @@ window.doUnshieldVbtc=function(){
     body:JSON.stringify({ZfxAddress:zfx,ToAddress:to,ScUID:scUID,Amount:amt,Password:pwd||null})
   }).then(function(r){return r.json();}).then(function(d){
     btn.disabled=false;btn.textContent='Unshield vBTC';
-    if(d.success){
+    if(d.success){if(d.relayed===false){showMsg('ushvbtc-msg',relayNote(d),'err');btn.disabled=true;btn.textContent='Accepted, not relayed';return;}
       showMsg('ushvbtc-msg','Unshield TX broadcast! Hash: '+(d.hash||''),'ok');
       setTimeout(function(){closeUnshieldVbtc();loadAccounts();loadVbtcPrivBalance(zfx,scUID);},2500);
     }else{
@@ -2085,7 +2085,7 @@ window.doPrivTransferVbtc=function(){
     body:JSON.stringify({FromZfxAddress:from,ToZfxAddress:to,ScUID:scUID,Amount:amt,Password:pwd||null})
   }).then(function(r){return r.json();}).then(function(d){
     btn.disabled=false;btn.textContent='Send vBTC';
-    if(d.success){
+    if(d.success){if(d.relayed===false){showMsg('ptxvbtc-msg',relayNote(d),'err');btn.disabled=true;btn.textContent='Accepted, not relayed';return;}
       showMsg('ptxvbtc-msg','Private transfer broadcast! Hash: '+(d.hash||''),'ok');
       setTimeout(function(){closePTxVbtc();loadVbtcPrivBalance(from,scUID);},2500);
     }else{
@@ -2125,6 +2125,8 @@ function shn(s,max){return s?(s.length>max?s.substring(0,max)+'...':s):'--';}
 function fmtBal(n){return n!=null?(+n).toFixed(8):'0.00000000';}
 function fmtTok(n,dec){var d=dec!=null?dec:8;return n!=null?(+n).toFixed(d):'0';}
 
+/* A send this node accepted that no peer took yet (relayed: false): say so, and that it must not be sent again. */
+function relayNote(d){return (d.warning||('Transaction '+(d.hash||'')+' was not yet taken by any peer. This node keeps it in its mempool and sends it again: do not send it again.'))+' Do not send it again: it can still be mined.';}
 function showMsg(id,msg,type){
   var e=el(id);e.textContent=msg;e.className='msg '+type+' on';
 }

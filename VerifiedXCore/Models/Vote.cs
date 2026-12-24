@@ -213,9 +213,13 @@ namespace VerifiedXCore.Models
                 if (result.Item1 == true)
                 {
                     voteTx.TransactionStatus = TransactionStatus.Pending;
+                    // Recorded in the wallet and charged only once this node's mempool has it: one it refuses is not relayed.
                     var pooled = await TransactionData.AddToPool(voteTx);
-                    await TransactionData.AddTxToWallet(voteTx, true);
-                    await AccountData.UpdateLocalBalance(voteTx.FromAddress, (voteTx.Fee + voteTx.Amount));
+                    if (pooled)
+                    {
+                        await TransactionData.AddTxToWallet(voteTx, true);
+                        await AccountData.UpdateLocalBalance(voteTx.FromAddress, (voteTx.Fee + voteTx.Amount));
+                    }
                     if (await TransactionData.RelayOwn(voteTx, pooled) is { } notSent)
                         return (null, TransactionData.NotSentMessage(voteTx, notSent));
                     return (voteTx, "Success");

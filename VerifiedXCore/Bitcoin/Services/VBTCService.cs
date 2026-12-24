@@ -1299,9 +1299,13 @@ namespace VerifiedXCore.Bitcoin.Services
                     }
                     else
                     {
-                        await TransactionData.AddTxToWallet(tokenTx, true);
-                        await AccountData.UpdateLocalBalance(fromAddress, tokenTx.Fee + tokenTx.Amount);
+                        // Recorded in the wallet and charged only once this node's mempool has it: one it refuses is not relayed.
                         var pooled = await TransactionData.AddToPool(tokenTx);
+                        if (pooled)
+                        {
+                            await TransactionData.AddTxToWallet(tokenTx, true);
+                            await AccountData.UpdateLocalBalance(fromAddress, tokenTx.Fee + tokenTx.Amount);
+                        }
                         notSent = await TransactionData.RelayOwn(tokenTx, pooled);
                     }
                     if (notSent != null)
@@ -1742,9 +1746,13 @@ namespace VerifiedXCore.Bitcoin.Services
                 var result = await TransactionValidatorService.VerifyTX(tokenTx);
                 if (result.Item1)
                 {
-                    await TransactionData.AddTxToWallet(tokenTx, true);
-                    await AccountData.UpdateLocalBalance(fromAddress, tokenTx.Fee + tokenTx.Amount);
+                    // Recorded in the wallet and charged only once this node's mempool has it: one it refuses is not relayed.
                     var pooled = await TransactionData.AddToPool(tokenTx);
+                    if (pooled)
+                    {
+                        await TransactionData.AddTxToWallet(tokenTx, true);
+                        await AccountData.UpdateLocalBalance(fromAddress, tokenTx.Fee + tokenTx.Amount);
+                    }
                     if (await TransactionData.RelayOwn(tokenTx, pooled) is { } notSent)
                         return (false, TransactionData.NotSentMessage(tokenTx, notSent), null);
 
@@ -1886,9 +1894,13 @@ namespace VerifiedXCore.Bitcoin.Services
                     result = CheckPendingWithdrawalDebits(withdrawalTx);
                 if (result.Item1)
                 {
-                    await TransactionData.AddTxToWallet(withdrawalTx, true);
-                    await AccountData.UpdateLocalBalance(requestorAddress, withdrawalTx.Fee + withdrawalTx.Amount);
+                    // Recorded in the wallet and charged only once this node's mempool has it: one it refuses is not relayed.
                     var pooled = await TransactionData.AddToPool(withdrawalTx);
+                    if (pooled)
+                    {
+                        await TransactionData.AddTxToWallet(withdrawalTx, true);
+                        await AccountData.UpdateLocalBalance(requestorAddress, withdrawalTx.Fee + withdrawalTx.Amount);
+                    }
                     if (!waitForAPeer)
                         await P2PClient.SendTXMempool(withdrawalTx);
                     else if (await TransactionData.RelayOwn(withdrawalTx, pooled) is { } notSent)
@@ -2083,9 +2095,13 @@ namespace VerifiedXCore.Bitcoin.Services
                     result = CheckPendingWithdrawalDebits(withdrawalTx);
                 if (result.Item1)
                 {
-                    await TransactionData.AddTxToWallet(withdrawalTx, true);
-                    await AccountData.UpdateLocalBalance(requestorAddress, withdrawalTx.Fee + withdrawalTx.Amount);
+                    // Recorded in the wallet and charged only once this node's mempool has it: one it refuses is not relayed.
                     var pooled = await TransactionData.AddToPool(withdrawalTx);
+                    if (pooled)
+                    {
+                        await TransactionData.AddTxToWallet(withdrawalTx, true);
+                        await AccountData.UpdateLocalBalance(requestorAddress, withdrawalTx.Fee + withdrawalTx.Amount);
+                    }
                     if (await TransactionData.RelayOwn(withdrawalTx, pooled) is { } notSent)
                         return (false, TransactionData.NotSentMessage(withdrawalTx, notSent), null);
 
@@ -3419,9 +3435,13 @@ namespace VerifiedXCore.Bitcoin.Services
                 var result = await TransactionValidatorService.VerifyTX(cancelTx);
                 if (result.Item1)
                 {
-                    await TransactionData.AddTxToWallet(cancelTx, true);
-                    await AccountData.UpdateLocalBalance(requestorAddress, cancelTx.Fee + cancelTx.Amount);
+                    // Recorded in the wallet and charged only once this node's mempool has it: one it refuses is not relayed.
                     var pooled = await TransactionData.AddToPool(cancelTx);
+                    if (pooled)
+                    {
+                        await TransactionData.AddTxToWallet(cancelTx, true);
+                        await AccountData.UpdateLocalBalance(requestorAddress, cancelTx.Fee + cancelTx.Amount);
+                    }
                     if (await TransactionData.RelayOwn(cancelTx, pooled) is { } notSent)
                         return (false, TransactionData.NotSentMessage(cancelTx, notSent));
                     SCLogUtility.Log($"vBTC V2 Withdrawal Cancel TX Success. SCUID: {scUID}, TxHash: {cancelTx.Hash}", "VBTCService.CancelWithdrawal()");
@@ -3510,9 +3530,13 @@ namespace VerifiedXCore.Bitcoin.Services
                     SCLogUtility.Log($"vBTC V2 withdrawal {(release ? "release" : "fee bump")} refused: {scUID} / {withdrawalRequestHash}. Result: {result.Item2}", "VBTCService.BumpWithdrawalFee()");
                     return (false, result.Item2);
                 }
-                await TransactionData.AddTxToWallet(bumpTx, true);
-                await AccountData.UpdateLocalBalance(requestorAddress, bumpTx.Fee + bumpTx.Amount);
+                // Recorded in the wallet and charged only once this node's mempool has it: one it refuses is not relayed.
                 var pooled = await TransactionData.AddToPool(bumpTx);
+                if (pooled)
+                {
+                    await TransactionData.AddTxToWallet(bumpTx, true);
+                    await AccountData.UpdateLocalBalance(requestorAddress, bumpTx.Fee + bumpTx.Amount);
+                }
                 if (await TransactionData.RelayOwn(bumpTx, pooled) is { } notSent)
                     return (false, TransactionData.NotSentMessage(bumpTx, notSent));
                 SCLogUtility.Log($"vBTC V2 withdrawal {(release ? "release" : "fee bump")} sent. SCUID: {scUID}, withdrawal: {withdrawalRequestHash}, fee rate: {feeRate}, TxHash: {bumpTx.Hash}", "VBTCService.BumpWithdrawalFee()");

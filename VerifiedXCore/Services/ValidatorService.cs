@@ -211,11 +211,15 @@ namespace VerifiedXCore.Services
                 var mempool = TransactionData.GetPool();
                 if (mempool == null || mempool.Count() == 0) return;
 
+                // An exit waiting from before the restart is kept, not cleaned: the operator asked for it, and its send may have
+                // waited for its peers' answers when the node stopped. The node does not announce the validator again while it
+                // waits (Globals.ValidatorExitSent), as it would not have before the restart.
+                if (mempool.FindOne(x => x.FromAddress == Globals.ValidatorAddress && x.TransactionType == TransactionType.VBTC_V2_VALIDATOR_EXIT) != null)
+                    Globals.ValidatorExitSent = true;
                 var staleTxTypes = new[]
                 {
                     TransactionType.VBTC_V2_VALIDATOR_REGISTER,
                     TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT,
-                    TransactionType.VBTC_V2_VALIDATOR_EXIT
                 };
 
                 var staleTxs = mempool.FindAll()

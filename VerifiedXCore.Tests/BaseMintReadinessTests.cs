@@ -381,6 +381,30 @@ namespace VerifiedXCore.Tests
             Assert.NotNull(BridgeLockRecord.GetByLockId(answer.Value<string>("LockId")!));
         }
 
+        /// <summary>
+        /// A block carries the lock while its send waits for the peers, before its record exists: the record saved afterwards
+        /// is marked confirmed with the chain's height, so the mint recovery finds it and the lock is not counted twice.
+        /// </summary>
+        [Fact]
+        public async Task ALockAppliedWhileItsSendWaits_HasItsRecordMarkedConfirmed()
+        {
+            TransactionData.HearPeers = tx =>
+            {
+                var data = JObject.Parse(tx.Data);
+                Assert.Equal(VBTCBridgeLockState.LockInsert.Inserted, VBTCBridgeLockState.InsertFromLockTx(tx, (string)data["ContractUID"]!, (string)data["LockId"]!,
+                    (decimal)data["Amount"]!, (long)data["AmountSats"]!, (string)data["EvmDestination"]!, 777));
+                return Task.FromResult(new P2PClient.RelayAnswers(0, 0, 1));
+            };
+
+            var answer = await BridgeToBase();
+
+            Assert.True(answer.Value<bool>("Success"), answer.ToString());
+            var record = BridgeLockRecord.GetByLockId(answer.Value<string>("LockId")!)!;
+            Assert.True(record.VfxLockConfirmedOnChain);
+            Assert.Equal(777, record.VfxLockBlockHeight);
+            Assert.Equal(0M, BridgeLockRecord.GetLockedAmount(_holder.Address, Vault));
+        }
+
         // ── The REST route bridges as the wallet route does ─────────────────────────────────────────────────
 
         /// <summary>

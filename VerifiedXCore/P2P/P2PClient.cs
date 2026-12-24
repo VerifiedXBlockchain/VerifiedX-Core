@@ -2298,7 +2298,9 @@ namespace VerifiedXCore.P2P
         /// many peers connected in to this node it was pushed (they are not asked, do not answer, and whether it reached
         /// them is not known).
         /// </summary>
-        public sealed record RelayAnswers(int Took, int Refused, int Unanswered, int PushedToInbound = 0)
+        /// <param name="NotAsked">Peers not asked before the deadline because the relay queue was full: the transaction is
+        /// relayed to them when the queue frees (P2PClient.SendTXMempool), with no answer awaited.</param>
+        public sealed record RelayAnswers(int Took, int Refused, int Unanswered, int PushedToInbound = 0, int NotAsked = 0)
         {
             public int Asked => Took + Refused + Unanswered;
 
@@ -2310,11 +2312,13 @@ namespace VerifiedXCore.P2P
             public string? NoneTookReason()
             {
                 if (Took > 0) return null;
-                var inbound = PushedToInbound > 0 ? $"it was pushed to {PushedToInbound} peer(s) connected in to this node, which do not answer (whether it reached them is not known)" : null;
+                var also = new List<string>();
+                if (NotAsked > 0) also.Add($"{NotAsked} peer(s) were not asked in time because the relay queue was full, and it is relayed to them when it frees");
+                if (PushedToInbound > 0) also.Add($"it was pushed to {PushedToInbound} peer(s) connected in to this node, which do not answer (whether it reached them is not known)");
+                var rest = also.Count > 0 ? "; " + string.Join("; ", also) : "";
                 if (Asked == 0)
-                    return inbound != null ? $"no peer this node connects to is connected; {inbound}" : "no peer is connected, so it was sent to nobody";
-                var asked = $"none of the {Asked} peers asked took it ({Refused} refused it, {Unanswered} did not answer within {RelayAnswerLimit.TotalSeconds:0} seconds)";
-                return inbound != null ? $"{asked}; {inbound}" : asked;
+                    return NotAsked == 0 && PushedToInbound == 0 ? "no peer is connected, so it was sent to nobody" : $"no peer answered{rest}";
+                return $"none of the {Asked} peers asked took it ({Refused} refused it, {Unanswered} did not answer within {RelayAnswerLimit.TotalSeconds:0} seconds){rest}";
             }
         }
 
@@ -2388,14 +2392,18 @@ namespace VerifiedXCore.P2P
             }
             // The validator slot is given back as soon as this relay has its answer, not when the last silent ask ends.
             if (holdsValidatorSlot) ValidatorNode.ReleaseBroadcastSlot();
-            var unanswered = asked.Count - took - refused + notAsked;
+            var unanswered = asked.Count - took - refused;
+            // A leg whose relay slot did not come free before the deadline is relayed as every other transaction is, on the
+            // queue with no deadline, so a send that waited too long for the queue still goes out.
+            if (notAsked > 0)
+                _ = SendTXMempool(txSend);
             _ = Task.WhenAll(asked).ContinueWith(_ => deadline.Dispose());
 
             // Counted: the validators connected in to the validator hub it is pushed on. The ordinary push goes to the
             // adjudicator hub, whose clients this node does not count, so it counts none.
             var pushedToInbound = toValidators ? Globals.P2PValDict.Count : 0;
             _ = HandToInbound(txSend, toValidators);
-            return new RelayAnswers(took, refused, unanswered, pushedToInbound);
+            return new RelayAnswers(took, refused, unanswered, pushedToInbound, notAsked);
         }
 
         /// <summary>Hands a transaction to the peers connected in to this node, as <see cref="SendTXMempool"/> does.</summary>

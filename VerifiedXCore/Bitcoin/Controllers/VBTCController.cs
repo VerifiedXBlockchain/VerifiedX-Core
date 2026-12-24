@@ -3160,12 +3160,16 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 }
                 else
                 {
-                    await TransactionData.AddTxToWallet(pendingTx, true);
-                    // Externally-keyed xRBX senders have neither an Account nor a local
-                    // ReserveAccount row — skip local balance bookkeeping entirely.
-                    if (!pendingTx.FromAddress.StartsWith("xRBX"))
-                        await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
+                    // Recorded in the wallet and charged only once this node's mempool has it: one it refuses is not relayed.
                     var pooled = await TransactionData.AddToPool(pendingTx);
+                    if (pooled)
+                    {
+                        await TransactionData.AddTxToWallet(pendingTx, true);
+                        // Externally-keyed xRBX senders have neither an Account nor a local
+                        // ReserveAccount row — skip local balance bookkeeping entirely.
+                        if (!pendingTx.FromAddress.StartsWith("xRBX"))
+                            await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
+                    }
                     notSent = await TransactionData.RelayOwn(pendingTx, pooled);
                 }
                 if (notSent != null)
@@ -3574,9 +3578,13 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 if (!_pendingRawVbtcTxs.TryRemove(body.Hash, out _))
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction {body.Hash} was already submitted." });
 
-                await TransactionData.AddTxToWallet(pendingTx, true);
-                await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
+                // Recorded in the wallet and charged only once this node's mempool has it: one it refuses is not relayed.
                 var pooled = await TransactionData.AddToPool(pendingTx);
+                if (pooled)
+                {
+                    await TransactionData.AddTxToWallet(pendingTx, true);
+                    await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
+                }
                 if (await TransactionData.RelayOwn(pendingTx, pooled) is { } notSent)
                     return JsonConvert.SerializeObject(new { Success = false, Hash = pendingTx.Hash, Message = TransactionData.NotSentMessage(pendingTx, notSent) });
 
@@ -3738,9 +3746,13 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 if (!_pendingRawVbtcTxs.TryRemove(body.Hash, out _))
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction {body.Hash} was already submitted." });
 
-                await TransactionData.AddTxToWallet(pendingTx, true);
-                await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
+                // Recorded in the wallet and charged only once this node's mempool has it: one it refuses is not relayed.
                 var pooled = await TransactionData.AddToPool(pendingTx);
+                if (pooled)
+                {
+                    await TransactionData.AddTxToWallet(pendingTx, true);
+                    await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
+                }
                 if (await TransactionData.RelayOwn(pendingTx, pooled) is { } notSent)
                     return JsonConvert.SerializeObject(new { Success = false, Hash = pendingTx.Hash, Message = TransactionData.NotSentMessage(pendingTx, notSent) });
 
@@ -3877,9 +3889,13 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 if (!_pendingRawVbtcTxs.TryRemove(body.Hash, out _))
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction {body.Hash} was already submitted." });
 
-                await TransactionData.AddTxToWallet(pendingTx, true);
-                await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
+                // Recorded in the wallet and charged only once this node's mempool has it: one it refuses is not relayed.
                 var pooled = await TransactionData.AddToPool(pendingTx);
+                if (pooled)
+                {
+                    await TransactionData.AddTxToWallet(pendingTx, true);
+                    await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
+                }
                 if (await TransactionData.RelayOwn(pendingTx, pooled) is { } notSent)
                     return JsonConvert.SerializeObject(new { Success = false, Hash = pendingTx.Hash, Message = TransactionData.NotSentMessage(pendingTx, notSent) });
 
@@ -4181,9 +4197,13 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 if (!_pendingRawVbtcTxs.TryRemove(body.Hash, out _))
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction {body.Hash} was already submitted." });
 
-                await TransactionData.AddTxToWallet(pendingTx, true);
-                await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
+                // Recorded in the wallet and charged only once this node's mempool has it: one it refuses is not relayed.
                 var pooled = await TransactionData.AddToPool(pendingTx);
+                if (pooled)
+                {
+                    await TransactionData.AddTxToWallet(pendingTx, true);
+                    await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
+                }
                 if (await TransactionData.RelayOwn(pendingTx, pooled) is { } notSent)
                     return JsonConvert.SerializeObject(new { Success = false, Hash = pendingTx.Hash, Message = TransactionData.NotSentMessage(pendingTx, notSent) });
 
@@ -4775,9 +4795,13 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 if (!_pendingRawVbtcTxs.TryRemove(body.Hash, out _))
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction {body.Hash} was already submitted." });
 
-                await TransactionData.AddTxToWallet(pendingTx, true);
-                await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
+                // Recorded in the wallet and charged only once this node's mempool has it: one it refuses is not relayed.
                 var pooled = await TransactionData.AddToPool(pendingTx);
+                if (pooled)
+                {
+                    await TransactionData.AddTxToWallet(pendingTx, true);
+                    await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
+                }
                 if (await TransactionData.RelayOwn(pendingTx, pooled) is { } notSent)
                     return JsonConvert.SerializeObject(new { Success = false, Hash = pendingTx.Hash, Message = TransactionData.NotSentMessage(pendingTx, notSent) });
 

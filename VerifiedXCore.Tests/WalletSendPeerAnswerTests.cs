@@ -223,7 +223,8 @@ namespace VerifiedXCore.Tests
             Assert.Equal(0, (int)answer["PeersSilent"]!);
             var warning = (string)answer["Warning"]!;
             Assert.Contains("every peer that answered refused it", warning);
-            Assert.Contains("it waits in this node's mempool until it expires; do not send it again", warning);
+            Assert.Contains("it waits in this node's mempool until it expires", warning);
+            Assert.EndsWith("do not send it again.", warning);
             Assert.True(Pooled(hash));
             Assert.Equal(TransactionStatus.Pending, TransactionData.GetAll().FindOne(x => x.Hash == hash).TransactionStatus);
         }
@@ -333,7 +334,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A send this node's mempool refuses (here a sender past the most vBTC transfers it may have waiting) is not
-        /// relayed to any peer, so no peer can have it, and the wallet's send step says why.
+        /// relayed to any peer, so no peer can have it, the wallet's send step says why, and it is neither recorded in the
+        /// wallet nor charged.
         /// </summary>
         [Fact]
         public async Task ASendThisNodesMempoolRefuses_IsNotRelayed_AndSaysWhy()
@@ -345,17 +347,22 @@ namespace VerifiedXCore.Tests
             tx.Fee = FeeCalcService.CalculateTXFee(tx);
             tx.Build();
 
+            var balance = AccountData.GetSingleAccount(_sender.Address)!.Balance;
+
             var why = await WalletService.SendTransaction(tx, AccountData.GetSingleAccount(_sender.Address)!);
 
             Assert.Equal(TransactionData.NotPooledWords, why);
             Assert.False(Pooled(tx.Hash));
+            Assert.Null(TransactionData.GetAll().FindOne(x => x.Hash == tx.Hash));
+            Assert.Equal(balance, AccountData.GetSingleAccount(_sender.Address)!.Balance);
             await Task.Delay(200);
             Assert.Empty(PeerHub.Got);
         }
 
         /// <summary>
         /// The send is mined while the peers are asked, so they refuse it as already in a block: the answer is the accepted
-        /// one, and the wallet row the block set to Success stays Success.
+        /// one, says it is no longer waiting here (check the chain before sending again), and the wallet row the block set
+        /// to Success stays Success.
         /// </summary>
         [Fact]
         public async Task ASendMinedDuringTheWait_IsAccepted_AndItsSuccessRowIsKept()
@@ -369,11 +376,13 @@ namespace VerifiedXCore.Tests
             };
             try
             {
-                var answer = await Send();
+                var answer = await SendThroughTheApi();
 
                 Assert.Equal("Success", (string?)answer["Result"]);
                 var hash = (string)answer["Hash"]!;
                 Assert.Equal(TransactionStatus.Success, TransactionData.GetAll().FindOne(x => x.Hash == hash).TransactionStatus);
+                Assert.False((bool)answer["WaitsInMempool"]!);
+                Assert.Contains("check the chain before sending it again", (string)answer["Warning"]!);
             }
             finally { TransactionData.HearPeers = priorHear; }
         }
@@ -395,7 +404,7 @@ namespace VerifiedXCore.Tests
             Assert.False((bool)first["Relayed"]!);
             Assert.True((bool)first["WaitsInMempool"]!);
             Assert.Equal(1, (int)first["PeersSilent"]!);
-            Assert.Contains("This node sends it again: do not send it again", (string)first["Warning"]!);
+            Assert.EndsWith("this node sends it to its peers again while it does: do not send it again.", (string)first["Warning"]!);
             PeerHub.Release.TrySetResult(); // the peer answers ATMP: it had it all along
             var hash = (string)first["Hash"]!;
             Assert.Contains(hash, PeerHub.Got.Select(t => t.Hash));
@@ -574,7 +583,7 @@ namespace VerifiedXCore.Tests
                 Assert.True((bool)answer["WaitsInMempool"]!);
                 Assert.Equal(1, (int)answer["PeersRefused"]!);
                 Assert.Equal(1, (int)answer["PeersSilent"]!);
-                Assert.Contains("every peer that answered refused it (1 answered that it failed their checks, 1 did not answer)", (string)answer["Warning"]!);
+                Assert.Contains("every peer that answered refused it (1 answered TFVP, which a peer also answers when it is too busy to judge it; 1 did not answer)", (string)answer["Warning"]!);
                 Assert.True(Pooled((string)answer["Hash"]!));
             }
             finally { TransactionData.HearPeers = priorHear; }
@@ -735,6 +744,28 @@ namespace VerifiedXCore.Tests
 
             Assert.False((bool)sent["Relayed"]!);
             Assert.Equal(JsonConvert.SerializeObject(new { Hash = (string)sent["Hash"]! }), read);
+        }
+
+        /// <summary>An answer that names another transaction than the request's not-relayed one is not marked with it.</summary>
+        [Fact]
+        public void AnAnswerNamingAnotherTransaction_IsNotMarkedWithTheRequestsNote()
+        {
+            var notRelayed = new List<TransactionData.NotRelayedNote> { new(new string('a', 64), true, new P2PClient.RelayAnswers(0, 1, 0)) };
+            var aboutAnother = JsonConvert.SerializeObject(new { Result = "Success", Hash = new string('b', 64) });
+
+            Assert.Equal(aboutAnother, NotRelayedAnswer.MarkText(aboutAnother, notRelayed));
+        }
+
+        /// <summary>Every send handler of the bundled browser wallet shows the not-relayed warning, and keeps its button off.</summary>
+        [Fact]
+        public void TheBundledBrowserWallet_ShowsTheWarning_ForASendNoPeerTook()
+        {
+            var page = BrowserUIService.GetHtml();
+
+            Assert.Contains("function relayNote(d)", page);
+            foreach (var message in new[] { "br-msg", "s-msg", "wd-msg", "vbtc-tx-msg", "sh-msg", "ush-msg", "ptx-msg", "shvbtc-msg", "ushvbtc-msg", "ptxvbtc-msg" })
+                Assert.Contains($"if(d.relayed===false){{showMsg('{message}',relayNote(d),'err');btn.disabled=true;", page);
+            Assert.Equal(3, System.Text.RegularExpressions.Regex.Matches(page, @"alert\(d\.success&&d\.relayed===false\?relayNote\(d\)").Count);
         }
 
         private const string ReservePassword = "reserve pw 1234";

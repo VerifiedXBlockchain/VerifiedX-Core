@@ -385,24 +385,29 @@ namespace VerifiedXCore.Data
         {
             if (!pooled)
             {
-                NoteNotRelayed(transaction.Hash, waitsInMempool: false, new VerifiedXCore.P2P.P2PClient.RelayAnswers(0, 0, 0));
+                NoteNotRelayed(transaction.Hash, waitsInMempool: false, new VerifiedXCore.P2P.P2PClient.RelayAnswers(0, 0, 0), leftTheMempool: false);
                 ErrorLogUtility.LogError($"Transaction {transaction.Hash} of {transaction.FromAddress}: {NotPooledWords}.", "TransactionData.RelayOwn()");
                 return new OwnRelay(false, false, NotPooledWords, NotPooledWords);
             }
             var answers = await HearPeers(transaction);
             if (answers.NoneTookReason() is not { } noneTook)
                 return new OwnRelay(true, true, null, null);
-            NoteNotRelayed(transaction.Hash, waitsInMempool: true, answers);
-            ErrorLogUtility.LogError($"Transaction {transaction.Hash} of {transaction.FromAddress}: {noneTook}. {WaitsHereWords}.", "TransactionData.RelayOwn()");
-            return new OwnRelay(false, true, null, noneTook);
+            // Looked at again after the wait: a block may have taken it out of the mempool meanwhile.
+            var stillWaits = GetPool().FindOne(x => x.Hash == transaction.Hash) != null;
+            NoteNotRelayed(transaction.Hash, waitsInMempool: stillWaits, answers, leftTheMempool: !stillWaits);
+            ErrorLogUtility.LogError($"Transaction {transaction.Hash} of {transaction.FromAddress}: {noneTook}. {(stillWaits ? WaitsHereWords : LeftTheMempoolWords)}.", "TransactionData.RelayOwn()");
+            return new OwnRelay(false, stillWaits, null, noneTook);
         }
 
         /// <summary>What a not-sent or not-relayed answer says of a transaction no peer took that waits in this node's
         /// mempool: the mempool sends it to the peers again, so a second send of it could be mined beside it.</summary>
-        public const string WaitsHereWords = "It waits in this node's mempool and will be sent again from this node: do not send it again";
+        public const string WaitsHereWords = "It waits in this node's mempool, from which this node sends it to its peers again while it keeps it there: do not send it again";
+
+        /// <summary>What is said of a transaction no peer took that left this node's mempool while the peers were asked.</summary>
+        public const string LeftTheMempoolWords = "It is no longer in this node's mempool (a block may have taken it): check the chain before sending it again";
 
         /// <summary>What the API knows of an own transaction no peer took (<see cref="RelayOwnHeard"/>).</summary>
-        public sealed record NotRelayedNote(string Hash, bool WaitsInMempool, VerifiedXCore.P2P.P2PClient.RelayAnswers Answers);
+        public sealed record NotRelayedNote(string Hash, bool WaitsInMempool, VerifiedXCore.P2P.P2PClient.RelayAnswers Answers, bool LeftTheMempool = false);
 
         /// <summary>
         /// This node's own transactions no peer took (<see cref="RelayOwnHeard"/>) in the last <see cref="NotRelayedKeptMs"/>,
@@ -414,9 +419,9 @@ namespace VerifiedXCore.Data
         internal const int NotRelayedKept = 1024;
         internal const long NotRelayedKeptMs = 10 * 60 * 1000;
 
-        private static void NoteNotRelayed(string hash, bool waitsInMempool, VerifiedXCore.P2P.P2PClient.RelayAnswers answers)
+        private static void NoteNotRelayed(string hash, bool waitsInMempool, VerifiedXCore.P2P.P2PClient.RelayAnswers answers, bool leftTheMempool)
         {
-            var note = new NotRelayedNote(hash, waitsInMempool, answers);
+            var note = new NotRelayedNote(hash, waitsInMempool, answers, leftTheMempool);
             NotRelayedAnswer.Note(note);
             var now = Environment.TickCount64;
             NotRelayed[hash] = (note, now);

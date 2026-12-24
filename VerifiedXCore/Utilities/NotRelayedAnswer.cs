@@ -72,16 +72,26 @@ namespace VerifiedXCore.Utilities
                     if (MarkObject(value, notRelayed) is { } done) (answer.Value, marked) = (done.Answer, done.Note);
                     break;
             }
-            var note = marked ?? notRelayed[0];
+            // Headers for the note the answer is about (a plain-text answer, a bare hash say, is matched as text is); none
+            // when the answer is about none of the request's notes.
+            if (marked is not { } note)
+                return;
             var headers = context.HttpContext.Response.Headers;
             headers["X-VFX-Relayed"] = "false";
             headers["X-VFX-Waits-In-Mempool"] = note.WaitsInMempool ? "true" : "false";
             headers["X-VFX-Tx-Hash"] = note.Hash;
         }
 
-        /// <summary>The note an answer is about: the one whose hash it names, else (it names none) the request's first.</summary>
-        private static TransactionData.NotRelayedNote Pick(string text, IReadOnlyList<TransactionData.NotRelayedNote> notRelayed) =>
-            notRelayed.FirstOrDefault(x => text.Contains(x.Hash, StringComparison.Ordinal)) ?? notRelayed[0];
+        /// <summary>
+        /// The note an answer is about: the one whose hash it names. An answer that names none of them is about one only when
+        /// it names no transaction hash at all and the request noted just one; else (it names another transaction, say one a
+        /// peer took) it is not marked.
+        /// </summary>
+        private static TransactionData.NotRelayedNote? Pick(string text, IReadOnlyList<TransactionData.NotRelayedNote> notRelayed) =>
+            notRelayed.FirstOrDefault(x => text.Contains(x.Hash, StringComparison.Ordinal))
+            ?? (notRelayed.Count == 1 && !NamesAHash.IsMatch(text) ? notRelayed[0] : null);
+
+        private static readonly System.Text.RegularExpressions.Regex NamesAHash = new("[0-9a-fA-F]{64}", System.Text.RegularExpressions.RegexOptions.Compiled);
 
         /// <summary>
         /// A text answer of a request that sent <paramref name="notRelayed"/>, marked. A JSON object gets the fields; a plain
@@ -93,7 +103,8 @@ namespace VerifiedXCore.Utilities
 
         private static (string Text, TransactionData.NotRelayedNote? Note) MarkTextFor(string text, IReadOnlyList<TransactionData.NotRelayedNote> notRelayed)
         {
-            var hit = Pick(text, notRelayed);
+            if (Pick(text, notRelayed) is not { } hit)
+                return (text, null);
             JsonObject? answer = null;
             if (text.TrimStart().StartsWith('{'))
             {
@@ -116,17 +127,19 @@ namespace VerifiedXCore.Utilities
         {
             if (JsonSerializer.SerializeToNode(value, value.GetType(), WebNames) is not JsonObject answer)
                 return null;
-            var hit = Pick(answer.ToJsonString(Written), notRelayed);
+            if (Pick(answer.ToJsonString(Written), notRelayed) is not { } hit)
+                return null;
             AddFields(answer, hit);
             return (answer, hit);
         }
 
         /// <summary>The warning an accepted answer carries for a transaction no peer took yet.</summary>
         public static string Warning(TransactionData.NotRelayedNote note) =>
-            !note.WaitsInMempool ? $"Transaction {note.Hash} was not sent: {TransactionData.NotPooledWords}."
+            note.LeftTheMempool ? $"Transaction {note.Hash} was not taken by any peer it was relayed to ({note.Answers.NoneTookReason()}). {TransactionData.LeftTheMempoolWords}."
+            : !note.WaitsInMempool ? $"Transaction {note.Hash} was not sent: {TransactionData.NotPooledWords}."
             : note.Answers.EveryAnswerRefused
-                ? $"Transaction {note.Hash}: every peer that answered refused it ({note.Answers.Refused} answered that it failed their checks{(note.Answers.Unanswered > 0 ? $", {note.Answers.Unanswered} did not answer" : "")}); it waits in this node's mempool until it expires; do not send it again."
-                : $"Transaction {note.Hash} was not yet taken by any peer ({note.Answers.NoneTookReason()}). This node sends it again: do not send it again.";
+                ? $"Transaction {note.Hash}: every peer that answered refused it ({note.Answers.Refused} answered TFVP, which a peer also answers when it is too busy to judge it{(note.Answers.Unanswered > 0 ? $"; {note.Answers.Unanswered} did not answer" : "")}); it waits in this node's mempool until it expires, from which this node sends it to its peers again while it keeps it there; do not send it again."
+                : $"Transaction {note.Hash} was not yet taken by any peer ({note.Answers.NoneTookReason()}). This node's mempool keeps it and this node sends it to its peers again while it does: do not send it again.";
 
         private static void AddFields(JsonObject answer, TransactionData.NotRelayedNote hit)
         {
@@ -142,6 +155,7 @@ namespace VerifiedXCore.Utilities
             answer[Name("PeersRefused")] = hit.Answers.Refused;
             answer[Name("PeersSilent")] = hit.Answers.Unanswered;
             answer[Name("PushedToInbound")] = hit.Answers.PushedToInbound;
+            answer[Name("PeersNotAsked")] = hit.Answers.NotAsked;
             if (ReadsAsSuccess(answer))
                 answer[Name("Warning")] = Warning(hit);
         }
