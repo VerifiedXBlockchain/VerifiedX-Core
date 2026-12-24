@@ -248,6 +248,46 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Blocks carried a seat's votes and none of its heartbeats for longer than a sign of life counts for: in P by its votes, it is a
+        /// candidate at the address it announced before that. The blocks are read back to those the first seats were read from.
+        /// </summary>
+        [Fact]
+        public async Task ASeatInPByItsVotesAlone_IsACandidate_AtTheAddressItAnnouncedLongBefore()
+        {
+            var counts = Globals.SeatSignOfLifeBlocks;
+            try
+            {
+                await Network(10, 3_000);
+                Globals.SeatSignOfLifeBlocks = 500;                                                // the first seats' heartbeats: from block 100
+                var never = NewSeat();
+                DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection).Upsert(new ValidatorBondRow { Address = never.Address, BondedAtHeight = 1, FundedSinceHeight = 1 });
+                foreach (var h in new[] { 99L, 100L })
+                    BlockchainData.GetBlocks().InsertSafe(new Block { Height = h, Hash = Hex(h), Transactions = new List<Transaction> { Life(h == 99 ? never : _seats[2], ip: "7.7.7.7") } });
+                await Apply(700, Life(_seats[1], ip: "9.9.9.9"));
+                await Apply(701, Life(_seats[1], ip: ""));
+                long source = 60;
+                foreach (var target in new long[] { 90, 91, 120, 121, 150, 151, 180, 181, 210, 211, 240, 241, 270, 271 })
+                {
+                    await Carry(source, target, _seats);
+                    source = target;
+                }
+                await Through(2_999);
+                Assert.All(_seats, s => Assert.True(ValidatorSeats.Row(s.Address) is { State: SeatState.Seat, LastIPAddress: null, LastSignOfLifeHeight: > 2_700 }));
+                SeatRows.Upsert(new ValidatorSeatRow { Address = never.Address, State = SeatState.Seat, EnteredAtHeight = 2_400, AgedAtHeight = 1, BondFundedSinceHeight = 1, LastSignOfLifeHeight = 2_900 });
+                await Apply(3_000);
+                var set = ValidatorSeats.SetAt(3_000)!;
+                string? Kept(Seat s) => set.MemberAddresses![set.Members.IndexOf(s.Address)];
+                Assert.Equal("8.8.8.8", Kept(_seats[0]));
+                Assert.Equal("9.9.9.9", Kept(_seats[1]));                                          // its newest that names one
+                Assert.Equal("8.8.8.8", Kept(_seats[2]));
+                Assert.Null(Kept(never));                                                          // before those blocks
+                await Through(3_540);
+                Assert.Equal(_seats.Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal), Draw(3_600).Ranked.OrderBy(a => a, StringComparer.Ordinal));
+            }
+            finally { Globals.SeatSignOfLifeBlocks = counts; }
+        }
+
+        /// <summary>
         /// One that is not in P yet when the first set is taken has the address it announced before the height too, though it sends no
         /// heartbeat before it enters: whether it waited in the queue then, or its stake was not aged yet.
         /// </summary>
