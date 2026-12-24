@@ -1568,6 +1568,35 @@ namespace VerifiedXCore.Tests
             finally { Globals.LastBlock = prior; }
         }
 
+        /// <summary>
+        /// A large row the folds passed (Pending), then written again in the checkpoint's own block: the checkpoint takes its key in
+        /// once, from the rows the folds left, not again from the Pending entry; without that write, from the entry.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void ALargeRowPendingAndWrittenInTheCheckpointsOwnBlock_IsTakenInOnce(bool writtenAgain)
+        {
+            CheckpointAccumulator.LargeRowWork = 1;
+            At(Gate - 40, () => StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei
+            {
+                Key = "xLarge", Balance = 1M,
+                TokenAccounts = Enumerable.Range(0, 10).Select(t => TokenAccount.CreateTokenAccount($"uid-{t}", $"T{t}", $"T{t}", 1M, 0, Gate - 40)).ToList(),
+            }));
+            Checkpoint(Gate);
+            void Pay(long height) => At(height, () => { var a = Account("xLarge"); a.Balance += 1M; StateData.GetAccountStateTrei().UpdateSafe(a); });
+            for (var b = 1; b <= 8; b++) Start(Gate + b);
+            Pay(Gate + 9);
+            var passed = CheckpointAccumulator.RowsPassedForTests;
+            Start(Gate + 10);                                                                    // passes it: Pending
+            Assert.Equal(passed + 1, CheckpointAccumulator.RowsPassedForTests);
+            if (writtenAgain) Pay(Gate + 10);                                                    // the checkpoint's own block
+            var (taken, listed) = (CheckpointAccumulator.LaterTakenInForTests, CheckpointAccumulator.RowsListedForTests);
+            Checkpoint(Gate + 10);                                                               // the one built whole
+            Assert.Equal(writtenAgain ? 0 : 1, CheckpointAccumulator.LaterTakenInForTests - taken);
+            Assert.Equal(writtenAgain ? 1 : 0, CheckpointAccumulator.RowsListedForTests - listed);
+        }
+
         /// <summary>The start of a block whose fold does not run (as when its record was dropped): what it would fold is left behind.</summary>
         private static void StartWithoutFold(long height)
         {

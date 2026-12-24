@@ -46,11 +46,12 @@ namespace VerifiedXCore.Services
         /// <summary>Each kept element as it was before a fold wrote it, by fold: what taking the fold back puts back.</summary>
         public const string UndoCollection = "finality_commit_undo";
         /// <summary>
-        /// Rows a fold met that are larger than <see cref="LargeRowWork"/>, one entry a row: the row's collection, its id and its
-        /// key. A fold does not fold such a row where it meets it; it marks its entry Pending and goes on, so small rows behind
-        /// it keep the budget, and a row known here is passed again without being read whole. The checkpoint takes in the key of
-        /// every Pending entry (<see cref="BringTo"/>). With budget left a fold folds Pending keys it has not folded this epoch
-        /// (Folded). The entries stay from epoch to epoch, so a row written again in every block is read whole once.
+        /// Rows a fold met that are larger than <see cref="LargeRowWork"/>, one entry a row: the row's collection, its id, its
+        /// key and its State in this epoch (<see cref="LaterState"/>). A fold does not fold such a row where it meets it; it marks
+        /// its entry Pending and goes on, so small rows behind it keep the budget, and a row with an entry is passed again without
+        /// being read whole (its entry looked up by id). The checkpoint takes in the key of every Pending entry (<see cref="BringTo"/>).
+        /// With budget left a fold folds Pending keys it has not folded this epoch. Entries are read only by id, or by their
+        /// State through its index, so what a fold or a checkpoint reads of them is what was written since, whatever their number.
         /// </summary>
         public const string LaterCollection = "finality_commit_later";
         /// <summary>
@@ -128,11 +129,17 @@ namespace VerifiedXCore.Services
         {
             var collection = db.GetCollection(LaterCollection);
             var done = IndexedSources.GetOrCreateValue(db);
-            lock (done) { if (!done.Contains(LaterCollection)) { collection.EnsureIndex("Tag"); done.Add(LaterCollection); } }
+            lock (done) { if (!done.Contains(LaterCollection)) { collection.EnsureIndex("State"); done.Add(LaterCollection); } }
             return collection;
         }
 
         private static string LaterId(string tag, BsonValue rowId) => tag + "\u0001" + CheckpointCommitment.Canonical(rowId);
+
+        /// <summary>A later entry's state in the epoch: none yet (Idle), Pending, folded with budget left (Folded), or Pending after that.</summary>
+        private static class LaterState
+        {
+            public const int Idle = 0, Pending = 1, Folded = 2, PendingAgain = 3;
+        }
 
         private static ILiteCollection<BsonDocument> UndoEntries(LiteDatabase db)
         {
@@ -668,6 +675,8 @@ namespace VerifiedXCore.Services
                 }
 
                 var sources = KeptSources.ToDictionary(s => s.Tag, s => s, StringComparer.Ordinal);
+                var listedKeys = new HashSet<string>(StringComparer.Ordinal);           // taken in from the rows the folds left
+
                 foreach (var (tag, sourceDb, collName) in sources.Values)
                 {
                     var sdb = sourceDb() ?? throw new NodeStateFaultException($"the state database of '{tag}' is not open, so checkpoint {checkpoint}'s commitment cannot be computed");
@@ -685,6 +694,7 @@ namespace VerifiedXCore.Services
                     var folding = checkpoint >= Globals.CheckpointFoldHeight;
                     var keys = listed.Select(doc => { RowsListedForTests++; return KeyOf(doc, tag); }).ToList() // the keys, not the rows
                         .Where(key => folding || seen.Add(CheckpointCommitment.Canonical(key))).ToList();
+                    foreach (var key in keys) listedKeys.Add(tag + "\u0001" + CheckpointCommitment.Canonical(key));
                     var (read, olds, nows, spelt) = ReadKeys(d, sdb, coll, tag, keys, defaults, count, spell: folding);
                     var (pn, pd) = Products(read, olds, nows);
                     (num, den) = (MulMod(num, pn), MulMod(den, pd));
@@ -710,18 +720,20 @@ namespace VerifiedXCore.Services
                 // marked for the next epoch (none Pending or folded), and one whose row is gone is dropped.
                 var laterRows = Later(d);
                 var takenLater = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var e in laterRows.Find(BsonExpression.Create("Pending = true OR Folded = true")).OrderBy(e => e["_id"].AsString, StringComparer.Ordinal).ToList())
+                foreach (var e in laterRows.Find(BsonExpression.Create("State > @0", LaterState.Idle)).OrderBy(e => e["_id"].AsString, StringComparer.Ordinal).ToList())
                 {
                     if (!sources.TryGetValue(e["Tag"].AsString, out var ls) || ls.Db() is not { } ldb) continue;
                     var lcoll = Source(ldb, ls.Coll, ls.Tag);
-                    if (e["Pending"].AsBoolean && takenLater.Add(e["Tag"].AsString + "\u0001" + CheckpointCommitment.Canonical(e["Key"])))
+                    var pending = e["State"].AsInt32 is LaterState.Pending or LaterState.PendingAgain;
+                    if (pending && !listedKeys.Contains(e["Tag"].AsString + "\u0001" + CheckpointCommitment.Canonical(e["Key"]))
+                        && takenLater.Add(e["Tag"].AsString + "\u0001" + CheckpointCommitment.Canonical(e["Key"])))
                     {
                         LaterTakenInForTests++;
                         Refresh(ls.Tag, lcoll, e["Key"], CheckpointCommitment.DefaultFields(ls.Tag, ldb), healing: false, spell: spelling);
                     }
                     var gone = !lcoll.Query().Where(BsonExpression.Create("_id = @0", e["RowId"])).Select(BsonExpression.Create("$._id")).ToEnumerable().Any();
                     if (gone) laterRows.Delete(e["_id"]);
-                    else { e["Pending"] = false; e["Folded"] = false; laterRows.Update(e); }
+                    else { e["State"] = LaterState.Idle; laterRows.Update(e); }
                     Wrote();
                 }
                 // The keys whose rows were removed (a contract's), each checked against the state now.
@@ -1047,9 +1059,6 @@ namespace VerifiedXCore.Services
                 // The large rows a run passed (LaterCollection): the row's collection, id, and its key when first met.
                 var passed = new List<(int Source, BsonValue RowId, BsonValue? Key)>();
                 var later = Later(d);
-                var known = new HashSet<string>[sources.Count];
-                for (var s = 0; s < sources.Count; s++)
-                    known[s] = later.Find(BsonExpression.Create("Tag = @0", sources[s].Tag)).Select(e => CheckpointCommitment.Canonical(e["RowId"])).ToHashSet(StringComparer.Ordinal);
                 // A row's place, id and write height, read through the folds' index without the rest of the row.
                 var placeOnly = BsonExpression.Create("{ p: " + FoldOrder + ", id: $._id, h: $.LastModifiedHeight }");
 
@@ -1086,7 +1095,7 @@ namespace VerifiedXCore.Services
                             var height = at["h"].AsInt64;
                             if (height > upTo) { done[s] = true; stopped = true; break; }
                             long rowWork;
-                            if (known[s].Contains(CheckpointCommitment.Canonical(at["id"])))
+                            if (later.FindById(LaterId(sources[s].Tag, at["id"])) != null)
                             {
                                 rowWork = 1;
                                 buffers[s].Enqueue((height, atPlace, at["id"], null, null, rowWork, true));
@@ -1100,7 +1109,6 @@ namespace VerifiedXCore.Services
                                 if (full > LargeRowWork)
                                 {
                                     rowWork = full / 8 + 1;
-                                    known[s].Add(CheckpointCommitment.Canonical(at["id"]));
                                     buffers[s].Enqueue((height, atPlace, at["id"], null, KeyOf(row, sources[s].Tag), rowWork, true));
                                 }
                                 else
@@ -1171,7 +1179,7 @@ namespace VerifiedXCore.Services
                 // work stays within what is left (at least one). A key folded so and written again stays Pending for the checkpoint.
                 var passedNow = passed.Select(p => LaterId(sources[p.Source].Tag, p.RowId)).ToHashSet(StringComparer.Ordinal);
                 var fromLater = spent < FoldBudget
-                    ? later.Find(BsonExpression.Create("Pending = true AND Folded = false")).Where(e => !passedNow.Contains(e["_id"].AsString))
+                    ? later.Find(BsonExpression.Create("State = @0", LaterState.Pending)).Where(e => !passedNow.Contains(e["_id"].AsString))
                         .OrderBy(e => e["_id"].AsString, StringComparer.Ordinal).ToList()
                     : new List<BsonDocument>();
                 if (written.Count == 0 && passed.Count == 0 && fromLater.Count == 0 && Signature(merged) == before) return;
@@ -1234,9 +1242,14 @@ namespace VerifiedXCore.Services
                     {
                         var id = LaterId(sources[s].Tag, rowId);
                         var was = later.FindById(id);
-                        if (was != null && was["Pending"].AsBoolean) continue;                       // Pending already
+                        var state = was?["State"].AsInt32 ?? LaterState.Idle;
+                        if (state is LaterState.Pending or LaterState.PendingAgain) continue;          // Pending already
                         var key = was?["Key"] ?? firstKey ?? KeyOf(colls[s].FindById(rowId) ?? new BsonDocument(), sources[s].Tag);
-                        Note(new BsonDocument { ["_id"] = id, ["Tag"] = sources[s].Tag, ["RowId"] = rowId, ["Key"] = key, ["Pending"] = true, ["Folded"] = was?["Folded"].AsBoolean ?? false });
+                        Note(new BsonDocument
+                        {
+                            ["_id"] = id, ["Tag"] = sources[s].Tag, ["RowId"] = rowId, ["Key"] = key,
+                            ["State"] = state == LaterState.Folded ? LaterState.PendingAgain : LaterState.Pending,
+                        });
                     }
                     foreach (var e in fromLater)
                     {
@@ -1250,7 +1263,7 @@ namespace VerifiedXCore.Services
                         }
                         spent += Fold(sources[s].Tag, src.Coll, e["Key"], src.Defaults);
                         LaterFoldedForTests++;
-                        var entry = new BsonDocument(e.ToDictionary(x => x.Key, x => x.Value)) { ["Pending"] = false, ["Folded"] = true };
+                        var entry = new BsonDocument(e.ToDictionary(x => x.Key, x => x.Value)) { ["State"] = LaterState.Folded };
                         Note(entry);
                     }
                     var to = merged[0].To;

@@ -47,6 +47,7 @@ namespace VerifiedXCore.Tests
             Assert.True(WorkOfContract(heavy[0]) > CheckpointAccumulator.LargeRowWork);
             Print("first checkpoint, built whole", await Apply(Gate + 1));
             var taken = CheckpointAccumulator.LaterTakenInForTests;
+            var (built, folds) = (CheckpointAccumulator.BuiltWholeForTests, CheckpointAccumulator.FoldsForTests);
             for (var h = Gate + 2; h <= Gate + Epoch; h++)
             {
                 var a = await Apply(h);
@@ -69,6 +70,8 @@ namespace VerifiedXCore.Tests
             Out.WriteLine($"{last.Listed:N0} rows left to the checkpoint, {CheckpointAccumulator.LaterTakenInForTests - taken} large keys taken in; {last.StartMs / 1000:N2} s");
             Assert.Equal(0, last.Listed);                                                     // the checkpoint's own block wrote none
             Assert.InRange(CheckpointAccumulator.LaterTakenInForTests - taken, 0, tokens);   // the contracts, once each at most
+            Assert.Equal(built, CheckpointAccumulator.BuiltWholeForTests);                   // brought along by the folds, not built whole
+            Assert.True(CheckpointAccumulator.FoldsForTests - folds >= blocks);
             CommitmentIsTheOneBuiltWhole(Gate + Epoch);
         }
 
@@ -90,6 +93,7 @@ namespace VerifiedXCore.Tests
             At(Seed, () => accounts.InsertBulkSafe(Enumerable.Range(0, reused + once * blocks).Select(Heavy).ToList()));
             Print("first checkpoint, built whole", await Apply(Gate + 1));
             var taken = CheckpointAccumulator.LaterTakenInForTests;
+            var (built, folds) = (CheckpointAccumulator.BuiltWholeForTests, CheckpointAccumulator.FoldsForTests);
             var n = 0;
             for (var h = Gate + 2; h <= Gate + Epoch; h++)
             {
@@ -113,6 +117,8 @@ namespace VerifiedXCore.Tests
             Out.WriteLine($"{n:N0} light rows written; {last.Listed:N0} rows left to the checkpoint, {CheckpointAccumulator.LaterTakenInForTests - taken} large keys taken in ({reused + once * blocks:N0} large accounts written); {last.StartMs / 1000:N2} s");
             Assert.Equal(0, last.Listed);
             Assert.InRange(CheckpointAccumulator.LaterTakenInForTests - taken, 0, reused + once * blocks);
+            Assert.Equal(built, CheckpointAccumulator.BuiltWholeForTests);                   // brought along by the folds, not built whole
+            Assert.True(CheckpointAccumulator.FoldsForTests - folds >= blocks);
             CommitmentIsTheOneBuiltWhole(Gate + Epoch);
         }
     }
