@@ -191,23 +191,24 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public const string AbortSessionIdPrefix = "ABORT.";
 
         /// <summary>
+        /// Whether no ceremony runs under this id, neither for a key nor to sign: a start's leader message is "{id}.{leader}.{timestamp}", and
+        /// so reads another signature of the leader under it. An earlier build's key recovery request was signed over
+        /// "frost-recovery.{address}.{timestamp}", and what gives a key ceremony up is signed over "ABORT.{sessionId}.{leader}.{timestamp}".
+        /// </summary>
+        public static bool IsReserved(string? sessionId) => string.Equals(sessionId, LegacyRecoverySessionId, StringComparison.Ordinal)
+            || sessionId?.StartsWith(AbortSessionIdPrefix, StringComparison.Ordinal) == true;
+
+        /// <summary>
         /// Why a start's session id is refused: a tagged id names another leader, or comes without the leader's signature
         /// over the whole start (every tagged id is made on the leader's own node, which always signs: an unsigned copy
         /// under it, carried to a finished ceremony before the leader's start arrived, held the id; fourth review,
         /// round 8), or a re-key's id is not tagged with its leader. Untagged ids (a web wallet's pre-signed creations,
-        /// older coordinators) are taken for creations, except <see cref="LegacyRecoverySessionId"/> and ids beginning
-        /// <see cref="AbortSessionIdPrefix"/>.
+        /// older coordinators) are taken for creations, except reserved ones (<see cref="IsReserved"/>).
         /// </summary>
         public static string? SessionIdRefusal(string? sessionId, string? leaderAddress, bool rekey, bool bodySigned, string? coordinatorAddress = null)
         {
             var id = sessionId ?? "";
-            // A key recovery request from a build before this one was signed over "frost-recovery.{address}.{timestamp}",
-            // which is also a start's leader message under this id: no ceremony runs under it.
-            if (string.Equals(id, LegacyRecoverySessionId, StringComparison.Ordinal))
-                return "This session id is reserved.";
-            // A key ceremony abort is signed over "ABORT.{sessionId}.{leader}.{timestamp}", which is also a start's leader
-            // message under the id "ABORT.{sessionId}": no ceremony runs under such an id.
-            if (id.StartsWith(AbortSessionIdPrefix, StringComparison.Ordinal))
+            if (IsReserved(id))
                 return "This session id is reserved.";
             var tagged = IsTagged(id);
             if (tagged && !string.Equals(id.Substring(0, 16), LeaderTag(leaderAddress), StringComparison.Ordinal))
@@ -227,7 +228,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public static string ContentMessage(string step, string sessionId, string body) => $"DKG-{step}|{sessionId}|{Sha256Hex(body ?? "")}";
     }
 
-    /// <summary>A key ceremony's leader gives up a failed attempt (<c>POST /frost/dkg/abort</c>).</summary>
+    /// <summary>A key ceremony's leader gives up a failed attempt, or says that the creation has its key (<c>POST /frost/dkg/abort</c>).</summary>
     public class FrostDKGAbortRequest
     {
         [JsonBound(Bytes = FrostRequestBodyLimits.NameBytes)]
@@ -237,9 +238,18 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public long Timestamp { get; set; }
         [JsonBound(Bytes = FrostRequestBodyLimits.SignatureBytes)]
         public string LeaderSignature { get; set; } = "";
+        /// <summary>The creation has its key, and no other attempt follows (<see cref="FrostSessionStorage.GiveBackDkgPlace"/>).</summary>
+        public bool Finished { get; set; }
 
-        /// <summary>What the leader signs: distinct from a start's "{sessionId}.{leader}.{timestamp}", so a start's signature does not abort.</summary>
-        public static string Message(string sessionId, string leaderAddress, long timestamp) => $"ABORT.{sessionId}.{leaderAddress}.{timestamp}";
+        /// <summary>
+        /// What the leader signs: distinct from a start's "{sessionId}.{leader}.{timestamp}", so a start's signature does not abort, and for
+        /// each of the two things it says. That the creation has its key is said to one validator, <paramref name="finishedAt"/>: passed on to
+        /// another, it could free a place there that a second creation of the same leader still needs. Ending with an address, it is no
+        /// start's message either.
+        /// </summary>
+        public static string Message(string sessionId, string leaderAddress, long timestamp, string? finishedAt = null) => finishedAt == null
+            ? $"{FrostDkgLeaderAuth.AbortSessionIdPrefix}{sessionId}.{leaderAddress}.{timestamp}"
+            : $"FINISHED.{sessionId}.{leaderAddress}.{timestamp}.{finishedAt}";
     }
 
     /// <summary>

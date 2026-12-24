@@ -145,6 +145,15 @@ namespace VerifiedXCore.Models
             return (row?.Locators, row?.MD5List);
         }
 
+        /// <summary>The token a contract keeps (null when it keeps none, or there is no contract), read from the same document without its ledger.</summary>
+        public static TokenDetails? GetTokenDetails(string smartContractUID)
+        {
+            var scs = GetSCST();
+            if (scs == null || smartContractUID == null) return null;
+            return scs.Query().Where(x => x.SmartContractUID == smartContractUID).OrderBy(x => x.Id)
+                .Select(x => new { x.TokenDetails }).FirstOrDefault()?.TokenDetails;
+        }
+
         public static IEnumerable<SmartContractStateTrei>? GetSmartContractsOwnedByAddress(string address)
         {
             var scs = GetSCST();

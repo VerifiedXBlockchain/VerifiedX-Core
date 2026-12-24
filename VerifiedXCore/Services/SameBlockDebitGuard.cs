@@ -781,11 +781,11 @@ namespace VerifiedXCore.Services
         /// <summary>The characters of a Recover()'s Data besides the token ids it names (<see cref="RecoverOverItsSize"/>).</summary>
         internal const int MostRecoverChars = 4_096;
 
-        /// <summary>A Recover()'s SignatureTime, null when it has none it can be read as.</summary>
+        /// <summary>A Recover()'s SignatureTime as VerifyTX reads it, null when it has none it can be read as.</summary>
         internal static long? RecoverSignatureTime(Transaction tx)
         {
             if (string.IsNullOrEmpty(tx?.Data)) return null;
-            try { return JObject.Parse(tx.Data)["SignatureTime"]?.ToObject<long?>(); }
+            try { return ConsensusData.ParseObjectNoDates(tx.Data)["SignatureTime"]?.ToObject<long?>(); }
             catch (Exception) { return null; }
         }
 
