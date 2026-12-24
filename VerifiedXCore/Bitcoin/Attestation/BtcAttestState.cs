@@ -634,6 +634,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 : (db ?? Db).GetCollection<VaultDepositScriptRow>(Scripts).Find(x => x.SmartContractUID == scUID)
                     .OrderBy(r => r.Generation).ThenBy(r => r.SiblingOfScriptHex == null ? 1 : 0).ThenBy(r => r.ScriptHex, StringComparer.Ordinal).ToList();
 
+        /// <summary>The vaults with a key made from <paramref name="from"/> on and before <paramref name="until"/>, their first or a later one.</summary>
+        public static List<string> VaultsWithAKeyMadeBetween(long from, long until) =>
+            Db.GetCollection<VaultDepositScriptRow>(Scripts).Find(x => x.CreatedAtVfxHeight >= from && x.CreatedAtVfxHeight < until)
+                .Select(r => r.SmartContractUID).Where(uid => !string.IsNullOrEmpty(uid)).Distinct(StringComparer.Ordinal).ToList();
+
         /// <summary>The key a coin is held under: the script it pays (the vault's first script for a coin recorded without one).</summary>
         public static VaultDepositScriptRow? ScriptRowOfCoin(VaultCoinRow? coin, LiteDatabase? db = null)
         {
