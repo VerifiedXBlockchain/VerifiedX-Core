@@ -244,8 +244,9 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>
         /// Pays what is left of <paramref name="fee"/> with the transactions <paramref name="signed"/> gives for it (from what is left, and the
         /// owner's account), all of them or none, and waits until they are mined. A priority fee of the owner's still waiting to be
-        /// mined is waited for first. Then what it paid is taken off: since the ceremony began where this is the priority fee it was asked for, and
-        /// all that will still count for its place where it chose a higher one. None is sent where it would leave the owner less than a
+        /// mined is waited for first. Then what it paid is taken off that will still count once a fee sent now is mined: what it paid since the
+        /// ceremony began where this is the priority fee it was asked for, and all of it where it chose a higher one. What counts no more wins no
+        /// place, and a ceremony can last longer than a fee counts. None is sent where it would leave the owner less than a
         /// ceremony's leader holds (<see cref="Models.FrostSessionStorage.MinDkgLeaderBalance"/>), or less than its stake, which it cannot
         /// spend (<see cref="ValidatorBond.LockedAmount"/>): it would be paid for nothing.
         /// </summary>
@@ -262,8 +263,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if (!await WaitUntilMinedAsync(waiting.Hash, tip, since)) return false;
             }
             tip = Globals.LastBlock?.Height ?? 0;
+            var stillCounts = tip - Models.FrostSessionStorage.DkgTicketBlocks + 1 + MinedWithinBlocks;
             var left = fee - (fee > Models.FrostSessionStorage.DkgPriorityFeePerPlace
-                ? Models.FrostSessionStorage.LeaderTicketAhead(owner, MinedWithinBlocks) : Models.FrostSessionStorage.FeesPaid(owner, since + 1, tip));
+                ? Models.FrostSessionStorage.LeaderTicketAhead(owner, MinedWithinBlocks) : Models.FrostSessionStorage.FeesPaid(owner, Math.Max(since + 1, stillCounts), tip));
             if (left <= 0M) return true;
             left = ToSend(left);
 
