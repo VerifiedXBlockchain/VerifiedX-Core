@@ -518,6 +518,7 @@ function getProperties(p : string) : any
         [InlineData(true, "memory", 2)]
         [InlineData(true, "memory", int.MaxValue)]
         [InlineData(true, "race", 2)]
+        [InlineData(true, "memory, then a race", 3)]
         public async Task ALockOfAVaultWhoseCodeCannotBeReadNow_IsJudgedAsOnEveryNode(bool theText, string fault, int times)
         {
             using var heights = new ReadHeights();
@@ -535,7 +536,7 @@ function getProperties(p : string) : any
                 var of = codes.IndexOf(read);
                 if (of < 0 || faults[of] >= times) return;
                 faults[of]++;
-                throw fault == "memory" ? new OutOfMemoryException() : fault == "disk" ? new System.IO.IOException("disk") : new InvalidOperationException("collection was modified");
+                throw fault == "memory" || (fault != "race" && fault != "disk" && faults[of] < 3) ? new OutOfMemoryException() : fault == "disk" ? new System.IO.IOException("disk") : new InvalidOperationException("collection was modified");
             }
             try
             {
@@ -555,17 +556,23 @@ function getProperties(p : string) : any
         }
 
         /// <summary>
-        /// Code that fails three times in a row, or whose text does, is run no more for a while, and is no vault's to a block. It is asked again
-        /// after that: whatever failed it on this node alone is not kept.
+        /// Code that fails three times in a row, or whose text does, is run no more for a while, and is no vault's: to a block's apply, to its
+        /// judgement of a lock and, for its text, at admission. It is asked again after that: whatever failed it on this node alone is not kept.
         /// </summary>
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task AVaultsCodeThatFailsEachTime_IsHeldForAWhile_AndReadAgain(bool theText)
+        [InlineData(false, "a block's apply")]
+        [InlineData(true, "a block's apply")]
+        [InlineData(false, "a lock's judgement")]
+        [InlineData(true, "a lock's judgement")]
+        [InlineData(true, "admission")]
+        public async Task AVaultsCodeThatFailsEachTime_IsHeldForAWhile_AndReadAgain(bool theText, string by)
         {
             using var heights = new ReadHeights();
             await Start();
             var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+            await Deposit(vault.Script, 300_000);
+            for (var i = 0; i < 10; i++) await Apply(Tip + 1);
+            Globals.ContractTextReadCountHeight = Tip + 1;
             Restart();
             ForgetTexts();
             var code = SmartContractStateTrei.GetSmartContractState(vault.Uid)!.ContractData;
@@ -576,8 +583,13 @@ function getProperties(p : string) : any
                 tries++;
                 throw new InvalidOperationException("collection was modified");
             }
-            bool InABlock()
+            async Task<bool> IsAVaults()
             {
+                if (by != "a block's apply")
+                {
+                    var (ok, why) = by == "admission" ? await TransactionValidatorService.VerifyTX(LockOf(vault.Uid)) : await Verify(LockOf(vault.Uid), Tip + 1);
+                    return ok || !why.Contains("not available for S3C contracts");
+                }
                 using (ContractClock.ForBlock(TimeUtil.GetTime(), Tip + 1))
                 using (ContractReadScope.Suspend()) return VBTCChainView.GetVault(vault.Uid) != null;
             }
@@ -585,12 +597,12 @@ function getProperties(p : string) : any
             {
                 VBTCService.DecompileClockMs = () => now;
                 if (theText) LedgerIntegrityRules.ParseFactsForTests = Fail; else SmartContractMain.DecompileForTests = Fail;
-                for (var i = 0; i < 5; i++) Assert.False(InABlock());
+                for (var i = 0; i < 5; i++) Assert.False(await IsAVaults());
                 Assert.Equal(3, tries);
                 failing = false;
-                Assert.False(InABlock());
+                Assert.False(await IsAVaults());
                 now += VBTCService.DecompileFailureHoldMs + 1;
-                Assert.True(InABlock());
+                Assert.True(await IsAVaults());
             }
             finally { SmartContractMain.DecompileForTests = null; LedgerIntegrityRules.ParseFactsForTests = null; VBTCService.DecompileClockMs = clock; }
         }

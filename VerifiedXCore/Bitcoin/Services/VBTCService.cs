@@ -271,6 +271,12 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>
+        /// Holds a failure met three times in a row at once, as <see cref="DecompileFailureSettled"/> does on the third: for a caller whose
+        /// tries no read budget could have failed, whatever scope is open around it.
+        /// </summary>
+        internal static void HoldDecompileFailure(string key) => _decompileFailures[key] = (3, DecompileClockMs(), null);
+
+        /// <summary>
         /// Whether a failure settled by <see cref="DecompileFailureSettled"/> is still held: answered without decompiling again.
         /// A failure settled at a height is held only while the code would be handed that height again (<paramref name="heightNow"/>).
         /// </summary>
