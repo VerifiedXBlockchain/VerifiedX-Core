@@ -289,7 +289,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Why a participant sits out a ceremony's attempts though it did nothing wrong in this ceremony, in the order such
         /// participants come back once the participation floor needs them: what brings them back costs more with each. Where the
         /// attempts are few (an owner's six signed ones), those that asked for the fee come before those that had no room: an
-        /// attempt spent on asking the latter once more is one the ceremony may lack in the end.
+        /// attempt spent on asking the latter once more is one the ceremony may lack in the end. For the same reason no more of them
+        /// come back there than the floor needs, those that sat out last first.
         /// </summary>
         private enum DkgSitsOut
         {
@@ -515,7 +516,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 participants = participants.Where(v => !run.Excluded.ContainsKey(v.ValidatorAddress)).ToList();
                 var back = new List<KeyValuePair<string, (DkgSitsOut Why, string Reason, int Attempt)>>();
                 var shortfall = ShortfallOf(participants.Count - sittingOut.Count);
-                foreach (var next in sittingOut.GroupBy(sits => sits.Value.Why).OrderBy(group => Array.IndexOf(order, group.Key)).ToList())
+                foreach (var next in sittingOut.GroupBy(sits => (Turn: Array.IndexOf(order, sits.Value.Why), Since: fewAttempts ? -sits.Value.Attempt : 0)).OrderBy(group => group.Key).ToList())
                 {
                     if (shortfall == null) break;
                     back.AddRange(next);

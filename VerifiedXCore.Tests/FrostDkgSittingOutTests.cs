@@ -358,6 +358,34 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// With an owner's few attempts no more come back with the fee than the floor needs, the last to ask first: validators that asked
+        /// sooner, and would use up the attempts there are by failing one after another, are not asked again where nobody needs them.
+        /// </summary>
+        [Theory]
+        [InlineData(40)]
+        [InlineData(162)]
+        [InlineData(350)]
+        public async Task WithAnOwnersSixAttempts_NoMoreComeBackThanTheFloorNeeds(int n)
+        {
+            var network = new Network(n);
+            foreach (var a in network.Names(0, 3)) network.Acting[a] = new Queue<Does>(new[] { Does.AsksForTheFee });      // all at once, then they fail
+            foreach (var a in network.Names(3, network.Spare)) network.FullFrom[a] = 2;
+            var signed = Delegated(3);
+            var run = await network.Create(signed: signed);
+            Assert.True(run.Result != null, $"{run.Error} after {run.Attempts}");
+            Assert.Equal((n - 3, 3, 1), (run.Result!.ParticipantAddresses.Count, run.Attempts, network.Paid));
+
+            // Needed after all, they come back, and no second fee is paid for them.
+            var needed = new Network(n);
+            foreach (var a in needed.Names(0, 3)) needed.Acting[a] = new Queue<Does>(new[] { Does.AsksForTheFee });
+            foreach (var a in needed.Names(3, needed.Spare)) needed.FullFrom[a] = 2;
+            foreach (var a in needed.Names(n - needed.Spare, needed.Spare)) needed.Acting[a] = new Queue<Does>(new[] { Does.IsOverTheBudget, Does.HasNoRoom, Does.HasNoRoom });
+            var six = Delegated(FrostMPCService.MaxPreSignedDkgAttempts);
+            await needed.Create(signed: six);
+            Assert.True(needed.Paid <= 1, $"paid {needed.Paid}");
+        }
+
+        /// <summary>
         /// The fee wins a place in a full room, and nothing else: validators that say again and again that they have no room for another
         /// reason (their limit for one network, their checks, the start's age) are not answered by it, however many the ceremony lacks. Nor
         /// does it win one for a start that a web wallet's owner signed alone.
