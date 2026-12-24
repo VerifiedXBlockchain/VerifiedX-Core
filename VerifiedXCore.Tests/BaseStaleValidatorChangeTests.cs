@@ -497,6 +497,38 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Bases(late.Take(2)), _contract.Add);
         }
 
+        /// <summary>
+        /// Nine validators and four new seats: one signs for the sender, one only for the other validators that check, two for nobody; the first
+        /// two take turns. Both have to wait. The signature handed back changes nothing: the sender still asks only half an hour later.
+        /// </summary>
+        [Fact]
+        public async Task ASignatureHandedBackThatChangesNothing_DoesNotMakeTheSenderAskMoreOften()
+        {
+            var (honest, late) = (New(9), New(4));
+            await Start(honest, late);
+            for (var day = 0; day < 4; day++) await NextChangePoint(honest.Concat(late.Take(day + 1)));
+            Assert.Empty(RuleNow().Goes(Bases(late.Take(2)).ToArray()).Add);
+            Down(late.Skip(2));
+            var (asked, handed, i) = (0, 0, 0);
+            _network.Refuses = (ip, _) =>
+            {
+                if (honest.Any(v => v.Ip == ip)) System.Threading.Interlocked.Increment(ref asked);
+                if (ip != late[(i + 1) % 2].Ip) return false;
+                if (BaseSignerSetTests.ValidatorNetwork.AskedWhileAnswering) System.Threading.Interlocked.Increment(ref handed);
+                return !BaseSignerSetTests.ValidatorNetwork.AskedWhileAnswering;
+            };
+            var asks = new List<bool>();
+            for (; i < 5; i++)
+            {
+                asked = 0;
+                await Loops(new[] { SenderOf(honest) }, hours: 0);        // ten minutes go by after it
+                asks.Add(asked > 0);
+            }
+            Assert.Equal(new[] { true, false, false, true, false }, asks);
+            Assert.True(handed > 0);
+            Assert.Empty(_contract.Calls);
+        }
+
         /// <summary>The validator whose turn to send comes first at the change point.</summary>
         private static V SenderOf(IEnumerable<V> listed) =>
             listed.OrderBy(v => BaseSignerSetPolicy.RankOf(VrfSeed.SeedMaterialAt(ValidatorSeats.ChangePointAtOrBelow(Tip))!, v.Base), StringComparer.Ordinal).First();

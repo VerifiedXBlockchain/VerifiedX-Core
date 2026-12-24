@@ -1119,6 +1119,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     seats[a] = sig;
             }
             var (adding, removing) = Goes(full.Where(seats.ContainsKey).ToArray());
+            var (thisChange, askedAboutThoseThatWait) = ($"{myBase}|{changePoint}|{nonce}", false);
             for (var pass = 0; pass <= full.Length; pass++)
             {
                 var handedBack = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -1127,7 +1128,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (more.Count == 0) break;
                 foreach (var a in more) seats[a] = handedBack[a];
                 (adding, removing) = Goes(full.Where(seats.ContainsKey).ToArray());
-                LogUtility.Log($"[BaseValidatorSync] V6 change at {changePoint}: {more.Count} new validator(s) left out signed their seat for the validators that checked them; the change is sent with them.", "BaseValidatorSyncService");
+                // It was worth asking about those that had to wait: if the change is not sent now, ask again on the next pass.
+                if (adding.Length + removing.Length > 0) _thoseThatWaitAsked.TryRemove(thisChange, out _);
+                LogUtility.Log($"[BaseValidatorSync] V6 change at {changePoint}: {more.Count} new validator(s) left out signed their seat for the validators that checked them; the change is worked out again with them.", "BaseValidatorSyncService");
             }
             if (adding.Length < full.Length)
                 LogUtility.Log($"[BaseValidatorSync] V6 change at {changePoint}: {seats.Count} of {full.Length} new validators signed their seat, {adding.Length} may go; the others wait.", "BaseValidatorSyncService");
@@ -1143,13 +1146,15 @@ namespace VerifiedXCore.Bitcoin.Services
                 var allWait = list.Length + remove.Length == 0;
                 if (allWait && gathering && seats.Count < full.Length) list = full.Where(seats.ContainsKey).ToArray();
                 if (list.Length + remove.Length == 0) return false;
-                var those = $"{myBase}|{changePoint}|{nonce}|{string.Join(",", list)}";
-                if (allWait && !MayAskAboutThoseThatWait(those)) return false;
+                if (allWait)
+                {
+                    if (!askedAboutThoseThatWait && !MayAskAboutThoseThatWait(thisChange)) return false;
+                    askedAboutThoseThatWait = true;
+                }
                 var belowMinimum = BaseSignerSetPolicy.LeftAfter(view.Validators, remove, list.Length, alsoLeaving) < BaseSignerSetPolicy.MinValidators;
                 if (belowMinimum && !gathering) return false;
                 var memberSigs = await CollectAsync("CHANGE", list, changePoint, nonce, members, ipOf, myBase, view, ChangeDigest(list, remove), remove,
                     leftOutSigned: gathering ? handedBack : null, handedBackOver: SeatDigest);
-                if (allWait && !handedBack!.IsEmpty) _thoseThatWaitAsked.TryRemove(those, out _);   // it was worth asking: if the change then does not go, ask again on the next pass
                 if (belowMinimum || allWait) return false;
                 if (!UserBridgeMintService.Enough(view, view.RequiredMintSignatures, memberSigs.Keys))
                 {
@@ -1165,18 +1170,18 @@ namespace VerifiedXCore.Bitcoin.Services
             }
         }
 
-        /// <summary>How long a sender waits before it asks the validators again about the same new ones that all have to wait.</summary>
+        /// <summary>How long a sender waits before it asks the validators again about new ones that all have to wait.</summary>
         private static readonly TimeSpan ThoseThatWaitAskedAgain = TimeSpan.FromMinutes(30);
 
-        /// <summary>By sender, change point, nonce and those that signed: when the validators were last asked about them.</summary>
+        /// <summary>By sender, change point and nonce, whoever signed: when the validators were last asked about new ones that all have to wait.</summary>
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> _thoseThatWaitAsked = new(StringComparer.Ordinal);
 
-        /// <summary>Whether the validators were not asked about these in the last <see cref="ThoseThatWaitAskedAgain"/>; they count as asked now.</summary>
-        private static bool MayAskAboutThoseThatWait(string these)
+        /// <summary>Whether the validators were not asked about them for this change in the last <see cref="ThoseThatWaitAskedAgain"/>; they count as asked now.</summary>
+        private static bool MayAskAboutThoseThatWait(string change)
         {
             var now = Clock();
             foreach (var past in _thoseThatWaitAsked.Where(a => now - a.Value >= ThoseThatWaitAskedAgain).ToList()) _thoseThatWaitAsked.TryRemove(past);
-            return _thoseThatWaitAsked.TryAdd(these, now);
+            return _thoseThatWaitAsked.TryAdd(change, now);
         }
 
         /// <summary>
