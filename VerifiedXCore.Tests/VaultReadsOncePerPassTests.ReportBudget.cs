@@ -978,20 +978,20 @@ namespace VerifiedXCore.Tests
             await MineAndReport(Pay(vault.Script, 200_000));
             await MineAndReport(BtcAttestStore.FreeCoinsOf(vault.Uid).Select(c => PaysTheAddress(c, vault.Script, 10_000)).ToArray());
             var from = Tip + 1 - BtcAttestRules.RememberedPaymentBlocks;
-            Assert.Single(KeptPaymentsCache.SeenSince(vault.Uid, from, null)); // read, and kept
+            Assert.Single(KeptPaymentsCache.SeenSince(vault.Uid, from, Tip + 1, null)); // read, and kept
             var reads = KeptPaymentsCache.StoreReadsForTests;
-            Assert.Single(KeptPaymentsCache.SeenSince(vault.Uid, from, null));
+            Assert.Single(KeptPaymentsCache.SeenSince(vault.Uid, from, Tip + 1, null));
             Assert.Equal(reads, KeptPaymentsCache.StoreReadsForTests); // from memory
             // A rollback or a restore puts other rows in place under it, and says so (DbContext.Rollback, the snapshot restore).
             BtcAttestStore.Db.GetCollection<VaultPaymentRow>(BtcAttestStore.Payments).DeleteAll();
             BtcAttestStore.NoteScriptsWritten();
-            Assert.Empty(KeptPaymentsCache.SeenSince(vault.Uid, from, null));
+            Assert.Empty(KeptPaymentsCache.SeenSince(vault.Uid, from, Tip + 1, null));
             // And a wipe.
             await MineAndReport(Pay(vault.Script, 200_000));
             await MineAndReport(BtcAttestStore.FreeCoinsOf(vault.Uid).Select(c => PaysTheAddress(c, vault.Script, 10_000)).ToArray());
-            Assert.NotEmpty(KeptPaymentsCache.SeenSince(vault.Uid, from, null));
+            Assert.NotEmpty(KeptPaymentsCache.SeenSince(vault.Uid, from, Tip + 1, null));
             BtcAttestStore.WipeAll();
-            Assert.Empty(KeptPaymentsCache.SeenSince(vault.Uid, from, null));
+            Assert.Empty(KeptPaymentsCache.SeenSince(vault.Uid, from, Tip + 1, null));
         }
 
         [Fact]
@@ -1014,9 +1014,9 @@ namespace VerifiedXCore.Tests
             outputs.Add((Elsewhere(), coins.Sum(c => c.ValueSats) - 5_000 - outputs.Sum(o => o.Item2)));
             await MineAndReport(Pay(coins.Select(OutPointOf), outputs.ToArray()));
             var from = Tip + 1 - BtcAttestRules.RememberedPaymentBlocks;
-            foreach (var m in made) Assert.Single(KeptPaymentsCache.SeenSince(m.Uid, from, null));
+            foreach (var m in made) Assert.Single(KeptPaymentsCache.SeenSince(m.Uid, from, Tip + 1, null));
             Assert.Equal(1, KeptPaymentsCache.SizeForTests.Transactions);
-            var views = made.Select(m => KeptPaymentsCache.SeenSince(m.Uid, from, null).Single()).ToList();
+            var views = made.Select(m => KeptPaymentsCache.SeenSince(m.Uid, from, Tip + 1, null).Single()).ToList();
             Assert.All(views, v => Assert.Same(views[0].Outputs, v.Outputs));
         }
 

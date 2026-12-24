@@ -640,10 +640,11 @@ namespace VerifiedXCore.Tests
                 var kept = BtcWithdrawals.KeptAcrossSettlements;
                 var keeping = await SettlementsBetweenAnotherVaultsTries(rounds, fixBeforeSettlement, tight);
                 Assert.True(BtcWithdrawals.KeptAcrossSettlements - kept >= rounds);
-                // The same block on a pair of vaults alike, with nothing kept across a settlement: what the budget counts is the same.
-                BtcWithdrawals.KeepAcrossWritesOffForTests = true;
+                // The same block on a pair of vaults alike, with nothing kept across a settlement (nor in memory from block to block):
+                // what the budget counts is the same.
+                (BtcWithdrawals.KeepAcrossWritesOffForTests, KeptPaymentsCache.OffForTests) = (true, true);
                 var readingAgain = await SettlementsBetweenAnotherVaultsTries(rounds, fixBeforeSettlement, tight);
-                BtcWithdrawals.KeepAcrossWritesOffForTests = false;
+                (BtcWithdrawals.KeepAcrossWritesOffForTests, KeptPaymentsCache.OffForTests) = (false, false);
 
                 Assert.Equal((readingAgain.Used, readingAgain.HeldRows), (keeping.Used, keeping.HeldRows));
                 Assert.Equal(readingAgain.Outcome, keeping.Outcome);
@@ -664,7 +665,7 @@ namespace VerifiedXCore.Tests
             }
             finally
             {
-                BtcWithdrawals.KeepAcrossWritesOffForTests = false;
+                (BtcWithdrawals.KeepAcrossWritesOffForTests, KeptPaymentsCache.OffForTests) = (false, false);
                 BtcWithdrawals.CheckKeptTakeableForTests = false;
                 (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, BtcWithdrawals.PinCoinReadBudgetForTests, BtcWithdrawals.HeldRowsBudgetForTests) = prior;
             }

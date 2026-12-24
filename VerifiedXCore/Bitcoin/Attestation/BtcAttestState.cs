@@ -494,8 +494,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
         [BsonIgnore] internal bool IsMatchingView { get; set; }
         /// <summary>Node-local, never stored: of a matching view, how many outputs the payment has whole (what reading it counts).</summary>
         [BsonIgnore] internal int? WholeOutputCount { get; set; }
-        /// <summary>Node-local, never stored: of a matching view kept in memory, the key its transaction's outputs are kept under.</summary>
-        [BsonIgnore] internal string? SharedKey { get; set; }
 
         public static string IdOf(string txid, string scUID) => $"{txid}|{scUID}";
     }
@@ -1246,12 +1244,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static void SavePayment(VaultPaymentRow row, LiteDatabase? db = null)
         {
             if (row.IsMatchingView) throw new InvalidOperationException($"Kept payment {row.Id}: a matching view is never written (read it whole).");
-            KeptPaymentsCache.NoteWritten(row.SmartContractUID, db);
+            KeptPaymentsCache.NoteWriting();
             row.Id = VaultPaymentRow.IdOf(row.Txid, row.SmartContractUID);
             row.LastModifiedHeight = StateWriteContext.StampHeight;
             NoteWritten();
             (db ?? Db).GetCollection<VaultPaymentRow>(Payments).Upsert(row);
-            KeptPaymentsCache.NoteWritten(row.SmartContractUID, db); // and after: a read between the two is not kept
+            KeptPaymentsCache.NoteWritten(row, db); // and after: a read between the two is not kept, and what is kept of it changes
             NoteWritten(); // and after, as for a coin
         }
 
@@ -1301,23 +1299,31 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <see cref="PaymentSeenIndexExpression"/>, so the vault's older payments are not loaded. A UID the index does not
         /// key (empty, or over 200 characters) is read as before.
         /// </summary>
-        public static List<VaultPaymentRow> PaymentsOfSeenSince(string scUID, long seenFrom, LiteDatabase? db = null)
+        public static List<VaultPaymentRow> PaymentsOfSeenSince(string scUID, long seenFrom, LiteDatabase? db = null) =>
+            EachPaymentSeenSince(scUID, seenFrom, db).ToList();
+
+        /// <summary>
+        /// <see cref="PaymentsOfSeenSince"/> one row at a time, in the same order: nothing holds the rows read before the one given
+        /// (KeptPaymentsCache keeps what matching needs of each and lets the row go).
+        /// </summary>
+        internal static IEnumerable<VaultPaymentRow> EachPaymentSeenSince(string scUID, long seenFrom, LiteDatabase? db = null)
         {
             var d = db ?? Db;
             var col = d.GetCollection<VaultPaymentRow>(Payments);
             if (string.IsNullOrEmpty(scUID) || scUID.Length > 200 || seenFrom < 0)
-                return col.Find(x => x.SmartContractUID == scUID).Where(x => x.SeenAtVfxHeight >= seenFrom).ToList();
+                return col.Find(x => x.SmartContractUID == scUID).Where(x => x.SeenAtVfxHeight >= seenFrom);
             var collation = d.Collation;
             // The range starts a height below and ends past every height: a UID equal to this one only as the database
             // compares it (another case, a character it passes over) can sort just outside exact bounds. The window itself is
             // applied below, row by row.
             static string From(string vault, long height) => height <= 0 ? vault + "|" : vault + "|" + (height - 1).ToString("D19", System.Globalization.CultureInfo.InvariantCulture);
             static string To(string vault) => vault + "|" + new string('9', 20);
+            // The first row of each id, as grouping by id and taking the first gave, without holding the rows.
+            var ids = new HashSet<string>(StringComparer.Ordinal);
             return col.Find(DbQuery.Between(PaymentSeenIndexExpression, From(scUID, seenFrom), To(scUID)))
                 .Concat(col.Find(DbQuery.Between(PaymentSeenIndexExpression, From("|long", seenFrom), To("|long"))))
-                .GroupBy(x => x.Id, StringComparer.Ordinal).Select(g => g.First())
-                .Where(x => x.SeenAtVfxHeight >= seenFrom && !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0)
-                .ToList();
+                .Where(x => ids.Add(x.Id))
+                .Where(x => x.SeenAtVfxHeight >= seenFrom && !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0);
         }
 
         /// <summary>Whether the vault has a kept payment seen at or above <paramref name="seenFrom"/> (<see cref="PaymentsOfSeenSince"/> would give one), read to the first.</summary>

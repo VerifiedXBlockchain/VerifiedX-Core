@@ -121,6 +121,7 @@ namespace VerifiedXCore.Tests
         {
             try { DbContext.CloseDB(); } catch { }
             KeptPaymentsCache.ClearForTests(); // nothing kept in memory of this test's stores
+            KeptPaymentsCache.MaxBytesForTests = null;
             StateWriteContext.Clear();
             BtcChainRules.OverrideForTests = null;
             BtcAttestRules.DepthOverride = null;
@@ -167,9 +168,18 @@ namespace VerifiedXCore.Tests
         protected static async Task Apply(long height, params VfxTx[] txs)
         {
             var block = new VfxBlock { Height = height, Hash = $"b{height}", StateRoot = "root" + height, Timestamp = TimeUtil.GetTime(), Transactions = txs.ToList() };
-            Assert.True(await StateData.UpdateTreis(block));
+            if (!await StateData.UpdateTreis(block)) Assert.True(false, WhyTheApplyFailed(height));
             Globals.LastBlock = block;
             AppliedBlocks.Add(block);
+        }
+
+        /// <summary>What the node logged while the block at <paramref name="height"/> failed to apply (its error log is written in the background).</summary>
+        private static string WhyTheApplyFailed(long height)
+        {
+            System.Threading.Thread.Sleep(500);
+            var log = Path.Combine(Globals.CustomPath ?? "", "RBX", "Databases", "errorlog.txt");
+            var lines = File.Exists(log) ? File.ReadAllLines(log).Where(l => l.Length > 0).TakeLast(6).Select(l => l.Length > 600 ? l[..600] : l) : new[] { "no error log" };
+            return $"block {height} did not apply; node-local fault {StateData.LastApplyHadNodeLocalFault}; error log ends:\n{string.Join("\n", lines)}";
         }
 
         /// <summary>Block validation's verdict on a transaction of the block at <paramref name="height"/>.</summary>

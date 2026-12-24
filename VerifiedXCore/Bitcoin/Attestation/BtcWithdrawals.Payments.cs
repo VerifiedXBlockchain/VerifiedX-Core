@@ -942,7 +942,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var budgeted = MatchBudgeted(vfxHeight, db);
             if (budgeted && !evenIfSpent && MatchSpent(row.SmartContractUID, vfxHeight, db)) return false;
             if (budgeted) ClaimsMatchedForTests++;
-            var kept = PaymentsSeenSince(row.SmartContractUID, vfxHeight - (seenWithin ?? BtcAttestRules.RememberedPaymentBlocks), db);
+            var kept = PaymentsSeenSince(row.SmartContractUID, vfxHeight - (seenWithin ?? BtcAttestRules.RememberedPaymentBlocks), vfxHeight, db);
             if (budgeted || MatchCountedOutsidePass(vfxHeight, db))
             {
                 // The vault's kept payments, counted for the vault's share once a pass (_chargedPayments), however often a node reads
