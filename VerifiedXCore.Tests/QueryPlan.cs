@@ -24,7 +24,7 @@ namespace VerifiedXCore.Tests
             using var reader = ((ILiteEngine)Field("_engine")).Query((string)Field("_collection"), asked);
             reader.Read();
             var plan = reader.Current.AsDocument;
-            while (reader.Read()) { }                    // the engine gives the read back at its end, not when it is disposed
+            while (reader.Read()) { }                    // a read for a plan is given back at its end only, not when it is disposed as any other read is
             return plan;
         }
     }
