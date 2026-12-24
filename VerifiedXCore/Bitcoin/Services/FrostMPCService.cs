@@ -779,6 +779,12 @@ namespace VerifiedXCore.Bitcoin.Services
                     });
                 // Cancelled: it runs no more. Run on, it held at each validator the place the owner's next ceremony, and its fee, are for.
                 if (stillWanted?.Invoke() == false) break;
+                // The floor goes by the tip, which moved on as it waited: with too few for it now, those that take part are chosen again.
+                if (ShortfallOf(participants.Count - sittingOut.Count + back.Count) != null)
+                {
+                    attempt--;                                                 // none was run
+                    continue;
+                }
                 // No attempt left to spare on more of them taking turns: from here on nobody is left out for the budget, one that has no
                 // room is dropped, and those that asked for the fee come back though the floor holds without them.
                 if (NoneToSpare())
