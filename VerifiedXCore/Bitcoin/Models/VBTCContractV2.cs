@@ -179,7 +179,7 @@ namespace VerifiedXCore.Bitcoin.Models
                                 // S3C (§5.4): mirror the decoded feature so the local record
                                 // matches state-trei (drives bridge gate + disclosure on any node).
                                 IsS3C = tknz.IsS3C,
-                                LinkedContractUID = tknz.LinkedContractUID
+                                LinkedContractUID = RecordedLinkedId(tknz.LinkedContractUID)
                             };
                             contracts.InsertSafe(contract);
                         }
@@ -354,6 +354,14 @@ namespace VerifiedXCore.Bitcoin.Models
         /// package is there): its key is what this node expects the chain's to be, and is compared with it. The condition and
         /// the write are one update of the store. Whether a record was written.
         /// </summary>
+        /// <summary>
+        /// The linked contract's id as a record keeps it: one longer than any id the chain can hold a contract under
+        /// (SmartContractData.MaxChainIdBytes) names no contract, and is not kept. Vault creation refuses such an id from
+        /// Globals.ContractTextBoundHeight; one made before it would otherwise sit in the record whole, loaded at every start.
+        /// </summary>
+        internal static string? RecordedLinkedId(string? linked) =>
+            linked != null && !SmartContractMain.SmartContractData.IdTheChainCanHold(linked) ? null : linked;
+
         public static bool SetVaultFieldsFrom(string smartContractUID, TokenizationV2Feature vault)
         {
             try
@@ -369,7 +377,7 @@ namespace VerifiedXCore.Bitcoin.Models
                     ProofBlockHeight = vault.ProofBlockHeight,
                     TotalRegisteredValidators = snapshot.Count,
                     IsS3C = vault.IsS3C,
-                    LinkedContractUID = vault.LinkedContractUID,
+                    LinkedContractUID = RecordedLinkedId(vault.LinkedContractUID),
                 }, x => x.SmartContractUID == smartContractUID
                     && (x.CreateTxHash == null || x.CreateTxHash == "")
                     && (x.FrostPubkeyPackage == null || x.FrostPubkeyPackage == "")) > 0;

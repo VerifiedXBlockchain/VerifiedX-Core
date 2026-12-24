@@ -231,7 +231,7 @@ namespace VerifiedXCore.Tests
             SmartContractMain.SmartContractData.SaveSmartContract(reduced, null); // a copy without texts or features
             var withReducedCopy = await Verdict();
 
-            Assert.DoesNotContain("has no features", absent);
+            Assert.Equal("True Transaction has been verified.", absent); // the valid transfer is taken, and alike with every copy
             Assert.Equal(absent, withWholeCopy);
             Assert.Equal(absent, withReducedCopy);
         }

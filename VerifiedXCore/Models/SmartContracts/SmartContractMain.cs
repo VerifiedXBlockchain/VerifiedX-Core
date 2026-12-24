@@ -447,6 +447,9 @@ namespace VerifiedXCore.Models.SmartContracts
                 else if (solicited) keep.KeptOnRequest = true;
                 lock (BudgetGate)
                 {
+                    // Asked again under the gate: a restore and the wallet's work can save the same missing copy at once, and the
+                    // one that comes second must neither insert nor count it again.
+                    if (GetSmartContract(chainUid) is { } heldNow) return heldNow;
                     // No room even once the oldest counted copies keep no texts: this one keeps none either.
                     if (keep.ReceivedTextBytes is long bytes && !MakeRoom(bytes))
                     {

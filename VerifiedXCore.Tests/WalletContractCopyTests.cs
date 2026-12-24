@@ -47,6 +47,7 @@ namespace VerifiedXCore.Tests
             _tempRoot = Path.Combine(Path.GetTempPath(), $"walletCopy_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
             Directory.CreateDirectory(_tempRoot);
             Globals.CustomPath = _tempRoot;
+            NFTAssetFileUtility.AssetRootForTests = _tempRoot; // the contracts' asset folders too, not the node's own
             Globals.NFTTimeout = 15;            // the config default
             Globals.IgnoreIncomingNFTs = false; // the config default
             DbContext.Initialize();
@@ -57,6 +58,7 @@ namespace VerifiedXCore.Tests
 
         public void Dispose()
         {
+            NFTAssetFileUtility.AssetRootForTests = null;
             typeof(SmartContractMain.SmartContractData).GetMethod("ForgetReceivedTotal", BindingFlags.NonPublic | BindingFlags.Static)?.Invoke(null, null);
             SmartContractMain.SmartContractData.CreateForTests = null;
             WaitForBackgroundSaves();
@@ -121,6 +123,23 @@ namespace VerifiedXCore.Tests
             {
                 SmartContractUID = uid, ContractData = body, MinterAddress = Minter, OwnerAddress = owner ?? _owner, IsLocked = false, Nonce = 0,
             });
+
+        /// <summary>An address here with its key and funds, so a transfer it makes is signed and judged in full.</summary>
+        private static (EllipticCurve.PrivateKey Key, string Pub, string Address) FundedAddressHere()
+        {
+            var key = new EllipticCurve.PrivateKey("secp256k1");
+            var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
+            var address = AccountData.GetHumanAddress(pub);
+            AccountData.GetAccounts().InsertSafe(new Account { Address = address, PublicKey = pub, PrivateKey = "0" + key.secret.ToString("x"), Balance = 100M });
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = address, Balance = 100M, Nonce = 0 });
+            return (key, pub, address);
+        }
+
+        private static string AnotherAddress()
+        {
+            var key = new EllipticCurve.PrivateKey("secp256k1");
+            return AccountData.GetHumanAddress("04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant());
+        }
 
         private void LocalOwner() =>
             AccountData.GetAccounts().InsertSafe(new Account { Address = _owner, PublicKey = "04", PrivateKey = "0" });
@@ -1249,7 +1268,8 @@ namespace VerifiedXCore.Tests
                 Assert.All(legacy, u => Assert.True(ReceivedBytes(copies[u]) != null || KeepsNoTexts(copies[u]), u));
                 Assert.Null(ReceivedBytes(copies[asked]));
                 Assert.False(KeepsNoTexts(copies[asked]));
-                Assert.Contains("evolving", JsonConvert.SerializeObject(copies[asked].Features).ToLowerInvariant() + "evolving");
+                Assert.Contains(copies[asked].Features!, f => f.FeatureName == FeatureName.Evolving);
+                Assert.True(Stored(copies[asked]) > 60_000, $"{Stored(copies[asked])}"); // it took the chain's larger states
             }
             finally { SetReceivedBudget(prior); }
         }
@@ -1304,6 +1324,84 @@ namespace VerifiedXCore.Tests
                 Assert.Null(LedgerIntegrityRules.VaultCodeUnchanged(tx));
             }
             finally { Globals.VBTCDefaultAssetOnly = priorDefault; }
+        }
+
+        /// <summary>
+        /// With funds, the owner's transfer of a vault whose copy is cut is signed, judged in full (VerifyTX) and taken: pending,
+        /// carrying the vault's stored code exactly.
+        /// </summary>
+        [Fact]
+        public async Task TheFundedTransferOfAVaultWhoseCopyIsCut_IsTaken_CarryingItsStoredCode()
+        {
+            var priorDefault = Globals.VBTCDefaultAssetOnly;
+            Globals.VBTCDefaultAssetOnly = true;
+            try
+            {
+                Globals.PathAuditRulesHeight = 0;
+                var owner = FundedAddressHere();
+                var uid = NewUid();
+                var source = Source(VbtcTestContracts.VaultContractData(uid, Minter, "tb1qfixture"));
+                var vault = Pack(source.Replace("let Name = \"vBTC\"", Computed("Name", 9)));
+                State(uid, vault, owner.Address);
+                await AccountData.RestoreSmartContractsForAddress(owner.Address);
+                Assert.Equal(1_024, Assert.Single(Copies()).Name.Length);
+
+                Assert.Contains("\"Success\":true", await VerifiedXCore.Bitcoin.Services.VBTCService.TransferOwnership(uid, AnotherAddress()));
+                Assert.True(await Eventually(() => TransactionData.GetAll().FindAll().Any(t => t.FromAddress == owner.Address)), "no transfer was built");
+
+                var tx = TransactionData.GetAll().FindAll().Single(t => t.FromAddress == owner.Address);
+                Assert.Equal(TransactionStatus.Pending, tx.TransactionStatus);
+                Assert.Equal(vault, (string)JArray.Parse(tx.Data!)[0]["Data"]!);
+            }
+            finally { Globals.VBTCDefaultAssetOnly = priorDefault; }
+        }
+
+        /// <summary>With funds, the ordinary transfer of a collection whose copy keeps no texts is taken, carrying the chain's code.</summary>
+        [Fact]
+        public async Task TheFundedTransferOfACollectionWithoutTexts_IsTaken_CarryingTheChainsCode()
+        {
+            var prior = (long)typeof(SmartContractMain.SmartContractData).GetProperty("ReceivedCopiesBudgetBytes")!.GetValue(null)!;
+            SetReceivedBudget(100_000);
+            try
+            {
+                var owner = FundedAddressHere();
+                var uid = NewUid();
+                var body = Collection(uid, 5_000);
+                State(uid, body, owner.Address);
+                await Receive(Transfer(owner.Address, uid, body)); // past the budget: kept without texts
+                var stub = Assert.Single(Copies());
+                Assert.True(KeepsNoTexts(stub));
+                Assert.Equal(26, (await NFTAssetFileUtility.GetAssetListFromSmartContract(stub)).Count);
+
+                await SmartContractService.TransferSmartContract(stub, AnotherAddress(), null);
+
+                var tx = Assert.Single(TransactionData.GetAll().FindAll().ToList(), t => t.FromAddress == owner.Address);
+                Assert.Equal(TransactionStatus.Pending, tx.TransactionStatus);
+                Assert.Equal(body, (string)JArray.Parse(tx.Data!)[0]["Data"]!);
+            }
+            finally { SetReceivedBudget(prior); }
+        }
+
+        /// <summary>A restore and the wallet's work saving the same missing copy at once insert it once and count it once.</summary>
+        [Fact]
+        public async Task TwoSavesOfTheSameMissingCopyAtOnce_InsertItOnce_AndCountItOnce()
+        {
+            for (var round = 0; round < 10; round++)
+            {
+                var uid = NewUid();
+                var body = Collection(uid, 2_000);
+                State(uid, body);
+                var reads = Enumerable.Range(0, 4).Select(_ => SmartContractMain.GenerateSmartContractInMemory(body)).ToList();
+                typeof(SmartContractMain.SmartContractData).GetMethod("ReceivedTotal", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, null); // the total is kept from here
+                await Task.WhenAll(reads.Select(read => Task.Run(() => SmartContractMain.SmartContractData.SaveReadCopy(read, uid, body))));
+
+                var copies = Copies().Where(c => c.SmartContractUID == uid).ToList();
+                Assert.Single(copies);
+                var total = (long)typeof(SmartContractMain.SmartContractData).GetMethod("ReceivedTotal", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, null)!;
+                typeof(SmartContractMain.SmartContractData).GetMethod("ForgetReceivedTotal", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, null);
+                var fromTheStore = (long)typeof(SmartContractMain.SmartContractData).GetMethod("ReceivedTotal", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, null)!;
+                Assert.Equal(fromTheStore, total);
+            }
         }
 
         /// <summary>An explicit restore makes a vault's missing record although the wallet holds a copy without the vault's feature.</summary>
@@ -1517,7 +1615,9 @@ namespace VerifiedXCore.Tests
                 State(uid, Plain(uid, "text of " + uid));
                 Assert.True((bool)JObject.Parse(await controller.AddNFTDataFromNetwork(uid))["Success"]!);
             }
-            Assert.True(await Eventually(() => File.Exists(SourceFile(a)) && File.Exists(SourceFile(b))));
+            bool Written(string uid) => File.Exists(SourceFile(uid)) && new FileInfo(SourceFile(uid)).Length > 0; // written behind the save
+            Assert.True(await Eventually(() => Written(a) && Written(b)));
+            await Task.Delay(100);
             Assert.NotEqual(SourceFile(a), SourceFile(b));
 
             var state = SmartContractStateTrei.GetSmartContractState(a)!;

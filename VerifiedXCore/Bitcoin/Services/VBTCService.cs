@@ -401,7 +401,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 && string.Equals(record.FrostGroupPublicKey, tknz.FrostGroupPublicKey, StringComparison.Ordinal)
                 && string.Equals(record.DKGProof, tknz.DKGProof, StringComparison.Ordinal)
                 && record.IsS3C == tknz.IsS3C
-                && string.Equals(record.LinkedContractUID ?? "", tknz.LinkedContractUID ?? "", StringComparison.Ordinal);
+                && string.Equals(record.LinkedContractUID ?? "", VBTCContractV2.RecordedLinkedId(tknz.LinkedContractUID) ?? "", StringComparison.Ordinal);
         }
 
         private static bool RecordMayBeRemoved(VBTCContractV2? record, string contractData)
