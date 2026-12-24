@@ -183,7 +183,9 @@ namespace VerifiedXCore.Tests
                     BtcWithdrawals.PinCoinReadBudgetForTests = budget;
                 });
                 Assert.True(shape.ShortSats > 0, "the vault is not short");
-                var held = shape.Requests.Count(r => Row(r, shape.Vault).WaitingReason == BtcWithdrawals.PinBudgetWaitingReason);
+                // Held: still waiting with the budget's reason (a row settled later keeps the reason it last waited for).
+                bool IsHeld(VaultWithdrawalRow r) => r.State == VaultWithdrawalState.Waiting && r.WaitingReason == BtcWithdrawals.PinBudgetWaitingReason;
+                var held = shape.Requests.Count(r => IsHeld(Row(r, shape.Vault)));
                 if (fromTheHeight)
                 {
                     // Each request counts its kept payments for the budget: a block matches about budget / payments of them, the rest wait.
@@ -191,7 +193,7 @@ namespace VerifiedXCore.Tests
                     Assert.All(shape.LookedPerBlock, looked => Assert.True(looked <= mostPerBlock, $"{looked} payments looked at in a block, at most {mostPerBlock}"));
                     Assert.True(held > 0, "no request was held back");
                     // A request held back before it was matched can be cancelled: its cancel is taken, and closes it at its vault's turn.
-                    var heldOne = shape.Requests.First(r => Row(r, shape.Vault).WaitingReason == BtcWithdrawals.PinBudgetWaitingReason);
+                    var heldOne = shape.Requests.First(r => IsHeld(Row(r, shape.Vault)));
                     var cancel = Cancel(Signers[0], shape.Vault, heldOne.Hash);
                     var (ok, why) = await Verify(cancel, Tip + 1);
                     Assert.True(ok, why);

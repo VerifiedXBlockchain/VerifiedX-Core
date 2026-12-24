@@ -492,7 +492,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>At a block's start: the block's budget, from Globals.VaultPinBudgetHeight; none below it.</summary>
         private static void OpenPinBudget(long vfxHeight, LiteDatabase? db) =>
-            _pinBudget = vfxHeight >= Globals.VaultPinBudgetHeight ? new PinBudget { Db = db, Height = vfxHeight, Used = PinBudgetStartsUsedForTests ?? 0 } : null;
+            _pinBudget = vfxHeight >= Globals.VaultPinBudgetHeight ? new PinBudget { Db = db, Height = vfxHeight, Used = PinBudgetStartsUsedForTests ?? 0, Closes = ClosesStartUsedForTests ?? 0 } : null;
+
+        /// <summary>Tests only: what the closes' allowance has counted when a block opens (closes before the try a test looks at).</summary>
+        internal static int? ClosesStartUsedForTests;
 
         /// <summary>Tests only: what a block's budget has counted when it opens (work done before the try a test looks at).</summary>
         internal static int? PinBudgetStartsUsedForTests;
