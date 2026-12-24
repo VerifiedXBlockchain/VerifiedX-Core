@@ -226,9 +226,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private Dictionary<string, FixedByAmount>? _fixedByAmount;
             public HashSet<string> OwnScripts { get; }
 
-            public ReportOpenRows(string vault, LiteDatabase? db)
+            /// <summary>The height of the report being applied: what a fixed row's floor is worked out at (<see cref="FixedByAmount"/>).</summary>
+            private readonly long _vfxHeight;
+
+            public ReportOpenRows(string vault, LiteDatabase? db, long vfxHeight)
             {
-                (_vault, _db) = (vault, db ?? BtcAttestStore.Db);
+                (_vault, _db, _vfxHeight) = (vault, db ?? BtcAttestStore.Db, vfxHeight);
                 OwnScripts = BtcAttestStore.ScriptRowsForVault(vault, db).Select(k => k.ScriptHex).ToHashSet(StringComparer.OrdinalIgnoreCase);
             }
 
@@ -309,7 +312,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (!map.TryGetValue(row.DestinationScriptHex, out var at)) map[row.DestinationScriptHex] = at = new HashSet<string>(StringComparer.Ordinal);
                 at.Add(row.Ref);
                 if (row.State != VaultWithdrawalState.Pinned) return;
-                if (!_fixedByAmount!.TryGetValue(row.DestinationScriptHex, out var byAmount)) _fixedByAmount[row.DestinationScriptHex] = byAmount = new FixedByAmount();
+                if (!_fixedByAmount!.TryGetValue(row.DestinationScriptHex, out var byAmount)) _fixedByAmount[row.DestinationScriptHex] = byAmount = new FixedByAmount(_vfxHeight);
                 byAmount.Add(row);
             }
 
@@ -355,10 +358,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     if (!_fixedByDestination!.TryGetValue(destination, out var fixedAt)) continue;
                     if (fixedAmong == null && figures != null && _fixedByAmount!.TryGetValue(destination, out var byAmount))
                     {
-                        // Of each set of fixed rows that accept the same amounts, the oldest: the first of them matched; if it is not paid
-                        // by the transaction, none of the others is, and if it is, it settles first.
-                        foreach (var (amount, _) in figures.AmountsTo(destination).Distinct())
-                            foreach (var reference in byAmount.OldestAccepting(amount)) paid.Add(reference);
+                        // Of the fixed rows here, the oldest that an output of the transaction pays (FixedByAmount): matched in age order,
+                        // it is the first fixed row the transaction pays, and no younger fixed row is paid before it.
+                        string? oldest = null;
+                        long oldestHeight = 0;
+                        foreach (var (amount, index) in figures.AmountsTo(destination))
+                            if (byAmount.OldestAccepting(amount, outputs[index].Sats) is { } reference && _open![reference].Row is var candidate
+                                && (oldest == null || candidate.RequestVfxHeight < oldestHeight || candidate.RequestVfxHeight == oldestHeight && string.CompareOrdinal(reference, oldest) < 0))
+                                (oldest, oldestHeight) = (reference, candidate.RequestVfxHeight);
+                        if (oldest != null) paid.Add(oldest);
                         continue;
                     }
                     RowsWalkedForTests += fixedAmong?.Count ?? fixedAt.Count;
@@ -377,90 +385,146 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
-        /// The fixed rows at one destination, by the amounts each accepts as its payment. A fixed row keeps the share it was fixed with,
-        /// so what pays it does not move: an output of a transaction is its payment only when that output with the transaction's fee
-        /// lies between what the row is paid less dust and what it is owed (<see cref="PaidOutput"/>), and the rest of the answer
-        /// rests on the same few figures of the row. Rows alike in all of them are kept together, the oldest first, and the sets are
-        /// found by the amount: a transaction is matched to the oldest row of each set that accepts an amount it pays there, never
-        /// to every fixed row at its address (each payment of a report was tried on all of them).
+        /// The fixed rows at one destination, by what each accepts as its payment. A fixed row keeps the share it was fixed with, so what
+        /// pays it does not move: an output of a transaction pays it only when the output with the transaction's fee lies between what
+        /// the row is paid less dust and what it is owed, and the output itself is at least the row's floor (its own transactions'
+        /// payout, an exit part's least share: <see cref="PaidOutput"/>, <see cref="PayoutFloor"/>). A sweep is paid by none. For one
+        /// output, the oldest row that accepts it is found in a tree over those three figures (a k-d tree, each span keeping their
+        /// bounds and its oldest live row), not by trying every fixed row at the address: a report's payments were each tried on all
+        /// of them, and rows alike only in part (amounts a sat apart, other fee rates) all overlapped.
         /// </summary>
         internal sealed class FixedByAmount
         {
-            private sealed class Alike
+            private sealed class Point
             {
-                public long Lowest, Highest;
-                /// <summary>Oldest first, as matching takes them: by height, then by reference (ordinal).</summary>
-                public readonly SortedSet<(long Height, string Ref)> Rows = new(Comparer<(long Height, string Ref)>.Create((a, b) =>
-                    a.Height != b.Height ? a.Height.CompareTo(b.Height) : string.CompareOrdinal(a.Ref, b.Ref)));
+                public string Ref = "";
+                public long Height;
+                public long Lowest, Highest, Floor; // (output + fee) from Lowest to Highest, and the output at least Floor
+                public bool Live = true;
+                public int At = -1; // its place in the tree, -1 while it waits for the next build
+                public int Rank; // its age among the points of the last build
             }
 
-            private readonly Dictionary<(bool, bool, long, long, long, long), Alike> _byFigures = new();
-            private readonly Dictionary<string, (Alike Set, long Height)> _ofRow = new(StringComparer.Ordinal);
-            /// <summary>The sets by <see cref="Alike.Lowest"/>, with the greatest <see cref="Alike.Highest"/> of each span (a tree), and the sets made since it was built.</summary>
-            private Alike[] _sorted = Array.Empty<Alike>();
-            private long[] _highest = Array.Empty<long>();
-            private readonly List<Alike> _since = new();
+            private readonly long _vfxHeight;
+            private readonly Dictionary<string, Point> _byRef = new(StringComparer.Ordinal);
+            private readonly List<Point> _since = new(); // added since the tree was built: looked at one by one
+            private Point[] _tree = Array.Empty<Point>();
+            private long[] _minLowest = Array.Empty<long>(), _maxLowest = Array.Empty<long>(), _minHighest = Array.Empty<long>(),
+                _maxHighest = Array.Empty<long>(), _minFloor = Array.Empty<long>(), _maxFloor = Array.Empty<long>();
+            private int[] _oldest = Array.Empty<int>(); // of each span, the place of its oldest live point, -1 for none
+
+            public FixedByAmount(long vfxHeight) => _vfxHeight = vfxHeight;
 
             public void Add(VaultWithdrawalRow row)
             {
-                var own = row.Pins.Where(p => !p.IsRelease && p.DestinationSats > 0).Select(p => p.DestinationSats).DefaultIfEmpty(0).Min();
-                var key = (row.IsSweep, row.IsBridgeExit, row.MinPayoutShareSats, PayableSats(row), OwedSats(row), own);
-                if (!_byFigures.TryGetValue(key, out var set))
+                if (row.IsSweep) return; // never paid by a transaction the chain did not fix
+                Remove(row.Ref);
+                var point = new Point
                 {
-                    _byFigures[key] = set = new Alike { Lowest = PayableSats(row) - BtcCanonicalWithdrawal.DustSats, Highest = OwedSats(row) };
-                    _since.Add(set);
-                }
-                set.Rows.Add((row.RequestVfxHeight, row.Ref));
-                _ofRow[row.Ref] = (set, row.RequestVfxHeight);
+                    Ref = row.Ref, Height = row.RequestVfxHeight,
+                    Lowest = PayableSats(row) - BtcCanonicalWithdrawal.DustSats, Highest = OwedSats(row), Floor = PayoutFloor(row, _vfxHeight),
+                };
+                _byRef[row.Ref] = point;
+                _since.Add(point);
+                if (_since.Count * _since.Count > _tree.Length + 64) Build(); // the points looked at one by one stay few
             }
 
             public void Remove(string reference)
             {
-                if (_ofRow.Remove(reference, out var of)) of.Set.Rows.Remove((of.Height, reference));
+                if (!_byRef.Remove(reference, out var point)) return;
+                point.Live = false;
+                if (point.At < 0) { _since.Remove(point); return; }
+                Update(0, _tree.Length, point.At);
             }
+
+            private static bool Older(Point a, Point b) =>
+                a.Height != b.Height ? a.Height < b.Height : string.CompareOrdinal(a.Ref, b.Ref) < 0;
 
             private void Build()
             {
-                _sorted = _byFigures.Values.OrderBy(a => a.Lowest).ToArray();
+                var points = _byRef.Values.ToList();
+                points.Sort((a, b) => a.Height != b.Height ? a.Height.CompareTo(b.Height) : string.CompareOrdinal(a.Ref, b.Ref));
+                for (var i = 0; i < points.Count; i++) points[i].Rank = i;
+                _tree = points.ToArray();
+                var n = _tree.Length;
+                (_minLowest, _maxLowest, _minHighest, _maxHighest, _minFloor, _maxFloor) = (new long[n], new long[n], new long[n], new long[n], new long[n], new long[n]);
+                _oldest = new int[n];
                 _since.Clear();
-                var size = 1;
-                while (size < _sorted.Length) size *= 2;
-                _highest = new long[2 * size];
-                Array.Fill(_highest, long.MinValue);
-                for (var i = 0; i < _sorted.Length; i++) _highest[size + i] = _sorted[i].Highest;
-                for (var i = size - 1; i >= 1; i--) _highest[i] = Math.Max(_highest[2 * i], _highest[2 * i + 1]);
+                Split(0, n, 0);
             }
 
-            /// <summary>The oldest row of each set that accepts <paramref name="amount"/> (an output with the transaction's fee).</summary>
-            public IEnumerable<string> OldestAccepting(long amount)
+            private static long Key(Point p, int axis) => axis == 0 ? p.Lowest : axis == 1 ? p.Highest : p.Floor;
+
+            private void Split(int from, int to, int depth)
             {
-                // Sets made since the last query are put in their place first (a new set comes with a settlement or a fix, each counted).
-                if (_since.Count > 0) Build();
-                var found = new List<string>();
-                // The sets of lowest at most the amount are a prefix; of them those whose highest reaches it, through the tree.
-                int from = 0, to = _sorted.Length;
-                while (from < to)
+                if (from >= to) return;
+                var axis = depth % 3;
+                Array.Sort(_tree, from, to - from, Comparer<Point>.Create((a, b) => Key(a, axis) != Key(b, axis) ? Key(a, axis).CompareTo(Key(b, axis)) : a.Rank.CompareTo(b.Rank)));
+                var middle = (from + to) / 2;
+                Split(from, middle, depth + 1);
+                Split(middle + 1, to, depth + 1);
+                _tree[middle].At = middle;
+                Gather(from, to, middle);
+            }
+
+            /// <summary>Works a span's bounds and oldest live point out again from its point and its two halves.</summary>
+            private void Gather(int from, int to, int middle)
+            {
+                var p = _tree[middle];
+                (_minLowest[middle], _maxLowest[middle], _minHighest[middle], _maxHighest[middle], _minFloor[middle], _maxFloor[middle]) =
+                    (p.Lowest, p.Lowest, p.Highest, p.Highest, p.Floor, p.Floor);
+                var oldest = p.Live ? middle : -1;
+                foreach (var (lo, hi) in new[] { (from, middle), (middle + 1, to) })
                 {
-                    var middle = (from + to) / 2;
-                    if (_sorted[middle].Lowest <= amount) from = middle + 1; else to = middle;
+                    if (lo >= hi) continue;
+                    var c = (lo + hi) / 2;
+                    _minLowest[middle] = Math.Min(_minLowest[middle], _minLowest[c]); _maxLowest[middle] = Math.Max(_maxLowest[middle], _maxLowest[c]);
+                    _minHighest[middle] = Math.Min(_minHighest[middle], _minHighest[c]); _maxHighest[middle] = Math.Max(_maxHighest[middle], _maxHighest[c]);
+                    _minFloor[middle] = Math.Min(_minFloor[middle], _minFloor[c]); _maxFloor[middle] = Math.Max(_maxFloor[middle], _maxFloor[c]);
+                    if (_oldest[c] >= 0 && (oldest < 0 || _tree[_oldest[c]].Rank < _tree[oldest].Rank)) oldest = _oldest[c];
                 }
-                if (from > 0) Visit(1, 0, _highest.Length / 2, from, amount, found);
-                return found;
+                _oldest[middle] = oldest;
             }
 
-            private void Visit(int node, int start, int end, int prefix, long amount, List<string> found)
+            private void Update(int from, int to, int at)
             {
-                if (start >= prefix || _highest[node] < amount) return;
+                if (from >= to) return;
+                var middle = (from + to) / 2;
+                if (at < middle) Update(from, middle, at);
+                else if (at > middle) Update(middle + 1, to, at);
+                Gather(from, to, middle);
+            }
+
+            /// <summary>The oldest live row that accepts an output of <paramref name="output"/> sats paid with a fee that makes it <paramref name="amount"/>; null for none.</summary>
+            public string? OldestAccepting(long amount, long output)
+            {
+                Point? best = null;
+                foreach (var p in _since)
+                {
+                    RowsWalkedForTests++;
+                    if (p.Live && p.Lowest <= amount && amount <= p.Highest && p.Floor <= output && (best == null || Older(p, best))) best = p;
+                }
+                var found = -1;
+                Find(0, _tree.Length, amount, output, ref found);
+                if (found >= 0 && (best == null || Older(_tree[found], best))) best = _tree[found];
+                return best?.Ref;
+            }
+
+            private void Find(int from, int to, long amount, long output, ref int found)
+            {
+                if (from >= to) return;
+                var m = (from + to) / 2;
                 RowsWalkedForTests++;
-                if (end - start == 1)
-                {
-                    var set = _sorted[start];
-                    if (set.Rows.Count > 0) found.Add(set.Rows.Min.Ref);
-                    return;
-                }
-                var middle = (start + end) / 2;
-                Visit(2 * node, start, middle, prefix, amount, found);
-                Visit(2 * node + 1, middle, end, prefix, amount, found);
+                if (_oldest[m] < 0 || found >= 0 && _tree[_oldest[m]].Rank >= _tree[found].Rank) return; // nothing older left in it
+                if (_minLowest[m] > amount || _maxHighest[m] < amount || _minFloor[m] > output) return; // nothing in it accepts
+                if (_maxLowest[m] <= amount && _minHighest[m] >= amount && _maxFloor[m] <= output) { found = _oldest[m]; return; } // all of it accepts
+                var p = _tree[m];
+                if (p.Live && p.Lowest <= amount && amount <= p.Highest && p.Floor <= output && (found < 0 || p.Rank < _tree[found].Rank)) found = m;
+                // The half with the older oldest first: the other is often passed over then.
+                int lc = m > from ? (from + m) / 2 : -1, rc = m + 1 < to ? (m + 1 + to) / 2 : -1;
+                var leftFirst = rc < 0 || _oldest[rc] < 0 || lc >= 0 && _oldest[lc] >= 0 && _tree[_oldest[lc]].Rank <= _tree[_oldest[rc]].Rank;
+                if (leftFirst) { Find(from, m, amount, output, ref found); Find(m + 1, to, amount, output, ref found); }
+                else { Find(m + 1, to, amount, output, ref found); Find(from, m, amount, output, ref found); }
             }
         }
 
@@ -557,6 +621,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return RefsOn(coin).Contains(settled, StringComparer.Ordinal) ? settled : null;
         }
 
+        /// <summary>Tests only: each report's first fixed row paid is found both by amount and one by one, and a difference noted.</summary>
+        internal static bool CheckFixedByAmountForTests;
+        internal static readonly List<string> FixedByAmountMismatchesForTests = new();
+        [ThreadStatic] internal static long FixedByAmountChecksForTests;
+
         /// <summary>Tests only: every coin is looked at as before (<see cref="SettledAloneEarlier"/> never answers).</summary>
         internal static bool SettledAloneOffForTests;
 
@@ -598,6 +667,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return ofVault.Of(db) ? ofVault.OwnScripts : null;
         }
 
+        /// <summary>The height of the report being applied (<see cref="OnCoinsChanged"/>).</summary>
+        [ThreadStatic] private static long _reportHeight;
+
         /// <summary>The open rows of each vault the report being applied has read (<see cref="OnCoinsChanged"/>); null otherwise.</summary>
         [ThreadStatic] private static Dictionary<string, ReportOpenRows>? _reportOpenRows;
 
@@ -632,7 +704,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static ReportOpenRows ReportOpenRowsOf(string vault, LiteDatabase? db)
         {
             if (_reportOpenRows!.TryGetValue(vault, out var ofVault)) return ofVault;
-            _reportOpenRows[vault] = ofVault = new ReportOpenRows(vault, db);
+            _reportOpenRows[vault] = ofVault = new ReportOpenRows(vault, db, _reportHeight);
             if (_reportOpenRowsByVault != null && (db ?? BtcAttestStore.Db) is { } store)
             {
                 var key = VaultKeyOf(store, vault);
@@ -714,7 +786,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         && earlier.Generation == rowsOfVault.Generation)
                         sameRows = earlier;
                     List<VaultWithdrawalRow> could;
-                    if (sameRows == null) open = fixedOnly ? rowsOfVault.FixedItCouldPay(spend.Outputs, null, figures) : rowsOfVault.ThoseItCouldPay(spend.Outputs, null, figures);
+                    if (sameRows == null)
+                    {
+                        open = fixedOnly ? rowsOfVault.FixedItCouldPay(spend.Outputs, null, figures) : rowsOfVault.ThoseItCouldPay(spend.Outputs, null, figures);
+                        if (CheckFixedByAmountForTests && figures != null)
+                        {
+                            // The first fixed row paid, found by amount and by trying every fixed row at the address: the same, or noted.
+                            string? FirstPaid(IEnumerable<VaultWithdrawalRow> rows) =>
+                                rows.Where(r => r.State == VaultWithdrawalState.Pinned).FirstOrDefault(r => PaidOutput(r, spend.Outputs, inputSats, vfxHeight, db, ownScripts) != null)?.Ref;
+                            var byAmount = FirstPaid(open);
+                            var walkedBefore = RowsWalkedForTests;
+                            var oneByOne = FirstPaid(rowsOfVault.FixedItCouldPay(spend.Outputs));
+                            RowsWalkedForTests = walkedBefore; // the check's own walk is not the report's
+                            FixedByAmountChecksForTests++;
+                            if (byAmount != oneByOne) FixedByAmountMismatchesForTests.Add($"{spend.Txid}: {byAmount} by amount, {oneByOne} one by one");
+                        }
+                    }
                     else
                     {
                         var savedSince = rowsOfVault.SavedSince(sameRows.Stamp);

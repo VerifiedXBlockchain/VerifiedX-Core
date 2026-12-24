@@ -341,6 +341,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             /// </summary>
             public HashSet<string>? HeldVaults;
             public long HeldVaultsMatch;
+            /// <summary>Of the held vaults, whether each has kept payments to match (<see cref="HeldVaultsSpent"/>), once a block.</summary>
+            public Dictionary<string, bool>? HeldVaultHasPayments;
         }
 
         /// <summary>
@@ -401,10 +403,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static bool MatchSpent(string? scUID, long vfxHeight, LiteDatabase? db) =>
             PinBudgetSpent(vfxHeight, db) || VaultMatchSpent(scUID, vfxHeight, db) || HeldVaultsSpent(scUID, vfxHeight, db);
 
-        /// <summary>Whether this vault has rows held from an earlier block and the matching of such vaults has counted its half (<see cref="NoteHeldVaults"/>).</summary>
-        private static bool HeldVaultsSpent(string? scUID, long vfxHeight, LiteDatabase? db) =>
-            _pinBudget is { HeldVaults: { } held } budget && budget.Height == vfxHeight && ReferenceEquals(budget.Db, db)
-            && !string.IsNullOrEmpty(scUID) && held.Contains(scUID) && budget.HeldVaultsMatch >= HeldVaultsMatchShareNow;
+        /// <summary>
+        /// Whether this vault has rows held from an earlier block and the matching of such vaults has counted its half
+        /// (<see cref="NoteHeldVaults"/>). Not a vault with no kept payments to match: its matching takes nothing from the half.
+        /// </summary>
+        private static bool HeldVaultsSpent(string? scUID, long vfxHeight, LiteDatabase? db)
+        {
+            if (_pinBudget is not { HeldVaults: { } held } budget || budget.Height != vfxHeight || !ReferenceEquals(budget.Db, db)
+                || string.IsNullOrEmpty(scUID) || !held.Contains(scUID) || budget.HeldVaultsMatch < HeldVaultsMatchShareNow) return false;
+            var has = budget.HeldVaultHasPayments ??= new Dictionary<string, bool>(StringComparer.Ordinal);
+            if (!has.TryGetValue(scUID, out var any))
+                has[scUID] = any = BtcAttestStore.HasPaymentsSeenSince(scUID, vfxHeight - BtcAttestRules.RememberedPaymentBlocks, db);
+            return any;
+        }
         private static PinBudget? _pinBudget;
         /// <summary>
         /// From Globals.WithdrawalMatchBudgetHeight: the vaults (and the height their kept payments are read from) whose kept payments the

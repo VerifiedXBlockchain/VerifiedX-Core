@@ -119,7 +119,8 @@ namespace VerifiedXCore.Tests
             await MineAndReport(Pay(null, Enumerable.Range(0, held).Select(_ => (vault.Script, 20_000L)).ToArray()));
             var fixedOnes = Enumerable.Range(0, held).Select(_ => Request(vault.Uid, 15_000, 10)).ToArray();
             await ValidThenApply(Tip + 1, fixedOnes);
-            var requests = Enumerable.Range(0, waiting).Select(i => Request(vault.Uid, i == waiting / 2 ? 12_000 : 10_000, 2)).ToArray();
+            // The 12,000-sat one at a higher fee rate: tried first in the pass after the report, before the vault's share can be spent.
+            var requests = Enumerable.Range(0, waiting).Select(i => i == waiting / 2 ? Request(vault.Uid, 12_000, 3) : Request(vault.Uid, 10_000, 2)).ToArray();
             await ValidThenApply(Next(retry: false), requests);
             if ((Tip + 1) % BtcAttestRules.TakeRetryBlocks == 0) await Apply(Tip + 1);
             var coins = fixedOnes.Select(r => BtcAttestStore.Coin(Row(r, vault.Uid).Pins.Single().Inputs.Single())!).ToList();
@@ -372,9 +373,9 @@ namespace VerifiedXCore.Tests
                 await Start();
                 BudgetFrom(fromTheHeight, reportBudget: budget);
                 var walked = BtcWithdrawals.RowsWalkedForTests;
-                var (_, outcome, _, paid, payingTxid, _) = await PaymentsEachSpendingAHeldCoin(held, waiting);
+                var (_, outcome, kept, paid, payingTxid, claimedBy) = await PaymentsEachSpendingAHeldCoin(held, waiting);
                 walked = BtcWithdrawals.RowsWalkedForTests - walked;
-                Assert.Equal(payingTxid, paid.SettledTxid);
+                Assert.True(payingTxid == paid.SettledTxid, $"{paid.State}|{paid.WaitingReason}|kept {kept}|claimed by {claimedBy}");
                 Assert.Single(outcome.Split('\n').Where(l => l == "Settled|True"));
                 // Below the height every payment walks every open row at the address it pays; once the report's budget is spent only
                 // the fixed ones there (one fixed withdrawal made each payment walk all the waiting ones too).
@@ -464,12 +465,13 @@ namespace VerifiedXCore.Tests
             var vault = await CreateVault(Tip + 1, keyHolders: Signers);
             await OwnerBalanceHeld(vault.Uid, vault.Script);
             await MineAndReport(Pay(null, Enumerable.Range(0, payments).Select(_ => (vault.Script, 2_000_000L)).ToArray()));
-            await MineAndReport(BtcAttestStore.FreeCoinsOf(vault.Uid).Select(c =>
+            // Each in a Bitcoin block of its own: a report part carries so much of them.
+            foreach (var c in BtcAttestStore.FreeCoinsOf(vault.Uid).ToList())
             {
                 var outputs = Enumerable.Range(0, outputsEach).Select(_ => (Elsewhere(), 546L)).ToList();
                 outputs.Add((Elsewhere(), c.ValueSats - 2_000 - outputs.Sum(o => o.Item2))); // nothing stays in the vault
-                return Pay(new[] { OutPointOf(c) }, outputs.ToArray());
-            }).ToArray());
+                await MineAndReport(Pay(new[] { OutPointOf(c) }, outputs.ToArray()));
+            }
             Assert.Equal(payments, BtcAttestStore.PaymentsOf(vault.Uid).Count);
             var second = await CreateVault(Tip + 1, keyHolders: Signers);
             await MineAndReport(Pay(second.Script, 200_000));
@@ -747,15 +749,22 @@ namespace VerifiedXCore.Tests
                 }
                 var honest = await CreateVault(Tip + 1, keyHolders: Signers);
                 await MineAndReport(Pay(honest.Script, 200_000));
+                // A vault with no kept payments whose request, behind theirs in their block, is held back there too.
+                var plain = await CreateVault(Tip + 1, keyHolders: Signers);
+                await MineAndReport(Pay(plain.Script, 200_000));
+                var plainRequest = Request(plain.Uid, 10_000, 1);
                 BudgetFrom(fromTheHeight, blockBudget: budget);
                 // The ten vaults' requests in one block: each vault's read spends its share, and most of their requests are held back.
-                await ValidThenApply(Next(retry: false), heavy.SelectMany(h => h.Requests).ToArray());
+                await ValidThenApply(Next(retry: false), heavy.SelectMany(h => h.Requests).Append(plainRequest).ToArray());
+                if (fromTheHeight) Assert.Equal(BtcWithdrawals.PinBudgetWaitingReason, Row(plainRequest, plain.Uid).WaitingReason);
                 var held = heavy.Sum(h => h.Requests.Count(r => Row(r, h.Uid).WaitingReason == BtcWithdrawals.PinBudgetWaitingReason));
                 if (fromTheHeight) Assert.True(held > vaults * requests / 2, $"{held} of their requests held back");
                 // The next block: their held requests are tried again at its start, and another vault's withdrawal comes in it.
                 var mine = Request(honest.Uid, 10_000, 2);
                 await ValidThenApply(Next(retry: false), mine);
                 Assert.Equal(VaultWithdrawalState.Pinned, Row(mine, honest.Uid).State);
+                // The plain vault's held request is tried too, though the held vaults spent their half: it has nothing to match.
+                Assert.Equal(VaultWithdrawalState.Pinned, Row(plainRequest, plain.Uid).State);
                 if (fromTheHeight) Assert.True(BtcWithdrawals.HeldVaultsMatchUsedForTests >= budget / 2, $"{BtcWithdrawals.HeldVaultsMatchUsedForTests} counted for the held vaults");
             }
             finally { RestoreBudgetHeights(prior); }
@@ -844,6 +853,167 @@ namespace VerifiedXCore.Tests
                 VerifiedXCore.Data.TransactionData.GetPool().DeleteAll();
             }
             finally { RestoreBudgetHeights(prior); }
+        }
+
+        /// <summary>
+        /// Fixed withdrawals of amounts a sat apart and of many fee rates to one address, whose accepted amounts all overlap, then one
+        /// report of many Bitcoin transactions of the vault's key to that address that none accepts (an output under every row's own
+        /// payout, with a fee that brings it into their range) and one that some accept. The rows walked in that report.
+        /// </summary>
+        private async Task<long> PaymentsAgainstOverlappingFixedWithdrawals(int fixedOnes, int payments)
+        {
+            var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+            await OwnerBalanceHeld(vault.Uid, vault.Script);
+            await MineAndReport(Pay(null, Enumerable.Range(0, fixedOnes).Select(_ => (vault.Script, 40_000L)).ToArray()));
+            var fixedTxs = Enumerable.Range(0, fixedOnes).Select(i => Request(vault.Uid, 15_000 + i, 2 + i % 40)).ToArray();
+            await ValidThenApply(Next(retry: false), fixedTxs);
+            Assert.All(fixedTxs, t => Assert.Equal(VaultWithdrawalState.Pinned, Row(t, vault.Uid).State));
+            await MineAndReport(Pay(null, Enumerable.Range(0, payments).Select(_ => (vault.Script, 60_000L)).ToArray()));
+            var free = BtcAttestStore.FreeCoinsOf(vault.Uid).OrderBy(c => c.Outpoint, StringComparer.Ordinal).ToList();
+            var txs = free.Select((c, i) => i < free.Count - 1
+                ? Spending(c, (Destination, 1_000L), (vault.Script, c.ValueSats - 15_100)) // fee 14,100: in every range, under every payout
+                : PaysTheAddress(c, vault.Script, 15_000 + fixedOnes / 2)).ToArray();
+            var walked = BtcWithdrawals.RowsWalkedForTests;
+            await MineAndReport(txs);
+            return BtcWithdrawals.RowsWalkedForTests - walked;
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task PaymentsOfAReport_FindTheOldestFixedWithdrawalThatAcceptsThem_ThoughTheirRangesOverlap(bool payoutBound)
+        {
+            const int fixedOnes = 300, payments = 30;
+            var priorBound = Globals.TakeoverPayoutBoundHeight;
+            // With the payout bound an output under a row's own payout pays it not; without it, it does, and settles the oldest.
+            Globals.TakeoverPayoutBoundHeight = payoutBound ? 1 : long.MaxValue;
+            await Start();
+            BtcWithdrawals.CheckFixedByAmountForTests = true;
+            BtcWithdrawals.FixedByAmountMismatchesForTests.Clear();
+            var checks = BtcWithdrawals.FixedByAmountChecksForTests;
+            try
+            {
+                var walked = await PaymentsAgainstOverlappingFixedWithdrawals(fixedOnes, payments);
+                BtcWithdrawals.CheckFixedByAmountForTests = false;
+                // The same first fixed row paid as trying every one, in the same report.
+                Assert.Empty(BtcWithdrawals.FixedByAmountMismatchesForTests);
+                Assert.True(BtcWithdrawals.FixedByAmountChecksForTests - checks >= payments, "too few checked");
+                // Each payment walked every fixed row at the address (payments x rows, and as many sets).
+                Assert.True(walked * 10 < (long)payments * fixedOnes, $"{walked} rows walked for {payments} payments and {fixedOnes} fixed rows");
+            }
+            finally { BtcWithdrawals.CheckFixedByAmountForTests = false; Globals.TakeoverPayoutBoundHeight = priorBound; }
+        }
+
+        [Fact]
+        public async Task FromTheHeight_OneVaultsReadLargerThanTheBlocksBudget_CountsOnlyItsShare_AndAnotherVaultsWithdrawalIsFixed()
+        {
+            const int payments = 17, outputsEach = 2_500, requests = 5, budget = 1_000;
+            var prior = BudgetHeights();
+            try
+            {
+                await Start();
+                BudgetFrom(true, blockBudget: budget);
+                // One read of the first vault's kept payments counts 17 + 17 x 2,502 / 40, over the block's whole budget.
+                var (theirs, vault, other, otherVault) = await OneVaultsHeavyKeptPaymentsAndManyRequests(payments, outputsEach, requests);
+                Assert.True(BtcWithdrawals.VaultMatchUsedForTests(vault) > budget, $"{BtcWithdrawals.VaultMatchUsedForTests(vault)} counted for the vault");
+                Assert.Equal(VaultWithdrawalState.Pinned, Row(other, otherVault).State);
+            }
+            finally { RestoreBudgetHeights(prior); }
+        }
+
+        [Fact]
+        public async Task FromTheHeight_ACancelOfARowHeldBackInItsBlock_IsSettledByAPaymentKeptInThatBlock_NotRefunded()
+        {
+            const int payments = 6, outputsEach = 1_500;
+            var prior = BudgetHeights();
+            try
+            {
+                await Start();
+                var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+                await OwnerBalanceHeld(vault.Uid, vault.Script);
+                var bigCoin = BtcAttestStore.CoinsOf(vault.Uid).Single(c => c.ValueSats == 200_000_000);
+                await MineAndReport(Pay(null, Enumerable.Range(0, payments).Select(_ => (vault.Script, 2_000_000L)).ToArray()));
+                await MineAndReport(BtcAttestStore.FreeCoinsOf(vault.Uid).Select(c =>
+                {
+                    var outputs = Enumerable.Range(0, outputsEach).Select(_ => (Elsewhere(), 546L)).ToList();
+                    outputs.Add((Elsewhere(), c.ValueSats - 2_000 - outputs.Sum(o => o.Item2)));
+                    return Pay(new[] { OutPointOf(c) }, outputs.ToArray());
+                }).ToArray());
+                await ValidThenApply(Tip + 1, TransferTo(vault.Uid, 0.01M, Signers[0]));
+                BudgetFrom(true, blockBudget: 2_000);
+                BtcWithdrawals.ReportBudgetForTests = 0; // the report keeps the payment unmatched; the pass after it holds the row
+                var first = Request(vault.Uid, 10_000, 40);
+                var mine = RequestBy(Signers[0], vault.Uid, 10_000, 2);
+                await ValidThenApply(Next(retry: false), first, mine);
+                var height = Next(retry: true);
+                while (Tip + 1 < height) await Apply(Tip + 1);
+                var cancel = Cancel(Signers[0], vault.Uid, mine.Hash);
+                Assert.True((await Verify(cancel, height)).Ok);
+                // In that 30th block: its start holds mine back (the first spends the vault's share), then a report keeps a payment of the
+                // vault's key that pays mine, and then mine's cancel.
+                var pay = Spending(bigCoin, (Destination, 10_000L - 500), (vault.Script, bigCoin.ValueSats - 10_000));
+                var at = _btc.Mine(pay);
+                _btc.MineEmpty(BtcAttestRules.Depth);
+                var headers = _btc.HeaderHexes(BtcAttestStore.GetMeta()!.TipHeight + 1, at + BtcAttestRules.Depth);
+                var report = Signed(BtcBlockScanner.BuildForward(_btc.Block(at), at, headers, BtcAttestRules.EpochOf(height)).Single());
+                Assert.True((await Verify(report, height)).Ok);
+                await Apply(height, report, cancel);
+                var row = Row(mine, vault.Uid);
+                Assert.Equal(VaultWithdrawalState.Settled, row.State);
+                Assert.Equal(pay.GetHash().ToString(), row.SettledTxid);
+            }
+            finally { RestoreBudgetHeights(prior); }
+        }
+
+        [Fact]
+        public async Task KeptPaymentsKeptInMemory_AreReadAgainAfterARollbackAWipeOrARestore()
+        {
+            await Start();
+            var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+            await OwnerBalanceHeld(vault.Uid, vault.Script);
+            await MineAndReport(Pay(vault.Script, 200_000));
+            await MineAndReport(BtcAttestStore.FreeCoinsOf(vault.Uid).Select(c => PaysTheAddress(c, vault.Script, 10_000)).ToArray());
+            var from = Tip + 1 - BtcAttestRules.RememberedPaymentBlocks;
+            Assert.Single(KeptPaymentsCache.SeenSince(vault.Uid, from, null)); // read, and kept
+            var reads = KeptPaymentsCache.StoreReadsForTests;
+            Assert.Single(KeptPaymentsCache.SeenSince(vault.Uid, from, null));
+            Assert.Equal(reads, KeptPaymentsCache.StoreReadsForTests); // from memory
+            // A rollback or a restore puts other rows in place under it, and says so (DbContext.Rollback, the snapshot restore).
+            BtcAttestStore.Db.GetCollection<VaultPaymentRow>(BtcAttestStore.Payments).DeleteAll();
+            BtcAttestStore.NoteScriptsWritten();
+            Assert.Empty(KeptPaymentsCache.SeenSince(vault.Uid, from, null));
+            // And a wipe.
+            await MineAndReport(Pay(vault.Script, 200_000));
+            await MineAndReport(BtcAttestStore.FreeCoinsOf(vault.Uid).Select(c => PaysTheAddress(c, vault.Script, 10_000)).ToArray());
+            Assert.NotEmpty(KeptPaymentsCache.SeenSince(vault.Uid, from, null));
+            BtcAttestStore.WipeAll();
+            Assert.Empty(KeptPaymentsCache.SeenSince(vault.Uid, from, null));
+        }
+
+        [Fact]
+        public async Task APaymentKeptForManyVaults_HasItsOutputsKeptOnceInMemory()
+        {
+            const int vaults = 10;
+            await Start();
+            KeptPaymentsCache.ClearForTests();
+            var made = new List<(string Uid, Script Script)>();
+            for (var v = 0; v < vaults; v++)
+            {
+                var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+                await OwnerBalanceHeld(vault.Uid, vault.Script);
+                await MineAndReport(Pay(vault.Script, 100_000));
+                made.Add((vault.Uid, vault.Script));
+            }
+            // One Bitcoin transaction that spends a free coin of each vault: kept for every one of them.
+            var coins = made.Select(m => BtcAttestStore.FreeCoinsOf(m.Uid).Single()).ToList();
+            var outputs = Enumerable.Range(0, 500).Select(_ => (Elsewhere(), 1_000L)).ToList();
+            outputs.Add((Elsewhere(), coins.Sum(c => c.ValueSats) - 5_000 - outputs.Sum(o => o.Item2)));
+            await MineAndReport(Pay(coins.Select(OutPointOf), outputs.ToArray()));
+            var from = Tip + 1 - BtcAttestRules.RememberedPaymentBlocks;
+            foreach (var m in made) Assert.Single(KeptPaymentsCache.SeenSince(m.Uid, from, null));
+            Assert.Equal(1, KeptPaymentsCache.SizeForTests.Transactions);
+            var views = made.Select(m => KeptPaymentsCache.SeenSince(m.Uid, from, null).Single()).ToList();
+            Assert.All(views, v => Assert.Same(views[0].Outputs, v.Outputs));
         }
     }
 }

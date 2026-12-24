@@ -1289,6 +1289,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 .ToList();
         }
 
+        /// <summary>Whether the vault has a kept payment seen at or above <paramref name="seenFrom"/> (<see cref="PaymentsOfSeenSince"/> would give one), read to the first.</summary>
+        public static bool HasPaymentsSeenSince(string scUID, long seenFrom, LiteDatabase? db = null)
+        {
+            var d = db ?? Db;
+            var col = d.GetCollection<VaultPaymentRow>(Payments);
+            if (string.IsNullOrEmpty(scUID) || scUID.Length > 200 || seenFrom < 0)
+                return col.Find(x => x.SmartContractUID == scUID).Any(x => x.SeenAtVfxHeight >= seenFrom);
+            var collation = d.Collation;
+            static string From(string vault, long height) => height <= 0 ? vault + "|" : vault + "|" + (height - 1).ToString("D19", System.Globalization.CultureInfo.InvariantCulture);
+            static string To(string vault) => vault + "|" + new string('9', 20);
+            return col.Find(LiteDB.Query.Between(PaymentSeenIndexExpression, From(scUID, seenFrom), To(scUID)))
+                .Concat(col.Find(LiteDB.Query.Between(PaymentSeenIndexExpression, From("|long", seenFrom), To("|long"))))
+                .Any(x => x.SeenAtVfxHeight >= seenFrom && !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0);
+        }
+
         /// <summary>The kept payments confirmed above a Bitcoin height and not yet marked dropped (what a rewind to that height drops).</summary>
         public static List<VaultPaymentRow> PaymentsConfirmedAbove(long bitcoinHeight, LiteDatabase? db = null) =>
             (db ?? Db).GetCollection<VaultPaymentRow>(Payments).Find(x => x.BitcoinHeight > bitcoinHeight).Where(x => !x.Dropped).ToList();

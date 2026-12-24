@@ -378,6 +378,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _reportSettledAloneByRef = new Dictionary<string, (string, string)>(StringComparer.Ordinal);
                 _reportBudget = OpenReportBudget(vfxHeight, db); // from Globals.WithdrawalMatchBudgetHeight
                 ReportBudgetUsedForTests = 0;
+                var outerHeight = _reportHeight;
+                _reportHeight = vfxHeight;
                 _reportOpenRows = new Dictionary<string, ReportOpenRows>(StringComparer.Ordinal); // AttributeSpend: each vault's open rows, read once
                 _reportOpenRowsByVault = new Dictionary<string, List<ReportOpenRows>>(StringComparer.Ordinal);
                 _reportMatches = new Dictionary<string, ReportMatch>(StringComparer.Ordinal);
@@ -461,6 +463,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     (_reportOpenRows, _reportOpenRowsByVault, _reportMatches, _reportSpends) = (outerOpenRows, outerByVault, outerMatches, outerSpends);
                     (_reportKept, _reportSettledAlone, _reportSettledAloneByRef, _reportBudget) = (outerKept, outerSettledAlone, outerSettledAloneByRef, outerBudget);
+                    _reportHeight = outerHeight;
                 }
 
                 RetryWaiting(vaults, vfxHeight, db);

@@ -30,16 +30,27 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public long SeenFrom;
             public List<VaultPaymentRow> Views = new();
             public long Bytes;
-            public long LastUse;
+            public LinkedListNode<string> Use = null!;
+        }
+
+        /// <summary>The matching outputs of one Bitcoin transaction, kept once for every vault that keeps it (a payment of many vaults' coins).</summary>
+        private sealed class Shared
+        {
+            public List<BtcTxOutput> Outputs = new();
+            public int Users;
+            public long Bytes;
         }
 
         public const long MaxBytes = 64L << 20;
         private static readonly object Gate = new();
         private static readonly Dictionary<string, Entry> _byVault = new(StringComparer.Ordinal);
+        private static readonly Dictionary<string, Shared> _byTxid = new(StringComparer.Ordinal);
+        /// <summary>The vaults least recently used first.</summary>
+        private static readonly LinkedList<string> _uses = new();
         /// <summary>Moves on with every kept payment written, of any vault: a read with a write in between is not kept.</summary>
         private static long _writes;
-        private static long _bytes, _clock;
-        /// <summary>What an entry takes besides its views: the entry, its key and the dictionary's slot.</summary>
+        private static long _bytes;
+        /// <summary>What an entry takes besides its views: the entry, its key, its place among the uses and the dictionary's slot.</summary>
         private const long EntryBytes = 512;
 
         /// <summary>Tests only: every read goes to the store, as before.</summary>
@@ -47,6 +58,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static long _storeReads;
         /// <summary>Tests only: how many times a vault's kept payments were read from the store through this.</summary>
         internal static long StoreReadsForTests => Interlocked.Read(ref _storeReads);
+        /// <summary>Tests only: what all kept views are counted at, and how many transactions' outputs are kept.</summary>
+        internal static (long Bytes, int Transactions) SizeForTests { get { lock (Gate) return (_bytes, _byTxid.Count); } }
 
         /// <summary>The vault's kept payments seen from <paramref name="seenFrom"/>, as matching views (<see cref="BtcAttestStore.PaymentsOfSeenSince"/>).</summary>
         public static List<VaultPaymentRow> SeenSince(string scUID, long seenFrom, LiteDatabase? db)
@@ -65,17 +78,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     if (ReferenceEquals(kept.Db, store) && kept.AllKeys == BtcAttestStore.AllKeysVersion && kept.SeenFrom <= seenFrom)
                     {
-                        kept.LastUse = ++_clock;
-                        var current = kept.Views.Where(p => p.SeenAtVfxHeight >= seenFrom).ToList();
-                        if (current.Count < kept.Views.Count)
+                        _uses.Remove(kept.Use);
+                        _uses.AddLast(kept.Use);
+                        if (kept.Views.Any(p => p.SeenAtVfxHeight < seenFrom))
                         {
                             // Those seen before the window are never asked for again: let go of them.
+                            foreach (var gone in kept.Views.Where(p => p.SeenAtVfxHeight < seenFrom)) Release(gone);
+                            var current = kept.Views.Where(p => p.SeenAtVfxHeight >= seenFrom).ToList();
                             current.TrimExcess();
                             _bytes -= kept.Bytes;
-                            (kept.Views, kept.SeenFrom, kept.Bytes) = (current, seenFrom, EntryBytes + current.Sum(BytesOf));
+                            (kept.Views, kept.SeenFrom, kept.Bytes) = (current, seenFrom, EntryBytes + current.Sum(RowBytesOf));
                             _bytes += kept.Bytes;
                         }
-                        return current.ToList();
+                        return kept.Views.ToList();
                     }
                     Remove(key);
                 }
@@ -85,18 +100,39 @@ namespace VerifiedXCore.Bitcoin.Attestation
             Interlocked.Increment(ref _storeReads);
             var views = BtcAttestStore.PaymentsOfSeenSince(scUID, seenFrom, db).Select(ViewOf).ToList();
             views.TrimExcess();
-            var bytes = EntryBytes + views.Sum(BytesOf);
             lock (Gate)
             {
                 // Not kept when the store may have moved while it was read, or when it alone would take more than all may.
+                var bytes = EntryBytes + views.Sum(RowBytesOf) + views.Where(v => !_byTxid.ContainsKey(v.Txid)).Sum(v => OutputBytesOf(v.Outputs));
                 if (bytes <= MaxBytes && allKeys == BtcAttestStore.AllKeysVersion && writes == _writes)
                 {
-                    while (_bytes + bytes > MaxBytes && _byVault.Count > 0) Remove(_byVault.MinBy(e => e.Value.LastUse).Key);
-                    _byVault[key] = new Entry { Db = store, AllKeys = allKeys, SeenFrom = seenFrom, Views = views, Bytes = bytes, LastUse = ++_clock };
-                    _bytes += bytes;
+                    while (_bytes + bytes > MaxBytes && _uses.First is { } least) Remove(least.Value);
+                    foreach (var view in views) Share(view);
+                    var rowBytes = EntryBytes + views.Sum(RowBytesOf);
+                    _byVault[key] = new Entry { Db = store, AllKeys = allKeys, SeenFrom = seenFrom, Views = views, Bytes = rowBytes, Use = _uses.AddLast(key) };
+                    _bytes += rowBytes;
                 }
             }
             return views.ToList();
+        }
+
+        /// <summary>The view takes the outputs kept for its transaction, or its own become them (counted once).</summary>
+        private static void Share(VaultPaymentRow view)
+        {
+            if (!_byTxid.TryGetValue(view.Txid, out var shared))
+            {
+                _byTxid[view.Txid] = shared = new Shared { Outputs = view.Outputs, Bytes = OutputBytesOf(view.Outputs) };
+                _bytes += shared.Bytes;
+            }
+            view.Outputs = shared.Outputs;
+            shared.Users++;
+        }
+
+        private static void Release(VaultPaymentRow view)
+        {
+            if (!_byTxid.TryGetValue(view.Txid, out var shared) || --shared.Users > 0) return;
+            _byTxid.Remove(view.Txid);
+            _bytes -= shared.Bytes;
         }
 
         /// <summary>A kept payment of the vault was written (<see cref="BtcAttestStore.SavePayment"/>): its views are read again.</summary>
@@ -115,12 +151,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Tests only: nothing is kept.</summary>
         internal static void ClearForTests()
         {
-            lock (Gate) { _byVault.Clear(); _bytes = 0; }
+            lock (Gate) { _byVault.Clear(); _byTxid.Clear(); _uses.Clear(); _bytes = 0; }
         }
 
         private static void Remove(string key)
         {
-            if (_byVault.Remove(key, out var gone)) _bytes -= gone.Bytes;
+            if (!_byVault.Remove(key, out var gone)) return;
+            _uses.Remove(gone.Use);
+            _bytes -= gone.Bytes;
+            foreach (var view in gone.Views) Release(view);
         }
 
         /// <summary>The same for every spelling the store takes for one vault (its collation), as the payments are read by it.</summary>
@@ -158,8 +197,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
             };
         }
 
-        private static long BytesOf(VaultPaymentRow view) =>
-            256 + view.Outputs.Sum(o => 48L + 2L * (o.ScriptHex?.Length ?? 0)) + view.Inputs.Sum(i => 48L + 2L * i.Length);
+        /// <summary>
+        /// What a view takes besides its outputs, as the runtime holds it: the row and its strings, and each coin it spent. Counted at
+        /// what the heap was seen to grow by, not by the fields alone.
+        /// </summary>
+        private static long RowBytesOf(VaultPaymentRow view) =>
+            512 + 2L * (view.Id.Length + view.Txid.Length + view.SmartContractUID.Length + (view.ReportHash?.Length ?? 0))
+            + view.Inputs.Sum(i => 64L + 2L * i.Length);
+
+        /// <summary>What a transaction's matching outputs take, the memo matching keeps of them (PaymentOutputs) included.</summary>
+        private static long OutputBytesOf(List<BtcTxOutput> outputs) => 256 + outputs.Sum(o => 128L + 4L * (o.ScriptHex?.Length ?? 0));
 
         /// <summary>
         /// The output of the payment as stored whole that is <paramref name="paid"/> of its matching view: the same output of at least
