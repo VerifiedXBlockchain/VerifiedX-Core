@@ -525,6 +525,62 @@ namespace VerifiedXCore.Tests
             Assert.Equal(plain, Assert.Single(Copies()).SmartContractUID);
         }
 
+        /// <summary>Adding an NFT from the network waits for the read no longer than NFTTimeout; the read runs on.</summary>
+        [Fact]
+        public async Task AddingAnNftFromTheNetwork_WaitsNoLongerThanTheTimeout()
+        {
+            LocalOwner();
+            var uid = NewUid();
+            State(uid, Plain(uid));
+            using var hold = new ManualResetEventSlim(false);
+            SmartContractMain.SmartContractData.CreateForTests = _ => hold.Wait(TimeSpan.FromSeconds(20)); // a read that takes long
+            Globals.NFTTimeout = 1;
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            string answer;
+            try
+            {
+                answer = await new VerifiedXCore.Controllers.SCV1Controller().AddNFTDataFromNetwork(uid);
+            }
+            finally
+            {
+                clock.Stop();
+                hold.Set();
+            }
+            WaitForBackgroundSaves();
+
+            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(5), $"{clock.Elapsed}");
+            Assert.False((bool)JObject.Parse(answer)["Success"]!);
+            Assert.Equal(uid, Assert.Single(Copies()).SmartContractUID); // kept once the read ended
+        }
+
+        /// <summary>
+        /// The routes that answer with a contract read from the chain's code name it by the chain's id, the one the copy is kept
+        /// under and every other route takes, not the id its code gives.
+        /// </summary>
+        [Fact]
+        public async Task TheRoutesThatReadAContractsCode_NameItByTheChainsId()
+        {
+            LocalOwner();
+            var uid = NewUid();
+            var body = IdFromTheClock(uid, Array.Empty<DateTime>());
+            Assert.NotEqual(uid, SmartContractMain.GenerateSmartContractInMemory(body).SmartContractUID);
+            State(uid, body);
+            await AccountData.RestoreSmartContractsForAddress(_owner);
+            var copy = Assert.Single(Copies());
+            var sc = new VerifiedXCore.Controllers.SCV1Controller();
+
+            foreach (var json in new[] { await sc.GetAllSmartContracts(1, ""), await sc.GetAllSmartContracts(pageNumber: 1, excludeToken: false, tokensOnly: false, search: "") })
+            {
+                var listed = (JObject)Assert.Single((JArray)JObject.Parse(json)["Results"]!);
+                Assert.Equal(uid, (string)listed["SmartContractUID"]!);
+                Assert.Equal(copy.Id, (long)listed["Id"]!);
+            }
+            Assert.NotEqual("null", await sc.GetSingleSmartContract(uid));
+            Assert.Equal(uid, (string)JObject.Parse(await sc.GetSmartContractData(uid))["SmartContractMain"]!["SmartContractUID"]!);
+            var transfer = JArray.Parse(await new VerifiedXCore.Controllers.TXV1Controller().GetNFTTransferData(uid, "xSomeoneElse", "NA"));
+            Assert.Equal(uid, (string)transfer[0]["ContractUID"]!);
+        }
+
         /// <summary>Copies an earlier build kept large, owned here: what the wallet's list routes hold at once while they answer.</summary>
         private (List<string> Uids, int Chars) LargeCopiesOwnedHere(int copies)
         {

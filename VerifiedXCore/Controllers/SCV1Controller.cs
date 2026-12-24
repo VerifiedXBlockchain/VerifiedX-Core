@@ -185,6 +185,7 @@ namespace VerifiedXCore.Controllers
                     foreach (var scState in scStateMainList)
                     {
                         var scMain = SmartContractMain.GenerateSmartContractInMemory(scState.ContractData);
+                        scMain.SmartContractUID = scState.SmartContractUID; // the chain's id, which the code need not give
                         TokenIconFormat.BlankUndrawableIcons(scMain);
                         var scMainRec = scs.Where(x => x.SmartContractUID == scMain.SmartContractUID).FirstOrDefault();
 
@@ -314,6 +315,7 @@ namespace VerifiedXCore.Controllers
                     foreach (var scState in scStateMainList)
                     {
                         var scMain = SmartContractMain.GenerateSmartContractInMemory(scState.ContractData);
+                        scMain.SmartContractUID = scState.SmartContractUID; // the chain's id, which the code need not give
                         TokenIconFormat.BlankUndrawableIcons(scMain);
                         var scMainRec = scs.Where(x => x.SmartContractUID == scMain.SmartContractUID).FirstOrDefault();
 
@@ -388,6 +390,7 @@ namespace VerifiedXCore.Controllers
                     if (scStateTrei != null)
                     {
                         var scMain = SmartContractMain.GenerateSmartContractInMemory(scStateTrei.ContractData);
+                        scMain.SmartContractUID = scStateTrei.SmartContractUID; // the chain's id, which the code need not give
                         TokenIconFormat.BlankUndrawableIcons(scMain);
                         if (scMain.Features != null)
                         {
@@ -1236,7 +1239,8 @@ namespace VerifiedXCore.Controllers
             var sc = SmartContractMain.SmartContractData.GetSmartContract(scUID);
             if (sc == null)
             {
-                var create = SmartContractMain.SmartContractData.CreateReadCopyAsync(scState.ContractData, scUID);
+                // On a task of its own: the read runs before the save's first wait, and the wait below must start at once.
+                var create = Task.Run(() => SmartContractMain.SmartContractData.CreateReadCopyAsync(scState.ContractData, scUID));
                 if (await Task.WhenAny(create, Task.Delay(TimeSpan.FromSeconds(Globals.NFTTimeout))) != create)
                 {
                     SCLogUtility.Log("Failed to decompile smart contract for transfer in time.", "SCV1Controller.AddNFTDataFromNetwork()");
@@ -1617,6 +1621,7 @@ namespace VerifiedXCore.Controllers
                     if (scStateTrei != null)
                     {
                         var scMain = SmartContractMain.GenerateSmartContractInMemory(scStateTrei.ContractData);
+                        scMain.SmartContractUID = scStateTrei.SmartContractUID; // the chain's id, which the code need not give
                         TokenIconFormat.BlankUndrawableIcons(scMain);
                         output = JsonConvert.SerializeObject(new { SmartContractMain = scMain, CurrentOwner = scStateTrei.OwnerAddress });
                     }

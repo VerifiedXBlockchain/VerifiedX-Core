@@ -745,6 +745,7 @@ namespace VerifiedXCore.Controllers
                 var sc = SmartContractMain.GenerateSmartContractInMemory(scStateTrei.ContractData);
                 if (sc != null)
                 {
+                    sc.SmartContractUID = scStateTrei.SmartContractUID; // the chain's id, which the code need not give
                     if (sc.IsPublished == true)
                     {
                         //Get beacons here!
@@ -825,6 +826,7 @@ namespace VerifiedXCore.Controllers
                 return JsonConvert.SerializeObject(new { Success = false, Message = "State trei record cannot be null." });
 
             var sc = SmartContractMain.GenerateSmartContractInMemory(scStateTrei.ContractData);
+            sc.SmartContractUID = scStateTrei.SmartContractUID; // the transfer names the contract by the chain's id, which the code need not give
             try
             {
                 var txData = "";
