@@ -701,6 +701,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var saidAtItsMost = new HashSet<string>(StringComparer.Ordinal); // said so in its last answer
             var (waited, waitedLast) = (0.0, false);                         // for places there, in seconds; and before the attempt to come
             var waitedFor = new HashSet<string>(StringComparer.Ordinal);     // came back after such a wait: asked once more if busy for another reason
+            var tookPartLast = new HashSet<string>(StringComparer.Ordinal);  // in the last attempt
             // What the owner paid that validators still count once a fee sent now is mined, and what they count with that fee.
             decimal PaidAlready() => VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.LeaderTicketAhead(ownerAddress, DkgPriorityFee.MinedWithinBlocks);
             decimal PaidWithTheFee() => ownerChoseMore ? Math.Max(PaidAlready(), fee) : PaidAlready() + fee;
@@ -770,8 +771,9 @@ namespace VerifiedXCore.Bitcoin.Services
                     shortfall = ShortfallOf(participants.Count - sittingOut.Count + back.Count);
                 }
                 // One that stayed full is asked in turns with those at their most, where these would do too: asked alone for as long as it stays full,
-                // it used up the attempts, and a place that came free at the others meanwhile was not asked for.
-                if (shortfall == null && atItsMost.Count > 0 && back.Any(sits => sits.Value.Why == DkgSitsOut.StayedFull && sits.Value.Attempt == run.Attempts)
+                // it used up the attempts before a place came free at the others. One that sat the last attempt out is asked at once: it may have
+                // room, or hold a place for the ceremony.
+                if (shortfall == null && atItsMost.Count > 0 && back.Any(sits => sits.Value.Why == DkgSitsOut.StayedFull && tookPartLast.Contains(sits.Key))
                     && ShortfallOf(participants.Count - sittingOut.Count + back.Count(sits => sits.Value.Why != DkgSitsOut.StayedFull) + atItsMost.Count) == null)
                 {
                     back.RemoveAll(sits => sits.Value.Why == DkgSitsOut.StayedFull);
@@ -891,6 +893,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 var attemptsToSpare = !NoneToSpare();
                 (run.Attempts, waitedLast) = (attempt, false);
+                tookPartLast = running.Select(v => v.ValidatorAddress).ToHashSet(StringComparer.Ordinal);
                 // Each attempt's start is progress too: one that fails at its start reaches no round, and the time limits
                 // around the ceremony count from its last progress.
                 if (attempt > 1) progressCallback?.Invoke(0, 5);

@@ -613,6 +613,50 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Validators that are dropped for want of a place come back when the fee is paid, and sit the next attempt out as the floor holds without
+        /// them. When one of them is needed after that, it is asked at once, whoever else is at its network's most: it was not asked since the
+        /// fee was paid, and may hold a place for the ceremony (<paramref name="holdsAPlace"/>).
+        /// </summary>
+        [Theory]
+        [InlineData(64, false)]
+        [InlineData(8, false)]
+        [InlineData(6, true)]
+        public async Task OneThatSatTheLastAttemptOut_IsAskedBeforeAnyWait(int starts, bool holdsAPlace)
+        {
+            var owner = FundedKey();
+            using var room = new FewPlaces(owner.Address) { Paid = 0M };
+            using var waits = new Waits();
+            var all = Enumerable.Range(0, 8).Select(i => new VBTCValidator { ValidatorAddress = $"xS{i}", IPAddress = "127.0.0.1" }).ToList();
+            var (paid, held) = (0, false);
+            FrostMPCService.PlacesHeldForTests = at => held = holdsAPlace && at.Any(v => v.ValidatorAddress == "xS0");
+            try
+            {
+                using var attempts = new EachAttempt((n, participants) =>
+                {
+                    var attempt = new FrostMPCService.DkgAttempt { Error = "start" };
+                    if (held) attempt.TookPlace.Add("xS0");
+                    foreach (var address in participants.Select(p => p.ValidatorAddress))
+                    {
+                        if (address == "xS1" || (address == "xS0" && holdsAPlace && paid == 0)) attempt.AtItsMost.Add(address);
+                        if (attempt.AtItsMost.Contains(address) || (address == "xS0" && paid == 0)) attempt.Failed[address] = "refused the DKG start (HTTP 429)";
+                        else if (paid == 0) attempt.Failed[address] = FrostMPCService.PriorityFeeNeededFailure;
+                        attempt.Busy.UnionWith(attempt.Failed.Keys);
+                    }
+                    if (attempt.Failed.Count == 0 && participants.Any(p => p.ValidatorAddress == "xS2")) { attempt.Began = true; attempt.Failed["xS2"] = "did not finish the key ceremony"; }
+                    return attempt.Failed.Count == 0 ? null : attempt;
+                });
+                var uid = FrostDkgAttestation.NewContractUid(owner.Address);
+                var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, all, 51, participantShortfall: n => n >= 6 ? null : $"Only {n} of 6",
+                    payPriorityFee: () => { paid++; room.Paid = FrostSessionStorage.DkgPriorityFeePerPlace; return Task.FromResult(true); },
+                    preSignedAuths: starts == 64 ? null : SignedBeforehand(owner, uid, CoordinatorKeyFor(uid)).Take(starts).ToList());
+                Assert.True(run.Result != null, run.Error);
+                Assert.Equal((1, 0.0), (paid, waits.Seconds));
+                Assert.Equal(new[] { "xS0", "xS3", "xS4", "xS5", "xS6", "xS7" }, run.Result!.ParticipantAddresses.OrderBy(a => a, StringComparer.Ordinal));
+            }
+            finally { FrostMPCService.PlacesHeldForTests = null; }
+        }
+
+        /// <summary>
         /// A validator that is dropped for want of a place, comes back after a wait and then fails the ceremony by its own output is dropped for
         /// that: it does not come back with those that only had no room, as the fee is paid.
         /// </summary>
