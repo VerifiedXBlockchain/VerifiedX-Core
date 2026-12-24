@@ -26,6 +26,7 @@ namespace VerifiedXCore.Tests
             (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height, Globals.CommitmentAccumulatorHeight);
         private readonly long _priorFold = Globals.CheckpointFoldHeight;
         private readonly int _priorBudget = CheckpointAccumulator.FoldBudget;
+        private readonly int _priorLarge = CheckpointAccumulator.LargeRowWork;
         private readonly long _priorApplied = StateData.StateAppliedThrough;
         private readonly long _unstampedBefore = StateWriteContext.UnstampedWrites;
         private string? _firstUnstamped;
@@ -63,6 +64,7 @@ namespace VerifiedXCore.Tests
             (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height, Globals.CommitmentAccumulatorHeight) = _prior;
             Globals.CheckpointFoldHeight = _priorFold;
             CheckpointAccumulator.FoldBudget = _priorBudget;
+            CheckpointAccumulator.LargeRowWork = _priorLarge;
             Globals.CustomPath = _priorCustomPath;
             StateWriteContext.Clear();
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
@@ -507,9 +509,10 @@ namespace VerifiedXCore.Tests
         public void ARandomHistoryOfBlocks_GivesTheSameCommitments_FoldedThroughTheEpochOrNot(int seed)
         {
             CheckpointAccumulator.FoldBudget = 3 + seed % 23;                // folds stop inside heights, often
-            var folds = CheckpointAccumulator.FoldsForTests;
+            var (folds, passes) = (CheckpointAccumulator.FoldsForTests, CheckpointAccumulator.RowsPassedForTests);
             var folded = History(seed, fold: true);
             Assert.True(CheckpointAccumulator.FoldsForTests > folds);
+            Assert.True(CheckpointAccumulator.RowsPassedForTests > passes);                     // large rows were passed
             Fresh();
             CheckpointAccumulator.FoldForTests = false;
             try { Assert.Equal(History(seed, fold: false), folded); }
@@ -697,9 +700,10 @@ namespace VerifiedXCore.Tests
         public void ARandomHistoryWithKeysTheCollationTakesAsOne_GivesTheSameCommitments_FoldedOrNot(int seed)
         {
             CheckpointAccumulator.FoldBudget = 3 + seed % 23;                // folds stop inside heights, often
-            var folds = CheckpointAccumulator.FoldsForTests;
+            var (folds, passes) = (CheckpointAccumulator.FoldsForTests, CheckpointAccumulator.RowsPassedForTests);
             var folded = History(seed, fold: true, variants: true);
             Assert.True(CheckpointAccumulator.FoldsForTests > folds);
+            Assert.True(CheckpointAccumulator.RowsPassedForTests > passes);                     // large rows were passed
             Fresh();
             CheckpointAccumulator.FoldForTests = false;
             try { Assert.Equal(History(seed, fold: false, variants: true), folded); }
@@ -1490,6 +1494,31 @@ namespace VerifiedXCore.Tests
             using (StateWriteContext.WritingAt(height)) CheckpointCommitment.OnBlockStart(new Block { Height = height });
         }
 
+        /// <summary>
+        /// A fold whose store fails its own check (LiteDB's ENSURE) drops the kept value, and the next checkpoint builds it whole,
+        /// with the commitment the whole build gives; a fold that fails any other way leaves it, and the next block goes on.
+        /// </summary>
+        [Fact]
+        public void AFoldWhoseStoreFailsItsOwnCheck_DropsTheKeptValue_AndTheCheckpointBuildsItWhole()
+        {
+            Checkpoint(Gate);
+            At(Gate + 1, () => { var a = Account("xA001"); a.Balance += 1M; StateData.GetAccountStateTrei().UpdateSafe(a); });
+            var meta = DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.MetaCollection);
+            CheckpointAccumulator.FoldStepForTests = () => throw new IOException("a fold that fails another way");
+            try { Start(Gate + 2); }
+            finally { CheckpointAccumulator.FoldStepForTests = null; }
+            Assert.NotNull(meta.FindById(1));                                                    // kept
+            At(Gate + 2, () => { var a = Account("xA002"); a.Balance += 1M; StateData.GetAccountStateTrei().UpdateSafe(a); });
+            CheckpointAccumulator.FoldStepForTests = () => throw new Exception(StateData.LiteDbEnsurePrefix + "queue should be empty after wait() call");
+            try { Start(Gate + 3); }
+            finally { CheckpointAccumulator.FoldStepForTests = null; }
+            Assert.Null(meta.FindById(1));                                                       // dropped
+            var built = CheckpointAccumulator.BuiltWholeForTests;
+            for (var b = 4; b <= 10; b++) Start(Gate + b);
+            Checkpoint(Gate + 10);                                                               // the one built whole
+            Assert.Equal(built + 1, CheckpointAccumulator.BuiltWholeForTests);
+        }
+
         /// <summary>The start of a block whose fold does not run (as when its record was dropped): what it would fold is left behind.</summary>
         private static void StartWithoutFold(long height)
         {
@@ -1525,6 +1554,14 @@ namespace VerifiedXCore.Tests
             var accounts = Enumerable.Range(0, 20).Select(i => $"xA{i:D3}").ToList();
             At(Gate - 40, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, 300).Select(i => new AccountStateTrei { Key = $"xH{i:D4}", Balance = 1M }).ToList()));
             accounts.AddRange(Enumerable.Range(0, 300).Select(i => $"xH{i:D4}"));
+            // Accounts that hold tokens, large for the folds here (LargeRowWork), written again in many blocks: the folds pass them.
+            CheckpointAccumulator.LargeRowWork = 1;
+            var large = Enumerable.Range(0, 8).Select(i => $"xL{i:D2}").ToList();
+            At(Gate - 40, () => StateData.GetAccountStateTrei().InsertBulkSafe(large.Select(k => new AccountStateTrei
+            {
+                Key = k, Balance = 1M,
+                TokenAccounts = Enumerable.Range(0, 10).Select(t => TokenAccount.CreateTokenAccount($"uid-{t}", $"T{t}", $"T{t}", 1M, 0, Gate - 40)).ToList(),
+            }).ToList()));
             var contracts = new System.Collections.Generic.List<string> { "uid-1" };
             Checkpoint(Gate);
             commitments.Add(CheckpointCommitment.At(Gate)!.Commitment);
@@ -1654,6 +1691,14 @@ namespace VerifiedXCore.Tests
                                 log.Add((added.Id, key, null));
                             }
                         }
+                        if (w == 0 && random.Next(2) == 0)
+                            foreach (var key in Enumerable.Range(0, random.Next(1, 5)).Select(_ => large[random.Next(large.Count)]).Distinct().ToList())
+                            {
+                                var a = Account(key);
+                                log.Add((a.Id, key, new AccountStateTrei { Balance = a.Balance, Nonce = a.Nonce, LastModifiedHeight = a.LastModifiedHeight }));
+                                (a.Balance, a.Nonce) = (a.Balance + random.Next(1, 9), a.Nonce + 1);
+                                trei.UpdateSafe(a);
+                            }
                         var kind = random.Next(10);
                         if (kind < 6)
                         {
