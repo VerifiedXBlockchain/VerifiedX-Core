@@ -946,5 +946,59 @@ namespace VerifiedXCore.Tests
             Assert.DoesNotContain(next, t => transfers.Any(x => x.Hash == t.Hash));
             Assert.All(transfers, t => Assert.False(InPool(t)));
         }
+
+        /// <summary>
+        /// Transfers of a token taken by the mempool one block before a Recover() may name tokens, and still waiting after: once
+        /// the rule is in force and a Recover() names the entry they credit, they wait for a later block before their full check,
+        /// as those taken after the height do, with or without a restart between (the facts read before the height are read again
+        /// once the chain passes it).
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task TransfersTakenBeforeARuleHeight_AreJudgedByTheRuleOnceItIsInForce(bool restart)
+        {
+            try
+            {
+                ClockStandsStill();
+                await Start();
+                var activation = Tip + 2; // the block after the next one
+                Globals.CsReportV3RulesHeight = Globals.TokenEntryBoundHeight = Globals.RecoveryTokensNamedHeight = activation;
+                var token = TokenUid(5);
+                Token(token);
+                var reserve = AReserve(1M);
+                var now = Now;
+                var transfers = new List<Transaction>();
+                for (var i = 0; i < 3; i++)
+                {
+                    var tx = Transfer(Holder(token), token, reserve.Recovery.Address, now - 3000 + i);
+                    Assert.True(await PeerTakes(tx));
+                    transfers.Add(tx);
+                }
+                Assert.All(transfers, t => Assert.Null(CandidateFacts.Of(t).TokenCredit)); // read before the rule
+                // The next block takes a payment and none of them (refused for now, so they stay): the chain passes the height.
+                Assert.True(await PeerTakes(Pay(Funded(), 0)));
+                var waitingHashes = transfers.Select(t => t.Hash).ToHashSet();
+                TransactionData.FullCheckRefusalForTests = tx => waitingHashes.Contains(tx.Hash) ? "held for the next block" : null;
+                await CraftAndRelay();
+                TransactionData.FullCheckRefusalForTests = null;
+                Assert.True(Tip + 1 >= activation);
+                Assert.All(transfers, t => Assert.True(InPool(t)));
+                var recover = RecoverLeaving(reserve, new[] { token }, now - 3200);
+                Assert.True(await PeerTakes(recover));
+                if (restart) CandidateFacts.ForgetAllForTests();
+                var transferHashes = transfers.Select(t => t.Hash).ToHashSet();
+                var checkedInFull = CountFullChecks(tx => transferHashes.Contains(tx.Hash));
+
+                var block = await CraftAndRelay();
+
+                Assert.Contains(block.Transactions, t => t.Hash == recover.Hash);
+                Assert.DoesNotContain(block.Transactions, t => transferHashes.Contains(t.Hash));
+                Assert.Equal(0, checkedInFull());
+                Assert.All(transfers, t => Assert.True(InPool(t)));
+                Assert.All(transfers, t => Assert.NotNull(CandidateFacts.Of(t).TokenCredit)); // read again past the height
+            }
+            finally { RestoreLanes(); }
+        }
     }
 }

@@ -13,7 +13,9 @@ namespace VerifiedXCore.Data
     /// the mempool takes it (MempoolEvictionUtility.NoteInserted) or, for one taken before this node started, when the producer
     /// first looks at it, and kept by hash while it waits; dropped with it. So what a look at a row costs does not depend on
     /// what its sender wrote: the precheck reads state and these facts, and parses nothing again. A dead verdict is kept with
-    /// them for as long as the tip it was made at stands. Node-local: a block is judged as before.
+    /// them for as long as the tip it was made at stands. Several facts follow rules that start at a height (<see cref="ReadAt"/>):
+    /// a row's facts are read again, once, when the chain passes any activation height (a Globals field named *Height) between
+    /// the height they were read at and the next block's. Node-local: a block is judged as before.
     /// </summary>
     internal sealed class CandidateFacts
     {
@@ -77,11 +79,42 @@ namespace VerifiedXCore.Data
 
         private static readonly ConcurrentDictionary<string, CandidateFacts> ByHash = new(StringComparer.Ordinal);
 
-        /// <summary>The facts of <paramref name="tx"/>, read now if it has none yet.</summary>
+        /// <summary>
+        /// The facts of <paramref name="tx"/>, read now if it has none yet, or if an activation height lies between the height its
+        /// facts were read at and the next block's (the waiting mark is kept).
+        /// </summary>
         public static CandidateFacts Of(Transaction tx)
         {
-            if (string.IsNullOrEmpty(tx?.Hash)) return new CandidateFacts(tx!, (Globals.LastBlock?.Height ?? 0) + 1);
-            return ByHash.GetOrAdd(tx.Hash, _ => new CandidateFacts(tx, (Globals.LastBlock?.Height ?? 0) + 1));
+            var height = (Globals.LastBlock?.Height ?? 0) + 1;
+            if (string.IsNullOrEmpty(tx?.Hash)) return new CandidateFacts(tx!, height);
+            var facts = ByHash.GetOrAdd(tx.Hash, _ => new CandidateFacts(tx, height));
+            if (facts.ReadAt == height || !ARuleStartsBetween(facts.ReadAt, height))
+                return facts;
+            var again = new CandidateFacts(tx, height) { WaitedAt = facts.WaitedAt };
+            ByHash[tx.Hash] = again;
+            return again;
+        }
+
+        /// <summary>The activation heights, sorted: read from Globals when a proposal starts (<see cref="KeepOnly"/>) and on first use.</summary>
+        private static long[]? _ruleHeights;
+
+        /// <summary>Reads the activation heights again (each proposal; tests and a custom network set them at run time).</summary>
+        internal static void ReadRuleHeights() => _ruleHeights = typeof(Globals)
+            .GetFields(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)
+            .Where(f => f.FieldType == typeof(long) && f.Name.EndsWith("Height", StringComparison.Ordinal) && !f.IsLiteral)
+            .Select(f => (long)f.GetValue(null)!)
+            .Where(h => h > 0 && h < long.MaxValue)
+            .Distinct().OrderBy(h => h).ToArray();
+
+        /// <summary>Whether a rule starts at a height in (<paramref name="a"/>, <paramref name="b"/>], whichever is lower.</summary>
+        private static bool ARuleStartsBetween(long a, long b)
+        {
+            var (low, high) = a < b ? (a, b) : (b, a);
+            if (_ruleHeights == null) ReadRuleHeights();
+            var heights = _ruleHeights!;
+            var i = Array.BinarySearch(heights, low + 1);
+            if (i < 0) i = ~i;
+            return i < heights.Length && heights[i] <= high;
         }
 
         /// <summary>Reads the facts of a transaction the mempool has just taken.</summary>
@@ -99,6 +132,7 @@ namespace VerifiedXCore.Data
         /// <summary>Drops the facts of every row the pool no longer holds.</summary>
         public static void KeepOnly(ICollection<string> live)
         {
+            ReadRuleHeights();
             foreach (var gone in ByHash.Keys.Where(h => !live.Contains(h)).ToList())
                 ByHash.TryRemove(gone, out _);
         }
@@ -107,6 +141,6 @@ namespace VerifiedXCore.Data
         /// <summary>How many times a row's text was read (tests).</summary>
         internal static long ReadsForTests => System.Threading.Interlocked.Read(ref _readsForTests);
         private static long _readsForTests;
-        internal static void ForgetAllForTests() => ByHash.Clear();
+        internal static void ForgetAllForTests() { ByHash.Clear(); _ruleHeights = null; }
     }
 }
