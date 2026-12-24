@@ -938,9 +938,8 @@ namespace VerifiedXCore.Services
                     var removed = false;
                     if(minuteDiff > 60.0M)
                     {
-                        pool.DeleteManySafe(x => x.Hash == tx.Hash);
+                        removed |= pool.DeleteManySafe(x => x.Hash == tx.Hash) > 0;
                         memTxDeleted = true;
-                        removed = true;
                     }
 
                     // A reserve's Recover() whose recovery signature is past its ten minutes, or a CallBack() of a payment that
@@ -950,19 +949,17 @@ namespace VerifiedXCore.Services
                     {
                         // A reserve's transaction: no ordinary account's wallet balance counted it, so none is reset for it. The
                         // wallet is left as a pool drop leaves it (UpdateWalletTXTask, and the reserve balances at startup).
-                        pool.DeleteManySafe(x => x.Hash == tx.Hash);
-                        removed = true;
+                        removed |= pool.DeleteManySafe(x => x.Hash == tx.Hash) > 0;
                     }
 
                     if(tx.TransactionRating == TransactionRating.F)
                     {
-                        pool.DeleteManySafe(x => x.Hash == tx.Hash);
+                        removed |= pool.DeleteManySafe(x => x.Hash == tx.Hash) > 0;
                         memTxDeleted = true;
-                        removed = true;
                     }
 
                     if (removed)
-                        MempoolEvictionUtility.NoteRemoved(tx); // off admission's byte total
+                        MempoolEvictionUtility.NoteRemoved(tx); // off admission's byte total, only for a row this pass deleted
                 }
 
                 DbContext.DB.Checkpoint();

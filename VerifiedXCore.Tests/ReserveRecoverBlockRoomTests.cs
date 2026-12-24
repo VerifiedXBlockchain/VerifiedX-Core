@@ -601,13 +601,15 @@ namespace VerifiedXCore.Tests
             {
                 var broke = BadlySigned(Funded(0M), 0, TimeUtil.GetTime(), 20_000); // its sender cannot pay
                 var expired = Recover(NewReserve(), 0, signedAt: TimeUtil.GetTime() - 700, padding: 20_000);
-                foreach (var tx in new[] { broke, expired }) { Pooled(tx); }
+                var failsItsCheck = BadlySigned(Funded(), 0, TimeUtil.GetTime(), 20_000); // removed by the loop's own full check
+                foreach (var tx in new[] { broke, expired, failsItsCheck }) { Pooled(tx); }
                 MempoolEvictionUtility.InvalidateAdmissionStats();
                 var before = MempoolEvictionUtility.GetAdmissionStats().sizeBytes;
-                Assert.True(before > 40_000);
+                Assert.True(before > 60_000);
 
-                await TransactionData.ProcessTxPool();                // removes both before their full check
-                Assert.True(MempoolEvictionUtility.GetAdmissionStats().sizeBytes < before - 40_000);
+                await TransactionData.ProcessTxPool();                // two before their full check, one by it
+                Assert.Equal(0, TransactionData.GetPool().Count());
+                Assert.True(MempoolEvictionUtility.GetAdmissionStats().sizeBytes < before - 60_000);
 
                 var expiredAgain = Recover(NewReserve(), 0, signedAt: TimeUtil.GetTime() - 700, padding: 20_000);
                 Pooled(expiredAgain);
@@ -695,6 +697,46 @@ namespace VerifiedXCore.Tests
             Assert.False(InPool(recover));
             Assert.Equal(1000M - recover.Fee, ReserveAccount.GetReserveAccountSingle(_owner.Address)!.AvailableBalance);
             Assert.Equal(TransactionStatus.Pending, TransactionData.GetAll().FindOne(x => x.Hash == recover.Hash)!.TransactionStatus);
+        }
+
+        /// <summary>
+        /// A reserve's Recover() that passes the precheck and fails its full check (a recovery signature of another key) leaves
+        /// the pool, and its reserve's CallBack(), withheld beside it, is proposed in the same block.
+        /// </summary>
+        [Fact]
+        public async Task ACallBackWithheldBesideARecoverThatFailsItsFullCheck_IsProposed()
+        {
+            var callBack = CallBackOfAPaymentSettlingAt(TimeUtil.GetTime() + 600);
+            Assert.True(await PeerTakes(callBack));
+            var wrongKey = new Reserve(_owner.Vault, _owner.Address, NewKey(), _owner.RecoveryAddress); // signs as the recovery address, with another key
+            var badlySigned = Recover(wrongKey, 1);
+            Assert.Null(new ProposalPrecheck(Globals.LastBlock.Height + 1).DeadReason(badlySigned));
+            Pooled(badlySigned);
+
+            var chosen = await TransactionData.ProcessTxPool();
+
+            Assert.Equal(new[] { callBack.Hash }, chosen.Select(x => x.Hash));
+            Assert.False(InPool(badlySigned));
+        }
+
+        /// <summary>A precheck that throws leaves its candidate to the full check; the proposal goes on and takes it.</summary>
+        [Fact]
+        public async Task APrecheckThatThrows_LeavesTheCandidateToItsFullCheck_AndTheProposalGoesOn()
+        {
+            var first = OtherSend(0);
+            Assert.True(await PeerTakes(first));
+            var owners = Recover(_owner, 0);
+            Assert.True(await PeerTakes(owners));
+            TransactionData.PrecheckingForTests = tx => { if (tx.Hash == first.Hash) throw new InvalidOperationException("a read failed"); };
+            try
+            {
+                var chosen = await TransactionData.ProcessTxPool();
+                Assert.Equal(new[] { first.Hash, owners.Hash }.OrderBy(h => h, StringComparer.Ordinal), chosen.Select(x => x.Hash).OrderBy(h => h, StringComparer.Ordinal));
+            }
+            finally
+            {
+                TransactionData.PrecheckingForTests = null;
+            }
         }
 
         /// <summary>The rest of the pool is taken a sender at a time: one sender's backlog of earlier dates does not all come first.</summary>

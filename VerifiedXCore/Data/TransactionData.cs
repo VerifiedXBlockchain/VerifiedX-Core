@@ -838,6 +838,9 @@ namespace VerifiedXCore.Data
             }).OrderBy(x => x.price).Select(x => x.tx).ToList();
         }
 
+        /// <summary>Test seam: runs as the producer's precheck of each candidate begins (an exception from it is the precheck's).</summary>
+        internal static Action<Transaction>? PrecheckingForTests;
+
         /// <summary>Transactions a pool pass left for a later block because the block's contract read allowance was spent (tests).</summary>
         internal static long LeftForReadsForTests => Interlocked.Read(ref _leftForReadsForTests);
         private static long _leftForReadsForTests;
@@ -973,6 +976,7 @@ namespace VerifiedXCore.Data
                 var precheck = new ProposalPrecheck(proposedHeight);
                 ProposalPrecheck.Verdict Precheck(Transaction tx)
                 {
+                    PrecheckingForTests?.Invoke(tx);
                     // One already in a block queued above the tip is left alone, as the loop leaves it.
                     if (queuedMempoolTxList.Exists(q => q.Hash == tx.Hash))
                         return ProposalPrecheck.Verdict.Waits;
@@ -1026,9 +1030,9 @@ namespace VerifiedXCore.Data
                         switch (verdict)
                         {
                             case ProposalPrecheck.Verdict.Dead:
-                                collection.DeleteManySafe(x => x.Hash == tx.Hash);
+                                if (collection.DeleteManySafe(x => x.Hash == tx.Hash) > 0)
+                                    MempoolEvictionUtility.NoteRemoved(tx); // off admission's byte total
                                 ReleasePrivateMempoolNullifiersForTx(tx.Hash); // its nullifier claims go with it
-                                MempoolEvictionUtility.NoteRemoved(tx);
                                 if (SameBlockDebitGuard.IsReserveRecover(tx) && tx.FromAddress != null)
                                     cut.Release(tx.FromAddress); // its reserve's other transactions are candidates again
                                 continue;
@@ -1655,7 +1659,7 @@ namespace VerifiedXCore.Data
                                                     // with a bridge transaction it replaces itself. The replacement's own sender and nonce stay
                                                     // reserved for it.
                                                     TakeLeftOut(tx.FromAddress, tx.Nonce);
-                                                    await collection.DeleteManySafeAsync(x => x.Hash == existingTx.Hash);
+                                                    if (await collection.DeleteManySafeAsync(x => x.Hash == existingTx.Hash) > 0) MempoolEvictionUtility.NoteRemoved(existingTx); // off admission's byte total
                                                     ReleasePrivateMempoolNullifiersForTx(existingTx.Hash); // its nullifier claims go with it (round 20)
 
                                                     // Mark old TX as replaced locally
@@ -1686,7 +1690,7 @@ namespace VerifiedXCore.Data
                                                 else
                                                 {
                                                     // Keep existing (higher fee), reject this one
-                                                    await collection.DeleteManySafeAsync(x => x.Hash == tx.Hash);
+                                                    if (await collection.DeleteManySafeAsync(x => x.Hash == tx.Hash) > 0) MempoolEvictionUtility.NoteRemoved(tx); // off admission's byte total
                                                     ReleasePrivateMempoolNullifiersForTx(tx.Hash); // its nullifier claims go with it (round 20)
                                                 }
                                             }
@@ -1748,7 +1752,7 @@ namespace VerifiedXCore.Data
                                         {
                                             try
                                             {
-                                                await collection.DeleteManySafeAsync(x => x.Hash == txToDelete.Hash);
+                                                if (await collection.DeleteManySafeAsync(x => x.Hash == txToDelete.Hash) > 0) MempoolEvictionUtility.NoteRemoved(txToDelete); // off admission's byte total
                                                 ReleasePrivateMempoolNullifiersForTx(txToDelete.Hash); // its nullifier claims go with it (round 20)
                                             }
                                             catch (Exception ex)
@@ -1765,7 +1769,7 @@ namespace VerifiedXCore.Data
                                     {
                                         try
                                         {
-                                            await collection.DeleteManySafeAsync(x => x.Hash == txToDelete.Hash);
+                                            if (await collection.DeleteManySafeAsync(x => x.Hash == txToDelete.Hash) > 0) MempoolEvictionUtility.NoteRemoved(txToDelete); // off admission's byte total
                                             ReleasePrivateMempoolNullifiersForTx(txToDelete.Hash); // its nullifier claims go with it (round 20)
                                         }
                                         catch (Exception ex)
@@ -1782,7 +1786,7 @@ namespace VerifiedXCore.Data
                                 {
                                     try
                                     {
-                                        await collection.DeleteManySafeAsync(x => x.Hash == txToDelete.Hash);
+                                        if (await collection.DeleteManySafeAsync(x => x.Hash == txToDelete.Hash) > 0) MempoolEvictionUtility.NoteRemoved(txToDelete); // off admission's byte total
                                         ReleasePrivateMempoolNullifiersForTx(txToDelete.Hash); // its nullifier claims go with it (round 20)
                                     }
                                     catch (Exception ex)
@@ -1800,7 +1804,7 @@ namespace VerifiedXCore.Data
                         {
                             try
                             {
-                                await collection.DeleteManySafeAsync(x => x.Hash == txToDelete.Hash);
+                                if (await collection.DeleteManySafeAsync(x => x.Hash == txToDelete.Hash) > 0) MempoolEvictionUtility.NoteRemoved(txToDelete); // off admission's byte total
                                 ReleasePrivateMempoolNullifiersForTx(txToDelete.Hash); // its nullifier claims go with it (round 20)
                             }
                             catch (Exception ex2)

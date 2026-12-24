@@ -318,6 +318,33 @@ namespace VerifiedXCore.Tests
             Assert.True(bytes <= MempoolSizeUtility.PriorityLaneBytes * 1.005M, $"{bytes} bytes");
         }
 
+        /// <summary>
+        /// This node's own Recover(), sent by its wallet, expires unmined and the pool's upkeep removes it; a peer's block then
+        /// carries it, still valid by that block's time. Once the block is applied the reserve's wallet balance equals its
+        /// state: the removal took nothing back that the block then takes again.
+        /// </summary>
+        [Fact]
+        public async Task ThisNodesOwnRecover_RemovedUnmined_ThenMinedFromAPeersBlock_LeavesTheWalletEqualToState()
+        {
+            await Start();
+            var reserve = AReserve();
+            await ReserveAccount.SaveReserveAccount(new ReserveAccount { Address = reserve.Address, PublicKey = reserve.Vault.Pub, RecoveryAddress = reserve.Recovery.Address, AvailableBalance = 1000M });
+            var signedAt = Now - 597;
+            var recover = Recover(reserve, signedAt: signedAt);
+            recover.TransactionRating = TransactionRating.A;
+            recover.TransactionStatus = TransactionStatus.Pending;
+            await TransactionData.SubmitOwnRecover(recover); // no peer here: it waits in this node's pool
+            while (Now - 600 <= signedAt) await Task.Delay(200);
+            await StartupService.ClearStaleMempool();
+            Assert.False(TransactionData.GetPool().Exists(x => x.Hash == recover.Hash));
+
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, recover)), false));
+
+            var state = StateData.GetSpecificAccountStateTrei(reserve.Address)!;
+            Assert.Equal(0M, state.Balance); // swept to its recovery address
+            Assert.Equal(state.Balance, ReserveAccount.GetReserveAccountSingle(reserve.Address)!.AvailableBalance);
+        }
+
         private static string Pack(string source)
         {
             using var packed = new System.IO.MemoryStream();
