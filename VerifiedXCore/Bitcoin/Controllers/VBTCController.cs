@@ -1365,7 +1365,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 return JsonConvert.SerializeObject(new
                 {
                     Success = true,
-                    Message = depositKind.Frozen
+                    Message = depositKind.Frozen == true
                         ? "Deposit address retrieved. DO NOT DEPOSIT: this vault is frozen and Bitcoin sent to it is not credited."
                         : depositKind.Legacy ? "Deposit address retrieved. This vault was created before Bitcoin attestation; see Note." : "Deposit address retrieved",
                     SmartContractUID = scUID,
@@ -4974,13 +4974,16 @@ namespace VerifiedXCore.Bitcoin.Controllers
         }
 
         /// <summary>
-        /// Get all vBTC V2 balances for an address across all contracts
+        /// Get all vBTC V2 balances for an address across all contracts. One answer works through as many as it can in a set time
+        /// (which waiting for a Bitcoin server does not count in): when more are left it says Complete = false, and the same call with
+        /// after = its Next goes on from there. TotalBalance is that of the contracts in the answer.
         /// </summary>
         /// <param name="address">VFX address</param>
+        /// <param name="after">Optional: the Next of the answer before</param>
         /// <returns>List of balances by contract</returns>
         [HttpGet("GetAllVBTCBalances/{address}")]
         [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
-        public async Task<string> GetAllVBTCBalances(string address)
+        public async Task<string> GetAllVBTCBalances(string address, [FromQuery] string? after = null)
         {
             try
             {
@@ -4992,24 +4995,28 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
                 // The address's vBTC V2 contracts from chain state (owner, or ledger rows): the local VBTCContractV2 table
                 // holds only this node's wallet's contracts, so any other address saw missing balances.
-                var contracts = Services.VBTCChainView.VaultsFor(address);
+                var contracts = Services.VBTCChainView.VaultsFor(address, out var complete)
+                    .Where(uid => string.CompareOrdinal(uid, after) > 0).OrderBy(uid => uid, StringComparer.Ordinal).ToList();
+                var (share, codeReads) = (Services.VBTCChainView.PassShare.OfItsVaults(), new Services.VBTCChainView.PassShare());
+                string? last = null, next = null;
                 //SCLogUtility.Log($"VBTC-TRACE [5-BalanceQuery]: GetAllVBTCBalances({address}) — local VBTCContractV2 records: {contracts?.Count ?? 0}",
                 //    "VBTCController.GetAllVBTCBalances()");
-                if (contracts != null && contracts.Any())
+                if (contracts.Any())
                 {
-                    foreach (var contract in contracts)
+                    foreach (var scUID in contracts)
                     {
+                        if (!share.Another()) { next = last; break; }
+                        last = scUID;
+
                         // Get contract state from State Trei to calculate current balance
-                        var scState = SmartContractStateTrei.GetSmartContractState(contract.SmartContractUID);
+                        var scState = SmartContractStateTrei.GetSmartContractState(scUID);
                         
                         decimal ledgerBalance = 0.0M;
                         int txCount = 0;
 
                         if (VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.HasRows(scState))
                         {
-                            var transactions = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Rows(scState)
-                                .Where(x => x.FromAddress == address || x.ToAddress == address)
-                                .ToList();
+                            var transactions = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.RowsNaming(scState, address);
 
                             if (transactions.Any())
                             {
@@ -5019,8 +5026,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
                         }
 
                         // Owner and deposit address from chain; the local record (owner's node only) just caches the BTC balance.
-                        var local = VBTCContractV2.GetContract(contract.SmartContractUID);
-                        var depositAddress = VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.ScriptRowForVault(contract.SmartContractUID)?.DepositAddress ?? contract.Feature.DepositAddress; // the current key's (plan 8.8)
+                        var local = VBTCContractV2.GetContract(scUID);
+                        var depositAddress = VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.ScriptRowForVault(scUID)?.DepositAddress ?? Services.VBTCChainView.GetVault(scUID)?.Feature.DepositAddress; // the current key's (plan 8.8)
                         bool isOwner = scState?.OwnerAddress == address;
                         decimal depositBalance = 0.0M;
                         bool depositStale = false;
@@ -5032,30 +5039,33 @@ namespace VerifiedXCore.Bitcoin.Controllers
                             ledgerBalance = Services.VBTCService.GetOwnerLedgerBalance(scState, address, Globals.LastBlock?.Height ?? 0);
 
                         if (isOwner && !string.IsNullOrEmpty(depositAddress))
-                            (depositBalance, depositStale) = await Services.VBTCService.GetDepositBalanceForDisplay(depositAddress, local, contract.SmartContractUID);
+                        {
+                            (depositBalance, depositStale) = await Services.VBTCService.GetDepositBalanceForDisplay(depositAddress, local, scUID, share);
+                        }
 
                         decimal contractBalance = isOwner ? depositBalance + ledgerBalance : ledgerBalance;
 
-                        //SCLogUtility.Log($"VBTC-TRACE [5-BalanceQuery]: SCUID: {contract.SmartContractUID} — StateTreiFound: {scState != null}, LedgerBalance: {ledgerBalance}, TxCount: {txCount}, IsOwner: {isOwner}, Included: {contractBalance > 0 || isOwner}",
+                        //SCLogUtility.Log($"VBTC-TRACE [5-BalanceQuery]: SCUID: {scUID} — StateTreiFound: {scState != null}, LedgerBalance: {ledgerBalance}, TxCount: {txCount}, IsOwner: {isOwner}, Included: {contractBalance > 0 || isOwner}",
                         //    "VBTCController.GetAllVBTCBalances()");
 
                         // A holder whose whole balance sits in escrow still has something on this contract.
-                        var (escrowedAmount, expiredEscrowAmount, escrowedRequests) = Services.VBTCService.DescribeEscrowedWithdrawals(address, contract.SmartContractUID);
+                        var (escrowedAmount, expiredEscrowAmount, escrowedRequests) = Services.VBTCService.DescribeEscrowedWithdrawals(address, scUID);
 
                         if (contractBalance > 0 || isOwner || escrowedAmount > 0)
                         {
-                            var pendingWithdrawals = VBTCWithdrawalRequest.GetIncompleteWithdrawalAmount(address, contract.SmartContractUID);
+                            var pendingWithdrawals = VBTCWithdrawalRequest.GetIncompleteWithdrawalAmount(address, scUID);
 
                             // Reserve sends defer the ledger debit until unlock — exclude
                             // in-flight amounts from spendable so the UI matches consensus.
                             var pendingReserveSends = address.StartsWith("xRBX")
-                                ? ReserveTransactions.GetPendingVBTCTransferTotal(address, contract.SmartContractUID)
+                                ? ReserveTransactions.GetPendingVBTCTransferTotal(address, scUID)
                                 : 0M;
 
-                            var kind = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.KindOf(contract.SmartContractUID);
+                            // What a watched vault's code alone tells (how its Bitcoin is held, for some if it is frozen) is null while that waits for a later answer.
+                            var kind = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.KindOf(scUID, mayRunCode: codeReads.Another);
                             contractBalances.Add(new
                             {
-                                SmartContractUID = contract.SmartContractUID,
+                                SmartContractUID = scUID,
                                 kind.Attested,
                                 kind.Legacy,
                                 kind.FreezeHeight,
@@ -5074,7 +5084,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                                 EscrowedWithdrawals = escrowedRequests,
                                 TransactionCount = txCount,
                                 IsOwner = isOwner,
-                                WithdrawalStatus = Services.VBTCChainView.WithdrawalStatus(contract.SmartContractUID).ToString()
+                                WithdrawalStatus = Services.VBTCChainView.WithdrawalStatus(scUID).ToString()
                             });
 
                             totalBalance += contractBalance;
@@ -5088,7 +5098,11 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 return JsonConvert.SerializeObject(new
                 {
                     Success = true,
-                    Message = $"Retrieved balances for {contractBalances.Count} contracts",
+                    Message = $"Retrieved balances for {contractBalances.Count} contracts"
+                        + (!complete ? ". This node has not read every contract of the address yet: ask again in a moment"
+                            : next != null ? $". There are more: ask again with after={next}" : ""),
+                    Complete = complete && next == null,
+                    Next = complete ? next : null, // from the start again once every contract was read: one found late can come before it
                     Address = address,
                     TotalBalance = totalBalance,
                     ContractCount = contractBalances.Count,
@@ -5510,29 +5524,29 @@ namespace VerifiedXCore.Bitcoin.Controllers
         }
 
         /// <summary>
-        /// Get list of all vBTC V2 contracts
+        /// Get list of all vBTC V2 contracts, in the order they were made (an owner's: in the order they were last changed). One answer goes
+        /// over as many as it can in a set time: when more are left it says Complete = false, and the same call with after = its Next goes on
+        /// from there. (An owner's vault that changes between two answers can be in both.)
         /// </summary>
         /// <param name="address">Optional: Filter by owner address</param>
+        /// <param name="after">Optional: the Next of the answer before</param>
         /// <returns>List of vBTC V2 contracts</returns>
         [HttpGet("GetContractList/{address?}")]
         [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
-        public async Task<string> GetContractList(string? address = null)
+        public async Task<string> GetContractList(string? address = null, [FromQuery] string? after = null)
         {
             try
             {
                 // From chain state (owner filter = the on-chain owner): the local VBTCContractV2 table holds only this node's
                 // wallet's contracts. Fields that exist only in a local record (the cached BTC balance and validator-activity
                 // bookkeeping) come from it when this node has one, else they are empty.
-                var vaults = string.IsNullOrEmpty(address)
-                    ? Services.VBTCChainView.AllVaults()
-                    : Services.VBTCChainView.VaultsOwnedBy(address);
-
-                var enriched = vaults.Select(v =>
+                var enriched = new List<object>();
+                var next = Services.VBTCChainView.ForEachVault(string.IsNullOrEmpty(address) ? null : address, after, v =>
                 {
                     var c = VBTCContractV2.GetContract(v.SmartContractUID);
                     var active = Services.VBTCChainView.ActiveWithdrawal(v.SmartContractUID);
                     var kind = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.KindOf(v.SmartContractUID);
-                    return new
+                    enriched.Add(new
                     {
                         v.SmartContractUID,
                         v.OwnerAddress,
@@ -5564,13 +5578,17 @@ namespace VerifiedXCore.Bitcoin.Controllers
                         WithdrawalHistory = Services.VBTCChainView.WithdrawalHistory(v.SmartContractUID, c),
                         v.Name,
                         v.Description,
-                    };
-                }).ToList();
+                    });
+                });
 
+                var whole = !StateTreiStatusService.IsBeingReplaced();
                 return JsonConvert.SerializeObject(new
                 {
                     Success = true,
-                    Message = "Contract list retrieved",
+                    Message = next != null ? $"Part of the contract list retrieved: ask again with after={next} for more"
+                        : whole ? "Contract list retrieved" : "This node's state is being rebuilt, so contracts can be missing: ask again in a while",
+                    Complete = next == null && whole,
+                    Next = next,
                     Contracts = enriched
                 });
             }
