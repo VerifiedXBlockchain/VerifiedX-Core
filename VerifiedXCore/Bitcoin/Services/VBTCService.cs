@@ -386,12 +386,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>Tests only: runs between the backfill's look at an existing record and its write to it.</summary>
         internal static Action<string>? BeforeRecordWriteForTests;
 
-        internal static TokenizationV2Feature? VaultFeature(SmartContractMain vault)
-        {
-            var feature = vault.Features?.FirstOrDefault(f => f != null && f.FeatureName == FeatureName.TokenizationV2)?.FeatureFeatures;
-            return feature as TokenizationV2Feature
-                ?? (feature == null ? null : Newtonsoft.Json.JsonConvert.DeserializeObject<TokenizationV2Feature>(feature.ToString() ?? ""));
-        }
+        /// <summary>What a vault read from its code (SmartContractMain.GenerateSmartContractInMemory) says of itself; the read makes it as this class.</summary>
+        internal static TokenizationV2Feature? VaultFeature(SmartContractMain vault) =>
+            vault.Features?.FirstOrDefault(f => f != null && f.FeatureName == FeatureName.TokenizationV2)?.FeatureFeatures as TokenizationV2Feature;
 
         /// <summary>
         /// Whether a wallet record says what the chain's vault says of itself: its deposit address, validators, key, threshold,
