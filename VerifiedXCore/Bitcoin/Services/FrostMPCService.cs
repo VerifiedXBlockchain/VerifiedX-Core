@@ -570,10 +570,13 @@ namespace VerifiedXCore.Bitcoin.Services
             }
             // An attempt that is refused for want of a place is over in seconds: made one after another, the attempts were used up in half the
             // time the fee counts, and a place that came free after that was missed. They are spread over the blocks it counts in: one a block
-            // while there are enough, the last few further and further apart, and the last one a block before the fee counts no more.
+            // while there are enough, the last few further and further apart, and the last one a block before the fee counts no more. A part of it
+            // that was paid later, enough for a place, still wins one then.
             async Task WaitToAskAgain()
             {
-                var (counts, left) = (VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.BlocksAFeeStillCounts(ownerAddress, fee) - 1, attempts - run.Attempts);
+                long CountsFor(decimal paid) => VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.BlocksAFeeStillCounts(ownerAddress, paid) - 1;
+                var (counts, left) = (CountsFor(fee), attempts - run.Attempts);
+                if (counts <= 0) counts = CountsFor(VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.DkgPriorityFeePerPlace);
                 if (counts <= 0) return;
                 var blocks = Math.Max(1, counts >> (left - 1));
                 LogUtility.Log($"[FROST MPC] No room yet at {refusedLast.Count} validator(s): the next attempt, of {left} left, is made in {blocks} block(s). The priority fee counts for {counts + 1} more.",
