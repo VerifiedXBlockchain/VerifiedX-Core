@@ -696,7 +696,8 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Twenty creations of one server through its turns, at validators that each hold eight ceremonies of its network, with some that fail
         /// in turn: one refuses each start, others give no Round 1 commitment. A start its owner signed alone cannot be given up, and holds its
-        /// place for two minutes after it failed: the next ones wait for that, and all complete. (Eighty times as fast.)
+        /// place for two minutes after it failed: the next ones wait for that, and all complete, within the time that signature is good for.
+        /// (Eighty times as fast.)
         /// </summary>
         [Theory]
         [InlineData(6, false, 0, 0)]
@@ -718,6 +719,9 @@ namespace VerifiedXCore.Tests
             FrostMPCService.RecentDkgFailures.Clear();
             FrostMPCService.UnshownDkgFailures.Clear();
             using var waits = new Waits(speed: speed);
+            // The owners signed as the clock began. A creation waits no longer than their signatures are good for, here by the same clock.
+            var signaturesEnd = delegated ? double.MaxValue : FrostSessionStorage.DKG_START_MAX_AGE_SECONDS;
+            FrostMPCService.WaitBetweenAttempts = time => Pass(Math.Min(time.TotalSeconds, Math.Max(0, signaturesEnd - 30 - Now())));
             var priorLook = FrostMPCService.TurnLookedAtEvery;
             FrostMPCService.TurnLookedAtEvery = TimeSpan.FromMilliseconds(50);
             FrostMPCService.AttemptRunnerForTests = async (uid, session, participants, auth, wholeSet) =>
@@ -725,6 +729,7 @@ namespace VerifiedXCore.Tests
                 var (attempt, mine) = (new FrostMPCService.DkgAttempt { Error = "start" }, new List<double[]>());
                 foreach (var a in participants.Select(p => p.ValidatorAddress))
                 {
+                    if (Now() > signaturesEnd) { attempt.Failed[a] = "refused the DKG start (HTTP 403)"; attempt.RefusedStart.Add(a); continue; }
                     if (names.IndexOf(a) < refusing) { attempt.Failed[a] = "refused the DKG start (HTTP 409)"; attempt.RefusedStart.Add(a); continue; }
                     lock (held[a])
                     {
@@ -765,7 +770,6 @@ namespace VerifiedXCore.Tests
                         preSignedAuths: signedStarts == 64 ? null : SignedBeforehand(owner, uid, delegated ? CoordinatorKeyFor(uid) : null).Take(signedStarts).ToList());
                 })));
                 Assert.True(runs.All(r => r.Result != null), $"{runs.Count(r => r.Result != null)} of {creations} complete after {Now():0} s; {runs.FirstOrDefault(r => r.Result == null)?.Error}");
-                Assert.True(Now() < FrostSessionStorage.DKG_START_MAX_AGE_SECONDS, $"{Now():0} s");     // as long as the owners' signatures are good
             }
             finally
             {
