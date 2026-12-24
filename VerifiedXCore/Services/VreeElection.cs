@@ -426,17 +426,25 @@ namespace VerifiedXCore.Services
                 // From the seats' roles height the electors are the seats in force at the bond height, less the committee:
                 // bonded, aged 30 days, public, and not decided by whose heartbeats were mined. A seat's IP and key come
                 // from the registry where it has them; one with none can still ratify, and is never ranked as a candidate.
+                // From SeatRollCallHeight one the registry has none for, or only an older one, has the last address it announced
+                // before the set was taken: the committee chooses whose heartbeats blocks carry, and with those of the other
+                // seats left out only its own were candidates to succeed it.
                 var atAnchor = ActiveAtAnchor(anchor).Where(v => !string.IsNullOrEmpty(v.ValidatorAddress))
                     .GroupBy(v => v.ValidatorAddress, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
-                foreach (var seat in ValidatorSeats.SetInForceAt(bondHeight)?.Members ?? new List<string>())
+                var set = ValidatorSeats.SetInForceAt(bondHeight);
+                var kept = bondHeight >= Globals.SeatRollCallHeight ? set?.MemberAddresses : null;
+                for (var i = 0; i < (set?.Members.Count ?? 0); i++)
                 {
+                    var seat = set!.Members[i];
                     if (excluded.Contains(seat) || SlashedBy(seat, bondHeight)) continue;
+                    var ip = (kept != null && i < kept.Count ? kept[i] : null) ?? "";      // the store reads an empty text back as null
                     // The epoch is consensus (its ranking and the record built from it are the same on every node), so a
                     // seat's address comes from the chain's registry only. A seat with none is never ranked; the service still
                     // asks it for its signature at the address this node's directory holds (VreeService.ContactIp).
                     electors[seat] = latest.TryGetValue(seat, out var current) && !string.IsNullOrEmpty(current.IPAddress) ? current
-                        : atAnchor.TryGetValue(seat, out var then) && !string.IsNullOrEmpty(then.IPAddress) ? then
-                        : new VBTCValidator { ValidatorAddress = seat, IPAddress = "" };
+                        : atAnchor.TryGetValue(seat, out var then) && !string.IsNullOrEmpty(then.IPAddress)
+                            && (ip.Length == 0 || ip == then.IPAddress || anchor >= set.ChangePointHeight) ? then
+                        : new VBTCValidator { ValidatorAddress = seat, IPAddress = ip };
                 }
             }
             else
