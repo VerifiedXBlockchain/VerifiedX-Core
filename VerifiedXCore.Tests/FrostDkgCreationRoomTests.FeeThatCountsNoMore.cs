@@ -264,7 +264,7 @@ namespace VerifiedXCore.Tests
                 if (how == "cancelled") Assert.Equal(("The ceremony was cancelled.", 3), (run.Error, askedAt.Count));
                 else Assert.Equal(7, askedAt.Count);
                 if (how == "a place comes free") Assert.Equal(askedAt.Skip(1).Distinct(), askedAt.Skip(1));
-                Assert.True(progress > 2 * askedAt.Count, $"{progress} for {askedAt.Count} attempts");
+                Assert.True(progress >= askedAt.Count - 1 + askedAt.Count - 2, $"{progress} for {askedAt.Count} attempts");   // the start of each but the first, and each wait
             }
             finally { (FrostMPCService.AttemptRunnerForTests, Globals.BlockTime) = (null, priorTime); }
         }
@@ -372,6 +372,37 @@ namespace VerifiedXCore.Tests
                 Assert.Equal((signedBefore, earlier + sent), (signedBefore, chain.Paid));
                 Assert.True(FrostSessionStorage.LeaderTicketNow(owner.Address) >= 1M, "it is run as paid, and no validator counts its fee");
                 Assert.Empty(chain.Waiting());
+            }
+        }
+
+        /// <summary>
+        /// Where the creation's own fee cannot be sent, one of the owner's that still counts in the next block is relied on, though there would be too
+        /// few blocks left for it if another could be sent. The owner signed its own beforehand, on the nonce that the other one took since; or
+        /// it holds too little to pay twice. One that counts no more is not relied on.
+        /// </summary>
+        [Theory]
+        [InlineData(41, true)]
+        [InlineData(49, true)]
+        [InlineData(50, false)]                                                                 // the last block it counts in: not the next one
+        [InlineData(80, false)]
+        public async Task AnEarlierFee_IsReliedOnWhileItCounts_WhereTheCreationsOwnCannotBeSent(int blocksOld, bool reliedOn)
+        {
+            FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
+            foreach (var (lapsed, fee) in new[] { (true, 1M), (true, 3M), (false, 1M) })
+            {
+                var owner = NewKey();
+                Holds(owner.Address, lapsed ? 10M : FrostSessionStorage.MinDkgLeaderBalance + 1.5M);
+                if (!lapsed) InThisWallet(owner, 10M);
+                using var chain = new Miner(owner.Address);
+                var begunAt = Globals.LastBlock.Height;
+                var own = SignedFee(owner, fee);
+                var other = SignedFee(owner, fee);
+                foreach (var tx in other) { tx.Timestamp -= 60; Signed(tx, owner); }
+                await chain.Mine(true, other.ToArray());
+                Globals.LastBlock = new Block { Height = Globals.LastBlock.Height + blocksOld - 1, Hash = "b-later" };
+
+                Assert.Equal((lapsed, fee, reliedOn), (lapsed, fee, await chain.Until(lapsed ? DkgPriorityFee.SendAndWaitAsync(own, begunAt) : DkgPriorityFee.PayFromThisWalletAsync(owner.Address, begunAt))));
+                Assert.Equal((fee, 0), (chain.Paid, chain.Waiting().Count));                     // nothing was sent
             }
         }
     }

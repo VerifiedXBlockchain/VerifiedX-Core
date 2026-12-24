@@ -246,7 +246,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// owner's account), all of them or none, and waits until they are mined. A priority fee of the owner's still waiting to be
         /// mined is waited for first. Then what it paid is taken off that will still count once a fee sent now is mined: what it paid since the
         /// ceremony began where this is the priority fee it was asked for, and all of it where it chose a higher one. What counts no more wins no
-        /// place, and a ceremony can last longer than a fee counts. None is sent where it would leave the owner less than a
+        /// place, and a ceremony can last longer than a fee counts. Where none can be sent (it lapsed, or the owner holds too little), one that still
+        /// counts in the next block is relied on, for the little time it has. None is sent where it would leave the owner less than a
         /// ceremony's leader holds (<see cref="Models.FrostSessionStorage.MinDkgLeaderBalance"/>), or less than its stake, which it cannot
         /// spend (<see cref="ValidatorBond.LockedAmount"/>): it would be paid for nothing.
         /// </summary>
@@ -263,9 +264,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if (!await WaitUntilMinedAsync(waiting.Hash, tip, since)) return false;
             }
             tip = Globals.LastBlock?.Height ?? 0;
-            var stillCounts = tip - Models.FrostSessionStorage.DkgTicketBlocks + 1 + MinedWithinBlocks;
-            var left = fee - (fee > Models.FrostSessionStorage.DkgPriorityFeePerPlace
-                ? Models.FrostSessionStorage.LeaderTicketAhead(owner, MinedWithinBlocks) : Models.FrostSessionStorage.FeesPaid(owner, Math.Max(since + 1, stillCounts), tip));
+            decimal Paid(int ahead) => fee > Models.FrostSessionStorage.DkgPriorityFeePerPlace
+                ? Models.FrostSessionStorage.LeaderTicketAhead(owner, ahead) : Models.FrostSessionStorage.FeesPaid(owner, Math.Max(since + 1, tip - Models.FrostSessionStorage.DkgTicketBlocks + 1 + ahead), tip);
+            var left = fee - Paid(MinedWithinBlocks);
             if (left <= 0M) return true;
             left = ToSend(left);
 
@@ -277,12 +278,13 @@ namespace VerifiedXCore.Bitcoin.FROST
                 await Task.Delay(100);
                 payer = StateData.GetSpecificAccountStateTrei(owner);
             }
-            if (stillWanted?.Invoke() == false || signed(left, payer) is not { Count: > 0 } parts) return false;
+            if (stillWanted?.Invoke() == false) return false;
+            if (signed(left, payer) is not { Count: > 0 } parts) return Paid(1) >= fee;
             var keeps = Math.Max(Models.FrostSessionStorage.MinDkgLeaderBalance, ValidatorBond.LockedAmount(owner, tip + 1));
             if ((payer?.Balance ?? 0M) - parts.Sum(tx => tx.Fee) < keeps)
             {
                 LogUtility.Log($"[FROST MPC] Priority fee not sent: {owner} would be left with less than the {keeps} VFX it must keep, as a key ceremony's leader or for its stake.", "DkgPriorityFee.PayAsync");
-                return false;
+                return Paid(1) >= fee;
             }
             var from = Globals.LastBlock?.Height ?? 0;
             return await SendAsync(parts, stillWanted) && await WaitUntilMinedAsync(parts.Select(tx => tx.Hash).ToList(), from);
