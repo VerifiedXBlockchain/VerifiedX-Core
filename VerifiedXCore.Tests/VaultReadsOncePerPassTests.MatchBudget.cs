@@ -290,10 +290,17 @@ namespace VerifiedXCore.Tests
                 var flood = Enumerable.Range(0, 80).Select(n => RequestBy(Signers[0], shape.Vault, 10_000, 40 + n % 8)).ToList();
                 var tracked = RequestBy(Signers[0], shape.Vault, 10_000, 1);
                 await ValidThenApply(Next(retry: false), flood.Append(tracked).ToArray());
-                Assert.Equal(BtcWithdrawals.PinBudgetWaitingReason, Row(tracked, shape.Vault).WaitingReason);
-                // The rows held before it (the shape's and its own block's, about 130) are tried some 30 a block, half of them from
-                // the longest-held queue: it is tried within that, whatever the flood after it.
-                const int bound = 25;
+                var trackedRow = Row(tracked, shape.Vault);
+                Assert.Equal(BtcWithdrawals.PinBudgetWaitingReason, trackedRow.WaitingReason);
+                // Every block's start (but a 30th one's, which tries every waiting row) tries the longest-held row first, in full: so it
+                // is tried within as many blocks as rows come before it in that order, whatever the flood after it and whatever order
+                // the references (random from run to run) give the rows held with it.
+                static (long, long, string) Key(VaultWithdrawalRow r) => (BtcWithdrawals.HeldSince(r) ?? r.RequestVfxHeight, r.RequestVfxHeight, r.Ref);
+                var ahead = BtcAttestStore.WithdrawalsHeldByPinBudget()
+                    .Count(r => r.Ref != trackedRow.Ref && Comparer<(long, long, string)>.Create((a, b) =>
+                        a.Item1 != b.Item1 ? a.Item1.CompareTo(b.Item1) : a.Item2 != b.Item2 ? a.Item2.CompareTo(b.Item2) : string.CompareOrdinal(a.Item3, b.Item3))
+                        .Compare(Key(r), Key(trackedRow)) < 0);
+                var bound = ahead + ahead / (BtcAttestRules.TakeRetryBlocks - 1) + 2;
                 var blocks = 0;
                 for (; blocks < bound; blocks++)
                 {
@@ -304,7 +311,7 @@ namespace VerifiedXCore.Tests
                     await ValidThenApply(Next(retry: false), more);
                 }
                 var tried = Row(tracked, shape.Vault);
-                Assert.True(blocks < bound, $"still held after {bound} blocks");
+                Assert.True(blocks < bound, $"still held after {bound} blocks ({ahead} held before it)");
                 Assert.True(BtcAttestStore.WithdrawalsOf(shape.Vault, VaultWithdrawalState.Waiting).Count(w => w.WaitingReason == BtcWithdrawals.PinBudgetWaitingReason) > 50, "the flood is not held");
                 // Tried: paid, fixed, or waiting for something else, when its requester may cancel it.
                 if (tried.State == VaultWithdrawalState.Waiting)
