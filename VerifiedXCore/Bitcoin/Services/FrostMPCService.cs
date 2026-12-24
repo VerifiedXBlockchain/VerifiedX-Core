@@ -727,21 +727,6 @@ namespace VerifiedXCore.Bitcoin.Services
 
             for (int attempt = 1; attempt <= attempts; attempt++)
             {
-                // Validators don't count a re-key by its network, and refuse a leader that holds too little: neither takes a creation's place. One
-                // short of validators even with those that a wait brings back (at their most for its network) ends here, and does not wait for a place.
-                using var place = rekeyOf != null || !MayLead(ownerAddress) ? null
-                    : await PlaceFor(ownerAddress, everyone.Count > 0 && everyone.All(v => v.IsS3C), preSignedAuths is not { Count: > 0 } || ShortfallOf(everyone.Count - run.Excluded.Count + atItsMost.Count) != null ? null : async () =>
-                    {
-                        var left = LeftToWait();
-                        if (left > 0) await Wait(Math.Min(5, left));
-                        return left > 0 && stillWanted?.Invoke() != false;
-                    });
-                // Cancelled: it runs no more. Run on, it held at each validator the place the owner's next ceremony, and its fee, are for.
-                if (stillWanted?.Invoke() == false)
-                {
-                    run.Error = "The ceremony was cancelled.";
-                    break;
-                }
                 participants = participants.Where(v => !run.Excluded.ContainsKey(v.ValidatorAddress)).ToList();
                 var back = new List<KeyValuePair<string, (DkgSitsOut Why, string Reason, int Attempt)>>();
                 var shortfall = ShortfallOf(participants.Count - sittingOut.Count);
@@ -764,13 +749,14 @@ namespace VerifiedXCore.Bitcoin.Services
                     // Only for want of those where its network has as many ceremonies as it may: a place comes free there as one of them ends,
                     // and no fee wins one. They come back after a while, as ones that had no room: asked with those that want the fee, before
                     // it is paid. The waits are spaced so as to leave an attempt for each validator the floor can lose, and two for the fee; but
-                    // these too are used before the ceremony ends for want of a place.
+                    // these too are used before the ceremony ends for want of a place. The last of all waits to the end of the time, but not once
+                    // a fee is paid, which counts for some blocks only.
                     var left = attempts - run.Attempts;
                     var keptBack = fewAttempts ? 0 : Math.Max(0, spare - (run.Excluded.Count - atItsMost.Count)) + (feeAsked ? 0 : 2);
-                    if (WaitForAPlace(left <= 0 ? 0 : Math.Max(1, left - keptBack), LeftToWait()) is not { } seconds) break;
+                    var seconds = left == 1 && !feePaid ? LeftToWait() : WaitForAPlace(left <= 0 ? 0 : Math.Max(1, left - keptBack), LeftToWait()) ?? 0;
+                    if (seconds <= 0) break;
                     LogUtility.Log($"[FROST MPC] {atItsMost.Count} validator(s) have as many ceremonies from this leader's network as they take. Asking them again in {seconds:0} s.",
                         "FrostMPCService.CoordinateDKGCeremony");
-                    place?.Dispose();                                          // it holds none as it waits
                     await Wait(seconds);
                     waitedLast = true;
                     waitedFor.UnionWith(atItsMost.Keys);
@@ -781,6 +767,18 @@ namespace VerifiedXCore.Bitcoin.Services
                     attempt--;                                                 // none was run
                     continue;
                 }
+                // Its start is sent now, but for the wait for a place of this node's: that comes before a fee is paid, and after those above, so
+                // that none is waited for without a start to follow. Validators don't count a re-key by its network, and refuse a leader that
+                // holds too little: neither takes a creation's place.
+                using var place = rekeyOf != null || !MayLead(ownerAddress) ? null
+                    : await PlaceFor(ownerAddress, everyone.Count > 0 && everyone.All(v => v.IsS3C), preSignedAuths is not { Count: > 0 } ? null : async () =>
+                    {
+                        var left = LeftToWait();
+                        if (left > 0) await Wait(Math.Min(5, left));
+                        return left > 0 && stillWanted?.Invoke() != false;
+                    });
+                // Cancelled: it runs no more. Run on, it held at each validator the place the owner's next ceremony, and its fee, are for.
+                if (stillWanted?.Invoke() == false) break;
                 // No attempt left to spare on more of them taking turns: from here on nobody is left out for the budget, one that has no
                 // room is dropped, and those that asked for the fee come back though the floor holds without them.
                 if (NoneToSpare())
@@ -809,11 +807,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         (feePaid, feeNotPaid) = (paid, !paid);
                         LogUtility.Log($"[FROST MPC] {asking} validator(s) asked for the priority fee; " +
                             (paid ? "sent and mined, running again with them." : "it could not be paid."), "FrostMPCService.CoordinateDKGCeremony");
-                        if (stillWanted?.Invoke() == false)
-                        {
-                            run.Error = "The ceremony was cancelled.";
-                            break;
-                        }
+                        if (stillWanted?.Invoke() == false) break;
                     }
                     foreach (var (address, sits) in back)
                     {
@@ -913,6 +907,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     break; // nobody to drop: another attempt would fail the same way
             }
 
+            if (stillWanted?.Invoke() == false) run.Error = "The ceremony was cancelled.";
             if (atItsMost.Count > 0 && stillWanted?.Invoke() != false && ShortfallOf(everyone.Count - run.Excluded.Count) != null
                 && ShortfallOf(everyone.Count - run.Excluded.Count + atItsMost.Count) == null)
                 run.Error += $" {atItsMost.Count} validator(s) it needs have as many key ceremonies from this leader's network under way as they take: begin again once some of those have ended.";

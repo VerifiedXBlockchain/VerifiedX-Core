@@ -300,32 +300,34 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Short only of a validator that has as many of its network's as it takes, a web wallet's creation goes on: it waits for a place of this
-        /// node's (its failed start left one taken, beside seven others) and then for that validator. Its six starts so last for as long as it
-        /// may wait: asked again as soon as its place was free, it had used them before the validator had one.
+        /// Short only of a validator that has as many of its network's as it takes, a web wallet's creation goes on. Its six starts last for as long
+        /// as it may wait (<paramref name="hasRoomAt"/>, of 900 seconds), and it never waits without sending one after it: neither for that
+        /// validator nor for a place of this node's, of which its failed starts leave one taken (<paramref name="placeLeftFor"/>) beside the others.
         /// </summary>
-        [Fact]
-        public async Task ShortOnlyOfOneAtItsMost_ACreationsFewStartsLastAsLongAsItMayWait()
+        [Theory]
+        [InlineData(FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE - 1, FrostSessionStorage.DKG_UNPROGRESSED_SECONDS, 800)]
+        [InlineData(FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE - 1, 10_000, 800)]
+        [InlineData(0, FrostSessionStorage.DKG_UNPROGRESSED_SECONDS, 899)]
+        public async Task ShortOnlyOfOneAtItsMost_ACreationAsksItAgainForAsLongAsItMayWait(int placesOfOthers, int placeLeftFor, int hasRoomAt)
         {
-            var others = await PlacesOf(FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE - 1);
+            var others = await PlacesOf(placesOfOthers);
             using var waits = new Waits();
             FrostMPCService.PlaceLeftFor = TimeSpan.Zero;                          // the place left is taken here, for as long by the seconds waited
-            FrostMPCService.Place? left = null;
-            var leftUntil = 0.0;
+            var left = new List<(FrostMPCService.Place Place, double Until)>();
             FrostMPCService.WaitBetweenAttempts = time =>
             {
                 waits.Seconds += time.TotalSeconds;
-                if (waits.Seconds >= leftUntil) left?.Dispose();
+                left.Where(l => waits.Seconds >= l.Until).ToList().ForEach(l => l.Place.Dispose());
                 return Task.CompletedTask;
             };
             try
             {
                 using var attempts = new Attempts((_, participants) =>
                 {
-                    if (waits.Seconds >= 800) return null;
+                    if (waits.Seconds >= hasRoomAt) return null;
                     var refused = Refused(participants[0].ValidatorAddress, networkFull: true);
                     refused.Begun = true;                                          // the other three took it
-                    (left, leftUntil) = (FrostMPCService.PlaceFor("its own", false, null).Result, waits.Seconds + FrostSessionStorage.DKG_UNPROGRESSED_SECONDS);
+                    left.Add((FrostMPCService.PlaceFor("its own", false, null).Result, waits.Seconds + placeLeftFor));
                     return refused;
                 });
                 var owner = FundedKey();
@@ -333,7 +335,7 @@ namespace VerifiedXCore.Tests
                 var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, AllFour(), 51, participantShortfall: AllOfFour, preSignedAuths: SignedBeforehand(owner, uid, null));
                 Assert.True(run.Result != null, $"after {waits.Seconds:0} s and {attempts.Asked.Count} starts: {run.Error}");
             }
-            finally { left?.Dispose(); others.ForEach(p => p.Dispose()); }
+            finally { left.ForEach(l => l.Place.Dispose()); others.ForEach(p => p.Dispose()); }
             Assert.Equal(FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE, await PlacesFree());
         }
 
@@ -358,12 +360,14 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The priority fee is paid, and then a validator says that this network has as many ceremonies there as it may. The creation waits as
-        /// long as the fee counts at the validators, and no longer: they would ask for it again.
+        /// long as the fee counts at the validators, and no longer: they would ask for it again. Nor does the last of a web wallet's few starts wait
+        /// to the end of the time then: the fee counts for some blocks only.
         /// </summary>
         [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public async Task AfterTheFeeIsPaid_ACreationWaitsOnlyWhileItCounts(bool counts)
+        [InlineData(true, false)]
+        [InlineData(false, false)]
+        [InlineData(true, true)]
+        public async Task AfterTheFeeIsPaid_ACreationWaitsOnlyWhileItCounts(bool counts, bool fewStarts)
         {
             using var waits = new Waits();
             var owner = FundedKey();
@@ -378,8 +382,10 @@ namespace VerifiedXCore.Tests
             });
             var uid = FrostDkgAttestation.NewContractUid(owner.Address);
             var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, all, 51, participantShortfall: AllOfFour,
-                payPriorityFee: () => { paid++; if (counts) room.Paid = FrostSessionStorage.DkgPriorityFeePerPlace; return Task.FromResult(true); });
+                payPriorityFee: () => { paid++; if (counts) room.Paid = FrostSessionStorage.DkgPriorityFeePerPlace; return Task.FromResult(true); },
+                preSignedAuths: fewStarts ? SignedBeforehand(owner, uid, CoordinatorKeyFor(uid)).Take(3).ToList() : null);
             Assert.Equal((1, counts, counts), (paid, run.Result != null, waits.Seconds > 0));
+            Assert.InRange(waits.Seconds, 0, 1.25 * FrostSessionStorage.DKG_UNPROGRESSED_SECONDS);
         }
 
         /// <summary>Which of the refusals that validators of this version and of the last give a start for too many ceremonies is about its network.</summary>
