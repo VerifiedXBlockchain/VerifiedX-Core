@@ -90,14 +90,6 @@ namespace VerifiedXCore.Services
             return (null, null, null, null);
         }
 
-        // A line's leading whitespace stops at a line break ([^\S\n], not \s): with \s every line start of a body of blank
-        // lines scanned the rest of the body, the square of its length. Each declaration is found at its own line start
-        // either way, so what the search finds is unchanged.
-        private static readonly System.Text.RegularExpressions.Regex DeclaredUidLine =
-            new(@"^[^\S\n]*let\s+SmartContractUID\s*=\s*""([^""]*)""", System.Text.RegularExpressions.RegexOptions.Multiline);
-        private static readonly System.Text.RegularExpressions.Regex DeclaredMinterLine =
-            new(@"^[^\S\n]*let\s+MinterAddress\s*=\s*""([^""]*)""", System.Text.RegularExpressions.RegexOptions.Multiline);
-
         /// <summary>
         /// Reads the FIRST <c>let SmartContractUID</c> / <c>let MinterAddress</c> declarations from a body's
         /// source text (base64 → GZip → UTF-16, the mint encoding). Used only when the decompiler cannot
@@ -108,12 +100,70 @@ namespace VerifiedXCore.Services
             try
             {
                 var bytes = Convert.FromBase64String(body ?? "");
-                var text = System.Text.Encoding.Unicode.GetString(Utilities.SmartContractUtility.Decompress(bytes));
-                var uid = DeclaredUidLine.Match(text);
-                var minter = DeclaredMinterLine.Match(text);
-                return (uid.Success ? uid.Groups[1].Value : null, minter.Success ? minter.Groups[1].Value : null);
+                return DeclaredIn(System.Text.Encoding.Unicode.GetString(Utilities.SmartContractUtility.Decompress(bytes)));
             }
             catch { return (null, null); }
+        }
+
+        /// <summary>
+        /// The text each of the two names is given by the first line that declares it: white space at most, <c>let</c>, white
+        /// space, the name, <c>=</c> and a text in quotes. White space may hold line breaks everywhere but before <c>let</c>, and
+        /// a line ends at '\n' alone. Mints are judged by the answer, so what counts as a declaration may not change.
+        /// This work is in no count of what reading a body costs, so it goes over the text a few times at most, however it is written.
+        /// </summary>
+        internal static (string? Uid, string? Minter) DeclaredIn(string text)
+        {
+            string? uid = null, minter = null;
+            var at = 0;
+            SkipWhiteSpace(text, ref at, out _);
+            while (at < text.Length && (uid == null || minter == null)) // each time at the first word of a line
+            {
+                var firstOfLine = false; // whether at is that again, of a later line: the white space just skipped broke the line
+                if (Take(text, ref at, "let") && SkipWhiteSpace(text, ref at, out firstOfLine))
+                {
+                    var isUid = Take(text, ref at, "SmartContractUID");
+                    if (isUid || Take(text, ref at, "MinterAddress"))
+                    {
+                        SkipWhiteSpace(text, ref at, out firstOfLine);
+                        if (Take(text, ref at, "="))
+                        {
+                            SkipWhiteSpace(text, ref at, out firstOfLine);
+                            if (Take(text, ref at, "\""))
+                            {
+                                firstOfLine = false;
+                                var end = text.IndexOf('"', at);
+                                if (end < 0) break; // no quote follows, so no later declaration is whole either
+                                if (isUid) uid ??= text.Substring(at, end - at);
+                                else minter ??= text.Substring(at, end - at);
+                            }
+                        }
+                    }
+                }
+                if (firstOfLine) continue;
+                at = text.IndexOf('\n', at); // from here, not past the quotes: a line within them counts too
+                if (at < 0) break;
+                SkipWhiteSpace(text, ref at, out _);
+            }
+            return (uid, minter);
+        }
+
+        /// <summary>Moves <paramref name="at"/> past <paramref name="word"/> if it is there.</summary>
+        private static bool Take(string text, ref int at, string word)
+        {
+            if (!text.AsSpan(at).StartsWith(word)) return false;
+            at += word.Length;
+            return true;
+        }
+
+        /// <summary>Moves <paramref name="at"/> past the white space there; false for none. <paramref name="brokeLine"/>: it held a line break.</summary>
+        private static bool SkipWhiteSpace(string text, ref int at, out bool brokeLine)
+        {
+            var end = at;
+            while (end < text.Length && char.IsWhiteSpace(text[end])) end++;
+            var skipped = text.AsSpan(at, end - at);
+            brokeLine = skipped.Contains('\n');
+            at = end;
+            return skipped.Length > 0;
         }
 
         /// <summary>
