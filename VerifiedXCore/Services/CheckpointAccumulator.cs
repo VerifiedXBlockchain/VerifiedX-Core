@@ -52,6 +52,8 @@ namespace VerifiedXCore.Services
         /// block's keys; and the deletions keep up with what the folds make. About 2.5 s at most on the test machine.
         /// </summary>
         internal static int FoldBudget = 24_576;
+        /// <summary>About how much work of rows a fold reads at once from one collection ahead of what it takes (<see cref="WorkOf"/>).</summary>
+        internal const int PartWork = 4_096;
         /// <summary>The seeks one read transaction of the rows' store serves (<see cref="ReadKeys"/>).</summary>
         internal const int SeeksPerReadTransaction = 2_000;
         /// <summary>Test seam: false turns the fold off (each checkpoint then reads all its epoch's keys, as before).</summary>
@@ -868,20 +870,23 @@ namespace VerifiedXCore.Services
                 var places = new string?[sources.Count];                      // the last row read of each, to read on after it
                 var done = new bool[sources.Count];
                 var written = new List<(long Height, int Source, BsonValue Key, string Place)>();
-                long work = 0;
-                // Read a part at a time, each read whole before the next, so no two reads of one store are open at once.
-                const int part = 512;
+                long work = 0;                                                   // of the rows below the block before's height
+                // Read a part at a time, each read whole before the next, so no two reads of one store are open at once. A part
+                // is sized by the work of the last row read from that collection, so that what is read and held ahead of what is
+                // taken stays about PartWork's worth, however large the rows: one row at a time when they are large.
+                var lastWork = new long[sources.Count];
                 void Fill(int s)
                 {
                     if (done[s] || buffers[s].Count > 0) return;
                     var start = places[s] is { } place ? FromPlace(place, after: true) : StartOf(s, partial, from);
-                    // No more rows than the budget has room for (each costs at least one), and every one read is counted.
-                    var room = (int)Math.Clamp(FoldBudget - work, 1, part);
+                    // The first part small (no row's work is known yet), then by the work of the last row read.
+                    var room = lastWork[s] == 0 ? 8 : (int)Math.Clamp(PartWork / lastWork[s], 1, 512);
                     var rows = colls[s].Find(start, limit: room).ToList();
                     RowsChosenFromForTests += rows.Count;
                     foreach (var row in rows)
                     {
                         if (row["LastModifiedHeight"].AsInt64 > height) { done[s] = true; break; }
+                        lastWork[s] = WorkOf(row);
                         buffers[s].Enqueue(row);
                     }
                     if (rows.Count < room) done[s] = true;
@@ -894,9 +899,12 @@ namespace VerifiedXCore.Services
                     buffers[s] = new Queue<BsonDocument>();
                 }
                 var exhausted = false;
+                // The rows of the block before (at height) are all taken, whatever their work: what one block can write, about
+                // what that block's own apply did, so the folds keep up with the blocks and the checkpoint is left only its own
+                // block's rows. Rows below that height (a backlog, after the folds were taken back or did not run) are taken while
+                // their work stays within the budget, and the rows of the block before only once they are all taken.
                 while (true)
                 {
-                    if (written.Count > 0 && work >= FoldBudget) break;      // before reading on: no row read past the budget
                     var next = -1;
                     for (var s = 0; s < sources.Count; s++)
                     {
@@ -904,9 +912,11 @@ namespace VerifiedXCore.Services
                         if (buffers[s].Count > 0 && (next < 0 || buffers[s].Peek()["LastModifiedHeight"].AsInt64 < buffers[next].Peek()["LastModifiedHeight"].AsInt64)) next = s;
                     }
                     if (next < 0) { exhausted = true; break; }
+                    var at = buffers[next].Peek()["LastModifiedHeight"].AsInt64;
+                    if (at < height && written.Count > 0 && work >= FoldBudget) break;   // the backlog's budget spent
                     var row = buffers[next].Dequeue();
-                    written.Add((row["LastModifiedHeight"].AsInt64, next, KeyOf(row, sources[next].Tag), FoldOrderOf.ExecuteScalar(row).AsString));
-                    work += WorkOf(row);
+                    written.Add((at, next, KeyOf(row, sources[next].Tag), FoldOrderOf.ExecuteScalar(row).AsString));
+                    if (at < height) work += WorkOf(row);
                 }
                 if (written.Count == 0 && partial == null && from >= height) return;
 
