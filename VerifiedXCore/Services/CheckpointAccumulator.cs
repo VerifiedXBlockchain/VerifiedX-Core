@@ -172,7 +172,11 @@ namespace VerifiedXCore.Services
 
         /// <summary>Whether a later entry's row is among <paramref name="rows"/> (its key's, just read), and still larger than <see cref="LargeRowWork"/>.</summary>
         private static bool StillLarge(IReadOnlyList<BsonDocument> rows, BsonDocument entry) =>
-            rows.Any(r => CheckpointCommitment.Canonical(r["_id"]) == CheckpointCommitment.Canonical(entry["RowId"]) && WorkOf(r) > LargeRowWork);
+            LargeIds(rows).Contains(CheckpointCommitment.Canonical(entry["RowId"]));
+
+        /// <summary>The ids (canonical) of those of <paramref name="rows"/> larger than <see cref="LargeRowWork"/>.</summary>
+        private static HashSet<string> LargeIds(IReadOnlyList<BsonDocument> rows) =>
+            rows.Where(r => WorkOf(r) > LargeRowWork).Select(r => CheckpointCommitment.Canonical(r["_id"])).ToHashSet(StringComparer.Ordinal);
 
         /// <summary>
         /// A later entry with its place among the Pending ones (Queue, indexed), the order spare budget folds them in: those not yet
@@ -817,7 +821,8 @@ namespace VerifiedXCore.Services
                 // - one Folded this epoch is kept: its row was large when folded, and any write since was met by a fold (which
                 //   makes it Pending) or is among the rows left (above).
                 var laterRows = Later(d);
-                var takenLater = new Dictionary<string, IReadOnlyList<BsonDocument>>(StringComparer.Ordinal);
+                // Of each key taken in, only which of its rows are still large is kept, not the rows: one key's rows at a time.
+                var takenLater = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
                 foreach (var e in laterRows.Find(BsonExpression.Create("State > @0", LaterState.Idle)).OrderBy(e => e["_id"].AsString, StringComparer.Ordinal).ToList())
                 {
                     if (!sources.TryGetValue(e["Tag"].AsString, out var ls) || ls.Db() is not { } ldb) continue;
@@ -828,12 +833,13 @@ namespace VerifiedXCore.Services
                     else if (!pending) keep = true;
                     else
                     {
-                        if (!takenLater.TryGetValue(named, out var rowsNow))
+                        if (!takenLater.TryGetValue(named, out var stillLarge))
                         {
                             LaterTakenInForTests++;
-                            takenLater[named] = rowsNow = Refresh(ls.Tag, Source(ldb, ls.Coll, ls.Tag), e["Key"], CheckpointCommitment.DefaultFields(ls.Tag, ldb), healing: false, spell: spelling);
+                            var rowsNow = Refresh(ls.Tag, Source(ldb, ls.Coll, ls.Tag), e["Key"], CheckpointCommitment.DefaultFields(ls.Tag, ldb), healing: false, spell: spelling);
+                            takenLater[named] = stillLarge = LargeIds(rowsNow);
                         }
-                        keep = StillLarge(rowsNow, e);
+                        keep = stillLarge.Contains(CheckpointCommitment.Canonical(e["RowId"]));
                     }
                     if (!keep) laterRows.Delete(e["_id"]);
                     else { e["State"] = LaterState.Idle; e.Remove("Since"); laterRows.Update(Queued(e)); }

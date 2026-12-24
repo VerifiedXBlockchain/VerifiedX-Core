@@ -1896,6 +1896,34 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// 200 accounts of 1,000 tokens each passed by the folds and left Pending (no fold after with budget to spare): the
+        /// checkpoint takes their keys in one at a time, and what it holds at once stays about one key's rows, not all of them
+        /// (they are over 300 MB as documents). The checkpoint is the one built whole, and every entry is kept, still large.
+        /// </summary>
+        [Fact]
+        public void ACheckpointTakingInManyLargePendingKeys_HoldsOneKeysRowsAtATime()
+        {
+            const int accounts = 200;
+            var tokens = Enumerable.Range(0, 1_000).Select(t => TokenAccount.CreateTokenAccount($"uid-{t}", $"Token number {t}", $"TK{t}", 5M, 2, Gate - 40)).ToList();
+            AccountStateTrei Heavy(int i, decimal balance) => new AccountStateTrei { Key = $"xHeavy{i:D3}", Balance = balance, TokenAccounts = tokens };
+            At(Gate - 40, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, accounts).Select(i => Heavy(i, 1M)).ToList()));
+            Checkpoint(Gate);
+            At(Gate + 1, () =>
+            {
+                foreach (var a in StateData.GetAccountStateTrei().Find(x => x.Key.StartsWith("xHeavy")).ToList()) { a.Balance = 2M; StateData.GetAccountStateTrei().UpdateSafe(a); }
+            });
+            var passed = CheckpointAccumulator.RowsPassedForTests;
+            Start(Gate + 2);                                                                     // passed, Pending
+            Assert.Equal(accounts, CheckpointAccumulator.RowsPassedForTests - passed);
+            for (var b = 3; b <= 10; b++) StartWithoutFold(Gate + b);
+            var taken = CheckpointAccumulator.LaterTakenInForTests;
+            var most = MostKeptDuring(() => Checkpoint(Gate + 10));
+            Assert.Equal(accounts, CheckpointAccumulator.LaterTakenInForTests - taken);
+            Assert.Equal(accounts, LaterEntries());
+            Assert.InRange(most, 0, 64L * 1024 * 1024);
+        }
+
+        /// <summary>
         /// A large contract passed, its entry left Idle by the checkpoint, then the contract burnt in the next epoch with no
         /// fold meeting a row of it: the checkpoint drops the entry with the removal note, so no entry outlives its row. Every
         /// checkpoint is the one built whole.
