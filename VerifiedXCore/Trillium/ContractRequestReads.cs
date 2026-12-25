@@ -18,9 +18,10 @@ namespace VerifiedXCore.Trillium
     /// node's processors, and the others wait for a place. They are taken where the code is run or parsed (<see cref="Place"/>), so a
     /// route has them without asking.
     /// A read that has begun to wait is never refused: many callers take a read that failed for an answer ("not a vault", "no holders").
-    /// Its wait holds a thread (<see cref="Threads"/>), so requests are held back before that, at the door (<see cref="EnterAsync"/>): of
-    /// the routes seen to read contract code, <see cref="MostInside"/> requests are worked on at a time. One that finds no room waits
-    /// there, holding no thread, and is told the node is busy once that took <see cref="DoorWaitMs"/>, with nothing done for it yet.
+    /// Its wait holds a thread (<see cref="Threads"/>), so requests are held back before that, at the door (<see cref="EnterAsync"/>): of the
+    /// routes that read contract code (<see cref="ContractReadingRoutes"/>, and any other seen to), <see cref="MostInside"/> requests are
+    /// worked on at a time. One that finds no room waits there, holding no thread, and is told the node is busy once that took
+    /// <see cref="DoorWaitMs"/>, with nothing done for it yet.
     /// Both go round the callers (<see cref="RemoteIp.Group"/>), so one caller's many requests do not keep another's waiting, and this
     /// machine's own (<see cref="Request.Own"/>), its owner's wallet, find room and a place however many others ask.
     /// What waits here holds nothing a block needs: no lock, and no query of the state (SmartContractStateTrei.OneByOne).
@@ -78,7 +79,7 @@ namespace VerifiedXCore.Trillium
 
         private static readonly object Gate = new();
         private static readonly Dictionary<string, Caller> Callers = new(StringComparer.Ordinal);
-        private static readonly HashSet<Endpoint> Routes = new(); // those that were seen to read contract code
+        private static readonly HashSet<Endpoint> Routes = new(); // those that were seen to read contract code, beside ContractReadingRoutes
         private static readonly HashSet<Request> Inside = new();
         private static readonly List<Request> Door = new();
         private static readonly List<(Request Of, TaskCompletionSource<bool> Placed)> Line = new();
@@ -184,7 +185,7 @@ namespace VerifiedXCore.Trillium
         {
             lock (Gate)
             {
-                if (request.Route == null || !Routes.Contains(request.Route)) return true;
+                if (request.Route == null || !(Routes.Contains(request.Route) || ContractReadingRoutes.Names.Contains(ContractReadingRoutes.NameOf(request.Route) ?? ""))) return true;
                 var caller = Of(request.Caller);
                 if (HasRoom(request, caller.Inside, Inside.Count, MostInside)) { CountInside(request); return true; }
                 if (!HasRoom(request, caller.AtDoor, Door.Count, MostAtDoor)) { Forget(request.Caller); return false; }

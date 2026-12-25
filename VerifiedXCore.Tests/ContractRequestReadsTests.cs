@@ -317,6 +317,27 @@ namespace VerifiedXCore.Tests
             await Until(() => Now == default, "nothing is left behind");
         }
 
+        /// <summary>A route that reads contract code is held back from its first requests on, before it was seen to read.</summary>
+        [Fact]
+        public async Task ARoutesFirstRequests_AreHeldBackToo()
+        {
+            await Start();
+            using var api = Host<Startup>();
+            using var arbiter = Host<ArbiterStartup>();
+            ContractRequestReads.MostInside = 4;
+            var named = Enumerable.Range(0, 12).Select(_ => Stored()).ToList();
+            foreach (var uid in named) _held[BodyOf(uid)] = true;
+            var asked = named.Select((uid, i) => AskFor(api, uid, $"10.{2 + i}.0.1")).ToList();
+            await Until(() => Now is (4, 8, 2, 2), "four are let in");
+            _release.Set();
+            Assert.All(await Task.WhenAll(asked), a => Assert.Equal(HttpStatusCode.OK, a.Status));
+
+            ContractRequestReads.MostInside = ContractRequestReads.MostAtDoor = 0;
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, (await Ask(arbiter, "/getsignedmultisig", "{}")).Status);
+            Assert.Equal(HttpStatusCode.OK, (await Ask(arbiter, "/")).Status);
+            await Until(() => Now == default, "nothing is left behind");
+        }
+
         /// <summary>A read that is not done when its request gives up keeps its place until it is.</summary>
         [Fact]
         public async Task AReadThatOutlastsItsRequest_KeepsItsPlace()
