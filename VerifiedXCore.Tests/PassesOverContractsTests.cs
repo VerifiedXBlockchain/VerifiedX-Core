@@ -631,7 +631,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// What this node does itself for each vault once a server answered is part of a plan's time, so the same plan goes over the same
-        /// vaults whether the servers are asked or their answers are kept; and it reads the bridge exits once, not for every vault.
+        /// vaults whether the servers are asked or their answers are kept; and of the bridge exits it reads none but those that its
+        /// vaults' own withdrawals name the Bitcoin transactions of, here none.
         /// </summary>
         [Fact]
         public async Task WhatFollowsABitcoinServersAnswer_CountsInAPlansShare()
@@ -645,6 +646,7 @@ namespace VerifiedXCore.Tests
                     Timestamp = 1, RequestBlockHeight = 1, Status = VBTCWithdrawalStatus.Completed, IsCompleted = true, BTCTxHash = "aa" + vault[..32], CompletionTimestamp = 2,
                 }));
             for (var (complete, asks) = (false, 0); !complete; Assert.True(++asks < 20)) VBTCChainView.VaultsFor(owner, out complete);
+            BridgeBurnLookupTests.FillThePast(50);
             var reads = BridgeStoreReads.Open();
             using var server = new FakeElectrum(("a", true, 1M));
             var (answer, priorLookup, ownMs) = (DepositBalanceLookup.QueryServer, CompletedWithdrawalConfirmation.LookupTransaction, 0);
@@ -669,7 +671,10 @@ namespace VerifiedXCore.Tests
                     var exits = await reads.DuringAsync(async () => made = await plan());
                     Assert.True(made.Ok, made.Error);
                     Assert.Equal(before, Reads);                                       // no vault's code is run again
-                    Assert.Single(exits, r => r.Collection == VBTCBridgeBtcExitState.CollectionName);
+                    exits.RemoveAll(r => r.Collection != VBTCBridgeBtcExitState.CollectionName);
+                    Assert.NotEmpty(exits);
+                    Assert.Empty(BridgeStoreReads.Full(exits));
+                    Assert.Equal(0, exits.Sum(r => r.Records));
 
                     ownMs = VBTCChainView.PassShare.MostMsItsVaults / 10;
                     DepositBalanceLookup.ClearCache();
