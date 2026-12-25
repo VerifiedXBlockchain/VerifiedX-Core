@@ -703,7 +703,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var through = BtcAttestStore.GetMeta(db)?.EventsThroughHeight ?? 0;
             var neverPinnedToo = vfxHeight >= Globals.ExitPartUnpaidRefundHeight;
             using var apart = CountPinWorkApart(); // held back by each other alone: a burner's refund does not wait for as long as others keep the blocks' budgets spent
-            foreach (var stranded in BtcAttestStore.WithdrawalsInState(VaultWithdrawalState.Waiting, db)
+            // From Globals.WithdrawalMatchBudgetHeight the waiting exit parts alone are read (the index on since when a row waits keeps them
+            // apart): every waiting row read took 2.7 s of a 30th block at 360,000 of them. The same rows, in the same order.
+            var waiting = vfxHeight >= Globals.WithdrawalMatchBudgetHeight ? BtcAttestStore.WaitingExitPartsBefore(long.MaxValue, db) : BtcAttestStore.WithdrawalsInState(VaultWithdrawalState.Waiting, db);
+            foreach (var stranded in waiting
                          .Where(r => r.IsBridgeExit
                              && (r.ReopenedAtBitcoinHeight > 0
                                  ? through >= r.ReopenedAtBitcoinHeight + BtcAttestRules.ExitReopenBurialBlocks + BtcAttestRules.ExitPartRefundBlocks
