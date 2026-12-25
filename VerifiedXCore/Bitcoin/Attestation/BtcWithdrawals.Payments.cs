@@ -598,9 +598,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// coins it writes: in a report for its budget, in a pass of a block's apply for the block's, and outside one (an exit's own
         /// routes) for the block's too, without holding anything back.
         /// </summary>
-        private static void ChargeSettlement(int coins, long vfxHeight, LiteDatabase? db)
+        private static void ChargeSettlement(int coins, long vfxHeight, LiteDatabase? db, int keyLookups = 0)
         {
-            var units = PinFixCharge + PinCoinWriteCharge * coins;
+            var units = PinFixCharge + PinCoinWriteCharge * coins + (vfxHeight >= Globals.WithdrawalMatchBudgetHeight ? keyLookups : 0);
+            if (_partCharges != null) { _partCharges += units; return; } // a large vault's part: counted against its own share
             if (_chargingCloses && _pinBudget != null) { _pinBudget.Closes += units; return; } // a close matched first, settled
             if (ReportBudgeted(vfxHeight, db)) ChargeReport(vfxHeight, db, units);
             else if (MatchBudgeted(vfxHeight, db)) ChargePinWork(vfxHeight, units);
@@ -1454,8 +1455,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// vault's key scripts (those a pass or the report being applied has, no key being written meanwhile, or read once for it):
         /// each output was looked up one by one. The same sum.
         /// </summary>
-        private static long ChangeToItsVault(string vault, IReadOnlyList<BtcTxOutput> outputs, BtcTxOutput paid, LiteDatabase? db)
+        private static long ChangeToItsVault(string vault, IReadOnlyList<BtcTxOutput> outputs, BtcTxOutput paid, LiteDatabase? db) =>
+            ChangeToItsVault(vault, outputs, paid, db, out _);
+
+        /// <summary>The same, and how many key scripts were looked up for it (a settlement counts them: one each).</summary>
+        private static long ChangeToItsVault(string vault, IReadOnlyList<BtcTxOutput> outputs, BtcTxOutput paid, LiteDatabase? db, out int lookups)
         {
+            lookups = 0;
             // Outside a pass and a report (an exit's own routes) the vault's keys are read once for it (OwnScriptsOf).
             var known = string.IsNullOrEmpty(vault) ? null : OwnScriptsOf(vault, db);
             var ofVault = new Dictionary<string, bool>(StringComparer.Ordinal);
@@ -1465,8 +1471,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (output == paid) continue;
                 var script = output.ScriptHex ?? "";
                 if (!ofVault.TryGetValue(script, out var isOfVault))
-                    ofVault[script] = isOfVault = (known == null || known.Contains(script))
-                        && BtcAttestStore.ScriptRow(output.ScriptHex, db)?.SmartContractUID == vault;
+                {
+                    var candidate = known == null || known.Contains(script);
+                    if (candidate) lookups++;
+                    ofVault[script] = isOfVault = candidate && BtcAttestStore.ScriptRow(output.ScriptHex, db)?.SmartContractUID == vault;
+                }
                 if (isOfVault) change += output.Sats;
             }
             return change;
@@ -1480,8 +1489,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static void SettleByPayment(VaultWithdrawalRow row, string txid, string txHex, List<string> inputs, long inputSats, IReadOnlyList<BtcTxOutput> outputs, BtcTxOutput paid,
             Transaction? report, long vfxHeight, LiteDatabase? db)
         {
-            ChargeSettlement(inputs.Count, vfxHeight, db); // from Globals.WithdrawalMatchBudgetHeight
-            var change = ChangeToItsVault(row.SmartContractUID, outputs, paid, db);
+            var change = ChangeToItsVault(row.SmartContractUID, outputs, paid, db, out var lookups);
+            ChargeSettlement(inputs.Count, vfxHeight, db, lookups); // from Globals.WithdrawalMatchBudgetHeight, the key look-ups too
             row.Pins.Add(new VaultPin
             {
                 Txid = txid, TxHex = txHex, Inputs = inputs, DestinationSats = paid.Sats, ChangeSats = change, FeeSats = inputSats - outputs.Sum(o => o.Sats),

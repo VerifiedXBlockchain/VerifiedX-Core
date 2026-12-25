@@ -42,6 +42,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// together take about what a full budget does).
         /// </summary>
         public const int PartUnitsPerCharge = 2, PartWorkPerCharge = 20;
+        /// <summary>
+        /// The most a part counts, its reading, its matching and its settlements (each as a fix: PinFixCharge and PinCoinWriteCharge a coin)
+        /// together: a share of its own, a fifth of the block's budget, at least one row a part. It is added to the block's budget, so a
+        /// block with a part tries that much less elsewhere, never more than the share.
+        /// </summary>
+        public const int PartShare = PinCoinReadBudget / 5;
+        private static long PartShareNow => (PinCoinReadBudgetForTests ?? PinCoinReadBudget) / 5;
+        /// <summary>What the settlements of the part being run have counted; null outside one.</summary>
+        [ThreadStatic] private static long? _partCharges;
         /// <summary>The most a standing mark reads of the payments written since it; past that the row needs a part again, from where it was.</summary>
         public const long MarkUnits = 2_000;
         /// <summary>The most rows a block's turn takes out of the turns as no longer belonging there, before it gives a part.</summary>
@@ -336,11 +345,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var finished = 0;
             VaultShortfall? current = null;
             var outerScripts = _settlingScripts;
+            long Counted() => units / PartUnitsPerCharge + work / PartWorkPerCharge + (_partCharges ?? 0);
+            _partCharges = 0;
             try
             {
                 foreach (var row in ordered)
                 {
-                    if (work >= (TurnWorkForTests ?? TurnWork) && finished > 0) break;
+                    if ((work >= (TurnWorkForTests ?? TurnWork) || Counted() >= PartShareNow) && finished > 0) break;
                     var mark = row.MatchMark!;
                     if (row.State != VaultWithdrawalState.Waiting) continue;
                     if (!Matchable(row, vfxHeight)) { LeaveTurns(row, db); continue; }
@@ -374,9 +385,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     BtcAttestStore.SaveWithdrawal(row, db, reasonOnly: true);
                 }
             }
-            finally { _settlingScripts = outerScripts; }
+            finally
+            {
+                _settlingScripts = outerScripts;
+                PartCountedForTests = Counted();
+                _partCharges = null;
+            }
             if (_pinBudget is { } budget && budget.Height == vfxHeight && ReferenceEquals(budget.Db, db))
-                budget.Used += units / PartUnitsPerCharge + work / PartWorkPerCharge; // the part counts for the block's budget
+                budget.Used += PartCountedForTests; // the part's share counts for the block's budget
             // Every row still in the pass goes behind the other vaults' rows in the turns.
             var left = BtcAttestStore.PassRowsOf(vault, db);
             foreach (var row in left.Where(r => r.TurnKey != TurnKeyOf(vfxHeight, r)))
@@ -398,6 +414,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static bool After((long Height, string Id) place, long height, string? id) =>
             place.Height > height || place.Height == height && string.CompareOrdinal(place.Id, id ?? "") > 0;
 
+        /// <summary>Tests only: what the last part counted (reading, matching, settlements).</summary>
+        internal static long PartCountedForTests;
         /// <summary>Tests only: the units the last part read.</summary>
         internal static long TurnPartUnitsForTests;
 
