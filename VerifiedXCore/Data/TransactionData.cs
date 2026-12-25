@@ -2154,11 +2154,12 @@ namespace VerifiedXCore.Data
                                                         if (otscUID == scUID)
                                                         {
                                                             var otTokenTicker = jobj["TokenTicker"]?.ToObject<string?>();
-                                                            var otAmount = jobj["Amount"]?.ToObject<decimal?>();
                                                             if (otFunction != null)
                                                             {
                                                                 if (otFunction == "TokenTransfer()" || otFunction == "TokenBurn()")
                                                                 {
+                                                                    // Read for these two alone: any other call may carry an Amount that is no number.
+                                                                    var otAmount = jobj["Amount"]?.ToObject<decimal?>();
                                                                     if (otAmount != null)
                                                                     {
                                                                         if (otTokenTicker == tokenTicker)

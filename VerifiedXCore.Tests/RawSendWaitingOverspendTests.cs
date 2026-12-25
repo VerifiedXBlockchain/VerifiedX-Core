@@ -118,11 +118,11 @@ namespace VerifiedXCore.Tests
             });
         }
 
-        private Transaction Signed(TransactionType type, decimal amount, long nonce, object? data = null)
+        private Transaction Signed(TransactionType type, decimal amount, long nonce, object? data = null, string? to = null)
         {
             var tx = new Transaction
             {
-                Timestamp = TimeUtil.GetTime(), FromAddress = _sender.Address, ToAddress = _other.Address, Amount = amount.ToNormalizeDecimal(), Fee = 0, Nonce = nonce,
+                Timestamp = TimeUtil.GetTime(), FromAddress = _sender.Address, ToAddress = to ?? _other.Address, Amount = amount.ToNormalizeDecimal(), Fee = 0, Nonce = nonce,
                 TransactionType = type, Data = data is string s ? s : data == null ? null : JsonConvert.SerializeObject(data),
             };
             tx.Fee = decimal.Parse(FeeCalcService.CalculateTXFee(tx).ToString("0.############")); // as a JSON number keeps it
@@ -334,6 +334,24 @@ namespace VerifiedXCore.Tests
 
             Assert.True((string?)answer["Result"] == "Success", answer.ToString(Formatting.None));
             Assert.Contains(call.Hash, Pooled());
+        }
+
+        /// <summary>A token owner's waiting call that moves no token, with an Amount that is no number, is no reason to refuse its token transfer.</summary>
+        [Fact]
+        public async Task SendRawTransaction_ATokenTransferBesideAWaitingTokenCallWhoseAmountIsNoNumber_IsSentAndAPeerTakesIt()
+        {
+            var token = SmartContractStateTrei.GetSmartContractState(Token)!;
+            token.TokenDetails!.ContractOwner = _sender.Address;
+            SmartContractStateTrei.UpdateSmartContract(token);
+            var pause = Signed(TransactionType.NFT_TX, 0M, 0, new { Function = "TokenPause()", ContractUID = Token, FromAddress = _sender.Address, Pause = true, Amount = "none" }, "Token_Base");
+            await Waits(pause);
+            var send = SendToken(1);
+            Assert.True(await APeerTakes(send));
+
+            var answer = await Submit(send);
+
+            Assert.True((string?)answer["Result"] == "Success", answer.ToString(Formatting.None));
+            Assert.Contains(send.Hash, Pooled());
         }
 
         /// <summary>
