@@ -1,6 +1,5 @@
 ﻿using NBitcoin;
 using Newtonsoft.Json;
-using Newtonsoft.Json.Linq;
 using VerifiedXCore.Bitcoin.ElectrumX.Request;
 using VerifiedXCore.Bitcoin.ElectrumX.Response;
 using VerifiedXCore.Bitcoin.ElectrumX.Results;
@@ -53,6 +52,9 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         /// False means it could not be reached or did not answer in time: the server-health signal.
         /// </summary>
         public bool LastCallAnswered { get; private set; }
+
+        /// <summary>The bytes the server sent for the last command, those of an answer that was given up included.</summary>
+        public int LastAnswerBytes { get; private set; }
 
         /// <summary>Why the last command did not succeed, for logs.</summary>
         public string? LastFailure { get; private set; }
@@ -156,16 +158,17 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             }
         }
 
+        /// <summary>
+        /// An answer is one line: the protocol ends each with a line feed and has none inside. So each piece is looked at once
+        /// for the end, and the text is made once, when it is whole: the work grows with the answer's length and no faster.
+        /// </summary>
         private async Task<string> ReadAnswer(byte[] requestData, CancellationToken token)
         {
             var stream = Stream ?? throw new IOException("not connected");
             await stream.WriteAsync(requestData, 0, requestData.Length, token);
 
             var buffer = new byte[8192];
-            var chars = new char[Encoding.UTF8.GetMaxCharCount(buffer.Length)];
-            var decoder = Encoding.UTF8.GetDecoder(); // keeps a multi-byte character split across reads intact
-            var response = new StringBuilder();
-            var totalBytesRead = 0;
+            using var answer = new MemoryStream();
 
             while (true)
             {
@@ -173,15 +176,14 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                 if (read == 0)
                     throw new IOException("connection closed before a complete answer");
 
-                totalBytesRead += read;
-                if (totalBytesRead > MaxResponseSize)
+                LastAnswerBytes += read;
+                if (LastAnswerBytes > MaxResponseSize)
                     throw new IOException("answer exceeded the size limit");
 
-                response.Append(chars, 0, decoder.GetChars(buffer, 0, read, chars, 0));
-
-                var text = response.ToString();
-                if (IsCompleteJson(text))
-                    return text;
+                var end = Array.IndexOf(buffer, (byte)'\n', 0, read);
+                answer.Write(buffer, 0, end < 0 ? read : end);
+                if (end >= 0)
+                    return Encoding.UTF8.GetString(answer.GetBuffer(), 0, (int)answer.Length);
             }
         }
 
@@ -198,26 +200,6 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             return task;
         }
 
-        private bool IsCompleteJson(string response)
-        {
-            response = response.Trim();
-            if ((response.StartsWith("{") && response.EndsWith("}")) || // Object
-                (response.StartsWith("[") && response.EndsWith("]")))   // Array
-            {
-                try
-                {
-                    JToken.Parse(response);
-                    return true;
-                }
-                catch (JsonReaderException)
-                {
-                    // Not a complete JSON
-                    return false;
-                }
-            }
-            return false;
-        }
-
         /// <summary>
         /// Sends one request and parses the answer, recording LastCallAnswered / LastCallSucceeded / LastFailure.
         /// Null when nothing usable came back; a JSON-RPC error still returns the response (LastCallSucceeded false).
@@ -227,6 +209,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             LastCallSucceeded = false;
             LastCallAnswered = false;
             LastFailure = null;
+            LastAnswerBytes = 0;
 
             var buff = await Exchange(requestData);
             if (string.IsNullOrEmpty(buff))

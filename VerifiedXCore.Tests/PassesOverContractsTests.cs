@@ -688,6 +688,55 @@ namespace VerifiedXCore.Tests
             finally { CompletedWithdrawalConfirmation.LookupTransaction = priorLookup; }
         }
 
+        /// <summary>
+        /// A plan reads what the withdrawals of all its vaults name within one allowance, a new one each time, and a plan that found too little
+        /// says how many vaults it could not verify yet. A vault it does not need does not stand in its way.
+        /// </summary>
+        [Fact]
+        public async Task APlansVaults_ShareWhatIsReadOfTheirWithdrawals()
+        {
+            await Start();
+            var owner = Casters[2].Address;
+            var vaults = Enumerable.Range(0, 5).Select(_ => StoredVault(owner)).ToList();
+            foreach (var vault in vaults)
+                Assert.True(VBTCWithdrawalRequest.Save(new VBTCWithdrawalRequest
+                {
+                    RequestorAddress = owner, OriginalUniqueId = Guid.NewGuid().ToString("N"), SmartContractUID = vault, TransactionHash = "req-" + vault, Amount = 0.25M, BTCDestination = "bc1qdest", FeeRate = 10,
+                    Timestamp = 1, RequestBlockHeight = 1, Status = VBTCWithdrawalStatus.Completed, IsCompleted = true, BTCTxHash = "aa" + vault[..32], CompletionTimestamp = 2,
+                }));
+            for (var (complete, asks) = (false, 0); !complete; Assert.True(++asks < 20)) VBTCChainView.VaultsFor(owner, out complete);
+            using var server = new FakeElectrum(("a", true, 1M));
+            var (priorLookup, allowances) = (CompletedWithdrawalConfirmation.LookupTransaction, new List<LookupAllowance?>());
+            CompletedWithdrawalConfirmation.LookupTransaction = txid =>
+            {
+                allowances.Add(ElectrumCheckScope.Lookups);
+                return Task.FromResult(txid == "aa" + vaults[0][..32].ToLowerInvariant() ? null : new CompletedWithdrawalConfirmation.BtcTxFacts()); // the first is not read whole yet
+            };
+            try
+            {
+                foreach (var plan in new Func<decimal, Task<(bool Ok, string Error)>>[]
+                {
+                    async amount => { var p = await VBTCService.BuildTransferAllocationPlan(owner, amount); return (p.Ok, p.Error); },
+                    async amount => { var p = await VBTCService.BuildWithdrawalAllocationPlan(owner, amount); return (p.Ok, p.Error); },
+                })
+                {
+                    allowances.Clear();
+                    var made = await plan(4M);
+                    Assert.True(made.Ok, made.Error);
+                    Assert.Equal(5, allowances.Count);
+                    Assert.NotNull(allowances[0]);
+                    Assert.Single(allowances.Distinct());
+
+                    var tooLittle = await plan(5M);
+                    Assert.False(tooLittle.Ok);
+                    Assert.Contains("1 of the address's vaults could not be verified yet", tooLittle.Error);
+                    Assert.Equal(2, allowances.Distinct().Count());
+                }
+                Assert.Null(ElectrumCheckScope.Lookups);
+            }
+            finally { CompletedWithdrawalConfirmation.LookupTransaction = priorLookup; }
+        }
+
         /// <summary>A vault gone because the state is taken back while an address's contracts are gone over: that answer does not say it has them all.</summary>
         [Fact]
         public async Task AStateTakenBackWhileAnAddressIsGoneOver_IsNoCompleteAnswer()

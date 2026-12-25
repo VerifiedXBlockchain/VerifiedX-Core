@@ -22,14 +22,19 @@ namespace VerifiedXCore.Bitcoin.Services
     public static class ElectrumCheckScope
     {
         private static readonly AsyncLocal<ElectrumCheckMode?> _mode = new();
+        private static readonly AsyncLocal<LookupAllowance?> _lookups = new();
 
         public static ElectrumCheckMode Current => _mode.Value ?? ElectrumCheckMode.LocalSubmit;
 
+        /// <summary>What the checks made in this scope may together read about completed withdrawals' Bitcoin transactions; null outside one.</summary>
+        internal static LookupAllowance? Lookups => _lookups.Value is { Over: false } open ? open : null;
+
         public static IDisposable Enter(ElectrumCheckMode mode)
         {
-            var previous = _mode.Value;
-            _mode.Value = mode;
-            return new Restore(previous);
+            var previous = (_mode.Value, _lookups.Value);
+            var pass = LookupAllowance.OfAPass(fillsABlock: mode == ElectrumCheckMode.BlockProposal);
+            (_mode.Value, _lookups.Value) = (mode, pass);
+            return new Restore(previous, pass);
         }
 
         /// <summary>
@@ -42,9 +47,14 @@ namespace VerifiedXCore.Bitcoin.Services
 
         private sealed class Restore : IDisposable
         {
-            private readonly ElectrumCheckMode? _previous;
-            public Restore(ElectrumCheckMode? previous) => _previous = previous;
-            public void Dispose() => _mode.Value = _previous;
+            private readonly (ElectrumCheckMode? Mode, LookupAllowance? Lookups) _previous;
+            private readonly LookupAllowance _pass;
+            public Restore((ElectrumCheckMode?, LookupAllowance?) previous, LookupAllowance pass) => (_previous, _pass) = (previous, pass);
+            public void Dispose()
+            {
+                _pass.Over = true;
+                (_mode.Value, _lookups.Value) = _previous;
+            }
         }
     }
 
@@ -66,6 +76,33 @@ namespace VerifiedXCore.Bitcoin.Services
     }
 
     public readonly record struct OwnerDepositCheck(OwnerDepositStatus Status, decimal DepositBalance);
+
+    /// <summary>
+    /// The history of a vault's deposit address for one look at the vault, asked for only when it is needed. The balance of the
+    /// same look goes with it: a withdrawal counts as gone from the vault exactly when the balance is without it, so the two
+    /// are from one server and the balance was asked for later.
+    /// </summary>
+    public sealed class VaultHistory
+    {
+        private readonly string? _address;
+        private readonly bool _bypassCache;
+        private readonly string[] _exclude;
+        private Task<DepositHistory?>? _asked;
+
+        /// <param name="exclude">Labels of servers not to ask.</param>
+        public VaultHistory(string? address, bool bypassCache = false, params string[] exclude) => (_address, _bypassCache, _exclude) = (address, bypassCache, exclude);
+
+        public Task<DepositHistory?> GetAsync() => _asked ??= DepositBalanceLookup.GetHistoryAsync(_address, _bypassCache, _exclude);
+
+        /// <summary>The history a server gave for this look. Null when none was needed, or none was given.</summary>
+        public DepositHistory? Used => _asked is { IsCompletedSuccessfully: true } asked && asked.Result != DepositHistory.None ? asked.Result : null;
+    }
+
+    /// <summary>A vault's Bitcoin (<paramref name="Balance"/>) and the completed withdrawals that are still in it (<paramref name="NotCounted"/>).</summary>
+    public readonly record struct DepositReading(DepositBalanceAnswer Balance, decimal NotCounted, bool ByHistory)
+    {
+        public decimal Btc => Balance.ConfirmedBtc - NotCounted;
+    }
 
     /// <summary>
     /// The vBTC V2 owner deposit check shared by every owner-debit validation. An owner's balance is its deposit
@@ -124,34 +161,55 @@ namespace VerifiedXCore.Bitcoin.Services
             if (string.IsNullOrEmpty(depositAddress))
                 return new OwnerDepositCheck(OwnerDepositStatus.Checked, 0M);
 
-            // Fund-loss audit item 8: the owner ledger added back every Completed withdrawal, but one whose Bitcoin
-            // transaction has not confirmed - or (re-audit) whose named transaction is not the withdrawal's - is still in
-            // the confirmed deposit, so the deposit must cover it too.
-            decimal unconfirmedCompleted = 0M;
-            if (!string.IsNullOrEmpty(scUID))
-            {
-                var unconfirmed = await CompletedWithdrawalConfirmation.NotYetCountedAmountAsync(scUID, currentHeight);
-                if (unconfirmed == null)
-                    return NoAnswer(mode);
-                unconfirmedCompleted = unconfirmed.Value;
-            }
-            var needed = neededFromDeposit + unconfirmedCompleted;
-
-            var first = await DepositBalanceLookup.GetConfirmedBalanceAsync(depositAddress);
-            if (!first.Answered)
+            var first = await ReadAsync(scUID, currentHeight, depositAddress);
+            if (!first.Balance.Answered)
                 return NoAnswer(mode);
 
-            if (first.ConfirmedBtc >= needed)
-                return new OwnerDepositCheck(OwnerDepositStatus.Checked, first.ConfirmedBtc - unconfirmedCompleted);
+            if (first.Btc >= neededFromDeposit)
+                return new OwnerDepositCheck(OwnerDepositStatus.Checked, first.Btc);
 
             // A shortfall counts only once a second server agrees: a lagging server under-reports. The higher answer
             // wins. With no other server configured, the one answer stands.
-            var second = await DepositBalanceLookup.GetConfirmedBalanceAsync(depositAddress, bypassCache: true, excludeServer: first.Server);
-            if (second.Answered)
-                return new OwnerDepositCheck(OwnerDepositStatus.Checked, Math.Max(first.ConfirmedBtc, second.ConfirmedBtc) - unconfirmedCompleted);
-            if (second.NoOtherServer)
-                return new OwnerDepositCheck(OwnerDepositStatus.Checked, first.ConfirmedBtc - unconfirmedCompleted);
+            var second = await ReadAsync(scUID, currentHeight, depositAddress, secondTo: first);
+            if (second.Balance.Answered)
+                return new OwnerDepositCheck(OwnerDepositStatus.Checked, Math.Max(first.Btc, second.Btc));
+            if (second.Balance.NoOtherServer)
+                return new OwnerDepositCheck(OwnerDepositStatus.Checked, first.Btc);
             return NoAnswer(mode);
+        }
+
+        private const int MostTries = 3;
+
+        /// <summary>
+        /// The vault's confirmed Bitcoin with what is still in it of completed withdrawals. Fund-loss audit item 8: the owner
+        /// ledger added back every Completed withdrawal, but one whose Bitcoin transaction has not confirmed - or (re-audit)
+        /// whose named transaction is not the withdrawal's - is still in the confirmed deposit, so the deposit must cover
+        /// it too. Not answered when either is unknown.
+        /// </summary>
+        /// <param name="scUID">The contract; null leaves the withdrawals out.</param>
+        /// <param name="share">For a pass over vaults: its share, in which the waits for a Bitcoin server do not count.</param>
+        /// <param name="secondTo">What one server said, to be judged by another's answer.</param>
+        internal static async Task<DepositReading> ReadAsync(string? scUID, long currentHeight, string depositAddress, VBTCChainView.PassShare? share = null, DepositReading? secondTo = null)
+        {
+            var first = secondTo?.Balance.Server;
+            if (first != null && DepositBalanceLookup.NoneBesides(first))
+                return new DepositReading(DepositBalanceAnswer.NoAnswer(noOtherServer: true), 0M, false);
+            var not = first == null ? new List<string>() : new List<string> { first };
+            for (var tries = 1; ; tries++)
+            {
+                var history = new VaultHistory(depositAddress, bypassCache: first != null, not.ToArray());
+                var notCounted = string.IsNullOrEmpty(scUID) ? 0M
+                    : secondTo is { ByHistory: false } same ? same.NotCounted // nothing that server said of the vault is in it
+                    : await CompletedWithdrawalConfirmation.NotYetCountedAmountAsync(scUID, currentHeight, depositAddress, share, history);
+                if (notCounted == null)
+                    return new DepositReading(DepositBalanceAnswer.NoAnswer(), 0M, false);
+
+                var asked = DepositBalanceLookup.GetConfirmedBalanceAsync(depositAddress, bypassCache: first != null, first, after: history.Used);
+                var balance = await (share?.NotCounting(asked) ?? asked);
+                if (balance.Answered || history.Used == null || tries == MostTries)
+                    return new DepositReading(balance, notCounted.Value, history.Used != null);
+                not.Add(history.Used.Server); // it gives a history and no balance: another is asked for both
+            }
         }
 
         private static OwnerDepositCheck NoAnswer(ElectrumCheckMode mode)
