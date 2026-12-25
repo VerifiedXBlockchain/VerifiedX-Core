@@ -385,6 +385,7 @@ namespace VerifiedXCore
                 await LocalDbSnapshotService.CreateChainSnapshotAsync();
 
             StartupService.StartupDatabase();// initializes databases
+            StoreCheckpoint.StartTimer(); // before anything is rebuilt or restored: a log writer that dies then is seen
 
             if (Globals.VBTCDefaultAssetOnly)
                 _ = NFTAssetFileUtility.AssociateDefaultVBTCLogosForExistingContracts(); //associates default logo with existing vBTC V2 contracts (no beacons)
@@ -686,7 +687,6 @@ namespace VerifiedXCore
                 valEncryptCheck = true;
             }
 
-            StoreCheckpoint.StartTimer(); // before the state is restored: a log writer that dies then is seen
             await StartupService.RunSettingChecks(skipStateSync);
 
             //This is for consensus start.

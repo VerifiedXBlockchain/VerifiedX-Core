@@ -1343,6 +1343,19 @@ namespace VerifiedXCore.Tests
             Assert.True(DbContext.DB_Snapshot.GetCollection(slot).Count() >= count);
         }
 
+        /// <summary>The timer runs before the start rebuilds, reverts or resets anything: those take long, and a log writer that dies meanwhile is seen.</summary>
+        [Fact]
+        public void TheTimer_RunsBeforeTheStartChangesTheState()
+        {
+            var dir = new DirectoryInfo(AppContext.BaseDirectory);
+            while (!File.Exists(Path.Combine(dir!.FullName, "VerifiedXCore", "Program.cs"))) dir = dir.Parent;
+            var start = File.ReadAllText(Path.Combine(dir.FullName, "VerifiedXCore", "Program.cs"));
+            int At(string call) => start.IndexOf(call, StringComparison.Ordinal) is >= 0 and var at ? at : throw new InvalidOperationException($"{call} is not there");
+            Assert.True(At("StartupService.StartupDatabase()") < At("StoreCheckpoint.StartTimer()"));
+            foreach (var later in new[] { "PrivacyDbRebuildService.EnsureRebuiltOnceAtStartupAsync()", "StoreCheckpoint.All()", "StoreCheckpoint.Require(", "BlockRollbackUtility.ResetTreis()", "StartupService.RunSettingChecks(" })
+                Assert.True(At("StoreCheckpoint.StartTimer()") < At(later), later);
+        }
+
         // ── Nothing goes around it ───────────────────────────────────────────────────────────────
 
         /// <summary>LiteDB's own close throws when it meets the log writer at work. The node's waits for it, and the last writes are there at the next open.</summary>
