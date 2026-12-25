@@ -508,9 +508,9 @@ namespace VerifiedXCore.Data
                 .Where(x => x.TransactionType == TransactionType.VBTC_V2_BRIDGE_LOCK && x.FromAddress == tx.FromAddress)
                 .ToList();
             var own = locks.FirstOrDefault(x => x.Hash == tx.Hash && x.Signature == tx.Signature);
-            return own == null
-                ? locks.Count(x => x.Hash != tx.Hash)
-                : locks.Count(x => x.Hash != tx.Hash && x.Id.CompareTo(own.Id) < 0);
+            var ahead = locks.Where(x => x.Hash != tx.Hash && (own == null || x.Id.CompareTo(own.Id) < 0)).ToList();
+            // At the limit, those the sender no longer holds enough for are not counted.
+            return ahead.Count < TransactionValidatorService.MaxPendingBridgeLocksPerSender ? ahead.Count : SameBlockDebitGuard.StillCovered(ahead, pool).Count;
         }
 
         /// <summary>
@@ -1860,6 +1860,22 @@ namespace VerifiedXCore.Data
         private static Func<Transaction, Transaction?> WholeRowOf(LiteDB.ILiteCollection<Transaction> pool) => row => pool.FindById(row.Id);
 
         /// <summary>
+        /// The waiting rows of one sender that its account can still pay for. One that alone takes more than the sender can now
+        /// spend is refused by every block, so it takes nothing from what the sender's next transaction may spend: counted, it
+        /// kept the sender's others out of the pools until the age limit removed it. It is passed over, not dropped: a deposit
+        /// still to be mined, or a block taken back, can make it payable again, and then it counts again.
+        /// </summary>
+        private static List<WaitingRow> StillPayable(List<WaitingRow> waiting, AccountStateTrei account, decimal spendable)
+        {
+            // A reserve keeps 0.5 VFX whatever it sends (TransactionValidatorService.VerifyTX); its own calls are judged by their own rules.
+            var reserveKeeps = account.Key.StartsWith("xRBX") ? 0.5M : 0M;
+            var noncesEnforced = WalletService.ReplaceByFeeIsActive();
+            return waiting.Where(x => x.Amount + x.Fee is var takes
+                && (takes == 0M || takes <= (x.TransactionType == TransactionType.RESERVE ? spendable : spendable - reserveKeeps))
+                && !(noncesEnforced && x.Nonce < account.Nonce)).ToList();
+        }
+
+        /// <summary>
         /// Whether a transaction overspends, alone or with its sender's waiting transactions (<paramref name="txs"/>, without
         /// their Data): the reason, or null. The one check behind what a peer admits (<see cref="DoubleSpendReplayCheck"/>) and
         /// what a raw route answers (<see cref="PendingOverspendReason"/>), so the two cannot differ.
@@ -1871,11 +1887,9 @@ namespace VerifiedXCore.Data
             // judges it beside a waiting Recover() of its reserve.
             if (txs.Count > 0 && !SameBlockDebitGuard.IsReserveRecover(tx))
             {
-                var amount = txs.Sum(x => x.Amount + x.Fee);
                 var stateTreiAcct = StateData.GetSpecificAccountStateTrei(tx.FromAddress);
                 if (stateTreiAcct != null)
                 {
-                    var amountTotal = amount + tx.Amount + tx.Fee;
                     // A bonded validator's stake is not spendable (ValidatorBond).
                     var bonded = VerifiedXCore.Services.ValidatorBond.LockedAmount(tx.FromAddress, (Globals.LastBlock?.Height ?? 0) + 1);
                     // A bonded address may hold less than its stake (a validator seeded without it): what it can spend is
@@ -1883,6 +1897,9 @@ namespace VerifiedXCore.Data
                     // nothing (its exit) takes nothing from the stake.
                     var spendable = bonded > 0M ? Math.Max(0M, stateTreiAcct.Balance - bonded) : stateTreiAcct.Balance;
                     var takesNothing = bonded > 0M && tx.Amount + tx.Fee == 0M;
+                    txs = StillPayable(txs, stateTreiAcct, spendable);
+                    var amount = txs.Sum(x => x.Amount + x.Fee);
+                    var amountTotal = amount + tx.Amount + tx.Fee;
                     if (!takesNothing && amountTotal > spendable)
                         return $"{SameBlockDebitGuard.ReasonPrefix}: {tx.FromAddress} has {amount} VFX waiting to be spent and this transaction takes {tx.Amount + tx.Fee}; it can spend {spendable}.";
                 }
@@ -1900,19 +1917,20 @@ namespace VerifiedXCore.Data
                     if (txOutflows.Any())
                     {
                         // From the sender's rows already read above, not a second read of the pool.
-                        var otherVbtcTxs = WholeRows(mempool, txs.Where(x => x.TransactionType == TransactionType.VBTC_V2_TRANSFER));
+                        // More than may wait are here only when some are no longer covered (VbtcTransfersAhead): those are not read.
+                        var otherVbtcRows = txs.Where(x => x.TransactionType == TransactionType.VBTC_V2_TRANSFER).ToList();
+                        if (otherVbtcRows.Count > MempoolEvictionUtility.MaxPendingVbtcTransfersPerSender)
+                            otherVbtcRows = SameBlockDebitGuard.StillCovered(otherVbtcRows, mempool);
+                        var otherVbtcTxs = WholeRows(mempool, otherVbtcRows);
 
                         // Each waiting transfer read once, not once per vault this one draws on.
                         var waitingOutflows = Bitcoin.Services.VBTCService.TransferOutflowsByVault(otherVbtcTxs);
+                        var onlyThoseThatFit = false;
 
                         foreach (var (txScUID, txAmount) in txOutflows)
                         {
-                            decimal pendingTotal = txAmount;
-                            if (waitingOutflows.TryGetValue(txScUID, out var waitingOnVault))
-                            {
-                                foreach (var otxAmount in waitingOnVault)
-                                    pendingTotal += otxAmount;
-                            }
+                            decimal PendingTotal() => txAmount + (waitingOutflows.TryGetValue(txScUID, out var waitingOnVault) ? waitingOnVault.Sum() : 0M);
+                            var pendingTotal = PendingTotal();
 
                             var scState = SmartContractStateTrei.GetSmartContractState(txScUID);
                             if (scState != null)
@@ -1924,6 +1942,14 @@ namespace VerifiedXCore.Data
                                     // Debit rows carry NEGATIVE amounts, so balance = received + sent.
                                     // (The old "received - sent" ADDED historical outflows back in,
                                     // inflating the balance and disabling this guard.)
+                                    if (pendingTotal > receivedPlusSent && !onlyThoseThatFit)
+                                    {
+                                        // A waiting transfer that alone draws more than its sender now holds is refused by every block: it takes nothing.
+                                        onlyThoseThatFit = true;
+                                        var covered = SameBlockDebitGuard.StillCovered(otherVbtcRows, mempool).Select(x => x.Hash).ToHashSet(StringComparer.Ordinal);
+                                        waitingOutflows = Bitcoin.Services.VBTCService.TransferOutflowsByVault(otherVbtcTxs.Where(x => covered.Contains(x.Hash)).ToList());
+                                        pendingTotal = PendingTotal();
+                                    }
                                     if (pendingTotal > receivedPlusSent)
                                         return $"{SameBlockDebitGuard.ReasonPrefix}: {tx.FromAddress} moves {pendingTotal} vBTC of {txScUID} with its waiting transfers; it holds {receivedPlusSent}."; // vBTC overspend detected
                                 }
