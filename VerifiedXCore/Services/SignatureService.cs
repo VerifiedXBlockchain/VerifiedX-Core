@@ -137,7 +137,7 @@ namespace VerifiedXCore.Services
             {
                 var halves = (sigScript ?? "").Split('.', 2);
                 if (halves.Length < 2 || halves[1].Length == 0) return null;
-                var key = "04" + SignatureSpelling.KeyHexAsRead(HexByteUtility.ByteToHex(Base58Utility.Base58Decode(halves[1])));
+                var key = "04" + SignatureSpelling.KeyHexAsRead(HexByteUtility.ByteToHex(BoundedDecode.Base58(halves[1], maxBytes: 65)));
                 if (key.Length != 130) return null;
                 return orOf?.StartsWith("xRBX") == true && ReserveAccount.GetHumanAddress(key) == orOf ? orOf : AccountData.GetHumanAddress(key);
             }

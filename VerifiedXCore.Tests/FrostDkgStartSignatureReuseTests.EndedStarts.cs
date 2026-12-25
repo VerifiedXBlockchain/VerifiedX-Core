@@ -274,6 +274,33 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Whose key a signature carries is read as its check reads it, also of a key that begins with a zero byte and of a Reserve account's; and a text that carries
+        /// no key, however long, names nobody.
+        /// </summary>
+        [Fact]
+        public void TheSignerASignatureNames_IsTheOneItVerifiesFor()
+        {
+            V With(Func<string, bool> pubs, Func<string, string> address)
+            {
+                while (true)
+                {
+                    var key = new VerifiedXCore.EllipticCurve.PrivateKey("secp256k1");
+                    var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
+                    if (pubs(pub)) return new V(key, pub, address(pub));
+                }
+            }
+            foreach (var v in new[] { NewKey(), With(pub => pub.StartsWith("0400"), AccountData.GetHumanAddress), With(pub => ReserveAccount.GetHumanAddress(pub).StartsWith("xRBX"), ReserveAccount.GetHumanAddress) })
+            {
+                var signature = SignedBy(v, "a message");
+                Assert.True(VerifiedXCore.Services.SignatureService.VerifySignature(v.Address, "a message", signature));
+                Assert.Equal(v.Address, VerifiedXCore.Services.SignatureService.ClaimedSigner(signature, orOf: v.Address));
+                Assert.NotEqual(v.Address, VerifiedXCore.Services.SignatureService.ClaimedSigner(SignedBy(NewKey(), "a message"), orOf: v.Address));
+            }
+            foreach (var none in new[] { null, "", ".", "a.", "a.0OIl", "a.abc", "a." + new string('z', 100_000), "a." + new string('1', 100_000) })
+                Assert.Null(VerifiedXCore.Services.SignatureService.ClaimedSigner(none));
+        }
+
+        /// <summary>
         /// The starts taken are remembered up to a limit for all leaders together. At the limit the leader with the most of them has its older half
         /// forgotten, and nothing that it signed up to then is taken: neither it nor anybody else has a start taken twice, and every other
         /// leader's next start is taken, as is its own.
