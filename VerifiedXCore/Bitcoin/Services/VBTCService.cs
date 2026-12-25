@@ -905,8 +905,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// there may be more: a withdrawal may have left the vault already.
         /// </summary>
         /// <param name="share">For a pass over vaults: its share, in which the waits for a Bitcoin server do not count.</param>
+        /// <param name="mayBeMore">Told how much more there may be.</param>
         public static async Task<(bool success, decimal availableBalance, string? error)> TryGetAvailableTransparentVbtcBalance(string scUid, string fromAddress, long? blockHeight = null,
-            VBTCChainView.PassShare? share = null)
+            VBTCChainView.PassShare? share = null, Action<decimal>? mayBeMore = null)
         {
             try
             {
@@ -965,7 +966,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 // The balance returned with that error is the ledger alone, a lower bound (a deposit is never
                 // negative), which the same-block debit guard uses at block proposal.
                 decimal btcDepositBalance = 0M;
-                string? mayBeMore = null;
+                string? open = null;
                 if (!string.IsNullOrEmpty(depositAddress))
                 {
                     // Fund-loss audit item 8: a Completed withdrawal whose Bitcoin transaction has not confirmed is
@@ -974,10 +975,11 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (!deposit.Balance.Answered)
                         return (false, ledgerBalance, VbtcOwnerDeposit.UnverifiableReason);
                     btcDepositBalance = deposit.Btc;
-                    if (deposit.MayHaveLeft > 0M) mayBeMore = VbtcOwnerDeposit.UnverifiableReason;
+                    if (deposit.MayHaveLeft > 0M) open = VbtcOwnerDeposit.UnverifiableReason;
+                    mayBeMore?.Invoke(deposit.MayHaveLeft);
                 }
 
-                return (true, btcDepositBalance + ledgerBalance, mayBeMore);
+                return (true, btcDepositBalance + ledgerBalance, open);
             }
             catch (Exception ex)
             {

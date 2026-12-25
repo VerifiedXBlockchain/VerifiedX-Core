@@ -78,7 +78,10 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                 return DepositBalanceAnswer.NoAnswer();
 
             var (server, btc) = found.Value;
-            Remember(address, (btc, server.Label, askedAt));
+            // A second opinion takes the place of the first only when it is higher, as it does in the check it is for: else the first
+            // server would be asked again for the next one.
+            if (excludeServer == null || !_cache.TryGetValue(address, out var first) || first.Server != excludeServer || btc > first.Btc)
+                Remember(address, (btc, server.Label, askedAt));
             return new DepositBalanceAnswer(true, btc, server.Label, false);
         }
 

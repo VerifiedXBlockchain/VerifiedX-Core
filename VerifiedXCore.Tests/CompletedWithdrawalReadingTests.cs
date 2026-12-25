@@ -293,7 +293,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The servers take longer to refuse the history, or to send one that is too long, than a pass that fills a block waits. The next pass does not
-        /// ask for it again and gets on without. One that did not answer at all is asked again.
+        /// ask for it again and gets on without. A while later it is asked for again.
         /// </summary>
         [Theory]
         [InlineData(false)]
@@ -694,7 +694,23 @@ namespace VerifiedXCore.Tests
             _server.Balance = 90_000_000;
             Assert.Equal(NotVerified, await OwnerNeeds(0.9M, _vault));
             DepositBalanceLookup.ClearCache();
-            Assert.Equal(new OwnerDepositCheck(OwnerDepositStatus.Checked, 0.9M), await OwnerNeeds(0.9M, _vault));
+            var left = new OwnerDepositCheck(OwnerDepositStatus.Checked, 0.9M);
+            Assert.Equal(left, await OwnerNeeds(0.9M, _vault));
+
+            // A second server's new history settles it at once, whether there is as much or not.
+            using (var second = new BitcoinServer(_server))
+            {
+                _server.Confirm(withdrawal.Txid, 0);
+                Globals.ClientSettings = new List<ClientSettings> { _server.Settings, second.Settings };
+                foreach (var need in new[] { 0.9M, 0.95M })
+                {
+                    DepositBalanceLookup.ClearCache();
+                    Assert.Equal(_server.Settings.Label, (await DepositBalanceLookup.GetHistoryAsync(Vault.ToString()))!.Server);
+                    Assert.Equal(left, await OwnerNeeds(need, _vault));
+                }
+                _server.Confirm(withdrawal.Txid, 1);
+                Globals.ClientSettings = new List<ClientSettings> { _server.Settings };
+            }
 
             // Without a history: what was known of it minutes ago is no more than that either. Asked now, it is.
             var next = Withdrawal(10, 0);
@@ -730,11 +746,43 @@ namespace VerifiedXCore.Tests
                 using (ElectrumCheckScope.Enter(ElectrumCheckMode.PeerAdmission))
                     Assert.False(await TransactionData.DoubleSpendReplayCheck(second));
                 TransactionData.GetPool().InsertSafe(second);
+                using (ElectrumCheckScope.Enter(ElectrumCheckMode.PeerAdmission))
+                    Assert.True(await TransactionData.DoubleSpendReplayCheck(Send(uid, tx.FromAddress, 0.06M, nonce: 2))); // more than there can be
                 Assert.Equal(tx.Hash, Assert.Single(await TransactionData.ProcessTxPool()).Hash);
                 Assert.NotNull(TransactionData.GetPool().FindOne(t => t.Hash == second.Hash));
                 _server.Confirm(withdrawn.Txid, CacheAfterConfirmations);
                 ResetForTests();                                   // a while later
                 Assert.Equal(2, (await TransactionData.ProcessTxPool()).Count);
+            });
+        }
+
+        /// <summary>
+        /// Each block that is filled comes by all that waits for a withdrawal that may have left the vault. However many they are, that costs no
+        /// more questions than there is an allowance for: without a history one, and four with one of two servers that gives it, which can
+        /// say no more of a withdrawal that names nothing.
+        /// </summary>
+        [Theory]
+        [InlineData(false, 1)]
+        [InlineData(true, 4)]
+        public async Task ThoseThatWaitForIt_CostABlockNoMoreThanOneDoes(bool oneGivesAHistory, int most)
+        {
+            LookupAllowance.MostOfACheck = 16 * LookupAllowance.LeastOfARequest;
+            await InAPool(async () =>
+            {
+                _server.Balance = 90_000_000;
+                var named = oneGivesAHistory ? Foreign(1, confirmations: 0) : Withdrawal(1, 3);
+                using var second = new BitcoinServer(_server) { NoHistory = true };
+                _server.NoHistory = !oneGivesAHistory;
+                Globals.ClientSettings = new List<ClientSettings> { _server.Settings, second.Settings };
+                var (uid, tx) = Pending(1, 0.895M, address: Vault, withdrawn: named);
+                for (var i = 1; i < 25; i++) TransactionData.GetPool().InsertSafe(Send(uid, tx.FromAddress, 0.895M, nonce: i));
+                for (var pass = 0; pass < 4; pass++)
+                {
+                    var (before, waiting) = (_server.Balances + second.Balances, TransactionData.GetPool().Count());
+                    Assert.Empty(await TransactionData.ProcessTxPool());
+                    Assert.InRange(_server.Balances + second.Balances - before, 0, most + 1);
+                    Assert.InRange(TransactionData.GetPool().Count(), pass == 0 ? 24 : waiting, 25);
+                }
             });
         }
 
@@ -907,7 +955,7 @@ namespace VerifiedXCore.Tests
             private readonly CancellationTokenSource _stop = new();
             private readonly ConcurrentDictionary<string, (NBitcoin.Transaction Tx, int Confirmations)> _transactions = new();
             private long _bytesGiven;
-            private int _histories;
+            private int _histories, _balances;
 
             public BitcoinServer()
             {
@@ -936,6 +984,7 @@ namespace VerifiedXCore.Tests
             /// <summary>The transactions asked for.</summary>
             public ConcurrentQueue<(string Txid, bool Confirmations)> Asked { get; } = new();
             public int Histories => _histories;
+            public int Balances => _balances;
             public long BytesGiven => Interlocked.Read(ref _bytesGiven);
             public long Balance { get; set; }
             public bool NoBalance { get; set; }
@@ -969,6 +1018,7 @@ namespace VerifiedXCore.Tests
                 switch (method)
                 {
                     case "blockchain.scripthash.get_balance":
+                        Interlocked.Increment(ref _balances);
                         return NoBalance ? null : new JObject { ["confirmed"] = Balance, ["unconfirmed"] = 0 };
                     case "blockchain.scripthash.get_history":
                         Interlocked.Increment(ref _histories);

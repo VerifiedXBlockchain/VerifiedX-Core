@@ -54,6 +54,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         internal void TookAHistory(long bytes, long ms) => (_pass ?? this).Took(bytes, ms);
 
+        /// <summary>Servers were asked for the balance of the vault.</summary>
+        internal void TookABalance(long ms) => Took(0, ms);
+
         /// <summary>The pass has ended. What was started in it and goes on after it reads on allowances of its own.</summary>
         internal volatile bool Over;
 

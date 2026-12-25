@@ -182,13 +182,19 @@ namespace VerifiedXCore.Bitcoin.Services
             if (first.Btc >= neededFromDeposit)
                 return new OwnerDepositCheck(OwnerDepositStatus.Checked, first.Btc);
 
+            // Covered if a withdrawal has left the vault, and no server gives the history that says so: a second one knows no
+            // more. It is not asked, as each pass that fills a block comes by every transaction that waits for this.
+            if (!first.ByHistory && first.MostBtc >= neededFromDeposit)
+                return NoAnswer(mode);
+
             // A shortfall counts only once a second server agrees: a lagging server under-reports. The higher answer
             // wins. With no other server configured, the one answer stands.
             var second = await ReadAsync(scUID, currentHeight, depositAddress, secondTo: first);
             if (!second.Balance.Answered && !second.Balance.NoOtherServer)
                 return NoAnswer(mode);
-            var (there, most) = second.Balance.Answered ? (Math.Max(first.Btc, second.Btc), Math.Max(first.MostBtc, second.MostBtc)) : (first.Btc, first.MostBtc);
-            return there < neededFromDeposit && most >= neededFromDeposit
+            var last = second.Balance.Answered ? second : first;
+            var there = Math.Max(first.Btc, last.Btc);
+            return there < neededFromDeposit && last.MostBtc >= neededFromDeposit
                 ? NoAnswer(mode)
                 : new OwnerDepositCheck(OwnerDepositStatus.Checked, there);
         }
@@ -203,13 +209,15 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         /// <param name="scUID">The contract; null leaves the withdrawals out.</param>
         /// <param name="share">For a pass over vaults: its share, in which the waits for a Bitcoin server do not count.</param>
-        /// <param name="secondTo">What one server said, to be judged by another's answer.</param>
+        /// <param name="secondTo">What one server said, to be judged by another's answer. That is asked for anew each time, so it counts in
+        /// the vault's allowance, and there is no answer when that is used up.</param>
         internal static async Task<DepositReading> ReadAsync(string? scUID, long currentHeight, string depositAddress, VBTCChainView.PassShare? share = null, DepositReading? secondTo = null)
         {
             var first = secondTo?.Balance.Server;
             if (first != null && DepositBalanceLookup.NoneBesides(first))
                 return new DepositReading(DepositBalanceAnswer.NoAnswer(noOtherServer: true), 0M, false);
             var not = first == null ? new List<string>() : new List<string> { first };
+            var allowance = first == null ? null : LookupAllowance.OfACheck(ElectrumCheckScope.Lookups, depositAddress);
             for (var tries = 1; ; tries++)
             {
                 var history = new VaultHistory(depositAddress, bypassCache: first != null, not.ToArray());
@@ -217,11 +225,13 @@ namespace VerifiedXCore.Bitcoin.Services
                 var notCounted = string.IsNullOrEmpty(scUID) ? 0M
                     : same != null ? same.Value.NotCounted
                     : await CompletedWithdrawalConfirmation.NotYetCountedAmountAsync(scUID, currentHeight, depositAddress, share, history);
-                if (notCounted == null)
+                if (notCounted == null || allowance is { Another: false })
                     return new DepositReading(DepositBalanceAnswer.NoAnswer(), 0M, false);
 
+                var from = Environment.TickCount64;
                 var asked = DepositBalanceLookup.GetConfirmedBalanceAsync(depositAddress, bypassCache: first != null, first, after: history.Used);
                 var balance = await (share?.NotCounting(asked) ?? asked);
+                allowance?.TookABalance(Environment.TickCount64 - from);
                 if (balance.Answered || history.Used == null || tries == MostTries)
                     return new DepositReading(balance, notCounted.Value, history.Used != null, same?.MayHaveLeft ?? history.MayHaveLeft);
                 not.Add(history.Used.Server); // it gives a history and no balance: another is asked for both
