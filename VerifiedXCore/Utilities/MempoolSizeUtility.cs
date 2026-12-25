@@ -97,6 +97,17 @@ namespace VerifiedXCore.Utilities
             return tx.TransactionType == TransactionType.RESERVE && !string.IsNullOrEmpty(tx.Data) ? ReserveCalls.Of(tx.Data) : "";
         }
 
+        /// <summary>
+        /// Reads and keeps what a producer asks of its whole pool of one transaction, as it comes to wait in this node: from a
+        /// peer, from this node itself, or left in the pool when the node last stopped. Read when it is first asked, a producer
+        /// whose turn comes after the pool has filled would read every one of them for that block.
+        /// </summary>
+        internal static void ReadAhead(Transaction tx)
+        {
+            ReserveCallOf(tx);
+            VerifiedXCore.Data.TransactionData.ClaimOf(tx);
+        }
+
         private static bool IsRecover(Transaction tx)
         {
             return ReserveCallOf(tx) == "Recover()";

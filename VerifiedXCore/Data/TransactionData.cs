@@ -409,6 +409,7 @@ namespace VerifiedXCore.Data
                 }
                 if (TransactionPool.InsertSafe(transaction) == null)
                     return false;
+                MempoolSizeUtility.ReadAhead(transaction);
                 VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(transaction);
                 VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.DropCopiesReplacedBy(transaction);
                 MempoolEvictionUtility.GiveWayToRecover(transaction, TransactionPool);

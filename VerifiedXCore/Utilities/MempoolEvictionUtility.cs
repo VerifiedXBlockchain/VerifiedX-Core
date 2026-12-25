@@ -582,10 +582,7 @@ namespace VerifiedXCore.Utilities
             lock (AdmissionStatsLock) _cachedSizeBytes += SizeOf(tx);
             if (!string.IsNullOrEmpty(tx.Hash))
                 ArrivedAtUtc[tx.Hash] = DateTime.UtcNow;
-            // What a producer asks of its whole pool is read and kept as each transaction comes in. Read when it is first asked, a
-            // producer whose turn comes after the pool has filled would read every one of them for that block.
-            MempoolSizeUtility.ReserveCallOf(tx);
-            TransactionData.ClaimOf(tx);
+            MempoolSizeUtility.ReadAhead(tx);
         }
 
         private static readonly object AdmissionStatsLock = new();

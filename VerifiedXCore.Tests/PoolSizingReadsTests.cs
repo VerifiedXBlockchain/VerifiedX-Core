@@ -118,9 +118,15 @@ namespace VerifiedXCore.Tests
             finally { Globals.CoinsInValueOrderHeight = prior; }
         }
 
-        /// <summary>A transaction is read as it is admitted, so a producer whose turn comes with the pool full has none of them to read.</summary>
-        [Fact]
-        public void WhatWaits_WasReadAsItCameIn_NotByTheProducer()
+        /// <summary>
+        /// A transaction is read as it comes to wait, from a peer, from this node itself or from before a restart, so a producer
+        /// whose turn comes with the pool full has none of them to read.
+        /// </summary>
+        [Theory]
+        [InlineData("a peer")]
+        [InlineData("this node")]
+        [InlineData("before a restart")]
+        public async Task WhatWaits_WasReadAsItCameIn_NotByTheProducer(string from)
         {
             var pool = TransactionData.GetPool();
             MempoolEvictionUtility.InvalidateAdmissionStats();
@@ -130,8 +136,11 @@ namespace VerifiedXCore.Tests
             {
                 var tx = Tx((int)type, type, $"{{{New()},{fields},\"X\":{Padding("3e-324")}}}");
                 tx.Fee = 1M;
-                Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason), reason);
+                if (from == "a peer") Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason), reason);
+                else if (from == "this node") Assert.True(await TransactionData.AddToPool(tx));
+                else Assert.NotNull(pool.InsertSafe(tx)); // a row this process finds in its pool
             }
+            if (from == "before a restart") await StartupService.ClearStaleMempool();
             Assert.Equal(before + 3, Read());
 
             Assert.Equal(3, MempoolSizeUtility.SizeMempoolDown(TransactionData.EarliestRegistrationPerName(pool.FindAll().ToList())).Count);
