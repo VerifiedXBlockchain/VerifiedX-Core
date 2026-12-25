@@ -271,6 +271,7 @@ namespace VerifiedXCore.Tests
                 "SmartContractMain.cs",                                 // ReadStored, a watched vault as its apply read it
                 "StateData.cs", "StateData.cs",                         // UpdateTreis, UpdateTreiFromReserve
                 "TransactionValidatorService.cs",                       // VerifyTX, below Globals.StoredReadBudgetHeight
+                "VBTCChainView.cs",                                     // ReadCode, in a block, or a watched vault as its apply read it
                 "VBTCWithdrawalStoreRebuildService.cs",                 // the store worked out again as the applies did
             }, FilesWith(@"ContractReadScope\.Suspend\(").Where(f => f != "ContractReadBudget.cs"));
         }
@@ -287,6 +288,7 @@ namespace VerifiedXCore.Tests
                 "LedgerIntegrityRules.cs",                                           // a sold contract, judged
                 "SmartContractMain.cs",                                              // ReadStored
                 "TransactionValidatorService.cs", "TransactionValidatorService.cs",  // a V1 vBTC contract, judged
+                "VBTCChainView.cs",                                                  // ReadCode, a watched vault as its apply read it
                 "VBTCService.cs", "VBTCService.cs",                                  // whether it is a V2 vault, or a V1 contract
             }, FilesWith(@"(?m)^(?!\s*///).*\bGenerateSmartContractInMemory\([^)\n]*[cC]ontractData"));
         }

@@ -306,7 +306,7 @@ namespace VerifiedXCore.Models.SmartContracts
                     var scMain = SmartContractMain.SmartContractData.GetSmartContract(scUID);
                     if(scMain != null)
                     {
-                        var evolveFeatures = scMain.Features.Where(x => x.FeatureName == FeatureName.Evolving).FirstOrDefault();
+                        var evolveFeatures = scMain.Features?.Where(x => x.FeatureName == FeatureName.Evolving).FirstOrDefault(); // none in a copy that keeps no texts
                         if (evolveFeatures != null)
                         {
                             try
@@ -383,7 +383,7 @@ namespace VerifiedXCore.Models.SmartContracts
                     var scMain = SmartContractMain.SmartContractData.GetSmartContract(scUID);
                     if (scMain != null)
                     {
-                        var evolveFeatures = scMain.Features.Where(x => x.FeatureName == FeatureName.Evolving).FirstOrDefault();
+                        var evolveFeatures = scMain.Features?.Where(x => x.FeatureName == FeatureName.Evolving).FirstOrDefault(); // none in a copy that keeps no texts
                         if (evolveFeatures != null)
                         {
                             try
@@ -462,7 +462,7 @@ namespace VerifiedXCore.Models.SmartContracts
                     var scMain = SmartContractMain.SmartContractData.GetSmartContract(scUID);
                     if (scMain != null)
                     {
-                        var evolveFeatures = scMain.Features.Where(x => x.FeatureName == FeatureName.Evolving).FirstOrDefault();
+                        var evolveFeatures = scMain.Features?.Where(x => x.FeatureName == FeatureName.Evolving).FirstOrDefault(); // none in a copy that keeps no texts
                         if (evolveFeatures != null)
                         {
                             try

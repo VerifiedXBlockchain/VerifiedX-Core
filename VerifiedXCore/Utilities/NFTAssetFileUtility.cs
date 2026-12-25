@@ -596,6 +596,25 @@ namespace VerifiedXCore.Utilities
         {
             List<string> assets = new List<string>();
 
+            // A copy that keeps no texts holds its main asset only: the others are named by the contract's code on the chain, which
+            // its transfer carries too.
+            if (sc.TextsOnChain && SmartContractStateTrei.GetSmartContractHeader(sc.SmartContractUID) is { } onChain)
+            {
+                try
+                {
+                    var read = SmartContractMain.ReadStored(onChain.SmartContractUID, onChain.ContractData);
+                    read.SmartContractUID = onChain.SmartContractUID;
+                    sc = read;
+                }
+                catch (Exception ex)
+                {
+                    // Refused rather than sent naming its main asset alone, which its next owner could never complete: the owner
+                    // can try again.
+                    SCLogUtility.Log($"The assets of contract {sc.SmartContractUID} could not be read from the chain: {ex.Message}", "NFTAssetFileUtility.GetAssetListFromSmartContract()");
+                    throw new InvalidOperationException($"The assets of contract {sc.SmartContractUID} could not be read from the chain; please try again.", ex);
+                }
+            }
+
             if (sc.SmartContractAsset != null)
             {
                 assets.Add(sc.SmartContractAsset.Name);
