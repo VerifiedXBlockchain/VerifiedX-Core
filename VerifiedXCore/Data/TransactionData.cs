@@ -1016,7 +1016,7 @@ namespace VerifiedXCore.Data
                                                             {
                                                                 if (otx.Data != null)
                                                                 {
-                                                                    var memscInfo = TransactionUtility.GetSCTXFunctionAndUID(tx);
+                                                                    var memscInfo = TransactionUtility.GetSCTXFunctionAndUID(otx);
                                                                     if (memscInfo.Item2)
                                                                     {
                                                                         var ottxDataArray = JsonConvert.DeserializeObject<JArray>(otx.Data);
@@ -1055,7 +1055,7 @@ namespace VerifiedXCore.Data
                                                             {
                                                                 if (otx.Data != null)
                                                                 {
-                                                                    var memscInfo = TransactionUtility.GetSCTXFunctionAndUID(tx);
+                                                                    var memscInfo = TransactionUtility.GetSCTXFunctionAndUID(otx);
                                                                     if (memscInfo.Item2)
                                                                     {
                                                                         var ottxDataArray = JsonConvert.DeserializeObject<JArray>(otx.Data);
@@ -2050,7 +2050,7 @@ namespace VerifiedXCore.Data
                                         {
                                             if(ottx.Data != null)
                                             {
-                                                var memscInfo = TransactionUtility.GetSCTXFunctionAndUID(tx);
+                                                var memscInfo = TransactionUtility.GetSCTXFunctionAndUID(ottx);
                                                 if(memscInfo.Item1 && memscInfo.Item2)
                                                 {
                                                     var ottxDataArray = JsonConvert.DeserializeObject<JArray>(ottx.Data);
@@ -2087,7 +2087,7 @@ namespace VerifiedXCore.Data
                                         {
                                             if (obtx.Data != null)
                                             {
-                                                var memscInfo = TransactionUtility.GetSCTXFunctionAndUID(tx);
+                                                var memscInfo = TransactionUtility.GetSCTXFunctionAndUID(obtx);
                                                 if(memscInfo.Item1 && memscInfo.Item2)
                                                 {
                                                     var ottxDataArray = JsonConvert.DeserializeObject<JArray>(obtx.Data);

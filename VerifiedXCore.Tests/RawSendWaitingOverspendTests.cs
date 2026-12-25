@@ -309,5 +309,52 @@ namespace VerifiedXCore.Tests
             Assert.True((bool)sent["Success"]!, sent.ToString(Formatting.None));
             Assert.Contains(build.Hash, Pooled());
         }
+
+        private Transaction SendToken(long nonce) => Signed(TransactionType.NFT_TX, 0M, nonce,
+            new { Function = "TokenTransfer()", ContractUID = Token, FromAddress = _sender.Address, ToAddress = _other.Address, Amount = 1M, TokenTicker = "T", TokenName = "T" });
+
+        private Transaction CallNft(string function, TransactionType type, long nonce) => Signed(type, 0M, nonce,
+            new[] { new { Function = function, ContractUID = Nft, ToAddress = _other.Address, Data = NftBody, Locators = "NA", MD5List = "NA" } });
+
+        /// <summary>
+        /// A token transfer may be sent as an NFT transaction, its Data an object and not the array an NFT call carries. Waiting,
+        /// it is no reason to refuse its sender's NFT transfer or burn.
+        /// </summary>
+        [Theory]
+        [InlineData("Transfer()", TransactionType.NFT_TX)]
+        [InlineData("Burn()", TransactionType.NFT_BURN)]
+        public async Task SendRawTransaction_AnNftCallBesideAWaitingTokenTransferSentAsAnNftTransaction_IsSentAndAPeerTakesIt(string function, TransactionType type)
+        {
+            await Waits(SendToken(0));
+            var call = CallNft(function, type, 1);
+            Assert.True(await APeerTakes(call));
+
+            var answer = await Submit(call);
+
+            Assert.True((string?)answer["Result"] == "Success", answer.ToString(Formatting.None));
+            Assert.Contains(call.Hash, Pooled());
+        }
+
+        /// <summary>
+        /// The producer compares its pool the same way: an NFT call and a token transfer of one sender are both proposed, as
+        /// every validator accepts them, whichever comes first, and neither is deleted.
+        /// </summary>
+        [Theory]
+        [InlineData("Transfer()", TransactionType.NFT_TX, false)]
+        [InlineData("Transfer()", TransactionType.NFT_TX, true)]
+        [InlineData("Burn()", TransactionType.NFT_BURN, false)]
+        [InlineData("Burn()", TransactionType.NFT_BURN, true)]
+        public async Task AProducer_ProposesAnNftCallAndATokenTransferOfOneSender_AndDeletesNeither(string function, TransactionType type, bool tokenFirst)
+        {
+            var call = CallNft(function, type, tokenFirst ? 1 : 0);
+            var token = SendToken(tokenFirst ? 0 : 1);
+            var inOrder = tokenFirst ? new[] { token, call } : new[] { call, token };
+            foreach (var tx in inOrder) await Waits(tx);
+
+            var proposed = await TransactionData.ProcessTxPool();
+
+            Assert.Equal(inOrder.Select(x => x.Hash), proposed.Select(x => x.Hash));
+            Assert.Equal(2, Pooled().Length);
+        }
     }
 }
