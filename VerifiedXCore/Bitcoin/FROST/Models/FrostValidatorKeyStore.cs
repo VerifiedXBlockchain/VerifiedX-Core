@@ -88,6 +88,10 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         internal static ILiteQueryable<FrostValidatorKeyStore> FiledUnder(string smartContractUID) =>
             GetDb().Query().Where(x => x.SmartContractUID == smartContractUID).OrderBy(x => x.Id);
 
+        /// <summary>The ids starting with <paramref name="start"/> that shares are filed under, one for each record, read from the index: no record is read.</summary>
+        internal static List<string> IdsStartingWith(string start) =>
+            GetDb().Query().Where(DbQuery.StartsWith(nameof(SmartContractUID), start)).Select(x => x.SmartContractUID).ToList();
+
         /// <summary>The index of each record's group key as it matches a contract's (<see cref="FrostDkgGuard.KeyPackageMatchesContract"/>): trimmed.</summary>
         private const string GroupKeyTrimmedIndex = "GroupKeyTrimmed";
 
