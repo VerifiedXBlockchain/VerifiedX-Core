@@ -66,7 +66,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             if (string.IsNullOrEmpty(address))
                 return DepositBalanceAnswer.NoAnswer();
 
-            if (!bypassCache && _cache.TryGetValue(address, out var hit) && DateTime.UtcNow - hit.AtUtc < CacheTtl
+            if (!bypassCache && _cache.TryGetValue(address, out var hit) && IsRecent(hit.AtUtc)
                 && (after == null || (hit.Server == after.Server && hit.AtUtc >= after.AtUtc)))
                 return new DepositBalanceAnswer(true, hit.Btc, hit.Server, false);
 
@@ -87,6 +87,58 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             if (excludeServer == null) // a second opinion does not take the place of the first: that one goes with the remembered history
                 Remember(address, (btc, server.Label, askedAt));
             return new DepositBalanceAnswer(true, btc, server.Label, false);
+        }
+
+        private static bool IsRecent(DateTime atUtc) => DateTime.UtcNow - atUtc < CacheTtl;
+
+        /// <summary>
+        /// How many addresses <see cref="AskAheadAsync"/> asks for at once, and how many of its calls beside each caller's first are open on
+        /// this node together: each has a connection of its own to the same server, and servers take a dozen or so from one address.
+        /// </summary>
+        internal const int AtOnce = 6;
+        internal const int MoreAtOnce = 5;
+        private static int _moreOpen;
+
+        /// <summary>
+        /// Asks for the balances of several addresses, some at once, for who then looks them up one after the other: the answers are
+        /// remembered by then. One is asked first, and none after one that got no answer, so that servers that are away are waited for once.
+        /// However many callers there are, each has one call open at least. False when one got no answer.
+        /// </summary>
+        public static async Task<bool> AskAheadAsync(IEnumerable<string> addresses)
+        {
+            var left = new ConcurrentQueue<string>(addresses.Distinct().Where(a => !(_cache.TryGetValue(a, out var hit) && IsRecent(hit.AtUtc)) && IsBitcoinAddress(a)));
+            if (left.Count < 2) return true;
+            var answered = true;
+            if (!await AskNext()) return false;
+            ElectrumServerPool.FailuresTellNothing.Value = true; // (for the calls from here on: it ends with this method)
+            var asking = new List<Task> { AskOn() };
+            while (asking.Count < Math.Min(AtOnce, left.Count + 1) && MayOpenOneMore()) asking.Add(AskOnAsOneMore());
+            await Task.WhenAll(asking);
+            return answered;
+
+            async Task<bool> AskNext()
+            {
+                if (!left.TryDequeue(out var address)) return false;
+                try { if ((await GetConfirmedBalanceAsync(address)).Answered) return true; }
+                catch (Exception) { } // whoever looks it up is told
+                left.Clear();
+                return answered = false;
+            }
+
+            async Task AskOn() { while (await AskNext()) { } }
+
+            async Task AskOnAsOneMore()
+            {
+                try { await AskOn(); }
+                finally { Interlocked.Decrement(ref _moreOpen); }
+            }
+
+            static bool MayOpenOneMore()
+            {
+                if (Interlocked.Increment(ref _moreOpen) <= MoreAtOnce) return true;
+                Interlocked.Decrement(ref _moreOpen);
+                return false;
+            }
         }
 
         /// <summary>No server is configured besides <paramref name="excludeServer"/>. (Not when they are all cooling down.)</summary>
@@ -126,7 +178,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             var candidates = ElectrumServerPool.GetCandidates().Where(s => !exclude.Contains(s.Label)).ToList();
             if (!bypassCache)
                 lock (_histories)
-                    if (_histories.TryGetValue(address, out var kept) && DateTime.UtcNow - kept.AtUtc < CacheTtl && candidates.Any(s => s.Label == kept.Server))
+                    if (_histories.TryGetValue(address, out var kept) && IsRecent(kept.AtUtc) && candidates.Any(s => s.Label == kept.Server))
                         return kept;
 
             lock (_histories)

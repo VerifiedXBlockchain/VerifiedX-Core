@@ -607,5 +607,49 @@ namespace VerifiedXCore.Tests
                 Assert.True(JsonConvert.SerializeObject(contract).Length <= ContractListEntry.MaxBytes + 8 * 1024, $"{names[i]} is not cut");
             }
         }
+
+        /// <summary>A contract that matches a search by its name and by its description, or by several of its words, is listed and counted once.</summary>
+        [Theory]
+        [InlineData("GetAllSmartContracts/1/contract", 1)]
+        [InlineData("GetAllSmartContracts/2/false/false/contract", 2)]
+        [InlineData("GetMintedSmartContracts/1/contract", 1)]
+        [InlineData("GetAllSmartContracts/2/described%20contract", 2)]        // no text holds both words as they stand: each matches by itself
+        [InlineData("GetAllSmartContracts/1/false/false/described%20contract", 1)]
+        [InlineData("GetMintedSmartContracts/2/described%20contract", 2)]
+        public async Task ASearch_ListsAContractThatMatchesTwiceOnce(string path, int page)
+        {
+            var held = Enumerable.Range(1, 11).Select(i => Hold(i, false, false, null)).ToList();
+            var copies = SmartContractMain.SmartContractData.GetSCs();
+            foreach (var copy in copies.FindAll().ToList())
+            {
+                copy.Description = "A contract, described";
+                Assert.True(copies.Update(copy));
+            }
+
+            var answer = await List("/scapi/SCV1/" + path);
+
+            Assert.Equal(held.Count, (int)answer["Count"]!);
+            var listed = answer["Results"]!.Select(r => (string)r["SmartContractUID"]!).ToList();
+            Assert.Equal(page == 1 ? 9 : 2, listed.Count);
+            Assert.Equal(listed.Count, listed.Distinct().Count());
+        }
+
+        /// <summary>A page that a list does not have is an empty list, as the one right after its end is, and not a text that a reader of a list fails on.</summary>
+        [Theory]
+        [InlineData("GetAllSmartContracts/{0}")]
+        [InlineData("GetAllSmartContracts/{0}/contract")]
+        [InlineData("GetAllSmartContracts/{0}/false/false")]
+        [InlineData("GetMintedSmartContracts/{0}")]
+        public async Task APageThatAListDoesNotHave_IsAnEmptyList(string path)
+        {
+            foreach (var i in Enumerable.Range(1, 9)) Hold(i, false, false, null);
+            Assert.Equal(9, Assert.IsType<JArray>((await List("/scapi/SCV1/" + string.Format(path, 1)))["Results"]).Count);
+            foreach (var page in new[] { 2, 3, 1000, 0, -1, int.MaxValue, int.MinValue, int.MaxValue / 9 + 2 })
+            {
+                var answer = await List("/scapi/SCV1/" + string.Format(path, page));
+                Assert.True(answer["Results"] is JArray { Count: 0 }, $"page {page}: {answer}");
+                Assert.Equal(0, (int)answer["Count"]!);
+            }
+        }
     }
 }

@@ -705,6 +705,7 @@ namespace VerifiedXCore.Tests
                 foreach (var need in new[] { 0.9M, 0.95M })
                 {
                     DepositBalanceLookup.ClearCache();
+                    (_server.Settings.LastLatencyMs, second.Settings.LastLatencyMs) = (0, 1_000); // the first is asked first
                     Assert.Equal(_server.Settings.Label, (await DepositBalanceLookup.GetHistoryAsync(Vault.ToString()))!.Server);
                     Assert.Equal(left, await OwnerNeeds(need, _vault));
                 }

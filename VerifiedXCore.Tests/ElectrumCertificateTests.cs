@@ -129,6 +129,25 @@ namespace VerifiedXCore.Tests
             Assert.True(bad.CooldownUntilUtc > DateTime.UtcNow);
         }
 
+        /// <summary>
+        /// The attempt's bound covers connecting and asking together, the client's own bounds are for each of the two. So a
+        /// server slow to connect and then silent outlasts the attempt, and its connection must not outlast it too.
+        /// </summary>
+        [Fact]
+        public async Task Pool_ACallThatWasGivenUp_LeavesNoConnectionOpen()
+        {
+            using var server = new TlsServer("localhost", reply: null, handshakeAfterMs: 1500);
+            var settings = new ClientSettings { Host = "localhost", Port = server.Port, UseSsl = true, CertSha256 = server.Fingerprint };
+
+            var (ok, _) = await ElectrumServerPool.AttemptAsync(settings, c => c.GetBalance(SomeAddress()), TimeSpan.FromSeconds(2));
+
+            Assert.False(ok);
+            Assert.Equal(1UL, settings.FailCount);
+            await Task.WhenAny(server.Served, Task.Delay(1000)); // left alone it stays open for another 1.5 seconds
+            Assert.True(server.Served.IsCompleted, "the connection is still open");
+            Assert.True(await server.Served, "the server was never asked");
+        }
+
         // ---------------------------------------------------------------- the decision itself
 
         [Fact]
@@ -218,7 +237,11 @@ namespace VerifiedXCore.Tests
             public int Port { get; }
             public string Fingerprint { get; }
 
-            public TlsServer(string certificateName, string reply)
+            /// <summary>Ends when the server is done with its client: true when it was asked something.</summary>
+            public Task<bool> Served => _served;
+
+            /// <summary>Without a <paramref name="reply"/> it stays silent until the client closes the connection.</summary>
+            public TlsServer(string certificateName, string? reply, int handshakeAfterMs = 0)
             {
                 using var key = RSA.Create(2048);
                 var request = new CertificateRequest($"CN={certificateName}", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
@@ -238,10 +261,17 @@ namespace VerifiedXCore.Tests
                     {
                         using var socket = await _listener.AcceptTcpClientAsync();
                         using var tls = new SslStream(socket.GetStream(), false);
+                        await Task.Delay(handshakeAfterMs);
                         await tls.AuthenticateAsServerAsync(_certificate);
-                        var line = await new StreamReader(tls, Encoding.UTF8).ReadLineAsync();
+                        var asked = new StreamReader(tls, Encoding.UTF8);
+                        var line = await asked.ReadLineAsync();
                         if (line == null)
                             return false;
+                        if (reply == null)
+                        {
+                            try { await asked.ReadLineAsync(); } catch (IOException) { /* closed without a goodbye */ }
+                            return true;
+                        }
                         var bytes = Encoding.UTF8.GetBytes(reply);
                         await tls.WriteAsync(bytes, 0, bytes.Length);
                         await tls.FlushAsync();

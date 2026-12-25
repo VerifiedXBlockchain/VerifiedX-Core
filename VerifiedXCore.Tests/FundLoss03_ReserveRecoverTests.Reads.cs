@@ -160,6 +160,7 @@ namespace VerifiedXCore.Tests
                 SmartContractStateTrei.GetSCST()!.InsertBulk(new[] { new SmartContractStateTrei
                 {
                     SmartContractUID = uid, OwnerAddress = Any()!, ContractData = "x", Nonce = 0, LastModifiedHeight = random.Next(4) * 100_000L,
+                    MinterAddress = Any()!, MinterManaged = random.Next(3) > 0,
                     TokenDetails = random.Next(3) == 0 ? null : new TokenDetails { TokenName = "T", TokenTicker = "T", ContractOwner = Any()! },
                     SCStateTreiTokenizationTXes = random.Next(3) == 0 ? null : Enumerable.Range(0, random.Next(8) == 0 ? SmartContractStateTrei.MostRowsNamed + random.Next(-1, 3) : random.Next(4)).Select(_ => new SmartContractStateTreiTokenizationTX
                     {
@@ -197,6 +198,16 @@ namespace VerifiedXCore.Tests
                             $"{what} '{string.Concat(asked.Select(c => c is > ' ' and < '\u007f' ? c.ToString() : $"<{(int)c:x4}>"))}': {string.Join(",", before)} before, {string.Join(",", Ids(now))} now");
                         Alike("owned by", owned, SmartContractStateTrei.OwnedInTheStoresEyes(asked));
                         Alike("tokens of", tokens, SmartContractStateTrei.TokensOwnedInTheStoresEyes(asked));
+                        // (What a wallet restores for an address, by the query its restore had.)
+                        var restored = Ids(contracts.Find(x => x.OwnerAddress == asked || (x.MinterAddress == asked && x.MinterManaged == true)).OrderBy(x => x.Id).ToList()).ToList();
+                        Alike("restored for", restored, SmartContractStateTrei.OwnedOrManagedInTheStoresEyes(asked));
+                        Assert.Equal(restored.Count > 0, SmartContractStateTrei.OwnsOrManagesInTheStoresEyes(asked));
+                        if (!VaultLedgerStore.MovedInThisState()) // (what a wallet lists and restores; after the move the entries alone are asked)
+                            Assert.Equal(All.Where(x => VaultLedgerStore.Names(x, asked)).Select(x => x.Id), SmartContractStateTrei.WithLedgerNaming(asked));
+                        var listed = All.Where(x => x.OwnerAddress == asked).Select(x => x.Id).Union(SmartContractStateTrei.WithLedgerNaming(asked)).OrderBy(id => id).ToList();
+                        Alike("listed for", listed, SmartContractStateTrei.GetvBTCSmartContracts(asked).Where(c => c.Contract != null).Select(c => c.Contract!).ToList());
+                        var half = listed.ElementAtOrDefault(listed.Count / 2);
+                        Alike("listed later for", listed.Where(id => id > half).ToList(), SmartContractStateTrei.GetvBTCSmartContracts(asked, half).Where(c => c.Contract != null).Select(c => c.Contract!).ToList());
                         hits += owned.Count + tokens.Count;
 
                         // (The sweep moved a balance above zero, of the contracts whose ledger names the address.)
