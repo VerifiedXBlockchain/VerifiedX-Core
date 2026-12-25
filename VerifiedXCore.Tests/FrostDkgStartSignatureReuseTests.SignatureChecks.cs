@@ -321,24 +321,29 @@ namespace VerifiedXCore.Tests
             FrostSessionStorage.ForgetDkgStarts();
             const long t0 = 1_000_000;
             var expired = t0 + 2 * FrostSessionStorage.DKG_START_MAX_AGE_SECONDS + 1;
-            var perLeader = FrostSessionStorage.MaxSeenDkgStartsPerLeader;
-            const int leaders = 100;
-            for (var i = 0; i < leaders * perLeader; i++)
-                Assert.True(FrostSessionStorage.NoteDkgStart($"s{i}", t0, $"leader{i / perLeader}"));
-            Assert.Equal(leaders * perLeader, FrostSessionStorage.SeenDkgStartCount);
-            Assert.Equal(FrostSessionStorage.DkgStartsOfLeaderFullReason, FrostSessionStorage.DkgStartRecordRefusal("leader0", t0 + 10));
-            Assert.Equal(FrostSessionStorage.DkgStartsOfLeaderFullReason,
-                FrostSessionStorage.DkgStartRefusal(Array.Empty<DKGSession>(), t0 + 10, "fresh-id", t0 + 10, "leader0", "203.0.113.0/24"));
-            Assert.Null(FrostSessionStorage.DkgStartRecordRefusal("someone-new", t0 + 10));   // another leader is not held up
-            Assert.True(FrostSessionStorage.DkgStartWasSeen("s0"));                            // nothing in date is forgotten
-            Assert.False(FrostSessionStorage.NoteDkgStart("s0", t0 + 10, "leader0"));
+            var prior = FrostSessionStorage.MaxSeenDkgStartsPerLeader;
+            const int perLeader = 40;                                                          // each start is written down, and deleted once past its time
+            const int leaders = 20;
+            FrostSessionStorage.MaxSeenDkgStartsPerLeader = perLeader;
+            try
+            {
+                for (var i = 0; i < leaders * perLeader; i++)
+                    Assert.True(FrostSessionStorage.NoteDkgStart($"s{i}", t0, $"leader{i / perLeader}"));
+                Assert.Equal(leaders * perLeader, FrostSessionStorage.SeenDkgStartCount);
+                Assert.Equal(FrostSessionStorage.DkgStartsOfLeaderFullReason, FrostSessionStorage.DkgStartRecordRefusal("leader0", t0 + 10));
+                Assert.Equal(FrostSessionStorage.DkgStartsOfLeaderFullReason,
+                    FrostSessionStorage.DkgStartRefusal(Array.Empty<DKGSession>(), t0 + 10, "fresh-id", t0 + 10, "leader0", "203.0.113.0/24"));
+                Assert.Null(FrostSessionStorage.DkgStartRecordRefusal("someone-new", t0 + 10));   // another leader is not held up
+                Assert.True(FrostSessionStorage.DkgStartWasSeen("s0"));                            // nothing in date is forgotten
+                Assert.False(FrostSessionStorage.NoteDkgStart("s0", t0 + 10, "leader0"));
 
-            // Past their time, they go as the next start arrives, and the leader may start again.
-            Assert.Null(FrostSessionStorage.DkgStartRecordRefusal("leader0", expired));
-            Assert.True(FrostSessionStorage.NoteDkgStart("after", expired, "leader0"));
-            Assert.Equal(1, FrostSessionStorage.SeenDkgStartCount);
-            Assert.False(FrostSessionStorage.DkgStartWasSeen("s0"));
-            FrostSessionStorage.ForgetDkgStarts();
+                // Past their time, they go as the next start arrives, and the leader may start again.
+                Assert.Null(FrostSessionStorage.DkgStartRecordRefusal("leader0", expired));
+                Assert.True(FrostSessionStorage.NoteDkgStart("after", expired, "leader0"));
+                Assert.Equal(1, FrostSessionStorage.SeenDkgStartCount);
+                Assert.False(FrostSessionStorage.DkgStartWasSeen("s0"));
+            }
+            finally { FrostSessionStorage.MaxSeenDkgStartsPerLeader = prior; FrostSessionStorage.ForgetDkgStarts(); }
         }
 
         /// <summary>A leader's room in the start record is judged as each start is recorded: starts recorded together never pass it.</summary>

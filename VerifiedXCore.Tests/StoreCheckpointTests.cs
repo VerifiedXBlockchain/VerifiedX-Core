@@ -1358,6 +1358,22 @@ namespace VerifiedXCore.Tests
                 Assert.True(At("StoreCheckpoint.StartTimer()") < At(later), later);
         }
 
+        /// <summary>A store whose log writer needs longer than the node waits for it is still closed at the end of a test, and the output says so.</summary>
+        [Fact]
+        public void AStoreThatIsLateToClose_IsClosedAllTheSame_AndTold()
+        {
+            var db = DbContext.DB_DNR;
+            var release = HoldTheLogWriter(db);
+            Commits(db, 5);
+            var late = Task.Run(async () => { await Task.Delay(3_000); release(); });       // the node's wait is one second here
+            var told = new List<string>();
+            TestStores.CloseAll(told.Add);
+            late.Wait();
+            Assert.Contains("DB_DNR closed only after", Assert.Single(told));
+            using var again = new TestStore(FileOf(DbContext.RSRV_DB_DNR));
+            Assert.Equal(5, Rows(again).Count());
+        }
+
         /// <summary>A store of the tests' own keeps what it writes in its log, as the node's do: none of its commits runs a checkpoint.</summary>
         [Fact]
         public void AStoreOfTheTests_RunsNoCheckpointOfItsOwn()

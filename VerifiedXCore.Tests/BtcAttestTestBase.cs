@@ -121,7 +121,7 @@ namespace VerifiedXCore.Tests
         public virtual void Dispose()
         {
             var keptWrong = GiveBackLocksOracle.StopAndTell();
-            try { DbContext.CloseDB(); } catch { }
+            TestStores.CloseAll();
             StateWriteContext.Clear();
             BtcChainRules.OverrideForTests = null;
             BtcAttestRules.DepthOverride = null;
