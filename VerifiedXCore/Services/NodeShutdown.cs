@@ -60,6 +60,7 @@ namespace VerifiedXCore.Services
         private static Task<bool>? _closing;
         private static bool _stopping;
         private static volatile bool _begun;
+        private static volatile TaskCompletionSource _begins = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private static ManualResetEventSlim? _ended;
         private static int _stateWork;
         private static readonly AsyncLocal<StateWork?> WorkOfThisFlow = new();
@@ -107,6 +108,16 @@ namespace VerifiedXCore.Services
 
         /// <summary>An exit has begun, and nothing takes it back: the timers stay stopped (<see cref="Globals.StopAllTimers"/>).</summary>
         internal static bool Begun => _begun;
+
+        /// <summary>
+        /// Waits this long, or until an exit begins: false then, and what was waited for is given up. For a long wait inside a
+        /// request, which the exit waits for.
+        /// </summary>
+        internal static async Task<bool> WaitAsync(TimeSpan wait)
+        {
+            await Task.WhenAny(_begins.Task, Task.Delay(wait));
+            return !_begun;
+        }
 
         /// <summary>The node is on its way out: long work that can be taken up again later stops where it is.</summary>
         internal static bool Stopping { get { lock (Gate) return _stopping; } }
@@ -328,6 +339,7 @@ namespace VerifiedXCore.Services
             {
                 LogUtility.Log($"Closing the node: {why}.", "NodeShutdown.CloseAsync()");
                 _begun = true;
+                _begins.TrySetResult();
                 Globals.StopAllTimers = true;
                 RequestGate.Refuse(RequestGate.Side.Api);
                 if (keepSeat) ValidatorService.KeepSeatOnExit();
@@ -468,6 +480,7 @@ namespace VerifiedXCore.Services
                 (_exit, _closing, _unsure, _stayDown) = (null, null, null, false);
                 (_stopping, _sendsRefused, _sendsOver) = (false, false, false);
                 _begun = false;
+                _begins = new(TaskCreationOptions.RunContinuationsAsynchronously);
                 _ended?.Set();
                 (_stateWork, _sendSteps) = (0, 0);
                 SendsBegun.Clear();

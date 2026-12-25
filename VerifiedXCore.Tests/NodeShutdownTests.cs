@@ -402,6 +402,47 @@ namespace VerifiedXCore.Tests
             Assert.Contains("the stores are closing", (await rebuild).Message);
         }
 
+        // ── A long wait inside a request ─────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// The completion of a withdrawal waits minutes for its request to be deep enough in the chain. The exit waits for the
+        /// requests under way, so that wait ends with it: the caller is told that nothing was signed.
+        /// </summary>
+        [Fact]
+        public async Task ACompletionThatWaitsForItsRequestToSettle_EndsWithTheExit_AndSignsNothing()
+        {
+            await Start();
+            const string vault = "a1c501f9351f4565a930fb6407fce731:1787335542";
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+            {
+                SmartContractUID = vault, ContractData = VbtcTestContracts.VaultContractData(vault, _receiver.Address, "bc1pvaultdeposit"),
+                MinterAddress = _receiver.Address, OwnerAddress = _receiver.Address,
+            });
+            Assert.True(VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.Save(new VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest
+            {
+                RequestorAddress = _receiver.Address, OriginalUniqueId = "request", SmartContractUID = vault, Amount = 0.001M,
+                BTCDestination = "tb1qrdch62tavgpq7jc6zx096mltyfuxkl4rptxuqx", FeeRate = 10, TransactionHash = "request",
+                Status = VerifiedXCore.Bitcoin.Models.VBTCWithdrawalStatus.Requested, RequestBlockHeight = Tip, Timestamp = TimeUtil.GetTime(),
+            }));
+            NodeShutdown.Limit = TimeSpan.FromSeconds(8);
+            VerifiedXCore.Bitcoin.FROST.FrostSigningAuthorization.UnwatchedVaultsSignedForTests = true;
+            try
+            {
+                var answer = (Success: true, VFXTxHash: "", BTCTxHash: "", ErrorMessage: "", Ceremony: (VerifiedXCore.Bitcoin.FROST.Models.FrostCeremonyOutcome?)null);
+                var request = RequestGate.RunAsync(RequestGate.Side.Api, async () => answer = await VerifiedXCore.Bitcoin.Services.VBTCService.CompleteWithdrawal(vault, "request"));
+                await Task.Delay(500);
+                Assert.False(request.IsCompleted);                       // it waits
+                await NodeShutdown.ExitAsync(0, "test");
+                await Ended();
+                Assert.True(_markAtTheEnd);
+                await request;
+                Assert.False(answer.Success);
+                Assert.Contains("nothing was signed", answer.ErrorMessage);
+                Assert.Null(answer.Ceremony);
+            }
+            finally { VerifiedXCore.Bitcoin.FROST.FrostSigningAuthorization.UnwatchedVaultsSignedForTests = false; }
+        }
+
         // ── A transaction of this node's own being sent ─────────────────────────────────────────
 
         [Fact]

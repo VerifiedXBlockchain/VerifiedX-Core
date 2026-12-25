@@ -2720,7 +2720,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     return (false, string.Empty, string.Empty, $"Withdrawal request already completed: {withdrawalRequestHash}", null);
                 }
 
-                await FROST.FrostSigningAuthorization.WaitForRequestToSettleAsync(withdrawalRequest.RequestBlockHeight);
+                if (!await FROST.FrostSigningAuthorization.WaitForRequestToSettleAsync(withdrawalRequest.RequestBlockHeight))
+                    return (false, string.Empty, string.Empty, "The node is closing: nothing was signed. Complete the withdrawal again once it runs.", null);
 
                 // Reclaim deferral (VbtcWithdrawalConcurrencyHeight): this withdrawal's tx took back coins of a
                 // withheld transaction, which could still replace it until it confirms, so its COMPLETE waits.
