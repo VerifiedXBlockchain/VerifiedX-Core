@@ -357,6 +357,12 @@ namespace VerifiedXCore.Utilities
                     return same;
                 }
 
+                if (FarBehindRefusal() is { } farBehind)
+                {
+                    reason = farBehind;
+                    return false;
+                }
+
                 if (SenderLimitRefusal(tx) is { } overLimit)
                 {
                     reason = overLimit;
@@ -403,6 +409,14 @@ namespace VerifiedXCore.Utilities
         }
 
         /// <summary>
+        /// Why nothing more is admitted for now, when the disk does not keep up with the pool: anyone can send transactions, faster
+        /// than it writes them. Null when it does. What this node makes and sends itself (TransactionData.AddToPool) is not held
+        /// back: it is little, and its senders go on as if it were in the pool.
+        /// </summary>
+        private static string? FarBehindRefusal() =>
+            StoreCheckpoint.IsFarBehind(DbContext.DB_Mempool) ? $"The mempool takes nothing for now: {StoreCheckpoint.FarBehind}." : null;
+
+        /// <summary>
         /// Admits several plain transfers of one sender that are to be mined all or not at all, as <see cref="TryAdmitAndInsert(Transaction, LiteDB.ILiteCollection{Transaction}, out string)"/>
         /// admits one: each within its bounds with the others counted in, or none. They are written in one step: whoever reads the pool (a
         /// producer takes its next block's transactions from it without <see cref="AdmitLock"/>) sees all of them or none, and never one
@@ -437,6 +451,11 @@ namespace VerifiedXCore.Utilities
                     entering.Add(tx);
                 }
                 if (entering.Count == 0) return true;
+                if (FarBehindRefusal() is { } farBehind)
+                {
+                    reason = farBehind;
+                    return false;
+                }
 
                 var plan = PlanAdmission(entering[^1], beside: entering.SkipLast(1).ToList());
                 reason = plan.reason;

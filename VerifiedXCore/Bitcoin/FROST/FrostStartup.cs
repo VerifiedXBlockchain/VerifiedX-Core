@@ -866,6 +866,14 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // rather than while every other start waits for its place.
                             if (leaderSignedStart && string.IsNullOrEmpty(request.RekeyOf)) FrostSessionStorage.LeaderTicketNow(request.LeaderAddress);
                             if (await AnsweredAsAlreadyOpen()) return;
+                            // Every start is written down, taken or refused. While the log of its store has as much as it may none is
+                            // looked at: "busy", which its coordinator answers with the same start again, as nothing is known of it here.
+                            if (VerifiedXCore.Data.StoreCheckpoint.HasAsMuchAsItMay(VerifiedXCore.Data.DbContext.DB_vBTC))
+                            {
+                                context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = VerifiedXCore.Data.StoreCheckpoint.FarBehind }));
+                                return;
+                            }
                             if (StartStepForTests is { } pastOpenCheck) await pastOpenCheck("past-open-check", request.SessionId);
 
                             // FIND-0013 Fix: Cryptographic signature verification using existing SignatureService
@@ -3857,6 +3865,15 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 ErrorLogUtility.LogError($"Invalid signature for backup store from {ownerAddress}", "FrostStartup.BackupStore");
                                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Invalid signature" }));
+                                return;
+                            }
+
+                            // Not while the disk does not keep up, and before the request is noted: its owner's node sends its backups
+                            // again, one that nobody took within minutes and all of them every few hours (FrostKeyBackupService).
+                            if (VerifiedXCore.Data.StoreCheckpoint.IsFarBehind(VerifiedXCore.Data.DbContext.DB_vBTC))
+                            {
+                                context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = VerifiedXCore.Data.StoreCheckpoint.FarBehind }));
                                 return;
                             }
 

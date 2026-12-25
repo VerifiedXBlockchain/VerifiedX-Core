@@ -142,23 +142,51 @@ namespace VerifiedXCore.Tests
         /// <summary>A store request its owner signed, for an id that names no contract (a ceremony whose vault is not minted yet).</summary>
         private async Task<HttpStatusCode> StoreAsync(string uid)
         {
+            var (code, text) = await AnswerToAsync(StoreRequest(uid));
+            Assert.True(code == HttpStatusCode.OK, $"{uid}: {(int)code} {text}");
+            return code;
+        }
+
+        private string StoreRequest(string uid)
+        {
             var timestamp = System.Threading.Interlocked.Increment(ref _timestamp);
             var blob = FrostKeyBackupService.RandomNonceBlobPrefix + Convert.ToBase64String(new byte[200]);
             var hash = new string('a', 64);
             var message = FrostKeyBackupService.BuildStoreSignMessage(_owner, uid, timestamp, 1, GroupKey, hash, blob);
-            var body = JsonConvert.SerializeObject(new
+            return JsonConvert.SerializeObject(new
             {
                 OwnerAddress = _owner, SmartContractUID = uid, EncryptedBlob = blob, PlaintextHash = hash, GroupPublicKey = GroupKey,
                 Version = 1, Timestamp = timestamp, Signature = SignatureService.CreateSignature(message, _ownerKey, _ownerPub),
             });
+        }
+
+        private static async Task<(HttpStatusCode Code, string Text)> AnswerToAsync(string body)
+        {
             using var server = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
             var answer = await server.CreateClient().PostAsync("/frost/backup/store", new StringContent(body, Encoding.UTF8, "application/json"));
-            var text = await answer.Content.ReadAsStringAsync();
-            Assert.True(answer.StatusCode == HttpStatusCode.OK, $"{uid}: {(int)answer.StatusCode} {text}");
-            return answer.StatusCode;
+            return (answer.StatusCode, await answer.Content.ReadAsStringAsync());
         }
 
         private int RunsOf(string uid) => _runsOf.TryGetValue(uid, out var n) ? n : 0;
+
+        /// <summary>While the disk does not keep up no backup is taken. The very same request is, once it does: the refusal used nothing of it up.</summary>
+        [Fact]
+        public async Task While_the_disk_is_far_behind_no_backup_is_taken_and_the_same_request_is_taken_later()
+        {
+            var request = StoreRequest("ceremony-awaiting-its-vault:1");
+            var prior = StoreCheckpoint.MostPages;
+            try
+            {
+                StoreCheckpoint.MostPages = 0;                       // any log is too long
+                var (code, text) = await AnswerToAsync(request);
+                Assert.Equal(HttpStatusCode.ServiceUnavailable, code);
+                Assert.Contains(StoreCheckpoint.FarBehind, text);
+                Assert.Empty(FrostPeerKeyBackup.GetBackupsForOwner(_owner));
+            }
+            finally { StoreCheckpoint.MostPages = prior; }
+            Assert.Equal(HttpStatusCode.OK, (await AnswerToAsync(request)).Code);
+            Assert.Single(FrostPeerKeyBackup.GetBackupsForOwner(_owner));
+        }
 
         [Fact]
         public async Task Stores_at_one_tip_read_each_unbound_id_from_chain_once()

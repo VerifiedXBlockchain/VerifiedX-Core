@@ -681,7 +681,12 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(0, FrostSessionStorage.SeenDkgStartCount);                                  // none of them a start it made here
 
                 var now = TimeUtil.GetTime();
-                for (var i = 0; i < 5_000; i++) FrostSessionStorage.NoteDkgStartAskedForFee(Guid.NewGuid().ToString(), now, "xFlood" + i % 100, "xFlood");
+                for (var i = 0; i < 5_000; i++)
+                {
+                    FrostSessionStorage.NoteDkgStartAskedForFee(Guid.NewGuid().ToString(), now, "xFlood" + i % 100, "xFlood");
+                    // As the node's timer: a log this long is moved, and one longer yet would have starts refused.
+                    if (i % 500 == 499) Assert.Null(StoreCheckpoint.Try(DbContext.DB_vBTC, TimeSpan.FromSeconds(60)));
+                }
                 Assert.Equal(300, FrostSessionStorage.DkgStartsAskedForFeeCount);
 
                 Assert.Equal(HttpStatusCode.OK, (await Abort(server, AbortOf(refused, sign))).Status);

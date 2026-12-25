@@ -114,6 +114,35 @@ namespace VerifiedXCore.Tests
             Assert.Equal(1, PoolCount());
         }
 
+        /// <summary>
+        /// While the disk does not keep up with the pool nothing that is sent to this node enters it, and its sender is told why. One
+        /// that is in it already stays there, and this node's own transactions, which it makes itself, still enter.
+        /// </summary>
+        [Fact]
+        public async Task WhileTheDiskIsFarBehind_NothingSentIsAdmitted_AndTheSenderIsTold()
+        {
+            var prior = StoreCheckpoint.MostPages;
+            var (first, second) = (Send(1M, TransactionRating.A), Send(2M, TransactionRating.A));
+            var pool = TransactionData.GetPool();
+            Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(first, pool));
+            try
+            {
+                StoreCheckpoint.MostPages = 0;                       // any log is too long
+                Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(first, pool, out _));
+                Assert.False(MempoolEvictionUtility.TryAdmitAndInsert(second, pool, out var reason));
+                Assert.Contains(StoreCheckpoint.FarBehind, reason);
+                Assert.False(MempoolEvictionUtility.TryAdmitTransfersTogether(new[] { first, second }, pool, out reason));
+                Assert.Contains(StoreCheckpoint.FarBehind, reason);
+                var sent = await Submit(Send(3M));
+                Assert.Equal("Fail", (string?)sent["Result"]);
+                Assert.Contains(StoreCheckpoint.FarBehind, (string?)sent["Message"]);
+                Assert.Equal(1, PoolCount());
+                Assert.True(await TransactionData.AddToPool(second));
+            }
+            finally { StoreCheckpoint.MostPages = prior; }
+            Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(Send(4M, TransactionRating.A), pool));
+        }
+
         [Fact]
         public void CheckAdmissionBounds_RefusesAFeeBelowTheFloor_AndAdmitsANormalFee()
         {

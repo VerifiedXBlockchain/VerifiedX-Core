@@ -93,6 +93,28 @@ namespace VerifiedXCore.Tests
             return (response.StatusCode, await response.Content.ReadAsStringAsync());
         }
 
+        /// <summary>While the disk does not keep up a new start is not looked at, and the same one is taken once it does. One that is open already is answered as before.</summary>
+        [Fact]
+        public async Task WhileTheDiskIsFarBehind_NoStartIsWrittenDown_AndTheSameOneIsTakenLater()
+        {
+            var (client, held, session) = await AWebWalletsCeremonyIsHeld();
+            var start = SignedStart(Guid.NewGuid().ToString(), "vault-" + Guid.NewGuid().ToString("N"), Signers[2]);
+            var prior = VerifiedXCore.Data.StoreCheckpoint.MostPages;
+            try
+            {
+                VerifiedXCore.Data.StoreCheckpoint.MostPages = 0;    // any log is too long
+                var (busy, why) = await Post(client, start);
+                Assert.Equal(HttpStatusCode.ServiceUnavailable, busy);
+                Assert.Contains(VerifiedXCore.Data.StoreCheckpoint.FarBehind, why);
+                Assert.False(FrostSessionStorage.DkgStartWasSeen(start.SessionId));
+                Assert.Equal(HttpStatusCode.OK, (await Post(client, held)).Status);
+            }
+            finally { VerifiedXCore.Data.StoreCheckpoint.MostPages = prior; }
+            var (status, body) = await Post(client, start);
+            Assert.True(status == HttpStatusCode.OK, body);
+            AssertStillHeld(held, session);
+        }
+
         private async Task<(HttpClient Client, FrostDKGStartRequest Held, DKGSession Session)> AWebWalletsCeremonyIsHeld()
         {
             var client = await Participant();
