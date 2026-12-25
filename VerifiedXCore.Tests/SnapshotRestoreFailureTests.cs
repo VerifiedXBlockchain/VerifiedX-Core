@@ -135,6 +135,26 @@ namespace VerifiedXCore.Tests
             Assert.True(StateTreiStatusService.IsSynced());
         }
 
+        /// <summary>A restore sets the balance of the wallet's accounts and nothing else: a key sealed while it replays the blocks stays sealed.</summary>
+        [Fact]
+        public async Task ARestore_KeepsWhatElseChangedInAnAccountMeanwhile()
+        {
+            var account = AccountData.CreateNewAccount()!;
+            StateData.GetAccountStateTrei().Insert(new AccountStateTrei { Key = account.Address, Balance = 7M, StateRoot = "root" });
+            await ChainWithSlotAt45_ThatFailsToReplay();
+            Globals.ValidatorBondHeight = _priorBondHeight;
+            BlockchainData.GetBlocks().DeleteManySafe(x => x.Height > 45);
+            for (long h = 46; h <= 48; h++) AddBlock(h);
+            StateData.ApplyStepForTests = h =>
+            {
+                if (h == 47) Assert.Equal(1, AccountData.GetAccounts().UpdateMany(x => new Account { PrivateKey = "sealed", ADNR = "name" }, x => x.Address == account.Address));
+            };
+            try { Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(48)); }
+            finally { StateData.ApplyStepForTests = null; }
+            var row = AccountData.GetSingleAccount(account.Address)!;
+            Assert.Equal((7M, "sealed", "name"), (row.Balance, row.PrivateKey, row.ADNR));
+        }
+
         /// <summary>
         /// On a disk that is behind by far longer than a write is usually given, a restore, a rebuild and a rollback wait for it: one
         /// that gave up after the wipe would leave the node with no state.

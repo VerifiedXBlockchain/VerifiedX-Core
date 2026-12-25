@@ -947,8 +947,7 @@ namespace VerifiedXCore.Utilities
                 var accountList = accounts.FindAll().ToList();
                 foreach (var account in accountList)
                 {
-                    account.Balance = 0M;
-                    accounts.UpdateSafe(account);
+                    accounts.UpdateManySafe(x => new Account { Balance = 0M }, x => x.Id == account.Id); // the balance alone: what else is in the row may have changed since it was read
                 }
 
                 // ═══════════════════════════════════════════════════════════════
@@ -1097,15 +1096,8 @@ namespace VerifiedXCore.Utilities
                 foreach (var account in walletAccounts)
                 {
                     var stateEntry = StateData.GetSpecificAccountStateTrei(account.Address);
-                    if (stateEntry != null)
-                    {
-                        account.Balance = stateEntry.Balance;
-                    }
-                    else
-                    {
-                        account.Balance = 0M;
-                    }
-                    accounts.UpdateSafe(account);
+                    var balance = stateEntry?.Balance ?? 0M;
+                    accounts.UpdateManySafe(x => new Account { Balance = balance }, x => x.Id == account.Id);
                 }
 
                 // 4b: Re-populate local TransactionData for wallet addresses

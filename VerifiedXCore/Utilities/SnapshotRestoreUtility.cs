@@ -276,9 +276,9 @@ namespace VerifiedXCore.Utilities
                 var accounts = AccountData.GetAccounts();
                 foreach (var account in walletAccounts)
                 {
-                    var stateEntry = StateData.GetSpecificAccountStateTrei(account.Address);
-                    account.Balance = stateEntry?.Balance ?? 0M;
-                    accounts.UpdateSafe(account);
+                    // The balance alone: the row was read before the replay, and its key may have been sealed since.
+                    var balance = StateData.GetSpecificAccountStateTrei(account.Address)?.Balance ?? 0M;
+                    accounts.UpdateManySafe(x => new Account { Balance = balance }, x => x.Id == account.Id);
                 }
 
                 // 7) In-memory tip + queue cleanup, then flush everything.

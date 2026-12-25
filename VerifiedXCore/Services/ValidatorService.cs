@@ -1099,7 +1099,7 @@ namespace VerifiedXCore.Services
 
                         account.IsValidating = true;
                         var accountTable = AccountData.GetAccounts();
-                        var saveResult = accountTable.UpdateSafe(account);
+                        var saveResult = accountTable.UpdateManySafe(x => new Account { IsValidating = true }, x => x.Id == account.Id) > 0; // what else is in the row may have changed since it was read
 
                         Globals.ValidatorAddress = validator.Address;
                         Globals.ValidatorPublicKey = account.PublicKey;
@@ -1838,7 +1838,7 @@ namespace VerifiedXCore.Services
 
                         account.IsValidating = true;
                         var accountTable = AccountData.GetAccounts();
-                        var saveResult = accountTable.UpdateSafe(account);
+                        var saveResult = accountTable.UpdateManySafe(x => new Account { IsValidating = true }, x => x.Id == account.Id) > 0; // what else is in the row may have changed since it was read
 
                         Globals.ValidatorAddress = validator.Address;
                         Globals.ValidatorPublicKey = account.PublicKey;

@@ -989,8 +989,8 @@ namespace VerifiedXCore.Services
                         var stateTrei = StateData.GetSpecificAccountStateTrei(account.Address);
                         if(stateTrei != null)
                         {
-                            account.Balance = stateTrei.Balance;
-                            accounts.UpdateSafe(account);
+                            var balance = stateTrei.Balance;
+                            accounts.UpdateManySafe(x => new Account { Balance = balance }, x => x.Id == account.Id); // what else is in the row may have changed since it was read
                         }
                     }
                 }
@@ -1426,8 +1426,8 @@ namespace VerifiedXCore.Services
                             var stateRec = stateTrei.FindOne(x => x.Key == account.Address);
                             if (stateRec != null)
                             {
-                                account.Balance = stateRec.Balance;
-                                accounts.UpdateSafe(account);//updating local record with synced state trei
+                                var balance = stateRec.Balance;
+                                accounts.UpdateManySafe(x => new Account { Balance = balance }, x => x.Id == account.Id);//updating local record with synced state trei; what else is in the row may have changed since it was read
                             }
                         }
                     }

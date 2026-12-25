@@ -136,7 +136,8 @@ namespace VerifiedXCore.Services
                         save = true;
                     }
 
-                    if(save) { accountDb.UpdateSafe(account); }
+                    var (balance, locked) = (account.Balance, account.LockedBalance);
+                    if(save) { accountDb.UpdateManySafe(x => new Account { Balance = balance, LockedBalance = locked }, x => x.Id == account.Id); } // what else is in the row may have changed since it was read
                     save = false;
                 }
             }
