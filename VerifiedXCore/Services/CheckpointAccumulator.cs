@@ -64,8 +64,10 @@ namespace VerifiedXCore.Services
         /// megabyte, write 19,000 ledger rows (16 units each), the contract rows of up to 9,500 vaults (20 each, a vault of three
         /// validators) and 380 payers' accounts (16 each), 500,080 units; plain transfers, 1,756 a block, write 3,512 accounts,
         /// 56,192. From the rows' measured times (CPU, Release) such a block's rows take about 9.9 s to fold, and a start that
-        /// uses the whole budget on ledger rows behind (0.32 ms each, the dearest work a unit) about 11.2 s. Full blocks that write anew rows dearer
-        /// in time than the budget leave what the folds cannot reach to the checkpoint.
+        /// uses the whole budget on ledger rows behind (0.32 ms each, the dearest work a unit) about 11.2 s, and about 11.7 s
+        /// with its share of the deletes of an epoch of such starts before it (<see cref="DeleteStaleFolds"/>; an entry about
+        /// 13 µs, at most 69,632 a fold, 0.9 s). Full blocks that write anew rows dearer in time than the budget leave what the
+        /// folds cannot reach to the checkpoint.
         /// </summary>
         internal static int FoldBudget = 34_816 * RowUnit;
         /// <summary>
@@ -74,8 +76,8 @@ namespace VerifiedXCore.Services
         /// </summary>
         internal const int RowUnit = 16;
         /// <summary>
-        /// The rows' worth of entries a fold puts back when folds are taken back, or deletes of an earlier epoch's, at most:
-        /// the budget in small rows (an entry is one key's).
+        /// The rows' worth of entries a fold puts back when folds are taken back at most, and half the most of an earlier
+        /// epoch's it deletes: the budget in small rows (an entry is one key's).
         /// </summary>
         private static int FoldEntries => Math.Max(1, FoldBudget / RowUnit);
         /// <summary>At most about how much work of rows a fold holds read from one collection ahead of what it takes (<see cref="WorkOf"/>).</summary>
