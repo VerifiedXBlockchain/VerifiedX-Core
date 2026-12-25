@@ -829,18 +829,6 @@ namespace VerifiedXCore.Tests
             Assert.Equal(new[] { 0, known.Count, known.Count }, network.Held.Select(held => held.Count(known.Contains)));
         }
 
-        /// <summary>A creation that paid nothing, for the others have places free, drops whoever has no room for the second time.</summary>
-        [Fact]
-        public async Task ACreationThatPaidNothing_AsksOnceMoreOnly()
-        {
-            using var network = new Timed(5, 0);
-            network.Roomy.UnionWith(network.All.Select(v => v.ValidatorAddress));
-            network.NoRoomIn[network.All[0].ValidatorAddress] = new[] { 1, 2 };
-            var run = await network.Create();
-            Assert.Null(run.Result);
-            Assert.Equal((2, 0), (run.Attempts, network.Paid));
-        }
-
         /// <summary>No fee, no place: a creation that found room holds none at those that sit out, however long it takes.</summary>
         [Fact]
         public async Task ACreationThatPaidNothing_HoldsNoPlaces()
