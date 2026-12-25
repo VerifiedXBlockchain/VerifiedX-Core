@@ -216,6 +216,7 @@ namespace VerifiedXCore.Models
             if (!convertCurrentAddr) return;
             // The key alone: what else is in the row, a balance for one, may have changed since it was read. One transaction: all
             // are sealed, or none.
+            var sealedOnce = false;
             void SealAccounts()
             {
                 DbContext.DB_Wallet.BeginTrans();
@@ -223,12 +224,16 @@ namespace VerifiedXCore.Models
                 {
                     foreach (var (id, sealedKey) in converted) accounts.UpdateMany(x => new Account { PrivateKey = sealedKey }, x => x.Id == id);
                     DbContext.DB_Wallet.Commit();
+                    sealedOnce = true;
                 }
                 catch { DbContext.DB_Wallet.Rollback(); throw; }
             }
-            KeyRows.SaveInside(DbContext.DB_Wallet, SealAccounts);
-            // A change that had read its row before and wrote it back after has put the plain key there again.
+            KeyNotSavedException? notOnDisk = null;
+            try { KeyRows.SaveInside(DbContext.DB_Wallet, SealAccounts); }
+            catch (KeyNotSavedException ex) when (sealedOnce) { notOnDisk = ex; }      // told below: the time it took was time for such a change
+            // One that had read its row before and wrote it back after has put the plain key there again.
             if (accounts.FindAll().Any(x => WalletEncryptionService.IsPlainKey(x.PrivateKey))) KeyRows.SaveInside(DbContext.DB_Wallet, SealAccounts);
+            if (notOnDisk != null) throw notOnDisk;
         }
 
         #endregion

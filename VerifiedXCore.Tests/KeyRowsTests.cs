@@ -357,6 +357,32 @@ namespace VerifiedXCore.Tests
             Assert.NotNull(await Make("V1 import"));
         }
 
+        /// <summary>
+        /// The same on a disk that does not take the sealed accounts in time: the answer says so, and the key that was put back
+        /// meanwhile is sealed all the same.
+        /// </summary>
+        [Fact]
+        public async Task AnAccountPutBackWhileTheDiskIsLate_IsSealedAllTheSame()
+        {
+            var made = AccountData.CreateNewAccount()!;
+            var (address, key, rows) = (made.Address, made.GetKey, AccountData.GetAccounts());
+            var stale = AccountData.GetSingleAccount(address)!;
+            Assert.Null(StoreCheckpoint.OnDisk(DbContext.DB_Wallet));
+            StoreCheckpoint.DurableWait = TimeSpan.FromSeconds(3);
+            var release = NodeShutdownTests.HoldTheLogWriter(DbContext.DB_Wallet);
+            var encryption = Task.Run(() => new V1Controller().GetEncryptWallet("right"));
+            Assert.True(System.Threading.SpinWait.SpinUntil(() => !WalletEncryptionService.IsPlainKey(AccountData.GetSingleAccount(address)!.PrivateKey), 60_000));
+            stale.Balance = 8M;
+            Assert.True(rows.Update(stale));
+            var answer = JObject.Parse(await encryption);
+            Assert.Equal("Fail", (string)answer["Result"]!);
+            Assert.Contains("is encrypted with this password", (string)answer["Message"]!);
+            var row = AccountData.GetSingleAccount(address)!;
+            Assert.False(WalletEncryptionService.IsPlainKey(row.PrivateKey));
+            Assert.Equal((8M, key), (row.Balance, row.GetKey));
+            release();
+        }
+
         /// <summary>One key that is not sealed ends the encryption before anything is written.</summary>
         [Fact]
         public async Task AKeyThatIsNotSealed_EndsTheEncryption()
