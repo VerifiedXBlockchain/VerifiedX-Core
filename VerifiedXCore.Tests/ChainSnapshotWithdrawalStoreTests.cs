@@ -55,16 +55,98 @@ namespace VerifiedXCore.Tests
                 Height = height, Hash = $"block-{height}", PrevHash = $"block-{height - 1}", Timestamp = 1_755_000_000L + height, Transactions = txs.ToList(), NumOfTx = txs.Length,
             });
 
+        private static void ARequestAndItsCancellation()
+        {
+            InsertBlock(600, Tx("snap-req", TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, 600,
+                $"{{\"Function\":\"VBTCWithdrawalRequest()\",\"ContractUID\":\"{Vault}\",\"BTCAddress\":\"tb1q066af78la3rqmnchc396keujllva6turs52749\",\"Amount\":0.2,\"FeeRate\":10}}"));
+            InsertBlock(601, Tx("snap-cancel", TransactionType.VBTC_V2_WITHDRAWAL_CANCEL, 601,
+                $"{{\"Function\":\"VBTCWithdrawalCancel()\",\"ContractUID\":\"{Vault}\",\"WithdrawalRequestHash\":\"snap-req\",\"FailureProof\":\"\"}}"));
+        }
+
+        /// <summary>
+        /// A rebuild's marker is in the store of the requests, the cancellations are in another. A node that ends while either of
+        /// them still owes a write comes back with the store unfinished, never with one marked whole that lacks a cancellation.
+        /// </summary>
+        [Theory]
+        [InlineData("the cancellations")]
+        [InlineData("the requests")]
+        [InlineData("that it finished")]
+        public async Task ARebuildWhoseLastWritesAreNotOnDisk_StaysUnfinished(string owed)
+        {
+            Globals.CustomPath = _nodeA;
+            DbContext.Initialize();
+            ARequestAndItsCancellation();
+            var prior = StoreCheckpoint.RepairWait;
+            StoreCheckpoint.RepairWait = TimeSpan.FromMilliseconds(300);
+            Action? release = null;
+            var markers = 0;
+            if (owed == "that it finished")
+                WatchedStore.Over(DbContext.DB_VBTCWithdrawalRequests, (call, collection) =>
+                {
+                    if (call == "Upsert" && collection == "rsrv_vbtcwd_rebuild_meta" && ++markers == 2) release = NodeShutdownTests.HoldTheLogWriter(DbContext.DB_VBTCWithdrawalRequests);
+                });
+            else VBTCWithdrawalStoreRebuildService.BlockScannedForTests = height =>
+            {
+                if (height == 601) release = NodeShutdownTests.HoldTheLogWriter(owed == "the cancellations" ? DbContext.DB_vBTC : DbContext.DB_VBTCWithdrawalRequests);
+            };
+            try
+            {
+                var result = await VBTCWithdrawalStoreRebuildService.RebuildFromChainAsync("test");
+                Assert.NotNull(release);
+                Assert.False(result.Success);
+                Assert.Equal(1, result.CancellationsCreated);
+                Assert.True(VBTCWithdrawalStoreRebuildService.IsUnfinished);
+                if (owed == "the cancellations") Assert.Null(StoreCheckpoint.OnDisk(DbContext.DB_VBTCWithdrawalRequests));
+
+                var files = NodeShutdownTests.CopyOfTheFiles();                          // a process that ends here
+                try
+                {
+                    Assert.True(NodeShutdownTests.FromFiles(files, DbContext.RSRV_DB_VBTC_WITHDRAWAL_REQUESTS, db => db.GetCollection("rsrv_vbtcwd_rebuild_meta").FindById(1)["Unfinished"].AsBoolean));
+                    Assert.Equal(owed != "the cancellations", NodeShutdownTests.FromFiles(files, DbContext.RSRV_DB_VBTC, db => db.GetCollection(DbContext.RSRV_VBTC_V2_CANCELLATIONS).Count() == 1));
+                }
+                finally { Directory.Delete(files, true); }
+            }
+            finally
+            {
+                VBTCWithdrawalStoreRebuildService.BlockScannedForTests = null;
+                StoreCheckpoint.RepairWait = prior;
+                release?.Invoke();
+            }
+            Assert.True((await VBTCWithdrawalStoreRebuildService.RebuildFromChainAsync("test, again")).Success);
+            Assert.False(VBTCWithdrawalStoreRebuildService.IsUnfinished);
+        }
+
+        /// <summary>Its start is on disk before the first row is written: when that is not known, nothing is, and the store is as it was.</summary>
+        [Fact]
+        public async Task ARebuildWhoseStartIsNotOnDisk_WritesNothing()
+        {
+            Globals.CustomPath = _nodeA;
+            DbContext.Initialize();
+            ARequestAndItsCancellation();
+            var prior = StoreCheckpoint.DurableWait;
+            StoreCheckpoint.DurableWait = TimeSpan.FromMilliseconds(300);
+            var release = NodeShutdownTests.HoldTheLogWriter(DbContext.DB_VBTCWithdrawalRequests);
+            try
+            {
+                Assert.Contains("nothing was changed", (await VBTCWithdrawalStoreRebuildService.RebuildFromChainAsync("test")).Message);
+                Assert.False(VBTCWithdrawalStoreRebuildService.IsUnfinished);
+                Assert.Null(VBTCWithdrawalStoreRebuildService.GetMeta());
+                Assert.Null(VBTCWithdrawalRequest.GetByTransactionHash("snap-req", Vault));
+            }
+            finally
+            {
+                StoreCheckpoint.DurableWait = prior;
+                release();
+            }
+        }
+
         [Fact]
         public async Task ANodeBootedFromAChainSnapshot_RebuildsItsCancellationsFromTheChain()
         {
             // Node A: a request and its cancellation on chain, the store and the cancellation table written.
             Globals.CustomPath = _nodeA;
             DbContext.Initialize();
-            InsertBlock(600, Tx("snap-req", TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, 600,
-                $"{{\"Function\":\"VBTCWithdrawalRequest()\",\"ContractUID\":\"{Vault}\",\"BTCAddress\":\"tb1q066af78la3rqmnchc396keujllva6turs52749\",\"Amount\":0.2,\"FeeRate\":10}}"));
-            InsertBlock(601, Tx("snap-cancel", TransactionType.VBTC_V2_WITHDRAWAL_CANCEL, 601,
-                $"{{\"Function\":\"VBTCWithdrawalCancel()\",\"ContractUID\":\"{Vault}\",\"WithdrawalRequestHash\":\"snap-req\",\"FailureProof\":\"\"}}"));
+            ARequestAndItsCancellation();
             Assert.True((await VBTCWithdrawalStoreRebuildService.RebuildFromChainAsync("node A")).Success);
             Assert.NotNull(VBTCWithdrawalCancellation.GetCancellationByWithdrawalHash("snap-req", Vault));
             Assert.False(VBTCWithdrawalStoreRebuildService.IsUnfinished);

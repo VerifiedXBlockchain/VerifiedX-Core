@@ -24,6 +24,20 @@ namespace VerifiedXCore.Tests
             return new LiteDatabase(engine);
         }
 
+        /// <summary>As <see cref="InPlaceOf"/>, for a store that stays open: its log writer can still be held, and what the node knows of the store stays true.</summary>
+        public static void Over(LiteDatabase open, Action<string, string?> called)
+        {
+            var engine = Create<ILiteEngine, WatchedStore>();
+            ((WatchedStore)(object)engine)._inner = (ILiteEngine)EngineOf(open);
+            ((WatchedStore)(object)engine)._called = called;
+            Engine.SetValue(open, engine);
+        }
+
+        private static readonly FieldInfo Engine = typeof(LiteDatabase).GetField("_engine", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+        /// <summary>The store's own engine, watched or not.</summary>
+        internal static object EngineOf(LiteDatabase db) => Engine.GetValue(db) is var engine && engine is WatchedStore watched ? watched._inner : engine!;
+
         protected override object? Invoke(MethodInfo? method, object?[]? args)
         {
             _called(method!.Name, args?.Length > 0 ? args[0] as string : null);
