@@ -87,6 +87,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             internal int[]? ByAge;
             /// <summary>Each payment's outputs summed (<see cref="IndexOf"/>), and what each paid the vault's own keys (<see cref="OwnSumsOf"/>).</summary>
             internal long[]? Totals;
+            /// <summary>The set's last open payment (<see cref="LastOpenOf"/>), while no payment is written or claimed.</summary>
+            internal (long Writes, long Claims, int At)? LastOpen;
             internal (HashSet<string> Scripts, long Version, long[] ToOwn, OwnKeys Keys)? Own;
             /// <summary>Of a large vault's turn: the token each asked destination's outputs are kept under (<see cref="TurnSet"/>).</summary>
             internal Dictionary<string, string>? Tokens;
@@ -432,6 +434,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         private static long _viewPaymentsVisited, _viewOutputsVisited;
+        /// <summary>Moves on with every claim noted on a packed payment (<see cref="NoteClaimed"/>).</summary>
+        private static long _claimsNoted;
         /// <summary>Tests only: how many payments, and outputs of them, the views of one destination went through (<see cref="Reduced"/>).</summary>
         internal static (long Payments, long Outputs) ViewsVisitedForTests => (Interlocked.Read(ref _viewPaymentsVisited), Interlocked.Read(ref _viewOutputsVisited));
         private static long _indexBytes;
@@ -568,9 +572,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static int LastOpenOf(KeptSet set)
         {
             IndexOf(set);
-            for (var i = set.ByAge!.Length - 1; i >= 0; i--)
-                if (set.Payments[set.ByAge[i]] is { ClaimedByRef: null, Dropped: false }) return set.ByAge[i];
-            return -1;
+            // Kept while no payment is written or claimed: a vault of many claimed payments was gone through back to its last open one for each row.
+            if (set.LastOpen is { } known && known.Writes == _writes && known.Claims == _claimsNoted) return known.At;
+            var at = -1;
+            for (var i = set.ByAge!.Length - 1; i >= 0 && at < 0; i--)
+                if (set.Payments[set.ByAge[i]] is { ClaimedByRef: null, Dropped: false }) at = set.ByAge[i];
+            set.LastOpen = (_writes, _claimsNoted, at);
+            return at;
         }
 
         /// <summary>
@@ -580,7 +588,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static void NoteClaimed(VaultPaymentRow view)
         {
             if (view.PackedOrigin is not PackedPayment origin) return;
-            lock (Gate) origin.ClaimedByRef = view.ClaimedByRef;
+            lock (Gate) { origin.ClaimedByRef = view.ClaimedByRef; _claimsNoted++; }
         }
 
         /// <summary>
