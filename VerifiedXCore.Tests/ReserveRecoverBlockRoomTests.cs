@@ -798,15 +798,16 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Candidates that the producer removes or leaves waiting before their full check are not counted against the checks
         /// of a block: with room for 5 checks, 40 whose senders cannot pay, 40 more payments naming Mint() of one contract
-        /// (below Globals.TypeDefinedFieldsHeight a block creates it once) and 40 token transfers of a paused token, all older,
-        /// do not keep out a payment and the owner's Recover().
+        /// (below Globals.TypeDefinedFieldsHeight a block creates it once), and 40 token transfers and 40 mints (from
+        /// Globals.TokenMintRulesHeight) of a paused token, all older, do not keep out a payment and the owner's Recover().
         /// </summary>
         [Fact]
         public async Task CandidatesLeftOutForAReasonTheyShare_UseNoneOfTheBlocksChecks()
         {
-            var prior = (MempoolSizeUtility.MaxCandidatesCheckedPerBlock, Globals.TypeDefinedFieldsHeight);
+            var prior = (MempoolSizeUtility.MaxCandidatesCheckedPerBlock, Globals.TypeDefinedFieldsHeight, Globals.TokenMintRulesHeight);
             MempoolSizeUtility.MaxCandidatesCheckedPerBlock = 5;
             Globals.TypeDefinedFieldsHeight = long.MaxValue;
+            Globals.TokenMintRulesHeight = 0;
             try
             {
                 var now = TimeUtil.GetTime();
@@ -836,6 +837,8 @@ namespace VerifiedXCore.Tests
                 });
                 var paused = Enumerable.Range(0, 40).Select(i => Payment(Funded(), now - 2800 + i,
                     new[] { new { Function = "TokenTransfer()", ContractUID = token, FromAddress = "x", ToAddress = "y", Amount = 1M, Pad = pad } }, TransactionType.FTKN_TX, "Token_Base")).ToList();
+                paused.AddRange(Enumerable.Range(0, 40).Select(i => Payment(Funded(), now - 2750 + i,
+                    new[] { new { Function = "TokenMint()", ContractUID = token, FromAddress = "x", Amount = 1M, Pad = pad } }, TransactionType.FTKN_TX, "Token_Base")));
                 // Recover()s of reserves the block before emptied: they cannot pay their fee.
                 var swept = Enumerable.Range(0, 10).Select(i =>
                 {
@@ -866,7 +869,7 @@ namespace VerifiedXCore.Tests
             }
             finally
             {
-                (MempoolSizeUtility.MaxCandidatesCheckedPerBlock, Globals.TypeDefinedFieldsHeight) = prior;
+                (MempoolSizeUtility.MaxCandidatesCheckedPerBlock, Globals.TypeDefinedFieldsHeight, Globals.TokenMintRulesHeight) = prior;
             }
         }
 

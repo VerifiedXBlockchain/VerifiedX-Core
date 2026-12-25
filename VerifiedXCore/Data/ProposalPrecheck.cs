@@ -28,10 +28,13 @@ namespace VerifiedXCore.Data
             Held,
         }
 
-        /// <summary>The token calls a paused token contract refuses (TransactionValidatorService: "Contract is paused").</summary>
+        /// <summary>
+        /// The token calls a paused token contract refuses (TransactionValidatorService: "Contract is paused"); a TokenMint() from
+        /// Globals.TokenMintRulesHeight (LedgerIntegrityRules.TokenMintRefusal).
+        /// </summary>
         private static readonly HashSet<string> PausedRefused = new(StringComparer.Ordinal)
         {
-            "TokenContractOwnerChange()", "TokenBanAddress()", "TokenTransfer()", "TokenBurn()", "TokenVoteTopicCreate()", "TokenVoteTopicCast()",
+            "TokenContractOwnerChange()", "TokenBanAddress()", "TokenTransfer()", "TokenBurn()", "TokenVoteTopicCreate()", "TokenVoteTopicCast()", "TokenMint()",
         };
 
         private readonly long _height;
@@ -110,7 +113,8 @@ namespace VerifiedXCore.Data
             if (!LedgerIntegrityRules.ContractFunctionTypes.Contains(tx.TransactionType) || tx.TransactionType == TransactionType.VBTC_V2_CONTRACT_CREATE)
                 return false;
             var (function, uid) = facts.Dispatched;
-            if (function == null || uid == null || !PausedRefused.Contains(function))
+            if (function == null || uid == null || !PausedRefused.Contains(function)
+                || (function == "TokenMint()" && _height < Globals.TokenMintRulesHeight))
                 return false;
             if (!_paused.TryGetValue(uid, out var paused))
                 _paused[uid] = paused = SmartContractStateTrei.IsTokenPaused(uid);
