@@ -757,33 +757,77 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Each block that is filled comes by all that waits for a withdrawal that may have left the vault. However many they are, that costs no
-        /// more questions than there is an allowance for: without a history one, and four with one of two servers that gives it, which can
-        /// say no more of a withdrawal that names nothing.
+        /// Each block that is filled comes by all that waits for a withdrawal that may have left the vault. However many they are, that costs one
+        /// question to each of two servers. The second gives no history, so it can say no more of a withdrawal that names nothing, and it
+        /// can say of the balance that there is more.
         /// </summary>
         [Theory]
-        [InlineData(false, 1)]
-        [InlineData(true, 4)]
-        public async Task ThoseThatWaitForIt_CostABlockNoMoreThanOneDoes(bool oneGivesAHistory, int most)
+        [InlineData(false, 0)]
+        [InlineData(true, 0)]
+        [InlineData(true, 100_000)]
+        public async Task ThoseThatWaitForIt_CostABlockNoMoreThanOneDoes(bool oneGivesAHistory, long more)
         {
-            LookupAllowance.MostOfACheck = 16 * LookupAllowance.LeastOfARequest;
             await InAPool(async () =>
             {
                 _server.Balance = 90_000_000;
                 var named = oneGivesAHistory ? Foreign(1, confirmations: 0) : Withdrawal(1, 3);
                 using var second = new BitcoinServer(_server) { NoHistory = true };
-                _server.NoHistory = !oneGivesAHistory;
+                (_server.NoHistory, second.Balance) = (!oneGivesAHistory, _server.Balance + more);
                 Globals.ClientSettings = new List<ClientSettings> { _server.Settings, second.Settings };
                 var (uid, tx) = Pending(1, 0.895M, address: Vault, withdrawn: named);
                 for (var i = 1; i < 25; i++) TransactionData.GetPool().InsertSafe(Send(uid, tx.FromAddress, 0.895M, nonce: i));
+                _ = await OwnerNeeds(0.895M, uid);                 // looked at before, as when it was let in
                 for (var pass = 0; pass < 4; pass++)
                 {
-                    var (before, waiting) = (_server.Balances + second.Balances, TransactionData.GetPool().Count());
+                    var before = (_server.Balances + second.Balances, _server.Histories + second.Histories);
                     Assert.Empty(await TransactionData.ProcessTxPool());
-                    Assert.InRange(_server.Balances + second.Balances - before, 0, most + 1);
-                    Assert.InRange(TransactionData.GetPool().Count(), pass == 0 ? 24 : waiting, 25);
+                    Assert.InRange(_server.Balances + second.Balances - before.Item1, 0, 1);
+                    Assert.Equal(before.Item2, _server.Histories + second.Histories);
+                    Assert.Equal(25, TransactionData.GetPool().Count());
                 }
             });
+        }
+
+        /// <summary>
+        /// Nor is a block held up by many vaults for which something waits: they are asked about until the pass has used up its allowance, and an
+        /// owner of whose vault nothing is open is in the block all the same.
+        /// </summary>
+        [Fact]
+        public async Task VaultsForWhichSomethingWaits_HoldNoBlockUp()
+        {
+            LookupAllowance.MostOfACheck = 8 * LookupAllowance.LeastOfARequest;
+            await InAPool(async () =>
+            {
+                (_server.Balance, _server.NoHistory) = (90_000_000, true);
+                for (var i = 0; i < 20; i++) Pending(i, 0.895M, secondsAgo: 60, withdrawn: Withdrawal(1, 3));
+                var (_, other) = Pending(20, 0.895M);
+                for (var pass = 0; pass < 3; pass++)
+                {
+                    DepositBalanceLookup.ClearCache();
+                    var before = _server.Balances + _server.Histories + _server.Asked.Count;
+                    Assert.Equal(other.Hash, Assert.Single(await TransactionData.ProcessTxPool()).Hash);
+                    Assert.InRange(_server.Balances + _server.Histories + _server.Asked.Count - before, 1, 8 + 1);
+                    Assert.Equal(21, TransactionData.GetPool().Count());
+                }
+            });
+        }
+
+        /// <summary>No server gives the history, and the first is behind with a deposit: what the second has counts at once, whatever waits for the withdrawal.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task WithoutAHistory_AServerThatIsBehind_KeepsNoOwnerWaiting(bool fillsABlock)
+        {
+            Completed(Withdrawal(10, 3));
+            (_server.Balance, _server.NoHistory) = (85_000_000, true);
+            using var second = new BitcoinServer(_server) { NoHistory = true, Balance = 95_000_000 };
+            Globals.ClientSettings = new List<ClientSettings> { _server.Settings, second.Settings };
+            for (var i = 0; i < 3; i++)
+                using (fillsABlock ? ElectrumCheckScope.Enter(ElectrumCheckMode.BlockProposal) : null)
+                {
+                    Assert.Equal(new OwnerDepositCheck(OwnerDepositStatus.Checked, 0.85M), await OwnerNeeds(0.8M, _vault));
+                    Assert.Equal(NotVerified, await OwnerNeeds(0.9M, _vault));
+                }
         }
 
         /// <summary>

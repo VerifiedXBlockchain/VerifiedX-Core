@@ -59,7 +59,9 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         /// <param name="bypassCache">Ask the network even when a recent answer is remembered.</param>
         /// <param name="excludeServer">Label of a server not to ask (the one whose answer is being double-checked).</param>
         /// <param name="after">The balance is to go with this history: from the same server, and asked for after it.</param>
-        public static async Task<DepositBalanceAnswer> GetConfirmedBalanceAsync(string address, bool bypassCache = false, string? excludeServer = null, DepositHistory? after = null)
+        /// <param name="allowance">What the question counts in. When it is used up nobody is asked.</param>
+        public static async Task<DepositBalanceAnswer> GetConfirmedBalanceAsync(string address, bool bypassCache = false, string? excludeServer = null, DepositHistory? after = null,
+            LookupAllowance? allowance = null)
         {
             if (string.IsNullOrEmpty(address))
                 return DepositBalanceAnswer.NoAnswer();
@@ -72,15 +74,17 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             if (candidates.Count == 0)
                 return DepositBalanceAnswer.NoAnswer(noOtherServer: NoneBesides(excludeServer));
 
-            var askedAt = DateTime.UtcNow;
+            if (allowance is { Another: false })
+                return DepositBalanceAnswer.NoAnswer();
+
+            var (askedAt, from) = (DateTime.UtcNow, Environment.TickCount64);
             var found = await ElectrumServerPool.FirstSuccessAsync(candidates, s => QueryServer(s, address));
+            allowance?.TookABalance(Environment.TickCount64 - from);
             if (found == null)
                 return DepositBalanceAnswer.NoAnswer();
 
             var (server, btc) = found.Value;
-            // A second opinion takes the place of the first only when it is higher, as it does in the check it is for: else the first
-            // server would be asked again for the next one.
-            if (excludeServer == null || !_cache.TryGetValue(address, out var first) || first.Server != excludeServer || btc > first.Btc)
+            if (excludeServer == null) // a second opinion does not take the place of the first: that one goes with the remembered history
                 Remember(address, (btc, server.Label, askedAt));
             return new DepositBalanceAnswer(true, btc, server.Label, false);
         }
@@ -109,7 +113,8 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         /// <summary>
         /// The transactions of an address from the best server that gives them, remembered as long as a balance is. Null when none does:
         /// a server gives no history that is longer than it allows (500 transactions with some, 10,000 or more with most). One is asked
-        /// after the other: a history can be long, and of several at once all but the first would be read for nothing.
+        /// after the other: a history can be long, and of several at once all but the first would be read for nothing. A second
+        /// opinion (asked for anew, without a server) is not remembered.
         /// </summary>
         /// <param name="allowance">What each question counts in. When it is used up nobody else is asked: <see cref="DepositHistory.NoAnswer"/>.</param>
         /// <param name="exclude">Labels of servers not to ask.</param>
@@ -140,14 +145,14 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                 });
                 allowance?.TookAHistory(bytes, Environment.TickCount64 - from);
                 if (ok)
-                    return Keep(address, server, rows);
+                    return Keep(address, server, rows, remember: !bypassCache || exclude.Length == 0);
                 Refused(address, server.Label);
                 if (!heard) silent++; // it did not say no, nor begin one that is longer than is read here
             }
             return null;
         }
 
-        private static DepositHistory Keep(string address, ClientSettings server, List<Results.BlockchainScripthashGetHistoryResult> rows)
+        private static DepositHistory Keep(string address, ClientSettings server, List<Results.BlockchainScripthashGetHistoryResult> rows, bool remember)
         {
             var heights = new Dictionary<string, int>(StringComparer.Ordinal);
             foreach (var tx in rows)
@@ -157,6 +162,8 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                     heights[txid] = Math.Max(tx.Height, heights.GetValueOrDefault(txid, int.MinValue));
             }
             var history = new DepositHistory(server.Label, DateTime.UtcNow, server.TipHeight, heights);
+            if (!remember)
+                return history;
             lock (_histories)
             {
                 foreach (var old in _histories.Where(h => history.AtUtc - h.Value.AtUtc >= CacheTtl).Select(h => h.Key).ToList())

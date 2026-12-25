@@ -217,7 +217,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 .ToDictionary(g => g.Key, g => g.OrderBy(c => c.CompletedAt).ThenBy(c => c.RequestHash, StringComparer.Ordinal).First(), StringComparer.Ordinal);
 
             var check = new Check(LookupAllowance.OfACheck(ElectrumCheckScope.Lookups, depositAddress), history ?? new VaultHistory(depositAddress), depositAddress, null);
-            decimal notCounted = 0M;
+            decimal notCounted = 0M, mayHaveLeft = 0M;
             foreach (var c in list)
             {
                 var txid = Txid(c.BtcTxId);
@@ -261,7 +261,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (facts.Confirmations < 1 && facts.NotExamined == null)
                     {
                         notCounted += c.Amount; // in the mempool, or withheld: the vault still holds the coin
-                        if (facts.MayHaveLeft) check.History.MayHaveLeft += c.Amount;
+                        if (facts.MayHaveLeft) mayHaveLeft += c.Amount;
                         continue;
                     }
                     if (IsTheWithdrawalsTransaction(facts, c.Destination, depositAddress, c.Amount, out why))
@@ -272,6 +272,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (_logged.TryAdd($"{c.SmartContractUID}|{c.RequestHash}|{txid}|{why}", 0))
                     LogUtility.Log($"[VBTC V2] Completed withdrawal {c.RequestHash} on {c.SmartContractUID} ({c.Amount} BTC) is not added back to the owner: {why}.", "CompletedWithdrawalConfirmation");
             }
+            check.History.MayHaveLeft = mayHaveLeft;
             return notCounted;
         }
 

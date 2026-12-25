@@ -24,14 +24,21 @@ namespace VerifiedXCore.Bitcoin.Services
         private readonly ConcurrentDictionary<string, LookupAllowance> _ofVaults = new(StringComparer.Ordinal);
         private long _bytes, _ms;
 
-        private LookupAllowance(long bytes, long ms, LookupAllowance? pass)
+        /// <summary>
+        /// The looks at vaults of a pass that fills a block, by deposit address and the servers left out: each is one for all the transactions
+        /// on the vault, however many wait. Null in any other pass.
+        /// </summary>
+        internal readonly ConcurrentDictionary<(string Address, string Without), VaultHistory>? Looks;
+
+        private LookupAllowance(long bytes, long ms, LookupAllowance? pass, bool fillsABlock = false)
         {
             _most = (_bytes, _ms) = (bytes, ms);
             _pass = pass;
+            if (fillsABlock) Looks = new();
         }
 
         /// <summary>For the checks of one pass. A block waits for the pass that fills it, so that one reads less, and not for long.</summary>
-        internal static LookupAllowance OfAPass(bool fillsABlock) => fillsABlock ? new(MostOfACheck, MostMsOfAFill, null) : new(4 * MostOfACheck, long.MaxValue, null);
+        internal static LookupAllowance OfAPass(bool fillsABlock) => fillsABlock ? new(MostOfACheck, MostMsOfAFill, null, fillsABlock) : new(4 * MostOfACheck, long.MaxValue, null);
 
         /// <summary>For one check, which is part of <paramref name="pass"/>, with the others of the same <paramref name="vault"/>, or stands alone (null).</summary>
         internal static LookupAllowance OfACheck(LookupAllowance? pass, string? vault) =>
