@@ -1365,6 +1365,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>By this node: when it last gave its own, and for which change point and nonce.</summary>
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long ChangePoint, System.Numerics.BigInteger Nonce, DateTime At)> _seatSignaturesGiven = new(StringComparer.Ordinal);
 
+        private static DateTime _keyNotReadLogged;
+
         /// <summary>Keyed by this node too: one process answering as several nodes (the tests' network) keeps what each one has apart.</summary>
         private static string AheadKey(string baseAddress) => $"{Globals.ValidatorAddress}|{baseAddress.ToLowerInvariant()}";
 
@@ -1379,7 +1381,13 @@ namespace VerifiedXCore.Bitcoin.Services
             if (!view.SeatSignatures || !VerifiedXCore.Services.ValidatorSeats.MaySitBy(me, changePoint + SeatChangePointsAhead * Globals.SeatChangePointBlocks)) return;
             if (_seatSignaturesGiven.TryGetValue(me, out var last) && last.ChangePoint == changePoint && last.Nonce == view.AdminNonce && now - last.At < SeatSignaturesGivenAgain) return;
             var priv = AccountData.GetSingleAccount(me) is { } account ? KeyParsing.SigningKeyBytesFromStored(account.GetKey) : null;
-            if (priv == null) return;
+            if (priv == null)
+            {
+                if (now - _keyNotReadLogged < SeatSignaturesGivenAgain) return;
+                _keyNotReadLogged = now;
+                LogUtility.Log($"[BaseValidatorSync] The key of {me} cannot be read (is the wallet locked?): this validator does not sign for its place on the Base list until it can.", "BaseValidatorSyncService");
+                return;
+            }
             _seatSignaturesGiven[me] = (changePoint, view.AdminNonce, now);
             var signatures = new System.Text.StringBuilder();
             for (var c = 0; c < SeatChangePointsAhead; c++)

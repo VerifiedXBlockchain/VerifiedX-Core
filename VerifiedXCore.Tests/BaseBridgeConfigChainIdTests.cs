@@ -26,6 +26,7 @@ namespace VerifiedXCore.Tests
         private readonly string _priorRpc2 = BaseBridgeService.BaseRpcUrl2;
         private readonly string _priorRpc3 = BaseBridgeService.BaseRpcUrl3;
         private readonly bool[] _priorLeftOut = BaseBridgeService.ProvidersLeftOut;
+        private readonly string _priorContract = BaseBridgeService.ContractAddress;
 
         public BaseBridgeConfigChainIdTests()
         {
@@ -41,7 +42,8 @@ namespace VerifiedXCore.Tests
             Globals.ClientSettings = _priorClientSettings;
             Globals.STUNServers = new ConcurrentBag<StunServer>(_priorStun);
             BaseBridgeService.BaseChainId = _priorChainId;
-            // Loading the bridge's configuration fills the provider settings a configuration left out.
+            // Loading the bridge's configuration fills the provider settings and the contract a configuration left out.
+            BaseBridgeService.ContractAddress = _priorContract;
             BaseBridgeService.BaseRpcUrl = _priorRpc;
             BaseBridgeService.BaseRpcUrl2 = _priorRpc2;
             BaseBridgeService.BaseRpcUrl3 = _priorRpc3;
