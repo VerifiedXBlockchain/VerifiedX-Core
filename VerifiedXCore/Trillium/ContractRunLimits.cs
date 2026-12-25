@@ -52,7 +52,7 @@ namespace VerifiedXCore.Trillium
             try { read = SmartContractMain.GenerateSmartContractInMemory(body); }
             catch (EvaluationLimitException ex) { return ex.Message; }
             catch (ContractReadLimitException ex) { return ex.Message; }
-            catch (Exception ex) { failed = ex; }
+            catch (Exception ex) when (ex is not VerifiedXCore.Data.NodeStateFaultException) { failed = ex; } // (that is no answer about the body)
             return null;
         }
     }

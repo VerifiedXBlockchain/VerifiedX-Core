@@ -139,7 +139,7 @@ namespace VerifiedXCore.Tests
             Assert.Contains(FrostSessionStorage.DkgStartUsedReason, staleBody);
         }
 
-        /// <summary>Only its own coordinator, or its leader, gives a refused start up; an abort of a start this validator does not know is not found.</summary>
+        /// <summary>Only its own coordinator, or its leader, gives a refused start up; an abort of a start this validator does not know is not found (its leader's own is taken: <see cref="AStartEndedBeforeItWasKnownHere_IsNotTakenLater"/>).</summary>
         [Fact]
         public async Task ARefusedStart_IsGivenUpOnlyByTheKeysThatSignedIt()
         {
@@ -149,8 +149,8 @@ namespace VerifiedXCore.Tests
             var owner = Signers[3];
             using var room = new FewPlaces(owner.Address) { Paid = 0M };
             EveryPlaceTaken();
-            var (start, _) = NextStart(true, owner);
-            Assert.Equal(HttpStatusCode.NotFound, (await Abort(server, AbortOf(start, m => SignedBy(owner, m)))).Status);
+            var (start, itsCoordinator) = NextStart(true, owner);
+            Assert.Equal(HttpStatusCode.NotFound, (await Abort(server, AbortOf(start, itsCoordinator))).Status);
             Assert.Equal(HttpStatusCode.TooManyRequests, (await TryStart(server, StartedFrom, start)).Status);
 
             Assert.Equal(HttpStatusCode.Forbidden, (await Abort(server, AbortOf(start, m => SignedBy(Holder, m)))).Status);
@@ -660,6 +660,7 @@ namespace VerifiedXCore.Tests
             using var room = new FewPlaces(owner.Address) { Paid = 0M };
             EveryPlaceTaken();
             var (perLeader, prior) = (FrostSessionStorage.MaxDkgStartsAskedForFeePerLeader, FrostSessionStorage.MaxDkgStartsAskedForFee);
+            Assert.True(perLeader >= FrostMPCService.MaxCreationAttempts(512), "a creation's own later starts push out its earlier ones");
             FrostSessionStorage.MaxDkgStartsAskedForFee = 300;
             try
             {

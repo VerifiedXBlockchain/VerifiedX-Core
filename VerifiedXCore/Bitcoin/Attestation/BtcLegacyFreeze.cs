@@ -127,12 +127,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static bool ReadsAsOnRecord((string Code, string Address) vault, long height)
         {
             var reads = false;
-            using (ContractReadScope.Begin(height))
+            using (ContractReadScope.Begin(height, ContractReadScope.ForItself))
                 try
                 {
-                    var timeless = LedgerIntegrityRules.ContractCodeIsTimeless(vault.Code, out var fault);
-                    if (fault != null) throw new VerifiedXCore.Data.NodeStateFaultException("This node could not read a vault's code: " + fault.Message, fault);
-                    if (timeless && SmartContractMain.GenerateSmartContractInMemory(vault.Code) is { } read)
+                    if (LedgerIntegrityRules.ContractCodeIsTimeless(vault.Code) && SmartContractMain.GenerateSmartContractInMemory(vault.Code) is { } read)
                         reads = LedgerIntegrityRules.VaultCodeIsPlain(read) && VBTCService.VaultFeature(read)?.DepositAddress?.Trim() == vault.Address;
                 }
                 catch (ContractReadLimitException) { }

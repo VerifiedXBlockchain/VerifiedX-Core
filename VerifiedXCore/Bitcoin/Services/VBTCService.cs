@@ -296,7 +296,8 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static void DecompileSucceeded(string key) => _decompileFailures.TryRemove(key, out _);
 
         /// <summary>
-        /// A decompile that failed for a reason of this node, not of the code: its disk. (A runner that is reset creates and
+        /// A decompile that failed for a reason of this node, not of the code: its disk, or what was told as such a fault already
+        /// (NodeStateFaultException: the code's text could not be read). (A runner that is reset creates and
         /// deletes its submissions folder, and two at once race on it: access denied, wrapped by the meta-command's reflection
         /// call. A read makes a new one instead.) Passed on rather than answered "not a vault", which left a vault created
         /// in a block unwatched on this node alone, silently: in a block's apply the step fails and the block is flagged
@@ -307,7 +308,7 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static bool DecompileFaultIsNodeLocal(Exception? ex)
         {
             for (var e = ex; e != null; e = e.InnerException)
-                if ((e is System.IO.IOException && e is not System.IO.EndOfStreamException) || e is UnauthorizedAccessException)
+                if ((e is System.IO.IOException && e is not System.IO.EndOfStreamException) || e is UnauthorizedAccessException || e is NodeStateFaultException)
                     return true;
             return false;
         }
@@ -347,7 +348,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (string.IsNullOrEmpty(scUID) || string.IsNullOrEmpty(contractData)) return null;
             try
             {
-                using var scope = VerifiedXCore.Trillium.ContractReadScope.IsOpen ? null : VerifiedXCore.Trillium.ContractReadScope.Begin(RuleHeight);
+                using var scope = VerifiedXCore.Trillium.ContractReadScope.IsOpen ? null : VerifiedXCore.Trillium.ContractReadScope.Begin(RuleHeight, VerifiedXCore.Trillium.ContractReadScope.ForItself);
                 if (!IsVbtcV2Contract(new SmartContractStateTrei { SmartContractUID = scUID, ContractData = contractData })) return null;
                 var vault = SmartContractMain.ReadStored(scUID, contractData);
                 return vault != null && string.Equals(vault.SmartContractUID, scUID, StringComparison.Ordinal)
@@ -369,7 +370,7 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 // The wallet's own read is held to a budget of its own, as a restore's is (AccountData.ReadForRestore); one the
                 // budget stops is kept as a failed read, below.
-                using var scope = VerifiedXCore.Trillium.ContractReadScope.IsOpen ? null : VerifiedXCore.Trillium.ContractReadScope.Begin(RuleHeight);
+                using var scope = VerifiedXCore.Trillium.ContractReadScope.IsOpen ? null : VerifiedXCore.Trillium.ContractReadScope.Begin(RuleHeight, VerifiedXCore.Trillium.ContractReadScope.ForItself);
                 if (IsVbtcV2Contract(new SmartContractStateTrei { SmartContractUID = scUID, ContractData = contractData })) return true;
                 // "Not a vault" is taken only as a settled answer: one the check keeps. A read that failed (whatever the reason,
                 // running out of memory included) answers no without keeping it, and the record stays until it reads.
@@ -4539,7 +4540,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: starting — local accounts: {localAddresses.Count}", "VBTCService.BackfillLocalVBTCContracts()");
 
-                foreach (var scState in scStateTrei.Query().ToEnumerable())
+                foreach (var scState in SmartContractStateTrei.All())
                 {
                     try
                     {

@@ -141,7 +141,7 @@ namespace VerifiedXCore.Tests
         /// <summary>Makes this node a validator with its key in the wallet, and returns its Base address.</summary>
         protected static string ThisNodeIsAValidator()
         {
-            var key = new PrivateKey("secp256k1");
+            var key = TestKeys.New();
             var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
             var me = AccountData.GetHumanAddress(pub);
             AccountData.GetAccounts().InsertSafe(new Account { Address = me, PublicKey = pub, PrivateKey = "0" + key.secret.ToString("x") });
