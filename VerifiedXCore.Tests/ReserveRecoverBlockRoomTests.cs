@@ -985,6 +985,15 @@ namespace VerifiedXCore.Tests
                 Assert.True(after < before - 20_000);
                 MempoolEvictionUtility.NoteRemoved(expiredAgain); // removed by the other path too: nothing more comes off
                 Assert.Equal(after, MempoolEvictionUtility.GetAdmissionStats().sizeBytes);
+
+                // The periodic cleanup, by the same deadline rule.
+                var expiredOnceMore = Recover(NewReserve(), 0, signedAt: TimeUtil.GetTime() - 700, padding: 20_000);
+                Pooled(expiredOnceMore);
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+                before = MempoolEvictionUtility.GetAdmissionStats().sizeBytes;
+                MempoolEvictionUtility.CleanupMempool();
+                Assert.False(InPool(expiredOnceMore));
+                Assert.True(MempoolEvictionUtility.GetAdmissionStats().sizeBytes < before - 20_000);
             }
             finally
             {

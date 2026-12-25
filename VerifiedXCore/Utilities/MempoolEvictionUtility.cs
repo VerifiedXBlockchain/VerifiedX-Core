@@ -960,8 +960,8 @@ namespace VerifiedXCore.Utilities
                     {
                         try
                         {
-                            mempool.DeleteManySafe(x => x.Hash == tx.Hash);
-                            Data.CandidateFacts.Forget(tx.Hash);
+                            if (mempool.DeleteManySafe(x => x.Hash == tx.Hash) == 0) continue; // not this pass's: neither counted nor noted
+                            NoteRemoved(tx); // off admission's byte total, with its facts
                             TransactionData.ReleasePrivateMempoolNullifiersForTx(tx.Hash);
                             removedSenders.Add(tx.FromAddress);
                             removedCount++;
