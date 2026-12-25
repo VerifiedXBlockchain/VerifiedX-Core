@@ -348,7 +348,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (string.IsNullOrEmpty(scUID) || string.IsNullOrEmpty(contractData)) return null;
             try
             {
-                using var scope = VerifiedXCore.Trillium.ContractReadScope.IsOpen ? null : VerifiedXCore.Trillium.ContractReadScope.Begin(RuleHeight);
+                using var scope = VerifiedXCore.Trillium.ContractReadScope.IsOpen ? null : VerifiedXCore.Trillium.ContractReadScope.Begin(RuleHeight, VerifiedXCore.Trillium.ContractReadScope.ForItself);
                 if (!IsVbtcV2Contract(new SmartContractStateTrei { SmartContractUID = scUID, ContractData = contractData })) return null;
                 var vault = SmartContractMain.ReadStored(scUID, contractData);
                 return vault != null && string.Equals(vault.SmartContractUID, scUID, StringComparison.Ordinal)
@@ -370,7 +370,7 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 // The wallet's own read is held to a budget of its own, as a restore's is (AccountData.ReadForRestore); one the
                 // budget stops is kept as a failed read, below.
-                using var scope = VerifiedXCore.Trillium.ContractReadScope.IsOpen ? null : VerifiedXCore.Trillium.ContractReadScope.Begin(RuleHeight);
+                using var scope = VerifiedXCore.Trillium.ContractReadScope.IsOpen ? null : VerifiedXCore.Trillium.ContractReadScope.Begin(RuleHeight, VerifiedXCore.Trillium.ContractReadScope.ForItself);
                 if (IsVbtcV2Contract(new SmartContractStateTrei { SmartContractUID = scUID, ContractData = contractData })) return true;
                 // "Not a vault" is taken only as a settled answer: one the check keeps. A read that failed (whatever the reason,
                 // running out of memory included) answers no without keeping it, and the record stays until it reads.
@@ -2075,17 +2075,22 @@ namespace VerifiedXCore.Bitcoin.Services
         /// yields the single-shape (ContractUID, Amount) pair. A hybrid Data (multi Function PLUS
         /// top-level ContractUID) deliberately parses as single — that matches how pre-gate nodes
         /// validate/apply it, and post-gate the validator rejects the hybrid shape outright.
-        /// Empty list on parse failure. Mirrors <see cref="GetVbtcV2TransferOutflows"/>.
+        /// Empty list on parse failure. Mirrors <see cref="GetVbtcV2TransferOutflows"/>. From
+        /// <see cref="Globals.SameBlockReadsHeight"/> (judged at <paramref name="height"/>, the tip + 1 when not given) read as
+        /// the request's own rules read it. With <paramref name="asWritten"/> every string is kept as written at any height: for
+        /// what a node decides for itself, never for a verdict on a block.
         /// </summary>
-        public static List<(string ScUid, decimal Amount)> GetVbtcV2WithdrawalOutflows(Transaction tx)
+        public static List<(string ScUid, decimal Amount)> GetVbtcV2WithdrawalOutflows(Transaction tx, long? height = null, bool asWritten = false)
         {
+            var judged = height ?? ((Globals.LastBlock?.Height ?? 0) + 1);
             var outflows = new List<(string, decimal)>();
             try
             {
                 if (tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_REQUEST || string.IsNullOrEmpty(tx.Data))
                     return outflows;
 
-                var jobj = JObject.Parse(tx.Data);
+                var jobj = asWritten ? ConsensusData.ParseObjectNoDates(tx.Data)
+                    : judged >= Globals.SameBlockReadsHeight ? ConsensusData.ParseObjectNoDates(tx.Data, judged) : JObject.Parse(tx.Data);
                 var function = jobj["Function"]?.ToObject<string>();
                 var scUID = jobj["ContractUID"]?.ToObject<string>();
 
@@ -4540,7 +4545,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: starting — local accounts: {localAddresses.Count}", "VBTCService.BackfillLocalVBTCContracts()");
 
-                foreach (var scState in scStateTrei.Query().ToEnumerable())
+                foreach (var scState in SmartContractStateTrei.All())
                 {
                     try
                     {

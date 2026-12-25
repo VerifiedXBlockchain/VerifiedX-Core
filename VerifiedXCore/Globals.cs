@@ -2040,6 +2040,15 @@ namespace VerifiedXCore
         public static long ExitClockTimeAwayHeight = long.MaxValue;
         public const long ExitClockTimeAwayTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height a transaction's Data reads the same to every rule: Data that is JSON as written, but that a reader
+        /// turning date-shaped text into dates cannot read, is refused (ConsensusData.DateTextRefusal), and the rules that judge
+        /// a block's transactions together (SameBlockDebitGuard, BridgeIntraBlockGuard) read Data as the transaction's own rules
+        /// do and refuse what they cannot read. The pool refuses such Data, and a producer leaves it out, at every height. No later than
+        /// DataDatesAsTextHeight on a network where that is still to come. Unset (long.MaxValue) on every network.
+        /// </summary>
+        public static long SameBlockReadsHeight = long.MaxValue;
+        public const long SameBlockReadsTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a vault's books follow what can happen to them: a coin credited by a backfill in a Bitcoin block
         /// whose credits ask more than the usual depth waits the most depth (later blocks were fixed without its credit); a
         /// payment settled by a transaction the chain did not fix adds nothing to the sweep-rate ring; and the fees a sweep
@@ -2309,7 +2318,7 @@ namespace VerifiedXCore
         public const int FinalityTxMaxChars = 32_768;
         /// <summary>Epochs a node keeps the votes it receives: the proof a censoring committee is replaced on.</summary>
         public const int FinalityVoteKeepEpochs = 6;
-        /// <summary>Epochs with no new justified checkpoint, votes for one held, before electors may replace the committee.</summary>
+        /// <summary>Epochs with no new justified checkpoint, votes for one held, or with no new final one, votes held back meanwhile, before electors may replace the committee.</summary>
         public const int FinalityCensorshipEpochs = 6;
         /// <summary>Epochs finality must have stalled before seats with no vote counted are suspended at the next change point.</summary>
         public const int FinalityOutageEpochs = 24;
@@ -2985,19 +2994,27 @@ namespace VerifiedXCore
         /// (resync, fork recovery/reorg, snapshot restore, state probation, or unsynced) so
         /// casters exclude it from winner selection — no timers, clears itself when recovery
         /// completes. Round-retry + shared exclusion remain the backstop for mid-round failures.</summary>
-        public static bool ProducerReady =>
+        public static bool ProducerReady => ReadyButForProbation && !Services.BlockValidatorService.GetProbationStatus().Active;
+
+        /// <summary>
+        /// <see cref="ProducerReady"/> leaving the state probation aside. A node held back by that alone can serve a block, so
+        /// casters take it when too many are on probation at once to pass them all over (ProofUtility.PassedOverOnProbation).
+        /// One that judges no block until its state is repaired cannot.
+        /// </summary>
+        public static bool ReadyButForProbation =>
             !IsResyncing
             && IsChainSynced
             && !IsDeparting
             && !Utilities.ForkRecoveryUtility.IsRecoveryInProgress
             && !Utilities.SnapshotRestoreUtility.IsRestoreRunning
             && !Utilities.SnapshotRestoreUtility.StateDestroyedByFailedRestore
-            && !Services.BlockValidatorService.GetProbationStatus().Active
             // It judges no block while its withdrawal store is rebuilt or left unfinished.
             && !Bitcoin.Services.VBTCWithdrawalStoreRebuildService.IsRunning
             // STALL-RESOLVE: a node whose tip has not moved while the network is ahead is
             // stranded on a dead branch — casters must not select it as a winner.
             && !Services.ForkDetectionService.IsStalled
+            && Services.StateTreiStatusService.SlashDigestOutvoted() == null
+            && !Services.StateTreiStatusService.HeldForBurnRepair()
             && ProofVerifierReady;
 
         /// <summary>

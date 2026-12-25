@@ -224,11 +224,13 @@ namespace VerifiedXCore.Services
                     if (known.Any(r => r.Vote.Text == vote.Text)) return "known";
                     if (known.Count >= 2) return "two votes of this voter for this target are held already";
                 }
+            // Before anything is read or decoded for it: the time and memory a signature takes grow with its length.
+            if (string.IsNullOrEmpty(signature) || signature.Length > BlockStaging.MaxAttestationSignatureChars) return "the signature is not the voter's";
             // After the look above: seats pass on votes the others hold already (SeatRollCallService.RelayOnceAsync), and this
-            // reads every voter's row.
+            // reads the database.
             if (!IsVoter(vote.Voter, vote.SourceEpoch)) return "the voter is not one of its link's voters";
             // Verified before anything is kept: a refused vote leaves no entry behind.
-            if (string.IsNullOrEmpty(signature) || !SignatureService.VerifySignature(vote.Voter, vote.Text, signature)) return "the signature is not the voter's";
+            if (!SignatureService.VerifySignature(vote.Voter, vote.Text, signature)) return "the signature is not the voter's";
             var held = Votes.GetOrAdd(key, _ => new List<Received>());
             lock (held)
             {
@@ -243,13 +245,18 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>The votes held for a target epoch, each voter's first.</summary>
-        public static List<Received> ForTarget(long targetEpoch) =>
-            Votes.Where(kv => kv.Key.Target == targetEpoch).Select(kv => { lock (kv.Value) return kv.Value.FirstOrDefault(); })
-                .Where(r => r != null).Select(r => r!).OrderBy(r => r.Vote.Voter, StringComparer.Ordinal).ToList();
+        public static List<Received> ForTarget(long targetEpoch) => HeldFor(targetEpoch).Select(held => held[0]).ToList();
+
+        /// <summary>Every vote held for a target epoch, voter by voter, each voter's in the order they came.</summary>
+        internal static List<List<Received>> HeldFor(long targetEpoch) =>
+            Votes.Where(kv => kv.Key.Target == targetEpoch).OrderBy(kv => kv.Key.Voter, StringComparer.Ordinal)
+                .Select(kv => Copy(kv.Value)).Where(held => held.Count > 0).ToList();
 
         /// <summary>Every vote held for a voter and target (up to two: a second is evidence).</summary>
         public static List<Received> Held(string voter, long targetEpoch) =>
-            Votes.TryGetValue((voter, targetEpoch), out var l) ? l.ToList() : new List<Received>();
+            Votes.TryGetValue((voter, targetEpoch), out var l) ? Copy(l) : new List<Received>();
+
+        private static List<Received> Copy(List<Received> held) { lock (held) return held.ToList(); }
 
         private static long _prunedAtEpoch = -1;
 

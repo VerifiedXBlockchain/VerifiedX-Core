@@ -55,6 +55,12 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>The requests held now.</summary>
         public static List<Carried> Held() => Coll()?.FindAll().ToList() ?? new List<Carried>();
 
+        /// <summary>The transaction a row holds; null when it cannot be read back.</summary>
+        private static Transaction? TransactionOf(Carried row)
+        {
+            try { return JsonConvert.DeserializeObject<Transaction>(row.TxJson); } catch { return null; }
+        }
+
         /// <summary>How long a request is held before this validator stops trying to put it back and reports it.</summary>
         internal const long GiveUpSeconds = 3 * 24 * 60 * 60;
 
@@ -68,6 +74,28 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (!LedgerIntegrityRules.AgedRequestRuleActive((Globals.LastBlock?.Height ?? -1) + 1)) return false;
             if (TimeUtil.GetTime() - tx.Timestamp > LedgerIntegrityRules.AgedRequestMaxAgeSeconds) return false;
             try { return Coll()?.Exists(x => x.TxHash == tx.Hash) == true; }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// Whether a request held here goes in again as it was mined, with text the pool otherwise refuses
+        /// (ConsensusData.DateTextRefusal). Only while blocks take that text (below Globals.SameBlockReadsHeight); up to the age
+        /// limit, past which no block below that height finds its vaults' key holders in it; and with no part of it standing on
+        /// this chain or being booked, which those blocks do not see either. Otherwise its payment is booked (BookAsync).
+        /// </summary>
+        public static bool GoesBackAsMined(Transaction tx)
+        {
+            if (tx?.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_REQUEST || string.IsNullOrEmpty(tx.Hash)) return false;
+            if ((Globals.LastBlock?.Height ?? 0) + 1 >= Globals.SameBlockReadsHeight || TimeUtil.GetTime() - tx.Timestamp > Globals.MaxTxAgeSeconds) return false;
+            try
+            {
+                // The held copy, not what a sender put under its hash: that is not checked yet.
+                var row = Coll()?.FindOne(x => x.TxHash == tx.Hash);
+                if (row == null || TransactionOf(row)?.Data != tx.Data) return false;
+                return !VerifiedXCore.Bitcoin.Services.VBTCService.GetVbtcV2WithdrawalOutflows(tx, asWritten: true).Any(o =>
+                    VBTCWithdrawalRequest.GetByTransactionHash(tx.Hash, o.ScUid)?.RequestBlockHeight > 0
+                    || VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.BookingOfRequestInMempool(tx.Hash, o.ScUid));
+            }
             catch { return false; }
         }
 
@@ -119,7 +147,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             var sent = new List<Transaction>();
             var height = VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight;
             if (!VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.Active(height)) return sent;
-            foreach (var scUID in VerifiedXCore.Bitcoin.Services.VBTCService.GetVbtcV2WithdrawalOutflows(request).Select(o => o.ScUid).Distinct(StringComparer.Ordinal))
+            foreach (var scUID in VerifiedXCore.Bitcoin.Services.VBTCService.GetVbtcV2WithdrawalOutflows(request, asWritten: true).Select(o => o.ScUid).Distinct(StringComparer.Ordinal))
             {
                 // A booking of this part already waiting: nothing more to send for it now.
                 if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.BookingOfRequestInMempool(request.Hash, scUID)) continue;
@@ -171,8 +199,7 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         private static async Task ResubmitAsync(ILiteCollection<Carried> c, Carried row, List<string> put)
         {
-            Transaction? tx = null;
-            try { tx = JsonConvert.DeserializeObject<Transaction>(row.TxJson); } catch { }
+            var tx = TransactionOf(row);
             if (tx == null || string.IsNullOrEmpty(tx.Hash))
             {
                 c.Delete(row.Id);
@@ -185,7 +212,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 return;
             }
             // Held until it stands on every vault it withdraws from: mined again, or each vault's part booked.
-            var vaults = VerifiedXCore.Bitcoin.Services.VBTCService.GetVbtcV2WithdrawalOutflows(tx).Select(o => o.ScUid).Distinct(StringComparer.Ordinal).ToList();
+            var vaults = VerifiedXCore.Bitcoin.Services.VBTCService.GetVbtcV2WithdrawalOutflows(tx, asWritten: true).Select(o => o.ScUid).Distinct(StringComparer.Ordinal).ToList();
             var standing = vaults.Select(v => VBTCWithdrawalRequest.GetByTransactionHash(tx.Hash, v)).ToList();
             if (standing.Count > 0 && standing.All(r => r != null && r.RequestBlockHeight > 0))
             {
@@ -195,7 +222,11 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
             var pool = TransactionData.GetPool();
             var heldTooLong = TimeUtil.GetTime() - row.HeldAt > GiveUpSeconds;
-            if (!heldTooLong && pool.FindOne(x => x.Hash == tx.Hash) != null) return;
+            if (!heldTooLong && pool.FindOne(x => x.Hash == tx.Hash) != null)
+            {
+                if (ConsensusData.DateTextRefusal(tx) == null || GoesBackAsMined(tx)) return;
+                pool.DeleteManySafe(x => x.Hash == tx.Hash); // no block takes it any more: out, so its payment can be booked
+            }
 
             var (ok, why) = heldTooLong ? (false, $"held for more than {GiveUpSeconds / 3600} hours without being mined") : await TransactionValidatorService.VerifyTX(tx);
             if (ok)

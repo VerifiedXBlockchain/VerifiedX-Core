@@ -83,8 +83,8 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// Registers the burn hash and lock IDs a bridge transaction claims. Returns false (with a
-        /// reason) when the block has already claimed any of them. Non-bridge transactions and
-        /// unparseable data pass through untouched.
+        /// reason) when the block has already claimed any of them. Non-bridge transactions pass through
+        /// untouched, and so does unparseable data below <see cref="Globals.SameBlockReadsHeight"/>.
         /// </summary>
         public static (bool Ok, string Reason) TryRegister(Transaction tx, State state, long? height = null)
         {
@@ -95,10 +95,18 @@ namespace VerifiedXCore.Bitcoin.Services
 
             // From Globals.CanonicalReadsHeight Data is read with every string kept as written, as the transaction's own
             // rules read it: JObject.Parse turned a date-shaped lock id into a date in this node's time zone, so the locks a
-            // block claimed, and whether two of them were one, depended on where the node ran.
+            // block claimed, and whether two of them were one, depended on where the node ran. From Globals.SameBlockReadsHeight
+            // too, whichever of the two comes first, and Data that does not read is then refused.
             JObject jobj;
-            try { jobj = at >= Globals.CanonicalReadsHeight ? ConsensusData.ParseObjectNoDates(tx.Data) : JObject.Parse(tx.Data); }
-            catch { return (true, ""); }
+            var readAsJudged = at >= Globals.SameBlockReadsHeight;
+            try
+            {
+                jobj = at >= Globals.CanonicalReadsHeight || readAsJudged ? ConsensusData.ParseObjectNoDates(tx.Data) : JObject.Parse(tx.Data);
+            }
+            catch (Exception ex) when (!readAsJudged || VerifiedXCore.Data.StateData.IsTransactionDataFault(ex))
+            {
+                return readAsJudged ? (false, VerifiedXCore.Services.TransactionValidatorService.UnreadableDataPrefix + ex.Message) : (true, "");
+            }
 
             // Bridge locks claim room under the ceiling: the block's locks together stay under it (BridgeLockCeiling, from
             // Globals.SeatRolesHeight). From Globals.BridgeLockIdClaimHeight they also claim the id they are stored under,

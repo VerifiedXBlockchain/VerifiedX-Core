@@ -270,7 +270,25 @@ namespace VerifiedXCore.Trillium
 
         private readonly long? _height; // null: no read budget here (Suspend)
 
-        private ContractReadScope(ContractReadScope? outer, long? height) { _outer = outer; _height = height; }
+        private readonly bool _forItself; // opened by a read of this node's own (ForItself)
+
+        private static int _blocks; // the scopes open of a block's judgement or apply, on any flow
+
+        private int _ofABlock; // 1 while this is one of them
+
+        private ContractReadScope(ContractReadScope? outer, long? height, bool forItself)
+        {
+            (_outer, _height, _forItself) = (outer, height, forItself);
+            if (height != null || forItself) return;
+            _ofABlock = 1;
+            Interlocked.Increment(ref _blocks);
+        }
+
+        /// <summary>
+        /// Whether this node is judging or applying a block now, on any flow, or reading as one does (<see cref="Suspend"/>): what it reads
+        /// for a request gives way to that (ContractRequestReads).
+        /// </summary>
+        internal static bool BlockAtWork => Volatile.Read(ref _blocks) > 0;
 
         private volatile bool _disposed;
 
@@ -309,6 +327,12 @@ namespace VerifiedXCore.Trillium
         internal static bool ReadsForTheChain => Live != null || ContractClock.BlockHeight != null;
 
         /// <summary>
+        /// Whether what is read on this flow now is this node's own, also where that read opened a scope and said so
+        /// (<see cref="Begin"/>, <see cref="Suspend"/>). A scope that does not say so is a judgement's or an apply's.
+        /// </summary>
+        internal static bool ForItself => ContractClock.BlockHeight == null && Live is not { _forItself: false };
+
+        /// <summary>
         /// Whether a block is being judged or applied on this flow, or what must read as they do (<see cref="Suspend"/>): a transaction
         /// at admission below Globals.StoredReadBudgetHeight too. Not at admission from there, nor in a read of this node's own.
         /// </summary>
@@ -317,15 +341,19 @@ namespace VerifiedXCore.Trillium
         /// <summary>
         /// No read budget on this flow until disposed, whatever is open around it: a block is judged and applied so on every node (each
         /// transaction's judgment opens a scope of its own), and a transaction below the rule's height reads as it always did.
+        /// <paramref name="forItself"/>: <see cref="ForItself"/>, for one that is no judgement's.
         /// </summary>
-        public static IDisposable Suspend() => Open(null);
+        public static IDisposable Suspend(bool forItself = false) => Open(null, forItself);
 
-        /// <summary>Gives every contract read on this flow a budget of its own until disposed, judged for the block at <paramref name="height"/>.</summary>
-        public static ContractReadScope Begin(long height) => Open(height);
+        /// <summary>
+        /// Gives every contract read on this flow a budget of its own until disposed, judged for the block at <paramref name="height"/>.
+        /// <paramref name="forItself"/>: <see cref="ForItself"/>, for one that is no judgement's.
+        /// </summary>
+        public static ContractReadScope Begin(long height, bool forItself = false) => Open(height, forItself);
 
-        private static ContractReadScope Open(long? height)
+        private static ContractReadScope Open(long? height, bool forItself)
         {
-            var scope = new ContractReadScope(Live, height);
+            var scope = new ContractReadScope(Live, height, forItself);
             Current.Value = scope;
             return scope;
         }
@@ -356,6 +384,7 @@ namespace VerifiedXCore.Trillium
         {
             _disposed = true;
             Current.Value = _outer;
+            if (Interlocked.Exchange(ref _ofABlock, 0) == 1) Interlocked.Decrement(ref _blocks);
         }
     }
 

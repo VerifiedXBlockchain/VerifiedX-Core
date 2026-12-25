@@ -591,6 +591,14 @@ namespace VerifiedXCore.Privacy
                 return (false, $"Transaction verification failed: {verdict.Item2}", tx.Hash);
             }
 
+            // The check every peer makes on receipt, as on the other raw routes: the build is kept, to be submitted again.
+            var waitingOverspend = TransactionData.PendingOverspendReason(tx);
+            if (waitingOverspend != null)
+            {
+                MempoolNullifierTracker.ReleaseClaimsIfNotPooled(tx.Hash);
+                return (false, $"Not broadcast: together with this address's transactions still waiting to be mined it would overspend ({waitingOverspend}). Submit it again once they are mined.", tx.Hash);
+            }
+
             // Claim only once it is known-good, so a wrong signature can be corrected and retried; the atomic remove
             // also stops a concurrent duplicate submit from broadcasting twice.
             if (!Pending.TryRemove(tx.Hash, out _))
