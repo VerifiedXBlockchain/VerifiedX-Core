@@ -23,7 +23,8 @@ namespace VerifiedXCore.Trillium
     /// worked on at a time. One that finds no room waits there, holding no thread, and is told the node is busy once that took
     /// <see cref="DoorWaitMs"/>, with nothing done for it yet.
     /// Both go round the callers (<see cref="RemoteIp.Group"/>), so one caller's many requests do not keep another's waiting, and this
-    /// machine's own (<see cref="Request.Own"/>), its owner's wallet, find room and a place however many others ask.
+    /// machine's own (<see cref="Request.Own"/>), its owner's wallet, find room and a place however many others ask: they are a caller of
+    /// their own, apart from what a proxy on this machine passes on for others.
     /// What waits here holds nothing a block needs: no lock, and no query of the state (SmartContractStateTrei.OneByOne).
     /// What a read leaves in memory stops the whole node while it is cleared, so even a few of them make a block take several times as
     /// long: none begins while a block is judged or applied, for as long as a request can wait for that (<see cref="GivesWayMs"/>).
@@ -268,9 +269,10 @@ namespace VerifiedXCore.Trillium
         /// <summary>Works on a request once there is room for it, its reads taking places; false when it was not worked on (<see cref="Busy"/>).</summary>
         private static async Task<bool> RunAsync(HttpContext context, Func<Task> work)
         {
+            var own = OperatorRoutes.NotFromThisMachine(context) == null;
             var request = new Request
             {
-                Caller = RemoteIp.Group(context.Connection.RemoteIpAddress) ?? "", Own = OperatorRoutes.NotFromThisMachine(context) == null, Route = context.GetEndpoint(), Aborted = context.RequestAborted,
+                Caller = own ? "own" : RemoteIp.Group(context.Connection.RemoteIpAddress) ?? "", Own = own, Route = context.GetEndpoint(), Aborted = context.RequestAborted,
             };
             if (!await EnterAsync(request, context.RequestAborted)) return false;
             Current.Value = request;

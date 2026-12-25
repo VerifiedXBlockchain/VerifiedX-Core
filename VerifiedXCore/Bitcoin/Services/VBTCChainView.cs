@@ -194,6 +194,11 @@ namespace VerifiedXCore.Bitcoin.Services
             internal const int MostMs = 1_000;
             /// <summary>The text of the vaults an answer gives: a key ceremony's proof and its holders can be a few hundred thousand characters. (Tests lower it.)</summary>
             internal static long MostChars = 8_000_000;
+            /// <summary>
+            /// How long, in all, the reads of one request may have waited for their turn: that is no time of its share, but its caller waits
+            /// for it too. What was read by then is kept, and asking again gets further. (Tests lower it.)
+            /// </summary>
+            internal static int MostWaitedMs = 15_000;
 
             /// <summary>This process's clock for it. It decides only how far an answer gets. (Tests move it.)</summary>
             internal static Func<long> ClockMs = () => Environment.TickCount64;
@@ -224,15 +229,16 @@ namespace VerifiedXCore.Bitcoin.Services
             public void Give(Vault vault) => _chars += 1_000 + vault.Name.Length + vault.Description.Length
                 + (vault.Feature.DKGProof?.Length ?? 0) + (vault.Feature.ValidatorAddressesSnapshot?.Sum(a => (a?.Length ?? 0) + 3L) ?? 0);
 
-            /// <summary>Whether the pass was ended by what asking again gets past, and not by how much there is to go over: its caller went away.</summary>
+            /// <summary>Whether the pass was ended by what asking again gets past, not by how much there is to go over: its reads waited too long for others', or its caller went away.</summary>
             public bool CutShort { get; private set; }
 
             /// <summary>Whether the answer goes on to another contract. The first always is: an answer that found nothing used up would never get further.</summary>
             public bool Another()
             {
-                CutShort = VerifiedXCore.Trillium.ContractRequestReads.CallerGone;
-                if (CutShort) return false; // nobody is there to ask again
-                var more = !_begun || (NowMs() - _from < _mostMs && _chars < MostChars);
+                var gone = VerifiedXCore.Trillium.ContractRequestReads.CallerGone;
+                CutShort = gone || (_begun && VerifiedXCore.Trillium.ContractRequestReads.WaitedMs >= MostWaitedMs);
+                if (gone) return false; // nobody is there to ask again
+                var more = !_begun || (!CutShort && NowMs() - _from < _mostMs && _chars < MostChars);
                 _begun = true;
                 return more;
             }

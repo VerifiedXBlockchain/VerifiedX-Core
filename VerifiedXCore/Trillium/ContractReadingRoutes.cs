@@ -22,7 +22,7 @@ namespace VerifiedXCore.Trillium
             "SCV1.GetAllSmartContracts", "SCV1.GetMintedSmartContracts", "SCV1.GetSingleSmartContract", "SCV1.GetSmartContractData",
             "SCV1.MintSmartContract", "SCV1.TestDynamicNFT", "SCV1.TestRemove", "SCV1.TransferNFT", "SCV1.TransferSale",
             "TXV1.CreateBeaconUploadRequest", "TXV1.GetNFTEvolveData", "TXV1.GetNFTMintData", "TXV1.GetNFTTransferData", "TXV1.GetSCMintDeployData",
-            "V1.CreateSignatureFromPrivateKey", "V1.GetNewAddress", "V1.GetRestoreHDWallet", "V1.ImportPrivateKey",
+            "V1.GetRestoreHDWallet", "V1.ImportPrivateKey",
             "VBTC.BridgeToBase", "VBTC.CompleteWithdrawal", "VBTC.CompleteWithdrawalMulti", "VBTC.CreateVBTCContract", "VBTC.CreateVBTCContractRaw",
             "VBTC.ExecuteCompleteWithdrawalRaw", "VBTC.ExecuteS3CVaultMoveRaw", "VBTC.ExitValidator", "VBTC.GetAllVBTCBalances",
             "VBTC.GetCancellationStatus", "VBTC.GetContractDetails", "VBTC.GetContractHealth", "VBTC.GetContractList", "VBTC.GetMPCDepositAddress",
