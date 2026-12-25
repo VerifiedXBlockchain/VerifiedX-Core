@@ -200,6 +200,14 @@ namespace VerifiedXCore.Bitcoin.Services
             }
         }
 
+        /// <summary>Tests only: every set kept in memory is let go, the sets at heights and the blocks' summaries too (as at a restart).</summary>
+        internal static void ForgetForTests()
+        {
+            InvalidateCache();
+            _atHeightCache = null;
+            _summaries.Clear();
+        }
+
         /// <summary>
         /// Scans the last SCAN_WINDOW blocks for validator lifecycle transactions
         /// and builds a map of active validators.

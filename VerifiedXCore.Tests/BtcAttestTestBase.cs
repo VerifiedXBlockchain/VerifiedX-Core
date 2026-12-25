@@ -26,7 +26,7 @@ namespace VerifiedXCore.Tests
     /// the validator balance, one not), and helpers that go through the node's own entry points:
     /// TransactionValidatorService.VerifyTX to judge a transaction and StateData.UpdateTreis to apply a block.
     /// </summary>
-    public abstract class BtcAttestTestBase : IDisposable
+    public abstract partial class BtcAttestTestBase : IDisposable
     {
         /// <summary>The recording height (H1) these tests run with.</summary>
         protected const long H1 = 100;
@@ -190,9 +190,11 @@ namespace VerifiedXCore.Tests
         protected static async Task Apply(long height, params VfxTx[] txs)
         {
             var block = new VfxBlock { Height = height, Hash = $"b{height}", StateRoot = "root" + height, Timestamp = TimeUtil.GetTime(), Transactions = txs.ToList() };
+            RecordedBlocks?.Add((block, SettingsNow()));
             if (!await StateData.UpdateTreis(block)) Assert.True(false, WhyTheApplyFailed(height));
             Globals.LastBlock = block;
             AppliedBlocks.Add(block);
+            if (RecordedBlocks != null) RecordedStates.Add(StateAsText());
         }
 
         /// <summary>What the node logged while the block at <paramref name="height"/> failed to apply (its error log is written in the background).</summary>

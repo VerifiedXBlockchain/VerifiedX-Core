@@ -788,6 +788,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return count;
         }
         private static readonly Dictionary<string, ((long, long) Version, int Count)> _scriptCounts = new(StringComparer.Ordinal);
+        /// <summary>Tests only: the key-row counts kept are let go (BtcWithdrawals.ForgetNodeMemoryForTests).</summary>
+        internal static void ForgetKeptCountsForTests() { lock (_scriptCounts) _scriptCounts.Clear(); }
 
         /// <summary>
         /// A number for each store this node opens, never given to another (a hash of the object may be): what this node keeps of a store's
