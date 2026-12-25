@@ -207,7 +207,7 @@ namespace VerifiedXCore.Data
             }
             catch (Exception ex)
             {
-                try { db.Dispose(); } catch (Exception) { }             // the log stays as it was, for the next try
+                try { Release(db); } catch (Exception) { }              // the log stays as it was, for the next try
                 throw new IOException($"The last writes to {path} could not be put into it: {(ex.InnerException ?? ex).Message}", ex);
             }
             Stores.Add(db, new Known { Path = path, Name = Path.GetFileName(path), Inside = inside });
@@ -396,7 +396,7 @@ namespace VerifiedXCore.Data
         private static void Lose(LiteDatabase db, Known store, string why)
         {
             BeforeDisposeForTests?.Invoke(db);
-            try { db.Dispose(); }
+            try { Release(db); }
             catch (Exception ex) { ErrorLogUtility.LogError($"{store.Name} did not close: {(ex.InnerException ?? ex).Message}", "StoreCheckpoint.Lose()"); }
             NodeShutdown.EndStateUnsure($"{store.Name} read rows from before its last commits after a checkpoint failed ({why}). Its file is whole. Start the node again: it restores the state from a snapshot.", restartHelps: true);
         }
@@ -581,6 +581,23 @@ namespace VerifiedXCore.Data
         // ── Closing ─────────────────────────────────────────────────────────────────────────────
 
         /// <summary>
+        /// Closes a store as it is: its last writes stay in its log, for the next open. The only way a store is closed, as LiteDB's
+        /// own throws when it meets the log writer at work, and leaves the files open. Throws when the store does not close.
+        /// </summary>
+        internal static void Release(LiteDatabase db, TimeSpan? wait = null)
+        {
+            WaitForWriterToEnd(db, wait ?? DurableWait);
+            db.Dispose();
+        }
+
+        /// <summary>Returns once the log writer has ended, or after <paramref name="wait"/>. One that failed is left to the close, which meets it.</summary>
+        internal static void WaitForWriterToEnd(LiteDatabase db, TimeSpan wait)
+        {
+            try { SeenIdle(InsideOf(db, Of(db)), wait); }
+            catch (Exception) { }
+        }
+
+        /// <summary>
         /// Closes a store for good with every commit it returned from in its data file: a checkpoint, then the close. A log
         /// that is there afterwards was written to in between. Null when it is closed with everything on disk, or why not.
         /// </summary>
@@ -595,7 +612,7 @@ namespace VerifiedXCore.Data
             BeforeDisposeForTests?.Invoke(db);
             for (var attempt = 1; ; attempt++)
             {
-                try { db.Dispose(); break; }
+                try { Release(db, TimeSpan.FromMilliseconds(100)); break; }
                 catch (Exception ex)
                 {
                     if (attempt == 10) return $"{name}: {(ex.InnerException ?? ex).Message}";

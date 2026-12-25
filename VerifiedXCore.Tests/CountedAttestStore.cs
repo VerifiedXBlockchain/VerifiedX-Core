@@ -28,7 +28,7 @@ namespace VerifiedXCore.Tests
         {
             var counts = new CountedAttestStore();
             var mapper = DbContext.DB_BtcAttest.Mapper;
-            DbContext.DB_BtcAttest.Dispose();
+            StoreCheckpoint.Release(DbContext.DB_BtcAttest);
             var engine = new LiteEngine(new EngineSettings { Filename = GetPathUtility.GetDatabasePath() + DbContext.RSRV_DB_BTC_ATTEST });
             var counted = DispatchProxy.Create<ILiteEngine, CountingEngine>();
             ((CountingEngine)(object)counted).Init(engine, counts);

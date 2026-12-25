@@ -83,7 +83,7 @@ namespace VerifiedXCore.Services
                 {
                     var copy = StoreCheckpoint.Open(withdrawalStoreCopy);
                     try { Bitcoin.Services.VBTCWithdrawalStoreRebuildService.MarkUnfinishedIn(copy); }
-                    catch { copy.Dispose(); throw; }
+                    catch { StoreCheckpoint.Release(copy); throw; }
                     if (StoreCheckpoint.Close(DbContext.RSRV_DB_VBTC_WITHDRAWAL_REQUESTS, copy) is { } why) throw new IOException(why);
                     ConsoleWriterService.Output($"{DbContext.RSRV_DB_VBTC_WITHDRAWAL_REQUESTS}: withdrawal requests, cancellations and votes are rebuilt from the chain on the first boot from this snapshot.");
                 }

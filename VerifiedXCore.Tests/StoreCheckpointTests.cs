@@ -1059,15 +1059,15 @@ namespace VerifiedXCore.Tests
             var file = Path.Combine(Path.GetTempPath(), $"store_{Guid.NewGuid():N}.db");
             try
             {
-                using (var old = new LiteDatabase(file)) { Commits(old, 50); Assert.Equal(1000, old.CheckpointSize); }
+                using (var old = new TestStore(file)) { Commits(old, 50); Assert.Equal(1000, old.CheckpointSize); }
                 var db = StoreCheckpoint.Open(file);
                 Assert.Equal(0, db.CheckpointSize);
                 Commits(db, 1500);
                 Assert.True(SpinWait.SpinUntil(() => LogPages(file) >= 1500, 30_000));      // none ran in a commit
-                db.Dispose();                                                              // as a stop without our close
+                StoreCheckpoint.Release(db);                                                              // as a stop without our close
                 Assert.True(LogPages(file) >= 1500);
 
-                using (var old = new LiteDatabase(file))                                   // no setting, no helper
+                using (var old = new TestStore(file))                                   // no setting, no helper
                 {
                     Assert.Equal(1499, Rows(old).FindById(49)["V"].AsInt32);
                     Commits(old, 1600);
@@ -1198,18 +1198,66 @@ namespace VerifiedXCore.Tests
 
         // ── Nothing goes around it ───────────────────────────────────────────────────────────────
 
+        /// <summary>LiteDB's own close throws when it meets the log writer at work. The node's waits for it, and the last writes are there at the next open.</summary>
         [Fact]
-        public void NoOtherCodeOpensAStore_OrCheckpointsOne()
+        public void AStoreWhoseWriterIsAtWork_IsClosedOnceItHasEnded()
+        {
+            var file = Path.Combine(Path.GetTempPath(), $"release_{Guid.NewGuid():N}.db");
+            try
+            {
+                var db = StoreCheckpoint.Open(file);
+                Commits(db, 10);
+                var release = HoldTheLogWriter(db);
+                Commits(db, 20);
+                Assert.Contains("queue should be empty", Assert.ThrowsAny<Exception>(() => db.Dispose()).ToString());
+                var late = Task.Run(async () => { await Task.Delay(300); release(); });
+                StoreCheckpoint.Release(db);
+                late.Wait();
+                db = StoreCheckpoint.Open(file);
+                Assert.Equal(19, Rows(db).FindById(19)["V"].AsInt32);
+                Assert.Null(StoreCheckpoint.Close("the store", db));
+            }
+            finally { File.Delete(file); File.Delete(LogOf(file)); }
+        }
+
+        private static IEnumerable<(string Name, string Text)> ShippedCode()
         {
             var root = AppContext.BaseDirectory;
             while (!Directory.Exists(Path.Combine(root, "VerifiedXCore", "Services"))) root = Path.GetDirectoryName(root)!;
             root = Path.Combine(root, "VerifiedXCore");
             var sep = Path.DirectorySeparatorChar;
-            var found = Directory.GetFiles(root, "*.cs", SearchOption.AllDirectories)
+            return Directory.GetFiles(root, "*.cs", SearchOption.AllDirectories)
                 .Where(f => !f.Contains($"{sep}obj{sep}") && !f.Contains($"{sep}bin{sep}"))
-                .Where(f => Regex.IsMatch(Regex.Replace(File.ReadAllText(f), "//.*", ""),
+                .Select(f => (Path.GetFileName(f), Regex.Replace(File.ReadAllText(f), "//.*", "")));
+        }
+
+        /// <summary>
+        /// A store is closed by StoreCheckpoint alone, which waits for the log writer. The one that a `using` closes is a copy in
+        /// memory that is only read (OpenCopy).
+        /// </summary>
+        [Fact]
+        public void NoOtherCodeClosesAStore()
+        {
+            var found = new List<string>();
+            foreach (var (name, text) in ShippedCode().Where(x => x.Name != "StoreCheckpoint.cs"))
+            {
+                var opened = Regex.Matches(text, @"\b(\w+)\s*=\s*StoreCheckpoint\s*\.\s*Open\s*\(").Select(m => m.Groups[1].Value)
+                    .Concat(Regex.Matches(text, @"\b(?:I?LiteDatabase|var)\??\s+(\w+)\s*=\s*(?:DbContext\s*\.\s*)?DB(?:_\w+)?\s*[;,)]").Select(m => m.Groups[1].Value))
+                    .Concat(Regex.Matches(text, @"\bI?LiteDatabase\??\s+(\w+)").Select(m => m.Groups[1].Value)).Append(@"DB(?:_\w+)?").Distinct();
+                if (Regex.IsMatch(text, $@"\b(?:{string.Join("|", opened)})\s*[?!]?\s*\.\s*Dispose\s*\(")
+                    || Regex.IsMatch(text, @"\busing\b[^;{]*\bStoreCheckpoint\s*\.\s*Open\s*\(") || Regex.IsMatch(text, @"\.\s*Db\s*[?!]?\s*\.\s*Dispose\s*\("))
+                    found.Add(name);
+            }
+            Assert.Empty(found);
+        }
+
+        [Fact]
+        public void NoOtherCodeOpensAStore_OrCheckpointsOne()
+        {
+            var found = ShippedCode()
+                .Where(x => Regex.IsMatch(x.Text,
                     @"\.\s*Checkpoint\s*\(\s*\)|\bnew\s+(LiteDB\.)?(Engine\.)?Lite(Database|Engine|Repository)\s*\(|\.\s*CheckpointSize\b|\.\s*Rebuild\s*\(\s*\)|\bLiteDatabase\??\s+\w+\s*=\s*new\s*\(|\bPRAGMA\b"))
-                .Select(Path.GetFileName);
+                .Select(x => x.Name);
             Assert.Equal(new[] { "StoreCheckpoint.cs" }, found);
         }
     }

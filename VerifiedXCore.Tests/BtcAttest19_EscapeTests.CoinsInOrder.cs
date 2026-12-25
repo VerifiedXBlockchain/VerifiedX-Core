@@ -891,7 +891,7 @@ namespace VerifiedXCore.Tests
             var file = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"coin-order-{Guid.NewGuid():N}.db");
             try
             {
-                using (var db = new LiteDB.LiteDatabase(new LiteDB.ConnectionString
+                using (var db = new TestStore(new LiteDB.ConnectionString
                        {
                            Filename = file, Collation = new LiteDB.Collation(new System.Globalization.CultureInfo(language).LCID, System.Globalization.CompareOptions.IgnoreCase),
                        }))

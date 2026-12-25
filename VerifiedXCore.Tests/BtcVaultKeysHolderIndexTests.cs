@@ -168,7 +168,7 @@ namespace VerifiedXCore.Tests
         public void EachDatabase_HasItsOwnIndex()
         {
             Save(Key("8801", "vH", createdAt: 100, retiredAt: 0, "xA"));
-            using var scratch = new LiteDatabase(new MemoryStream());
+            using var scratch = new TestStore(new MemoryStream());
             BtcAttestStore.SaveScript(Key("8801", "vH", createdAt: 100, retiredAt: 200, "xA"), scratch);
             Assert.Equal(long.MaxValue, BtcVaultKeys.FirstBlockNotListing("xA", 101, 10_000));
             Assert.Equal(201, BtcVaultKeys.FirstBlockNotListing("xA", 101, 10_000, scratch));

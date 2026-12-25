@@ -17,7 +17,7 @@ namespace VerifiedXCore.Tests
 
         public static LiteDatabase InPlaceOf(LiteDatabase open, string file, Action<string, string?> called)
         {
-            using (VerifiedXCore.Data.DbBackgroundWork.BeginClose()) open.Dispose();
+            using (VerifiedXCore.Data.DbBackgroundWork.BeginClose()) VerifiedXCore.Data.StoreCheckpoint.Release(open);
             var engine = Create<ILiteEngine, WatchedStore>();
             ((WatchedStore)(object)engine)._inner = new LiteEngine(GetPathUtility.GetDatabasePath() + file);
             ((WatchedStore)(object)engine)._called = called;

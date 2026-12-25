@@ -656,7 +656,7 @@ namespace VerifiedXCore.Tests
         /// <summary>The seats' tables as they stand after their first change point, every address a seat, and the aged bonds of <paramref name="joining"/>.</summary>
         private static LiteDB.LiteDatabase SeatsIn(List<string> addresses, IEnumerable<string>? joining = null)
         {
-            var db = new LiteDB.LiteDatabase(new MemoryStream());
+            var db = new TestStore(new MemoryStream());
             var rows = addresses.Select(a => new ValidatorSeatRow { Address = a, State = SeatState.Seat, EnteredAtHeight = Seats, AgedAtHeight = 1 + Globals.SeatAgeBlocks, BondFundedSinceHeight = 1, LastSignOfLifeHeight = Seats - 10 });
             db.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection).Insert(rows.Append(new ValidatorSeatRow { Address = ValidatorSeats.SeededMarkerForTests, EnteredAtHeight = Seats })
                 .Concat((joining ?? Array.Empty<string>()).Select(a => new ValidatorSeatRow { Address = a })));

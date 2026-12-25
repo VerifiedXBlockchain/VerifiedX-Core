@@ -237,7 +237,7 @@ namespace VerifiedXCore.Data
             try { StoreCheckpoint.Rebuild(DB_Wallet); }
             catch (Exception)
             {
-                try { DB_Wallet.Dispose(); }
+                try { StoreCheckpoint.Release(DB_Wallet); }
                 catch (Exception ex) { ErrorLogUtility.LogError($"The wallet database did not close after its rebuild failed: {ex.Message}", "DbContext.RebuildWallet()"); }
                 DB_Wallet = StoreCheckpoint.Open(GetPathUtility.GetDatabasePath() + RSRV_DB_WALLET_NAME);
                 throw;
@@ -539,7 +539,7 @@ namespace VerifiedXCore.Data
         {
             string path = GetPathUtility.GetDatabasePath();
 
-            DB.Dispose();
+            StoreCheckpoint.Release(DB);
 
             File.Delete(path + RSRV_DB_NAME);
             File.Delete(path + RSRV_DB_NAME.Replace(".db", "-log.db")); // a close leaves the log, and a new file must not be read with it

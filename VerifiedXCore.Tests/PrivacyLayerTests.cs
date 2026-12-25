@@ -18,7 +18,7 @@ namespace VerifiedXCore.Tests
         public PrivacyLayerTests()
         {
             _dbPath = Path.Combine(Path.GetTempPath(), "vfx_privacy_ut_" + Guid.NewGuid() + ".db");
-            _db = new LiteDatabase(new ConnectionString { Filename = _dbPath, Connection = ConnectionType.Direct });
+            _db = new TestStore(new ConnectionString { Filename = _dbPath, Connection = ConnectionType.Direct });
             PrivacyDbContext.EnsurePrivacyIndexes(_db);
         }
 

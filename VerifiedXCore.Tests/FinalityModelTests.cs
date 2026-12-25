@@ -56,7 +56,7 @@ namespace VerifiedXCore.Tests
 
         private static LiteDatabase NewBranch(char branch)
         {
-            var db = new LiteDatabase(":memory:");
+            var db = new TestStore(":memory:");
             db.GetCollection<SeatSetRow>(ValidatorSeats.SetsCollection).Upsert(new SeatSetRow { ChangePointHeight = 500, Members = Voters.OrderBy(a => a, StringComparer.Ordinal).ToList() });
             foreach (var v in Voters)
                 db.GetCollection<ValidatorBondRow>(ValidatorBond.Collection).Upsert(new ValidatorBondRow { Address = v, BondedAtHeight = 1, FundedSinceHeight = 1 });

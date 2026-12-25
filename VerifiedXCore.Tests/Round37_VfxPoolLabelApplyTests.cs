@@ -35,7 +35,7 @@ namespace VerifiedXCore.Tests
             Globals.CustomPath = _tempRoot;
             DbContext.Initialize();
             _privacyPath = Path.Combine(_tempRoot, "privacy.db");
-            _privacyDb = new LiteDatabase(new ConnectionString { Filename = _privacyPath, Connection = ConnectionType.Direct });
+            _privacyDb = new TestStore(new ConnectionString { Filename = _privacyPath, Connection = ConnectionType.Direct });
             PrivacyDbContext.EnsurePrivacyIndexes(_privacyDb);
         }
 

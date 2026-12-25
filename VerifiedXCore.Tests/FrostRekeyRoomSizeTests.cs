@@ -48,7 +48,7 @@ namespace VerifiedXCore.Tests
         public void TheDueKeys_AreReadFromTheStoreOnceABlock_AndAFailedReadIsNotKept()
         {
             var priorStore = VerifiedXCore.Data.DbContext.DB_BtcAttest;
-            using var store = new LiteDB.LiteDatabase(new System.IO.MemoryStream());
+            using var store = new TestStore(new System.IO.MemoryStream());
             VerifiedXCore.Data.DbContext.DB_BtcAttest = store;
             var scripts = store.GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow>(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts);
             scripts.Insert(new VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow { ScriptHex = "51retired", RekeyDueSinceVfxHeight = 5, RetiredAtVfxHeight = 9 }); // retired: not due

@@ -31,7 +31,7 @@ namespace VerifiedXCore.Tests
         public VBTCWithdrawalExpiryAndCooldownTests()
         {
             _dbPath = Path.Combine(Path.GetTempPath(), $"vbtc_wr_exp_test_{Guid.NewGuid():N}.db");
-            DbContext.DB_VBTCWithdrawalRequests = new LiteDatabase(
+            DbContext.DB_VBTCWithdrawalRequests = new TestStore(
                 new ConnectionString { Filename = _dbPath, Connection = ConnectionType.Direct });
             _savedActivationHeight = Globals.V2WithdrawalExpiryFixHeight;
         }

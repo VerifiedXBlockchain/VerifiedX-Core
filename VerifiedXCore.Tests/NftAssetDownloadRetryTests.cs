@@ -104,7 +104,7 @@ namespace VerifiedXCore.Tests
 
         private void OpenDb()
         {
-            DbContext.DB_AssetQueue = new LiteDatabase(new ConnectionString { Filename = _dbPath, Connection = ConnectionType.Direct });
+            DbContext.DB_AssetQueue = new TestStore(new ConnectionString { Filename = _dbPath, Connection = ConnectionType.Direct });
             DbContext.DB_AssetQueue.Pragma("UTC_DATE", true);
         }
 
