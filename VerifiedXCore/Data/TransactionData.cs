@@ -1033,11 +1033,13 @@ namespace VerifiedXCore.Data
             void Recount() => budget.Holds(approvedMemPoolList, cut.LaneOf, cut.SizeOf);
 
             string lastDeadReason = "";
+            var waitsForItsOwnReason = false; // set by Precheck with a Waits verdict: it cannot go in for a reason of its own
             // A candidate's precheck: what it reads of the row's Data comes from its CandidateFacts, read once from the text. Once
             // its lane's share of prechecks that led to no full check is used (LaneBudget.PrecheckShareUsed), whether a candidate
             // can still be valid is left to its full check: the lane goes on with full checks, never stops with time left.
             ProposalPrecheck.Verdict Precheck(Transaction tx, bool judgeDeath)
             {
+                waitsForItsOwnReason = false;
                 // One already in a block queued above the tip is left alone, as the loop leaves it.
                 if (queuedMempoolTxList.Exists(q => q.Hash == tx.Hash))
                     return ProposalPrecheck.Verdict.Waits;
@@ -1066,12 +1068,18 @@ namespace VerifiedXCore.Data
                 if (facts.CreatedAt(tx, proposedHeight) is { } uid)
                 {
                     if (created.Contains(uid) && !approvedMemPoolList.Any(a => a.FromAddress == tx.FromAddress && a.Nonce == tx.Nonce))
+                    {
+                        waitsForItsOwnReason = true;
                         return ProposalPrecheck.Verdict.Waits; // the block creates that contract already
+                    }
                     // Below Globals.TypeDefinedFieldsHeight a block counts the Data of any type as a creation. One of a type that
                     // creates nothing (a payment) waits while a contract call in the pool names that contract (it would take the
                     // creation's place, and the two cannot share a block), and while another such one of it is taken.
                     if (!LedgerIntegrityRules.ContractFunctionTypes.Contains(tx.TransactionType) && (cut.IsNamedByAContractCall(uid) || readAsCreated.Contains(uid)))
+                    {
+                        waitsForItsOwnReason = true;
                         return ProposalPrecheck.Verdict.Waits;
+                    }
                 }
                 if (PrivateTransactionTypes.IsPrivateTransaction(tx.TransactionType)
                     && (approvedMemPoolList.Count(a => PrivateTransactionTypes.IsPrivateTransaction(a.TransactionType)) >= Globals.MaxPrivateTxPerBlock
@@ -1246,7 +1254,11 @@ namespace VerifiedXCore.Data
                             heldUnchecked.Add(tx.Hash); // not taken without its full check (TakeLeftOut)
                             break;
                         case ProposalPrecheck.Verdict.Waits:
-                            CandidateFacts.Of(tx).WaitedAt = CandidateFacts.TipNow(); // behind its lane's others from the next proposal
+                            // Behind its lane's others from the next proposal, when it cannot go in for a reason of its own (it creates a
+                            // contract the block creates, or reads as a creation a waiting call names); not when the block's private
+                            // places, its read allowance or a Recover() it took left no place for it.
+                            if (waitsForItsOwnReason)
+                                CandidateFacts.Of(tx).WaitedAt = CandidateFacts.TipNow();
                             break;
                     }
                     if (verdict != ProposalPrecheck.Verdict.Check)

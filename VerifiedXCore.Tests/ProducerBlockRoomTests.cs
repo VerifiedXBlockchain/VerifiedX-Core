@@ -1036,5 +1036,76 @@ namespace VerifiedXCore.Tests
             Assert.False(await PeerTakes(larger));
             Assert.Contains(await TransactionData.ProcessTxPool(), t => t.Hash == largest.Hash);
         }
+
+        private static Transaction ShieldOf(Key from, decimal amount, long at, long nonce = 0)
+        {
+            var units = (ulong)(amount * 100_000_000M);
+            var blinding = VerifiedXCore.Privacy.PrivacyField.RandomCanonical();
+            var commitment = new byte[VerifiedXCore.Privacy.PlonkNative.G1CompressedSize];
+            VerifiedXCore.Privacy.PlonkNative.pedersen_commit(units, blinding, commitment);
+            var payload = new VerifiedXCore.Models.Privacy.PrivateTxPayload
+            {
+                Version = 1, Kind = "shield", Asset = "VFX", TransparentInput = from.Address, TransparentAmount = amount,
+                Outs = { new VerifiedXCore.Models.Privacy.PrivateShieldedOutput { Index = 0, CommitmentB64 = Convert.ToBase64String(commitment), NoteHashB64 = Convert.ToBase64String(VerifiedXCore.Privacy.PoseidonV1.NoteHash(units, blinding)) } },
+            };
+            var tx = new Transaction
+            {
+                Timestamp = at, FromAddress = from.Address, ToAddress = VerifiedXCore.Privacy.PrivacyConstants.ShieldedPoolAddress,
+                Amount = LedgerIntegrityRules.AsWrittenInABlock(amount), Fee = LedgerIntegrityRules.AsWrittenInABlock(0.00001M), Nonce = nonce,
+                TransactionType = TransactionType.VFX_SHIELD, Data = VerifiedXCore.Privacy.PrivateTxPayloadCodec.SerializeToJson(payload),
+            };
+            tx.BuildPrivate((Globals.LastBlock?.Height ?? 0) + 1);
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, from.Priv, from.Pub);
+            tx.TransactionRating = TransactionRating.A;
+            return tx;
+        }
+
+        /// <summary>
+        /// Each block 70 shields of new senders come beside one honest shield (the first 8 blocks), and a block takes 50 private
+        /// transactions: half their places by arrival, half by hash. A shield that waits because the block's private places are
+        /// taken is not marked as one that waited, so it keeps its arrival places: each honest shield is taken within
+        /// ceil((the private transactions that came before it and still wait, plus one) / 25) blocks, 25 being the arrival half of
+        /// the 50 places.
+        /// </summary>
+        [Fact]
+        public async Task HonestShieldsBesideMoreThanABlockOfOthers_AreTakenWithinTheirArrivalBound()
+        {
+            await Start();
+            var tip = Globals.LastBlock;
+            try
+            {
+                var arrival = new List<string>();
+                var honest = new Dictionary<string, (int Block, int Bound)>();
+                var takenIn = new Dictionary<string, int>();
+                var places = Globals.MaxPrivateTxPerBlock / 2;
+                const int blocks = 14;
+                for (var b = 0; b < blocks; b++)
+                {
+                    var rows = Enumerable.Range(0, 70).Select(_ => ShieldOf(Funded(), 0.001M, Now)).ToList();
+                    if (b < 8) rows.Insert(rows.Count / 2, ShieldOf(Funded(), 0.001M, Now));
+                    foreach (var t in rows)
+                    {
+                        Assert.NotNull(TransactionData.GetPool().InsertSafe(t));
+                        CandidateFacts.Note(t);
+                        if (b < 8 && ReferenceEquals(t, rows[rows.Count / 2]))
+                        {
+                            var olderWaiting = arrival.Count(h => !takenIn.ContainsKey(h));
+                            honest[t.Hash] = (b, (olderWaiting + 1 + places - 1) / places);
+                        }
+                        arrival.Add(t.Hash);
+                    }
+                    MempoolEvictionUtility.InvalidateAdmissionStats();
+                    var chosen = VerifiedXCore.Privacy.PrivateTransactionTypes.TakeWhilePrivateTxCap(await TransactionData.ProcessTxPool());
+                    foreach (var c in chosen) { takenIn.TryAdd(c.Hash, b); TransactionData.GetPool().DeleteManySafe(x => x.Hash == c.Hash); }
+                    Globals.LastBlock = new Block { Height = Globals.LastBlock.Height + 1, Hash = $"block{b}", PrevHash = Globals.LastBlock.Hash, Timestamp = Globals.LastBlock.Timestamp, StateRoot = Globals.LastBlock.StateRoot };
+                }
+                foreach (var (hash, (block, bound)) in honest)
+                    if (block + bound < blocks)
+                        Assert.True(takenIn.TryGetValue(hash, out var at) && at - block < bound,
+                            $"the honest shield of block {block} taken {(takenIn.TryGetValue(hash, out var t) ? "in block " + t : "never")}, within {bound} blocks");
+                Assert.Contains(honest, h => takenIn.ContainsKey(h.Key));
+            }
+            finally { Globals.LastBlock = tip; }
+        }
     }
 }
