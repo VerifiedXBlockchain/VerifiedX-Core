@@ -309,6 +309,8 @@ namespace VerifiedXCore.Tests
             var payers = FillSizes.Select(_ => Funded()).ToList();
             foreach (var (payer, i) in payers.Select((p, i) => (p, i)))
                 Assert.True(await PeerTakes(Pay(payer, 0, timestamp: now - 3000 + i, size: FillSizes[i])));
+            // What the producer counts for each row, as the pool holds it (MempoolSizeUtility.CandidateBytes).
+            var counted = TransactionData.GetPool().FindAll().ToDictionary(t => t.Hash, MempoolSizeUtility.CandidateBytes);
 
             var block = await CraftAndRelay();
 
@@ -317,8 +319,8 @@ namespace VerifiedXCore.Tests
             var hashes = block.Transactions.Select(t => t.Hash).ToHashSet();
             Assert.Single(new[] { aX, bX }, t => hashes.Contains(t.Hash)); // one creation of X
             Assert.Single(new[] { bY, cY }, t => hashes.Contains(t.Hash)); // one creation of Y
-            var bytes = block.Transactions.Where(t => t.FromAddress != "Coinbase_BlkRwd").Sum(PooledBytes); // without the reward
-            Assert.True(bytes <= MempoolSizeUtility.PriorityLaneBytes * 1.005M, $"{bytes} bytes");
+            var bytes = block.Transactions.Where(t => counted.ContainsKey(t.Hash)).Sum(t => counted[t.Hash]); // without the reward
+            Assert.True(bytes <= MempoolSizeUtility.PriorityLaneBytes * 1.005M, $"{bytes} bytes"); // the cut's 1.00 MB, to two places
         }
 
         /// <summary>
@@ -791,7 +793,9 @@ namespace VerifiedXCore.Tests
                     var move = Call(k, new { Function = "Transfer()", ContractUID = uid, ToAddress = to, Data = "", Locators = "", MD5List = "" }, 0, now - 3000 + i, to);
                     var update = Call(k, new { Function = "Update()", ContractUID = uid, Data = "" }, 1, now - 2990 + i);
                     Assert.True(await PeerTakes(move));
-                    Assert.True(await PeerTakes(update)); // both of every pair are waiting
+                    // Admission refuses a call of a contract its sender's waiting transfer moves: as an older node's pool holds them.
+                    update.TransactionRating = TransactionRating.A;
+                    Assert.NotNull(TransactionData.GetPool().InsertSafe(update)); // both of every pair are waiting
                     pairs.Add((move, update));
                 }
                 var payer = Funded();
