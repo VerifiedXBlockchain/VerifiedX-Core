@@ -822,12 +822,9 @@ namespace VerifiedXCore.Data
         /// has not counted (it restarted) comes after those, and one of a sender whose refused transactions have used a quarter
         /// of what this node reads for it (ContractAdmissionReads) after all others: it offered a fee it then did not pay.
         /// A sender's later transactions stay behind its earlier ones, and the
-        /// priority lane keeps its place. Producer-local: no block's validity changes.
+        /// priority lane keeps its place. Whether one may read code is the answer its facts keep (CandidateFacts.MayReadCode, read
+        /// again when a rule's height is passed): its text is not read here. Producer-local: no block's validity changes.
         /// </summary>
-        /// <summary>Whether <paramref name="tx"/> may read contract code at <paramref name="height"/>: from its facts when they were read for that height.</summary>
-        private static bool MayReadCodeAt(Transaction tx, long height) =>
-            CandidateFacts.Of(tx) is { } facts && facts.ReadAt == height ? facts.MayReadCode : LedgerIntegrityRules.MayReadContractCode(tx, height);
-
         internal static List<Transaction> BestPaidReadsFirst(List<Transaction> txs, long height)
         {
             if (height < Globals.ContractBlockReadBudgetHeight) return txs;
@@ -836,7 +833,7 @@ namespace VerifiedXCore.Data
             {
                 var price = 0d;
                 var sender = tx.FromAddress ?? "";
-                if (!MempoolSizeUtility.InPriorityLane(tx) && MayReadCodeAt(tx, height))
+                if (!MempoolSizeUtility.InPriorityLane(tx) && CandidateFacts.Of(tx).MayReadCode)
                 {
                     const double unknown = 1e15, last = 1e18; // more than any units for any fee
                     price = VerifiedXCore.Trillium.ContractAdmissionReads.BlockUnitsOf(tx.Hash) is { } units ? Math.Min(units / (double)Math.Max(tx.Fee, 0.000001M), unknown) : unknown;
@@ -911,7 +908,9 @@ namespace VerifiedXCore.Data
 
             // Earliest registration per name first, over the whole pool: a backdated registration could otherwise be taken while
             // the earlier one for its name waits. The rest lane's turns start from the previous block's hash.
+            var cutStarted = ProposalMilliseconds();
             var cut = new MempoolSizeUtility.BlockCut(EarliestRegistrationPerName(memPoolTxList), Globals.LastBlock?.Hash);
+            var cutMs = ProposalMilliseconds() - cutStarted; // the lanes' orders: counted in the lanes' time below
 
             var approvedMemPoolList = new List<Transaction>();
             // Bridge conflicts within the batch we are about to propose: the block-level guard
@@ -984,6 +983,7 @@ namespace VerifiedXCore.Data
             // part, at most MaxRefillRoundsPerBlock times; the proposal ends with the closing passes once more. So what a lane's
             // candidates fail or are left out for, whether the precheck knows the reason or not, costs no other lane its part.
             var budget = new MempoolSizeUtility.LaneBudget();
+            budget.TookBeforeTheLanes(cutMs);
             var precheck = new ProposalPrecheck(proposedHeight);
             // The token entries the approved Recover()s name to leave their rows (RecoveryTokens.Leaving): a transaction that
             // debits or credits one waits for a later block, as the closing passes would leave it out (SameBlockDebitGuard).
@@ -1132,12 +1132,24 @@ namespace VerifiedXCore.Data
             var readBudget = proposedHeight >= Globals.ContractBlockReadBudgetHeight;
             var mayRead = new Dictionary<Transaction, bool>(ReferenceEqualityComparer.Instance);
             var readers = new List<Transaction>();
+            // The readers' order, made once a proposal (and again only when the lane found more readers since), in the lane's time.
+            List<Transaction>? readersOrder = null;
+            var readersOrdered = -1;
             IEnumerable<(Transaction Tx, bool ReadersTurn)> OrderOf(MempoolSizeUtility.Lane lane)
             {
                 foreach (var tx in cut.Order(lane))
                     yield return (tx, false);
-                if (lane == MempoolSizeUtility.Lane.Rest && readBudget)
-                    foreach (var tx in BestPaidReadsFirst(readers.Where(cut.IsOpen).ToList(), proposedHeight)) // equal prices keep the lane's turns
+                if (lane != MempoolSizeUtility.Lane.Rest || !readBudget)
+                    yield break;
+                if (readersOrder == null || readersOrdered != readers.Count)
+                {
+                    var started = ProposalMilliseconds();
+                    readersOrder = BestPaidReadsFirst(readers.ToList(), proposedHeight); // equal prices keep the lane's turns
+                    readersOrdered = readers.Count;
+                    budget.Took(lane, ProposalMilliseconds() - started);
+                }
+                foreach (var tx in readersOrder)
+                    if (cut.IsOpen(tx))
                         yield return (tx, true);
             }
 

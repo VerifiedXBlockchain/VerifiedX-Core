@@ -340,6 +340,12 @@ namespace VerifiedXCore.Utilities
             public void Checked(Lane lane) => _checks[(int)lane]++;
             public void Took(Lane lane, long ms) => _ms[(int)lane] += Math.Max(0, ms);
 
+            /// <summary>Time the proposal spent for all lanes at once (their orders): each lane counts its part of it.</summary>
+            public void TookBeforeTheLanes(long ms)
+            {
+                foreach (var lane in Lanes) Took(lane, PartOf(Math.Max(0, ms), lane));
+            }
+
             /// <summary>Time a lane spent on a precheck that led to no full check, or on removing a candidate found dead.</summary>
             public void TookWithoutACheck(Lane lane, long ms)
             {
