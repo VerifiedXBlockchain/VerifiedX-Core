@@ -4698,6 +4698,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     }
                     await RestAsync();
                 }
+                // No record is made while the state is replaced: if that began with the last contract, they are gone over again as well.
+                if (!again) using (await UnitAsync()) again = !state.Equals(StateNow());
             }
         }
 

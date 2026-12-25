@@ -456,7 +456,10 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Casters[2].Address, VBTCContractV2.GetContract(sentHere)!.OwnerAddress);
         }
 
-        /// <summary>The records of vaults are put back with the state: one the pass was about to make waits for that, and one made meanwhile does not stop it.</summary>
+        /// <summary>
+        /// The records of vaults are put back with the state: one the pass was about to make waits for that and is made after it, also when it
+        /// was the pass's last, and one made meanwhile gives way, whether it has the number of one that is put back or is for the same vault.
+        /// </summary>
         [Fact]
         public async Task ARestoreOfTheState_IsNotStoppedByARecordThePassMakes()
         {
@@ -464,10 +467,10 @@ namespace VerifiedXCore.Tests
             var vault = StoredVault(me);
             await StartUpPass();
             Assert.Equal(1, VBTCContractV2.GetContract(vault)!.Id);
+            var late = StoredVault(me);
             await StateSnapshotService.UpdateCycleAsync(Tip);
             var slot = StateSnapshotService.GetSlots().First(x => x.Height == Tip);
 
-            var late = StoredVault(me);
             var read = SmartContractMain.DecompileForTests!;
             SmartContractMain.DecompileForTests = body =>
             {
@@ -482,11 +485,14 @@ namespace VerifiedXCore.Tests
 
             Utilities.BlockRollbackUtility.WipeChainDerivedState();
             VBTCContractV2.GetDb().Insert(new VBTCContractV2 { Id = 1, SmartContractUID = late, OwnerAddress = me }); // (as the store numbers it when the node was started again after the wipe)
+            VBTCContractV2.GetDb().Insert(new VBTCContractV2 { Id = 7, SmartContractUID = vault, OwnerAddress = "xMeanwhile" });
+            VBTCContractV2.GetDb().Insert(new VBTCContractV2 { Id = 8, SmartContractUID = "another", OwnerAddress = me });
             Assert.True(StateSnapshotService.RestoreSlotToLive(slot.SlotId));
-            Assert.NotNull(VBTCContractV2.GetContract(vault));
+            Assert.Equal(new[] { (1L, vault, me), (8L, "another", me) }, VBTCContractV2.GetDb().FindAll().Select(x => (x.Id, x.SmartContractUID, x.OwnerAddress)).OrderBy(x => x.Id));
             StateTreiStatusService.SetRestoreDestroyed(false);
             StateTreiStatusService.SetSynced(Tip);
-            await pass;
+            Assert.Equal(1, (await pass).Did.Created);
+            Assert.NotNull(VBTCContractV2.GetContract(late));
         }
 
         [Fact]
