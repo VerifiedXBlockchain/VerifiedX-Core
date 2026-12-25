@@ -76,6 +76,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 + (r.Network == null && r.CoordinatorAddress == null ? "" : $"|{r.Network}|{r.CoordinatorAddress}")
                 + (r.OwnerTimestamp == null ? "" : $"|{r.OwnerTimestamp}"));
 
+        /// <summary>When a start's leader signed its session: a delegated start names that time beside its own.</summary>
+        public static long LeaderSignedTime(FrostDKGStartRequest r) => !string.IsNullOrEmpty(r.CoordinatorAddress) && r.OwnerTimestamp is { } at ? at : r.Timestamp;
+
         /// <summary>From this height every key ceremony's start is signed in full, names its network, and its round messages are signed (TM-K1).</summary>
         public static bool StartSignedActive(long height) => height >= Globals.CeremonyStartSignedHeight;
 
@@ -240,6 +243,14 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public string LeaderSignature { get; set; } = "";
         /// <summary>The creation has its key, and no other attempt follows (<see cref="FrostSessionStorage.GiveBackDkgPlace"/>).</summary>
         public bool Finished { get; set; }
+        /// <summary>
+        /// Of a start that a web wallet's owner delegated: the owner's signature over its session id (<see cref="FrostDKGStartRequest.LeaderSignature"/>).
+        /// A validator that knows nothing of the start sees by it that the owner made that id, which names the coordinator that signs this.
+        /// </summary>
+        [JsonBound(Bytes = FrostRequestBodyLimits.SignatureBytes)]
+        public string? OwnerSignature { get; set; }
+        /// <summary>The time in <see cref="OwnerSignature"/>.</summary>
+        public long? OwnerTimestamp { get; set; }
 
         /// <summary>
         /// What the leader signs: distinct from a start's "{sessionId}.{leader}.{timestamp}", so a start's signature does not abort, and for
