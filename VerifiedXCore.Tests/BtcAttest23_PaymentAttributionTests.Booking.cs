@@ -367,13 +367,18 @@ namespace VerifiedXCore.Tests
         /// cannot cover it. When the requester holds what it asked for again but can no longer pay the request's fee, the
         /// carry gathers the holders' word, sends a booking, and keeps the request until it stands; the booking is mined from
         /// the mempool, where it is rated. The same below and from CanonicalReadsHeight: the payments it offers to book are
-        /// judged on the request's text as the booking carries it.
+        /// judged on the request's text as the booking carries it, whatever else its requester wrote there. With text the pool
+        /// refuses beside its fields the request goes back in up to the age limit; past it the payment is booked at once.
         /// </summary>
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task TheCarry_BooksThePaymentOfARequestItCannotPutBack_WithTheHoldersWord(bool canonicalReads)
+        [InlineData(false, "", false)]
+        [InlineData(true, "", false)]
+        [InlineData(true, "/Date(9999999999999999)/", false)]
+        [InlineData(true, "/Date(9999999999999999)/", true)]
+        public async Task TheCarry_BooksThePaymentOfARequestItCannotPutBack_WithTheHoldersWord(bool canonicalReads, string note, bool aged)
         {
+            var priorDates = Globals.DataDatesAsTextHeight;
+            var priorVree = Globals.VreeActivationHeight;
             var prior = Globals.OrphanedPaymentBookingHeight;
             var priorReads = Globals.CanonicalReadsHeight;
             var priorAtHeight = VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.AtNetworkHeight;
@@ -388,10 +393,16 @@ namespace VerifiedXCore.Tests
                 VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.SignedFor = _ => true;          // this validator gave a share for it
                 Globals.OrphanedPaymentBookingHeight = 1;
                 Globals.CanonicalReadsHeight = canonicalReads ? 1 : long.MaxValue;
+                Globals.DataDatesAsTextHeight = 1;
+                Globals.VreeActivationHeight = aged ? 1 : priorVree;
 
                 var vault = await StoredChainWithAVaultTheValidatorsHold();
                 var slot = await Snapshot();
-                var request = await MineStored(RequestTx(vault.Uid, 0.0003M));
+                var request = RequestTx(vault.Uid, 0.0003M, note, aged ? Globals.MaxTxAgeSeconds + 600 : 0);
+                var (mined, whyNot) = await TransactionValidatorService.VerifyTX(request, false, true, false, null, false, Tip + 1, request.Timestamp + 5); // in its block, when it was new
+                Assert.True(mined, whyNot);
+                await Apply(Tip + 1, request);
+                BlockchainData.GetBlocks().InsertSafe(AppliedBlocks.Last());
                 var signed = BtcTx.Parse(Assert.Single(Row(request, vault.Uid).Pins).TxHex, Network.Main);
                 await Restore(slot);
                 Assert.Contains(VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.Held(), h => h.TxHash == request.Hash);
@@ -440,11 +451,15 @@ namespace VerifiedXCore.Tests
 
                 // It spends all its VFX, so the request cannot pay its fee and is not mined again, and it holds what the
                 // request asks for on the vault again: now the payment is booked.
-                await Mine(SpendAllVfx(_holder));
+                if (!aged) await Mine(SpendAllVfx(_holder));
                 await Mine(Transfer(vault.Uid, 0.0004M));
-                var (requestOk, requestWhy) = await Verify(request, Tip + 1);
-                Assert.False(requestOk);
-                Assert.Contains("balance of this account is less", requestWhy);
+                if (!aged)
+                {
+                    var (requestOk, requestWhy) = await Verify(request, Tip + 1);
+                    Assert.False(requestOk);
+                    Assert.Contains("balance of this account is less", requestWhy);
+                }
+                else TransactionData.GetPool().InsertSafe(request);                          // waiting since it was younger
 
                 var put = await VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.ResubmitDueAsync();
                 var booking = Assert.Single(sent);
@@ -452,11 +467,20 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(new[] { booking.Hash }, put);
                 var pooled = TransactionData.GetPool().FindOne(x => x.Hash == booking.Hash)!;
                 Assert.NotNull(pooled.TransactionRating);                                    // rated, so this node proposes it too
+                Assert.Null(TransactionData.GetPool().FindOne(x => x.Hash == request.Hash));
+                // While its booking waits, and once that is mined, the request is not taken beside it.
+                async Task NotBesideItsBooking()
+                {
+                    if (note != "") Assert.StartsWith(TransactionValidatorService.UnreadableDataPrefix, (await TransactionValidatorService.VerifyTX(request)).Item2);
+                }
+                await NotBesideItsBooking();
                 Assert.Contains(VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.Held(), h => h.TxHash == request.Hash); // held until it stands
 
                 await Mine(pooled);
                 Assert.Equal(VaultWithdrawalState.Settled, Row(request, vault.Uid).State);
                 Assert.Equal(txid, Row(request, vault.Uid).SettledTxid);
+                TransactionData.GetPool().DeleteManySafe(x => x.Hash == booking.Hash);       // as applying its block does
+                await NotBesideItsBooking();
                 Assert.Empty(await VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.ResubmitDueAsync());
                 Assert.DoesNotContain(VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.Held(), h => h.TxHash == request.Hash);
             }
@@ -467,6 +491,8 @@ namespace VerifiedXCore.Tests
                 Globals.ValidatorAddress = priorValidator;
                 Globals.OrphanedPaymentBookingHeight = prior;
                 Globals.CanonicalReadsHeight = priorReads;
+                Globals.DataDatesAsTextHeight = priorDates;
+                Globals.VreeActivationHeight = priorVree;
                 VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.AtNetworkHeight = priorAtHeight;
                 VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.Broadcast = priorBroadcast;
                 VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.SignedFor = priorSignedFor;
