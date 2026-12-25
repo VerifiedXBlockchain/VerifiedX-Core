@@ -98,10 +98,23 @@ namespace VerifiedXCore.Data
         /// <summary>The activation heights, sorted: read from Globals when a proposal starts (<see cref="KeepOnly"/>) and on first use.</summary>
         private static long[]? _ruleHeights;
 
+        /// <summary>Fields named *Height that follow the node as it runs and start no rule, with why: never rule heights.</summary>
+        internal static readonly IReadOnlyDictionary<string, string> FollowsTheNode = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [nameof(Globals.ValidatorLastBlockHeight)] = "the tip this validator last saw (ValidatorService): it follows the chain",
+            [nameof(Globals.ValidatorListSyncedHeight)] = "the height the validator list was last synced to (NetworkValidator): it follows the chain",
+        };
+
+        /// <summary>Rule heights the node sets after its start-up, with why: kept among the rule heights.</summary>
+        internal static readonly IReadOnlyDictionary<string, string> RulesSetAtRunTime = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [nameof(Globals.CertEnforceHeight)] = "the height caster certificates are enforced from, armed from the caster genesis (CasterMembershipStore)",
+        };
+
         /// <summary>Reads the activation heights again (each proposal; tests and a custom network set them at run time).</summary>
         internal static void ReadRuleHeights() => _ruleHeights = typeof(Globals)
             .GetFields(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)
-            .Where(f => f.FieldType == typeof(long) && f.Name.EndsWith("Height", StringComparison.Ordinal) && !f.IsLiteral)
+            .Where(f => f.FieldType == typeof(long) && f.Name.EndsWith("Height", StringComparison.Ordinal) && !f.IsLiteral && !FollowsTheNode.ContainsKey(f.Name))
             .Select(f => (long)f.GetValue(null)!)
             .Where(h => h > 0 && h < long.MaxValue)
             .Distinct().OrderBy(h => h).ToArray();
