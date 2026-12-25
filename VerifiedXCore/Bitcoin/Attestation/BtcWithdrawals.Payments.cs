@@ -195,7 +195,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// The transaction that settled a row is always among its pins (a pin is never removed), so the rows read are those
         /// the pin index finds for it, not every settled row the vault has ever had, once for each coin.
         private static bool PaidAlready(string vault, string txid, LiteDatabase? db) =>
-            BtcAttestStore.WithdrawalsPinnedBy(vault, txid, db).Any(r => r.State == VaultWithdrawalState.Settled && r.SettledTxid == txid);
+            RowsPinnedBy(vault, txid, db).Any(r => r.State == VaultWithdrawalState.Settled && r.SettledTxid == txid);
 
         /// <summary>The spends of one transaction in a report's effects: the vault coins it spent, and what they held.</summary>
         private static (List<string> Inputs, long Sats) SpendsOf(string txid, string vault, IReadOnlyList<BtcCoinEffect> effects)

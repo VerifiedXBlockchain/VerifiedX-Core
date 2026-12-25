@@ -55,9 +55,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             foreach (var reference in RefsOn(coin))
             {
                 if (except != null && reference == except) continue;
-                var row = BtcAttestStore.Withdrawal(reference, db);
-                if (row != null && row.State == VaultWithdrawalState.Pinned && row.Pins.Any(p => !p.Dead && p.Inputs.Contains(coin.Outpoint)))
-                    holders.Add(row);
+                if (HolderAt(reference, coin.Outpoint, db) is { } row) holders.Add(row);
             }
             return holders;
         }
@@ -65,7 +63,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Writes onto a coin who holds it now (first holder, then the rest); false when nobody does.</summary>
         internal static bool SetHolders(VaultCoinRow coin, LiteDatabase? db)
         {
-            var holders = HoldersOf(coin, db).Select(h => h.Ref).ToList();
+            var holders = RefsOn(coin).Select(r => HolderRefAt(r, coin.Outpoint, db)).Where(r => r != null).Select(r => r!).ToList(); // HoldersOf
             coin.PinnedToRef = holders.Count > 0 ? holders[0] : null;
             coin.AlsoPinnedTo = holders.Count > 1 ? holders.Skip(1).ToList() : null;
             return holders.Count > 0;

@@ -60,7 +60,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     case TransactionType.VBTC_V2_WITHDRAWAL_REQUEST:
                     {
-                        var outflows = VBTCService.GetVbtcV2WithdrawalOutflows(tx).Where(o => BtcAttestBalance.IsAttestedVault(Stored(o.ScUid))).ToList();
+                        var outflows = VBTCService.GetVbtcV2WithdrawalOutflows(tx, atHeight).Where(o => BtcAttestBalance.IsAttestedVault(Stored(o.ScUid))).ToList();
                         var watched = outflows.Select(o => o.ScUid).ToList();
                         if (watched.Count == 0) return null;
                         // A request is mined once. Mined again (a producer putting it in a block after the recent-blocks
@@ -371,6 +371,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (effects == null || effects.Count == 0) return;
             try
             {
+                using var rowReads = RowReadsOnce(db); // a row once until it is saved, not again for each of its coins
                 var vaults = new SortedSet<string>(effects.Select(e => e.SmartContractUID), StringComparer.Ordinal);
                 var unmatched = new Dictionary<string, long>(StringComparer.Ordinal); // AttributeSpend: transactions an earlier coin matched to nothing
                 var (outerOpenRows, outerByVault, outerMatches, outerSpends) = (_reportOpenRows, _reportOpenRowsByVault, _reportMatches, _reportSpends);
@@ -494,10 +495,28 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // Only a row with a pin of this transaction can match: those are read through the pin index (not every row of
             // the vault, in every state, once for each coin a transaction spends), and walked as before, state by state in
             // the enum's order, each state's rows as they stand when it is reached, by reference.
-            var pinnedBy = BtcAttestStore.WithdrawalsPinnedBy(coin.SmartContractUID, spend.Txid, db).Select(r => r.Ref).ToList();
+            // While none of them was saved, one with nothing to write for this coin is not read again for it: the row the
+            // transaction settled is asked for each of the transaction's coins.
+            var pinnedBy = RowsPinnedBy(coin.SmartContractUID, spend.Txid, db);
+            bool AsRead() => StillStand(pinnedBy, coin.SmartContractUID, spend.Txid, db);
+            List<VaultWithdrawalRow> ToLookAt(VaultWithdrawalState state)
+            {
+                var rows = new List<VaultWithdrawalRow>();
+                foreach (var read in pinnedBy)
+                {
+                    if (AsRead())
+                    {
+                        if (read.State != state || !read.Pays.Any(coins => coins.Contains(spend.Outpoint))) continue;
+                        ofARow = true;
+                        if (read.SettledTxid == spend.Txid || read.NothingToWrite) continue;
+                    }
+                    if (BtcAttestStore.Withdrawal(read.Ref, db) is { } now && now.State == state) rows.Add(now);
+                }
+                return rows;
+            }
+            void NothingToWrite(VaultWithdrawalRow row) { if (AsRead()) pinnedBy.First(r => r.Ref == row.Ref).NothingToWrite = true; }
             foreach (var state in Enum.GetValues<VaultWithdrawalState>())
-                foreach (var row in pinnedBy.Select(r => BtcAttestStore.Withdrawal(r, db)).Where(r => r != null && r.State == state).Select(r => r!)
-                             .OrderBy(r => r.Ref, StringComparer.Ordinal).ToList())
+                foreach (var row in ToLookAt(state))
                 {
                     var pin = row.Pins.FirstOrDefault(p => !p.IsRelease && p.Txid == spend.Txid && p.Inputs.Contains(spend.Outpoint));
                     if (pin == null) continue;
@@ -518,9 +537,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     // two can hold the same coins and have the same transaction) paid that one what it was owed, and one that paid
                     // an address of the vault itself (a re-key gave it the destination) left the Bitcoin in the vault.
                     if (vfxHeight >= Globals.SharedCoinReplacementHeight
-                        && (PaidAlready(coin.SmartContractUID, spend.Txid, db) || PaysOwnVault(row, row.DestinationScriptHex, vfxHeight, db))) continue;
+                        && (PaidAlready(coin.SmartContractUID, spend.Txid, db) || PaysOwnVault(row, row.DestinationScriptHex, vfxHeight, db)))
+                    {
+                        NothingToWrite(row);
+                        continue;
+                    }
                     row.UnowedPaymentTxids ??= new List<string>();
-                    if (row.UnowedPaymentTxids.Contains(spend.Txid, StringComparer.Ordinal)) continue;
+                    if (row.UnowedPaymentTxids.Contains(spend.Txid, StringComparer.Ordinal))
+                    {
+                        NothingToWrite(row);
+                        continue;
+                    }
                     row.UnowedPaymentTxids.Add(spend.Txid);
                     BtcAttestStore.SaveWithdrawal(row, db);
                     ErrorLogUtility.LogError($"UNOWED PAYMENT: vault {row.SmartContractUID} paid withdrawal {row.Ref}{(row.IsBridgeExit ? $" (bridge exit {row.ExitBurnHash})" : "")} again: Bitcoin transaction {spend.Txid} confirmed after it was {row.State}{(row.SettledTxid != null ? $" by {row.SettledTxid}" : "")}. {pin.DestinationSats} sats left the vault for nothing owed.",
@@ -991,9 +1018,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         private static void CloseWhatRestedOnItsOtherTransactions(VaultWithdrawalRow row, string? confirmedTxid, long vfxHeight, LiteDatabase? db)
         {
+            // Looked for at once: nearly always none of them is there. What is closed below makes no coin orphaned, nor any other.
+            var orphaned = BtcAttestStore.CoinsAt(row.Pins.Where(p => p.Txid != confirmedTxid)
+                    .SelectMany(p => new[] { BtcAttestStore.OutpointKey(p.Txid, 0), BtcAttestStore.OutpointKey(p.Txid, 1) }), db)
+                .Where(c => c.Value.Status == VaultCoinStatus.Orphaned).Select(c => c.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (orphaned.Count == 0) return;
             foreach (var lost in row.Pins.Where(p => p.Txid != confirmedTxid))
                 for (var vout = 0; vout <= 1; vout++) // a payment's change is output 1; a release's only output is 0
                 {
+                    if (!orphaned.Contains(BtcAttestStore.OutpointKey(lost.Txid, vout))) continue;
                     var coin = BtcAttestStore.Coin(BtcAttestStore.OutpointKey(lost.Txid, vout), db);
                     if (coin == null || coin.Status != VaultCoinStatus.Orphaned) continue;
                     foreach (var holder in HoldersOf(coin, db))
@@ -1051,17 +1084,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         private static void ReleasePinnedCoins(VaultWithdrawalRow row, LiteDatabase? db)
         {
-            foreach (var outpoint in row.Pins.SelectMany(p => p.Inputs).Distinct(StringComparer.Ordinal))
+            // The coins are read at once and written at once, and each other withdrawal that holds some of them is read once, not
+            // once for each coin.
+            using var rowReads = RowReadsOnce(db);
+            var outpoints = row.Pins.SelectMany(p => p.Inputs).Distinct(StringComparer.OrdinalIgnoreCase).ToList(); // as the store tells them apart
+            var coins = BtcAttestStore.CoinsAt(outpoints, db);
+            var freed = new List<(VaultCoinRow, VaultCoinRow)>();
+            foreach (var outpoint in outpoints)
             {
-                var coin = BtcAttestStore.Coin(outpoint, db);
+                var coin = coins.GetValueOrDefault(outpoint);
                 if (coin == null || coin.Status != VaultCoinStatus.Pinned || !RefsOn(coin).Contains(row.Ref, StringComparer.Ordinal)) continue;
                 // The row is closed already, so it is no longer among the coin's holders. A coin another withdrawal
                 // holds too (a takeover) stays pinned, for that one.
                 var next = Copy(coin);
                 if (!SetHolders(next, db))
                     next.Status = VaultCoinStatus.Unspent;
-                BtcAttestStore.SaveCoin(next, coin, db);
+                freed.Add((next, coin));
             }
+            BtcAttestStore.SaveCoinHolders(freed, db);
         }
 
         private static VaultCoinRow Copy(VaultCoinRow c) => new()

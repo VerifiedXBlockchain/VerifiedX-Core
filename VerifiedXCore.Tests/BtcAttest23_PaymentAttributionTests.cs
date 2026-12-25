@@ -141,9 +141,16 @@ namespace VerifiedXCore.Tests
             SignedBy(Minter, _holder.Address, TransactionType.VBTC_V2_TRANSFER,
                 new { Function = "TransferVBTCV2()", ContractUID = vault, FromAddress = Minter.Address, ToAddress = _holder.Address, Amount = amount });
 
-        private VfxTx RequestTx(string vault, decimal amount) =>
-            SignedBy(_holder, _holder.Address, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST,
-                new { Function = "VBTCWithdrawalRequest()", ContractUID = vault, BTCAddress = BtcDest, Amount = amount, FeeRate = 10, UniqueId = Guid.NewGuid().ToString("N") });
+        private VfxTx RequestTx(string vault, decimal amount, string note = "", long ageSeconds = 0)
+        {
+            var tx = SignedBy(_holder, _holder.Address, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST,
+                new { Function = "VBTCWithdrawalRequest()", ContractUID = vault, BTCAddress = BtcDest, Amount = amount, FeeRate = 10, UniqueId = Guid.NewGuid().ToString("N"), Note = note });
+            if (ageSeconds == 0) return tx;
+            tx.Timestamp -= ageSeconds;
+            tx.Build();
+            tx.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, _holder.Key, _holder.Pub);
+            return tx;
+        }
 
         private static VaultWithdrawalRow Row(VfxTx request, string vault) => BtcAttestStore.Withdrawal(BtcWithdrawals.RefOf(request.Hash, vault))!;
         private static VaultCoinRow Coin(string outpoint) => BtcAttestStore.Coin(outpoint)!;
