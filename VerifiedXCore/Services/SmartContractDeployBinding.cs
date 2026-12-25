@@ -93,16 +93,17 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// Reads the FIRST <c>let SmartContractUID</c> / <c>let MinterAddress</c> declarations from a body's
         /// source text (base64 → GZip → UTF-16, the mint encoding). Used only when the decompiler cannot
-        /// evaluate the body. Nulls when the body cannot be decoded or a declaration is absent. Never throws.
+        /// evaluate the body. Nulls when the body cannot be decoded or a declaration is absent. Throws only where a fault of
+        /// this node leaves no answer (<see cref="LedgerIntegrityRules.ReadText"/>).
         /// </summary>
         public static (string? Uid, string? Minter) ReadDeclaredIdentity(string? body)
         {
             try
             {
-                var bytes = Convert.FromBase64String(body ?? "");
-                return DeclaredIn(System.Text.Encoding.Unicode.GetString(Utilities.SmartContractUtility.Decompress(bytes)));
+                return LedgerIntegrityRules.ReadText(body ?? "", packed: true, () =>
+                    DeclaredIn(System.Text.Encoding.Unicode.GetString(Utilities.SmartContractUtility.Decompress(Convert.FromBase64String(body ?? "")))));
             }
-            catch { return (null, null); }
+            catch (Exception ex) when (ex is not Data.NodeStateFaultException) { return (null, null); }
         }
 
         /// <summary>

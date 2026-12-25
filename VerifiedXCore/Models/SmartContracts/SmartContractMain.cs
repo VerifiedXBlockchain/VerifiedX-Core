@@ -1096,7 +1096,7 @@ namespace VerifiedXCore.Models.SmartContracts
             try
             {
                 var read = ReadInMemory(scText, budget);
-                readUnits = VerifiedXCore.Trillium.ContractReadUnits.Of(budget, VerifiedXCore.Services.LedgerIntegrityRules.BodyTextUnits(scText));
+                readUnits = VerifiedXCore.Trillium.ContractReadUnits.Of(budget, budget.BodyText); // what the read itself counted: the text is not read again for it
                 VerifiedXCore.Trillium.CraftReads.Keep(craftKey, new(read, null, readUnits, VerifiedXCore.Services.ContractClock.HeightHandedSince(heightMark) != null));
                 return read;
             }
@@ -1189,9 +1189,8 @@ namespace VerifiedXCore.Models.SmartContracts
         {
             using var place = VerifiedXCore.Trillium.ContractRequestReads.Place(); // for a request: a few are read at a time
             DecompileForTests?.Invoke(scText);
-            var byteArrayFromBase64 = scText.FromBase64ToByteArray();
-            var decompressedByteArray = SmartContractUtility.Decompress(byteArrayFromBase64);
-            var textFromByte = Encoding.Unicode.GetString(decompressedByteArray);
+            // (A fault of this node while it unpacks or parses the code is no answer about it: LedgerIntegrityRules.ReadText.)
+            var textFromByte = VerifiedXCore.Services.LedgerIntegrityRules.ReadText(scText, packed: true, () => Encoding.Unicode.GetString(SmartContractUtility.Decompress(scText.FromBase64ToByteArray())));
             // The runner treats a one-line text that starts with '#' as a console command, and one of those reads and
             // runs a file from this node's own disk (#load). A contract body is code, never a command.
             if (textFromByte.TrimStart().StartsWith("#", StringComparison.Ordinal))
@@ -1203,16 +1202,20 @@ namespace VerifiedXCore.Models.SmartContracts
             if (budget != null)
             {
                 budget.BodyText = VerifiedXCore.Trillium.ContractReadWork.TextUnits(textFromByte);
-                var tree = VerifiedXCore.Services.LedgerIntegrityRules.ParseContractBody(textFromByte);
-                budget.BodyText = VerifiedXCore.Services.LedgerIntegrityRules.ParsedBodyUnits(textFromByte, tree); // what a block counts for it
-                budget.CallWorkPerRun = VerifiedXCore.Services.LedgerIntegrityRules.ContractCallWork(tree.Root, out var builtins).Work;
-                budget.Builtins = builtins;
-                if (!VerifiedXCore.Services.ContractClock.IsSet && VerifiedXCore.Trillium.ContractReadScope.Height is long height)
-                    budget.BodyCompileWork = VerifiedXCore.Services.LedgerIntegrityRules.ClockCompileWork(textFromByte, tree.Root, height);
+                VerifiedXCore.Services.LedgerIntegrityRules.ReadText(textFromByte, packed: false, () =>
+                {
+                    var tree = VerifiedXCore.Services.LedgerIntegrityRules.ParseContractBody(textFromByte);
+                    budget.BodyText = VerifiedXCore.Services.LedgerIntegrityRules.ParsedBodyUnits(textFromByte, tree); // what a block counts for it
+                    budget.CallWorkPerRun = VerifiedXCore.Services.LedgerIntegrityRules.ContractCallWork(tree.Root, out var builtins).Work;
+                    budget.Builtins = builtins;
+                    if (!VerifiedXCore.Services.ContractClock.IsSet && VerifiedXCore.Trillium.ContractReadScope.Height is long height)
+                        budget.BodyCompileWork = VerifiedXCore.Services.LedgerIntegrityRules.ClockCompileWork(textFromByte, tree.Root, height);
+                    return true;
+                });
             }
 
-            var repl = new TrilliumRepl(); // new, so there is nothing to #reset, which looks for a folder on disk each time
-            repl.Run(VerifiedXCore.Services.ContractClock.Prepare(textFromByte)); // in a block: the block's time, not this node's clock
+            var repl = new TrilliumRepl { ContractCode = textFromByte }; // new, so there is nothing to #reset, which looks for a folder on disk each time
+            repl.Run(VerifiedXCore.Services.LedgerIntegrityRules.ReadText(textFromByte, packed: false, () => VerifiedXCore.Services.ContractClock.Prepare(textFromByte))); // in a block: the block's time, not this node's clock
 
             var scUID = repl.Run(@"GetNFTId()").Value.ToString();
             var features = repl.Run(@"GetNFTFeatures()").Value.ToString();

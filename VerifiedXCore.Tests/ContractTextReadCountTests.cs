@@ -25,7 +25,7 @@ namespace VerifiedXCore.Tests
     /// code that parses did. Driven through VerifyTX at a height, BlockValidatorService.ValidateBlock and the producer's
     /// choice (LedgerIntegrityRules.WithinContractReadBudget), with the block's real cap.
     /// </summary>
-    public class ContractTextReadCountTests : MembershipChainTestBase
+    public partial class ContractTextReadCountTests : MembershipChainTestBase
     {
         private readonly (long, long, long, long) _bodyRules = (Globals.ContractBodyLimitsHeight, Globals.ContractBodyKeySpellingHeight, Globals.TokenIconFormatHeight, Globals.V2TransferMultiHeight);
         private readonly (long, long, long, long, long, long, long, long, long, long, long, long) _prior =

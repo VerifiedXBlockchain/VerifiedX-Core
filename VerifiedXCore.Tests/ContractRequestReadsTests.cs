@@ -646,7 +646,7 @@ namespace VerifiedXCore.Tests
                 "EvolvingFeature.cs", "EvolvingFeature.cs", "EvolvingFeature.cs",    // GetNewEvolveState, GetNewDevolveState, GetNewSpecificState
                 "EvolvingFeature.cs", "EvolvingFeature.cs", "EvolvingFeature.cs",    // EvolveNFTAsync, DevolveNFTAsync, EvolveToSpecificStateNFTAsync: a block's apply
                 "SmartContractMain.cs", "SmartContractMain.cs",                      // CreateSmartContractAsync, ReadInMemory
-            }, FilesWith(@"new TrilliumRepl\(\)"));
+            }, FilesWith(@"new TrilliumRepl\b"));
             Assert.Equal(new[]
             {
                 "EvolvingFeature.cs", "EvolvingFeature.cs", "EvolvingFeature.cs",
