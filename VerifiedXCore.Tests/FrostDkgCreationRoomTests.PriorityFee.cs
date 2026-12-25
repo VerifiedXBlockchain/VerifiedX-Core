@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
+using System.Threading;
 using System.Threading.Tasks;
 using VerifiedXCore.Bitcoin.FROST;
 using VerifiedXCore.Bitcoin.FROST.Models;
@@ -205,9 +206,17 @@ namespace VerifiedXCore.Tests
             private readonly string _payer;
             private readonly (Block Tip, long Rule, int Poll) _prior = (Globals.LastBlock, Globals.FeeBelowOneVfxHeight, DkgPriorityFee.PollMilliseconds);
             private readonly long _begin = Globals.LastBlock.Height;
+            private int _branch;
+            private readonly SemaphoreSlim _one = new(1, 1);                                    // blocks come and go one at a time, whoever asks
             public readonly List<Transaction> Mined = new();
             /// <summary>What happens once a block's transaction is applied.</summary>
             public Action<Transaction>? Then;
+            /// <summary>Called after each block, once <see cref="Until{T}"/> mined it.</summary>
+            public Action? OnTip;
+            /// <summary>Blocks come while nothing waits to be mined, too.</summary>
+            public bool Steadily;
+            /// <summary>The blocks a waiting transaction is left out of, before one takes it.</summary>
+            public int LeftOutOf;
 
             public Miner(string payer)
             {
@@ -222,7 +231,14 @@ namespace VerifiedXCore.Tests
 
             public async Task Mine(bool leaveThePool = true, params Transaction[] transactions)
             {
-                var next = new Block { Height = Globals.LastBlock.Height + 1, Hash = $"b-{Globals.LastBlock.Height + 1}-{_payer}", PrevHash = Globals.LastBlock.Hash, Transactions = transactions.ToList() };
+                await _one.WaitAsync();
+                try { await MineOne(leaveThePool, transactions); }
+                finally { _one.Release(); }
+            }
+
+            private async Task MineOne(bool leaveThePool, Transaction[] transactions)
+            {
+                var next = new Block { Height = Globals.LastBlock.Height + 1, Hash = $"b-{Globals.LastBlock.Height + 1}-{_branch}-{_payer}", PrevHash = Globals.LastBlock.Hash, Transactions = transactions.ToList() };
                 // What a validator of the block checks of a sender's plain transfers (BlockValidatorService.ValidateBlock): each, and what they take together.
                 var (debits, nonces) = (new SameBlockDebitGuard.State { BlockHeight = next.Height }, new Dictionary<string, long>());
                 foreach (var tx in transactions)
@@ -234,6 +250,7 @@ namespace VerifiedXCore.Tests
                 }
                 BlockchainData.GetBlocks().InsertSafe(next);
                 Mined.AddRange(transactions);
+                foreach (var tx in transactions) Globals.MemBlocks[tx.Hash] = next.Height;
                 Globals.LastBlock = next;
                 await Task.Delay(30);
                 foreach (var tx in transactions)
@@ -247,6 +264,39 @@ namespace VerifiedXCore.Tests
                 }
             }
 
+            /// <summary>
+            /// The node moves to a branch without the last blocks, <paramref name="count"/> of them: as a rollback leaves it, what they did to the
+            /// payer's account is undone, and their transactions are in no block and not in this node's pool. They are given back.
+            /// </summary>
+            public List<Transaction> Drop(int count)
+            {
+                _one.Wait();
+                try { return DropLast(count); }
+                finally { _one.Release(); }
+            }
+
+            private List<Transaction> DropLast(int count)
+            {
+                var dropped = new List<Transaction>();
+                _branch++;
+                for (; count > 0; count--)
+                {
+                    var last = BlockchainData.GetBlockByHeight(Globals.LastBlock.Height)!;
+                    BlockchainData.GetBlocks().DeleteManySafe(b => b.Height == last.Height);
+                    foreach (var tx in last.Transactions)
+                    {
+                        var account = StateData.GetSpecificAccountStateTrei(_payer)!;
+                        (account.Nonce, account.Balance) = (account.Nonce - 1, account.Balance + tx.Fee);
+                        StateData.GetAccountStateTrei().UpdateSafe(account);
+                        Mined.RemoveAll(m => m.Hash == tx.Hash);
+                        dropped.Add(tx);
+                    }
+                    Globals.LastBlock = BlockchainData.GetBlockByHeight(last.Height - 1) ?? new Block { Height = last.Height - 1, Hash = last.PrevHash };
+                }
+                VerifiedXCore.Utilities.BlockRollbackUtility.PruneMemBlocksAbove(Globals.LastBlock.Height);
+                return dropped;
+            }
+
             /// <summary>Mines what the producer takes of the payer's until <paramref name="work"/> is done.</summary>
             public async Task<T> Until<T>(Task<T> work)
             {
@@ -254,8 +304,14 @@ namespace VerifiedXCore.Tests
                 {
                     Assert.True(DateTime.UtcNow < end, "not done within a minute");
                     var taken = Waiting().Count == 0 ? new List<Transaction>() : (await TransactionData.ProcessTxPool()).Where(t => t.FromAddress == _payer && Mined.All(m => m.Hash != t.Hash)).ToList();
-                    if (taken.Count > 0) await Mine(true, taken.ToArray());
-                    else await Task.Delay(5);
+                    if (taken.Count > 0 && LeftOutOf == 0) await Mine(true, taken.ToArray());
+                    else if (taken.Count > 0 || Steadily)
+                    {
+                        if (taken.Count > 0) LeftOutOf--;
+                        await Mine();
+                    }
+                    else { await Task.Delay(5); continue; }
+                    OnTip?.Invoke();
                 }
                 return await work;
             }
@@ -264,6 +320,7 @@ namespace VerifiedXCore.Tests
             {
                 (Globals.LastBlock, Globals.FeeBelowOneVfxHeight, DkgPriorityFee.PollMilliseconds) = _prior;
                 BlockchainData.GetBlocks().DeleteManySafe(b => b.Height > _begin && b.Hash.EndsWith("-" + _payer));
+                foreach (var tx in Mined) Globals.MemBlocks.TryRemove(tx.Hash, out _);
                 TransactionData.GetPool().DeleteManySafe(t => t.FromAddress == _payer);
                 FrostSessionStorage.ForgetTicketFees();
             }
@@ -619,6 +676,7 @@ namespace VerifiedXCore.Tests
             using var chain = new Miner(key.Address);
             var (prior, waited, attempts) = (FrostMPCService.WaitBetweenAttempts, 0.0, 0);
             FrostMPCService.WaitBetweenAttempts = async time => { waited += time.TotalSeconds; if ((int)waited % 12 == 0) await chain.Mine(); };
+            FrostMPCService.BlocksPassForTests = async blocks => { for (; blocks > 0; blocks--) await chain.Mine(); };    // the other wait: not counted here
             FrostMPCService.AttemptRunnerForTests = async (uid, _, participants, _, _) =>
             {
                 var attempt = new FrostMPCService.DkgAttempt { Error = "failed" };
@@ -641,7 +699,7 @@ namespace VerifiedXCore.Tests
                 Assert.True(run.Result != null, $"{run.Error} after {run.Attempts} attempts and {waited:0} s");
                 Assert.InRange(chain.Paid, 0.9M, 1.001M);
             }
-            finally { (FrostMPCService.AttemptRunnerForTests, FrostMPCService.WaitBetweenAttempts) = (null, prior); }
+            finally { (FrostMPCService.AttemptRunnerForTests, FrostMPCService.WaitBetweenAttempts, FrostMPCService.BlocksPassForTests) = (null, prior, null); }
         }
 
         /// <summary>The coordinator waits for the fee it sent to be in a block, not for the owner's fees as a whole: fees paid before counted already.</summary>

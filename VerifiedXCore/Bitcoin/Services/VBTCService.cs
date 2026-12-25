@@ -904,9 +904,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// balance is the ledger alone (a lower bound).
         /// </summary>
         /// <param name="share">For a pass over vaults: its share, in which the waits for a Bitcoin server do not count.</param>
-        /// <param name="bridgeExitTxIds">For a pass over vaults: <see cref="CompletedWithdrawalConfirmation.BridgeExitTxIds"/>, read once for all of them.</param>
         public static async Task<(bool success, decimal availableBalance, string? error)> TryGetAvailableTransparentVbtcBalance(string scUid, string fromAddress, long? blockHeight = null,
-            VBTCChainView.PassShare? share = null, Lazy<HashSet<string>>? bridgeExitTxIds = null)
+            VBTCChainView.PassShare? share = null)
         {
             try
             {
@@ -974,7 +973,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     btcDepositBalance = answer.ConfirmedBtc;
                     // Fund-loss audit item 8: a Completed withdrawal whose Bitcoin transaction has not confirmed is
                     // still in that confirmed balance, so its add-back (inside ledgerBalance) is taken out again.
-                    var unconfirmed = await CompletedWithdrawalConfirmation.NotYetCountedAmountAsync(scUid, blockHeight ?? NextBlockHeight, depositAddress, share, bridgeExitTxIds);
+                    var unconfirmed = await CompletedWithdrawalConfirmation.NotYetCountedAmountAsync(scUid, blockHeight ?? NextBlockHeight, depositAddress, share);
                     if (unconfirmed == null)
                         return (false, ledgerBalance, VbtcOwnerDeposit.UnverifiableReason);
                     btcDepositBalance -= unconfirmed.Value;
@@ -1621,7 +1620,6 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             var vaults = VBTCChainView.VaultsFor(address, out var allRead);
             var (share, codeReads) = (VBTCChainView.PassShare.OfItsVaults(), new VBTCChainView.PassShare());
-            var exits = new Lazy<HashSet<string>>(CompletedWithdrawalConfirmation.BridgeExitTxIds, LazyThreadSafetyMode.PublicationOnly); // (a failed read is tried again)
             var over = 0;
             foreach (var scUid in vaults)
             {
@@ -1635,7 +1633,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (!codeReads.Another()) { allRead = false; continue; }
                     frozen = Attestation.BtcLegacyFreeze.IsFrozen(scUid, NextBlockHeight);
                 }
-                if (!frozen) await take(scUid, () => TryGetAvailableTransparentVbtcBalance(scUid, address, null, share, exits));
+                if (!frozen) await take(scUid, () => TryGetAvailableTransparentVbtcBalance(scUid, address, null, share));
             }
             return (allRead, NotAllRead(allRead));
         }
@@ -2078,17 +2076,22 @@ namespace VerifiedXCore.Bitcoin.Services
         /// yields the single-shape (ContractUID, Amount) pair. A hybrid Data (multi Function PLUS
         /// top-level ContractUID) deliberately parses as single — that matches how pre-gate nodes
         /// validate/apply it, and post-gate the validator rejects the hybrid shape outright.
-        /// Empty list on parse failure. Mirrors <see cref="GetVbtcV2TransferOutflows"/>.
+        /// Empty list on parse failure. Mirrors <see cref="GetVbtcV2TransferOutflows"/>. From
+        /// <see cref="Globals.SameBlockReadsHeight"/> (judged at <paramref name="height"/>, the tip + 1 when not given) read as
+        /// the request's own rules read it. With <paramref name="asWritten"/> every string is kept as written at any height: for
+        /// what a node decides for itself, never for a verdict on a block.
         /// </summary>
-        public static List<(string ScUid, decimal Amount)> GetVbtcV2WithdrawalOutflows(Transaction tx)
+        public static List<(string ScUid, decimal Amount)> GetVbtcV2WithdrawalOutflows(Transaction tx, long? height = null, bool asWritten = false)
         {
+            var judged = height ?? ((Globals.LastBlock?.Height ?? 0) + 1);
             var outflows = new List<(string, decimal)>();
             try
             {
                 if (tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_REQUEST || string.IsNullOrEmpty(tx.Data))
                     return outflows;
 
-                var jobj = JObject.Parse(tx.Data);
+                var jobj = asWritten ? ConsensusData.ParseObjectNoDates(tx.Data)
+                    : judged >= Globals.SameBlockReadsHeight ? ConsensusData.ParseObjectNoDates(tx.Data, judged) : JObject.Parse(tx.Data);
                 var function = jobj["Function"]?.ToObject<string>();
                 var scUID = jobj["ContractUID"]?.ToObject<string>();
 

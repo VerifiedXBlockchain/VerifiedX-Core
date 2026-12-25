@@ -634,13 +634,13 @@ namespace VerifiedXCore.Bitcoin.FROST
                             }
 
                             // FIND-0013 Fix: Input validation bounds
-                            if (string.IsNullOrEmpty(request.SessionId) || request.SessionId.Length > FrostSessionStorage.MAX_SESSION_ID_LENGTH)
+                            if (!FrostSessionStorage.IsDkgSessionId(request.SessionId))
                             {
                                 context.Response.StatusCode = StatusCodes.Status400BadRequest;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new
                                 {
                                     Success = false,
-                                    Message = $"Invalid SessionId (max {FrostSessionStorage.MAX_SESSION_ID_LENGTH} characters)"
+                                    Message = $"Invalid SessionId (max {FrostSessionStorage.MAX_SESSION_ID_LENGTH} characters, without spaces)"
                                 }));
                                 return;
                             }

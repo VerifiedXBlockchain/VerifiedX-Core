@@ -9,7 +9,7 @@ using Xunit;
 namespace VerifiedXCore.Tests
 {
     /// <summary>
-    /// Which exits count as able to give back (VBTCBridgeLockState.DrawnByReversibleExits): a part settled by a Bitcoin
+    /// Which exits count as able to give back (GiveBackLocks): a part settled by a Bitcoin
     /// spend within BtcAttestRules.RewindWindowBlocks of the attested tip still counts; one past it does not. So an exit
     /// drew on an open lock stops ruling it out once its payment is past the window (Bitcoin reported past it), and another
     /// exit's small give-backs go to that open lock again instead of reopening one of their own locks below the minimum. Neither way is

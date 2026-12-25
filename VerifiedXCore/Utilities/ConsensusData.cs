@@ -125,6 +125,62 @@ namespace VerifiedXCore.Utilities
         }
 
         /// <summary>
+        /// The text one field of Data holds, read as tokens: nothing is built of the rest. The same text as
+        /// <c>(string?)ParseObjectNoDates(data)[name]</c>, or with <paramref name="inner"/> that field of the object
+        /// <paramref name="name"/> holds; null too where that throws: Data that does not read as an object, or a field that holds an
+        /// object or a list. For what a node decides for itself over many transactions. Numbers are converted all the same, so Data
+        /// full of them takes nearly as long as built whole: a pass that comes back to the same transactions keeps the answers
+        /// (<see cref="WaitingDataReads"/>).
+        /// </summary>
+        public static string? TextOf(string? data, string name, string? inner = null)
+        {
+            if (string.IsNullOrEmpty(data)) return null;
+            try
+            {
+                using var reader = new JsonTextReader(new StringReader(data)) { DateParseHandling = DateParseHandling.None };
+                if (!NextValue(reader) || reader.TokenType != JsonToken.StartObject) return null;
+                string? text = null;
+                var (inside, ended) = (false, false); // inside: in the object the field name holds
+                while (Next(reader))
+                {
+                    if (reader.TokenType == JsonToken.EndObject)
+                    {
+                        if (reader.Depth == 0) ended = true;
+                        else if (reader.Depth == 1) inside = false;
+                    }
+                    else if (reader.TokenType == JsonToken.PropertyName && reader.Depth == (inside ? 2 : 1) && (string?)reader.Value == (inside ? inner : name))
+                    {
+                        text = null; // of a name given again the last counts
+                        if (!NextValue(reader)) return null;
+                        if (reader.TokenType is JsonToken.StartObject or JsonToken.StartArray or JsonToken.StartConstructor)
+                            inside |= inner != null && reader.TokenType == JsonToken.StartObject;
+                        else if (inside || inner == null)
+                            text = (string?)JToken.ReadFrom(reader);
+                    }
+                }
+                return ended ? text : null;
+            }
+            catch (Exception) { return null; }
+        }
+
+        /// <summary>Moves to the next token; false at the end of the text. A constructor without a name is refused, as when it is built.</summary>
+        private static bool Next(JsonTextReader reader)
+        {
+            if (!reader.Read()) return false;
+            if (reader.TokenType == JsonToken.StartConstructor && string.IsNullOrEmpty(reader.Value as string))
+                throw new JsonReaderException("A constructor has no name.");
+            return true;
+        }
+
+        /// <summary>Moves to the next token that is no comment; false at the end of the text.</summary>
+        private static bool NextValue(JsonTextReader reader)
+        {
+            while (Next(reader))
+                if (reader.TokenType != JsonToken.Comment) return true;
+            return false;
+        }
+
+        /// <summary>
         /// Data as an array, read exactly as <c>JsonConvert.DeserializeObject&lt;JArray&gt;</c> reads it, except that from
         /// <see cref="Globals.DataDatesAsTextHeight"/> a string stays the string it is (see <see cref="ParseObjectNoDates"/>).
         /// </summary>
@@ -219,6 +275,32 @@ namespace VerifiedXCore.Utilities
             if (!IsJsonShaped(tx.Data))
                 return null;
             return TryRead(tx.Data, out _, out var reason) ? null : $"A transaction's Data must be strict JSON. {reason}";
+        }
+
+        /// <summary>
+        /// Why a transaction's Data is refused for text shaped as a date that no date can hold, or null. Such Data is JSON to a
+        /// reader that keeps strings as written, and throws in one that turns date-shaped text into dates, so two rules could
+        /// answer differently for one transaction. Not asked of transactions that quote what others wrote or signed (evidence,
+        /// attestations, a Base burn's refund with the destination its burner named): their sender cannot choose other text.
+        /// </summary>
+        public static string? DateTextRefusal(Transaction tx) =>
+            tx == null || string.IsNullOrEmpty(tx.Data)
+            || tx.TransactionType is TransactionType.VALIDATOR_EVIDENCE or TransactionType.VBTC_V2_BRIDGE_BURN_REFUND
+            || Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType)
+            || Reads(tx.Data, DateParseHandling.DateTime) || !Reads(tx.Data, DateParseHandling.None)
+                ? null
+                : $"{Services.TransactionValidatorService.UnreadableDataPrefix}it carries text written as a date that no date can hold.";
+
+        /// <summary>Whether Data reads to its end as JSON with date-shaped text treated as <paramref name="dates"/> says.</summary>
+        private static bool Reads(string data, DateParseHandling dates)
+        {
+            try
+            {
+                using var reader = new JsonTextReader(new StringReader(data)) { DateParseHandling = dates, SupportMultipleContent = true, MaxDepth = null };
+                while (reader.Read()) { }
+                return reader.Depth == 0; // not cut off inside an object or an array
+            }
+            catch (Exception ex) when (ex is JsonException or FormatException or OverflowException or ArgumentException) { return false; }
         }
 
         // ── The syntax pass ─────────────────────────────────────────────────────────────────────────────────

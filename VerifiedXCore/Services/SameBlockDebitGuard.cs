@@ -53,14 +53,31 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static List<(DebitKey Key, decimal Amount)> GetDebits(Transaction tx, long? height = null)
         {
+            ReadDebits(tx, height, ReadsAsJudged(height ?? ((Globals.LastBlock?.Height ?? 0) + 1)), out var debits);
+            return debits;
+        }
+
+        /// <summary>
+        /// Whether a block at <paramref name="blockHeight"/> has Data read here as the transaction's own rules read it, and
+        /// refused when that fails (<see cref="Globals.SameBlockReadsHeight"/>); at admission and proposal (null) always.
+        /// </summary>
+        private static bool ReadsAsJudged(long? blockHeight) => blockHeight == null || blockHeight >= Globals.SameBlockReadsHeight;
+
+        /// <summary>
+        /// <see cref="GetDebits"/>, and whether the debits could be read. With <paramref name="asJudged"/> Data is read as the
+        /// transaction's own rules read it, and the answer is false when that fails or when a transaction whose kind always
+        /// moves vBTC names none; without it the answer is always true, with the debits read before a failure.
+        /// </summary>
+        private static bool ReadDebits(Transaction tx, long? height, bool asJudged, out List<(DebitKey Key, decimal Amount)> debits)
+        {
             // The height the transaction is judged at, never its own Height field: a sender sets that, and only block
             // validation overwrites it. A withdrawal request carrying "Height": 1 was counted as no debit at admission and
             // in the block builder, which then built blocks its own check refused; two such requests stopped every
             // producer (fifth review, round 17). In block validation the field is the block's height, which is passed.
             var judged = height ?? ((Globals.LastBlock?.Height ?? 0) + 1);
-            var debits = new List<(DebitKey, decimal)>();
+            debits = new List<(DebitKey, decimal)>();
             if (tx == null || string.IsNullOrEmpty(tx.FromAddress))
-                return debits;
+                return true;
 
             // Native VFX: every non-coinbase, non-ZK transaction's apply debits Amount + Fee from the sender's Balance,
             // while VerifyTX compares each transaction alone with the committed balance. Honest admission and proposal
@@ -90,11 +107,12 @@ namespace VerifiedXCore.Services
                     if (poolDebit > 0M)
                         debits.Add((new DebitKey(LedgerKind.ShieldedPool, zkPayload.Asset, Privacy.PrivacyConstants.ShieldedPoolAddress), poolDebit));
                 }
-                return debits;
+                return true;
             }
 
+            var beforeData = debits.Count;
             if (string.IsNullOrEmpty(tx.Data))
-                return debits;
+                return true;
 
             try
             {
@@ -105,7 +123,7 @@ namespace VerifiedXCore.Services
                         // so they are counted here too (the single-flight rule refuses a second one anyway).
                         foreach (var (uid, amt) in Bitcoin.Services.VBTCService.GetVbtcV2TransferOutflows(tx, judged))
                             debits.Add((new DebitKey(LedgerKind.VbtcV2, uid, tx.FromAddress), amt));
-                        return debits;
+                        return !asJudged || debits.Count > beforeData;
 
                     case TransactionType.VBTC_V2_WITHDRAWAL_REQUEST:
                     {
@@ -113,10 +131,10 @@ namespace VerifiedXCore.Services
                         // at COMPLETE, so counting them here would refuse historical blocks the apply accepts. Judged at
                         // the height the guard is given, never the transaction's own Height field (round 17).
                         if (!Bitcoin.Models.VBTCWithdrawalRequest.EscrowAppliesTo(judged))
-                            return debits;
-                        foreach (var (uid, amt) in Bitcoin.Services.VBTCService.GetVbtcV2WithdrawalOutflows(tx))
+                            return true;
+                        foreach (var (uid, amt) in Bitcoin.Services.VBTCService.GetVbtcV2WithdrawalOutflows(tx, judged, asWritten: asJudged && height == null))
                             debits.Add((new DebitKey(LedgerKind.VbtcV2, uid, tx.FromAddress), amt));
-                        return debits;
+                        return !asJudged || debits.Count > beforeData;
                     }
 
                     case TransactionType.VBTC_V2_PAYMENT_BOOKED:
@@ -126,28 +144,28 @@ namespace VerifiedXCore.Services
                             && Bitcoin.Attestation.BtcPaymentBooking.TryParse(tx.Data, out var booking, out _) && booking != null
                             && Bitcoin.Attestation.BtcPaymentBooking.DebitOf(booking) is { } booked)
                             debits.Add((new DebitKey(LedgerKind.VbtcV2, booking.ContractUID, booked.Requester), booked.Amount));
-                        return debits;
+                        return true;
                     }
 
                     case TransactionType.VBTC_V2_BRIDGE_LOCK:
                     {
-                        var jobj = JObject.Parse(tx.Data);
+                        var jobj = asJudged ? ConsensusData.ParseObjectNoDates(tx.Data, judged) : JObject.Parse(tx.Data);
                         var uid = jobj["ContractUID"]?.ToObject<string?>();
                         var amt = jobj["Amount"]?.ToObject<decimal?>();
                         if (!string.IsNullOrEmpty(uid) && amt is > 0)
                             debits.Add((new DebitKey(LedgerKind.VbtcV2, uid, tx.FromAddress), amt.Value));
-                        return debits;
+                        return !asJudged || debits.Count > beforeData;
                     }
 
                     case TransactionType.VBTC_V2_SHIELD:
                         if (PrivateTxPayloadCodec.TryDecode(tx.Data, out var payload, out _)
                             && !string.IsNullOrWhiteSpace(payload.VbtcContractUid) && payload.VbtcTransparentAmount is > 0)
                             debits.Add((new DebitKey(LedgerKind.VbtcV2, payload.VbtcContractUid, tx.FromAddress), payload.VbtcTransparentAmount.Value));
-                        return debits;
+                        return true;
                 }
 
                 if (!IsFunctionDispatchType(tx.TransactionType))
-                    return debits;
+                    return true;
 
                 // Same Function resolution as StateData: first element of a JArray, else a JObject.
                 string? function = null;
@@ -158,7 +176,7 @@ namespace VerifiedXCore.Services
                 {
                     // From StrictDataReaderHeight read once by the strict reader, as the validator and the apply read it.
                     if (!ConsensusData.TryRead(tx.Data, out var root, out _))
-                        return debits;
+                        return !asJudged || !ConsensusData.IsJsonShaped(tx.Data); // plain text calls nothing
                     arrayElement = root is JArray { Count: > 0 } calls ? calls[0] : null;
                     obj = root as JObject;
                     function = LedgerIntegrityRules.CallOf(root).Function;
@@ -174,7 +192,7 @@ namespace VerifiedXCore.Services
                 if (!strict && arrayElement == null)
                 {
                     try { obj = JObject.Parse(tx.Data); function = obj["Function"]?.ToObject<string?>(); }
-                    catch { return debits; }
+                    catch { return !asJudged || !ConsensusData.IsJsonShaped(tx.Data); }
                 }
 
                 switch (function)
@@ -224,7 +242,14 @@ namespace VerifiedXCore.Services
                     }
                 }
             }
-            catch { }
+            catch (Exception ex) when (!asJudged || StateData.IsTransactionDataFault(ex)) { return !asJudged; }
+            return true;
+        }
+
+        /// <summary>The debits judging reads for a block at <paramref name="blockHeight"/>, or at admission and proposal (null).</summary>
+        private static List<(DebitKey Key, decimal Amount)> JudgedDebits(Transaction tx, long? blockHeight)
+        {
+            ReadDebits(tx, blockHeight, ReadsAsJudged(blockHeight), out var debits);
             return debits;
         }
 
@@ -443,7 +468,7 @@ namespace VerifiedXCore.Services
                 var shares = judgedAt < Globals.VaultRemainderMinimumHeight || tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK
                     ? new List<(string, string, decimal)>()
                     : Bitcoin.Attestation.BtcVaultLedger.PoolUnlockShares(tx, judgedAt);
-                return new DataFacts(GetDebits(tx, height), IsReserveRecover(tx), SameBlockDebitGuard.IsReserveRegister(tx), shares, SameBlockDebitGuard.IsVbtcTransfer(tx), RecoveryTokens.Leaving(tx, judgedAt));
+                return new DataFacts(JudgedDebits(tx, height), IsReserveRecover(tx, height), SameBlockDebitGuard.IsReserveRegister(tx, height), shares, SameBlockDebitGuard.IsVbtcTransfer(tx), RecoveryTokens.Leaving(tx, judgedAt));
             }
         }
 
@@ -474,7 +499,9 @@ namespace VerifiedXCore.Services
             // fresh Pending row after the sweep and paid out again at unlock. Recover() must be the only transaction
             // from its reserve in the block.
             var sender = tx.FromAddress ?? "";
-            var isSweep = facts?.IsSweep ?? IsReserveRecover(tx);
+            if (facts == null && ReadsAsJudged(state.BlockHeight) && !ReadReserveFunction(tx, state.BlockHeight, out _))
+                return (false, $"{TransactionValidatorService.UnreadableDataPrefix}the reserve call it makes.");
+            var isSweep = facts?.IsSweep ?? IsReserveRecover(tx, state.BlockHeight);
             if (state.Swept.Contains(sender))
                 return (false, $"{ReasonPrefix}: {sender} is swept by Recover() in this block; no other transaction from it may share the block.");
             if (isSweep && state.Senders.Contains(sender))
@@ -496,7 +523,7 @@ namespace VerifiedXCore.Services
             // A reserve registers its recovery account once: the check reads committed state, so two Register() of one
             // reserve in a block both passed and the last applied replaced the first's recovery account. From the
             // path-audit rules a block carries one Register() per reserve (the producer keeps the first).
-            var isRegister = (facts?.IsReserveRegister ?? IsReserveRegister(tx)) && (state.BlockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)) >= Globals.PathAuditRulesHeight;
+            var isRegister = (facts?.IsReserveRegister ?? IsReserveRegister(tx, state.BlockHeight)) && (state.BlockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)) >= Globals.PathAuditRulesHeight;
             if (isRegister && state.Registered.Contains(sender))
                 return (false, $"{ReasonPrefix}: {sender} registers its recovery account more than once in this block.");
 
@@ -526,7 +553,9 @@ namespace VerifiedXCore.Services
                     return (false, $"{MinimumPositionPrefix}: a pool unlock of {share} on vault {key.ContractUid} leaves {key.Holder} {held} after the block's other transactions; a holder keeps nothing or at least {Bitcoin.Attestation.BtcVaultLedger.MinPositionBtc} vBTC.");
             }
 
-            var debits = facts?.Debits ?? GetDebits(tx, state.BlockHeight);
+            var debits = facts?.Debits;
+            if (debits == null && !ReadDebits(tx, state.BlockHeight, ReadsAsJudged(state.BlockHeight), out debits))
+                return (false, $"{TransactionValidatorService.UnreadableDataPrefix}what it moves.");
             if (debits.Count == 0)
             {
                 AddCredits(state, credits);
@@ -652,7 +681,7 @@ namespace VerifiedXCore.Services
             if (judgedAt < Globals.VaultMinimumPositionHeight || LedgerIntegrityRules.IsHonoredWhitelistEntry(tx, state.BlockHeight))
                 return null;
             var isTransfer = IsVbtcTransfer(tx);
-            var byKey = GetDebits(tx, state.BlockHeight).Where(d => d.Key.Kind == LedgerKind.VbtcV2)
+            var byKey = JudgedDebits(tx, state.BlockHeight).Where(d => d.Key.Kind == LedgerKind.VbtcV2)
                 .GroupBy(d => Canonical(d.Key, state.CanonicalUids));
             foreach (var debit in byKey)
             {
@@ -717,11 +746,26 @@ namespace VerifiedXCore.Services
             return paid;
         }
 
-        public static bool IsReserveRegister(Transaction tx)
+        public static bool IsReserveRegister(Transaction tx, long? blockHeight = null) =>
+            ReadReserveFunction(tx, blockHeight, out var function) && function == "Register()";
+
+        /// <summary>
+        /// The function a reserve transaction calls (null when it names none, and for every other type); false when its Data does
+        /// not read. In a block below <see cref="Globals.SameBlockReadsHeight"/> read with date-shaped text turned into dates,
+        /// otherwise (at admission and proposal, <paramref name="blockHeight"/> null, always) as its own rules read it.
+        /// </summary>
+        private static bool ReadReserveFunction(Transaction? tx, long? blockHeight, out string? function)
         {
+            function = null;
             if (tx?.TransactionType != TransactionType.RESERVE || string.IsNullOrEmpty(tx.Data))
-                return false;
-            try { return JObject.Parse(tx.Data)["Function"]?.ToObject<string?>() == "Register()"; }
+                return true;
+            try
+            {
+                var data = ReadsAsJudged(blockHeight)
+                    ? ConsensusData.ParseObjectNoDates(tx.Data, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)) : JObject.Parse(tx.Data);
+                function = data["Function"]?.ToObject<string?>();
+                return true;
+            }
             catch { return false; }
         }
 
@@ -747,13 +791,8 @@ namespace VerifiedXCore.Services
             catch (Exception) { return null; }
         }
 
-        public static bool IsReserveRecover(Transaction tx)
-        {
-            if (tx?.TransactionType != TransactionType.RESERVE || string.IsNullOrEmpty(tx.Data))
-                return false;
-            try { return JObject.Parse(tx.Data)["Function"]?.ToObject<string?>() == "Recover()"; }
-            catch { return false; }
-        }
+        public static bool IsReserveRecover(Transaction tx, long? blockHeight = null) =>
+            ReadReserveFunction(tx, blockHeight, out var function) && function == "Recover()";
 
         /// <summary>
         /// Block proposal: keeps transactions in order, dropping one that would overspend together with that sender's
@@ -772,7 +811,7 @@ namespace VerifiedXCore.Services
             // A reserve with a Recover() among them: the Recover() is taken and the reserve's other transactions wait (a
             // block carries a Recover() as its reserve's only transaction, and the ones taken before it, by nonce, kept it
             // out of every block). They are not valid after it and leave the pool then.
-            var recovering = new HashSet<string>(approved.Where(IsReserveRecover).Select(t => t.FromAddress ?? ""), StringComparer.Ordinal);
+            var recovering = new HashSet<string>(approved.Where(t => IsReserveRecover(t, state.BlockHeight)).Select(t => t.FromAddress ?? ""), StringComparer.Ordinal);
             var result = new List<Transaction>();
             foreach (var tx in approved)
             {
@@ -780,7 +819,7 @@ namespace VerifiedXCore.Services
                 var sender = Privacy.PrivateTransactionTypes.CutSender(tx);
                 if (sender != null && blockedSenders.Contains(sender))
                     continue;
-                if (sender != null && recovering.Contains(sender) && !IsReserveRecover(tx))
+                if (sender != null && recovering.Contains(sender) && !IsReserveRecover(tx, state.BlockHeight))
                 {
                     Utilities.LogUtility.Log($"[ProcessTxPool] Skipping {tx.Hash} for this block: {sender} has a Recover() in it.", "TransactionData.ProcessTxPool()");
                     continue;
@@ -843,7 +882,7 @@ namespace VerifiedXCore.Services
 
         private static (bool Ok, string Reason) AgainstPending(Transaction tx, IEnumerable<Transaction> pendingFromSameSender, Func<Transaction, Transaction?>? whole)
         {
-            var debits = GetDebits(tx); // admission: judged at the tip + 1
+            var debits = JudgedDebits(tx, blockHeight: null); // admission: judged at the tip + 1
             if (debits.Count == 0)
                 return (true, "");
             var state = State.ForPolicy();
@@ -863,10 +902,12 @@ namespace VerifiedXCore.Services
                 {
                     if (recovering && (!IsReserveRecover(listed) || ReplacesWaitingRecover(tx, listed)))
                         continue;
-                    if (!Shares(GetDebits(listed, state.BlockHeight)))
+                    var read = DataFacts.Of(listed, state.BlockHeight);
+                    if (!Shares(read.Debits))
                         continue;
-                    // A pending transaction that itself no longer fits is left for the proposal to drop.
-                    TryRegister(listed, state);
+                    // A pending transaction that itself no longer fits is left for the proposal to drop. Judged from what was
+                    // read, as below: one whose Data does not read still counts with the VFX it takes.
+                    TryRegister(listed, state, read);
                     continue;
                 }
                 DataFacts facts;
@@ -876,7 +917,7 @@ namespace VerifiedXCore.Services
                 {
                     // When this one debits VFX alone, the VFX debit is all the two could share, and a pending one's VFX debit is
                     // read from its data only for a sale: one that shares nothing is passed over unread.
-                    if (vfxOnly && listed.TransactionType != TransactionType.NFT_SALE && !Shares(GetDebits(listed, state.BlockHeight)))
+                    if (vfxOnly && listed.TransactionType != TransactionType.NFT_SALE && !Shares(JudgedDebits(listed, state.BlockHeight)))
                         continue;
                     if (WaitingFacts.Get(listed.Hash, out var readAt) is { } known)
                         facts = known;

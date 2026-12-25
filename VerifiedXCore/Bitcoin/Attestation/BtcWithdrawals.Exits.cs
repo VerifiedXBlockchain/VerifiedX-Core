@@ -53,11 +53,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static readonly long MinExitPartSats = BtcCanonicalWithdrawal.VSize(1) * ExitFeeRate * (1L << ExitPartBearsDoublings) + BtcCanonicalWithdrawal.DustSats;
 
+        /// <summary>How the id of an exit's part begins, and no other withdrawal's.</summary>
+        internal const string ExitRefStart = "exit:";
+
         /// <summary>
         /// The id of one vault's part of an exit. Keyed by the exit transaction and its block, so an exit made again
         /// after a failure has parts of its own (even if its transaction were to hash the same).
         /// </summary>
-        public static string ExitRefOf(string exitTxHash, long exitVfxHeight, string scUID) => $"exit:{exitTxHash}@{exitVfxHeight}|{scUID}";
+        public static string ExitRefOf(string exitTxHash, long exitVfxHeight, string scUID) => $"{ExitRefStart}{exitTxHash}@{exitVfxHeight}|{scUID}";
 
         public static string ExitRefOf(VBTCBridgeBtcExitState exit, string scUID) => ExitRefOf(exit.ExitTxHash, exit.ExitVfxHeight, scUID);
 
@@ -713,10 +716,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var outstanding = new Dictionary<string, long>(StringComparer.Ordinal);
             if (vfxHeight < Globals.BridgeGiveBackMinimumHeight) return outstanding;
-            var drawn = GivenBackAllocationsOf(exit, vfxHeight);
+            var drawn = GivenBackAllocationsOf(exit, vfxHeight).ToLookup(VaultOfLock, StringComparer.Ordinal); // each lock read once, not again for every part
             foreach (var part in parts.Where(p => p != null))
             {
-                var onVault = drawn.Where(a => VaultOfLock(a) == part.SmartContractUID).Sum(a => SatsOf(a.UnlockAmount));
+                var onVault = drawn[part.SmartContractUID].Sum(a => SatsOf(a.UnlockAmount));
                 var givenBack = part.ShareGivenBackOnLocks is { Count: > 0 } ? ShareGivenBackSats(part)
                     : part.ShareReturnedAtVfxHeight > 0 ? VBTCBridgeRefundState.Get(ShareRefundId(exit.BaseBurnTxHash, part.SmartContractUID))?.AmountSats ?? part.ShareReturnSats
                     : 0;

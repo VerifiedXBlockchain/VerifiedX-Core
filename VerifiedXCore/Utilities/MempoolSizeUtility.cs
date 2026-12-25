@@ -14,7 +14,7 @@ namespace VerifiedXCore.Utilities
         /// <summary>
         /// The transactions whose timing matters to the chain and its funds, in the order the lane takes them: the Bitcoin
         /// report or rewind (the chain's view of Bitcoin waits for it), vault re-keys (a vault whose holders fall below its
-        /// threshold first is lost), validator heartbeats and registrations (a validator leaves the active set without
+        /// threshold first is lost), finality votes, validator heartbeats and registrations (a validator leaves the active set without
         /// one), reserve Recover() (refused ten minutes after it is signed) and the casters' bridge transactions (an exit
         /// waits on them, and the votes most carry age out within the hour); last a stalled Bitcoin report, which a block
         /// takes only when no report or rewind waits (one report a block: a stalled one taken first, backdated by its sender,
@@ -24,7 +24,9 @@ namespace VerifiedXCore.Utilities
         {
             TransactionType.VBTC_V2_BTC_REPORT or TransactionType.VBTC_V2_BTC_REORG => 0,
             TransactionType.VBTC_V2_BTC_STALLED_REPORT => 5,
-            TransactionType.VBTC_V2_VAULT_REKEY or TransactionType.VBTC_V2_PAYMENT_BOOKED => 1,
+            // Votes carried too late make no checkpoint final, and a committee is replaced for them. A voter's vote for a checkpoint
+            // waits once and is carried once, so they are a third of a block at most every checkpoint.
+            TransactionType.VBTC_V2_VAULT_REKEY or TransactionType.VBTC_V2_PAYMENT_BOOKED or TransactionType.FINALITY_VOTES => 1,
             TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT or TransactionType.VBTC_V2_VALIDATOR_REGISTER => 2,
             TransactionType.RESERVE when IsRecover(tx) => 3,
             // The casters' bridge transactions: fee-free, sent only by the committee's submitter and bounded by the burns on
@@ -82,11 +84,33 @@ namespace VerifiedXCore.Utilities
             catch (Exception) { return (0, report.Hash()); }
         }
 
+        /// <summary>The calls <see cref="ReserveCallOf"/> tells apart, read once from each reserve transaction.</summary>
+        internal static readonly WaitingDataReads ReserveCalls = new(static data =>
+            ConsensusData.TextOf(data, "Function") switch { "Recover()" => "Recover()", "CallBack()" => "CallBack()", _ => "" });
+
+        /// <summary>
+        /// Which of a reserve's calls that stop being valid at a deadline a transaction makes, "Recover()" or "CallBack()"; empty
+        /// for any other transaction, and for Data that does not read, which holds up no pool pass. For the passes over the pool.
+        /// </summary>
+        internal static string ReserveCallOf(Transaction tx)
+        {
+            return tx.TransactionType == TransactionType.RESERVE && !string.IsNullOrEmpty(tx.Data) ? ReserveCalls.Of(tx.Data) : "";
+        }
+
+        /// <summary>
+        /// Reads and keeps what a producer asks of its whole pool of one transaction, as it comes to wait in this node: from a
+        /// peer, from this node itself, or left in the pool when the node last stopped. Read when it is first asked, a producer
+        /// whose turn comes after the pool has filled would read every one of them for that block.
+        /// </summary>
+        internal static void ReadAhead(Transaction tx)
+        {
+            ReserveCallOf(tx);
+            VerifiedXCore.Data.TransactionData.ClaimOf(tx);
+        }
+
         private static bool IsRecover(Transaction tx)
         {
-            if (string.IsNullOrEmpty(tx.Data)) return false;
-            try { return (string?)Newtonsoft.Json.Linq.JObject.Parse(tx.Data)["Function"] == "Recover()"; }
-            catch (JsonException) { return false; }
+            return ReserveCallOf(tx) == "Recover()";
         }
 
         public static List<Transaction> SizeMempoolDown(List<Transaction> mempoolTxs)

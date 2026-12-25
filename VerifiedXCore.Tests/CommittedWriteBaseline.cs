@@ -20,7 +20,6 @@ namespace VerifiedXCore.Tests
             ["Bitcoin/FROST/SignedRequestCarry.cs"] = 7,
             ["Bitcoin/Models/BitcoinAdnr.cs"] = 1,
             ["Bitcoin/Models/TokenizedBitcoin.cs"] = 6,
-            ["Bitcoin/Models/VBTCBridgeLockState.cs"] = 2,
             ["Bitcoin/Models/VBTCContractV2.cs"] = 8,
             ["Bitcoin/Services/BitcoinTransactionService.cs"] = 1,
             ["Bitcoin/Services/BurnAttestations.cs"] = 1,
