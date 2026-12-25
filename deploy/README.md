@@ -72,6 +72,15 @@ else approves anything. No owner, admin or pause key. Every message is EIP-712 t
     list.
   - If more than 130 validators are due to come on and leave at once, none that is there waits for the silent ones: they go on, up to
     130 in one change, and with them those that are away where the list needs them.
+  - From `ExitClockTimeAwayHeight` a validator that has been away can still have its seat and yet not be in the number of seats: its
+    clock has run out, and a new validator can have its place in that number. While nothing else is due it stays on the list. When
+    others come on or go off, such validators make room for them: all of them, or all but one where the list is no easier to block
+    with that one, and never below two thirds of the seats. Once it signs again it takes its turn to be back in the number, and is
+    put back on the list then. Nobody has to do anything for it.
+  - If such validators are missing and validators come off the list, less than a third of all that have a seat could block the shorter
+    list once they are back. Then the change waits for them: at the most until one that has left has waited for seven days, or until a
+    new validator that goes on has. The 48 hours of the contract come after that. So look at the list, not at the days, before you
+    stop the node of a validator that has left.
   - While nodes run the release before this one, a new validator on it counts as away, and the validators can judge a change beside
     silent ones differently. It then waits until two thirds of the list run the same release.
   While more than a third of the list is silent or refuses, nothing that needs 2/3 passes, not even taking off validators
