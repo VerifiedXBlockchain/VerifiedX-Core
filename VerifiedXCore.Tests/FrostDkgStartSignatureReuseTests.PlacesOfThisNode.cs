@@ -218,6 +218,72 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A start that was sent to a validator and never answered may have been taken there, and holds a place then. One that found no
+        /// connection was not, nor one last answered "too many".
+        /// </summary>
+        [Theory]
+        [InlineData("no answer", true)]
+        [InlineData("cut off", true)]
+        [InlineData("refused", false)]
+        [InlineData("unreachable", false)]
+        [InlineData("too many, then refused", false)]
+        [InlineData("too many, then no answer", true)]
+        public async Task AStart_WhoseAnswerIsLost_MayHaveBeenTaken(string how, bool mayBe)
+        {
+            using var waits = new Waits();
+            var prior = FrostMPCService.SigningHttpForTests;
+            var tries = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
+            using var client = new HttpClient(new SocketsHttpHandler
+            {
+                ConnectCallback = async (to, cancel) =>
+                {
+                    var now = how.StartsWith("too many") && tries.AddOrUpdate(to.DnsEndPoint.Host, 1, (_, n) => n + 1) == 1 ? "too many" : how.Split(", then ").Last();
+                    if (now == "unreachable") await Task.Delay(-1, cancel);
+                    if (now == "refused") throw new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.ConnectionRefused);
+                    return new Connection(now == "no answer" ? null : now == "cut off" ? "" : "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+            }) { Timeout = TimeSpan.FromSeconds(how.EndsWith("no answer") || how == "unreachable" ? 2 : 30) };
+            FrostMPCService.SigningHttpForTests = client;
+            try
+            {
+                var owner = FundedKey();
+                var uid = FrostDkgAttestation.NewContractUid(owner.Address);
+                var (attempt, auth) = (new FrostMPCService.DkgAttempt(), SignedBeforehand(owner, uid, null)[0]);
+                await FrostMPCService.BroadcastDKGStart(auth.SessionId, uid, owner.Address, AllFour(), 51, auth, attempt.Failed, null, attempt.Busy, attempt);
+                Assert.Equal(Enumerable.Repeat("did not answer the DKG start", 4), attempt.Failed.Values);
+                Assert.Equal(mayBe, attempt.SomeTookTheStart);
+            }
+            finally { FrostMPCService.SigningHttpForTests = prior; }
+        }
+
+        /// <summary>A connection that takes a request and then gives <paramref name="answer"/> and ends; with none, it stays silent.</summary>
+        private sealed class Connection : System.IO.Stream
+        {
+            private readonly System.IO.MemoryStream? _answer;
+            private readonly System.Threading.CancellationTokenSource _closed = new();
+            public Connection(string? answer) => _answer = answer == null ? null : new(Encoding.ASCII.GetBytes(answer));
+            public override async ValueTask<int> ReadAsync(Memory<byte> buffer, System.Threading.CancellationToken cancel = default)
+            {
+                if (_answer != null) return _answer.Read(buffer.Span);
+                try { await Task.Delay(-1, _closed.Token); } catch (OperationCanceledException) { }
+                throw new System.IO.IOException("closed");
+            }
+            public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, System.Threading.CancellationToken cancel = default) => default;
+            public override Task FlushAsync(System.Threading.CancellationToken cancel) => Task.CompletedTask;
+            protected override void Dispose(bool disposing) { _closed.Cancel(); base.Dispose(disposing); }
+            public override bool CanRead => true;
+            public override bool CanWrite => true;
+            public override bool CanSeek => false;
+            public override long Length => throw new NotSupportedException();
+            public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+            public override void Flush() { }
+            public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            public override long Seek(long offset, System.IO.SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+        }
+
+        /// <summary>
         /// A validator that was waited for, and is busy for another reason when it is asked again (too many signatures to check, say), is asked
         /// once more; and if it is busy then too, it is dropped. With many attempts or the few that an owner signed.
         /// </summary>
