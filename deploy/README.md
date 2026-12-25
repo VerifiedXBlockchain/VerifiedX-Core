@@ -54,19 +54,29 @@ else approves anything. No owner, admin or pause key. Every message is EIP-712 t
   `ExitClockTimeAwayHeight` only its times away are added up, until it has served that long without a break; before it the
   time it served in between counted too. With two validators off the list and back, a group with just under a third of the
   seats could block the list, and nobody could add the two again without that group.
-  For the same reason, from `BaseListReferenceRuleHeight`, new validators that sign for their place do not always go on at once.
-  They do when the list, without the seats that do not sign, leaves no group with less than a third of the seats enough to block
-  it. One seat that is not on the list and does not sign never holds the others back. With two or more, whatever the reason, up to
-  two new validators that do sign may wait, drawn anew at every change point, until enough of the silent ones sign or another
-  validator comes or goes: with those two on it the list would be no harder to block. One that has left goes off without waiting
-  for the silent ones, unless the list, with those that come on in the same change, would fall under two thirds of the seats. If
-  more than 130 validators are due to come on and leave at once, all that sign go on, up to 130 in one change, and those that
-  come on do not count towards the two thirds.
+  For the same reason, from `BaseListReferenceRuleHeight`, which new validators go on, and when, depends on what the list needs:
+  one that leaves no group with less than a third of the seats enough to block it. The nodes do all of this by themselves; there is
+  nothing to set, to sign or to enter by hand, also after a restart.
+  - While it runs, a new validator signs for its place ahead of time: every half hour it gives the validators on the list its
+    signatures for the next change points, about five days on mainnet. When a change is made it also signs that it is there now.
+  - All that are there go on. One that is away goes on only where the list needs it, by what it signed ahead of time, for it cannot
+    sign for the list yet. With many away at once the list can stand still until enough of them are back, as it would with
+    all seats on it.
+  - Two or more that never signed, not ahead of time either, can make up to two of the others wait, drawn anew at every
+    change point, until enough of the silent ones sign or another validator comes or goes: with those two on it the list would be
+    no harder to block. One alone holds nobody back.
+  - One that has left goes off without waiting for the silent ones, with two exceptions: the list, with those that come on in the
+    same change, would fall under two thirds of the seats; or no new validator signed at all, seats are missing from the list, and
+    fewer could block it without the one that left while as many signatures were needed.
+  - If more than 130 validators are due to come on and leave at once, all that signed go on, up to 130 in one change.
+  - While nodes run the release before this one, a new validator on it counts as away, and the validators can judge a change beside
+    silent ones differently. It then waits until two thirds of the list run the same release.
   While more than a third of the list is silent or refuses, nothing that needs 2/3 passes, not even taking off validators
   that count as left. It passes again once enough of them sign, or once a majority of the list has taken off those that are
   gone for good with `ProposeRemoval`. Name only validators that will not come back, and let every operator who signs name
   each of them in `NotSigningOnBase` too: otherwise that operator's node refuses or cancels a removal that names a validator
-  which still has its seat, was suspended by an outage or shows life again, or that leaves under two thirds of the seats.
+  which still has its seat, was suspended by an outage or shows life again, or that leaves under two thirds of the seats, or a
+  list that is easier to block while other seats are missing from it.
   Nodes whose operator did not sign can still cancel it for those reasons, if they are enough for a veto. Do not wait until
   half of the list is gone: then no majority is left.
 - **The casters** of V4 and V5 approve nothing. Their storage is kept and their functions are gone.

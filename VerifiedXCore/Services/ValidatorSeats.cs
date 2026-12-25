@@ -928,6 +928,10 @@ namespace VerifiedXCore.Services
         private static bool Qualifies(ValidatorBondRow? bond, ValidatorSeatRow row, long height) =>
             Holds(bond, row, height) && height >= AgedAt(bond!, row);
 
+        /// <summary>Whether an address has a seat it has not asked to leave, or may have one by <paramref name="height"/>: its bond holds and is aged by then.</summary>
+        internal static bool MaySitBy(string address, long height) =>
+            Row(address) is { LeaveRequestedAtHeight: 0 } row && Qualifies(ValidatorBond.Row(address), row, height);
+
         /// <summary>The block from which a bond's stake is aged for a seat, counting from a return to public if that is later.</summary>
         private static long AgedAt(ValidatorBondRow bond, ValidatorSeatRow row) =>
             Math.Max(AgedAt(bond), row.PublicSinceHeight > 0 ? row.PublicSinceHeight + Globals.SeatAgeBlocks : 0);

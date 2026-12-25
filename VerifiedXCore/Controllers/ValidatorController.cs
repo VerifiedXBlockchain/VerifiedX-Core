@@ -97,18 +97,21 @@ namespace VerifiedXCore.Controllers
             try
             {
                 var leftOutSigned = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                var (signature, reason) = await Bitcoin.Services.BaseValidatorSyncService.SignValidatorUpdateAsync(request, leftOutSigned);
+                var here = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                var (signature, reason) = await Bitcoin.Services.BaseValidatorSyncService.SignValidatorUpdateAsync(request, leftOutSigned, here);
                 if (signature == null)
                 {
                     LogUtility.Log($"[BaseValidatorSync] SignValidatorUpdate REJECTED from IP={reqIp}, action={request?.Action}, epoch={request?.VfxBlockHeight}: {reason}",
                         "ValidatorController.SignValidatorUpdate");
                     // A part refused because a candidate it leaves out signed its own seat here: that signature goes back to the
-                    // member that asked, which can then send the full list. Sent with 200 so the asker reads the body.
+                    // member that asked, which can then send the full list. So does what a new seat signed to show that it is there.
+                    // Sent with 200 so the asker reads the body.
                     if (leftOutSigned.Count > 0)
-                        return Ok(JsonConvert.SerializeObject(new { Success = false, Message = reason, LeftOutSignatures = leftOutSigned }));
+                        return Ok(JsonConvert.SerializeObject(new { Success = false, Message = reason, LeftOutSignatures = leftOutSigned, Here = here }));
                     return StatusCode(403, JsonConvert.SerializeObject(new { Success = false, Message = reason }));
                 }
-                return Ok(JsonConvert.SerializeObject(new { Success = true, Signature = signature }));
+                return Ok(here.Count > 0 ? JsonConvert.SerializeObject(new { Success = true, Signature = signature, Here = here })
+                    : JsonConvert.SerializeObject(new { Success = true, Signature = signature }));
             }
             catch (Exception ex)
             {

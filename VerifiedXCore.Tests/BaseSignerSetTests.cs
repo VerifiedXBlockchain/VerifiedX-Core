@@ -524,6 +524,8 @@ namespace VerifiedXCore.Tests
             private static int _answeringCount;
             /// <summary>How many requests the nodes of any such network are still answering.</summary>
             public static int Answering => System.Threading.Volatile.Read(ref _answeringCount);
+            /// <summary>By IP: nodes of the release before new seats showed that they are there: their answers lack it.</summary>
+            public readonly HashSet<string> Older = new();
             /// <summary>By IP: the form (VbtcbSignatureForms) the node there hands its signatures back in.</summary>
             public readonly Dictionary<string, string> Reencode = new();
             public ValidatorNetwork(Dictionary<string, string> at) : this(ip => at.TryGetValue(ip, out var a) ? a : null) { }
@@ -558,6 +560,12 @@ namespace VerifiedXCore.Tests
                         });
                         using var reader = new StreamReader(ctx.Response.Body);
                         var text = await reader.ReadToEndAsync();
+                        if (_net.Older.Contains(ip))
+                        {
+                            var answer = JObject.Parse(text.TrimStart().StartsWith("\"") ? JsonConvert.DeserializeObject<string>(text)! : text);
+                            answer.Remove("Here");
+                            text = answer.ToString(Formatting.None);
+                        }
                         if (_net.Reencode.TryGetValue(ip, out var form))
                         {
                             var answer = JObject.Parse(text.TrimStart().StartsWith("\"") ? JsonConvert.DeserializeObject<string>(text)! : text);
