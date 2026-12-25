@@ -54,6 +54,14 @@ else approves anything. No owner, admin or pause key. Every message is EIP-712 t
   `ExitClockTimeAwayHeight` only its times away are added up, until it has served that long without a break; before it the
   time it served in between counted too. With two validators off the list and back, a group with just under a third of the
   seats could block the list, and nobody could add the two again without that group.
+  For the same reason, from `BaseListReferenceRuleHeight`, new validators that sign for their place do not always go on at once.
+  They do when the list, without the seats that do not sign, leaves no group with less than a third of the seats enough to block
+  it. One seat that is not on the list and does not sign never holds the others back. With two or more, whatever the reason, up to
+  two new validators that do sign may wait, drawn anew at every change point, until enough of the silent ones sign or another
+  validator comes or goes: with those two on it the list would be no harder to block. One that has left goes off without waiting
+  for the silent ones, unless the list, with those that come on in the same change, would fall under two thirds of the seats. If
+  more than 100 validators are due to come on and leave at once, all that sign go on, up to 100 in one change, and those that
+  come on do not count towards the two thirds.
   While more than a third of the list is silent or refuses, nothing that needs 2/3 passes, not even taking off validators
   that count as left. It passes again once enough of them sign, or once a majority of the list has taken off those that are
   gone for good with `ProposeRemoval`. Name only validators that will not come back, and let every operator who signs name

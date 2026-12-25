@@ -226,6 +226,9 @@ namespace VerifiedXCore.Tests
                 // leave six once both run: cancelled. A change that removes the same seats takes nothing more off.
                 Assert.NotNull(BaseValidatorSyncService.LiveTargetOf(enough, Tip, 1, contract, new[] { Base(outage[0]) }));
                 Assert.Null(BaseValidatorSyncService.LiveTargetOf(enough, Tip, 1, contract, new[] { Base(silent[0]) }));
+                // One that the change adds makes up for the seat it removes; but the removal may run first, and must leave seven by itself.
+                Assert.Null(BaseValidatorSyncService.LiveTargetOf(enough, Tip, 1, contract, new[] { Base(outage[0]) }, 1));
+                Assert.NotNull(BaseValidatorSyncService.LiveTargetOf(enough, Tip, 1, contract.Where(v => v != Base(outage[0])).ToList(), Array.Empty<string>(), 5));
             }
             finally
             {

@@ -145,9 +145,7 @@ namespace VerifiedXCore.Controllers
                 }
                 else
                 {
-                    scs = SmartContractMain.SmartContractData.GetSCs()
-                   .FindAll()
-                   .ToList();
+                    scs = SmartContractMain.SmartContractData.GetCopySummaries(); // ids only: the results are read from the state
                 }
 
                 var scStateTrei = SmartContractStateTrei.GetSCST();
@@ -186,8 +184,8 @@ namespace VerifiedXCore.Controllers
                 {
                     foreach (var scState in scStateMainList)
                     {
-                        var scMain = SmartContractMain.ReadStored(scState);
-                        TokenIconFormat.BlankUndrawableIcons(scMain);
+                        var scMain = ReadForList(scState);
+                        scMain.SmartContractUID = scState.SmartContractUID; // the chain's id, which the code need not give
                         var scMainRec = scs.Where(x => x.SmartContractUID == scMain.SmartContractUID).FirstOrDefault();
 
                         scMain.Id = scMainRec != null ? scMainRec.Id : 0;
@@ -211,6 +209,35 @@ namespace VerifiedXCore.Controllers
             }
 
             return output;
+        }
+
+        /// <summary>The ids of the wallet's vault records and V1 records, ids only (no record is built).</summary>
+        internal static HashSet<string> VaultRecordIds()
+        {
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var uid in VerifiedXCore.Bitcoin.Models.VBTCContractV2.GetDb().Query().Select(x => x.SmartContractUID).ToEnumerable())
+                if (uid != null) ids.Add(uid);
+            if (VerifiedXCore.Bitcoin.Models.TokenizedBitcoin.GetDb() is { } v1)
+                foreach (var uid in v1.Query().Select(x => x.SmartContractUID).ToEnumerable())
+                    if (uid != null) ids.Add(uid);
+            return ids;
+        }
+
+        /// <summary>
+        /// Whether a copy that names no vault feature is a vault's all the same, which the NFT list leaves out: a copy an ownership
+        /// transfer left without its features, or one kept without texts. What the wallet already holds answers first (its
+        /// vault record or V1 record, or the chain's watch of the vault); a copy that has its texts runs no code. Only a copy kept
+        /// without texts, which names nothing of itself, is asked of the chain's contract.
+        /// </summary>
+        internal static bool NamesNoFeatureButIsAVault(SmartContractMain copy, SmartContractStateTrei state, Lazy<HashSet<string>> recordIds)
+        {
+            if (!copy.TextsOnChain && copy.Features is { Count: > 0 }) return false; // its features say what it is
+            var uid = state.SmartContractUID;
+            // recordIds: the ids of the wallet's vault and V1 records (VaultRecordIds), read once a request.
+            if (recordIds.Value.Contains(uid) || VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(uid))
+                return true;
+            return copy.TextsOnChain
+                && (VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV2Contract(state) || VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV1Contract(state));
         }
 
         /// <summary>
@@ -256,14 +283,14 @@ namespace VerifiedXCore.Controllers
                 {
                     //LiteDB.LiteException: 'Any/All requires simple parameter on left side. Eg: `
                     //x => x.Phones.Select(p => p.Number).Any(n => n > 5)`'
-                    scs = SmartContractMain.SmartContractData.GetSCs()
-                    .Find(x => x.Features == null ||
-                        !x.Features.Where(y => y != null && (y.FeatureName == FeatureName.Tokenization || y.FeatureName == FeatureName.TokenizationV2)).Any())
-                    .ToList();
+                    // Ids only: the results are read from the state.
+                    scs = SmartContractMain.SmartContractData.GetCopySummaries(x => x.Features == null ||
+                        !x.Features.Where(y => y != null && (y.FeatureName == FeatureName.Tokenization || y.FeatureName == FeatureName.TokenizationV2)).Any());
                 }
 
                 var scStateTrei = SmartContractStateTrei.GetSCST();
                 var accounts = AccountData.GetAccounts().FindAll().ToList();
+                var recordIds = new Lazy<HashSet<string>>(VaultRecordIds); // once a request, when first needed
 
                 foreach (var sc in scs)
                 {
@@ -279,6 +306,8 @@ namespace VerifiedXCore.Controllers
                         }
                         if (rExist)
                             rExist = scState.NextOwner != null ? ReserveAccount.GetReserveAccountSingle(scState.NextOwner) != null ? true : false : true;
+                        if (!(exist || rExist) || NamesNoFeatureButIsAVault(sc, scState, recordIds))
+                            continue;
 
                         var isToken = scState.IsToken != null ? scState.IsToken.Value : false;
 
@@ -316,8 +345,8 @@ namespace VerifiedXCore.Controllers
                 {
                     foreach (var scState in scStateMainList)
                     {
-                        var scMain = SmartContractMain.ReadStored(scState);
-                        TokenIconFormat.BlankUndrawableIcons(scMain);
+                        var scMain = ReadForList(scState);
+                        scMain.SmartContractUID = scState.SmartContractUID; // the chain's id, which the code need not give
                         var scMainRec = scs.Where(x => x.SmartContractUID == scMain.SmartContractUID).FirstOrDefault();
 
                         scMain.Id = scMainRec != null ? scMainRec.Id : 0;
@@ -375,9 +404,9 @@ namespace VerifiedXCore.Controllers
                 }
                 else
                 {
-                    scs = SmartContractMain.SmartContractData.GetSCs().Find(x => x.IsMinter == true)
-                    .Where(x => x.Features != null && x.Features.Any(y => y.FeatureName == FeatureName.Evolving))
-                    .ToList();
+                    // Ids only: the results are read from the state.
+                    scs = SmartContractMain.SmartContractData.GetCopySummaries(x => x.IsMinter == true
+                        && x.Features != null && x.Features.Any(y => y != null && y.FeatureName == FeatureName.Evolving));
                 }
 
 
@@ -390,8 +419,8 @@ namespace VerifiedXCore.Controllers
                     var scStateTrei = SmartContractStateTrei.GetSmartContractState(sc.SmartContractUID);
                     if (scStateTrei != null)
                     {
-                        var scMain = SmartContractMain.ReadStored(scStateTrei);
-                        TokenIconFormat.BlankUndrawableIcons(scMain);
+                        var scMain = ReadForList(scStateTrei);
+                        scMain.SmartContractUID = scStateTrei.SmartContractUID; // the chain's id, which the code need not give
                         if (scMain.Features != null)
                         {
                             scMain.Id = sc.Id;
@@ -446,6 +475,37 @@ namespace VerifiedXCore.Controllers
         }
 
         /// <summary>
+        /// A contract in state as the wallet's lists show it. One whose code cannot be read is listed by its id, with a note, and
+        /// does not cost the list the others. Its entry has every field a readable one has: a wallet that misses one can drop the
+        /// whole list. The note is this node's own; why a read failed can repeat a text the code made.
+        /// </summary>
+        private static SmartContractMain ReadForList(SmartContractStateTrei scState)
+        {
+            try
+            {
+                var scMain = SmartContractMain.ReadStored(scState);
+                TokenIconFormat.BlankUndrawableIcons(scMain);
+                return scMain;
+            }
+            catch (Exception)
+            {
+                return new SmartContractMain
+                {
+                    SmartContractUID = scState.SmartContractUID,
+                    Name = "Unreadable contract",
+                    Description = "This contract's code could not be read.",
+                    MinterAddress = scState.MinterAddress ?? "",
+                    MinterName = "",
+                    SmartContractAsset = SmartContractAsset.GetSmartContractAsset("", "", "Asset Folder", "", 0),
+                    IsPublished = true,
+                    IsToken = scState.IsToken == true,
+                    SCVersion = 0,
+                    Features = new List<SmartContractFeatures>(),
+                };
+            }
+        }
+
+        /// <summary>
         /// Shows a single smart contract with the provided id
         /// </summary>
         /// <param name="id"></param>
@@ -460,6 +520,15 @@ namespace VerifiedXCore.Controllers
 
                 if (sc == null)
                     return "null";
+
+                // A copy that keeps no texts: the contract and its code as the chain's code reads, shown as a whole copy is.
+                if (sc.TextsOnChain && SmartContractStateTrei.GetSmartContractHeader(id) is { } stubState)
+                {
+                    var read = SmartContractMain.ReadStored(stubState.SmartContractUID, stubState.ContractData);
+                    read.SmartContractUID = stubState.SmartContractUID;
+                    read.Id = sc.Id;
+                    sc = read;
+                }
 
                 // Before the code is written from it, so neither the contract nor its code carries an icon a wallet may not draw.
                 TokenIconFormat.BlankUndrawableIcons(sc);
@@ -1239,14 +1308,20 @@ namespace VerifiedXCore.Controllers
             var sc = SmartContractMain.SmartContractData.GetSmartContract(scUID);
             if (sc == null)
             {
-                var transferTask = Task.Run(() => { SmartContractMain.SmartContractData.CreateSmartContract(scState.ContractData); });
-                bool isCompletedSuccessfully = transferTask.Wait(TimeSpan.FromMilliseconds(Globals.NFTTimeout * 1000));
-
-                if (!isCompletedSuccessfully)
+                // On a task of its own: the read runs before the save's first wait, and the wait below must start at once.
+                var chainUid = scState.SmartContractUID; // the chain's spelling, not the caller's
+                var create = Task.Run(() => SmartContractMain.SmartContractData.CreateReadCopyAsync(scState.ContractData, chainUid));
+                if (await Task.WhenAny(create, Task.Delay(TimeSpan.FromSeconds(Globals.NFTTimeout))) != create)
                 {
                     SCLogUtility.Log("Failed to decompile smart contract for transfer in time.", "SCV1Controller.AddNFTDataFromNetwork()");
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"NFT was not created. Failed to decompile smart contract." });
                 }
+
+                // The answer says what was saved: a body that does not read, or whose copy would be past its size, leaves none.
+                if (!await create)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = $"NFT was not created. Its contract could not be read." });
+                if (SmartContractMain.SmartContractData.GetSmartContract(chainUid)?.TextsOnChain == true)
+                    return JsonConvert.SerializeObject(new { Success = true, Message = $"NFT Created. Its texts are longer than a wallet copy keeps: they are read from the chain." });
 
                 return JsonConvert.SerializeObject(new { Success = true, Message = $"NFT Created." });
             }
@@ -1618,6 +1693,7 @@ namespace VerifiedXCore.Controllers
                     if (scStateTrei != null)
                     {
                         var scMain = SmartContractMain.ReadStored(scStateTrei);
+                        scMain.SmartContractUID = scStateTrei.SmartContractUID; // the chain's id, which the code need not give
                         TokenIconFormat.BlankUndrawableIcons(scMain);
                         output = JsonConvert.SerializeObject(new { SmartContractMain = scMain, CurrentOwner = scStateTrei.OwnerAddress });
                     }

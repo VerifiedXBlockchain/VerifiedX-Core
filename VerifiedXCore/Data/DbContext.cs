@@ -193,7 +193,7 @@ namespace VerifiedXCore.Data
         {
             try
             {
-                var names = db.GetCollection("$indexes").Find(LiteDB.Query.EQ("collection", collection))
+                var names = db.GetCollection("$indexes").Find(DbQuery.EQ("collection", collection))
                     .Where(d => d["expression"].AsString == expression).Select(d => d["name"].AsString).ToList();
                 foreach (var name in names)
                     db.GetCollection(collection).DropIndex(name);
