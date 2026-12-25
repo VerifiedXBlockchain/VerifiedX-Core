@@ -1251,6 +1251,25 @@ namespace VerifiedXCore.Tests
             Assert.Empty(found);
         }
 
+        /// <summary>A test's own store closes with everything in its file also when its log writer is gone.</summary>
+        [Fact]
+        public void ATestStoreWhoseWriterIsGone_ClosesWithItsRows()
+        {
+            var file = Path.Combine(Path.GetTempPath(), $"writer_gone_{Guid.NewGuid():N}.db");
+            try
+            {
+                using (var db = new TestStore(file) { Patience = TimeSpan.FromMilliseconds(300) })
+                {
+                    db.GetCollection("rows").Insert(new BsonDocument { ["_id"] = 1 });
+                    NodeShutdownTests.HoldTheLogWriter(db);
+                    db.GetCollection("rows").Insert(new BsonDocument { ["_id"] = 2 });
+                }
+                using var again = new TestStore(file);
+                Assert.Equal(2, again.GetCollection("rows").Count());
+            }
+            finally { foreach (var left in new[] { file, file.Replace(".db", "-log.db") }) File.Delete(left); }
+        }
+
         [Fact]
         public void NoOtherCodeOpensAStore_OrCheckpointsOne()
         {
