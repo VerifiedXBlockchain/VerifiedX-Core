@@ -859,6 +859,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 row.HeldSinceVfxHeight = reason != PinBudgetWaitingReason ? null : row.MatchMark is { } mark && mark.Since < vfxHeight ? mark.Since : vfxHeight;
             else if (row.HeldSinceVfxHeight != null && reason != PinBudgetWaitingReason) row.HeldSinceVfxHeight = null;
             row.WaitingReason = reason;
+            if (reason == PinBudgetWaitingReason) EnterIfUnmarked(row, vfxHeight, db, save: false); // a large vault's: into the turns, saved below
             if (KeepNote(row, vfxHeight, db)) return;
             BtcAttestStore.SaveWithdrawal(row, db, reasonOnly: true);
         }

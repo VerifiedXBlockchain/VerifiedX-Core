@@ -46,7 +46,6 @@ namespace VerifiedXCore.Tests
                     await MineAndReport(Spending(coin, (Destination, 100_000L - 1_000 - 100), (vault.Script, coin.ValueSats - 100_000 + 100)));
                     vaults.Add((vault, Array.Empty<VfxTx>()));
                 }
-                // Rows held as long have their turns by their vaults' order: the shapes are given in it.
                 vaults = vaults.OrderBy(v => v.Vault.Uid, StringComparer.Ordinal)
                     .Select((v, i) => (v.Vault, Enumerable.Range(0, shapes[i].Rows).Select(_ => RequestBy(Signers[0], v.Vault.Uid, 100_000, 5)).ToArray())).ToList();
                 (Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight, Globals.WithdrawalMatchBudgetHeight) = (1, 1, 1);
@@ -55,9 +54,12 @@ namespace VerifiedXCore.Tests
                 BtcWithdrawals.PinBudgetStartsUsedForTests = 1_000_000;
                 await ValidThenApply(Next(retry: false), vaults.SelectMany(v => v.Requests).ToArray());
                 BtcWithdrawals.LargeTurnsForTests = new();
-                var read = new List<(long KeyRows, string Outcome)>();
-                for (var i = 0; i < shapes.Length; i++)
+                var read = new (long KeyRows, string Outcome)[shapes.Length];
+                for (var turn = 0; turn < shapes.Length; turn++)
                 {
+                    // The vault of the first row in the turns has the next part.
+                    var next = BtcAttestStore.FirstInTurns(1).Single().SmartContractUID;
+                    var i = vaults.FindIndex(v => v.Vault.Uid == next);
                     BtcWithdrawals.LargeTurnReadsAfreshForTests = shapes[i].Afresh;
                     var counts = CountedAttestStore.Install();
                     await Apply(Next(retry: false)); // the budget still spent: nothing but the turn reads a vault for its rows
@@ -67,8 +69,8 @@ namespace VerifiedXCore.Tests
                     Assert.Equal(vault.Uid, BtcWithdrawals.LargeTurnsForTests!.Last().Vault);
                     Assert.Equal(1, requests.Count(r => Row(r, vault.Uid).State == VaultWithdrawalState.Settled));
                     Assert.Equal(requests.Length - 1, requests.Count(r => Row(r, vault.Uid).MatchMark != null));
-                    read.Add((keyRows, string.Join("\n", requests.Select(r => Row(r, vault.Uid)).Select(r =>
-                        $"{r.State}|{r.ShortfallShareSats}|{r.MatchMark?.ShortSats}|{r.MatchMark?.BackingSats}|{r.MatchMark?.KeyRows}|{r.MatchMark?.GivenBackSats}").OrderBy(x => x, StringComparer.Ordinal))));
+                    read[i] = (keyRows, string.Join("\n", requests.Select(r => Row(r, vault.Uid)).Select(r =>
+                        $"{r.State}|{r.ShortfallShareSats}|{r.MatchMark?.ShortSats}|{r.MatchMark?.BackingSats}|{r.MatchMark?.KeyRows}|{r.MatchMark?.GivenBackSats}").OrderBy(x => x, StringComparer.Ordinal)));
                 }
                 Assert.True(read[0].KeyRows == read[1].KeyRows, $"{read[0].KeyRows} key rows read in the turn of 5 rows, {read[1].KeyRows} in the turn of 50");
                 Assert.True(read[2].KeyRows > read[1].KeyRows, $"read again for every row, {read[2].KeyRows} key rows; held for the turn, {read[1].KeyRows}");

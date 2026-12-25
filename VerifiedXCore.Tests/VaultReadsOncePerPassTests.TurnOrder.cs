@@ -9,10 +9,9 @@ using VfxTx = VerifiedXCore.Models.Transaction;
 namespace VerifiedXCore.Tests
 {
     /// <summary>
-    /// A large vault's turn takes its rows in the order its vault is chosen by: how long each has waited for a turn (its last turn, else
-    /// when it was held, else asked for), exit parts first, and the row the vault was chosen by always among them. A row whose mark fell
-    /// void (its vault's key moved) goes behind the rows that had no turn, so a vault whose owner moves its key every two blocks cannot
-    /// keep the turn with rows that are taken again and again while the row that chose it never is.
+    /// A large vault's rows are matched in passes, one part a block: a pass takes the vault's longest held rows, at most PassRows; rows
+    /// held later join the next pass. A half-done mark stands nowhere until the pass has matched the row to every kept payment. A vault
+    /// whose owner moves its key every two blocks does not hold another large vault's row from its turn.
     /// </summary>
     public partial class VaultReadsOncePerPassTests
     {
@@ -26,7 +25,7 @@ namespace VerifiedXCore.Tests
                 await Start();
                 var a = await VaultOfKeys(1);
                 (Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight, Globals.WithdrawalMatchBudgetHeight) = (1, 1, 1);
-                (BtcWithdrawals.LargeVaultUnitsForTests, BtcWithdrawals.LargeTurnRowsForTests) = (1, 2);
+                (BtcWithdrawals.LargeVaultUnitsForTests, BtcWithdrawals.PassRowsForTests) = (1, 2);
                 BtcWithdrawals.LargeTurnsForTests = new();
                 await MineAndReport(Pay(a.Script, 100_000_000));
                 await ValidThenApply(Tip + 1, TransferTo(a.Uid, 0.5M, Signers[2]));
@@ -68,129 +67,102 @@ namespace VerifiedXCore.Tests
             }
             finally
             {
-                (BtcWithdrawals.LargeVaultUnitsForTests, BtcWithdrawals.LargeTurnRowsForTests, BtcWithdrawals.PinBudgetStartsUsedForTests, BtcWithdrawals.LargeTurnsForTests) = (null, null, null, null);
+                (BtcWithdrawals.LargeVaultUnitsForTests, BtcWithdrawals.PassRowsForTests, BtcWithdrawals.PinBudgetStartsUsedForTests, BtcWithdrawals.LargeTurnsForTests) = (null, null, null, null);
                 RestoreMatchHeights(prior);
             }
         }
 
-        /// <summary>A large vault whose turn takes two rows; `Held` saves a held row on it, with a mark that fell void or none.</summary>
-        private async Task<(Func<long, bool, bool, VaultWithdrawalRow> Held, Func<VaultWithdrawalRow, VaultWithdrawalRow> Now)> TurnOfTwo()
+        /// <summary>
+        /// A large vault (a few kept payments) whose pass takes two rows; `Held` saves a held row on it. The rows enter the turns at the
+        /// next block's start (its retry of held rows), and the vault's pass starts in the block after.
+        /// </summary>
+        private async Task<(Func<long, VaultWithdrawalRow> Held, Func<VaultWithdrawalRow, VaultWithdrawalRow> Now, string Vault, NBitcoin.Script Script)> PassOfTwo(int payments = 1)
         {
             await Start();
             (Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight, Globals.WithdrawalMatchBudgetHeight) = (1, 1, 1);
-            (BtcWithdrawals.LargeVaultUnitsForTests, BtcWithdrawals.LargeTurnRowsForTests) = (1, 2);
+            (BtcWithdrawals.LargeVaultUnitsForTests, BtcWithdrawals.PassRowsForTests) = (1, 2);
             var vault = await CreateVault(Tip + 1, keyHolders: Signers);
-            await MineAndReport(Pay(vault.Script, 1_000));
-            var coin = BtcAttestStore.FreeCoinsOf(vault.Uid).First();
-            await MineAndReport(Spending(coin, (Elsewhere(), 300L), (vault.Script, 0L)));
+            await MineAndReport(Pay(null, Enumerable.Range(0, payments).Select(_ => (vault.Script, 1_000L)).ToArray()));
+            foreach (var coin in BtcAttestStore.FreeCoinsOf(vault.Uid).ToList())
+                await MineAndReport(Spending(coin, (Elsewhere(), 300L), (vault.Script, 0L)));
             Assert.True(BtcWithdrawals.IsLargeVault(vault.Uid, Tip + 1, null));
             while (Tip % BtcAttestRules.TakeRetryBlocks != 3) await Apply(Tip + 1);
-            VaultWithdrawalRow Held(long since, bool exit, bool voidMark)
+            VaultWithdrawalRow Held(long since)
             {
                 var row = new VaultWithdrawalRow
                 {
                     Ref = $"{Guid.NewGuid():N}|{vault.Uid}", SmartContractUID = vault.Uid, RequestHash = Guid.NewGuid().ToString("N"), Requester = Signers[0].Address,
-                    AmountSats = 10_000, FeeRate = 5, RequestVfxHeight = since, State = VaultWithdrawalState.Waiting, IsBridgeExit = exit, ExitBurnHash = exit ? "0x" + Guid.NewGuid().ToString("N") : null,
+                    AmountSats = 10_000, FeeRate = 5, RequestVfxHeight = since, State = VaultWithdrawalState.Waiting,
                     DestinationScriptHex = "0014" + Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(20)).ToLowerInvariant(),
                     WaitingReason = BtcWithdrawals.PinBudgetWaitingReason, HeldSinceVfxHeight = since,
-                    // A mark from a turn two blocks ago that fell void when the vault's key moved (the vault had one key row more then).
-                    MatchMark = !voidMark ? null : new MatchMark { Height = Tip - 2, ShortSats = 1, BackingSats = 1, KeyRows = 99, Since = since, Void = true },
                 };
                 BtcAttestStore.SaveWithdrawal(row);
                 return row;
             }
             BtcWithdrawals.PinBudgetStartsUsedForTests = 1_000_000; // nothing fixed: the turn alone
-            return (Held, r => BtcAttestStore.Withdrawal(r.Ref)!);
+            return (Held, r => BtcAttestStore.Withdrawal(r.Ref)!, vault.Uid, vault.Script);
         }
 
+        private static void ResetPassSizes() =>
+            (BtcWithdrawals.LargeVaultUnitsForTests, BtcWithdrawals.PassRowsForTests, BtcWithdrawals.PinBudgetStartsUsedForTests, BtcWithdrawals.TurnUnitsForTests, BtcWithdrawals.LargeTurnsForTests)
+                = (null, null, null, null, null);
+
         [Fact]
-        public async Task ATurn_TakesTheRowsThatHadNoTurn_BeforeThoseWhoseMarkFellVoid()
+        public async Task APass_TakesItsVaultsLongestHeldRows_NotThoseAskedForFirst_TheRestInTheNextPass()
         {
             var prior = DevnetMatchHeights();
             (Globals.VaultShortfallSharedFromStartHeight, Globals.TakeoverPayoutBoundHeight) = (1, 1);
             try
             {
-                var (held, now) = await TurnOfTwo();
-                var marked = new[] { 40, 39, 38, 37 }.Select(ago => held(Tip - ago, false, true)).ToList();
-                var later = new[] { 20, 19 }.Select(ago => held(Tip - ago, false, false)).ToList();
-                await Apply(Tip + 1);
-                // Both rows that never had a turn; those whose mark fell void wait for the next.
-                Assert.All(later, r => Assert.Equal(Tip, now(r).MatchMark!.Height));
-                Assert.All(marked, r => Assert.True(now(r).MatchMark!.Void));
-                await Apply(Tip + 1);
-                Assert.Equal(2, marked.Count(r => now(r).MatchMark!.Height == Tip));
+                var (held, now, _, _) = await PassOfTwo();
+                // Asked for first but held last: it waits for the next pass.
+                var askedFirst = held(Tip - 5);
+                askedFirst.RequestVfxHeight = Tip - 40;
+                BtcAttestStore.SaveWithdrawal(askedFirst);
+                var heldFirst = held(Tip - 12);
+                var heldSecond = held(Tip - 10);
+                BtcWithdrawals.LargeTurnsForTests = new();
+                await Apply(Tip + 1); // the held rows enter the turns
+                await Apply(Tip + 1); // the pass: its two rows, matched to every payment
+                Assert.Equal(Tip, now(heldFirst).MatchMark!.Height);
+                Assert.Equal(Tip, now(heldSecond).MatchMark!.Height);
+                Assert.Equal(0, now(heldFirst).MatchMark!.Pass);
+                Assert.Null(now(askedFirst).MatchMark);
+                await Apply(Tip + 1); // the next pass
+                Assert.Equal(Tip, now(askedFirst).MatchMark!.Height);
+                Assert.Equal(2, BtcWithdrawals.LargeTurnsForTests!.Count);
             }
-            finally
-            {
-                (BtcWithdrawals.LargeVaultUnitsForTests, BtcWithdrawals.LargeTurnRowsForTests, BtcWithdrawals.PinBudgetStartsUsedForTests) = (null, null, null);
-                RestoreMatchHeights(prior);
-            }
+            finally { ResetPassSizes(); RestoreMatchHeights(prior); }
         }
 
         [Fact]
-        public async Task ATurnFilledByExitParts_StillTakesTheRowItsVaultWasChosenBy()
+        public async Task APassInParts_MovesItsRowsOn_AndAHalfDoneMarkStandsNowhere_UntilEveryPaymentIsMatched()
         {
             var prior = DevnetMatchHeights();
             (Globals.VaultShortfallSharedFromStartHeight, Globals.TakeoverPayoutBoundHeight) = (1, 1);
             try
             {
-                var (held, now) = await TurnOfTwo();
-                // Two exit parts held after the ordinary row: the vault is chosen by the ordinary row, the exit parts come first.
-                var exits = new[] { 5, 4 }.Select(ago => held(Tip - ago, true, false)).ToList();
-                var chooser = held(Tip - 20, false, false);
-                await Apply(Tip + 1);
-                Assert.Equal(Tip, now(chooser).MatchMark!.Height);
-                Assert.Equal(1, exits.Count(r => now(r).MatchMark?.Height == Tip));
-            }
-            finally
-            {
-                (BtcWithdrawals.LargeVaultUnitsForTests, BtcWithdrawals.LargeTurnRowsForTests, BtcWithdrawals.PinBudgetStartsUsedForTests) = (null, null, null);
-                RestoreMatchHeights(prior);
-            }
-        }
-
-        [Fact]
-        public async Task ATurnsRows_AreTakenByWhenTheyWereHeld_NotWhenTheyWereAskedFor()
-        {
-            var prior = DevnetMatchHeights();
-            (Globals.VaultShortfallSharedFromStartHeight, Globals.TakeoverPayoutBoundHeight) = (1, 1);
-            try
-            {
-                await Start();
-                (Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight, Globals.WithdrawalMatchBudgetHeight) = (1, 1, 1);
-                (BtcWithdrawals.LargeVaultUnitsForTests, BtcWithdrawals.LargeTurnRowsForTests) = (1, 2);
-                var vault = await CreateVault(Tip + 1, keyHolders: Signers);
-                await MineAndReport(Pay(vault.Script, 1_000));
-                var coin = BtcAttestStore.FreeCoinsOf(vault.Uid).First();
-                await MineAndReport(Spending(coin, (Elsewhere(), 300L), (vault.Script, 0L)));
-                while (Tip % BtcAttestRules.TakeRetryBlocks != 3) await Apply(Tip + 1);
-                VaultWithdrawalRow Held(long asked, long held)
+                var (held, now, vault, _) = await PassOfTwo(payments: 4);
+                var row = held(Tip - 3);
+                BtcWithdrawals.TurnUnitsForTests = 2; // one payment of one coin and two outputs a part
+                BtcWithdrawals.LargeTurnsForTests = new();
+                await Apply(Tip + 1); // into the turns
+                var parts = 0;
+                while (now(row).MatchMark is not { Pass: 0, Void: false } && parts < 20)
                 {
-                    var row = new VaultWithdrawalRow
+                    await Apply(Tip + 1);
+                    parts++;
+                    var mark = now(row).MatchMark!;
+                    if (mark.Pass > 0)
                     {
-                        Ref = $"{Guid.NewGuid():N}|{vault.Uid}", SmartContractUID = vault.Uid, RequestHash = Guid.NewGuid().ToString("N"), Requester = Signers[0].Address,
-                        AmountSats = 10_000, FeeRate = 5, RequestVfxHeight = asked, State = VaultWithdrawalState.Waiting,
-                        DestinationScriptHex = "0014" + Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(20)).ToLowerInvariant(),
-                        WaitingReason = BtcWithdrawals.PinBudgetWaitingReason, HeldSinceVfxHeight = held,
-                    };
-                    BtcAttestStore.SaveWithdrawal(row);
-                    return row;
+                        Assert.False(BtcWithdrawals.MarkStands(now(row), BtcWithdrawals.ShortfallOf(vault, Tip + 1), BtcAttestStore.ScriptRowsForVault(vault).Count));
+                        Assert.Equal(VaultWithdrawalState.Waiting, now(row).State);
+                    }
                 }
-                // Of three rows, a turn of two takes the two held first; the one asked for first but held last waits.
-                var askedFirst = Held(Tip - 40, Tip - 5);
-                var heldFirst = Held(Tip - 30, Tip - 12);
-                var heldSecond = Held(Tip - 20, Tip - 10);
-                BtcWithdrawals.PinBudgetStartsUsedForTests = 1_000_000;
-                await Apply(Tip + 1);
-                Assert.NotNull(BtcAttestStore.Withdrawal(heldFirst.Ref)!.MatchMark);
-                Assert.NotNull(BtcAttestStore.Withdrawal(heldSecond.Ref)!.MatchMark);
-                Assert.Null(BtcAttestStore.Withdrawal(askedFirst.Ref)!.MatchMark);
+                Assert.True(parts >= 4, $"{parts} parts for 4 payments one a part");
+                Assert.True(BtcWithdrawals.MarkStands(now(row), BtcWithdrawals.ShortfallOf(vault, Tip + 1), BtcAttestStore.ScriptRowsForVault(vault).Count));
             }
-            finally
-            {
-                (BtcWithdrawals.LargeVaultUnitsForTests, BtcWithdrawals.LargeTurnRowsForTests, BtcWithdrawals.PinBudgetStartsUsedForTests) = (null, null, null);
-                RestoreMatchHeights(prior);
-            }
+            finally { ResetPassSizes(); RestoreMatchHeights(prior); }
         }
     }
 }

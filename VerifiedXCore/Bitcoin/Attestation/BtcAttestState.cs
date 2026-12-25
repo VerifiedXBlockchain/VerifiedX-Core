@@ -449,6 +449,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// are matched to it (none older can pay it then); otherwise it waits for its vault's next turn. Null elsewhere and below the height.
         /// </summary>
         public MatchMark? MatchMark { get; set; }
+        /// <summary>
+        /// From Globals.WithdrawalMatchBudgetHeight, on a large vault's row that needs a part of its vault's pass (BtcWithdrawals.RunLargeVaultTurn):
+        /// its place in the turns, the height it waits from as 19 digits, then its ref. Null on every other row and below the height.
+        /// </summary>
+        public string? TurnKey { get; set; }
         /// <summary>The coins its live transactions spend, each once, in the order they name them.</summary>
         public List<string> LiveCoins() => Pins.Where(p => !p.Dead).SelectMany(p => p.Inputs).Distinct(StringComparer.Ordinal).ToList();
         public string? SettledTxid { get; set; }
@@ -499,6 +504,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public long Since { get; set; }
         /// <summary>It no longer stands (the vault got shorter, its keys or the row's given back changed, or too much was written since): the row waits for its vault's turn.</summary>
         public bool Void { get; set; }
+        /// <summary>
+        /// Of a row in its vault's pass, not yet matched to every kept payment: the block the pass started in. Until the pass is complete the
+        /// mark stands nowhere (BtcWithdrawals.MarkStands), and the row is neither fixed, closed nor cancelled.
+        /// </summary>
+        public long Pass { get; set; }
+        /// <summary>
+        /// How far the row has been matched: to every kept payment of its vault up to this place in the change index (the payment's last
+        /// write's height, then its id). A pass's parts move it on; a figure outside the mark's cover takes it back to the start.
+        /// </summary>
+        public long UptoHeight { get; set; }
+        public string? UptoId { get; set; }
+        /// <summary>Whether <see cref="ShortSats"/> and <see cref="BackingSats"/> hold the cover of the parts so far (none before the first).</summary>
+        public bool Covered { get; set; }
     }
 
     public sealed class VaultPaymentRow
@@ -609,6 +627,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal held order index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             try { withdrawals.EnsureIndex(HeldVaultIndexName, HeldVaultIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal held vault index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            // A large vault's rows in the turns, by their place and by vault, and the rows of each vault's pass.
+            try { withdrawals.EnsureIndex(TurnIndexName, TurnIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal turn index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            try { withdrawals.EnsureIndex(TurnVaultIndexName, TurnVaultIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal turn vault index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            try { withdrawals.EnsureIndex(PassIndexName, PassIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal pass index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             // The waiting rows in the order a 30th block's retry tries them in: it reads as many as it can try.
             try { withdrawals.EnsureIndex(RetryOrderIndexName, RetryOrderIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal retry order index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
@@ -631,6 +656,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             payments.EnsureIndex(x => x.BitcoinHeight);
             payments.EnsureIndex(x => x.LastModifiedHeight);
             try { payments.EnsureIndex(PaymentChangedIndexName, PaymentChangedIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Payment vault and change index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            // And by id after the height: a large vault's pass reads its payments in parts, from where it stopped.
+            try { payments.EnsureIndex(PaymentChangedIdIndexName, PaymentChangedIdIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Payment vault and change index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             // Built whole at every start, never in a block: a node that ran an older build kept payments without them, and a stop between a
             // payment's write and its sum's would leave them short with the marker in place. Read one payment at a time.
@@ -712,6 +740,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 .OrderBy(r => r.Generation).ThenBy(r => r.SiblingOfScriptHex == null ? 1 : 0).ThenBy(r => r.ScriptHex, StringComparer.Ordinal).ToList();
         }
         private static long _scriptRowsForVaultCalls;
+
+
         /// <summary>Tests only: how many times every key of a vault was read.</summary>
         internal static long ScriptRowsForVaultCallsForTests => Interlocked.Read(ref _scriptRowsForVaultCalls);
 
@@ -1165,6 +1195,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (!reasonOnly) BtcWithdrawals.DropNote(row.Ref);
             if (row.State != VaultWithdrawalState.Waiting) row.HeldSinceVfxHeight = null; // held only while waiting (set from Globals.WithdrawalMatchBudgetHeight)
             if (row.State != VaultWithdrawalState.Waiting) row.MatchMark = null; // and marked: a row reopened is matched at its vault's next turn
+            if (row.State != VaultWithdrawalState.Waiting) row.TurnKey = null; // and out of the turns
             BtcWithdrawals.RowSaved(row);
             // No figure of a vault's held coins reads a withdrawal row (HeldCoinsVersion).
             if (!(reasonOnly && row.State == VaultWithdrawalState.Waiting)) NoteWritten(keepsHeldCoins: true);
@@ -1371,7 +1402,54 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return rows.Where(x => take(x) && keyOf(x) != null).OrderBy(x => keyOf(x), StringComparer.Ordinal).Take(most).ToList();
         }
 
+        private const string VaultKeyExpression = "IIF(LENGTH($.SmartContractUID) <= 200, $.SmartContractUID, '|long')";
+        private static string VaultKeyOf(string scUID) => scUID.Length <= 200 ? scUID : "|long";
         private static string D19(long n) => Math.Max(0, n).ToString("D19", System.Globalization.CultureInfo.InvariantCulture);
+
+        /// <summary>The index on a row's place in the large vaults' turns (<see cref="VaultWithdrawalRow.TurnKey"/>); '' for every other row.</summary>
+        internal const string TurnIndexExpression = "IIF($.TurnKey = null, '', $.TurnKey)";
+        internal const string TurnIndexName = "Turn";
+        /// <summary>The same by vault: whether a vault has a row in the turns is one look-up.</summary>
+        internal const string TurnVaultIndexExpression = "IIF($.TurnKey = null, '', " + VaultKeyExpression + ")";
+        internal const string TurnVaultIndexName = "TurnVault";
+        /// <summary>The index on the rows of a vault's pass (<see cref="MatchMark.Pass"/>): the vault UID; '' for every other row.</summary>
+        internal const string PassIndexExpression = "IIF($.MatchMark.Pass > 0, " + VaultKeyExpression + ", '')";
+        internal const string PassIndexName = "VaultPass";
+
+        /// <summary>The first waiting rows in the turns, in their order (<see cref="TurnIndexExpression"/>), at most <paramref name="most"/>.</summary>
+        internal static List<VaultWithdrawalRow> FirstInTurns(int most, LiteDatabase? db = null) =>
+            FirstByKey(TurnIndexExpression, most, 1, x => x.TurnKey, x => x.State == VaultWithdrawalState.Waiting, db);
+
+        /// <summary>Whether the vault (as stored on its rows) has a row in the turns.</summary>
+        internal static bool HasRowInTurns(string scUID, LiteDatabase? db = null) =>
+            (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Find(DbQuery.EQ(TurnVaultIndexExpression, VaultKeyOf(scUID)))
+                .Any(x => x.TurnKey != null && string.Equals(x.SmartContractUID, scUID, StringComparison.Ordinal));
+
+        /// <summary>The rows of the vault's pass, by ref (at most a pass's rows).</summary>
+        internal static List<VaultWithdrawalRow> PassRowsOf(string scUID, LiteDatabase? db = null) =>
+            (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Find(DbQuery.EQ(PassIndexExpression, VaultKeyOf(scUID)))
+                .Where(x => x.MatchMark is { Pass: > 0 } && x.State == VaultWithdrawalState.Waiting && string.Equals(x.SmartContractUID, scUID, StringComparison.Ordinal))
+                .GroupBy(x => x.Ref, StringComparer.Ordinal).Select(g => g.First()).OrderBy(x => x.Ref, StringComparer.Ordinal).ToList();
+
+        /// <summary>
+        /// The vault's oldest held rows by since when they are held (<see cref="HeldVaultIndexExpression"/>), at most <paramref name="most"/> that
+        /// <paramref name="take"/> accepts, read one at a time, no more than <paramref name="mostRead"/> read.
+        /// </summary>
+        internal static List<VaultWithdrawalRow> OldestHeldOf(string scUID, int most, Func<VaultWithdrawalRow, bool> take, LiteDatabase? db = null, int mostRead = int.MaxValue)
+        {
+            var key = VaultKeyOf(scUID);
+            var found = new List<VaultWithdrawalRow>();
+            var read = 0;
+            foreach (var x in (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Query()
+                         .Where(DbQuery.Between(HeldVaultIndexExpression, key + "|" + D19(0), key + "|" + D19(long.MaxValue))).OrderBy(BsonExpression.Create(HeldVaultIndexExpression)).ToEnumerable())
+            {
+                if (++read > mostRead) break;
+                if (x.State != VaultWithdrawalState.Waiting || !string.Equals(x.SmartContractUID, scUID, StringComparison.Ordinal) || !take(x)) continue;
+                found.Add(x);
+                if (found.Count >= most) break;
+            }
+            return found;
+        }
 
         private static List<VaultWithdrawalRow> HeldByPinBudget(LiteDatabase? db) =>
             (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Find(DbQuery.EQ(PinBudgetHeldIndexExpression, "held"))
@@ -1549,6 +1627,30 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>The index on a payment's vault and the block it was last written in (as <see cref="PaymentSeenIndexExpression"/>): those changed since a height.</summary>
         internal const string PaymentChangedIndexExpression = "IIF(LENGTH($.SmartContractUID) <= 200, $.SmartContractUID, '|long') + '|' + FORMAT($.LastModifiedHeight, 'D19')";
         internal const string PaymentChangedIndexName = "PaymentVaultChanged";
+        /// <summary>The same, then the payment's id: one place for every payment, in the order a large vault's pass reads them in.</summary>
+        internal const string PaymentChangedIdIndexExpression = PaymentChangedIndexExpression + " + '|' + $._id";
+        internal const string PaymentChangedIdIndexName = "PaymentVaultChangedId";
+
+        /// <summary>
+        /// The vault's kept payments after the place (<paramref name="afterHeight"/>, <paramref name="afterId"/>) in the change index (the
+        /// height of their last write, then their id), in that order, one at a time, with each one's place. Those seen before
+        /// <paramref name="seenFrom"/> are passed over but their place is given (a pass moves past them).
+        /// </summary>
+        internal static IEnumerable<(VaultPaymentRow? Row, long Height, string Id)> EachPaymentChangedAfter(string scUID, long afterHeight, string? afterId, long seenFrom, LiteDatabase? db = null)
+        {
+            var d = db ?? Db;
+            var collation = d.Collation;
+            var vaultKey = VaultKeyOf(scUID);
+            var from = vaultKey + "|" + Math.Max(0, afterHeight).ToString("D19", System.Globalization.CultureInfo.InvariantCulture) + "|" + (afterId ?? "");
+            var to = vaultKey + "|" + long.MaxValue.ToString("D19", System.Globalization.CultureInfo.InvariantCulture) + "|~";
+            foreach (var row in d.GetCollection<VaultPaymentRow>(Payments).Query().Where(DbQuery.Between(PaymentChangedIdIndexExpression, from, to))
+                         .OrderBy(BsonExpression.Create(PaymentChangedIdIndexExpression)).ToEnumerable())
+            {
+                if (string.IsNullOrEmpty(row.SmartContractUID) || collation.Compare(row.SmartContractUID, scUID) != 0) continue;
+                if (row.LastModifiedHeight < afterHeight || row.LastModifiedHeight == afterHeight && string.CompareOrdinal(row.Id, afterId ?? "") <= 0) continue;
+                yield return (row.SeenAtVfxHeight >= seenFrom ? row : null, row.LastModifiedHeight, row.Id);
+            }
+        }
 
         /// <summary>
         /// The vault's kept payments written after <paramref name="afterHeight"/> and seen from <paramref name="seenFrom"/>, one at a time as

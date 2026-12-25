@@ -660,6 +660,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 foreach (var held in inTurn)
                 {
                     if (done.Contains(held.Ref)) continue;
+                    EnterIfUnmarked(held, vfxHeight, db);
                     BeginRowReads();
                     if (!held.IsBridgeExit && PinBudgetSpent(vfxHeight, db))
                     {
