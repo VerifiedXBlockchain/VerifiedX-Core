@@ -200,8 +200,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// The key and address of seats with no registration or heartbeat that gives a key from <paramref name="from"/> on. The key
         /// is the one its last sign of life was signed with (<see cref="OwnKeyOf"/>: one block, whatever its age). The address is the
         /// one its row keeps, which every seat's does from the first change point of the roll call on (a seat without one has named
-        /// none), else the one its heartbeats without a key gave (<paramref name="addressOnly"/>). What that does not give is looked
-        /// up in the blocks below <paramref name="from"/> (<see cref="SearchEarlier"/>).
+        /// none, or had asked to leave by then, ValidatorSeats.ReadAddresses), else the one its heartbeats without a key gave
+        /// (<paramref name="addressOnly"/>). What that does not give is looked up in the blocks below <paramref name="from"/>
+        /// (<see cref="SearchEarlier"/>).
         /// </summary>
         private static IEnumerable<(string Address, (string PublicKey, string IPAddress) Contact)> ContactsBefore(List<VerifiedXCore.Services.ValidatorSeatRow> rows,
             IReadOnlyDictionary<string, string> addressOnly, long from, long tip)
@@ -211,6 +212,10 @@ namespace VerifiedXCore.Bitcoin.Services
             var rowsHaveAddresses = VerifiedXCore.Services.ValidatorSeats.SetInForceAt(tip + 1)?.MemberAddresses != null;
             string? AddressOf(VerifiedXCore.Services.ValidatorSeatRow r) => r.LastIPAddress ?? (addressOnly.TryGetValue(r.Address, out var ip) ? ip : null);
             SearchEarlier(rows.Where(r => !_ownKeys.ContainsKey(r.Address) || (AddressOf(r) == null && !rowsHaveAddresses)).Select(r => r.Address), from);
+            // One that has asked to leave or has left may be without an address though it named one. From the roll call's height a row
+            // takes every address its seat names, so only the blocks below that are searched, however long the chain grows.
+            if (rowsHaveAddresses)
+                SearchEarlier(rows.Where(r => AddressOf(r) == null && (r.LeaveRequestedAtHeight > 0 || r.ExitPointHeight > 0)).Select(r => r.Address), Math.Min(from, Globals.SeatRollCallHeight));
             foreach (var r in rows)
             {
                 var earlier = _earlierContacts.TryGetValue(r.Address, out var e) ? e : (Below: 0L, PublicKey: "", IPAddress: "");
