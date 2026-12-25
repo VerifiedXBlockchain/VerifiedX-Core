@@ -621,7 +621,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             payments.EnsureIndex(x => x.LastModifiedHeight);
             try { payments.EnsureIndex(PaymentChangedIndexName, PaymentChangedIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Payment vault and change index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
-            EnsurePaymentSizes(db); // built whole when its marker is missing: at start, never in a block
+            // Built whole at every start, never in a block: a node that ran an older build kept payments without them, and a stop between a
+            // payment's write and its sum's would leave them short with the marker in place. Read one payment at a time.
+            RebuildPaymentSizes(db);
             VerifiedXCore.Services.ValidatorBond.EnsureIndexes(db); // validator bonds are kept with the other height-stamped tables
             VerifiedXCore.Services.ValidatorSeats.EnsureIndexes(db); // and the seats, which are read from them
             VerifiedXCore.Services.SlashingEvidence.EnsureIndexes(db); // and the evidence recorded against validators
