@@ -4340,7 +4340,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 string? DelegationFor(string uid) => coordinatorAddress == null ? null
                     : VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.DelegationMessage(VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, uid, coordinatorAddress);
                 var delegationMessage = DelegationFor(ceremonyId);
-                var retrySessions = Enumerable.Range(1, Services.FrostMPCService.PreSignedAttemptsFor(signedStarts) - 1).Select(i =>
+                var retrySessions = Enumerable.Range(1, Services.FrostMPCService.PreSignedAttemptsFor(signedStarts, allValidators.Count) - 1).Select(i =>
                 {
                     var retrySessionId = RawCeremonySessionId(payload.OwnerAddress, VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight, coordinatorAddress);
                     var retryStart = startTimestamp + 2 * i;
@@ -4424,8 +4424,12 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     return JsonConvert.SerializeObject(new { Success = false, Message = feeRefusal });
 
                 // Optional pre-signed sessions for reruns (see PrepareMPCCeremonyRaw).
+                // No more of them than Prepare gives among the validators there are: each is three signatures to check here.
+                var retries = (payload.RetrySessions ?? new List<RawCeremonySession>()).Take(Services.FrostMPCService.PreSignedAttemptsFor(
+                    VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight),
+                    VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.CeremonyValidatorsNow()) - 1).ToList();
                 var retryAuths = new List<VerifiedXCore.Bitcoin.FROST.Models.PreSignedLeaderAuth>();
-                foreach (var retry in (payload.RetrySessions ?? new List<RawCeremonySession>()).Take(Services.FrostMPCService.PreSignedAttemptsFor(VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight)) - 1))
+                foreach (var retry in retries)
                 {
                     if (string.IsNullOrEmpty(retry.SessionId) || retry.SessionId == payload.SessionId
                         || !SignatureService.VerifySignature(payload.OwnerAddress, $"{retry.SessionId}.{payload.OwnerAddress}.{retry.StartTimestamp}", retry.StartSignature)
@@ -4459,7 +4463,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                             payload.DelegationSignature))
                         return JsonConvert.SerializeObject(new { Success = false, Message = "Invalid delegation signature" });
                     // Each rerun under the UID Prepare gave it, with the owner's delegation naming that UID.
-                    foreach (var retry in (payload.RetrySessions ?? new List<RawCeremonySession>()).Take(Services.FrostMPCService.PreSignedAttemptsFor(VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight)) - 1))
+                    foreach (var retry in retries)
                         if (string.IsNullOrEmpty(retry.ContractUid) || string.IsNullOrEmpty(retry.DelegationSignature)
                             || !SignatureService.VerifySignature(payload.OwnerAddress,
                                 VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.DelegationMessage(VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, retry.ContractUid, coordinator.Address),
@@ -4510,7 +4514,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     DelegationSignature = delegation?.Signature,
                     Coordinator = delegation?.Key,
                 };
-                foreach (var (retryAuth, retry) in retryAuths.Zip(payload.RetrySessions ?? new List<RawCeremonySession>()))
+                foreach (var (retryAuth, retry) in retryAuths.Zip(retries))
                 {
                     retryAuth.Coordinator = delegation?.Key;
                     retryAuth.DelegationSignature = delegation == null ? null : retry.DelegationSignature;

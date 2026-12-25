@@ -216,19 +216,15 @@ namespace VerifiedXCore.Services
         /// SetSynced after this streak — every committed block is consensus-validated against the
         /// state, so a clean streak is direct evidence of consistency. Resumes snapshot protection.</summary>
         private static int _cleanBlockStreak = 0;
-        private static bool _stateStatusVerified = false;
+        /// <summary>When the failure the streak counts for was marked: one marked later starts the count again.</summary>
+        private static DateTime? _streakFailedAt;
         public const int STATE_PROBATION_BLOCKS = 50;
 
         /// <summary>F.2: exposes the state-probation status for the Health endpoint.
-        /// Active = state trie still unverified (streak in progress toward STATE_PROBATION_BLOCKS).</summary>
-        public static (bool Active, int Streak) GetProbationStatus()
-        {
-            if (_stateStatusVerified)
-                return (false, _cleanBlockStreak);
-            // Not yet observed by the block loop — fall back to the persisted flag so a healthy
-            // node doesn't read as "on probation" before its first post-boot block.
-            return (!StateTreiStatusService.IsSynced(), _cleanBlockStreak);
-        }
+        /// Active = state trie still unverified (streak in progress toward STATE_PROBATION_BLOCKS). The persisted status is
+        /// asked each time: the state can be marked failed at any moment while the node runs, and is on probation from then on.</summary>
+        public static (bool Active, int Streak) GetProbationStatus() =>
+            (!StateTreiStatusService.IsSynced(), _cleanBlockStreak);
 
         /// <summary>
         /// STATE PROBATION: with automatic rebuilds removed, a dirty-flagged node keeps running on its existing state. Each
@@ -236,14 +232,21 @@ namespace VerifiedXCore.Services
         /// </summary>
         internal static void AdvanceProbation(Block block, bool stateApplied)
         {
-            if (_stateStatusVerified)
-                return;
-
-            if (StateTreiStatusService.IsSynced())
+            var status = StateTreiStatusService.GetStatus();
+            if (status?.IsSynced == true)
             {
-                _stateStatusVerified = true;
+                _cleanBlockStreak = 0;
+                return;
             }
-            else if (!stateApplied)
+
+            // Blocks applied before a failure say nothing about the state after it.
+            if (status?.LastSyncTime != _streakFailedAt)
+            {
+                _cleanBlockStreak = 0;
+                _streakFailedAt = status?.LastSyncTime;
+            }
+
+            if (!stateApplied)
             {
                 _cleanBlockStreak = 0;
             }
@@ -271,7 +274,7 @@ namespace VerifiedXCore.Services
             }
             else if (++_cleanBlockStreak >= STATE_PROBATION_BLOCKS && StateTreiStatusService.SetSynced(block.Height)) // not marked: asked again at the next block
             {
-                _stateStatusVerified = true;
+                _cleanBlockStreak = 0;
                 LogUtility.Log(
                     $"[ValidateBlock] STATE-PROBATION-PASSED: {STATE_PROBATION_BLOCKS} consecutive blocks applied cleanly on an " +
                     $"unverified state trie — marking synced at height {block.Height}. Snapshot protection resumes.",
@@ -320,11 +323,11 @@ namespace VerifiedXCore.Services
 
         private static string? _lastDigestTally;
 
-        /// <summary>Test seam: forgets the probation streak and verdict.</summary>
+        /// <summary>Test seam: forgets the probation streak, as a restart does.</summary>
         internal static void ResetProbationForTests()
         {
             _cleanBlockStreak = 0;
-            _stateStatusVerified = false;
+            _streakFailedAt = null;
         }
 
         public static void UpdateMemBlocks(Block block) => TxHashGuard.Add(block, Globals.LastBlock);
@@ -891,6 +894,7 @@ namespace VerifiedXCore.Services
             ConsensusCertificateVerifier.KeepReadFields(block);
 
             long? committedHeight = null; // set once the block is written: from then on a failure leaves the state behind it
+            var stateDone = false; // set once the block's writes to the state, and the settlements due at it, were made or marked as missing
             var judgingContents = false; // while only what the block's hash covers is judged: its fields and its transactions
             Action? undoCarriedRecord = null; // set once the block's record replaces siblings, cleared once the block is taken
 
@@ -961,6 +965,7 @@ namespace VerifiedXCore.Services
                     committedHeight = block.Height;
                     if (!await ApplyStateAsync(block))
                         StateTreiStatusService.SetIncompleteApply($"Incomplete state application at block {block.Height}.");
+                    stateDone = true;
                     foreach (Transaction transaction in block.Transactions)
                     {
                         //Adds receiving TX to wallet
@@ -2004,6 +2009,7 @@ namespace VerifiedXCore.Services
                             StateTreiStatusService.SetIncompleteApply($"Incomplete state application at block {block.Height}.");
                         }
                         await ReserveService.Run(); //updates treis for reserve pending txs
+                        stateDone = true;
 
                         AdvanceProbation(block, stateApplied);
 
@@ -2359,6 +2365,7 @@ namespace VerifiedXCore.Services
                     committedHeight = block.Height;
                     if (!await ApplyStateAsync(block))
                         StateTreiStatusService.SetIncompleteApply($"Incomplete state application at block {block.Height}.");
+                    stateDone = true;
                     DbContext.Commit();
                     return result;
                 }
@@ -2368,8 +2375,9 @@ namespace VerifiedXCore.Services
             catch (Exception ex) {
                 // The block and the state are separate stores: a failure after the block was written leaves the state behind
                 // it. Flagged first, so it is not snapshotted or trusted as synced whatever the rollback below does.
-                if (committedHeight != null)
-                    StateTreiStatusService.SetFailed($"An error after block {committedHeight} was committed: {ex.Message}");
+                // Once the state is in, a failure is the wallet's or the pool's, and holds nothing back.
+                if (committedHeight != null && !stateDone)
+                    StateTreiStatusService.SetIncompleteApply($"An error after block {committedHeight} was committed, before its state was in: {ex.Message}");
                 // A throw while the block's contents were judged (its transactions' amounts adding up past what a decimal
                 // holds, a transaction that cannot be read) that is no fault of this node is thrown on every node alike:
                 // the block is refused for its contents, as it is when a rule refuses it.
@@ -2381,7 +2389,7 @@ namespace VerifiedXCore.Services
                 DbContext.Rollback("BlockValidatorService.ValidateBlock()-14");
                 Console.WriteLine($"Error: {ex.ToString()}");
                 if (committedHeight != null)
-                    ErrorLogUtility.LogError($"[ValidateBlock] An error after block {committedHeight} was committed: {ex.Message}. The state trie is flagged.", "BlockValidatorService.ValidateBlock()");
+                    ErrorLogUtility.LogError($"[ValidateBlock] An error after block {committedHeight} was committed: {ex.Message}.{(stateDone ? "" : " The state trie is flagged.")}", "BlockValidatorService.ValidateBlock()");
             }
             finally
             {

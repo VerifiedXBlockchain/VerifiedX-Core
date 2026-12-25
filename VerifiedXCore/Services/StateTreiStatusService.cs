@@ -244,18 +244,17 @@ namespace VerifiedXCore.Services
         private static bool MarkIncomplete(string reason, bool burnCutOff)
         {
             StateData.HoldStateAppliedThroughBelowTip(); // the tip's writes may be among the missing ones: its digest is not read
-            SetFailed(reason);
             try
             {
                 var db = DbContext.DB_AccountStateTrei;
                 if (db == null) return false;
                 var col = db.GetCollection<StateTreiStatus>(COLLECTION_NAME);
-                var status = col.FindOne(x => true);
-                if (status == null) return false;
+                // One write: a failure recorded without the missing writes would be cleared by clean blocks.
+                var status = FailedRecord(col.FindOne(x => true), reason);
                 status.IncompleteApply = true;
                 if (burnCutOff) status.BurnCutOff = true;
-                col.Upsert(status);
-                StoreCheckpoint.Require(db);
+                ReplaceRecord(db, col, status);
+                LogUtility.Log($"[StateTreiStatusService] State trie marked as FAILED: {reason}", "StateTreiStatusService.SetIncompleteApply");
                 ErrorLogUtility.LogError($"{reason} Blocks that apply cleanly afterwards do not restore the writes it omitted: run rebuildstate, or restore a snapshot, to repair the state.",
                     "StateTreiStatusService.SetIncompleteApply");
                 return !burnCutOff || HeldForBurnRepair();

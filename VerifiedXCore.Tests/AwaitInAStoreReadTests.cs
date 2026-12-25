@@ -12,7 +12,7 @@ namespace VerifiedXCore.Tests
     /// <summary>
     /// No loop awaits while its read of a store is open. LiteDB ties a read to the thread it began on: when the loop goes on on
     /// another one, the store's lock stays held and no checkpoint gets the store any more. Read a page or a list first
-    /// (BlocksInOrder, SmartContractStateTrei.OneAtATime, ToList).
+    /// (BlocksInOrder, SmartContractStateTrei.OneByOne, ToList).
     /// </summary>
     public class AwaitInAStoreReadTests
     {

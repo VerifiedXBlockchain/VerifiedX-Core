@@ -15,7 +15,7 @@ using Xunit;
 namespace VerifiedXCore.Tests
 {
     /// <summary>
-    /// Stored blocks and contracts read for a loop that awaits (<see cref="BlocksInOrder"/>, SmartContractStateTrei.OneAtATime):
+    /// Stored blocks and contracts read for a loop that awaits (<see cref="BlocksInOrder"/>, SmartContractStateTrei.OneByOne):
     /// the same rows in the same order as one read of the store gives, and no lock left behind when the loop changes its thread.
     /// </summary>
     [Collection("DbContextSequential")]
@@ -160,19 +160,19 @@ namespace VerifiedXCore.Tests
 
             var contracts = SmartContractStateTrei.GetSCST();
             contracts.InsertBulk(Enumerable.Range(1, 300).Select(i => new SmartContractStateTrei { SmartContractUID = $"sc:{i}", OwnerAddress = "xOwner", ContractData = "c" }));
-            Assert.Equal((300, 0), await LoopOverThreads(DbContext.DB_SmartContractStateTrei, SmartContractStateTrei.OneAtATime(contracts.Query().ToEnumerable())));
+            Assert.Equal((300, 0), await LoopOverThreads(DbContext.DB_SmartContractStateTrei, SmartContractStateTrei.All()));
             Assert.Equal(0, Held(DbContext.DB_SmartContractStateTrei));
         }
 
         [Fact]
-        public void ContractsOneAtATime_AreTheSameContracts_WithoutOneThatIsGone()
+        public void ContractsOneByOne_AreTheSameContracts_WithoutOneThatIsGone()
         {
             var contracts = SmartContractStateTrei.GetSCST();
             contracts.InsertBulk(Enumerable.Range(1, 30).Select(i => new SmartContractStateTrei { SmartContractUID = $"sc:{i % 20}", OwnerAddress = "xOwner", ContractData = $"c{i}" }));
             var all = contracts.Query().ToEnumerable().Select(c => (c.Id, c.SmartContractUID, c.ContractData)).ToList();
-            Assert.Equal(all, SmartContractStateTrei.OneAtATime(contracts.Query().ToEnumerable()).Select(c => (c.Id, c.SmartContractUID, c.ContractData)));
+            Assert.Equal(all, SmartContractStateTrei.All().Select(c => (c.Id, c.SmartContractUID, c.ContractData)));
             var read = new List<long>();
-            foreach (var contract in SmartContractStateTrei.OneAtATime(contracts.Query().ToEnumerable()))
+            foreach (var contract in SmartContractStateTrei.All())
             {
                 if (read.Count == 0) contracts.Delete(all[5].Id);
                 read.Add(contract.Id);

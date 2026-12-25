@@ -227,23 +227,21 @@ namespace VerifiedXCore.Models
             var txContracts = allContracts.Where(contract => VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Names(contract, address));
 
             // Combine and return results
-            var result = ownerContracts.Union(txContracts).Distinct();
-            if (result.Any())
-                return result;
-
-            return null;
+            var result = ownerContracts.Concat(txContracts).Select(contract => contract.Id).Distinct().ToList();
+            return result.Count > 0 ? OneByOne(result) : null;
         }
 
         /// <summary>
-        /// The same contracts, for a loop that awaits between them: which they are is read first, then each is read by itself as
-        /// its turn comes, so no read of the store is open while the loop waits (see <see cref="BlocksInOrder"/>). One that is
-        /// gone by then is passed over.
+        /// The contracts with these ids, each read as it is asked for. For who reads their code, or waits, between them: a query of the
+        /// state left open meanwhile keeps the store's log from being moved, and where the loop goes on on another thread after a wait it
+        /// never ends (see <see cref="BlocksInOrder"/>). A store also takes a limited number of them. One that is gone by its turn is passed over.
         /// </summary>
-        internal static IEnumerable<SmartContractStateTrei> OneAtATime(IEnumerable<SmartContractStateTrei> contracts)
-        {
-            foreach (var id in contracts.Select(x => x.Id).Distinct().ToList())
-                if (GetSCST().FindById(id) is { } contract) yield return contract;
-        }
+        internal static IEnumerable<SmartContractStateTrei> OneByOne(IEnumerable<long> ids) =>
+            ids.Select(id => GetSCST()?.FindById(id)).Where(contract => contract != null).Select(contract => contract!);
+
+        /// <summary>Every contract, by <see cref="OneByOne"/>.</summary>
+        internal static IEnumerable<SmartContractStateTrei> All() =>
+            OneByOne(GetSCST()?.Query().Select(x => new { x.Id }).ToEnumerable().Select(x => x.Id).ToList() ?? new List<long>());
 
         public static void SaveSmartContract(SmartContractStateTrei scMain)
         {

@@ -173,6 +173,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 case TransactionType.FINALITY_VOTES:
                 {
                     var votes = VerifiedXCore.Services.Finality.Parse(tx.Data, height);
+                    // As a vote posted alone (FinalityVotePool.Receive): no signature is this long, and checking one takes longer the longer it is.
+                    if (admission && votes?.Any(v => v.Signature.Length > VerifiedXCore.Services.BlockStaging.MaxAttestationSignatureChars) == true)
+                        return (false, "Finality votes refused: a vote's signature is too long.");
                     // A vote already held is refused before any vote is checked, as a report's copy is: a held
                     // transaction's votes wrapped anew, or some of them, carried a signature check each.
                     if (admission && votes != null && FinalityVotesInMempool(votes, tx.Hash))
@@ -792,7 +795,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // Nor do private transactions (Privacy.PrivateTransactionTypes.CutSender).
                 var hasSender = !string.IsNullOrEmpty(Privacy.PrivateTransactionTypes.CutSender(tx)) && !BtcAttestTx.IsAttestationType(tx.TransactionType);
                 if (hasSender && blockedSenders.Contains(tx.FromAddress)) continue;
-                if (TryRegister(tx, state).Ok) result.Add(tx);
+                bool fits;
+                try { fits = TryRegister(tx, state).Ok; }
+                catch (VerifiedXCore.Data.NodeStateFaultException) { fits = false; } // this node cannot tell now: it waits, and does not cost the block
+                if (fits) result.Add(tx);
                 else if (hasSender) blockedSenders.Add(tx.FromAddress);
             }
             return result;

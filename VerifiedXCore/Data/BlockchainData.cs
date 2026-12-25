@@ -625,6 +625,9 @@ namespace VerifiedXCore.Data
             var block = GetBlocks().FindOne(x => true);
             return block;
         }
+        /// <summary>The hash of this node's block at <paramref name="height"/>, or null when it holds none: read without the block's transactions, so it costs the same for a full block as for an empty one.</summary>
+        public static string? GetBlockHashByHeight(long height) => GetBlocks().Query().Where(x => x.Height == height).Select(x => x.Hash).FirstOrDefault();
+
         public static Block? GetBlockByHeight(long height)
         {
             var blocks = GetBlocks();

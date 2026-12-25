@@ -66,7 +66,8 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// The coordinator's own loop, and this validator's own start route in the place of every validator that does not fail: all are full,
         /// the fee is paid once, and as many validators as the floor can spare fail at the last step, one attempt after another. Or, once
-        /// the fee counts no more, a few validators more count on the network, and each of them has places for fewer ceremonies.
+        /// the fee counts no more, a few validators more count on the network, and each of them has places for fewer ceremonies. Or each of
+        /// the others has no room for a moment in one start of <paramref name="hasNoRoomOnceIn"/>: this validator's place is had more often then.
         /// </summary>
         [Theory]
         [InlineData(40, true, false)]
@@ -74,7 +75,9 @@ namespace VerifiedXCore.Tests
         [InlineData(162, false, false)] // the owner's own node, not a web wallet's coordinator
         [InlineData(512, true, false)]
         [InlineData(500, true, true)]
-        public async Task ACreationThatPaid_CompletesWithAsManySlowFailingValidatorsAsTheFloorCanSpare(int n, bool webWallet, bool moreCount)
+        [InlineData(512, true, false, 1_000)]
+        [InlineData(512, false, false, 1_000)]
+        public async Task ACreationThatPaid_CompletesWithAsManySlowFailingValidatorsAsTheFloorCanSpare(int n, bool webWallet, bool moreCount, int hasNoRoomOnceIn = 0)
         {
             using var server = await ParticipantServer();
             using var gate = Gate(atTheHeight: true);
@@ -89,6 +92,7 @@ namespace VerifiedXCore.Tests
             var all = Enumerable.Range(0, n).Select(i => new VBTCValidator { ValidatorAddress = $"xK{i:D3}", IPAddress = "127.0.0.1" }).ToList();
             var failing = all.Skip(needed).Select(v => v.ValidatorAddress).ToHashSet(StringComparer.Ordinal);
             var (now, paidAt, paid) = (0, 0, 0);
+            var random = new Random(1);
             void Passes(int seconds)
             {
                 now += seconds;
@@ -106,6 +110,7 @@ namespace VerifiedXCore.Tests
                 var (start, sign) = NextStart(webWallet, owner);
                 var (status, body) = await TryStart(server, StartedFrom, start);
                 Assert.True(PlacesTaken() <= places);
+                var attemptTook = status == HttpStatusCode.OK ? SlowAttemptSeconds : 5;
                 if (status != HttpStatusCode.OK)
                 {
                     Assert.Contains(DkgPriorityFee.Marker, body);
@@ -115,6 +120,12 @@ namespace VerifiedXCore.Tests
                         attempt.Busy.Add(a);
                     }
                 }
+                else if (hasNoRoomOnceIn > 0 && here.Where(a => !failing.Contains(a) && random.Next(hasNoRoomOnceIn) == 0).ToList() is { Count: > 0 } full)
+                {
+                    foreach (var a in full) attempt.Failed[a] = "refused the DKG start (HTTP 429)";
+                    attempt.Busy.UnionWith(full);
+                    attemptTook = 5;
+                }
                 else if (here.FirstOrDefault(failing.Contains) is { } slow) attempt.Failed[slow] = "did not finish the key ceremony";
                 else
                 {
@@ -123,7 +134,7 @@ namespace VerifiedXCore.Tests
                 }
                 await Abort(server, AbortOf(start, sign));
                 OthersTakeEveryFreePlace();                                         // whatever the abort left free
-                Passes(status == HttpStatusCode.OK ? SlowAttemptSeconds : 5);
+                Passes(attemptTook);
                 return attempt;
             };
             FrostMPCService.FrostDkgRun run;
@@ -150,6 +161,7 @@ namespace VerifiedXCore.Tests
 
             Assert.True(run.Result != null, $"{run.Error} after {run.Attempts} attempts");
             Assert.Equal((needed, 1, n - needed), (run.Result!.ParticipantAddresses.Count, paid, run.Excluded.Count));
+            if (hasNoRoomOnceIn > 0) Assert.True(run.Attempts > 70, $"{run.Attempts} attempts");  // more than a place was kept for
             Assert.True(now - paidAt >= FeeCountsSeconds, "the fee counted to the end");
         }
 
@@ -245,7 +257,7 @@ namespace VerifiedXCore.Tests
             await RefusedForTheFee(server, NextStart(true, owner).Start);
 
             await HasAPlaceKept();
-            Assert.Single(KeptPlaces()).Starts = FrostMPCService.MaxDkgAttempts - 1;
+            Assert.Single(KeptPlaces()).Starts = FrostMPCService.MaxCreationAttempts(512) - 1; // as many validators as FewPlaces says there are
             var (last, signLast) = NextStart(true, owner);
             await Taken(server, last);
             await Abort(server, AbortOf(last, signLast));
