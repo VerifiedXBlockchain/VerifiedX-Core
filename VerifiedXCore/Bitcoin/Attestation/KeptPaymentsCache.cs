@@ -386,13 +386,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Tests only: what the sets' indexes by destination have taken, in bytes, since the last <see cref="ClearForTests"/> (built ones only add).</summary>
         internal static long IndexBytesForTests => Interlocked.Read(ref _indexBytes);
 
+        /// <summary>
+        /// Where the index's hashes start: a random number drawn once per process, so no one can prepare scripts that share a hash on a
+        /// node (all of them would be gone through for each). Nothing nodes must agree on depends on it: the index only finds the payments
+        /// that may pay a destination, and every view compares the whole scripts (<see cref="Reduced"/> leaves out a payment that only
+        /// shares the hash), so two nodes with different numbers make the same views.
+        /// </summary>
+        private static readonly uint HashStart = BitConverter.ToUInt32(System.Security.Cryptography.RandomNumberGenerator.GetBytes(4));
+
         /// <summary>A script's hash for the index by destination: its bytes when hex, else its text (either case alike).</summary>
         private static uint HashOf(ReadOnlySpan<byte> bytes, bool text)
         {
-            var hash = text ? 0x9dc5811cu : 0x811c9dc5u;
+            var hash = ((0x811c9dc5u ^ HashStart) * 0x01000193u ^ (text ? 1u : 0u)) * 0x01000193u;
             foreach (var b in bytes) hash = (hash ^ b) * 0x01000193u;
             return hash;
         }
+
+        /// <summary>Tests only: the index's hash of a script written as hex.</summary>
+        internal static uint HashForTests(byte[] script) => HashOf(script, false);
 
         private static uint HashOfText(string text) => HashOf(System.Text.Encoding.UTF8.GetBytes(text.ToLowerInvariant()), true);
 
