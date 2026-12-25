@@ -284,7 +284,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     return $"{what} is waiting for its Bitcoin transaction to be fixed ({row.WaitingReason ?? "the vault's coins"}). That happens by itself as soon as the vault's coins allow. "
                         + (row.IsBridgeExit
                             ? row.CancelRequestedAtVfxHeight != null
-                                ? "Its holder has cancelled the exit while a part of it was held back: the exit is closed at its turn, each part matched first to the payments Bitcoin shows. A part paid is settled and the rest refunded part by part; with none paid the exit is cancelled and the burn refunded."
+                                ? "Its holder has cancelled the exit while a part of it was held back: the exit is closed at its turn, each part matched first to the payments Bitcoin shows. With none paid the exit is cancelled and the burn refunded. A part paid is settled, and the exit is paying: the parts not paid are refunded part by part to the exit's burner on Base, or, with no burner recorded, fixed and paid as any exit's. A part Bitcoin pays before that turn spends the cancel too: the other parts are then fixed and paid as any exit's, and one its vault cannot pay is refunded by rule."
                                 : $"If the exit cannot be fixed by block {BtcWithdrawals.ExpiresAtVfxHeight(row)} it is failed, its locks are restored and it is made again."
                             : $"If it cannot be fixed by block {BtcWithdrawals.ExpiresAtVfxHeight(row)} it is closed and the vBTC returned. "
                               + (row.CancelRequestedAtVfxHeight != null
