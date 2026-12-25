@@ -370,5 +370,39 @@ namespace VerifiedXCore.Tests
             Assert.True(met > 0);
             Assert.Empty(holders);
         }
+
+        /// <summary>
+        /// A block whose votes name an epoch no node can hold the block of is refused for its contents, so its producer is left out of the next
+        /// rounds: were it judged by no node, the same producer could be chosen for it again and again.
+        /// </summary>
+        [Theory]
+        [InlineData(50, 200_000_000_000_000_000)]
+        [InlineData(10, 999_999_999_999_999_999)]
+        public async Task ABlockWithAVoteForAnEpochNoNodeHolds_IsRefusedForItsContents(long epochBlocks, long epoch)
+        {
+            await Start();
+            var prior = (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.BitcoinAttestationRecordHeight);
+            try
+            {
+                (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.BitcoinAttestationRecordHeight) = (1, epochBlocks, 1);
+                ConsensusMessageFormatter.UseGenesisForTests(new string('b', 64));
+                var hash = new string('a', 64);
+                Assert.True(FinalityVote.HeightOf(epoch) < 0);
+                var vote = new FinalityVote
+                {
+                    ChainId = ConsensusMessageFormatter.ChainIdAt(FinalityVote.HeightOf(epoch)), SourceEpoch = 1, SourceHash = hash, TargetEpoch = epoch, TargetHash = hash,
+                    TargetCommitment = hash, Voter = "xNoSeatAndNoBond",
+                };
+                var votes = VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.Create(TransactionType.FINALITY_VOTES, Finality.ToData(new[] { new FinalityVotePool.Received(vote, "none") }));
+                var (tip, block) = (Tip, NextBlock(null, null, votes));
+                Assert.False(await BlockValidatorService.ValidateBlock(Relayed(block), false));
+                Assert.Equal((tip, true), (Tip, BlockValidatorService.WasRefusedForItsContents(block.Height, block.Hash)));
+            }
+            finally
+            {
+                ConsensusMessageFormatter.ForgetGenesisForTests();
+                (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.BitcoinAttestationRecordHeight) = prior;
+            }
+        }
     }
 }

@@ -286,6 +286,30 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The sender of a vote chooses its epochs. One no node can hold the block of, also one whose height is past what a number holds, is refused
+        /// by every node: only a block below the one judged can be missing on this node alone.
+        /// </summary>
+        [Theory]
+        [InlineData(62, "too near")]
+        [InlineData(63, "too near")]
+        [InlineData(1_000_000, "too near")]
+        [InlineData(922_337_203_685_477_580, "not this chain's checkpoint")]                                             // the last whose height is a number, and
+        [InlineData(922_337_203_685_477_581, "not this chain's checkpoint")]                                             // the first whose height is not
+        [InlineData(999_999_999_999_999_999, "not this chain's checkpoint")]
+        public async Task AVoteForAnEpochNoNodeHolds_IsRefused(long target, string refusedFor)
+        {
+            await ApplyThrough(621);
+            Globals.BitcoinAttestationRecordHeight = 1;
+            foreach (var source in new[] { 60, target - 1 })
+            {
+                var votes = BtcAttestTxValidator.Create(TransactionType.FINALITY_VOTES, Finality.ToData(new[] { Vote(_seats[0], source, target, Hex(8), Hex(9)) }));
+                var (taken, why) = await TransactionValidatorService.VerifyTX(votes, blockVerify: true, blockHeight: 622, blockTimestamp: TimeUtil.GetTime());
+                Assert.False(taken);
+                Assert.Contains(refusedFor, why);
+            }
+        }
+
+        /// <summary>
         /// The length of a vote's signature is looked at where a transaction is let in, not where a block is judged: every node, of this release
         /// or an earlier one, refuses such a vote there for the same reason, that the signature is not the voter's.
         /// </summary>

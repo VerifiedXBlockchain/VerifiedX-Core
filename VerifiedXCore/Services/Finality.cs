@@ -635,8 +635,10 @@ namespace VerifiedXCore.Services
             if (v.TargetEpoch < FinalityVote.EpochOf(height) - Globals.FinalityVoteKeepEpochs) return "the target is older than the epochs kept";
             if (!string.Equals(v.ChainId, ConsensusMessageFormatter.ChainIdAt(targetHeight), StringComparison.Ordinal)) return "the vote names another chain";
             // The target is well below this block, so whoever holds the chain up to here holds it: a node that does not, or that holds a justified
-            // checkpoint without its hash, has a fault of its own and says nothing of the vote.
-            if (BlockchainData.GetBlockHashByHeight(targetHeight) is not { } targetHash) throw new NodeStateFaultException($"Block {targetHeight}, which a vote is for, is not held on this node.");
+            // checkpoint without its hash, has a fault of its own and says nothing of the vote. An epoch above this block's own got here only because
+            // its height is past what a number holds: no node has a block there, and the vote is refused.
+            var targetHash = BlockchainData.GetBlockHashByHeight(targetHeight);
+            if (targetHash == null && v.TargetEpoch <= FinalityVote.EpochOf(height)) throw new NodeStateFaultException($"Block {targetHeight}, which a vote is for, is not held on this node.");
             if (!string.Equals(targetHash, v.TargetHash, StringComparison.OrdinalIgnoreCase)) return "the target is not this chain's checkpoint";
             var source = Checkpoints(db).FindById(v.SourceEpoch);
             if (source is { Justified: true } && string.IsNullOrEmpty(source.Hash)) throw new NodeStateFaultException($"The justified checkpoint of epoch {v.SourceEpoch} is held without its hash on this node.");
