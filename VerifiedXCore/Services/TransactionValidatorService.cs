@@ -403,7 +403,7 @@ namespace VerifiedXCore.Services
             // Data one JSON reader takes and another throws on, over text shaped as a date, does not read the same to every
             // rule below: refused at admission always, in a block from SameBlockReadsHeight. A withdrawal request this node holds
             // to put back on the chain was mined as it is, and goes in again while blocks still take it.
-            if ((blockHeight == null || blockHeight >= Globals.SameBlockReadsHeight) && (blockHeight == null && Data.CandidateFacts.Known(txRequest) is { } facts ? facts.DateTextRefusal : ConsensusData.DateTextRefusal(txRequest)) is { } dateTextError
+            if ((blockHeight == null || blockHeight >= Globals.SameBlockReadsHeight) && ConsensusData.DateTextRefusal(txRequest) is { } dateTextError
                 && (blockHeight != null || !Bitcoin.FROST.SignedRequestCarry.GoesBackAsMined(txRequest)))
                 return (false, dateTextError);
 

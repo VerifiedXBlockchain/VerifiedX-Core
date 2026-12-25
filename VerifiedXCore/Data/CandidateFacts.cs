@@ -96,6 +96,7 @@ namespace VerifiedXCore.Data
             NftStep = Safe(() => LedgerIntegrityRules.NftStepTextOf(tx, height), null);
             StoredBody = Safe(() => LedgerIntegrityRules.StoredBodyNamedBy(tx, height), null);
             DataChars = tx.Data?.Length ?? 0;
+            _textDigest = DigestOf(tx.Data);
             WithdrawalCount = Safe(() => BlockWithdrawalCap.CountOf(tx), 0);
             Bytes = MempoolSizeUtility.CandidateBytes(tx);
             NameClaim = Safe(() => TransactionData.NameClaimOf(tx), null);
@@ -145,6 +146,10 @@ namespace VerifiedXCore.Data
             var facts = ByHash.GetOrAdd(tx.Hash, _ => new CandidateFacts(tx, height));
             if (SameRules(facts.ReadAt, height))
                 return facts;
+            // Read again only from the text the kept facts were read from: a copy of the hash with other Data gets facts of its
+            // own, not kept, and the waiting row's stay as they are.
+            if (!facts.ReadFrom(tx))
+                return new CandidateFacts(tx, height);
             var again = new CandidateFacts(tx, height) { WaitedAt = facts.WaitedAt };
             ByHash[tx.Hash] = again;
             return again;
@@ -228,8 +233,22 @@ namespace VerifiedXCore.Data
         /// The facts of <paramref name="tx"/> when this node holds them (a row of its pool), read again if a rule's height was
         /// passed; null for one it holds none of, whose text the caller reads itself.
         /// </summary>
-        public static CandidateFacts? Known(Transaction tx) =>
-            !string.IsNullOrEmpty(tx?.Hash) && ByHash.ContainsKey(tx.Hash) ? Of(tx) : null;
+        public static CandidateFacts? Known(Transaction tx)
+        {
+            if (string.IsNullOrEmpty(tx?.Hash) || !ByHash.TryGetValue(tx.Hash, out var held)) return null;
+            // A copy of the hash that does not carry the text the facts were read from (a transaction handed in that its hash
+            // check is still to refuse) has none of them: by its length at once, by its digest where the facts would be read again.
+            if (held.DataChars != (tx.Data?.Length ?? 0)) return null;
+            var height = (Globals.LastBlock?.Height ?? 0) + 1;
+            return SameRules(held.ReadAt, height) || Ahead.ContainsKey(tx.Hash) || held.ReadFrom(tx) ? Of(tx) : null;
+        }
+
+        /// <summary>Whether <paramref name="tx"/> carries the text these facts were read from (its SHA-256).</summary>
+        private bool ReadFrom(Transaction tx) => _textDigest.AsSpan().SequenceEqual(DigestOf(tx.Data));
+
+        private static byte[] DigestOf(string? text) => System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text ?? ""));
+
+        private readonly byte[] _textDigest;
 
         /// <summary>The activation heights, sorted: read from Globals when a proposal starts (<see cref="KeepOnly"/>) and on first use.</summary>
         private static long[]? _ruleHeights;

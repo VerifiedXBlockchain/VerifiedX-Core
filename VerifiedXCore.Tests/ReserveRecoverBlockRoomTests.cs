@@ -2421,6 +2421,64 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A copy of a waiting row's hash with other Data, handed to the full check (as the node's raw transaction routes do) after
+        /// a rule's height has come and before the row's facts were read again for it: the copy is refused, and the waiting row's
+        /// facts are not read from it.
+        /// </summary>
+        private async Task ACopyIsCheckedAfterARulesHeight(Transaction pooled, string copysData, Func<Task> thenPropose)
+        {
+            var prior = Globals.ContractTextReadCountHeight;
+            try
+            {
+                Globals.ContractTextReadCountHeight = Globals.LastBlock.Height + 2; // the block after the next
+                CandidateFacts.ReadRuleHeights();
+                Globals.LastBlock = new Block { Height = Globals.LastBlock.Height + 1, Hash = "a block on" }; // the next block is the rule's
+                var copy = JsonConvert.DeserializeObject<Transaction>(JsonConvert.SerializeObject(pooled))!;
+                copy.Data = copysData; // its hash still the waiting row's
+                Assert.False((await TransactionValidatorService.VerifyTX(copy)).Item1);
+                Assert.Null(CandidateFacts.Known(copy));
+                await thenPropose();
+            }
+            finally { Globals.ContractTextReadCountHeight = prior; CandidateFacts.ReadRuleHeights(); }
+        }
+
+        /// <summary>A waiting payment stays and is proposed when a copy of its hash with text no date can hold was checked meanwhile.</summary>
+        [Fact]
+        public async Task APaymentStaysAndIsProposed_AfterACopyOfItsHashWithOtherDataIsChecked()
+        {
+            var payment = Paying(Funded(), TimeUtil.GetTime() - 50);
+            Pooled(payment);
+            MempoolEvictionUtility.NoteInserted(payment);
+            await ACopyIsCheckedAfterARulesHeight(payment, "{\"Note\":\"" + SameBlockReadsTests.OddText + "\"}", async () =>
+            {
+                var chosen = await TransactionData.ProcessTxPool();
+                Assert.Contains(chosen, t => t.Hash == payment.Hash);
+                Assert.True(InPool(payment));
+                Assert.Null(CandidateFacts.Of(payment).DateTextRefusal);
+            });
+        }
+
+        /// <summary>Of two bridge locks of one lock id, one is proposed when a copy of the second's hash naming another id was checked meanwhile.</summary>
+        [Fact]
+        public async Task OfTwoLocksOfOneId_OneIsProposed_AfterACopyOfTheSecondsHashWithAnotherIdIsChecked()
+        {
+            var prior = Globals.BridgeLockIdClaimHeight;
+            Globals.BridgeLockIdClaimHeight = 1;
+            try
+            {
+                var locks = LocksOfOneId(2, TimeUtil.GetTime() - 60);
+                foreach (var tx in locks) { Pooled(tx); MempoolEvictionUtility.NoteInserted(tx); }
+                await ACopyIsCheckedAfterARulesHeight(locks[1], locks[1].Data!.Replace("one-lock-id", "another-lock-id"), async () =>
+                {
+                    var chosen = await TransactionData.ProcessTxPool();
+                    Assert.Single(chosen, t => t.TransactionType == TransactionType.VBTC_V2_BRIDGE_LOCK);
+                    Assert.Equal("one-lock-id", CandidateFacts.Of(locks[1]).BridgeData?.LockId);
+                });
+            }
+            finally { Globals.BridgeLockIdClaimHeight = prior; }
+        }
+
+        /// <summary>
         /// A row whose Data carries text written as a date that no date can hold, kept in the pool from before (a mempool now
         /// refuses it): a proposal finds it dead from its facts and removes it, with no full check and no read of its text
         /// outside the checks; the payment beside it is proposed.
