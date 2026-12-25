@@ -153,6 +153,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 window = Math.Max(window, Globals.SeatSuspendedExitBlocks + Math.Max(Globals.SeatSignOfLifeBlocks, Globals.SeatSuspendBlocks) + 2 * Globals.SeatChangePointBlocks);
             window = Math.Min(int.MaxValue, window);
             var latest = new Dictionary<string, (string PublicKey, string IPAddress)>(StringComparer.Ordinal);
+            var addressOnly = new Dictionary<string, string>(StringComparer.Ordinal);                         // from those that give no key
             foreach (var (height, tx) in VBTCValidatorRegistry.ValidatorTxsWithin(tip, (int)window))
             {
                 if (tx.TransactionType != VerifiedXCore.Models.TransactionType.VBTC_V2_VALIDATOR_REGISTER
@@ -169,6 +170,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     var known = latest.TryGetValue(tx.FromAddress, out var k) ? k : ("", "");
                     var key = !string.IsNullOrEmpty(pub) ? pub! : known.Item1;
                     if (key.Length > 0) latest[tx.FromAddress] = (key, !string.IsNullOrEmpty(ip) ? ip! : known.Item2);
+                    else if (!string.IsNullOrEmpty(ip)) addressOnly[tx.FromAddress] = ip!;
                 }
                 catch { }
             }
@@ -178,7 +180,7 @@ namespace VerifiedXCore.Bitcoin.Services
             foreach (var address in _earlierContacts.Keys.Where(latest.ContainsKey).ToList()) _earlierContacts.TryRemove(address, out _);
             var others = VerifiedXCore.Services.ValidatorSeats.AllRows()
                 .Where(r => !latest.ContainsKey(r.Address) && (r.State != VerifiedXCore.Services.SeatState.Out || r.LastSignOfLifeHeight >= from)).ToList();
-            foreach (var (address, contact) in ContactsBefore(others, from, tip)) latest[address] = contact;
+            foreach (var (address, contact) in ContactsBefore(others, addressOnly, from, tip)) latest[address] = contact;
             return latest;
         }
 
@@ -197,20 +199,24 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// The key and address of seats with no registration or heartbeat that gives a key from <paramref name="from"/> on. The key
-        /// is the one its last sign of life was signed with (<see cref="OwnKeyOf"/>: one block, whatever its age), the address the
-        /// one its row keeps from Globals.SeatRollCallHeight. What that does not give is looked up in the blocks below
-        /// <paramref name="from"/> (<see cref="SearchEarlier"/>).
+        /// is the one its last sign of life was signed with (<see cref="OwnKeyOf"/>: one block, whatever its age). The address is the
+        /// one its row keeps, which every seat's does from the first change point of the roll call on (a seat without one has named
+        /// none), else the one its heartbeats without a key gave (<paramref name="addressOnly"/>). What that does not give is looked
+        /// up in the blocks below <paramref name="from"/> (<see cref="SearchEarlier"/>).
         /// </summary>
-        private static IEnumerable<(string Address, (string PublicKey, string IPAddress) Contact)> ContactsBefore(List<VerifiedXCore.Services.ValidatorSeatRow> rows, long from, long tip)
+        private static IEnumerable<(string Address, (string PublicKey, string IPAddress) Contact)> ContactsBefore(List<VerifiedXCore.Services.ValidatorSeatRow> rows,
+            IReadOnlyDictionary<string, string> addressOnly, long from, long tip)
         {
+            if (rows.Count == 0) yield break;
             FindOwnKeys(rows);
-            var rowsHaveAddresses = VerifiedXCore.Services.SeatRollCall.Active(tip);
-            SearchEarlier(rows.Where(r => !_ownKeys.ContainsKey(r.Address) || (r.LastIPAddress == null && !rowsHaveAddresses)).Select(r => r.Address), from);
+            var rowsHaveAddresses = VerifiedXCore.Services.ValidatorSeats.SetInForceAt(tip + 1)?.MemberAddresses != null;
+            string? AddressOf(VerifiedXCore.Services.ValidatorSeatRow r) => r.LastIPAddress ?? (addressOnly.TryGetValue(r.Address, out var ip) ? ip : null);
+            SearchEarlier(rows.Where(r => !_ownKeys.ContainsKey(r.Address) || (AddressOf(r) == null && !rowsHaveAddresses)).Select(r => r.Address), from);
             foreach (var r in rows)
             {
                 var earlier = _earlierContacts.TryGetValue(r.Address, out var e) ? e : (PublicKey: "", IPAddress: "");
                 var key = _ownKeys.TryGetValue(r.Address, out var own) ? own : earlier.PublicKey;
-                if (key.Length > 0) yield return (r.Address, (key, r.LastIPAddress ?? earlier.IPAddress));
+                if (key.Length > 0) yield return (r.Address, (key, AddressOf(r) ?? earlier.IPAddress));
             }
         }
 
