@@ -1269,7 +1269,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The checkpoint does not walk its epoch's folds: they are left, and the next epoch's folds delete them a part at a time
-        /// (the budget's entries a fold, the same on every node), all gone within the next epoch, over several busy epochs.
+        /// (shared evenly among the folds before the next checkpoint), all gone before it, over several busy epochs.
         /// </summary>
         [Fact]
         public void AnEpochsFolds_AreDeletedAPartAtATimeByTheNextEpochsFolds_NotByItsCheckpoint()
@@ -1289,14 +1289,20 @@ namespace VerifiedXCore.Tests
             Checkpoint(Gate + 10);
             Assert.Equal(deleted, CheckpointAccumulator.StaleEntriesDeletedForTests);
             Assert.Equal(entries, undo.Count());                                  // the checkpoint left them
+            var earlier = DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.FoldsCollection).FindAll().Select(f => f["_id"].AsInt32).ToHashSet();
             for (var b = 11; b <= 19; b++)
             {
                 var before = CheckpointAccumulator.StaleEntriesDeletedForTests;
                 Start(Gate + b);
-                Assert.InRange(CheckpointAccumulator.StaleEntriesDeletedForTests - before, 0, 2 * 50); // twice the budget at most, the same on every node
+                // Shared evenly among the folds at the starts of blocks Gate + 12 to Gate + 19 (Gate + 11's start built the
+                // checkpoint, and Gate + 20's fold is the one kept to spare): 400 / 8 a fold.
+                var expected = b == 11 ? 0 : 50;
+                Assert.Equal(expected, CheckpointAccumulator.StaleEntriesDeletedForTests - before);
                 var height = Gate + b;
                 At(height, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, 50).Select(i => new AccountStateTrei { Key = $"xNext{height}_{i:D2}", Balance = 1M }).ToList()));
             }
+            Assert.DoesNotContain(undo.FindAll(), e => earlier.Contains(e["Fold"].AsInt32));    // all gone before the next checkpoint
+            Assert.DoesNotContain(DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.FoldsCollection).FindAll(), f => earlier.Contains(f["_id"].AsInt32));
             // Several busy epochs: what is left of an earlier epoch's entries never grows past one epoch's.
             for (var epoch = 2; epoch <= 4; epoch++)
             {

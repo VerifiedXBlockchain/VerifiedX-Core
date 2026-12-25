@@ -1036,32 +1036,40 @@ namespace VerifiedXCore.Services
         internal static long StaleEntriesDeletedForTests;
 
         /// <summary>
-        /// The folds of an earlier epoch, which its checkpoint took in, and the elements they kept, are deleted a part at a time:
-        /// at each fold twice the fold budget's entries in small rows (<see cref="FoldEntries"/>), or what is left of them, oldest
-        /// first, so that the checkpoint's block does not walk them. Each fold makes at most about twice that many entries (a small
-        /// row's work makes at most one, but a later key folded with budget to spare makes two: its element and its entry in the
-        /// set), so the deletions keep up: what
-        /// is left of an epoch's is gone within the next epoch. The folds stay until their entries are gone; none of them is read again (they were
-        /// made from another kept value).
+        /// The folds of an earlier epoch, which its checkpoint took in, and the elements they kept, are deleted a part at a time,
+        /// oldest first, so that the checkpoint's block does not walk them. A fold deletes what is left of them shared evenly
+        /// among the folds left before the next checkpoint's block, one of them kept to spare, and at most twice the fold
+        /// budget's entries in small rows (<see cref="FoldEntries"/>); that most when what is left is not counted (folds kept
+        /// before folds counted their entries). Each fold makes at most twice that many entries (a small row's work makes at
+        /// most one, but a later key folded with budget to spare makes two: its element and its entry in the set), so the
+        /// deletions keep up: what is left of an epoch's is gone within the next epoch, and a busy epoch's costs each fold of
+        /// the next a share (an entry about 13 µs, a small row's fold about 0.3 ms). The folds stay until their entries are
+        /// gone; none of them is read again (they were made from another kept value).
         /// </summary>
-        private static void DeleteStaleFolds(LiteDatabase d, long through, string throughHash)
+        private static void DeleteStaleFolds(LiteDatabase d, long height, long through, string throughHash)
         {
             var stale = Folds(d).FindAll().Where(f => f["Base"].AsInt64 != through || f["BaseHash"].AsString != throughHash)
-                .Select(f => f["_id"].AsInt32).OrderBy(x => x).ToList();
+                .OrderBy(f => f["_id"].AsInt32).ToList();
             if (stale.Count == 0) return;
             var undo = UndoEntries(d);
-            var left = 2 * FoldEntries;
+            var epoch = Math.Max(1L, Globals.FinalityEpochBlocks);
+            // This fold (to block height) and the rest before the next checkpoint's, the one to its block before kept to spare.
+            var foldsLeft = Math.Max(1L, (height + epoch - 1) / epoch * epoch - height - 1);
+            var counted = stale.All(f => f.TryGetValue("Entries", out var n) && n.IsInt64);
+            var left = counted ? (int)Math.Clamp((stale.Sum(f => f["Entries"].AsInt64) + foldsLeft - 1) / foldsLeft, 1, 2L * FoldEntries) : 2 * FoldEntries;
             var began = d.BeginTrans();
             try
             {
-                foreach (var seq in stale)
+                foreach (var fold in stale)
                 {
+                    var seq = fold["_id"].AsInt32;
                     var asked = left;
                     var entries = undo.Find(BsonExpression.Create("Fold = @0", seq), limit: asked).Select(e => e["_id"]).ToList();
                     foreach (var id in entries) undo.Delete(id);
                     StaleEntriesDeletedForTests += entries.Count;
                     left -= entries.Count;
                     if (entries.Count < asked || !undo.Exists(BsonExpression.Create("Fold = @0", seq))) Folds(d).Delete(seq);   // its entries all gone
+                    else if (counted) { fold["Entries"] = Math.Max(0L, fold["Entries"].AsInt64 - entries.Count); Folds(d).Update(fold); }
                     if (left <= 0) break;
                 }
                 if (began) d.Commit();
@@ -1216,7 +1224,7 @@ namespace VerifiedXCore.Services
                 if (through < Globals.CheckpointFoldHeight) return;              // the first checkpoint from the fold height builds it whole
                 // Folds taken back first, the budget's elements in small rows at a block start; while some are left, no fold is made.
                 if (!SettleFolds(d, meta, FoldEntries)) return;
-                DeleteStaleFolds(d, through, meta["ThroughHash"].AsString);
+                DeleteStaleFolds(d, height, through, meta["ThroughHash"].AsString);
                 var last = LastFold(d);
                 // What is folded: from the kept value's block, runs of rows in the folds' order, each from the start of a height
                 // to where its folds stopped (RegionsOf). The rows between two runs, and after the last, are not folded yet.
@@ -1517,7 +1525,7 @@ namespace VerifiedXCore.Services
                         ["PartialHeight"] = stop?.Height ?? -1L, ["PartialHash"] = stop is { } p ? BlockHashAt(p.Height) : "",
                         ["PartialTag"] = stop?.Tag ?? "", ["PartialKey"] = stop?.Key ?? BsonValue.Null,
                         ["Num"] = num.ToByteArray(isUnsigned: true, isBigEndian: false),
-                        ["Den"] = den.ToByteArray(isUnsigned: true, isBigEndian: false), ["Delta"] = delta,
+                        ["Den"] = den.ToByteArray(isUnsigned: true, isBigEndian: false), ["Delta"] = delta, ["Entries"] = (long)entries,
                         ["Regions"] = new BsonArray(merged.Skip(1).Select(r => (BsonValue)new BsonDocument
                         {
                             ["From"] = r.From, ["To"] = r.To, ["PartialHeight"] = r.Partial?.Height ?? -1L,
