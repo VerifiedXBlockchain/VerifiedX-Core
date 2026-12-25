@@ -981,7 +981,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 // Not one that does not name this validator: it is never taken here, and somebody sending such starts
                                 // on, of attempts this validator sat out, would use up the room its leader's own are kept in.
                                 if (leaderSignedStart && request.ParticipantAddresses.Contains(Globals.ValidatorAddress ?? "") && why != FrostSessionStorage.DkgStartUsedReason && why != FrostSessionStorage.DkgStartsOfLeaderFullReason)
+                                {
                                     FrostSessionStorage.NoteDkgStartAskedForFee(request.SessionId, dkgNow, request.LeaderAddress, contentSigner);
+                                    UsedDkgStartStore.WaitUntilOnDisk();
+                                }
                             }
                             if (dkgLeaderRefusal == FrostSessionStorage.DkgRoomFullReason && leaderSignedStart)
                                 dkgLeaderRefusal = FrostSessionStorage.DkgStartRefusal(DkgSessionsBesideHeld(), dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, countRoom: false, replacesHeld: replacesHeld)
@@ -1160,6 +1163,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = reason, PriorityFeeThatWins = feeThatWins }));
                                 return;
                             }
+                            UsedDkgStartStore.WaitUntilOnDisk();
                             if (superseded > 0)
                                 LogUtility.Log($"[FROST] DKG start for {request.SmartContractUID}: leader {request.LeaderAddress} restarted; superseded {superseded} stale session(s).", "FrostStartup.DKGStart.Started");
 
@@ -2384,6 +2388,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                         var givenUp = dkgAbortSigner == null ? null : FrostSessionStorage.GiveUpDkgStartAskedForFee(request.SessionId, request.LeaderAddress, dkgAbortSigner, startUnknown);
                         var aborted = givenUp != null && FrostSessionStorage.AbortDkg(givenUp);
                         if (request.Finished && dkgAbortSigner != null) FrostSessionStorage.GiveBackDkgPlace(request.SessionId, request.LeaderAddress, dkgAbortSigner);
+                        UsedDkgStartStore.WaitUntilOnDisk();
                         if (aborted) LogUtility.Log($"[FROST] DKG session {request.SessionId} given up by its leader {request.LeaderAddress}.", "FrostStartup.DKGAbort");
                         context.Response.StatusCode = StatusCodes.Status200OK;
                         await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = true, Aborted = aborted }));

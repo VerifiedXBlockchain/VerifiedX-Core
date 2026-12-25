@@ -59,6 +59,17 @@ namespace VerifiedXCore.Bitcoin.FROST
             return Add(start);
         }
 
+        /// <summary>
+        /// Returns once the starts and the kept places written so far are on disk, for a start that is about to be answered: one that a kill or a
+        /// power cut took back would be new after the restart, and a copy of it would be taken. Waited for outside the locks they are noted
+        /// under. Where the disk does not keep up the answer is given all the same, as for a start that could not be written.
+        /// </summary>
+        internal static void WaitUntilOnDisk()
+        {
+            if (DbContext.DB_vBTC is { } db && StoreCheckpoint.OnDisk(db) is { } why)
+                ErrorLogUtility.LogError($"A key ceremony start is not known to be on disk: {why}.", "UsedDkgStartStore.WaitUntilOnDisk");
+        }
+
         internal static void Delete(int row)
         {
             if (row == 0) return;

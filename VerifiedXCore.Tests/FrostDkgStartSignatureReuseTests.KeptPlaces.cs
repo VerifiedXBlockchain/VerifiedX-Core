@@ -590,6 +590,41 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A start is answered once it is on disk that it is used, one that is taken, one that is refused and one that is given up: what the disk
+        /// held when the answer came is enough to know it after a restart.
+        /// </summary>
+        [Theory]
+        [InlineData("taken")]
+        [InlineData("refused")]
+        [InlineData("given up")]
+        public async Task AStart_IsAnsweredOnceItIsOnDiskThatItIsUsed(string way)
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var owner = Signers[3];
+            using var room = way == "refused" ? new FewPlaces(owner.Address) { Paid = 0M } : null;
+            if (way == "refused") OthersTakeEveryFreePlace();
+            var (start, sign) = NextStart(false, owner);
+            var prior = VerifiedXCore.Data.StoreCheckpoint.DurableWait;
+            VerifiedXCore.Data.StoreCheckpoint.DurableWait = TimeSpan.FromSeconds(60);
+            Action? held = NodeShutdownTests.HoldTheLogWriter(VerifiedXCore.Data.DbContext.DB_vBTC);
+            void Release() { held?.Invoke(); held = null; }
+            try
+            {
+                var asked = Task.Run(async () => way == "given up" ? (await Abort(server, EndOf(start, sign, 0))).Status : (await TryStart(server, StartedFrom, start)).Status);
+                Assert.True(SpinWait.SpinUntil(() => UsedDkgStartStore.Load().Count == 1, 30_000));
+                await Task.WhenAny(asked, Task.Delay(1_000));
+                Assert.False(asked.IsCompleted);
+                Release();
+                Assert.Equal(way == "refused" ? HttpStatusCode.TooManyRequests : HttpStatusCode.OK, await asked);
+            }
+            finally { Release(); VerifiedXCore.Data.StoreCheckpoint.DurableWait = prior; }
+            Assert.Equal(start.SessionId, NodeShutdownTests.FromFiles(NodeShutdownTests.CopyOfTheFiles(), VerifiedXCore.Data.DbContext.RSRV_DB_VBTC,
+                db => db.GetCollection(UsedDkgStartStore.Collection).FindAll().Single()["SessionId"].AsString));
+        }
+
+        /// <summary>
         /// The database trims text and keeps an empty one as none. A start under an id that is not the same there is refused, whether or not a place is
         /// free, and leaves nothing to restore. The ids coordinators make are taken as before.
         /// </summary>
