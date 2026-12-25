@@ -2015,5 +2015,240 @@ namespace VerifiedXCore.Tests
             Assert.True(await TransactionData.AddToPool(tx));
             Assert.True(CandidateFacts.Holds(tx.Hash));
         }
+
+        private static Transaction BridgeLock((PrivateKey Key, string Pub, string Address) from, string pad, long at) => Sign(new Transaction
+        {
+            FromAddress = from.Address, ToAddress = from.Address, Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.VBTC_V2_BRIDGE_LOCK,
+            Data = "{\"Function\":\"VBTCBridgeLock()\",\"ContractUID\":\"a:1\",\"LockId\":\"" + Guid.NewGuid().ToString("N") + "\",\"AmountSats\":30000,\"Pad\":[" + pad + "]}",
+        }, (from.Key, from.Pub), at);
+
+        /// <summary>
+        /// What a row's facts keep is plain values, never a parsed document, and no more than a few kilobytes a row whatever its
+        /// Data holds: 400 rows of 28 KB of dense Data of each kind (bridge locks with an array of 0, of [] and of {}, payments,
+        /// token transfers, RESERVE rows) keep at most MostFactsBytesPerRow each, where a bridge lock's parsed Data was over 1 MB.
+        /// </summary>
+        [Fact]
+        public void ARowsFacts_KeepAFewKilobytes_WhateverItsDataHolds()
+        {
+            const long MostFactsBytesPerRow = 8 * 1024;
+            var now = TimeUtil.GetTime();
+            string Dense(string item) => string.Join(",", Enumerable.Repeat(item, 28_000 / (item.Length + 1)));
+            var shapes = new List<Func<Transaction>>
+            {
+                () => BridgeLock(Funded(), Dense("0"), now - 60),
+                () => BridgeLock(Funded(), Dense("[]"), now - 60),
+                () => BridgeLock(Funded(), Dense("{}"), now - 60),
+                () => Paying(Funded(), now - 60, 28_000),
+                () => TokenCall(Funded(), "0123456789abcdef0123456789abcd99:1790600001", "xSomeone", now - 60),
+                () => Sign(new Transaction { FromAddress = NewReserve().Address, ToAddress = "Reserve_Base", Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.RESERVE,
+                    Data = "{\"Function\":\"Recover()\",\"Pad\":[" + Dense("0") + "]}" }, NewKey(), now - 60),
+            };
+            foreach (var shape in shapes)
+            {
+                var rows = Enumerable.Range(0, 400).Select(_ => shape()).ToList();
+                CandidateFacts.ForgetAllForTests();
+                var before = GC.GetTotalMemory(true);
+                foreach (var tx in rows) CandidateFacts.Note(tx);
+                var kept = (GC.GetTotalMemory(true) - before) / rows.Count;
+                Assert.True(kept <= MostFactsBytesPerRow, $"{rows[0].TransactionType}: {kept} bytes kept a row");
+                Assert.Equal(rows.Count, CandidateFacts.CountForTests);
+                GC.KeepAlive(rows);
+            }
+        }
+
+        /// <summary>
+        /// The bridge guard takes what the facts read of a row (BridgeIntraBlockGuard.Read) and reads no Data, and the precheck
+        /// takes the guard's refusals from the facts too: an unlock whose Allocations do not read is found dead with no read of
+        /// its text.
+        /// </summary>
+        [Fact]
+        public void TheBridgeGuardAndItsRefusals_AreTakenFromTheFacts()
+        {
+            var prior = Globals.BridgeAllocationsDrawnHeight;
+            Globals.BridgeAllocationsDrawnHeight = 1;
+            try { BridgeGuardFromFacts(); }
+            finally { Globals.BridgeAllocationsDrawnHeight = prior; CandidateFacts.ForgetAllForTests(); }
+        }
+
+        private void BridgeGuardFromFacts()
+        {
+            var height = Globals.LastBlock.Height + 1;
+            var lockRow = BridgeLock(Funded(), "0,0,0", TimeUtil.GetTime() - 10);
+            var from = Funded();
+            var unlock = Sign(new Transaction
+            {
+                FromAddress = from.Address, ToAddress = from.Address, Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.VBTC_V2_BRIDGE_UNLOCK,
+                Data = "{\"Function\":\"VBTCBridgeUnlock()\",\"Allocations\":[7]}",
+            }, (from.Key, from.Pub), TimeUtil.GetTime() - 10);
+            var (lockFacts, unlockFacts) = (CandidateFacts.Of(lockRow), CandidateFacts.Of(unlock));
+            Assert.NotNull(lockFacts.BridgeData);
+            Assert.NotNull(unlockFacts.BridgeUnreadable);
+            var reads = 0;
+            Transaction.TextReadForTests = () => Interlocked.Increment(ref reads);
+            string? dead;
+            try
+            {
+                Assert.True(VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(lockRow, new VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.State(), height, lockFacts.BridgeData).Ok);
+                dead = new ProposalPrecheck(height).DeadReason(unlock, unlockFacts);
+            }
+            finally { Transaction.TextReadForTests = null; }
+            Assert.Equal(unlockFacts.BridgeUnreadable, dead);
+            Assert.Equal(0, reads);
+        }
+
+        /// <summary>A stalled report's facts are read by many at once: hashing it (BtcReport.Hash) never takes its signatures from the others.</summary>
+        [Fact]
+        public void AStalledReportsFacts_KeepTheirSignatures_WhileManyHashIt()
+        {
+            var report = new VerifiedXCore.Bitcoin.Attestation.BtcReport { Signatures = new List<VerifiedXCore.Bitcoin.Attestation.BtcReportSignature>() };
+            var seen = 0;
+            System.Threading.Tasks.Parallel.For(0, 8, _ => { for (var i = 0; i < 200; i++) { report.Copy().Hash(); if (report.Signatures == null) Interlocked.Increment(ref seen); } });
+            Assert.Equal(0, seen);
+            Assert.NotNull(report.Signatures);
+        }
+
+        /// <summary>
+        /// A rule's height passed: the facts read before it count as missing, and the first proposal at the height reads only its
+        /// share of them (MempoolSizeUtility.FactsReadMsPerProposal at 50 ms a row: ten), not the whole pool; and the background
+        /// read, a few blocks before the height, reads them for it, so that the proposal at the height reads none.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AtARulesHeight_AProposalReadsOnlyItsShare_OrNoneWhenReadAhead(bool readAhead)
+        {
+            var prior = Globals.ContractTextReadCountHeight;
+            try
+            {
+                var now = TimeUtil.GetTime();
+                var rows = Enumerable.Range(0, 60).Select(i => Paying(Funded(), now - 300 + i, 20_000)).ToList();
+                foreach (var tx in rows) { Pooled(tx); MempoolEvictionUtility.NoteInserted(tx); }
+                Globals.ContractTextReadCountHeight = Globals.LastBlock.Height + 3; // a rule two blocks after the next
+                CandidateFacts.ReadRuleHeights();
+                if (readAhead) while (MempoolCleanupService.ReadPoolFacts() is > 0) { }
+                Globals.LastBlock = new Block { Height = Globals.LastBlock.Height + 2, Hash = "at the rule" }; // the next block is the rule's
+                using var slow = SlowRemovalsAndChecks(precheckMs: 1, fullCheckMs: 1, removalMs: 1, factsMs: 50);
+                var before = CandidateFacts.ReadsForTests;
+                var chosen = await TransactionData.ProcessTxPool();
+                var read = CandidateFacts.ReadsForTests - before;
+                Assert.NotEmpty(chosen);
+                if (readAhead) Assert.Equal(0, read);
+                else Assert.InRange(read, 1, MempoolSizeUtility.FactsReadMsPerProposal / 50 + 1);
+            }
+            finally { Globals.ContractTextReadCountHeight = prior; CandidateFacts.ReadRuleHeights(); }
+        }
+
+        /// <summary>The time the proposal spends before its lanes (loading the pool, its facts, the lanes' orders) is counted in the lanes' time: with 3 s of it the lanes check fewer.</summary>
+        [Fact]
+        public async Task TheTimeBeforeTheLanes_IsCountedInTheLanesTime()
+        {
+            var now = TimeUtil.GetTime();
+            foreach (var tx in Enumerable.Range(0, 60).Select(i => Paying(Funded(), now - 300 + i))) { Pooled(tx); MempoolEvictionUtility.NoteInserted(tx); }
+            async Task<int> ChecksWith(long loadMs)
+            {
+                using var slow = SlowRemovalsAndChecks(precheckMs: 1, fullCheckMs: 100, removalMs: 1);
+                var clockNow = TransactionData.ProposalMilliseconds;
+                var added = 0L;
+                TransactionData.ProposalMilliseconds = () => clockNow() + Interlocked.Read(ref added);
+                var priorLoaded = TransactionData.LoadedForTests;
+                TransactionData.LoadedForTests = () => Interlocked.Add(ref added, loadMs);
+                var checks = 0;
+                var seam = TransactionData.FullCheckingForTests;
+                TransactionData.FullCheckingForTests = t => { seam?.Invoke(t); checks++; };
+                try { await TransactionData.ProcessTxPool(); }
+                finally { (TransactionData.LoadedForTests, TransactionData.FullCheckingForTests) = (priorLoaded, seam); }
+                return checks;
+            }
+            var quick = await ChecksWith(0);
+            var slowLoad = await ChecksWith(3_000);
+            Assert.True(slowLoad < quick, $"{slowLoad} checks after a 3 s load, {quick} after none");
+        }
+
+        /// <summary>
+        /// The background read of the pool's facts: the mempool's upkeep starts it, it ends once nothing is left to read, and only
+        /// one pass runs at a time (another asked meanwhile returns at once).
+        /// </summary>
+        [Fact]
+        public async Task TheBackgroundRead_StartsWithTheUpkeep_EndsWhenDone_AndRunsOneAtATime()
+        {
+            var now = TimeUtil.GetTime();
+            var rows = Enumerable.Range(0, 20).Select(i => Paying(Funded(), now - 300 + i)).ToList();
+            foreach (var tx in rows) Pooled(tx);
+            CandidateFacts.ForgetAllForTests();
+            var priorRead = CandidateFacts.ReadingForTests;
+            using var gate = new ManualResetEventSlim(false);
+            using var inside = new ManualResetEventSlim(false);
+            CandidateFacts.ReadingForTests = _ => { inside.Set(); gate.Wait(5_000); };
+            try
+            {
+                var first = Task.Run(MempoolCleanupService.ReadPoolFacts);
+                Assert.True(inside.Wait(5_000));
+                Assert.Equal(-1, MempoolCleanupService.ReadPoolFacts()); // one at a time
+                gate.Set();
+                await first;
+            }
+            finally { CandidateFacts.ReadingForTests = priorRead; }
+            CandidateFacts.ForgetAllForTests();
+            MempoolCleanupService.Start();
+            try
+            {
+                for (var waited = 0; waited < 100 && !rows.All(r => CandidateFacts.Holds(r.Hash)); waited++) await Task.Delay(100);
+                Assert.All(rows, r => Assert.True(CandidateFacts.Holds(r.Hash))); // started with the upkeep, read them all
+                Assert.Equal(0, MempoolCleanupService.ReadPoolFacts()); // nothing left: it ends
+            }
+            finally { MempoolCleanupService.Stop(); }
+        }
+
+        /// <summary>A row the mempool evicts for room, stale evidence it drops, and a stale validator exit it drops each take their facts with them.</summary>
+        [Fact]
+        public void EvictionEvidenceAndLifecycleRemovals_DropTheRowsFacts()
+        {
+            var now = TimeUtil.GetTime();
+            var evicted = Paying(Funded(), now - 10);
+            Pooled(evicted); MempoolEvictionUtility.NoteInserted(evicted);
+            MempoolEvictionUtility.EvictLowestPriority(targetSize: 1); // room for nothing: it goes
+            Assert.False(InPool(evicted));
+            Assert.False(CandidateFacts.Holds(evicted.Hash));
+
+            var signer = Funded();
+            var row = StateData.GetSpecificAccountStateTrei(signer.Address)!;
+            row.Nonce = 5;
+            StateData.GetAccountStateTrei().UpdateSafe(row);
+            var evidence = Sign(new Transaction { FromAddress = signer.Address, ToAddress = signer.Address, Amount = 0.0M, Nonce = 1, TransactionType = TransactionType.VALIDATOR_EVIDENCE, Data = "{}" }, (signer.Key, signer.Pub), now - 10);
+            Pooled(evidence); CandidateFacts.Note(evidence);
+            MempoolEvictionUtility.DropStaleEvidence(TransactionData.GetPool(), new[] { evidence });
+            Assert.False(InPool(evidence));
+            Assert.False(CandidateFacts.Holds(evidence.Hash));
+
+            var staleExit = Sign(new Transaction { FromAddress = signer.Address, ToAddress = signer.Address, Amount = 0.0M, Fee = 0M, Nonce = 1, TransactionType = TransactionType.VBTC_V2_VALIDATOR_EXIT, Data = "{}" }, (signer.Key, signer.Pub), now - 10);
+            staleExit.TransactionRating = TransactionRating.A;
+            Assert.NotNull(TransactionData.GetPool().InsertSafe(staleExit)); CandidateFacts.Note(staleExit);
+            var newExit = new Transaction { FromAddress = signer.Address, ToAddress = signer.Address, Amount = 0.0M, Fee = 0M, Nonce = 5, TransactionType = TransactionType.VBTC_V2_VALIDATOR_EXIT, Data = "{}", Hash = "new exit", Timestamp = now };
+            MempoolEvictionUtility.SenderLimitRefusal(newExit);
+            Assert.False(InPool(staleExit));
+            Assert.False(CandidateFacts.Holds(staleExit.Hash));
+        }
+
+        /// <summary>Transfers admitted together have their facts read before the admission lock too.</summary>
+        [Fact]
+        public void TransfersAdmittedTogether_HaveTheirFactsReadOutsideTheLock()
+        {
+            var sender = Funded();
+            var now = TimeUtil.GetTime();
+            var transfers = Enumerable.Range(0, 3).Select(i =>
+            {
+                var tx = BadlySigned(sender, i, now - 10 + i, 0);
+                tx.Signature = SignatureService.CreateSignature(tx.Hash, sender.Key, sender.Pub);
+                tx.TransactionRating = TransactionRating.A;
+                return tx;
+            }).ToList();
+            var underLock = new List<bool>();
+            var prior = CandidateFacts.ReadingForTests;
+            CandidateFacts.ReadingForTests = _ => { lock (underLock) underLock.Add(System.Threading.Monitor.IsEntered(MempoolEvictionUtility.AdmitLock)); };
+            try { Assert.True(MempoolEvictionUtility.TryAdmitTransfersTogether(transfers, TransactionData.GetPool(), out var reason), reason); }
+            finally { CandidateFacts.ReadingForTests = prior; }
+            Assert.Equal(transfers.Count, underLock.Count);
+            Assert.DoesNotContain(true, underLock);
+        }
     }
 }

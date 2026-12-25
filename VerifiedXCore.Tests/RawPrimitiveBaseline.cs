@@ -97,7 +97,7 @@ namespace VerifiedXCore.Tests
             ["Bitcoin/Services/VBTCChainView.cs|contract-state"] = 1,
             ["Bitcoin/Services/VBTCChainView.cs|json-parse"] = 1,
             ["Bitcoin/Services/VBTCService.cs|contract-state"] = 9,
-            ["Bitcoin/Services/VBTCService.cs|json-parse"] = 6,
+            ["Bitcoin/Services/VBTCService.cs|json-parse"] = 4,
             ["Bitcoin/Services/VBTCService.cs|mempool-add"] = 8,
             ["Bitcoin/Services/VBTCValidatorRegistry.cs|json-parse"] = 3,
             ["Bitcoin/Services/VBTCWithdrawalStoreRebuildService.cs|contract-state"] = 1,
