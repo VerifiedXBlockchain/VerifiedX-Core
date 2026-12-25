@@ -408,30 +408,44 @@ namespace VerifiedXCore.Tests
             Assert.True(okBlock, whyBlock);
         }
 
-        /// <summary>A vault creation carrying a rewrite instead of a Mint() is refused, and from the gate by its own rules, not by the rewrite rules.</summary>
+        /// <summary>
+        /// A vault creation carrying a rewrite instead of a Mint() is refused on both sides of the gate. Outside a block the
+        /// state refuses it, since its contract exists, before any code is read. In a block the royalty rule refuses it below
+        /// the gate, and from the gate its own rules do, not the rewrite rules.
+        /// </summary>
         [Theory]
         [InlineData("Update()")]
         [InlineData("Evolve()")]
         public async Task AVaultCreationNamingARewrite_IsStillRefused_FromTheGate(string function)
         {
             var uid = NewUid();
-            Stored(uid, Evolving(uid, "first"));
+            var stored = Stored(uid, Evolving(uid, "first"));
             var creation = Call(function, uid, "", _minter, _owner.Address, TransactionType.VBTC_V2_CONTRACT_CREATE);
 
+            foreach (var tip in new Action[] { TipBelowGate, TipAtGate })
+            {
+                tip();
+                var (ok, why) = await Admit(creation);
+                Assert.False(ok);
+                Assert.Equal(LedgerIntegrityRules.VaultAlreadyMinted, why);
+            }
+            Assert.Equal(0, Reads(stored));
+
             TipBelowGate();
-            var (okBelow, whyBelow) = await Admit(creation);
+            var (okBelow, whyBelow) = await InBlock(creation, Gate - 1);
             Assert.False(okBelow);
             Assert.StartsWith(RoyaltyRefusal, whyBelow);
+            var below = Reads(stored);
+            Assert.True(below > 0);
 
             TipAtGate();
+            LedgerIntegrityRules.ForgetStoredFeatureReads();
             // The creation rules judge the body it carries (here none), and the creation branch takes Mint() only.
             const string refusal = "A vBTC V2 vault's contract code must read the same on every node at every time: it is empty.";
-            var (ok, why) = await Admit(creation);
-            Assert.False(ok);
-            Assert.Equal(refusal, why);
             var (okBlock, whyBlock) = await InBlock(creation, Gate);
             Assert.False(okBlock);
             Assert.Equal(refusal, whyBlock);
+            Assert.Equal(below, Reads(stored)); // not read for it
         }
 
         // ── What a kept answer is taken for ─────────────────────────────────────────────────────────────────────

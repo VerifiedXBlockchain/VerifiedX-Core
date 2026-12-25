@@ -103,8 +103,8 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// Registers the burn hash and lock IDs a bridge transaction claims. Returns false (with a
-        /// reason) when the block has already claimed any of them. Non-bridge transactions and
-        /// unparseable data pass through untouched.
+        /// reason) when the block has already claimed any of them. Non-bridge transactions pass through
+        /// untouched, and so does unparseable data below <see cref="Globals.SameBlockReadsHeight"/>.
         /// </summary>
         public static (bool Ok, string Reason) TryRegister(Transaction tx, State state, long? height = null) => TryRegister(tx, state, height, null);
 
@@ -121,9 +121,11 @@ namespace VerifiedXCore.Bitcoin.Services
 
             // From Globals.CanonicalReadsHeight Data is read with every string kept as written, as the transaction's own
             // rules read it: JObject.Parse turned a date-shaped lock id into a date in this node's time zone, so the locks a
-            // block claimed, and whether two of them were one, depended on where the node ran. What was read once for this
+            // block claimed, and whether two of them were one, depended on where the node ran. From Globals.SameBlockReadsHeight
+            // too, whichever of the two comes first, and Data that does not read is then refused. What was read once for this
             // height (the block producer's facts) is taken as it is; otherwise the Data is read now.
             var r = read != null && VerifiedXCore.Data.CandidateFacts.SameRules(read.At, at) ? read : ReadOf(tx, at);
+            if (r.Refusal is { } unreadable) return (false, unreadable);
             if (!r.Readable) return (true, "");
 
             // Bridge locks claim room under the ceiling: the block's locks together stay under it (BridgeLockCeiling, from
@@ -276,16 +278,16 @@ namespace VerifiedXCore.Bitcoin.Services
         /// once (<see cref="ReadOf"/>) and kept as plain values, never the parsed document: the lock id and amount of a lock,
         /// the Base burn of a completion or a failure, and of the others the burn they redeem, whether their Allocations cannot be
         /// read, why they name a lock they do not draw on, and the locks they claim. <see cref="Readable"/> is false when the
-        /// Data does not read.
+        /// Data does not read; <see cref="Refusal"/> is then why the guard refuses it (from Globals.SameBlockReadsHeight), or null.
         /// </summary>
         internal sealed record Read(long At, bool Readable, string? LockId, long Sats, string BaseBurn, string Burn, bool Unreadable,
-            string? NamesLockNotDrawn, IReadOnlyList<string> LockIds);
+            string? NamesLockNotDrawn, IReadOnlyList<string> LockIds, string? Refusal = null);
 
         /// <summary>Reads <see cref="Read"/> from <paramref name="tx"/> at <paramref name="at"/>, each field only for the kind that reads it, as TryRegister reads it.</summary>
         internal static Read ReadOf(Transaction tx, long at)
         {
             var none = new Read(at, false, null, 0, "", "", false, null, Array.Empty<string>());
-            if (ReadData(tx, at) is not { } jobj) return none;
+            if (ReadData(tx, at, out var refusal) is not { } jobj) return none with { Refusal = refusal };
             switch (tx.TransactionType)
             {
                 case TransactionType.VBTC_V2_BRIDGE_LOCK:
@@ -321,13 +323,20 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// A bridge transaction's Data as <see cref="TryRegister(Transaction, State, long?)"/> reads it at <paramref name="height"/> (from
-        /// Globals.CanonicalReadsHeight every string kept as written), or null when it does not read.
+        /// Globals.CanonicalReadsHeight or Globals.SameBlockReadsHeight every string kept as written), or null when it does not
+        /// read: from Globals.SameBlockReadsHeight with <paramref name="refusal"/>, the guard's reason to refuse it.
         /// </summary>
-        internal static JObject? ReadData(Transaction tx, long height)
+        internal static JObject? ReadData(Transaction tx, long height, out string? refusal)
         {
+            refusal = null;
             if (tx == null || !AppliesTo(tx.TransactionType) || string.IsNullOrWhiteSpace(tx.Data)) return null;
-            try { return height >= Globals.CanonicalReadsHeight ? ConsensusData.ParseObjectNoDates(tx.Data) : JObject.Parse(tx.Data); }
-            catch { return null; }
+            var readAsJudged = height >= Globals.SameBlockReadsHeight;
+            try { return height >= Globals.CanonicalReadsHeight || readAsJudged ? ConsensusData.ParseObjectNoDates(tx.Data) : JObject.Parse(tx.Data); }
+            catch (Exception ex) when (!readAsJudged || VerifiedXCore.Data.StateData.IsTransactionDataFault(ex))
+            {
+                if (readAsJudged) refusal = VerifiedXCore.Services.TransactionValidatorService.UnreadableDataPrefix + ex.Message;
+                return null;
+            }
         }
 
         /// <summary>

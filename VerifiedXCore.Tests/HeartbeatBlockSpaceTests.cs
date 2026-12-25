@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
+using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Data;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
@@ -115,6 +116,26 @@ namespace VerifiedXCore.Tests
             Assert.InRange(sized.Sum(t => JsonConvert.SerializeObject(t).Length), 1_000_000, 1_053_818);
             Assert.True(sized.Skip(4).Any());
             Assert.False(MempoolSizeUtility.InPriorityLane(pool.Single(t => t.Hash == "callback")));
+        }
+
+        /// <summary>
+        /// Finality votes are in the lane, every transaction of them: more than a megabyte of transfers dated earlier does not keep them
+        /// out of the block, and a checkpoint's votes are due within the next.
+        /// </summary>
+        [Fact]
+        public void FinalityVotes_AreInTheLane_AheadOfEarlierDatedTransfers()
+        {
+            var pool = Enumerable.Range(0, 30).Select(i => Tx($"transfer-{i}", $"xT{i}", 10 + i, TransactionType.VBTC_V2_TRANSFER, 40_000)).ToList();
+            foreach (var part in new[] { "a", "b" })
+            {
+                var votes = BtcAttestTxValidator.Create(TransactionType.FINALITY_VOTES, new string(part[0], 30_000), 900);
+                (votes.Hash, votes.TransactionRating) = ("votes-" + part, TransactionRating.A);
+                pool.Add(votes);
+            }
+
+            var sized = MempoolSizeUtility.SizeMempoolDown(pool);
+
+            Assert.Equal(new[] { "votes-a", "votes-b" }, sized.Take(2).Select(t => t.Hash).OrderBy(h => h));
         }
 
         /// <summary>
