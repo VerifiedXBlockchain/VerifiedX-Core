@@ -289,7 +289,7 @@ namespace VerifiedXCore.Tests
         private sealed class Restore : IDisposable { private readonly Action _undo; public Restore(Action undo) => _undo = undo; public void Dispose() => _undo(); }
 
         /// <summary>
-        /// Payments past their hour sort before the payments that can be taken (the lane's order is asserted), more than half the
+        /// Payments past their hour sort before the payments that can be taken (a tip is chosen that places them so), more than half the
         /// lane's time can precheck at 5 ms each. Once prechecks took that half, the next candidates go to their full checks, so
         /// the live payments are checked and proposed. Removal has its own allowance at the end; what it does not reach waits.
         /// </summary>
@@ -303,8 +303,15 @@ namespace VerifiedXCore.Tests
             MempoolEvictionUtility.InvalidateAdmissionStats();
             var payments = Enumerable.Range(0, 5).Select(i => OtherSend(i)).ToList();
             foreach (var p in payments) Assert.True(await PeerTakes(p));
-            var order = LaneOrder(MempoolSizeUtility.Lane.Payments);
-            Assert.True(dead.Max(d => order.IndexOf(d.Hash)) < payments.Min(p => order.IndexOf(p.Hash)), "the dead come first");
+            // Senders take their places by arrival and by the hash of the previous block and the sender in turn: a tip whose
+            // hash places the live payments' sender behind most of the dead.
+            List<string> order;
+            for (var n = 0; ; n++)
+            {
+                Globals.LastBlock = new Block { Height = Gate + 1, Hash = $"tip{n}" };
+                order = LaneOrder(MempoolSizeUtility.Lane.Payments);
+                if (dead.Count(d => order.IndexOf(d.Hash) < payments.Min(p => order.IndexOf(p.Hash))) >= 250) break;
+            }
 
             var chosen = await TransactionData.ProcessTxPool();
 
@@ -512,7 +519,7 @@ namespace VerifiedXCore.Tests
 
                 var order = new MempoolSizeUtility.BlockCut(rows, "h").Order(MempoolSizeUtility.Lane.Payments).Select(t => t.Hash).ToList();
 
-                Assert.Equal(ordinary.Select(o => o.Hash), order.Take(ordinary.Count));
+                Assert.Equal(ordinary.Select(o => o.Hash).OrderBy(h => h), order.Take(ordinary.Count).OrderBy(h => h)); // in their places
                 Assert.Equal(new[] { naming.Hash, waited.Hash }.OrderBy(h => h), order.Skip(ordinary.Count).OrderBy(h => h));
             }
             finally { Globals.TypeDefinedFieldsHeight = prior; }
@@ -2060,7 +2067,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Rows marked as ones that waited are reached in the order this node saw them: with time for one look at the marked rows,
-        /// the one seen first is taken and the one seen after it waits, though its earlier date puts it ahead in the lane's order.
+        /// the one seen first is taken and the one seen after it waits, though its place puts it ahead in the lane's order.
         /// </summary>
         [Fact]
         public async Task MarkedRows_AreReachedInTheOrderThisNodeSawThem()
@@ -2072,8 +2079,13 @@ namespace VerifiedXCore.Tests
             foreach (var tx in fresh.Append(seenFirst).Append(seenAfter)) { Pooled(tx); CandidateFacts.Note(tx); }
             foreach (var tx in new[] { seenFirst, seenAfter }) CandidateFacts.Of(tx).WaitedAt = "an earlier tip";
             MempoolEvictionUtility.InvalidateAdmissionStats();
-            var order = new MempoolSizeUtility.BlockCut(TransactionData.GetPool().FindAll().ToList(), Globals.LastBlock?.Hash).Order(MempoolSizeUtility.Lane.Payments).Select(t => t.Hash).ToList();
-            Assert.True(order.IndexOf(seenAfter.Hash) < order.IndexOf(seenFirst.Hash)); // the lane's order puts the one seen after ahead
+            // A tip whose hash gives the one seen after a place ahead of the one seen first in the lane's order.
+            for (var n = 0; ; n++)
+            {
+                Globals.LastBlock = new Block { Height = Gate + 1, Hash = $"tip{n}" };
+                var order = new MempoolSizeUtility.BlockCut(TransactionData.GetPool().FindAll().ToList(), Globals.LastBlock.Hash).Order(MempoolSizeUtility.Lane.Payments).Select(t => t.Hash).ToList();
+                if (order.IndexOf(seenAfter.Hash) < order.IndexOf(seenFirst.Hash)) break;
+            }
             using var slow = SlowRemovalsAndChecks(precheckMs: 1, fullCheckMs: MempoolSizeUtility.ProposalTimeMs / 10, removalMs: 1); // about ten checks
             var chosen = (await TransactionData.ProcessTxPool()).Select(t => t.Hash).ToList();
             Assert.Contains(seenFirst.Hash, chosen);
@@ -2471,6 +2483,34 @@ namespace VerifiedXCore.Tests
                 MempoolSizeUtility.MaxCandidatesCheckedPerBlock = prior;
                 (TransactionData.FullCheckingForTests, SmartContractStateTrei.HeaderReadForTests) = (seam, reads);
             }
+        }
+
+        /// <summary>
+        /// 300 payments of 300 senders, dated 50 minutes back and taken first, that their full check refuses for a reason no
+        /// precheck knows (a rule made up here, TransactionData.FullCheckRefusalForTests, as the next unknown one would be),
+        /// with room for 200 full checks, and 30 honest payments taken after them: payments take their places by arrival and by
+        /// the hash of the previous block and the sender in turn, not by the date their sender wrote, so honest ones are proposed.
+        /// </summary>
+        [Fact]
+        public async Task PaymentsDatedBackThatDieForAnUnknownReason_DoNotTakeEveryPlace()
+        {
+            var prior = (MempoolSizeUtility.MaxCandidatesCheckedPerBlock, TransactionData.FullCheckRefusalForTests);
+            MempoolSizeUtility.MaxCandidatesCheckedPerBlock = 200;
+            try
+            {
+                var now = TimeUtil.GetTime();
+                var dead = Enumerable.Range(0, 300).Select(i => Paying(Funded(), now - 3000 + i)).ToList();
+                foreach (var tx in dead) Assert.True(await PeerTakes(tx));
+                var honest = Enumerable.Range(0, 30).Select(i => Paying(Funded(), now - 10 + i % 10)).ToList();
+                foreach (var tx in honest) Assert.True(await PeerTakes(tx));
+                var refused = dead.Select(t => t.Hash).ToHashSet();
+                TransactionData.FullCheckRefusalForTests = t => refused.Contains(t.Hash) ? "a reason no precheck knows" : null;
+
+                var chosen = (await TransactionData.ProcessTxPool()).Select(t => t.Hash).ToHashSet();
+
+                Assert.True(honest.Count(h => chosen.Contains(h.Hash)) >= 5, $"{honest.Count(h => chosen.Contains(h.Hash))} of 30 honest payments proposed");
+            }
+            finally { (MempoolSizeUtility.MaxCandidatesCheckedPerBlock, TransactionData.FullCheckRefusalForTests) = prior; }
         }
 
         /// <summary>A row naming twenty contracts: the precheck asks the id rule of at most ProposalPrecheck.MostNamedIdsAsked of them, once each.</summary>

@@ -192,7 +192,10 @@ namespace VerifiedXCore.Utilities
         {
             /// <summary>What has priority (<see cref="PriorityLaneRank"/>), a reserve's Recover() among it: one place per sender.</summary>
             Priority = 0,
-            /// <summary>Ordinary payments (TransactionType.TX): they call no contract, claim no name, and the chain acts on no Data of theirs.</summary>
+            /// <summary>
+            /// Ordinary payments (TransactionType.TX) that may read no contract code: they call no contract and claim no name, though
+            /// the rules still read their Data (a contract id it names, for one); a sender at a time, the senders in their places.
+            /// </summary>
             Payments = 1,
             /// <summary>Everything else, taken a group at a time (<see cref="GroupsOf"/>).</summary>
             Rest = 2,
@@ -545,20 +548,27 @@ namespace VerifiedXCore.Utilities
                 priority.AddRange(rest.Where(x => VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(x.TransactionType) && !InPriorityLane(x) && !AheadOfRecovers(x)).OrderBy(x => x.Timestamp));
                 var inPriority = new HashSet<Transaction>(priority, ReferenceEqualityComparer.Instance);
                 // A sender at a time: each sender's first, then each one's second, and so on, and within a turn by rating and
-                // then by date received, so that no sender's second (one of a pair the block cannot take together, a backlog of
-                // the earliest dates) comes before another sender's first of any rating. Each private transaction counts as its
-                // own sender. Name and shop registrations in the order this node saw them.
+                // then by the sender's place (PlacesOf: alternately the sender whose first row this node saw earliest, and the
+                // lowest hash of the previous block's hash and the sender), as Recover()s take theirs, not by the date the sender
+                // wrote: rows dated back, that die together for a reason the precheck does not know, took every place before
+                // the others. So no sender's second (one of a pair the block cannot take together) comes before another
+                // sender's first of any rating, and a sender's own rows keep their order (rating, then date). Each private
+                // transaction counts as its own sender. Name and shop registrations in the order this node saw them.
+                static string SenderKey(Transaction x) => Privacy.PrivateTransactionTypes.CutSender(x) ?? ("#" + x.Hash);
+                var waiting = rest.Where(x => !inPriority.Contains(x)).ToList();
+                var senderPlaces = PlacesOf(waiting.GroupBy(SenderKey, StringComparer.OrdinalIgnoreCase).Select(g => (g.Key, g.OrderBy(ArrivalKey).First())), seed)
+                    .Select((key, place) => (key, place)).ToDictionary(p => p.key, p => p.place, StringComparer.OrdinalIgnoreCase);
                 var turns = new Dictionary<string, int>(StringComparer.Ordinal);
-                var others = Data.TransactionData.RegistrationsInArrivalOrder(rest.Where(x => !inPriority.Contains(x))
+                var others = Data.TransactionData.RegistrationsInArrivalOrder(waiting
                     .OrderBy(x => x.TransactionRating).ThenBy(x => x.Timestamp)
-                    .Select((x, i) =>
+                    .Select(x =>
                     {
-                        var key = Privacy.PrivateTransactionTypes.CutSender(x) ?? ("#" + x.Hash);
+                        var key = SenderKey(x);
                         var turn = turns.GetValueOrDefault(key);
                         turns[key] = turn + 1;
-                        return (Tx: x, Turn: turn, Index: i);
+                        return (Tx: x, Turn: turn, Place: senderPlaces[key]);
                     })
-                    .OrderBy(t => t.Turn).ThenBy(t => t.Tx.TransactionRating).ThenBy(t => t.Index)
+                    .OrderBy(t => t.Turn).ThenBy(t => t.Tx.TransactionRating).ThenBy(t => t.Place)
                     .Select(t => t.Tx).ToList());
                 // A payment whose judging may read contract code or carried text (its facts' MayReadCode, read once) takes its turn
                 // with the rest lane's readers, after the lane's others and the best paid per read first
