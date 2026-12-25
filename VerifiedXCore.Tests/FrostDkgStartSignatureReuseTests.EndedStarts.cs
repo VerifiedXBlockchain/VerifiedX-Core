@@ -245,6 +245,103 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The starts taken are remembered up to a limit for all leaders together. At the limit the leader with the most of them has its older half
+        /// forgotten, and nothing that it signed up to then is taken: neither it nor anybody else has a start taken twice, and every other
+        /// leader's next start is taken, as is its own.
+        /// </summary>
+        [Fact]
+        public async Task TheStartsTakenOfAllLeaders_HaveALimit_AndNoneIsTakenTwiceForIt()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var (often, owner) = (FundedKey(), Signers[3]);
+            using var room = new FewPlaces(owner.Address);
+            var prior = FrostSessionStorage.MaxSeenDkgStarts;
+            FrostSessionStorage.MaxSeenDkgStarts = 9;
+            FrostSessionStorage.ForgetDkgStarts();
+            try
+            {
+                FrostDKGStartRequest At(V leader, int secondsAgo)
+                {
+                    var start = UnsignedStart(FrostDkgLeaderAuth.NewSessionId(leader.Address), FrostDkgAttestation.NewContractUid(leader.Address), leader, timestamp: TimeUtil.GetTime() - secondsAgo);
+                    start.Network = VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName;
+                    start.BodySignature = SignedBy(leader, FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(start)));
+                    return start;
+                }
+                async Task TakenAndEnded(FrostDKGStartRequest start, V leader)
+                {
+                    await Taken(server, start);
+                    Assert.Equal(HttpStatusCode.OK, (await Abort(server, EndOf(start, m => SignedBy(leader, m), 0))).Status);
+                    Assert.True(FrostSessionStorage.SeenDkgStartCount <= FrostSessionStorage.MaxSeenDkgStarts, $"{FrostSessionStorage.SeenDkgStartCount} are remembered");
+                }
+                async Task NoneIsTakenAgain(IEnumerable<FrostDKGStartRequest> starts)
+                {
+                    foreach (var start in starts) Assert.Equal(HttpStatusCode.TooManyRequests, (await TryStart(server, ForwardedFrom, start)).Status);
+                }
+                // One leader has all but one of them; a start may name a time ahead of this validator's clock.
+                var (oftens, owners) = (new List<FrostDKGStartRequest>(), new List<FrostDKGStartRequest>());
+                for (var i = 0; i < 8; i++)
+                {
+                    oftens.Add(At(often, i == 2 ? -20 : 60 - i));
+                    await TakenAndEnded(oftens[^1], often);
+                }
+                owners.Add(At(owner, 0));
+                await TakenAndEnded(owners[^1], owner);
+                Assert.Equal(9, FrostSessionStorage.SeenDkgStartCount);
+                owners.Add(At(owner, 0));
+                await TakenAndEnded(owners[^1], owner);
+                Assert.True(FrostSessionStorage.SeenDkgStartCount < 9);
+                await NoneIsTakenAgain(oftens.Concat(owners));
+
+                // On and on, each of them, its next signed later than its last: at the limit, and nothing twice.
+                for (var i = 0; i < 12; i++)
+                {
+                    var (start, leader) = i % 3 == 0 ? (At(owner, -21 - i), owner) : (At(often, -21 - i), often);
+                    (leader == owner ? owners : oftens).Add(start);
+                    await TakenAndEnded(start, leader);
+                }
+                await NoneIsTakenAgain(oftens.Concat(owners));
+
+                // One it signed before those forgotten, and never sent here, cannot be told from them: refused, and its next is taken.
+                var (status, why) = await TryStart(server, ForwardedFrom, At(often, 60));
+                Assert.Equal(HttpStatusCode.TooManyRequests, status);
+                Assert.Contains(FrostSessionStorage.DkgStartsOfLeaderFullReason, why);
+                await TakenAndEnded(At(often, -60), often);
+            }
+            finally
+            {
+                FrostSessionStorage.MaxSeenDkgStarts = prior;
+                FrostSessionStorage.ForgetDkgStarts();
+            }
+        }
+
+        /// <summary>As many leaders as the limit, with one start each: there is nothing to forget, and one more is refused until some are past their time.</summary>
+        [Fact]
+        public void WhereEveryLeaderHasOneStart_TheLimitHoldsAllTheSame()
+        {
+            var prior = FrostSessionStorage.MaxSeenDkgStarts;
+            FrostSessionStorage.ForgetDkgStarts();
+            FrostSessionStorage.MaxSeenDkgStarts = 50;
+            try
+            {
+                const long t0 = 1_000_000;
+                for (var i = 0; i < 50; i++) Assert.True(FrostSessionStorage.NoteDkgStart("s" + i, t0 + i, "leader" + i));
+                Assert.Equal(FrostSessionStorage.DkgStartsFullReason, FrostSessionStorage.DkgStartRefusal(Array.Empty<DKGSession>(), t0 + 60, "one-more", t0 + 60, "another", "203.0.113.0/24"));
+                Assert.False(FrostSessionStorage.NoteDkgStart("one-more", t0 + 60, "another", out var refusal));
+                Assert.Equal((FrostSessionStorage.DkgStartsFullReason, 50), (refusal, FrostSessionStorage.SeenDkgStartCount));
+                Assert.All(Enumerable.Range(0, 50), i => Assert.True(FrostSessionStorage.DkgStartWasSeen("s" + i)));
+                Assert.True(FrostSessionStorage.NoteDkgStart("one-more", t0 + 2 * FrostSessionStorage.DKG_START_MAX_AGE_SECONDS + 1, "another"));
+                Assert.Equal(50, FrostSessionStorage.SeenDkgStartCount);
+            }
+            finally
+            {
+                FrostSessionStorage.MaxSeenDkgStarts = prior;
+                FrostSessionStorage.ForgetDkgStarts();
+            }
+        }
+
+        /// <summary>
         /// The coordinator's own loop, and this validator's routes in the place of one validator: it takes the start, and its answer is lost on the
         /// way; or it refuses the start for a reason that passes. The attempt fails, and the start is ended here all the same, without the next
         /// attempt waiting for it. So is every start of an attempt that fails unexpectedly.
