@@ -1213,11 +1213,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static string NextKeyHex(VaultDepositScriptRow key) => NextKeyHex(key, key.RekeyDueSinceVfxHeight);
 
-        private static string NextKeyHex(VaultDepositScriptRow key, long dueSince) =>
+        private static string NextKeyHex(VaultDepositScriptRow key, long dueSince) => KeyHex(key.SmartContractUID, key.Generation + 1, dueSince);
+
+        private static string KeyHex(string vaultUid, int generation, long dueSince) =>
             Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
                 dueSince >= Globals.ReplacedKeyCoinsHeight
-                    ? $"VFX-VAULT-REKEY|{key.SmartContractUID}|{key.Generation + 1}"
-                    : $"VFX-VAULT-REKEY|{key.SmartContractUID}|{key.Generation + 1}|{dueSince}")))[..32].ToLowerInvariant();
+                    ? $"VFX-VAULT-REKEY|{vaultUid}|{generation}"
+                    : $"VFX-VAULT-REKEY|{vaultUid}|{generation}|{dueSince}")))[..32].ToLowerInvariant();
 
         /// <summary>
         /// The first parts a UID of a recorded key's successor can have for the chain to take it, now or later: the one fixed
@@ -1230,6 +1232,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (key.RekeyDueSinceVfxHeight > 0) yield return NextKeyHex(key);
             if (key.RekeyDueSinceVfxHeight < Globals.ReplacedKeyCoinsHeight) yield return NextKeyHex(key, long.MaxValue);
         }
+
+        /// <summary>
+        /// The same for the successors of <paramref name="held"/> keys of a vault that the chain does not have now
+        /// (SignedRequestCarry): a ceremony for the key after one of them ran on the branch the node left, and its key can be
+        /// recorded once theirs is. Theirs come after <paramref name="recorded"/>, the highest generation the chain has, or
+        /// replace a key it has, whose successors are the ones above. By the generation only, as from
+        /// <see cref="Globals.ReplacedKeyCoinsHeight"/>: before it such a key names a block of the other branch.
+        /// </summary>
+        internal static IEnumerable<string> SuccessorHexes(string vaultUid, int recorded, int held) =>
+            Enumerable.Range(recorded + 1, held + 1).Select(generation => KeyHex(vaultUid, generation, long.MaxValue));
+
+        /// <summary>
+        /// Whether a UID reads as one of a re-key's ceremony (<see cref="NewKeyUid"/>): 32 characters, ":", and a time with six
+        /// digits after it. A vault's or a contract's own UID ends in the time alone, or has a longer first part.
+        /// </summary>
+        internal static bool IsRekeyUidForm(string? uid) => uid != null && uid.IndexOf(':') == 32 && uid.Length > 33 + 10;
 
         private static long _lastKeyUidTime;
 
@@ -1283,21 +1301,26 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// The ceremonies one leader has finished here for one due key, at most. The share of each is kept, as the chain can
         /// record any of them (<see cref="SuccessorHexes"/>), so what a leader can have kept by never sending its re-keys
-        /// needs an end. A validator leads a few an hour at most, and one that is recorded is the last: it would take months
-        /// of ceremonies that all finish and are all refused by the chain to get here.
+        /// needs an end. A validator that sends its own leads a few an hour at most, and one that is recorded is the last: it
+        /// would take months of ceremonies that all finish and are all refused by the chain to get here.
         /// </summary>
         internal static int MaxFinishedPerLeader = 5_000;
 
         /// <summary>
-        /// Why a validator does not join another re-key ceremony of <paramref name="leaderAddress"/> for this vault's due key:
-        /// it keeps the shares of <see cref="MaxFinishedPerLeader"/> that this leader finished for it. Null when it may.
+        /// Why a validator does not join a ceremony under this UID, as far as the shares it leaves are kept for good; null when
+        /// it may. A re-key's runs under the UID of the next key of the vault it names, which the chain will ask of it, and by
+        /// a leader with fewer than <see cref="MaxFinishedPerLeader"/> finished for that key here. Any other ceremony runs under
+        /// no UID of a re-key's form: anyone may lead one, and its share would be kept, and count against the validator whose
+        /// digits the UID carries, though the chain takes no such ceremony's key for a re-key's.
         /// </summary>
-        public static string? FinishedCeremoniesRefusal(string? vaultUid, string? leaderAddress)
+        public static string? KeptShareRefusal(string? keyUid, string? rekeyOf, string? leaderAddress)
         {
-            if (BtcAttestStore.ScriptRowForVault(vaultUid) is not { } key) return null;
+            if (string.IsNullOrEmpty(rekeyOf)) return IsRekeyUidForm(keyUid) ? "This UID has the form of a re-key's: only the re-key of the vault it is for runs under it." : null;
+            if (BtcAttestStore.ScriptRowForVault(rekeyOf) is not { } key) return null;
+            if (keyUid?.StartsWith(NextKeyHex(key) + ":", StringComparison.Ordinal) != true) return $"the re-key's UID is not the one fixed for vault {rekeyOf}'s next key";
             var finished = VerifiedXCore.Bitcoin.FROST.Models.FrostValidatorKeyStore.IdsStartingWith(NextKeyHex(key) + ":");
             return finished.Count >= MaxFinishedPerLeader && finished.Count(uid => KeyUidLeaderRefusal(uid, leaderAddress) == null) >= MaxFinishedPerLeader
-                ? $"this leader has finished {MaxFinishedPerLeader} key ceremonies for vault {vaultUid}'s next key here and none is recorded" : null;
+                ? $"this leader has finished {MaxFinishedPerLeader} key ceremonies for vault {rekeyOf}'s next key here and none is recorded" : null;
         }
 
         /// <summary>The vault whose due key's successor a UID would be (its first part is that key's <see cref="NextKeyHex"/>); null when none.</summary>

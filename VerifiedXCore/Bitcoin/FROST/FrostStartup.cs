@@ -825,6 +825,13 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = $"This UID is the one fixed for vault {dueVaultOfUid}'s next key: only that vault's re-key, signed by its leader, runs under it." }));
                                 return;
                             }
+                            // Nor does a creation run under a UID of a re-key's form, due or not: its share would be kept as a re-key's.
+                            if (string.IsNullOrEmpty(request.RekeyOf) && VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeptShareRefusal(request.SmartContractUID, null, request.LeaderAddress) is { } rekeyForm)
+                            {
+                                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = rekeyForm }));
+                                return;
+                            }
                             // The leader's signed start replaces a session that a copy with other content opened first under the
                             // same leader, if nothing has been done in it yet. Only noted here: the held session is given up once
                             // every check below has passed (the leader's signature, the contract, the leader's limits and this
@@ -1034,7 +1041,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             if (!string.IsNullOrEmpty(request.RekeyOf))
                             {
                                 var rekeyRefusal = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.RekeyCeremonyRefusal(request.RekeyOf, request.RequiredThreshold, request.ParticipantAddresses)
-                                    ?? VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.FinishedCeremoniesRefusal(request.RekeyOf, request.LeaderAddress);
+                                    ?? VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeptShareRefusal(request.SmartContractUID, request.RekeyOf, request.LeaderAddress);
                                 if (rekeyRefusal != null)
                                 {
                                     context.Response.StatusCode = StatusCodes.Status409Conflict;

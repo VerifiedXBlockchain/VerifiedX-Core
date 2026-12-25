@@ -99,11 +99,12 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task TheShareOfAReKeysKey_IsKept_WhileItsReKeyIsHeldOverARewind_AndItIsHeldUntilTheKeyIsRecorded()
         {
-            var prior = (Globals.ValidatorAddress, SignedRequestCarry.AtNetworkHeight, SignedRequestCarry.Broadcast);
+            var prior = (Globals.ValidatorAddress, SignedRequestCarry.AtNetworkHeight, SignedRequestCarry.Broadcast, Globals.ReplacedKeyCoinsHeight);
             try
             {
                 SignedRequestCarry.AtNetworkHeight = () => true;
                 SignedRequestCarry.Broadcast = _ => Task.CompletedTask;
+                Globals.ReplacedKeyCoinsHeight = 1;
                 await Start();
                 var vault = await CreateVault(H1 + 1, keyHolders: Signers);
                 await Deposit(vault.Script, 200_000);
@@ -117,6 +118,13 @@ namespace VerifiedXCore.Tests
                 await Mine(RekeyTx(vault.Uid, made.Proof));
                 Assert.Equal(made.KeyUid, BtcAttestStore.ScriptRowForVault(vault.Uid)!.KeyUID);
 
+                // That key falls due there as well, and the ceremony for the one after it ends just before the node goes back.
+                var madeKey = BtcAttestStore.ScriptRowForVault(vault.Uid)!;
+                madeKey.RekeyDueSinceVfxHeight = Tip;
+                var theOneAfter = BtcVaultKeys.NewKeyUid(madeKey, Signers[1].Address);
+                madeKey.Generation++;
+                var twoAfter = BtcVaultKeys.NewKeyUid(madeKey, Signers[1].Address);
+
                 Globals.ValidatorAddress = "";
                 await GoBackTo(slot);
                 Assert.NotEqual(made.KeyUid, BtcAttestStore.ScriptRowForVault(vault.Uid)!.KeyUID);
@@ -127,14 +135,16 @@ namespace VerifiedXCore.Tests
                 // Over a month on this branch.
                 HeldLongAgo();
                 OldShareOf(made);
+                OldShareOf(theOneAfter, RandomKey());
+                OldShareOf(twoAfter, RandomKey());                                            // of no key held or recorded
                 OldShareOf("an abandoned one", RandomKey());
                 Assert.Empty(await SignedRequestCarry.ResubmitDueAsync());
                 var held = Assert.Single(SignedRequestCarry.Held());
                 Assert.True(held.Reported, held.LastRefusal);
                 Assert.Empty(await SignedRequestCarry.ResubmitDueAsync());                    // and on every pass after it
                 Assert.Equal(2, Assert.Single(SignedRequestCarry.Held()).Attempts);
-                Assert.Equal(1, await CleanUp());
-                Assert.Equal(new[] { made.KeyUid }, SharesLeft());
+                Assert.Equal(2, await CleanUp());
+                Assert.Equal(Sorted(made.KeyUid, theOneAfter), SharesLeft());
 
                 // The key falls due here too, and the re-key is recorded.
                 BlockchainData.GetBlocks().DeleteManySafe(x => x.Height > slot);
@@ -145,14 +155,23 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(2, Assert.Single(SignedRequestCarry.Held()).Attempts);
                 await Mine(TransactionData.GetPool().FindOne(x => x.Hash == put));
                 Assert.Equal(made.KeyUid, BtcAttestStore.ScriptRowForVault(vault.Uid)!.KeyUID);
+
+                // Recorded or not, it is not let go while a restore is about to take the record away again.
+                try
+                {
+                    SnapshotRestoreUtility.SetRestoreRunningForTests(true);
+                    await SignedRequestCarry.ResubmitDueAsync();
+                    Assert.Single(SignedRequestCarry.Held());
+                }
+                finally { SnapshotRestoreUtility.SetRestoreRunningForTests(false); }
                 await SignedRequestCarry.ResubmitDueAsync();
                 Assert.Empty(SignedRequestCarry.Held());
                 Assert.Equal(0, await CleanUp());
-                Assert.Equal(new[] { made.KeyUid }, SharesLeft());
+                Assert.Equal(Sorted(made.KeyUid, theOneAfter), SharesLeft());
             }
             finally
             {
-                (Globals.ValidatorAddress, SignedRequestCarry.AtNetworkHeight, SignedRequestCarry.Broadcast) = prior;
+                (Globals.ValidatorAddress, SignedRequestCarry.AtNetworkHeight, SignedRequestCarry.Broadcast, Globals.ReplacedKeyCoinsHeight) = prior;
                 TransactionData.GetPool().DeleteAll();
             }
         }
@@ -179,7 +198,8 @@ namespace VerifiedXCore.Tests
                 OldShareOf(heldBack);
                 OldShareOf(new string('a', 32) + ":" + heldBack.KeyUid.Split(':')[1], RandomKey());                  // no key's successor
                 OldShareOf(BtcVaultKeys.NextKeyHex(k0)[..31] + ":1", RandomKey());                                  // nor this
-                Assert.Equal(2, await CleanUp());
+                OldShareOf($"{BtcVaultKeys.NextKeyHex(k0)}:{TimeUtil.GetTime()}", RandomKey());                     // nor of a re-key's ceremony
+                Assert.Equal(3, await CleanUp());
                 Assert.Equal(Sorted(recordedFirst.KeyUid, heldBack.KeyUid), SharesLeft());
 
                 await Mine(RekeyTx(vault, recordedFirst.Proof));
@@ -262,6 +282,55 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Anyone may lead the ceremony of a creation. Under the UID a vault's next key will have, its share would be kept as a
+        /// re-key's and count against the validator whose digits the UID carries, so no creation runs under a UID of that form,
+        /// also while no key is due. Nor does a re-key run under the UID of another vault's next key. Through POST /frost/dkg/start.
+        /// </summary>
+        [Fact]
+        public async Task NoOtherCeremony_RunsUnderTheUidOfAVaultsNextKey()
+        {
+            var prior = (BtcVaultKeyService.Eligible, Globals.IsChainSynced, Globals.ValidatorAddress, Globals.ReplacedKeyCoinsHeight);
+            var opened = new List<string>();
+            try
+            {
+                Globals.ReplacedKeyCoinsHeight = 1;
+                var (vault, key, order) = await DueVaultWithTurns();
+                var notDue = await CreateVault(Tip + 1, keyHolders: Signers.Take(3));
+                var itsKey = BtcAttestStore.ScriptRowForVault(notDue.Uid)!;
+                Assert.Equal(0, itsKey.RekeyDueSinceVfxHeight);
+                itsKey.RekeyDueSinceVfxHeight = Tip;                                           // as anyone can work its next UID out
+                var (stranger, victim) = (Signer(order[0]), order[1]);
+                (Globals.IsChainSynced, Globals.ValidatorAddress) = (true, order[2]);
+                VBTCValidatorRegistry.InvalidateCache();
+                FrostSessionStorage.ForgetDkgStarts();
+                FrostSessionStorage.DKGSessions.Clear();
+                using var server = new Microsoft.AspNetCore.TestHost.TestServer(new Microsoft.AspNetCore.Hosting.WebHostBuilder().UseStartup<FrostStartup>());
+                using var client = server.CreateClient();
+
+                var (status, why) = await PostRekeyStart(client, key, vault, stranger, order, opened, BtcVaultKeys.NewKeyUid(itsKey, victim), creation: true);
+                Assert.Equal(System.Net.HttpStatusCode.Forbidden, status);
+                Assert.Contains("has the form of a re-key's", why);
+                (_, why) = await PostRekeyStart(client, key, vault, stranger, order, opened, FrostDkgAttestation.NewContractUid(stranger.Address), creation: true);
+                Assert.DoesNotContain("has the form of a re-key's", why);
+                (_, why) = await PostRekeyStart(client, key, vault, stranger, order, opened, FrostDkgAttestation.NewContractUid(), creation: true);
+                Assert.DoesNotContain("has the form of a re-key's", why);
+
+                (status, why) = await PostRekeyStart(client, key, vault, stranger, order, opened, BtcVaultKeys.NewKeyUid(itsKey, stranger.Address));
+                Assert.Equal(System.Net.HttpStatusCode.Conflict, status);
+                Assert.Contains($"not the one fixed for vault {vault}'s next key", why);
+                (status, why) = await PostRekeyStart(client, key, vault, stranger, order, opened);
+                Assert.True(status == System.Net.HttpStatusCode.OK, why);
+            }
+            finally
+            {
+                (BtcVaultKeyService.Eligible, Globals.IsChainSynced, Globals.ValidatorAddress, Globals.ReplacedKeyCoinsHeight) = prior;
+                FrostSessionStorage.DKGSessions.Clear();
+                FrostSessionStorage.ForgetDkgStarts();
+                VBTCValidatorRegistry.InvalidateCache();
+            }
+        }
+
+        /// <summary>
         /// A vault created in a block that a rewind removes: Bitcoin may have been paid to its address. A node with a share of
         /// its key holds the creation and keeps the share, sends nothing, and lets it go once the vault is there again. The
         /// creation of a vault it has no share of, it does not hold.
@@ -335,7 +404,7 @@ namespace VerifiedXCore.Tests
             TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, TransactionType.VBTC_V2_PAYMENT_BOOKED, TransactionType.VBTC_V2_VAULT_REKEY, TransactionType.VBTC_V2_CONTRACT_CREATE,
         };
 
-        /// <summary>The types that go with their block.</summary>
+        /// <summary>The types that go with their block today. Being here does not say that nothing is lost with one, only that it is not held.</summary>
         private static readonly TransactionType[] NotHeldTypes =
         {
             TransactionType.TX, TransactionType.NODE, TransactionType.NFT_MINT, TransactionType.NFT_TX, TransactionType.NFT_BURN, TransactionType.NFT_SALE,

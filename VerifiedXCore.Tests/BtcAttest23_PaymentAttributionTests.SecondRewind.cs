@@ -47,7 +47,8 @@ namespace VerifiedXCore.Tests
             try
             {
                 SignedRequestCarry.AtNetworkHeight = () => true;
-                SignedRequestCarry.Broadcast = tx => { sent.Add(tx); return Task.CompletedTask; };
+                Action? whileSending = null;
+                SignedRequestCarry.Broadcast = tx => { sent.Add(tx); whileSending?.Invoke(); return Task.CompletedTask; };
                 Globals.OrphanedPaymentBookingHeight = 1;
                 Globals.CanonicalReadsHeight = 1;
 
@@ -95,7 +96,7 @@ namespace VerifiedXCore.Tests
                     var rows = DbContext.DB_vBTC.GetCollection<SignedRequestCarry.Carried>(SignedRequestCarry.CollectionName);
                     var row = Assert.Single(HeldFor(request));
                     var heldAt = row.HeldAt;
-                    row.HeldAt -= SignedRequestCarry.GiveUpSeconds + 60;
+                    row.HeldAt -= SignedRequestCarry.ReportAfterSeconds + 60;
                     rows.Update(row);
                     Assert.Empty(await SignedRequestCarry.ResubmitDueAsync());
                     row = Assert.Single(HeldFor(request));
@@ -119,14 +120,25 @@ namespace VerifiedXCore.Tests
                 var heldAgain = Assert.Single(HeldFor(request));
                 Assert.InRange(TimeUtil.GetTime() - heldAgain.HeldAt, 0, 60);                // for its whole time again
 
-                // Too old to be mined, and its payment not reported here yet: held, not dropped.
+                // Too old to be mined, and its payment not reported here yet: held, not dropped, however long the report takes.
                 sent.Clear();
                 Assert.Empty(await SignedRequestCarry.ResubmitDueAsync());
+                var kept = Assert.Single(HeldFor(request));
+                Assert.False(kept.Reported);
+                kept.HeldAt -= SignedRequestCarry.ReportAfterSeconds + 60;
+                DbContext.DB_vBTC.GetCollection<SignedRequestCarry.Carried>(SignedRequestCarry.CollectionName).Update(kept);
+                for (var i = 0; i < 2; i++) Assert.Empty(await SignedRequestCarry.ResubmitDueAsync());
                 Assert.Empty(sent);
-                Assert.Single(HeldFor(request));
+                Assert.True(Assert.Single(HeldFor(request)).Reported);                       // the operator was told
 
+                // Held again by another rewind while a pass has it in hand: the pass does not write its older time back.
                 await ReportAgain(paidIn);
                 Assert.Null(BtcAttestStore.Payment(txid, vault.Uid)!.ClaimedByRef);
+                whileSending = () => SignedRequestCarry.Hold(new[] { new VerifiedXCore.Models.Block { Height = Tip, Transactions = new List<VfxTx> { request } } });
+                Assert.Single(await SignedRequestCarry.ResubmitDueAsync());
+                whileSending = null;
+                Assert.InRange(TimeUtil.GetTime() - Assert.Single(HeldFor(request)).HeldAt, 0, 60);
+                TransactionData.GetPool().DeleteManySafe(x => x.TransactionType == TransactionType.VBTC_V2_PAYMENT_BOOKED);
                 await BookedAndMined();
             }
             finally
@@ -147,7 +159,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(1, SignedRequestCarry.Hold(removed));
             var rows = DbContext.DB_vBTC.GetCollection<SignedRequestCarry.Carried>(SignedRequestCarry.CollectionName);
             var row = Assert.Single(HeldFor(request));
-            row.HeldAt -= SignedRequestCarry.GiveUpSeconds + 60;
+            row.HeldAt -= SignedRequestCarry.ReportAfterSeconds + 60;
             rows.Update(row);
 
             Assert.Equal(1, SignedRequestCarry.Hold(removed));
