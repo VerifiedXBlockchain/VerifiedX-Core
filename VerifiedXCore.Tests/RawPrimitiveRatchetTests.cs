@@ -57,8 +57,8 @@ namespace VerifiedXCore.Tests
             new("base-client", new[] { "new Web3", "new RpcClient" },
                 "BaseRpc: an authorizing or an advisory read, or BaseRpc.SenderAsync to send (a client made anywhere else reads Base without the provider checks)",
                 "Bitcoin/Services/BaseRpc.cs"),
-            new("query-text", new[] { "Query.EQ", "Query.Not", "Query.LT", "Query.LTE", "Query.GT", "Query.GTE", "Query.Between", "Query.StartsWith", "Query.In" },
-                "DbQuery, which gives the value as a parameter (LiteDB.Query writes it into the condition's text, and the database compiles and keeps each text it has not seen: slower than the look-up itself, and memory a node never gives back)",
+            new("query-text", new[] { "Query.EQ", "Query.Not", "Query.LT", "Query.LTE", "Query.GT", "Query.GTE", "Query.Between", "Query.StartsWith", "Query.Contains", "Query.In", "Query.Any", "Query.And", "Query.Or" },
+                "DbQuery, which gives the value as a parameter (LiteDB.Query writes it into the condition's text, and the database compiles and keeps each text it has not seen: slower than the look-up itself, and memory a node never gives back; And and Or join the texts alone, so the parameters of the conditions they join are lost)",
                 "Data/DbQuery.cs"),
         };
 

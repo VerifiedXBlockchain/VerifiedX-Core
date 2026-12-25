@@ -153,7 +153,7 @@ namespace VerifiedXCore.Services
                 // From the same format, the finality votes some rule can still read (Finality.LiveVoteFloor), through the index on
                 // their target epoch: every vote ever carried made each checkpoint slower without bound.
                 var source = checkpoint >= Globals.CommitmentFormatV3Height && tag == "fnvotes"
-                    ? db.GetCollection(coll).Find(Query.GTE(nameof(FinalityVoteRow.TargetEpoch), Finality.LiveVoteFloor(checkpoint, db)))
+                    ? db.GetCollection(coll).Find(DbQuery.GTE(nameof(FinalityVoteRow.TargetEpoch), Finality.LiveVoteFloor(checkpoint, db)))
                     : db.GetCollection(coll).FindAll();
                 // From the same format an account row that holds nothing (every field but its key at its class's value) is left
                 // out: a fast rollback of the block that first paid an address took the amount back but left the row, which a
@@ -196,7 +196,7 @@ namespace VerifiedXCore.Services
                 var db = sourceDb() ?? throw new NodeStateFaultException($"the state database of '{tag}' is not open, so checkpoint {checkpoint}'s commitment cannot be computed");
                 var defaults = DefaultFields(tag, db);
                 var source = tag == "fnvotes"
-                    ? db.GetCollection(coll).Find(Query.GTE(nameof(FinalityVoteRow.TargetEpoch), VoteFloor(checkpoint, db)))
+                    ? db.GetCollection(coll).Find(DbQuery.GTE(nameof(FinalityVoteRow.TargetEpoch), VoteFloor(checkpoint, db)))
                     : db.GetCollection(coll).FindAll();
                 Add(tag);
                 foreach (var (key, row) in source.Select(doc => (Key: Canonical(doc["_id"]), Row: CanonicalRow(doc, dropId: false, defaults, PathFieldsOf(tag))))

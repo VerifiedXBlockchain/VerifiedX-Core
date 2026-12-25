@@ -391,7 +391,7 @@ namespace VerifiedXCore.Services
         private static IReadOnlyList<BsonDocument> RowsUnder(ILiteCollection<BsonDocument> coll, string tag, BsonValue key)
         {
             var natural = CheckpointCommitment.NaturalKeyOf(tag);
-            if (natural != null) return coll.Find(BsonExpression.Create(natural + " = @0", key)).ToList();
+            if (natural != null) return coll.Find(DbQuery.EQ(natural, key)).ToList();
             var row = coll.FindById(key);
             return row == null ? Array.Empty<BsonDocument>() : new[] { row };
         }
@@ -879,7 +879,7 @@ namespace VerifiedXCore.Services
                 // One bucket of the kept elements read again against the state: a row changed or removed without a write height
                 // is taken in on every node at this checkpoint.
                 var bucket = (int)((checkpoint / Math.Max(1, Globals.FinalityEpochBlocks)) % Buckets);
-                foreach (var e in elements.Find(Query.EQ("Bucket", bucket)).ToList())
+                foreach (var e in elements.Find(DbQuery.EQ("Bucket", bucket)).ToList())
                 {
                     if (!sources.TryGetValue(e["Tag"].AsString, out var s) || s.Db() is not { } sdb) continue;
                     Refresh(s.Tag, Source(sdb, s.Coll, s.Tag), e["Key"], CheckpointCommitment.DefaultFields(s.Tag, sdb), healing: true, spell: spelling);
