@@ -29,7 +29,7 @@ namespace VerifiedXCore.Tests
             ["Bitcoin/Services/SecurityFigures.cs"] = 1,
             ["Bitcoin/Services/TokenizationService.cs"] = 1,
             ["Bitcoin/Services/UserBridgeMintService.cs"] = 3,
-            ["Bitcoin/Services/VBTCService.cs"] = 2,
+            ["Bitcoin/Services/VBTCService.cs"] = 3,
             ["Bitcoin/Services/VBTCWithdrawalStoreRebuildService.cs"] = 1,
             ["Commands/BaseCommandServices.cs"] = 12,
             ["Config/Config.cs"] = 2,

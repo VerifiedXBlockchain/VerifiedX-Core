@@ -843,9 +843,15 @@ namespace VerifiedXCore.Tests
             await WhileItsTextFailsToRead(body, run);
             Assert.Null(VBTCContractV2.GetContract(uid));
 
-            if (route == "backfill") // once the code reads, the next backfill adds the record
+            if (route == "backfill") // once the code reads, the backfill after the wait for it adds the record
             {
-                await VerifiedXCore.Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts();
+                var clock = VerifiedXCore.Bitcoin.Services.LocalVaultCheck.Now;
+                try
+                {
+                    VerifiedXCore.Bitcoin.Services.LocalVaultCheck.Now = () => clock() + VerifiedXCore.Bitcoin.Services.LocalVaultCheck.FirstWaitSeconds;
+                    await VerifiedXCore.Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts();
+                }
+                finally { VerifiedXCore.Bitcoin.Services.LocalVaultCheck.Now = clock; }
                 Assert.NotNull(VBTCContractV2.GetContract(uid));
             }
         }

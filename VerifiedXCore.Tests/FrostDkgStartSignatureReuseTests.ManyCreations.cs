@@ -668,12 +668,15 @@ namespace VerifiedXCore.Tests
             finally { FrostMPCService.AttemptRunnerForTests = null; }
         }
 
-        /// <summary>A re-key waits for nothing: validators do not count it by network, and one that says so is left out as before.</summary>
+        /// <summary>
+        /// A re-key does not wait for its network's places: validators do not count it by network. One that says so is asked again as any that
+        /// has no room, for two minutes in all, or as often as its owner signed.
+        /// </summary>
         [Theory]
-        [InlineData(null)]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task ARekey_DoesNotWait(bool? delegated)
+        [InlineData(null, 8, 120.0)]
+        [InlineData(false, FrostMPCService.MaxPreSignedDkgAttempts, 40.0)]
+        [InlineData(true, FrostMPCService.MaxPreSignedDkgAttempts, 40.0)]
+        public async Task ARekey_DoesNotWaitForItsNetworksPlaces(bool? delegated, int attempts, double seconds)
         {
             using var waits = new Waits();
             FrostMPCService.RecentDkgFailures.Clear();
@@ -687,7 +690,7 @@ namespace VerifiedXCore.Tests
             {
                 var run = await FrostMPCService.CoordinateDKGCeremony(FrostDkgAttestation.NewContractUid(), Signers[3].Address, AllFour(), 51, participantShortfall: AllOfFour, rekeyOf: "vault",
                     preSignedAuths: delegated is not { } by ? null : SignedBeforehand(Signers[3], "a move", by ? CoordinatorKeyFor("a move") : null).Take(FrostMPCService.MaxPreSignedDkgAttempts).ToList());
-                Assert.Equal((2, 0.0), (run.Attempts, waits.Seconds));
+                Assert.Equal((attempts, seconds), (run.Attempts, waits.Seconds));
                 Assert.DoesNotContain("begin again", run.Error);
             }
             finally { FrostMPCService.AttemptRunnerForTests = null; }

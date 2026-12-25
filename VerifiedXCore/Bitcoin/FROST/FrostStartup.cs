@@ -701,9 +701,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 dkgRoomRefusal = null;
                             // Every re-key's place taken: judged again once the signature is checked, for a start whose leader
                             // holds its vault's turn (read from committed state here), since it may take the place of one that
-                            // does not, or has an earlier attempt here, whose place it takes.
+                            // does not, or has a place kept or an earlier attempt here, whose place it takes.
                             if (dkgRoomRefusal == FrostSessionStorage.RekeyRoomFullReason && !string.IsNullOrEmpty(request.BodySignature)
-                                && (FrostSessionStorage.EarlierRekeyAttempt(request.RekeyOf, request.LeaderAddress, leaderSigned: true, FrostDkgLeaderAuth.LeaderSignedTime(request), request.Timestamp, request.SessionId, dkgNow) != null
+                                && (FrostSessionStorage.KeptPlaceFor(request.LeaderAddress, leaderSigned: true, request.RekeyOf, dkgNow) != null
+                                    || FrostSessionStorage.EarlierRekeyAttempt(request.RekeyOf, request.LeaderAddress, leaderSigned: true, FrostDkgLeaderAuth.LeaderSignedTime(request), request.Timestamp, request.SessionId, dkgNow) != null
                                     || VerifiedXCore.Bitcoin.Attestation.BtcVaultKeyService.HoldsTurn(request.RekeyOf, request.LeaderAddress, Globals.LastBlock?.Height ?? 0)))
                                 dkgRoomRefusal = null;
                             if (dkgRoomRefusal != null)
@@ -751,7 +752,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                     await context.Response.WriteAsync(JsonConvert.SerializeObject(new
                                     {
                                         Success = false,
-                                        Message = $"Participant {participantAddr} is not a registered active vBTC validator"
+                                        Message = $"Participant {participantAddr} {FrostDkgAttestation.NotActiveRefusal}"
                                     }));
                                     return;
                                 }
@@ -917,7 +918,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new
                                 {
                                     Success = false,
-                                    Message = $"Participant {notEligible} is not a vBTC validator that counts for a key ceremony (active, funded and bonded for the minimum age)"
+                                    Message = $"Participant {notEligible} {FrostDkgAttestation.NotCountedRefusal} (active, funded and bonded for the minimum age)"
                                 }));
                                 return;
                             }
@@ -957,7 +958,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 : VerifiedXCore.Bitcoin.Services.VBTCChainView.GetVault(request.RekeyOf)?.Feature.IsS3C == true
                                     ? VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MoveLeaderRefusal(request.RekeyOf, request.LeaderAddress, leaderSignedStart)
                                     : FrostSessionStorage.RekeyLeaderRefusal(request.LeaderAddress);
-                            // A place its leader's last start took here with a paid fee is this start's: it needs no other, and no fee,
+                            // A place its leader's last start took here with a paid fee, or a re-key's in its turn, is this start's: it needs no other, and no fee,
                             // also in a room that has fewer places by now (FrostSessionStorage.DkgPlaces). So is, for a re-key that finds no other, that of its
                             // leader's earlier attempt at the same vault.
                             var dkgOwnPlace = FrostSessionStorage.KeptPlaceFor(request.LeaderAddress, leaderSignedStart, request.RekeyOf, dkgNow)
@@ -1083,6 +1084,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
+                            var turn = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeyService.TurnHeldSince(request.RekeyOf, request.LeaderAddress, Globals.LastBlock?.Height ?? 0);
                             // Create DKG session in memory with FROST state
                             var session = new DKGSession
                             {
@@ -1095,6 +1097,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 LastProgressTimestamp = TimeUtil.GetTime(),
                                 SourceIp = dkgSource,
                                 RekeyOf = string.IsNullOrEmpty(request.RekeyOf) ? null : request.RekeyOf,
+                                TurnSince = turn?.Since, RekeyFloor = turn?.Floor ?? FrostDkgAttestation.RekeyParticipationShare,
                                 LeaderSigned = leaderSignedStart,
                                 ContentSigner = contentSigner,
                                 StartRemoteIp = FrostSigningAuthorization.NormalizeRemoteIp(context.Connection.RemoteIpAddress),
@@ -2292,7 +2295,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 /// from now on and its secrets are dropped (a later attempt runs under a new session and contract UID).
                 /// Signed by the leader over "ABORT.{sessionId}.{leader}.{timestamp}", so no participant can end another's
                 /// ceremony; a finished ceremony is not touched. Or, over "FINISHED." in its place and naming this validator, that the
-                /// creation has its key: the place kept for its next attempt is free as well, also where the attempt was given up before.
+                /// creation, or re-key, has its key: the place kept for its next attempt is free as well, also where the attempt was given up before.
                 /// </summary>
                 endpoints.MapPost("/frost/dkg/abort", async context =>
                 {

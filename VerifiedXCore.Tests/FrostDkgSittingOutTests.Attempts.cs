@@ -455,7 +455,8 @@ namespace VerifiedXCore.Tests
                 }
             Assert.Equal((64, 64, 165), (FrostMPCService.MaxCreationAttempts(4), FrostMPCService.MaxCreationAttempts(170), FrostMPCService.MaxCreationAttempts(512)));
             Assert.Equal(FrostMPCService.MaxCreationAttempts(512), FrostMPCService.MaxDelegatedDkgAttempts);
-            Assert.Equal(516, FrostMPCService.MaxDkgAttempts(int.MaxValue));
+            Assert.Equal((516, 852), (FrostMPCService.MaxDkgAttempts(int.MaxValue), FrostMPCService.MostAttemptsWithoutAFee(int.MaxValue)));
+            Assert.True(FrostMPCService.MostAttemptsWithoutAFee(int.MaxValue) <= FrostSessionStorage.MaxSeenDkgStartsPerLeader, "a validator refuses a leader its last starts");
             Assert.Equal((64, 165, FrostMPCService.MaxPreSignedDkgAttempts), (FrostMPCService.PreSignedAttemptsFor(true, 100), FrostMPCService.PreSignedAttemptsFor(true), FrostMPCService.PreSignedAttemptsFor(false, 512)));
         }
     }

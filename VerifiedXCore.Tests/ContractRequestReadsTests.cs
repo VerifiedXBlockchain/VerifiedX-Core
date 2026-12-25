@@ -21,8 +21,10 @@ using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Bitcoin.Services;
 using VerifiedXCore.Data;
+using VerifiedXCore.DST;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
+using VerifiedXCore.Models.DST;
 using VerifiedXCore.Models.SmartContracts;
 using VerifiedXCore.Services;
 using VerifiedXCore.Trillium;
@@ -43,13 +45,15 @@ namespace VerifiedXCore.Tests
         private readonly bool _api = Startup.APIEnabled;
         private readonly (int, bool) _settings = (Globals.NFTTimeout, Globals.OpenAPI);
         private readonly Account? _signer = Globals.ArbiterSigningAddress;
-        private readonly (long, long) _heights = (Globals.PathAuditRulesHeight, Globals.StoredReadBudgetHeight);
+        private readonly (long, long, long) _heights = (Globals.PathAuditRulesHeight, Globals.StoredReadBudgetHeight, Globals.V2TransferMultiHeight);
         private readonly (int, int, int, int, int) _limits = (ContractRequestReads.Places, ContractRequestReads.MostInside, ContractRequestReads.MostAtDoor, ContractRequestReads.DoorWaitMs, ContractRequestReads.GivesWayMs);
         private readonly Func<long> _passClock = VBTCChainView.PassShare.ClockMs;
+        private readonly int _mostWaited = VBTCChainView.PassShare.MostWaitedMs;
         private readonly ThreadPoolFloor _floor = ThreadPoolFloor.Now;
 
         private readonly ManualResetEventSlim _release = new();
         private readonly ConcurrentDictionary<string, bool> _held = new(); // bodies whose read stays until released
+        private readonly ConcurrentDictionary<string, bool> _fails = new(); // bodies whose read fails
         private readonly ConcurrentQueue<string> _read = new();            // bodies in the order their reads began
         private int _running, _most;
         private int _readMs;
@@ -68,6 +72,7 @@ namespace VerifiedXCore.Tests
                 if (_held.ContainsKey(body)) _release.Wait(TimeSpan.FromSeconds(60));
                 if (_readMs > 0) Thread.Sleep(_readMs);
                 Interlocked.Decrement(ref _running);
+                if (_fails.ContainsKey(body)) throw new InvalidOperationException("cannot be read");
             };
         }
 
@@ -77,8 +82,8 @@ namespace VerifiedXCore.Tests
             SpinWait.SpinUntil(() => ContractRequestReads.NowForTests == default, 10_000);
             SmartContractMain.DecompileForTests = null;
             (ContractRequestReads.Places, ContractRequestReads.MostInside, ContractRequestReads.MostAtDoor, ContractRequestReads.DoorWaitMs, ContractRequestReads.GivesWayMs) = _limits;
-            VBTCChainView.PassShare.ClockMs = _passClock;
-            (Globals.PathAuditRulesHeight, Globals.StoredReadBudgetHeight) = _heights;
+            (VBTCChainView.PassShare.ClockMs, VBTCChainView.PassShare.MostWaitedMs) = (_passClock, _mostWaited);
+            (Globals.PathAuditRulesHeight, Globals.StoredReadBudgetHeight, Globals.V2TransferMultiHeight) = _heights;
             Globals.ArbiterSigningAddress = _signer;
             Startup.APIEnabled = _api;
             (Globals.NFTTimeout, Globals.OpenAPI) = _settings;
@@ -138,17 +143,19 @@ namespace VerifiedXCore.Tests
             app.UseEndpoints(routes => routes.MapGet("/", route));
         }));
 
-        private static async Task<(HttpStatusCode Status, string Text)> Ask(TestServer host, string path, string? json = null, string from = "10.1.0.1", string? named = null)
+        private static async Task<(HttpStatusCode Status, string Text)> Ask(TestServer host, string path, string? json = null, string from = "10.1.0.1", string? named = null, string? passedOnFor = null)
         {
             using var request = new HttpRequestMessage(json == null ? HttpMethod.Get : HttpMethod.Post, path);
             request.Headers.Add("From-Address", from);
             if (named != null) request.Headers.Host = named;
+            if (passedOnFor != null) request.Headers.Add("X-Forwarded-For", passedOnFor);
             if (json != null) request.Content = new StringContent(json, Encoding.UTF8, "application/json");
             using var answer = await host.CreateClient().SendAsync(request);
             return (answer.StatusCode, await answer.Content.ReadAsStringAsync());
         }
 
-        private static Task<(HttpStatusCode Status, string Text)> AskFor(TestServer api, string uid, string from = "10.1.0.1", string? named = null) => Ask(api, "/scapi/SCV1/GetSmartContractData/" + uid, from: from, named: named);
+        private static Task<(HttpStatusCode Status, string Text)> AskFor(TestServer api, string uid, string from = "10.1.0.1", string? named = null, string? passedOnFor = null) =>
+            Ask(api, "/scapi/SCV1/GetSmartContractData/" + uid, from: from, named: named, passedOnFor: passedOnFor);
 
         private static async Task Until(Func<bool> so, string what)
         {
@@ -174,7 +181,7 @@ namespace VerifiedXCore.Tests
             tx.Timestamp = TimeUtil.GetTime();
             tx.Nonce = StateData.GetSpecificAccountStateTrei(by.Address)?.Nonce ?? 0;
             tx.Fee = 0.00000100M;
-            tx.Fee = FeeCalcService.CalculateTXFee(tx);
+            tx.Fee = FeeCalcService.CalculateTXFee(tx) / 1.0000000000000000000000000000M; // as JSON gives it: a last zero is in the hash, and is lost on the way
             tx.Build();
             tx.Signature = SignatureService.CreateSignature(tx.Hash, by.Key, by.Pub);
             return tx;
@@ -219,7 +226,6 @@ namespace VerifiedXCore.Tests
         [Theory]
         [InlineData("a contract")]
         [InlineData("a vault the chain watches")]
-        [InlineData("a wallet's vault record")]
         [InlineData("a watched vault")]
         [InlineData("a wallet's vaults")]
         [InlineData("a wallet's V1 balances")]
@@ -247,12 +253,6 @@ namespace VerifiedXCore.Tests
                     Stored(vault, uid);
                     Watched(uid);
                     Assert.True(VBTCService.IsKnownVault(uid, Tip + 1));
-                    break;
-                case "a wallet's vault record":
-                    Stored(vault, uid);
-                    AccountData.GetAccounts().InsertSafe(new Account { Address = Casters[0].Address, PublicKey = Casters[0].Pub, PrivateKey = "00", Balance = 0M });
-                    Assert.True(VBTCService.IsVbtcV2Contract(SmartContractStateTrei.GetSmartContractState(uid))); // kept: what is read now is its record
-                    (path, answer) = ("/vbtcapi/VBTC/ResyncVBTCContracts", "\"Success\":true");
                     break;
                 case "a watched vault":
                     Stored(vault, uid);
@@ -315,6 +315,27 @@ namespace VerifiedXCore.Tests
             Assert.Contains(answer, (await asked.WaitAsync(TimeSpan.FromSeconds(30))).Text);
             await held;
             await Until(() => Now == default, "nothing is left behind");
+        }
+
+        /// <summary>
+        /// The pass over the wallet's contracts is this node's own, one contract at a time, also when a request began it: it takes no request's
+        /// place, and waits for none.
+        /// </summary>
+        [Fact]
+        public async Task ThePassOverAWalletsContracts_IsNoReadOfTheRequestThatBeganIt()
+        {
+            await Start();
+            using var api = Host<Startup>();
+            var uid = NewUid();
+            Stored(Vault(uid), uid, holder: Casters[1].Address);                        // (the contracts whose reads are held are another's)
+            AccountData.GetAccounts().InsertSafe(new Account { Address = Casters[1].Address, PublicKey = Casters[1].Pub, PrivateKey = "00", Balance = 0M });
+            var held = await TakeEveryPlace(api);
+            var answer = (await Ask(api, "/vbtcapi/VBTC/ResyncVBTCContracts", null).WaitAsync(TimeSpan.FromSeconds(60))).Text;
+            Assert.Contains("\"Complete\":true", answer);
+            Assert.NotNull(VerifiedXCore.Bitcoin.Models.VBTCContractV2.GetContract(uid));
+            Assert.False(held.IsCompleted);
+            _release.Set();
+            await held;
         }
 
         /// <summary>A route that reads contract code is held back from its first requests on, before it was seen to read.</summary>
@@ -551,6 +572,48 @@ namespace VerifiedXCore.Tests
             await held;
         }
 
+        /// <summary>
+        /// An answer over many vaults whose reads waited long for others' says it is not complete and is given then, while its caller still
+        /// waits for it: a list, and a plan to pay, which takes no more vaults than it must and so is not made of the first it read. What was
+        /// read is kept: asked again, they get further.
+        /// </summary>
+        [Fact]
+        public async Task AnAnswerWhoseReadsWaitedLong_IsGivenInParts()
+        {
+            await Start();
+            using var api = Host<Startup>();
+            var holder = Casters[1].Address;
+            for (var i = 0; i < 6; i++) { var uid = NewUid(); Stored(Vault(uid), uid, holder: holder); }
+            (ContractRequestReads.Places, VBTCChainView.PassShare.MostWaitedMs) = (1, 300);
+
+            async Task<JObject> WhileOthersRead(string path, string? json = null)
+            {
+                _release.Reset();
+                var held = await TakeEveryPlace(api);
+                var asked = Ask(api, path, json, from: "10.2.0.1");
+                await Until(() => Now.Waiting == 1 || asked.IsCompleted, "its read waits");
+                await Task.Delay(400);
+                _release.Set();
+                var answer = JObject.Parse((await asked.WaitAsync(TimeSpan.FromSeconds(30))).Text);
+                await held;
+                return answer;
+            }
+
+            var (list, plan) = ("/vbtcapi/VBTC/GetAllVBTCBalances/" + holder, JsonConvert.SerializeObject(new { FromAddress = holder, ToAddress = Casters[2].Address, TotalAmount = 2M }));
+            var first = await WhileOthersRead(list);
+            Assert.False((bool)first["Complete"]!, first.ToString());
+            Assert.InRange(first["Contracts"]!.Count(), 1, 2);
+            var refused = await WhileOthersRead("/vbtcapi/VBTC/GetRawTransferVBTCMultiData", plan);
+            Assert.False((bool)refused["Success"]!, refused.ToString());
+            Assert.Contains("try again in a moment", (string?)refused["Message"]);
+
+            var asks = 0;
+            for (var complete = false; !complete; complete = (bool)JObject.Parse((await Ask(api, list, from: "10.2.0.1")).Text)["Complete"]!) Assert.True(++asks < 4);
+            Globals.V2TransferMultiHeight = 1;
+            var made = JObject.Parse((await Ask(api, "/vbtcapi/VBTC/GetRawTransferVBTCMultiData", plan, from: "10.2.0.1")).Text);
+            Assert.True((bool)made["Success"]!, made.ToString());
+        }
+
         /// <summary>The view of the transactions that wait is that, and no pass a producer makes over them, which reads the code of each.</summary>
         [Fact]
         public async Task TheViewOfThePool_ReadsNoCode()
@@ -654,6 +717,48 @@ namespace VerifiedXCore.Tests
             Assert.Equal(BodyOf(uid), _read.First());
         }
 
+        /// <summary>What a proxy on this machine passes on for others comes from this machine's address too, and takes none of the room kept for its owner's wallet.</summary>
+        [Theory]
+        [InlineData("node.example", null)]
+        [InlineData(null, "10.9.0.1")] // it names this machine as the host, and says whom it asks for
+        public async Task ThisMachinesOwnRequests_FindRoomBesideAProxysOnIt(string? named, string? passedOnFor)
+        {
+            await Start();
+            using var api = Host<Startup>();
+            Globals.OpenAPI = true;
+            (ContractRequestReads.MostInside, ContractRequestReads.DoorWaitMs) = (40, 500);
+            var held = await TakeEveryPlace(api);
+            var passedOn = Enumerable.Range(0, 40).Select(_ => AskFor(api, Stored(), from: "127.0.0.1", named: named, passedOnFor: passedOnFor)).ToList();
+            await Until(() => passedOn.Any(a => a.IsCompleted), "the proxy's find no more room"); // more than the eight rooms of this machine's own
+            Assert.True(Now.Inside >= 8, Now.ToString());
+            var uid = Stored();
+            var own = AskFor(api, uid, from: "127.0.0.1");
+            await Task.Delay(1_000);
+            Assert.False(own.IsCompleted, own.IsCompleted ? own.Result.Text : "");
+            _release.Set();
+            Assert.Contains(uid, (await own.WaitAsync(TimeSpan.FromSeconds(30))).Text);
+            await Task.WhenAll(passedOn.Append(held));
+        }
+
+        /// <summary>
+        /// A signature or a new address reads no contract code, and is given however many of its caller's requests wait for something else.
+        /// In an HD wallet a new address's contracts are looked for, as they are for a restore: that is held back.
+        /// </summary>
+        [Fact]
+        public async Task ARouteThatReadsNoCode_IsNotHeldBack()
+        {
+            var hd = Globals.HDWallet;
+            await Start();
+            using var api = Host<Startup>();
+            ContractRequestReads.MostInside = ContractRequestReads.MostAtDoor = 0;
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, (await AskFor(api, Stored())).Status);
+            Assert.Equal(HttpStatusCode.OK, (await Ask(api, "/api/V1/GetNewAddress")).Status);
+            Assert.Equal(HttpStatusCode.OK, (await Ask(api, $"/api/V1/CreateSignatureFromPrivateKey/{KeyOf(Casters[0])}/a%20text")).Status);
+            Globals.HDWallet = true;
+            try { Assert.Equal(HttpStatusCode.ServiceUnavailable, (await Ask(api, "/api/V1/GetNewAddress")).Status); }
+            finally { Globals.HDWallet = hd; }
+        }
+
         /// <summary>One caller's many waiting reads do not keep another's waiting.</summary>
         [Fact]
         public async Task APlaceGoesToTheCallerThatHasReadLeast()
@@ -698,6 +803,114 @@ namespace VerifiedXCore.Tests
             Assert.Contains(body, _read);
             _release.Set();
             await held;
+        }
+
+        /// <summary>
+        /// The loop that fetches the pictures of a shop's listings goes on after the request that connected to the shop, over as many
+        /// contracts as the shop names. Its reads take places in turn with the requests', and none of their rooms. A contract that cannot be
+        /// read is not read again in each round, and does not keep the loop from the listings after it.
+        /// </summary>
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        [InlineData(true, true)]
+        public async Task AShopsListings_AreReadInTurn_AndOneThatFailsNotInEachRound(bool oneOfSeveralShops, bool disconnected)
+        {
+            await Start();
+            using var api = Host<Startup>();
+            var (fails, reads) = (Stored(), Stored());
+            _fails[BodyOf(fails)] = true;
+            var data = new DecShopData { DecShop = new DecShop { ListingCount = 2 }, Listings = new() { new Listing { Id = 1, SmartContractUID = fails }, new Listing { Id = 2, SmartContractUID = reads } } };
+            var connection = new ShopConnection { ShopURL = "vfx://a-shop", LastReceiveMessage = TimeUtil.GetTime() };
+            var (clients, shop, locked) = (Globals.ConnectedClients, Globals.DecShopData, Globals.AssetDownloadLock);
+            using var stop = new CancellationTokenSource();
+            Task? loop = null;
+            using var host = HostOf(context => // as the route that connects to a shop begins it
+            {
+                loop = Task.Run(() => oneOfSeveralShops ? DSTMultiClient.GetShopListingAssets(stop.Token, Casters[0].Address, connection) : DSTClient.GetShopListingAssets(stop.Token, Casters[0].Address));
+                return context.Response.WriteAsync("begun");
+            });
+            try
+            {
+                (Globals.ConnectedClients, Globals.DecShopData, Globals.AssetDownloadLock) = (new() { ["a-shop"] = new DSTConnection { LastReceiveMessage = TimeUtil.GetTime() } }, data, true); // (nothing is fetched)
+                (Globals.MultiDecShopData[connection.ShopURL], DSTMultiClient.ShopConnections[connection.ShopURL]) = (data, connection);
+                var held = await TakeEveryPlace(api);
+                _read.Clear();
+                Assert.Equal("begun", (await Ask(host, "/")).Text);
+                await Until(() =>
+                {
+                    var fetched = oneOfSeveralShops ? DSTMultiClient.AssetDownloadQueue : DSTClient.AssetDownloadQueue; // (made anew as the loop begins)
+                    fetched[fails] = fetched[reads] = true;
+                    return Now.Waiting == 1 || _read.Count > 0;
+                }, "the loop's read waits for a place");
+                Assert.Equal((2, 2, 1), (Now.Inside, Now.Reading, Now.Waiting));
+                Assert.Empty(_read);
+                if (disconnected) stop.Cancel();
+                _release.Set();
+                await held;
+                if (disconnected)
+                {
+                    await loop!.WaitAsync(TimeSpan.FromSeconds(30));
+                    Assert.Equal(BodyOf(fails), Assert.Single(_read)); // the one it waited for, and no other
+                    return;
+                }
+                await Task.Delay(3_500); // a round begins a second after the last
+                Assert.Equal(new[] { BodyOf(fails), BodyOf(reads) }, _read.ToArray());
+                Assert.Equal(default, Now);
+            }
+            finally
+            {
+                stop.Cancel();
+                _release.Set();
+                if (loop != null) await loop.WaitAsync(TimeSpan.FromSeconds(30));
+                (Globals.ConnectedClients, Globals.DecShopData, Globals.AssetDownloadLock) = (clients, shop, locked);
+                Globals.MultiDecShopData.TryRemove(connection.ShopURL, out _);
+                DSTMultiClient.ShopConnections.TryRemove(connection.ShopURL, out _);
+            }
+        }
+
+        /// <summary>A request over many contracts begins no further read once its caller went away; the one it was in goes on, and is not taken for one that failed.</summary>
+        [Theory]
+        [InlineData("/vbtcapi/VBTC/GetAllVBTCBalances/")]
+        [InlineData("/vbtcapi/VBTC/GetContractList/")]
+        [InlineData("/scapi/SCV1/GetMintedSmartContracts/1")]
+        [InlineData("/scapi/SCV1/GetAllSmartContracts/1")]
+        [InlineData("/scapi/SCV1/GetAllSmartContracts/1/false/false")]
+        public async Task ARequestWhoseCallerWentAway_BeginsNoFurtherRead(string path)
+        {
+            await Start();
+            using var api = Host<Startup>();
+            AccountData.GetAccounts().InsertSafe(new Account { Address = Casters[0].Address, PublicKey = Casters[0].Pub, PrivateKey = "00", Balance = 0M });
+            static List<SmartContractFeatures> Evolves() => new() { new() { FeatureName = FeatureName.Evolving, FeatureFeatures = JArray.FromObject(new[] { new EvolvingFeature { EvolutionState = 1, Name = "one", Description = "first" }, new EvolvingFeature { EvolutionState = 2, Name = "two", Description = "second" } }) } };
+            for (var i = 0; i < 6; i++)
+            {
+                var uid = NewUid();
+                Stored(path.Contains("VBTC") ? Vault(uid) : Body(uid, path.EndsWith("/false") ? null : Evolves()), uid);
+                if (path.Contains("VBTC")) continue;
+                var copy = SmartContractMain.GenerateSmartContractInMemory(BodyOf(uid));
+                copy.IsMinter = true;
+                if (path.EndsWith("/false")) SmartContractMain.SmartContractData.GetSCs().InsertSafe(SmartContractMain.SmartContractData.Stub(copy, uid)); // kept without its texts: what it is, its code says
+                else SmartContractMain.SmartContractData.SaveSmartContract(copy, null);
+            }
+            if (path.EndsWith('/')) path += Casters[0].Address;
+            var held = await TakeEveryPlace(api, "10.2.0.1");
+            _read.Clear();
+            using (var gone = new CancellationTokenSource())
+            {
+                var asked = api.CreateClient().SendAsync(new HttpRequestMessage(HttpMethod.Get, path) { Headers = { { "From-Address", "10.1.0.1" } } }, gone.Token);
+                await Until(() => Now.Waiting == 1 || asked.IsCompleted, "its first read waits");
+                gone.Cancel();
+                _release.Set();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => asked);
+            }
+            await held;
+            await Until(() => Now == default, "nothing is left behind");
+            Assert.Single(_read.Distinct());
+
+            _read.Clear();
+            Assert.Contains("SmartContractUID", (await Ask(api, path)).Text); // the same request, waited for
+            Assert.InRange(_read.Distinct().Count(), 5, 8); // (those of the held requests are its address's too)
         }
 
         // ── The one point ───────────────────────────────────────────────────────────────────────────────────────

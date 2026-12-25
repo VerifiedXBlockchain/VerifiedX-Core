@@ -2205,9 +2205,9 @@ namespace VerifiedXCore.Data
                             }
                         }
                     }
-                    catch (NodeStateFaultException ex)
+                    catch (Exception ex) when (StateData.IsNodeLocalFault(ex))
                     {
-                        // No verdict: a fault of this node while it judged it. It stays in the pool and is judged again for the next
+                        // No verdict: a fault of this node while it judged it, or read what its place in the block needs. It stays in the pool and is judged again for the next
                         // block; the 60-minute timestamp rule removes it if the fault lasts.
                         LogUtility.Log($"[ProcessTxPool] Skipping {tx.Hash} for this block: {ex.Message}", "TransactionData.ProcessTxPool()");
                     }

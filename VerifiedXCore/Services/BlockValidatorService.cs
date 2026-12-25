@@ -1977,6 +1977,14 @@ namespace VerifiedXCore.Services
                             return result;//block rejected due to bad transaction(s)
                         }
 
+                        // No refusal, but a store had no room for a query and a catch answered for it: a guard may have passed what
+                        // it refuses on the other nodes. No verdict now; the block is judged again when it is next offered.
+                        if (nodeFaults.StoreWasFull)
+                        {
+                            DbContext.Rollback("BlockValidatorService.ValidateBlock()-storeFull", nodeFaults.Seen?.Message ?? "");
+                            return result;
+                        }
+
                         result = true;
                         judgingContents = false; // from here the block is written: a failure is this node's
 
@@ -2605,6 +2613,9 @@ namespace VerifiedXCore.Services
 
                 if (!ConsensusCertificateVerifier.VerifyOrNotRequired(block))
                     return result;
+
+                if (nodeFaults.StoreWasFull)
+                    return result; // no verdict, as in ValidateBlock
 
                 result = true;
             }
