@@ -792,7 +792,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // Nor do private transactions (Privacy.PrivateTransactionTypes.CutSender).
                 var hasSender = !string.IsNullOrEmpty(Privacy.PrivateTransactionTypes.CutSender(tx)) && !BtcAttestTx.IsAttestationType(tx.TransactionType);
                 if (hasSender && blockedSenders.Contains(tx.FromAddress)) continue;
-                if (TryRegister(tx, state).Ok) result.Add(tx);
+                bool fits;
+                try { fits = TryRegister(tx, state).Ok; }
+                catch (VerifiedXCore.Data.NodeStateFaultException) { fits = false; } // this node cannot tell now: it waits, and does not cost the block
+                if (fits) result.Add(tx);
                 else if (hasSender) blockedSenders.Add(tx.FromAddress);
             }
             return result;
