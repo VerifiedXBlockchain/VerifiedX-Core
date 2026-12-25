@@ -1,4 +1,5 @@
 using LiteDB;
+using VerifiedXCore.Utilities;
 
 namespace VerifiedXCore.Data
 {
@@ -19,14 +20,21 @@ namespace VerifiedXCore.Data
         /// <see cref="KeyNotSavedException"/> when that is not certain. The stores do not close while it runs, and once they
         /// are closing it writes nothing.
         /// </summary>
-        internal static void Save(LiteDatabase? db, Action write)
+        /// <param name="undo">
+        /// Takes the write out again when it was made and is not known to be on disk: for a row that would be used later although
+        /// whoever asked for it was told that it was not saved, and was not given what goes with it.
+        /// </param>
+        internal static void Save(LiteDatabase? db, Action write, Action? undo = null)
         {
             using var unit = DbBackgroundWork.Enter();
             if (!unit.Entered) throw new KeyNotSavedException("the node is closing.");
             try { write(); }
             catch (KeyNotSavedException) { throw; }
             catch (Exception ex) { throw new KeyNotSavedException(ex.Message, ex); }
-            if (StoreCheckpoint.OnDisk(db) is { } why) throw new KeyNotSavedException($"{why}.");
+            if (StoreCheckpoint.OnDisk(db) is not { } why) return;
+            try { undo?.Invoke(); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"A key that was not saved ({why}) could not be taken out again: {ex.Message}", "KeyRows.Save()"); }
+            throw new KeyNotSavedException($"{why}.");
         }
 
         /// <summary>As <see cref="Save(LiteDatabase, Action)"/>, for an update of a row that must be there.</summary>

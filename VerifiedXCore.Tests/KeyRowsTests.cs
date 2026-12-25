@@ -213,9 +213,49 @@ namespace VerifiedXCore.Tests
             Directory.Delete(files);
             DbContext.Initialize();
             WalletEncryptionService.ResetPasswordChecks();
-            Globals.IsWalletEncrypted = false;
+            Globals.HDWallet = Globals.IsWalletEncrypted = false;
             Globals.EncryptPassword = new System.Security.SecureString();
+            StartupService.HDWalletCheck();
             StartupService.EncryptedWalletCheck();
+        }
+
+        /// <summary>
+        /// A new or restored HD wallet that could not be saved in time is not this node's: its phrase was not given out, or its
+        /// addresses were not looked for. The next try makes one, and a start without another try finds none.
+        /// </summary>
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(false, true)]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        public async Task AnHdWalletThatWasNotSaved_IsNotThereAfterwards(bool restored, bool startsAgain)
+        {
+            const string phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+            async Task<(bool Done, string Message)> Ask()
+            {
+                if (restored) return await new V1Controller().GetRestoreHDWallet(phrase) is var answer && answer.Contains("Mnemonic Restored") ? (true, phrase) : (false, answer);
+                var made = JObject.Parse(await new V1Controller().GetHDWallet(12));
+                return ((bool)made["Result"]!, (string)made["Message"]!);
+            }
+            StoreCheckpoint.DurableWait = TimeSpan.FromMilliseconds(300);
+            var release = NodeShutdownTests.HoldTheLogWriter(DbContext.DB_HD_Wallet);
+            var failed = await Ask();
+            Assert.False(failed.Done);
+            Assert.Contains("was not saved", failed.Message);
+            Assert.False(Globals.HDWallet);
+            release();
+            StoreCheckpoint.DurableWait = _priorWait;
+            Assert.Null(StoreCheckpoint.OnDisk(DbContext.DB_HD_Wallet));
+
+            if (startsAgain) Restart(NodeShutdownTests.CopyOfTheFiles());
+            Assert.False(Globals.HDWallet);
+            Assert.Null(HDWallet.HDWalletData.GetHDWallet());
+
+            var (done, given) = await Ask();
+            Assert.True(done, given);
+            Assert.Equal(new VerifiedXCore.BIP39.Mnemonic().MnemonicToSeedHex(given, ""), DbContext.DB_HD_Wallet.GetCollection<HDWallet>(DbContext.RSRV_HD_WALLET).FindAll().Single().WalletSeed);
+            Restart(NodeShutdownTests.CopyOfTheFiles());
+            Assert.True(Globals.HDWallet);
         }
 
         /// <summary>
