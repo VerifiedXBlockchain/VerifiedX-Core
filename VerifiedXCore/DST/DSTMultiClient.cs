@@ -1106,7 +1106,7 @@ namespace VerifiedXCore.DST
             AssetDownloadQueue = new ConcurrentDictionary<string, bool>(); //reset queue assuming a new connection has been made.
             var exit = false;
             var delay = Task.Delay(3000);
-            var AssetList = new ConcurrentDictionary<string, List<string>?>();
+            var listed = new ListingAssets();
             while (!exit && !token.IsCancellationRequested)
             {
                 try
@@ -1212,25 +1212,7 @@ namespace VerifiedXCore.DST
                                                 var scUID = listing.SmartContractUID;
                                                 if (scUID != null)
                                                 {
-                                                    var assetList = new List<string>();
-                                                    if(AssetList.TryGetValue(scUID, out var assetListMem))
-                                                    {
-                                                        assetList = assetListMem;
-                                                    }
-                                                    else
-                                                    {
-                                                        var scStateTrei = SmartContractStateTrei.GetSmartContractState(scUID);
-                                                        if (scStateTrei != null)
-                                                        {
-                                                            var sc = SmartContractMain.ReadStored(scStateTrei);
-                                                            if (sc != null)
-                                                            {
-                                                                assetList = await NFTAssetFileUtility.GetAssetListFromSmartContract(sc);
-
-                                                                AssetList.TryAdd(scUID, assetList);
-                                                            }
-                                                        }
-                                                    }
+                                                    var assetList = await listed.OfAsync(scUID);
                                                     
                                                     if (assetList?.Count() > 0)
                                                     {

@@ -73,6 +73,7 @@ namespace VerifiedXCore.Trillium
             public bool Own;
             public Endpoint? Route;
             public bool Ended;
+            public CancellationToken Aborted; // its caller went away
             public long GaveWayMs, WaitedMs;
             public readonly TaskCompletionSource<bool> LetIn = new(TaskCreationOptions.RunContinuationsAsynchronously);
         }
@@ -94,6 +95,28 @@ namespace VerifiedXCore.Trillium
 
         /// <summary>How long the reads of the request on this flow have waited here so far, for blocks too: no time of its own (VBTCChainView.PassShare).</summary>
         internal static long WaitedMs => Current.Value is { } request ? Interlocked.Read(ref request.WaitedMs) : 0;
+
+        /// <summary>
+        /// Whether the caller of the request on this flow went away: its answer reaches nobody. For who goes from one contract to another, to
+        /// stop between two. A read is not refused for it: many callers take one that failed for an answer.
+        /// </summary>
+        internal static bool CallerGone => Current.Value is { Ended: false } request && request.Aborted.IsCancellationRequested;
+
+        /// <summary>
+        /// Does a read as a request of <paramref name="caller"/>'s does its own, so that it takes a place in turn with the others: for work that
+        /// goes on after the request that began it, over as many contracts as somebody else names.
+        /// </summary>
+        internal static T As<T>(string caller, Func<T> read)
+        {
+            var (before, request) = (Current.Value, new Request { Caller = caller });
+            Current.Value = request;
+            try { return read(); }
+            finally
+            {
+                End(request);
+                Current.Value = before;
+            }
+        }
 
         /// <summary>
         /// A place to read contract code in, until disposed; the caller waits for it here. Null, at once, when no request waits for the read,
@@ -247,7 +270,7 @@ namespace VerifiedXCore.Trillium
         {
             var request = new Request
             {
-                Caller = RemoteIp.Group(context.Connection.RemoteIpAddress) ?? "", Own = OperatorRoutes.NotFromThisMachine(context) == null, Route = context.GetEndpoint(),
+                Caller = RemoteIp.Group(context.Connection.RemoteIpAddress) ?? "", Own = OperatorRoutes.NotFromThisMachine(context) == null, Route = context.GetEndpoint(), Aborted = context.RequestAborted,
             };
             if (!await EnterAsync(request, context.RequestAborted)) return false;
             Current.Value = request;

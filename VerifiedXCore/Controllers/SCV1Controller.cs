@@ -455,6 +455,7 @@ namespace VerifiedXCore.Controllers
         private static SmartContractMain ReadForList(SmartContractStateTrei scState, out bool isDynamic)
         {
             isDynamic = false;
+            if (VerifiedXCore.Trillium.ContractRequestReads.CallerGone) throw new OperationCanceledException(); // ends the list: nobody waits for it
             try
             {
                 var scMain = SmartContractMain.ReadStored(scState);

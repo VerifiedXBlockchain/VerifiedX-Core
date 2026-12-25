@@ -224,9 +224,14 @@ namespace VerifiedXCore.Bitcoin.Services
             public void Give(Vault vault) => _chars += 1_000 + vault.Name.Length + vault.Description.Length
                 + (vault.Feature.DKGProof?.Length ?? 0) + (vault.Feature.ValidatorAddressesSnapshot?.Sum(a => (a?.Length ?? 0) + 3L) ?? 0);
 
+            /// <summary>Whether the pass was ended by what asking again gets past, and not by how much there is to go over: its caller went away.</summary>
+            public bool CutShort { get; private set; }
+
             /// <summary>Whether the answer goes on to another contract. The first always is: an answer that found nothing used up would never get further.</summary>
             public bool Another()
             {
+                CutShort = VerifiedXCore.Trillium.ContractRequestReads.CallerGone;
+                if (CutShort) return false; // nobody is there to ask again
                 var more = !_begun || (NowMs() - _from < _mostMs && _chars < MostChars);
                 _begun = true;
                 return more;

@@ -1623,7 +1623,10 @@ namespace VerifiedXCore.Bitcoin.Services
             foreach (var scUid in vaults)
             {
                 if (!share.Another())
+                {
+                    if (share.CutShort) return (false, NotAllRead(false));
                     return (allRead, NotAllRead(allRead) + $" The address has more vaults than one plan goes over ({over} of {vaults.Count}): name the contracts and amounts to use (the raw transaction routes take them).");
+                }
                 over++;
                 var unread = new List<string>();
                 var frozen = Attestation.BtcLegacyFreeze.IsFrozen(scUid, NextBlockHeight, unread);
