@@ -861,6 +861,57 @@ namespace VerifiedXCore.Data
         }
 
         /// <summary>The Bitcoin address a BTC name create or transfer gives a name to; null for any other call.</summary>
+        /// <summary>
+        /// Why no producer takes <paramref name="tx"/>, for its own text whatever the state, or null: the producer's pass over its
+        /// pool (ProcessTxPool) rejects a transaction of a type that must call a contract (<see cref="TakesAContractCall"/>) whose
+        /// Data names no function and contract (TransactionUtility.GetSCTXFunctionAndUID), and a name transaction whose Data does
+        /// not read as its call (<see cref="NameCallOf"/>). That pass, admission and the precheck (CandidateFacts.FormRefusal) all
+        /// ask this, so they cannot differ. Node-local: a block is judged as before.
+        /// </summary>
+        internal static string? NoProducerTakes(Transaction tx)
+        {
+            if (TakesAContractCall(tx.TransactionType) && !TransactionUtility.GetSCTXFunctionAndUID(tx).Item1)
+                return $"A {tx.TransactionType} transaction must name the function and the contract it calls.";
+            if (tx.TransactionType == TransactionType.ADNR && NameCallOf(tx) == null)
+                return "A name transaction's data must be an object whose function, name and Bitcoin address are text.";
+            return null;
+        }
+
+        /// <summary>The types the producer's pass takes only with a contract call in their Data (<see cref="NoProducerTakes"/>).</summary>
+        internal static bool TakesAContractCall(TransactionType type) =>
+            !CallsNoContract.Contains(type) && !VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(type);
+
+        private static readonly HashSet<TransactionType> CallsNoContract = new()
+        {
+            TransactionType.TX, TransactionType.ADNR, TransactionType.VOTE_TOPIC, TransactionType.VOTE, TransactionType.DSTR, TransactionType.RESERVE,
+            TransactionType.NFT_SALE, TransactionType.VBTC_V2_TRANSFER, TransactionType.VBTC_V2_CONTRACT_CREATE, TransactionType.VBTC_V2_VALIDATOR_REGISTER,
+            TransactionType.VBTC_V2_VALIDATOR_EXIT, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST,
+            TransactionType.VBTC_V2_WITHDRAWAL_COMPLETE, TransactionType.VBTC_V2_WITHDRAWAL_CANCEL, TransactionType.VBTC_V2_COIN_PIN,
+            TransactionType.VBTC_V2_S3C_VAULT_MOVE, TransactionType.VALIDATOR_EVIDENCE, TransactionType.VBTC_V2_WITHDRAWAL_VOTE,
+            TransactionType.VBTC_V2_BRIDGE_LOCK, TransactionType.VBTC_V2_BRIDGE_UNLOCK, TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK,
+            TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC, TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE, TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL,
+            TransactionType.VBTC_V2_BRIDGE_BURN_REFUND, TransactionType.VFX_SHIELD, TransactionType.VFX_UNSHIELD, TransactionType.VFX_PRIVATE_TRANSFER,
+            TransactionType.VBTC_V2_SHIELD, TransactionType.VBTC_V2_UNSHIELD, TransactionType.VBTC_V2_PRIVATE_TRANSFER,
+        };
+
+        /// <summary>
+        /// What the producer's pass reads of a name transaction's Data: its function, and with a function its name and the
+        /// Bitcoin address it gives a name to; null where that read throws (Data that is not an object, a field that is not text).
+        /// </summary>
+        internal static (string? Function, string? Name, string? BtcAddress)? NameCallOf(Transaction tx)
+        {
+            try
+            {
+                var call = JObject.Parse(tx.Data!);
+                var function = (string?)call["Function"];
+                return string.IsNullOrWhiteSpace(function) ? (function, null, null) : (function, (string?)call["Name"], BtcNameTargetAddress(function, call));
+            }
+            catch (Exception)
+            {
+                return null; // the pass rejected it where the read threw: no producer takes it
+            }
+        }
+
         internal static string? BtcNameTargetAddress(string? function, JObject call) =>
             function == "BTCAdnrCreate()" ? (string?)call["BTCAddress"]
             : function == "BTCAdnrTransfer()" ? (string?)call["BTCToAddress"] : null;
@@ -1523,39 +1574,7 @@ namespace VerifiedXCore.Data
                             if (Globals.ABL.Exists(x => x == fromAddress))
                                 reject = true;
 
-                            if (tx.TransactionType != TransactionType.TX &&
-                                tx.TransactionType != TransactionType.ADNR &&
-                                tx.TransactionType != TransactionType.VOTE_TOPIC &&
-                                tx.TransactionType != TransactionType.VOTE && 
-                                tx.TransactionType != TransactionType.DSTR &&
-                                tx.TransactionType != TransactionType.RESERVE &&
-                                tx.TransactionType != TransactionType.NFT_SALE &&
-                                tx.TransactionType != TransactionType.VBTC_V2_TRANSFER &&
-                                tx.TransactionType != TransactionType.VBTC_V2_CONTRACT_CREATE &&
-                                tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_REGISTER &&
-                                tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_EXIT &&
-                                tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT &&
-                                tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_REQUEST &&
-                                tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_COMPLETE &&
-                                tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_CANCEL &&
-                                tx.TransactionType != TransactionType.VBTC_V2_COIN_PIN &&
-                                tx.TransactionType != TransactionType.VBTC_V2_S3C_VAULT_MOVE &&
-                                tx.TransactionType != TransactionType.VALIDATOR_EVIDENCE &&
-                                tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_VOTE &&
-                                tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_LOCK &&
-                                tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_UNLOCK &&
-                                tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK &&
-                                tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC &&
-                                tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE &&
-                                tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL &&
-                                tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_BURN_REFUND &&
-                                tx.TransactionType != TransactionType.VFX_SHIELD &&
-                                tx.TransactionType != TransactionType.VFX_UNSHIELD &&
-                                tx.TransactionType != TransactionType.VFX_PRIVATE_TRANSFER &&
-                                tx.TransactionType != TransactionType.VBTC_V2_SHIELD &&
-                                tx.TransactionType != TransactionType.VBTC_V2_UNSHIELD &&
-                                tx.TransactionType != TransactionType.VBTC_V2_PRIVATE_TRANSFER &&
-                                !VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType))
+                            if (TakesAContractCall(tx.TransactionType))
                             {
                                 var scInfo = TransactionUtility.GetSCTXFunctionAndUID(tx);
                                 if (!scInfo.Item1)
@@ -1670,13 +1689,14 @@ namespace VerifiedXCore.Data
                             }
                             if (tx.TransactionType == TransactionType.ADNR)
                             {
-                                var jobj = JObject.Parse(tx.Data);
-                                if (jobj != null)
+                                if (NameCallOf(tx) is not { } nameCall)
+                                    reject = true; // its Data does not read as a name call (NoProducerTakes)
+                                else
                                 {
-                                    var function = (string)jobj["Function"];
+                                    var function = nameCall.Function;
                                     if (!string.IsNullOrWhiteSpace(function))
                                     {
-                                        var name = (string?)jobj["Name"];
+                                        var name = nameCall.Name;
                                         if (!string.IsNullOrWhiteSpace(name))
                                         {
                                             if (adnrNameList.Contains(name.ToLower()))
@@ -1693,7 +1713,7 @@ namespace VerifiedXCore.Data
                                         // One BTC name per Bitcoin address in a block: a create or transfer to an address
                                         // another one in this block already names is dropped, as validation refuses it once
                                         // the first has applied.
-                                        var btcAddress = BtcNameTargetAddress(function, jobj);
+                                        var btcAddress = nameCall.BtcAddress;
                                         if (!reject && !string.IsNullOrWhiteSpace(btcAddress))
                                         {
                                             if (btcNameAddressList.Contains(btcAddress))

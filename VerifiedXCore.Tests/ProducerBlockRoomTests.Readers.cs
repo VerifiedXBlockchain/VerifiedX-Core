@@ -203,6 +203,98 @@ namespace VerifiedXCore.Tests
             finally { RestoreLanes(); }
         }
 
+        /// <summary>The forms a row's Data may take: the wallets' own calls and others no producer takes.</summary>
+        private static readonly (string Name, string? Data, bool IsCall, bool IsNameCall)[] Forms =
+        {
+            ("null", null, false, false), ("empty", "", false, false), ("an empty list", "[]", false, false), ("an empty object", "{}", false, true),
+            ("the text null", "null", false, false), ("a number", "5", false, false), ("a string", "\"s\"", false, false), ("a list of numbers", "[1,2]", false, false),
+            ("no function", "{\"ContractUID\":\"abc:1\"}", false, true), ("no contract", "{\"Function\":\"Transfer()\"}", false, true),
+            ("TransferCoinMulti()", "{\"Function\":\"TransferCoinMulti()\"}", true, true),
+            ("a call in a list", "[{\"Function\":\"Transfer()\",\"ContractUID\":\"abc:1\",\"ToAddress\":\"xTo\",\"Locators\":\"\",\"MD5List\":\"\"}]", true, false),
+            ("a call", "{\"Function\":\"TokenTransfer()\",\"ContractUID\":\"def:1\",\"FromAddress\":\"xFrom\",\"ToAddress\":\"xTo\",\"Amount\":1}", true, true),
+            ("a name call", "{\"Function\":\"AdnrCreate()\",\"Name\":\"alice\"}", false, true),
+            ("a BTC name call", "{\"Function\":\"BTCAdnrCreate()\",\"Name\":\"alice\",\"BTCAddress\":\"bc1q\",\"Message\":\"m\",\"Signature\":\"s\"}", false, true),
+            ("a function that is no text", "{\"Function\":{\"a\":1},\"ContractUID\":\"abc:1\"}", false, false),
+        };
+
+        /// <summary>
+        /// For every type and every form: a row no producer takes (TransactionData.NoProducerTakes) is exactly one of a type that
+        /// must call a contract whose Data names no function and contract, or a name transaction whose Data does not read as its
+        /// call. The wallets' own calls of every type, and every form of the other types, are taken.
+        /// </summary>
+        [Fact]
+        public void ARowNoProducerTakes_IsOnlyOneTheProducersPassRejectsForItsText()
+        {
+            foreach (var type in Enum.GetValues<TransactionType>())
+                foreach (var (name, data, isCall, isNameCall) in Forms)
+                {
+                    var tx = new Transaction { TransactionType = type, Data = data, FromAddress = "xFrom", ToAddress = "xTo" };
+                    var expected = type == TransactionType.ADNR ? !isNameCall
+                        : TransactionData.TakesAContractCall(type) && !isCall;
+                    Assert.True(expected == (TransactionData.NoProducerTakes(tx) != null), $"{type}, {name}: {TransactionData.NoProducerTakes(tx) ?? "taken"}");
+                }
+            Assert.True(TransactionData.TakesAContractCall(TransactionType.NFT_TX));
+            Assert.True(TransactionData.TakesAContractCall(TransactionType.FTKN_BURN));
+            Assert.False(TransactionData.TakesAContractCall(TransactionType.TX));
+            Assert.False(TransactionData.TakesAContractCall(TransactionType.VBTC_V2_BTC_REPORT)); // an attestation's own rules
+        }
+
+        /// <summary>A contract transfer of a funded sender whose Data names no function or contract: valid by its own rules, taken by no producer.</summary>
+        private static Transaction ATransferNamingNoCall(long at)
+        {
+            var by = Funded(1M);
+            return Sign(new Transaction { FromAddress = by.Address, ToAddress = AKey().Address, Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.NFT_TX, Data = "{}" }, by, at);
+        }
+
+        /// <summary>A peer's contract transfer whose Data names no call is refused at admission, for that reason, before its sender is read.</summary>
+        [Fact]
+        public async Task ARowNoProducerTakes_IsRefusedAtAdmission()
+        {
+            await Start();
+            var tx = ATransferNamingNoCall(Now - 10);
+            var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
+            Assert.False(ok);
+            Assert.Equal(TransactionData.NoProducerTakes(tx), why);
+            Assert.False(await PeerTakes(tx));
+            Assert.False(InPool(tx));
+        }
+
+        /// <summary>
+        /// 2,300 such rows in the pool (as an older node's pool keeps them), filled up again before every proposal, older than 44
+        /// mints: the precheck finds them dead from their facts and removes them unchecked (a block's removals at a time), and every
+        /// mint is in the first block.
+        /// </summary>
+        [Fact]
+        public async Task RowsNoProducerTakes_AreRemovedUnchecked_AndTheMintsGoIn()
+        {
+            try
+            {
+                ClockStandsStill();
+                await Start();
+                var now = Now;
+                var mints = Enumerable.Range(0, 44).Select(i => AMint(heavy: i % 11 == 0, now - 20 + i % 10)).ToList();
+                foreach (var m in mints) Assert.True(await PeerTakes(m));
+                var bad = new List<Transaction>();
+                for (var i = 0; i < 2_300; i++)
+                {
+                    var tx = ATransferNamingNoCall(now - 300 + i % 200);
+                    Pooled(tx);
+                    MempoolEvictionUtility.NoteInserted(tx);
+                    bad.Add(tx);
+                }
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+                var badHashes = bad.Select(t => t.Hash).ToHashSet();
+                var checkedInFull = CountFullChecks(t => badHashes.Contains(t.Hash));
+
+                var chosen = (await Proposed()).Select(t => t.Hash).ToHashSet();
+
+                Assert.All(mints, m => Assert.Contains(m.Hash, chosen));
+                Assert.Equal(0, checkedInFull());
+                Assert.Equal(bad.Count - MempoolSizeUtility.MaxRemovalsPerBlock, bad.Count(InPool)); // removed up to a block's removals; the rest by the next
+            }
+            finally { RestoreLanes(); }
+        }
+
         /// <summary><paramref name="tx"/> of <paramref name="by"/>, paying <paramref name="times"/> the smallest fee.</summary>
         private static Transaction SignAtFee(Transaction tx, Key by, decimal times, long? timestamp = null)
         {

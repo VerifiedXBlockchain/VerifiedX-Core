@@ -511,6 +511,9 @@ namespace VerifiedXCore.Services
                 // A Recover() larger than a wallet writes one is not taken into a mempool or a proposal (node-local).
                 if (blockHeight == null && !blockVerify && !blockDownloads && SameBlockDebitGuard.RecoverOverItsSize(txRequest) is { } recoverTooLarge)
                     return (false, recoverTooLarge);
+                // Nor one whose own text no producer takes (TransactionData.NoProducerTakes): it would only use a proposal's check.
+                if (blockHeight == null && !blockVerify && !blockDownloads && TransactionData.NoProducerTakes(txRequest) is { } noProducerTakes)
+                    return (false, noProducerTakes);
                 if (txRequest.TransactionType == TransactionType.VALIDATOR_EVIDENCE && blockHeight == null && !blockVerify && !blockDownloads
                     && SlashingEvidence.AdmissionRefusal(txRequest, (Globals.LastBlock?.Height ?? 0) + 1) is { Refusal: { } admissionRefusal } admissionVerdict)
                 {

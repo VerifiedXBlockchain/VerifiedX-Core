@@ -38,7 +38,7 @@ namespace VerifiedXCore.Data
         public string? DateTextRefusal { get; }
         /// <summary>The token entry its apply credits (SameBlockDebitGuard.TokenCreditOf), read at <see cref="ReadAt"/>.</summary>
         public SameBlockDebitGuard.DebitKey? TokenCredit { get; }
-        /// <summary>Why a mempool and a proposal do not take it in its form or size (BtcAttestTxValidator.FormRefusal, SameBlockDebitGuard.RecoverOverItsSize).</summary>
+        /// <summary>Why a mempool and a proposal do not take it in its form or size (BtcAttestTxValidator.FormRefusal, SameBlockDebitGuard.RecoverOverItsSize, TransactionData.NoProducerTakes).</summary>
         public string? FormRefusal { get; }
         /// <summary>The token entries a Recover() names to leave their rows (RecoveryTokens.Leaving), empty for any other.</summary>
         public List<SameBlockDebitGuard.DebitKey> Leaving { get; }
@@ -94,7 +94,7 @@ namespace VerifiedXCore.Data
             TokenCredit = Safe(() => SameBlockDebitGuard.TokenCreditOf(tx, height), null);
             FormRefusal = VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType)
                 ? Safe(() => VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.FormRefusal(tx, height), null)
-                : Safe(() => SameBlockDebitGuard.RecoverOverItsSize(tx), null);
+                : Safe(() => SameBlockDebitGuard.RecoverOverItsSize(tx) ?? TransactionData.NoProducerTakes(tx), null);
             Leaving = Clock.IsRecover ? Safe(() => RecoveryTokens.Leaving(tx, height), new List<SameBlockDebitGuard.DebitKey>()) : new List<SameBlockDebitGuard.DebitKey>();
             SiblingKey = Safe(() => TransactionData.ContractSiblingKey(tx), (null, false, false));
             NftStep = Safe(() => LedgerIntegrityRules.NftStepTextOf(tx, height), null);
