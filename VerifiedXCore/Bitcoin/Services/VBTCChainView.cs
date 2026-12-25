@@ -137,8 +137,10 @@ namespace VerifiedXCore.Bitcoin.Services
         /// vault let a watched one's code be replaced. Code that reads the clock then says nothing that can be kept: it is no vault's. Nor is
         /// code that fails each time, or whose text can never be read. That is told from a failure of this node (its memory, a race) by trying
         /// again, three times in all, and is held for a while only (VBTCService.DecompileFailureHoldMs), for reads of its kind. A lack of memory
-        /// is never taken for the code's failure, nor remembered; a fault of the disk that lasts is passed on. <paramref name="failed"/>: the
-        /// answer is a failure, which a later read may not have.
+        /// is never taken for the code's failure, nor remembered; one that lasts is passed on, as a fault of the disk is, and answers nothing
+        /// (SmartContractMain.GenerateSmartContractInMemory). It is "not now" only to a read of this node's own, and for a vault made before
+        /// Globals.ContractRunLimitsHeight: its code runs without limits, and code put in its place could take more than any node has.
+        /// <paramref name="failed"/>: the answer is a failure, which a later read may not have.
         /// </summary>
         private static bool ReadCode(SmartContractStateTrei state, (string Uid, bool RunLimited) key, string digest, string failureKey, bool forItself, out (string Digest, TokenizationV2Feature? Feature, string Name, string Description) entry, out bool failed)
         {
@@ -169,7 +171,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     failed = false;
                     return true;
                 }
-                catch (Exception ex) when (tries < 3 || !VBTCService.DecompileFaultIsNodeLocal(ex))
+                catch (NodeStateFaultException ex) when (forItself && VerifiedXCore.Services.LedgerIntegrityRules.IsLackOfMemory(ex)) { return false; } // (read three times by then)
+                catch (Exception ex) when (ex is not NodeStateFaultException && (tries < 3 || !VBTCService.DecompileFaultIsNodeLocal(ex)))
                 {
                     // (A limit of this node's own reads is no failure of the code: a block's apply reads without it.)
                     if (ex is VerifiedXCore.Trillium.ContractReadLimitException) { failed = false; return false; }

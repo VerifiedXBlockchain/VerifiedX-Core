@@ -638,8 +638,14 @@ namespace VerifiedXCore.Services
             if (targetHeight + Globals.FinalityVoteDelayBlocks > height) return "the target is too near this block";
             if (v.TargetEpoch < FinalityVote.EpochOf(height) - Globals.FinalityVoteKeepEpochs) return "the target is older than the epochs kept";
             if (!string.Equals(v.ChainId, ConsensusMessageFormatter.ChainIdAt(targetHeight), StringComparison.Ordinal)) return "the vote names another chain";
-            if (BlockchainData.GetBlockHashByHeight(targetHeight) is not { } targetHash || !string.Equals(targetHash, v.TargetHash, StringComparison.OrdinalIgnoreCase)) return "the target is not this chain's checkpoint";
+            // The target is well below this block, so whoever holds the chain up to here holds it: a node that does not, or that holds a justified
+            // checkpoint without its hash, has a fault of its own and says nothing of the vote. An epoch above this block's own got here only because
+            // its height is past what a number holds: no node has a block there, and the vote is refused.
+            var targetHash = BlockchainData.GetBlockHashByHeight(targetHeight);
+            if (targetHash == null && v.TargetEpoch <= FinalityVote.EpochOf(height)) throw new NodeStateFaultException($"Block {targetHeight}, which a vote is for, is not held on this node.");
+            if (!string.Equals(targetHash, v.TargetHash, StringComparison.OrdinalIgnoreCase)) return "the target is not this chain's checkpoint";
             var source = Checkpoints(db).FindById(v.SourceEpoch);
+            if (source is { Justified: true } && string.IsNullOrEmpty(source.Hash)) throw new NodeStateFaultException($"The justified checkpoint of epoch {v.SourceEpoch} is held without its hash on this node.");
             if (source == null || !source.Justified || !string.Equals(source.Hash, v.SourceHash, StringComparison.OrdinalIgnoreCase)) return "the source is not a justified checkpoint of this chain";
             // The voter's own row, not every voter's: the signature is not checked yet. The seat before the bond: whether the bond
             // of a seat that left long ago still holds can take a walk through every vault key.
