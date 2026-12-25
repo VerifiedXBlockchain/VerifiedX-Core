@@ -109,6 +109,9 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>The same for the tests of another class.</summary>
+        internal static Task<JObject> CreateFromAWebWallet(EllipticCurve.PrivateKey key, string pub, string address, int feeSignedAgo) => CreateFromAWebWallet(new V(key, pub, address), feeSignedAgo: feeSignedAgo);
+
         /// <summary>A web wallet's creation, prepared here, signed by its owner and executed.</summary>
         private static async Task<JObject> CreateFromAWebWallet(V owner, bool delegated = true, int? feeSignedAgo = null)
         {
@@ -802,6 +805,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>Whatever creates a vault's key takes a turn first; a re-key, which validators do not count by network, names the vault it re-keys.</summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void EveryCreation_TakesItsTurn()
         {
             var core = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(System.IO.Path.GetDirectoryName(ThisFile()))!, "VerifiedXCore");

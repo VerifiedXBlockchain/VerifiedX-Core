@@ -49,6 +49,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void The_node_has_no_async_void_method()
         {
             Assert.DoesNotContain(RawPrimitiveRatchetTests.Count().Keys, k => k.EndsWith("|async-void", StringComparison.Ordinal));

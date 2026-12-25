@@ -49,6 +49,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>Every act on Bitcoin or Base for a VerifiedX record asks the finality rule: a new one must be added here.</summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void EveryActOnBitcoinOrBase_AsksTheFinalityRule()
         {
             var dir = new DirectoryInfo(AppContext.BaseDirectory);

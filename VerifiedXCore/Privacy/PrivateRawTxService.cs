@@ -542,17 +542,20 @@ namespace VerifiedXCore.Privacy
                 Pending.TryRemove(hash, out _);
                 return false;
             }
-            tx = p.Tx;
-            return true;
+            // A copy: the signature set on it is that of one submission, and must not replace another's of the same build.
+            tx = Newtonsoft.Json.JsonConvert.DeserializeObject<Transaction>(Newtonsoft.Json.JsonConvert.SerializeObject(p.Tx));
+            return tx != null;
         }
 
         /// <summary>Test / operator hook: forget every built transaction.</summary>
         public static void ClearPending() => Pending.Clear();
 
+        private static string AlreadySubmitted(string? hash) => $"Transaction {hash} was already submitted.";
+
         private static (bool ok, string message, Transaction? tx) Prepare(string? hash, string? signature)
         {
             if (!TryGetPending(hash, out var tx) || tx == null)
-                return (false, $"No pending raw private transaction for hash {hash}. Build it first (GetRawShieldTxData / GetRawUnshieldTxData / GetRawPrivateTransferTxData); builds expire after {PendingTtl.TotalMinutes:0} minutes.", null);
+                return TransactionData.WasSubmitted(hash) ? (false, AlreadySubmitted(hash), null) : (false, $"No pending raw private transaction for hash {hash}. Build it first (GetRawShieldTxData / GetRawUnshieldTxData / GetRawPrivateTransferTxData); builds expire after {PendingTtl.TotalMinutes:0} minutes.", null);
             if (PrivateTransactionTypes.IsTransparentShield(tx.TransactionType))
             {
                 if (string.IsNullOrWhiteSpace(signature))
@@ -584,27 +587,21 @@ namespace VerifiedXCore.Privacy
             if (!ok || tx == null)
                 return (false, msg, null);
 
-            var verdict = await TransactionValidatorService.VerifyTX(tx);
-            if (!verdict.Item1)
+            var (refused, added) = await TransactionData.AdmitSubmitted(tx, async () =>
             {
-                MempoolNullifierTracker.ReleaseClaimsIfNotPooled(tx.Hash);
-                return (false, $"Transaction verification failed: {verdict.Item2}", tx.Hash);
-            }
+                var (valid, reason) = await TransactionValidatorService.VerifyTX(tx);
+                return valid ? null : $"Transaction verification failed: {reason}";
+            });
+            if (refused != null)
+                return (false, refused, tx.Hash);
 
-            // The check every peer makes on receipt, as on the other raw routes: the build is kept, to be submitted again.
-            var waitingOverspend = TransactionData.PendingOverspendReason(tx);
-            if (waitingOverspend != null)
-            {
-                MempoolNullifierTracker.ReleaseClaimsIfNotPooled(tx.Hash);
-                return (false, $"Not broadcast: together with this address's transactions still waiting to be mined it would overspend ({waitingOverspend}). Submit it again once they are mined.", tx.Hash);
-            }
+            // Claimed only once it waits in the mempool: a build that was refused is kept, so a wrong signature can be corrected
+            // and one refused beside its sender's others submitted again. Of two submissions of one build, the one that put it there sends it.
+            Pending.TryRemove(tx.Hash, out _);
+            if (!added)
+                return (false, AlreadySubmitted(tx.Hash), tx.Hash);
 
-            // Claim only once it is known-good, so a wrong signature can be corrected and retried; the atomic remove
-            // also stops a concurrent duplicate submit from broadcasting twice.
-            if (!Pending.TryRemove(tx.Hash, out _))
-                return (false, $"Transaction {tx.Hash} was already submitted.", tx.Hash);
-
-            await PrivacyApiHelper.BroadcastAdmittedPrivateTxAsync(tx);
+            await TransactionData.SendSubmitted(tx);
             return (true, "Broadcast.", tx.Hash);
         }
     }

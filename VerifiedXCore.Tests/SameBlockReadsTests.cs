@@ -199,6 +199,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>Every kind of transaction whose text its sender chose is held to it; those that quote others' text are not.</summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public async Task EveryKindOfTransaction_IsHeldToIt_ButThoseThatQuoteOthers()
         {
             foreach (var type in Enum.GetValues<TransactionType>())

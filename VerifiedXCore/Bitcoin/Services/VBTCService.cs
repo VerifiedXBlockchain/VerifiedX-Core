@@ -902,11 +902,13 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// Spendable transparent vBTC. For a vault owner that includes the deposit address's confirmed BTC; when no
         /// Electrum server answers, success is false with <see cref="VbtcOwnerDeposit.UnverifiableReason"/> and the
-        /// balance is the ledger alone (a lower bound).
+        /// balance is the ledger alone (a lower bound). With success and that reason, there is so much in any case, and
+        /// there may be more: a withdrawal may have left the vault already.
         /// </summary>
         /// <param name="share">For a pass over vaults: its share, in which the waits for a Bitcoin server do not count.</param>
+        /// <param name="mayBeMore">Told how much more there may be.</param>
         public static async Task<(bool success, decimal availableBalance, string? error)> TryGetAvailableTransparentVbtcBalance(string scUid, string fromAddress, long? blockHeight = null,
-            VBTCChainView.PassShare? share = null)
+            VBTCChainView.PassShare? share = null, Action<decimal>? mayBeMore = null)
         {
             try
             {
@@ -965,22 +967,20 @@ namespace VerifiedXCore.Bitcoin.Services
                 // The balance returned with that error is the ledger alone, a lower bound (a deposit is never
                 // negative), which the same-block debit guard uses at block proposal.
                 decimal btcDepositBalance = 0M;
+                string? open = null;
                 if (!string.IsNullOrEmpty(depositAddress))
                 {
-                    var asked = DepositBalanceLookup.GetConfirmedBalanceAsync(depositAddress);
-                    var answer = await (share?.NotCounting(asked) ?? asked);
-                    if (!answer.Answered)
-                        return (false, ledgerBalance, VbtcOwnerDeposit.UnverifiableReason);
-                    btcDepositBalance = answer.ConfirmedBtc;
                     // Fund-loss audit item 8: a Completed withdrawal whose Bitcoin transaction has not confirmed is
                     // still in that confirmed balance, so its add-back (inside ledgerBalance) is taken out again.
-                    var unconfirmed = await CompletedWithdrawalConfirmation.NotYetCountedAmountAsync(scUid, blockHeight ?? NextBlockHeight, depositAddress, share);
-                    if (unconfirmed == null)
+                    var deposit = await VbtcOwnerDeposit.ReadAsync(scUid, blockHeight ?? NextBlockHeight, depositAddress, share);
+                    if (!deposit.Balance.Answered)
                         return (false, ledgerBalance, VbtcOwnerDeposit.UnverifiableReason);
-                    btcDepositBalance -= unconfirmed.Value;
+                    btcDepositBalance = deposit.Btc;
+                    if (deposit.MayHaveLeft > 0M) open = VbtcOwnerDeposit.UnverifiableReason;
+                    mayBeMore?.Invoke(deposit.MayHaveLeft);
                 }
 
-                return (true, btcDepositBalance + ledgerBalance, null);
+                return (true, btcDepositBalance + ledgerBalance, open);
             }
             catch (Exception ex)
             {
@@ -1620,9 +1620,10 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             var vaults = VBTCChainView.VaultsFor(address, out var allRead);
             var (share, codeReads) = (VBTCChainView.PassShare.OfItsVaults(inParts: false), new VBTCChainView.PassShare());
+            using var pass = ElectrumCheckScope.Enter(ElectrumCheckScope.Current); // what its vaults' withdrawals name is read within one allowance
             // (From the enforcement height on a vault whose balance a Bitcoin server knows is frozen.)
             var deposits = Attestation.BtcLegacyFreeze.Active(NextBlockHeight) ? null : new DepositsAhead(address, vaults, share);
-            var over = 0;
+            var (over, unverified) = (0, 0);
             foreach (var scUid in vaults)
             {
                 if (!share.Another())
@@ -1639,9 +1640,14 @@ namespace VerifiedXCore.Bitcoin.Services
                     frozen = Attestation.BtcLegacyFreeze.IsFrozen(scUid, NextBlockHeight);
                 }
                 if (deposits != null) await deposits.BeforeAsync(scUid);
-                if (!frozen) await take(scUid, () => TryGetAvailableTransparentVbtcBalance(scUid, address, null, share));
+                if (!frozen) await take(scUid, async () =>
+                {
+                    var balance = await TryGetAvailableTransparentVbtcBalance(scUid, address, null, share);
+                    if (VbtcOwnerDeposit.IsUnverifiable(balance.error)) unverified++;
+                    return balance;
+                });
             }
-            return (allRead, NotAllRead(allRead));
+            return (allRead, NotAllRead(allRead) + (unverified == 0 ? "" : $" The Bitcoin of {unverified} of the address's vaults could not be verified yet: try again in a moment."));
         }
 
         /// <summary>

@@ -21,6 +21,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
+        [Trait("Category", "CodeRules")]
         [InlineData("P2PValidatorServer.cs", "P2PValDict")]
         [InlineData("P2PBlockcasterServer.cs", "P2PCasterDict")]
         public void ASessionOnAnIp_IsReplacedOnlyAfterTheNewConnectionAuthenticated(string hub, string registry)

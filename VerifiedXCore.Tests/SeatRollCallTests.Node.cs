@@ -294,6 +294,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>Every heartbeat a node builds goes through HeartbeatData: one without a roll call takes the last one back.</summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void EveryHeartbeatThisNodeBuilds_CarriesItsRollCall()
         {
             var root = new DirectoryInfo(AppContext.BaseDirectory);

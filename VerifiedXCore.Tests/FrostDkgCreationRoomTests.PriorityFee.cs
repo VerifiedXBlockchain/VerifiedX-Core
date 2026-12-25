@@ -594,8 +594,8 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// The owner sends something small as the creation begins. Its fee is taken off the priority fee this wallet pays later, which counts for a little
-        /// less than the price of a place once the small one counts no more. The creation waits for a place at a validator all the same.
+        /// The owner sends something small as the creation begins. Its fee is not taken off the priority fee this wallet pays later: the first to count no
+        /// more, it left that less than the price of a place. The creation waits for a place at a validator for as long as the fee counts.
         /// </summary>
         [Theory]
         [InlineData(10)]
@@ -635,9 +635,152 @@ namespace VerifiedXCore.Tests
             {
                 var run = await chain.Until(FrostMPCService.CoordinateDKGCeremony("c", key.Address, validators, 51, participantShortfall: n => n >= 20 ? null : $"Only {n} validator(s)"));
                 Assert.True(run.Result != null, $"{run.Error} after {run.Attempts} attempts and {waited:0} s");
-                Assert.InRange(chain.Paid, 0.9M, 1.001M);
+                Assert.Equal(1.0001M, chain.Paid);
             }
             finally { (FrostMPCService.AttemptRunnerForTests, FrostMPCService.WaitBetweenAttempts, FrostMPCService.BlocksPassForTests) = (null, prior, null); }
+        }
+
+        /// <summary>
+        /// The fees of the owner's other transactions are no part of the priority fee, which is paid in full beside them, by this wallet or with what the owner signed
+        /// beforehand: they count no more some blocks before it does, and it wins a place in every block it counts in all the same. A priority fee
+        /// that the owner paid before is part of it: only what is missing is paid.
+        /// </summary>
+        [Theory]
+        [InlineData(null, 1, 0, false)]
+        [InlineData(null, 1, 0, true)]
+        [InlineData(null, 38, 0, false)]
+        [InlineData(null, 38, 0, true)]
+        [InlineData(null, 5, 0.4, false)]
+        [InlineData(null, 5, 0.4, true)]
+        [InlineData(1.5, 5, 0, false)]
+        [InlineData(1.5, 5, 0, true)]
+        [InlineData(1.5, 5, 0.4, false)]
+        [InlineData(1.5, 5, 0.4, true)]
+        public async Task TheOwnersOtherFees_AreNoPartOfThePriorityFee(double? chosen, int blocksBefore, double paidBefore, bool webWallet)
+        {
+            FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
+            var (key, fee) = (NewKey(), (decimal?)chosen);
+            Holds(key.Address, 10M);
+            AccountData.GetAccounts().InsertSafe(new Account { Address = key.Address, PublicKey = key.Pub, PrivateKey = key.Key.secret.ToString("x"), Balance = 10M });
+            using var chain = new Miner(key.Address);
+            var begunAt = Globals.LastBlock.Height;
+            Transaction Pays(decimal amount, string to, decimal pays)
+            {
+                var tx = DkgPriorityFee.Templates(key.Address, null)[0];
+                (tx.Fee, tx.ToAddress, tx.Amount, tx.TransactionRating) = (pays, to, amount, VerifiedXCore.Models.TransactionRating.A);
+                return Signed(tx, key);
+            }
+            await chain.Mine(true, Pays(0.1M, NewKey().Address, 0.0003M));
+            if (paidBefore > 0) await chain.Mine(true, Pays(0M, key.Address, (decimal)paidBefore));
+            for (var i = 1; i < blocksBefore; i++) await chain.Mine();
+            Assert.True(await chain.Until(webWallet ? DkgPriorityFee.SendAndWaitAsync(SignedFee(key, fee), begunAt) : DkgPriorityFee.PayFromThisWalletAsync(key.Address, begunAt, fee)));
+            // A web wallet signs the usual fee in two halves, and both are needed for the 0.6 VFX that are missing. It signed no more than that.
+            Assert.Equal((fee ?? 1M) + (webWallet && fee == null ? (decimal)paidBefore : 0M), chain.Mined.Where(tx => tx.ToAddress == key.Address).Sum(tx => tx.Fee));
+            if (paidBefore > 0) return;
+            for (var i = 1; i < FrostSessionStorage.DkgTicketBlocks; i++)
+            {
+                Assert.True(FrostSessionStorage.LeaderTicketNow(key.Address) >= (fee ?? 1M), $"{FrostSessionStorage.LeaderTicketNow(key.Address)} counts {i} blocks after the fee");
+                await chain.Mine();
+            }
+        }
+
+        /// <summary>
+        /// A creation of 20 validators, all needed, that waits for a place at xV00: there this network has as many as it may until <paramref name="freeAfter"/>
+        /// seconds after the fee. A block comes every twelve seconds. Without signed starts the owner's key is in this wallet, and with
+        /// <paramref name="halfPaidBefore"/> half a priority fee of its was mined so many blocks before, since the creation began. Gives how the creation
+        /// ended, and for each start after the fee the blocks since it and what the owner's fees come to one block later.
+        /// </summary>
+        private static async Task<(FrostMPCService.FrostDkgRun Run, List<(long Blocks, decimal Counts)> Starts)> WaitsForAPlace(Miner chain, V key, int freeAfter, int? signedStarts, decimal? chosen, int halfPaidBefore = 0)
+        {
+            AccountData.GetAccounts().InsertSafe(new Account { Address = key.Address, PublicKey = key.Pub, PrivateKey = key.Key.secret.ToString("x"), Balance = 10M });
+            var validators = Enumerable.Range(0, 20).Select(i => new VBTCValidator { ValidatorAddress = $"xV{i:D2}", IPAddress = "127.0.0.1" }).ToList();
+            var (prior, seconds, paidAt, starts) = (FrostMPCService.WaitBetweenAttempts, 0.0, (long?)null, new List<(long, decimal)>());
+            async Task Pass(double time) { var blocks = (int)(seconds / 12); seconds += time; for (; blocks < (int)(seconds / 12); blocks++) await chain.Mine(); }
+            FrostMPCService.WaitBetweenAttempts = time => Pass(time.TotalSeconds);
+            FrostMPCService.BlocksPassForTests = blocks => Pass(12 * blocks);
+            FrostMPCService.AttemptRunnerForTests = async (uid, _, participants, _, _) =>
+            {
+                var attempt = new FrostMPCService.DkgAttempt { Error = "failed" };
+                var here = participants.Select(p => p.ValidatorAddress).ToList();
+                if (paidAt == null)
+                {
+                    var half = DkgPriorityFee.Templates(key.Address, null)[0];
+                    half.TransactionRating = VerifiedXCore.Models.TransactionRating.A;
+                    for (var i = 0; i < halfPaidBefore; i++) await chain.Mine(true, i == 0 ? new[] { Signed(half, key) } : Array.Empty<Transaction>());
+                    foreach (var address in here.Take(6)) { attempt.Failed[address] = FrostMPCService.PriorityFeeNeededFailure; attempt.Busy.Add(address); attempt.FeeThatWins[address] = chosen ?? 1M; }
+                    return attempt;
+                }
+                starts.Add((Globals.LastBlock.Height - paidAt.Value, FrostSessionStorage.LeaderTicketAhead(key.Address, 1)));
+                attempt.KeepPlaces.UnionWith(here);
+                await Pass(5);
+                if (seconds < freeAfter) { attempt.Failed["xV00"] = "refused the DKG start (HTTP 429)"; attempt.Busy.Add("xV00"); attempt.AtItsMost.Add("xV00"); }
+                else attempt.Result = new FrostDKGResult { TaprootAddress = "tb1q" + uid, ParticipantAddresses = here };
+                return attempt;
+            };
+            try
+            {
+                var (fee, begunAt, coordinator) = (SignedFee(key, chosen), Globals.LastBlock.Height, FrostCoordinatorKeys.NewFor(Guid.NewGuid().ToString()));
+                var auths = signedStarts is not { } count ? null : Enumerable.Range(0, count).Select(i => new PreSignedLeaderAuth { SessionId = "s" + i, StartSignature = "x", StartTimestamp = VerifiedXCore.Utilities.TimeUtil.GetTime(), Coordinator = coordinator }).ToList();
+                var run = await chain.Until(FrostMPCService.CoordinateDKGCeremony("c", key.Address, validators, 51, participantShortfall: n => n >= 20 ? null : $"Only {n} validator(s)", priorityFee: chosen,
+                    preSignedAuths: auths, payPriorityFee: async () => { var paid = await (auths == null ? DkgPriorityFee.PayFromThisWalletAsync(key.Address, begunAt, chosen) : DkgPriorityFee.SendAndWaitAsync(fee, begunAt)); paidAt = Globals.LastBlock.Height; return paid; }));
+                return (run, starts);
+            }
+            finally { (FrostMPCService.AttemptRunnerForTests, FrostMPCService.WaitBetweenAttempts, FrostMPCService.BlocksPassForTests) = (null, prior, null); }
+        }
+
+        /// <summary>
+        /// The owner was outbid with 1 VFX and begins again with 1.5: what it paid is not paid again, so 0.5 is sent, and counts alone once the
+        /// earlier fee does no more. The creation waits on for a place all the same, for as long as that counts.
+        /// </summary>
+        [Theory]
+        [InlineData(30, 6, 300)]
+        [InlineData(38, 6, 200)]
+        [InlineData(38, 20, 300)]
+        public async Task AChosenFeePaidInPart_KeepsTheWaitForAPlaceGoing(int blocksBefore, int signedStarts, int freeAfter)
+        {
+            FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
+            var key = NewKey();
+            Holds(key.Address, 10M);
+            using var chain = new Miner(key.Address);
+            await chain.Mine(true, SignedFee(key).ToArray());
+            for (var i = 1; i < blocksBefore; i++) await chain.Mine();
+            var (run, starts) = await WaitsForAPlace(chain, key, freeAfter, signedStarts, 1.5M);
+            Assert.True(run.Result != null, $"{run.Error} Starts: {string.Join(" ", starts)}");
+            Assert.Equal(1.5M, chain.Paid);
+            Assert.Equal(0.5M, starts[^1].Counts);
+        }
+
+        /// <summary>The same with the usual fee, half of which the owner paid since the creation began: the other half is sent, and counts alone in the end.</summary>
+        [Theory]
+        [InlineData(35, 500)]
+        [InlineData(38, 550)]
+        public async Task TheUsualFeePaidInPart_KeepsTheWaitForAPlaceGoing(int halfPaidBefore, int freeAfter)
+        {
+            FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
+            var key = NewKey();
+            Holds(key.Address, 10M);
+            using var chain = new Miner(key.Address);
+            var (run, starts) = await WaitsForAPlace(chain, key, freeAfter, null, null, halfPaidBefore);
+            Assert.True(run.Result != null, $"{run.Error} Starts: {string.Join(" ", starts)}");
+            Assert.Equal(1M, chain.Paid);
+            Assert.Equal(0.5M, starts[^1].Counts);
+        }
+
+        /// <summary>
+        /// No place comes free there: the creation waits for one nearly as long as validators count the fee, and its last start is sent while they do, also
+        /// those a block ahead of this node.
+        /// </summary>
+        [Fact]
+        public async Task AWaitForAPlace_EndsBeforeTheFeeCountsNoMore()
+        {
+            FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
+            var key = NewKey();
+            Holds(key.Address, 10M);
+            using var chain = new Miner(key.Address);
+            var (run, starts) = await WaitsForAPlace(chain, key, int.MaxValue, 6, null);
+            Assert.Null(run.Result);
+            Assert.True(starts.All(start => start.Counts >= 1M), $"sent as the fee counted no more: {string.Join(" ", starts)}");
+            Assert.InRange(starts[^1].Blocks, FrostSessionStorage.DkgTicketBlocks - 4, FrostSessionStorage.DkgTicketBlocks - 2);
         }
 
         /// <summary>The coordinator waits for the fee it sent to be in a block, not for the owner's fees as a whole: fees paid before counted already.</summary>

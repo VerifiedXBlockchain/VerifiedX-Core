@@ -133,6 +133,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void NEW19_Round2EndpointReleasesOnlySealedShares()
         {
             // No live FROST host in the test suite: pin the endpoint wiring.

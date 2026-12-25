@@ -31,6 +31,14 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         internal static bool[] ProvidersLeftOut { get; set; } = new bool[3];
 
+        /// <summary>The vBTC.b contract of each network: mainnet, the public testnet, and a custom testnet (devnet).</summary>
+        internal const string MainnetContract = "0x09096c6eBf35F0aDAEeC02D06a0dE77E790F132D";
+        internal const string TestnetContract = "0xF683163F8B1f7EC5bE070D9ad949C252Fb9ADfBc";
+        internal const string DevnetContract = "0xcb19DFF4Fa8B0B02D5551B2DB801f8814b976D0D";
+
+        /// <summary>This network's: what a new config.txt names, and what <see cref="LoadConfig"/> takes where an older one names none.</summary>
+        internal static string DefaultContractAddress => !Globals.IsTestNet ? MainnetContract : Globals.IsCustomTestNet ? DevnetContract : TestnetContract;
+
         private static string _contractAddress = "";
         /// <summary>VBTCb proxy contract on Base (multi-sig mint). Set via BaseBridgeContract in config.txt.</summary>
         public static string ContractAddress
@@ -175,6 +183,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         public static void LoadConfig()
         {
+            // The line was first written to a new config.txt with 6.0. A node set up before that has none, and as a validator it would
+            // never sign, nor get on the Base list, until its operator added it. An address the operator wrote is not touched.
+            if (!IsBridgeConfigured) ContractAddress = DefaultContractAddress;
             Globals.VBTCbContractAddress = ContractAddress.Trim();
             // A provider setting the configuration left out takes one of the network's default providers, so a node
             // whose config.txt names one provider (or none) still has three to ask. Nothing is written to config.txt.
@@ -189,21 +200,8 @@ namespace VerifiedXCore.Bitcoin.Services
             // (Config.ProcessConfig, BaseRpc.AcceptsConfiguredChainId).
             BaseChainId = (int)Globals.BaseEvmChainId;
 
-            if (IsBridgeConfigured)
-            {
-                LogUtility.Log($"[BaseBridge] Bridge configured. Providers: {string.Join(", ", BaseRpc.Providers().Select(BaseRpc.NameOf))}, Contract: {ContractAddress}, ChainId: {BaseChainId}, Network: {BaseNetworkDisplayName}",
-                    "BaseBridgeService.LoadConfig");
-            }
-            else if (CanReadEth)
-            {
-                LogUtility.Log($"[BaseBridge] RPC only (ETH balance). {BaseRpcUrl}, Network: {BaseNetworkDisplayName}",
-                    "BaseBridgeService.LoadConfig");
-            }
-            else
-            {
-                LogUtility.Log("[BaseBridge] Not configured. Set BaseBridgeRpcUrl and BaseBridgeContract in config.txt.",
-                    "BaseBridgeService.LoadConfig");
-            }
+            LogUtility.Log($"[BaseBridge] Bridge configured. Providers: {string.Join(", ", BaseRpc.Providers().Select(BaseRpc.NameOf))}, Contract: {ContractAddress}, ChainId: {BaseChainId}, Network: {BaseNetworkDisplayName}",
+                "BaseBridgeService.LoadConfig");
         }
 
         public static IEnumerable<string> RpcUrlCandidates()

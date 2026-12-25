@@ -209,6 +209,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void The_node_builds_its_P2P_port_with_these_limits()
         {
             var dir = new DirectoryInfo(AppContext.BaseDirectory);
@@ -747,6 +748,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>Every hub connection the node opens asks for WebSockets only.</summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void Every_hub_connection_the_node_opens_asks_for_WebSockets_only()
         {
             var dir = new DirectoryInfo(AppContext.BaseDirectory);

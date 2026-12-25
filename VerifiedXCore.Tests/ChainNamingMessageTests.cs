@@ -205,6 +205,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void EveryAttestationSignerAndVerifier_ReadsTheFormFromTheSharedFormatter()
         {
             // The V1 form is named in one place only: the shared formatter that picks the form by height.

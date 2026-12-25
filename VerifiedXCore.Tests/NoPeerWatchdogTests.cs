@@ -50,6 +50,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>Both height loops: no wait for a peer that skips the rest of the pass, and the no-peer tick in its place.</summary>
         [Theory]
+        [Trait("Category", "CodeRules")]
         [InlineData("Program.cs", "Globals.Nodes", "NoP2PPeers")]
         [InlineData("Services/ValidatorService.cs", "Globals.ValidatorNodes", "NoValidatorPeers")]
         public void TheHeightLoops_TickTheWatchdogWithNoPeer_InsteadOfWaitingForOne(string file, string peers, string clock)

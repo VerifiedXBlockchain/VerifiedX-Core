@@ -582,9 +582,13 @@ namespace VerifiedXCore.Services
 
         public sealed record Carried(FinalityVote Vote, string Signature);
 
+        /// <summary>Tests only: how often a votes transaction's data was parsed.</summary>
+        internal static long ParsesForTests;
+
         /// <summary>The votes a transaction's data carries, each field by its exact name; null when it is not that shape.</summary>
         public static List<Carried>? Parse(string? data, long height)
         {
+            Interlocked.Increment(ref ParsesForTests);
             if (data == null || data.Length > Globals.FinalityTxMaxChars) return null;
             JObject o;
             try { o = ConsensusData.ParseObjectNoDates(data, height); }

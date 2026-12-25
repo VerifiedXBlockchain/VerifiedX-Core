@@ -10,6 +10,7 @@ namespace VerifiedXCore.Tests
     public class NativeLibraryPublishItemsTests
     {
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void EveryPlonkAndFrostLibrary_IsCopiedOnPublish()
         {
             var dir = new DirectoryInfo(AppContext.BaseDirectory);
