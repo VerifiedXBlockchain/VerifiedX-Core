@@ -289,6 +289,28 @@ namespace VerifiedXCore.Tests
             finally { end(); }
         }
 
+        /// <summary>Reserve transactions that fall due are settled after the block's apply: a write left open there is seen as one of the apply is.</summary>
+        [Fact]
+        public async Task ASettlementThatLeavesAWriteOpen_EndsTheNode()
+        {
+            await Start();
+            StateTreiStatusService.SetSynced(Tip);
+            Globals.IsWardenMonitoring = true;
+            ReserveTransactions.GetReserveTransactionsDb()!.Insert(new ReserveTransactions
+            {
+                Id = Guid.NewGuid(), Hash = "due-payment", FromAddress = Casters[0].Address, ToAddress = _receiver.Address, Amount = 1M, Height = 1, ConfirmTimestamp = 1,
+                TransactionType = TransactionType.TX, ReserveTransactionStatus = ReserveTransactionStatus.Pending,
+            });
+            StateData.SettleRowForTests = _ => { DbContext.DB_DNR.BeginTrans(); Commits(DbContext.DB_DNR, 1); };
+            using var two = new TwoThreads();
+            try { await two.Run(async () => { await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null)), false); return 0; }); }
+            finally { StateData.SettleRowForTests = null; }
+            Assert.False(StateTreiStatusService.IsSynced());
+            Assert.Contains("were settled", StateTreiStatusService.GetStatus()!.LastFailureReason);
+            Assert.Equal(1, await Ended());
+            Assert.False(MarkedCleanAtTheEnd());
+        }
+
         /// <summary>
         /// Background work writes to the state's stores beside the blocks: single writes one after the other, and one transaction that goes on for as long
         /// as the test, for which another write waits. None of them is taken for one that was left, a hundred blocks long.

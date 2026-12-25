@@ -1343,6 +1343,7 @@ namespace VerifiedXCore.Data
             // as UpdateTreis counts the block's own.
             using var stateWrites = new Extensions.DbExtensions.FailureScope(IsNodeLocalFault, StateCollections());
             using var walletRecordWrites = new Extensions.DbExtensions.FailureScope(IsWalletRecordFault, DbContext.RSRV_VBTC_V2_CONTRACTS);
+            using var work = new StoreCheckpoint.WorkOnState();
             var settlementFaults = 0;
             foreach (var rtx in txList.OrderBy(x => x.ConfirmTimestamp).ThenBy(x => x.Height).ThenBy(x => x.Hash, StringComparer.Ordinal))
             {
@@ -1614,6 +1615,14 @@ namespace VerifiedXCore.Data
                         else StateTreiStatusService.SetIncompleteApply(failure);
                     }
                 }
+            }
+            // As after a block's apply (UpdateTreis): what was settled may not be saved.
+            if (work.LeftOpen is { } leftOpen)
+            {
+                var why = $"A write to {leftOpen} was neither finished nor undone when the reserve transactions due at block {asOf?.Height ?? Globals.LastBlock?.Height} were settled, so not all of the state is saved.";
+                StateTreiStatusService.SetIncompleteApply(why);
+                VerifiedXCore.Services.NodeShutdown.EndStateUnsure($"{why} Start the node again: it restores the state from a snapshot.", restartHelps: true);
+                return false;
             }
             var lostWrites = stateWrites.Count + walletRecordWrites.Count + settlementFaults;
             if (lostWrites > 0)
