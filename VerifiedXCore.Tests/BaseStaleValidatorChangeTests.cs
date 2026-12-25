@@ -1486,7 +1486,9 @@ namespace VerifiedXCore.Tests
 
             await NextChangePoint(_all.Except(away));
             Down(away.Concat(there.Take(notAnswering)));
-            await Loops(group, hours: 1.2);
+            // By this block it has been the turn of one of the group's to send, wherever its turns come.
+            await Apply(Tip + 9 * BaseValidatorSyncService.SubmitTurnBlocks);
+            await Loops(group, hours: 0.5);
             Assert.Equal(Bases(order.Take(3)), _contract.Add);
             _contract.Execute();
             Assert.True(Independent(theirs));
