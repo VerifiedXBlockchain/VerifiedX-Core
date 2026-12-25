@@ -815,7 +815,7 @@ namespace VerifiedXCore.Tests
                 return Task.FromResult(attempt);
             };
             // More than any ceremony takes, and no floor of its own: the attempts end it.
-            var most = FrostMPCService.MaxDkgAttempts(FrostDkgAttestation.MaxParticipants);
+            var most = FrostMPCService.MostAttemptsWithoutAFee(FrostDkgAttestation.MaxParticipants);
             var run = await FrostMPCService.CoordinateDKGCeremony("c", "ROwner", Validators(most + 20), 51);
             Assert.Null(run.Result);
             Assert.Equal((most, most), (attempts, run.Excluded.Count));
