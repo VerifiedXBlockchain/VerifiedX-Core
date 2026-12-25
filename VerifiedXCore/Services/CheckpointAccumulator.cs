@@ -57,17 +57,17 @@ namespace VerifiedXCore.Services
         public const string LaterCollection = "finality_commit_later";
         /// <summary>
         /// The work one block start's fold does (<see cref="FoldTo"/>), the same on every node, from the chain alone: at most this
-        /// many units of rows' work folded (<see cref="WorkOf"/>; a small row is one) and about as many read to choose them, as
-        /// many entries of an earlier epoch's folds deleted, and as many elements put back when folds are taken back. More small
-        /// rows than the largest block writes (a full block of transfers over many vaults writes about 18,450), and three
-        /// quarters of it, what the block before gets first when rows are behind, about as many: so the folds keep up with
-        /// blocks of payments and transfers, written once or again (a cheap row written again is folded where it is met,
-        /// <see cref="FoldWhereMetWork"/>), and drain what is behind, and the checkpoint reads about its last block's keys; and
-        /// the deletions keep up with what the folds make. Full blocks that write anew rows dearer than about seven units each
-        /// ask more than the budget, and what the folds cannot reach is left to the checkpoint. A start that folds a full block
-        /// of 18,450 ledger rows took 5.0 s of CPU on average, 5.3 s at most (eight starts, measured on a busy machine).
+        /// many units of rows' work folded (<see cref="WorkOf"/>; a small row is <see cref="RowUnit"/>) and about as many read to
+        /// choose them; the entries of an earlier epoch's folds deleted, and the elements put back when folds are taken back, are
+        /// counted in small rows (<see cref="FoldEntries"/>). It holds the dearest full block ordinary transfers write, with
+        /// everything in it, written again in every block of an epoch, and a tenth to spare: 380 transfers over 25 vaults each, a
+        /// megabyte, write 19,000 ledger rows (16 units each), the contract rows of up to 9,500 vaults (20 each, a vault of three
+        /// validators) and 380 payers' accounts (16 each), 500,080 units; plain transfers, 1,756 a block, write 3,512 accounts,
+        /// 56,192. From the rows' measured times (CPU, Release) such a block's rows take about 9.9 s to fold, and a start that
+        /// uses the whole budget on ledger rows behind (0.32 ms each, the dearest work a unit) about 11.2 s. Full blocks that write anew rows dearer
+        /// in time than the budget leave what the folds cannot reach to the checkpoint.
         /// </summary>
-        internal static int FoldBudget = 24_576 * RowUnit;
+        internal static int FoldBudget = 34_816 * RowUnit;
         /// <summary>
         /// The work of a small row (<see cref="WorkOf"/>): a ledger row or an account that holds nothing costs this, and every
         /// other row its cost in sixteenths of one, so that a row about a fifth dearer than a small one costs a fifth more.
