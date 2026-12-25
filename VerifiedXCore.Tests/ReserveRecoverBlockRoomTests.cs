@@ -1579,6 +1579,7 @@ namespace VerifiedXCore.Tests
         /// as a rule set at run time, each with its reason (CandidateFacts.FollowsTheNode, CandidateFacts.RulesSetAtRunTime).
         /// </summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void EveryHeightTheNodeSetsAtRunTime_IsLeftOutOrNamedAsARule()
         {
             var root = Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(SourceFile()))!, "VerifiedXCore");

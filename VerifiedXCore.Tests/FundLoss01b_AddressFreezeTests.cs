@@ -71,6 +71,13 @@ namespace VerifiedXCore.Tests
                 Nonce = 0,
                 Timestamp = Utilities.TimeUtil.GetTime(),
             };
+            if (TransactionData.TakesAContractCall(type))
+            {
+                // As a wallet writes a contract's transfer: the function and the contract it calls, from a sender with an account.
+                tx.Data = Newtonsoft.Json.JsonConvert.SerializeObject(new[] { new { Function = "Transfer()", ContractUID = "0123456789abcdef0123456789abcdef:1", ToAddress = tx.ToAddress } });
+                if (StateData.GetSpecificAccountStateTrei(tx.FromAddress) == null)
+                    StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = tx.FromAddress, Balance = 10M, Nonce = 0 });
+            }
             tx.Build();
             tx.Signature = SignatureService.CreateSignature(tx.Hash, _frozenKey, _frozenPub);
             return tx;

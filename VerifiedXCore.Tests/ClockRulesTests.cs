@@ -35,6 +35,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void TheFullCheck_ReadsTheClockOnlyThroughClockRules()
         {
             var validator = Source(Path.Combine("Services", "TransactionValidatorService.cs"));
@@ -45,6 +46,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void EveryClockRule_IsListedAsDyingOrRipening_AndTheProducerAppliesEveryDyingOne()
         {
             var rules = typeof(ClockRules).GetMethods(BindingFlags.Public | BindingFlags.Static | BindingFlags.DeclaredOnly)

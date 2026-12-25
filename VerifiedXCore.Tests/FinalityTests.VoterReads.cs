@@ -37,22 +37,11 @@ namespace VerifiedXCore.Tests
             }));
         }
 
-        private FinalityVotePool.Received Unsigned(string voter, long source, long target, string? signature = null) => new(new FinalityVote
+        private FinalityVotePool.Received Unsigned(string voter, long source, long target, string signature = "x") => new(new FinalityVote
         {
             ChainId = ConsensusMessageFormatter.ChainIdAt(target * 10), SourceEpoch = source, SourceHash = Hex(source * 10),
             TargetEpoch = target, TargetHash = Hex(target * 10), TargetCommitment = new string('c', 64), Voter = voter,
-        }, signature ?? NotTheVoters);
-
-        /// <summary>
-        /// A signature in its one spelling (a mempool takes no other: BtcAttestTxValidator.FormRefusal) over some other text, by a
-        /// key that is no voter's: the votes' reader is what refuses it.
-        /// </summary>
-        private static readonly string NotTheVoters = NotTheVotersSignature();
-        private static string NotTheVotersSignature()
-        {
-            var key = new VerifiedXCore.EllipticCurve.PrivateKey("secp256k1");
-            return SignatureService.CreateSignature("not this vote", key, "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant());
-        }
+        }, signature);
 
         private static string TooLong => new string('M', BlockStaging.MaxAttestationSignatureChars) + ".";
 
@@ -203,7 +192,7 @@ namespace VerifiedXCore.Tests
                     (bool Ok, string Why) judged = default;
                     var read = await reads.DuringAsync(async () => judged = await TransactionValidatorService.VerifyTX(BtcAttestTxValidator.Create(TransactionType.FINALITY_VOTES, Finality.ToData(votes))));
                     Assert.True(read.All(r => r.Fields == "Hash,Height" && r.Records == 1), string.Join("; ", read.Select(r => $"{r}: {r.Fields}")));
-                    Assert.Equal(judged.Why.Contains("too long") || judged.Why.Contains("in its one spelling") ? 0 : votes.Length, read.Count);
+                    Assert.Equal(judged.Why.Contains("too long") ? 0 : votes.Length, read.Count);
                     return judged;
                 }
                 var taken = await Judged(good);
@@ -211,9 +200,7 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(3, verified);
                 Assert.Contains("not a voter of the link", (await Judged(Vote(NewSeat(), 60, 61))).Why);
                 verified = 0;
-                // A mempool refuses it by its spelling first (BtcAttestTxValidator.FormRefusal), before any read; a block, as too long.
-                var tooLong = (await Judged(Unsigned(_seats[0].Address, 60, 61, TooLong))).Why;
-                Assert.True(tooLong.Contains("too long") || tooLong.Contains("in its one spelling"), tooLong);
+                Assert.Contains("too long", (await Judged(Unsigned(_seats[0].Address, 60, 61, TooLong))).Why);
                 Assert.Equal(0, verified);
             }
             finally { SignatureService.BeforeVerifyForTests = prior; }
