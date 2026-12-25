@@ -69,9 +69,10 @@ namespace VerifiedXCore.Tests
             return reads;
         }
 
-        public static BridgeStoreReads OpenBlocks()
+        /// <param name="also">Other collections of the same database to count.</param>
+        public static BridgeStoreReads OpenBlocks(params string[] also)
         {
-            var reads = new BridgeStoreReads { _counted = new[] { DbContext.RSRV_BLOCKS } };
+            var reads = new BridgeStoreReads { _counted = new[] { DbContext.RSRV_BLOCKS }.Concat(also).ToArray() };
             DbContext.DB = reads.InPlaceOf(DbContext.DB, DbContext.RSRV_DB_NAME);
             return reads;
         }

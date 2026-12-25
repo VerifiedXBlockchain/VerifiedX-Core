@@ -203,15 +203,11 @@ namespace VerifiedXCore.Services
         /// <summary>The records of the rows up to <paramref name="upTo"/>, a run only below <paramref name="height"/>.</summary>
         private static List<CasterMembershipRecord>? Compute(long upTo, long height)
         {
-            if (upTo < Globals.MembershipChainHeight) return null;
-            var col = Collection();
-            if (col == null) return null;
-            var rows = col.Query().Where(x => x.Id >= Globals.MembershipChainHeight && x.Id <= upTo).OrderBy(x => x.Id).ToList();
+            if (upTo < Globals.MembershipChainHeight || Collection() == null) return null;
             var records = new List<CasterMembershipRecord>();
             var started = false;
-            foreach (var row in rows)
+            foreach (var row in HeldRows(Globals.MembershipChainHeight, upTo))
             {
-                if (!Holds(row)) continue;
                 if (row.IsRun && row.Id >= height) continue; // a run is in force from the block after it
                 if (!started)
                 {
@@ -224,17 +220,53 @@ namespace VerifiedXCore.Services
             return started ? records : null;
         }
 
+        /// <summary>The rows up to a tip that are believed (<see cref="Holds"/>), as read at that tip.</summary>
+        private sealed record RowsAtTip(Block Tip, long Height, List<ChainRow> Rows);
+        private static volatile RowsAtTip? _rowsAtTip;
+
+        /// <summary>
+        /// The rows of blocks <paramref name="from"/> to <paramref name="to"/> that are believed (<see cref="Holds"/>), oldest
+        /// first. Peers name the heights they ask about, so a height costs no read of its own: the rows up to the tip are read
+        /// and checked once for that tip. A row above it (its block is stored and not the tip yet, or was rolled back) is
+        /// checked each time.
+        /// </summary>
+        private static IEnumerable<ChainRow> HeldRows(long from, long to)
+        {
+            var tip = Globals.LastBlock;
+            if (tip == null) return ReadRows(from, to);
+            var height = tip.Height;
+            var rows = RowsUpTo(tip, height).Where(r => r.Id >= from && r.Id <= to);
+            return to <= height ? rows : rows.Concat(ReadRows(Math.Max(from, height + 1), to));
+        }
+
+        /// <summary>
+        /// The believed rows up to <paramref name="tip"/>. Its hash names every block below it, so they stay the same while it
+        /// is the tip, and the next block adds only its own. The tip is known by the block itself, not by its hash: a rollback
+        /// reads the new tip from the store, so what was read while blocks were being removed is not used once they are back.
+        /// </summary>
+        private static List<ChainRow> RowsUpTo(Block tip, long height)
+        {
+            var kept = _rowsAtTip;
+            if (kept != null && ReferenceEquals(kept.Tip, tip) && kept.Height == height) return kept.Rows;
+            List<ChainRow> rows;
+            if (kept != null && kept.Height == height - 1 && !string.IsNullOrEmpty(tip.PrevHash) && string.Equals(kept.Tip.Hash, tip.PrevHash, StringComparison.Ordinal))
+                rows = ReadRows(height, height) is { Count: > 0 } added ? kept.Rows.Concat(added).ToList() : kept.Rows;
+            else
+                rows = ReadRows(0, height);
+            if (ReferenceEquals(Globals.LastBlock, tip)) _rowsAtTip = new RowsAtTip(tip, height, rows);
+            return rows;
+        }
+
+        private static List<ChainRow> ReadRows(long from, long to) =>
+            Collection()?.Query().Where(x => x.Id >= from && x.Id <= to).OrderBy(x => x.Id).ToList().Where(Holds).ToList() ?? new List<ChainRow>();
+
         /// <summary>
         /// Whether the block store holds the block a row names. A row for a block that is not there (rolled back, replaced,
         /// or not written yet: its row is written first) is not read, and a read never removes it: a read between a row's
         /// write and its block's would otherwise take the row away from the block about to be stored. Only the write at a
         /// height replaces or removes the row there (<see cref="WriteRow"/>).
         /// </summary>
-        private static bool Holds(ChainRow row)
-        {
-            var block = BlockchainData.GetBlockByHeight(row.Id);
-            return block != null && string.Equals(block.Hash, row.BlockHash, StringComparison.Ordinal);
-        }
+        private static bool Holds(ChainRow row) => string.Equals(BlockchainData.GetBlockHashByHeight(row.Id), row.BlockHash, StringComparison.Ordinal);
 
         /// <summary>
         /// The heights in (<paramref name="from"/>, <paramref name="to"/>] at which the chain's record in force changes: the
@@ -244,10 +276,8 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static List<long> ChangeHeights(long from, long to)
         {
-            var col = Collection();
-            if (!Configured || col == null || to <= from) return new List<long>();
-            return col.Query().Where(x => x.Id >= from && x.Id <= to).OrderBy(x => x.Id).ToList()
-                .Where(Holds)
+            if (!Configured || Collection() == null || to <= from) return new List<long>();
+            return HeldRows(from, to)
                 .Select(row => row.IsRun ? row.Id + 1 : row.Id)
                 .Where(h => h > from && h <= to)
                 .ToList();
@@ -542,6 +572,10 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>Tests only: forgets cached answers.</summary>
-        internal static void ResetForTests() => _cache.Clear();
+        internal static void ResetForTests()
+        {
+            _cache.Clear();
+            _rowsAtTip = null;
+        }
     }
 }
