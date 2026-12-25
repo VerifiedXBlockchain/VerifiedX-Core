@@ -2624,6 +2624,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <summary>
         /// Whether a key ceremony's contract id can be one: as <see cref="IsDkgSessionId"/>, and without capital letters, as every id is made. The key
         /// store takes an id with a space around it, or with other letters large, for the same one, and the rules for who leads a ceremony under an id do not.
+        /// It compares text as en-US, which a node sets before it opens a database (Program.Main): each mark counts there, a hyphen and an apostrophe too,
+        /// so no two ids that this lets in are the same one to it.
         /// </summary>
         public static bool IsDkgContractUid(string? smartContractUID) => IsDkgSessionId(smartContractUID) && !smartContractUID!.Any(c => c is >= 'A' and <= 'Z');
         
