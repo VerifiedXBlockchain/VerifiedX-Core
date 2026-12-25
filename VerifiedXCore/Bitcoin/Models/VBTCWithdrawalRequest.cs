@@ -158,6 +158,22 @@ namespace VerifiedXCore.Bitcoin.Models
                 .ToList();
         }
 
+        /// <summary>
+        /// The Bitcoin transaction a completed row names, in lower case ('|long' for a text over 200 characters: LiteDB refuses a
+        /// key over 1,023 bytes); null for every other row.
+        /// </summary>
+        internal const string CompletedTxidIndexExpression = "IIF($.IsCompleted = true, IIF(LENGTH($.BTCTxHash) <= 200, LOWER(TRIM($.BTCTxHash)), '|long'), null)";
+        internal const string CompletedTxidIndexName = "CompletedBitcoinTx";
+
+        /// <summary>
+        /// The completed rows that may name the Bitcoin transaction <paramref name="txid"/> (lower case), of any vault: read
+        /// through <see cref="CompletedTxidIndexExpression"/>, so no other completed row is loaded, and one by one, so no more
+        /// than the caller goes over.
+        /// </summary>
+        internal static IEnumerable<VBTCWithdrawalRequest> CompletedRowsNaming(LiteDB.ILiteCollection<VBTCWithdrawalRequest> col, string txid) =>
+            col.Find(DbQuery.In(CompletedTxidIndexExpression, new LiteDB.BsonValue[] { txid.Length <= 200 ? txid : "|long", "|long" }))
+                .Where(x => x.IsCompleted && x.BTCTxHash != null);
+
         /// <summary>The hash of a key none of whose parts is missing is 64 hex digits; a row missing one carries this instead.</summary>
         internal const string NoKeyHash = "-";
 

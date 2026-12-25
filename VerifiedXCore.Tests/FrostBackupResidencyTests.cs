@@ -87,7 +87,7 @@ namespace VerifiedXCore.Tests
 
             // Five active validators: this owner and two more of a private pool, and two public ones.
             var registered = new[] { (_me, true), (HolderA, true), (HolderB, true), (PublicA, false), (PublicB, false) };
-            var tip = new Block { Height = 60, Hash = "h60-" + Guid.NewGuid().ToString("N"), Transactions = new List<VfxTx>() };
+            var tip = new Block { Height = 60, Hash = "h60-" + Guid.NewGuid().ToString("N"), Timestamp = TimeUtil.GetTime(), Transactions = new List<VfxTx>() };
             for (var i = 0; i < registered.Length; i++)
             {
                 var (address, isS3C) = registered[i];
@@ -361,7 +361,7 @@ namespace VerifiedXCore.Tests
         /// recorded under another id (a retired key, a vault re-keyed), and every share of the last month, are kept.
         /// </summary>
         [Fact]
-        public void The_shares_of_ceremonies_long_abandoned_are_deleted_and_no_share_of_a_recorded_key_is()
+        public async Task The_shares_of_ceremonies_long_abandoned_are_deleted_and_no_share_of_a_recorded_key_is()
         {
             var now = TimeUtil.GetTime();
             var old = now - FrostKeyBackupService.AbandonedShareDays * 24L * 3600 - 3600;
@@ -381,13 +381,17 @@ namespace VerifiedXCore.Tests
 
             // Not while the node is behind the chain: a vault it has not read yet would look unrecorded.
             Globals.IsChainSynced = false;
-            Assert.Equal(0, FrostKeyBackupService.DeleteAbandonedKeyPackages(now));
+            Assert.Equal(0, await FrostKeyBackupService.DeleteAbandonedKeyPackagesAsync(now));
             Globals.IsChainSynced = true;
+            // Nor while the last block it has came within a month of them, whatever the clock says: their vaults may be in the blocks after it.
+            Globals.LastBlock.Timestamp = old + FrostKeyBackupService.AbandonedShareDays * 24L * 3600;
+            Assert.Equal(0, await FrostKeyBackupService.DeleteAbandonedKeyPackagesAsync(now));
+            Globals.LastBlock.Timestamp = now;
 
-            Assert.Equal(2, FrostKeyBackupService.DeleteAbandonedKeyPackages(now));
+            Assert.Equal(2, await FrostKeyBackupService.DeleteAbandonedKeyPackagesAsync(now));
             var left = records.FindAll().Select(r => r.SmartContractUID).OrderBy(u => u, StringComparer.Ordinal).ToArray();
             Assert.Equal(new[] { "minted-vault:1", "recent:1", "retired-key-ceremony:1" }, left);
-            Assert.Equal(0, FrostKeyBackupService.DeleteAbandonedKeyPackages(now));
+            Assert.Equal(0, await FrostKeyBackupService.DeleteAbandonedKeyPackagesAsync(now));
         }
 
         /// <summary>
@@ -397,7 +401,7 @@ namespace VerifiedXCore.Tests
         /// nothing carries is deleted once its month is past.
         /// </summary>
         [Fact]
-        public void The_cleanup_keeps_a_share_of_a_vault_made_before_keys_were_recorded_and_one_left_for_an_operator()
+        public async Task The_cleanup_keeps_a_share_of_a_vault_made_before_keys_were_recorded_and_one_left_for_an_operator()
         {
             var now = TimeUtil.GetTime();
             var old = now - FrostKeyBackupService.AbandonedShareDays * 24L * 3600 - 3600;
@@ -415,14 +419,14 @@ namespace VerifiedXCore.Tests
             FrostKeyShareBinding.OnChainVaultKeys = () => new List<(string, string)> { ("vault-a", sharedKey), ("vault-b", "02" + sharedKey) };
             try
             {
-                Assert.Equal(1, FrostKeyBackupService.DeleteAbandonedKeyPackages(now));
+                Assert.Equal(1, await FrostKeyBackupService.DeleteAbandonedKeyPackagesAsync(now));
                 var left = records.FindAll().Select(r => r.SmartContractUID).OrderBy(u => u, StringComparer.Ordinal).ToArray();
                 Assert.Equal(new[] { "session-of-a-legacy-vault", "session-two-contracts-carry" }, left);
 
                 // Chain state that cannot be read deletes nothing.
                 File("abandoned:4", "02" + new string('8', 64));
                 FrostKeyShareBinding.OnChainVaultKeys = () => throw new InvalidOperationException("chain state unreadable");
-                Assert.Equal(0, FrostKeyBackupService.DeleteAbandonedKeyPackages(now));
+                Assert.Equal(0, await FrostKeyBackupService.DeleteAbandonedKeyPackagesAsync(now));
                 Assert.Equal(3, records.Count());
             }
             finally { FrostKeyShareBinding.OnChainVaultKeys = prior; }

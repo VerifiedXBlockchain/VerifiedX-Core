@@ -160,6 +160,58 @@ namespace VerifiedXCore.Tests
             SignedBy(from, from.Address, TransactionType.VBTC_V2_WITHDRAWAL_COMPLETE,
                 new { Function = "VBTCWithdrawalComplete()", ContractUID = vault, WithdrawalRequestHash = requestHash, BTCTransactionHash = Convert.ToHexString(Guid.NewGuid().ToByteArray()).ToLowerInvariant() + new string('0', 32) });
 
+        /// <summary>
+        /// A completion entering the pool asks whether its Bitcoin transaction already completed another withdrawal or paid a
+        /// bridge exit, and which one this validator signed for the withdrawal. It reads the records that name it, not every
+        /// withdrawal and exit there ever was nor all this validator signed for the vault, and refuses as before.
+        /// </summary>
+        [Fact]
+        public async Task ACompletionEnteringThePool_ReadsNoMore_OnAChainWithALongPast()
+        {
+            var legacy = await CreateVault(H1 - 50);
+            await Start();
+            await Apply(Tip + 1, Transfer(legacy.Uid, 0.01M, Minter, _holder));
+            var request = Request(legacy.Uid, 0.004M, _holder);
+            await Apply(Tip + 1, request);
+            static string Txid() => Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
+            VfxTx Naming(string txid) => SignedBy(_holder, _holder.Address, TransactionType.VBTC_V2_WITHDRAWAL_COMPLETE,
+                new { Function = "VBTCWithdrawalComplete()", ContractUID = legacy.Uid, WithdrawalRequestHash = request.Hash, BTCTransactionHash = txid });
+            var (paidAnExit, completedAnother) = (Txid(), Txid());
+            Assert.True(VBTCBridgeBtcExitState.TryInsert(new VBTCBridgeBtcExitState { BaseBurnTxHash = "0x" + Txid(), IsComplete = true, BtcTxHash = Txid() + "," + paidAnExit }));
+            VBTCWithdrawalRequest Done(string txid) => new() { RequestorAddress = "xOther", OriginalUniqueId = Txid(), SmartContractUID = "other:1", TransactionHash = "done-" + txid, Amount = 0.1M, Status = VBTCWithdrawalStatus.Completed, IsCompleted = true, BTCTxHash = txid };
+            Assert.True(VBTCWithdrawalRequest.Save(Done(completedAnother)));
+            var reads = BridgeStoreReads.Open(DbContext.RSRV_VBTC_WITHDRAWAL_REQUESTS);
+            var signing = BridgeStoreReads.OpenSigningRecords();
+
+            async Task<int> Admitted()
+            {
+                List<BridgeStoreReads.Read> read = new(), signed = new();
+                signed = await signing.DuringAsync(async () => read = await reads.DuringAsync(async () =>
+                {
+                    var (ok, why) = await TransactionValidatorService.VerifyTX(Naming(Txid()));
+                    Assert.True(ok, why);
+                }));
+                var told = string.Join(Environment.NewLine, read.Concat(signed));
+                Assert.True(BridgeStoreReads.Full(read).Count == 0, told);
+                Assert.True(BridgeStoreReads.Full(signed, filtered: false).Count == 0, told);
+                Assert.Contains(read, r => r.Collection == VBTCBridgeBtcExitState.CollectionName);
+                Assert.True(signed.Count > 0 && signed.Sum(r => r.Records) == 0, told);
+                foreach (var (txid, because) in new[] { (paidAnExit, "paid a bridge exit"), (completedAnother.ToUpperInvariant(), "already completed withdrawal done-" + completedAnother) })
+                {
+                    var (ok, why) = await TransactionValidatorService.VerifyTX(Naming(txid));
+                    Assert.False(ok);
+                    Assert.Contains(because, why);
+                }
+                return read.Sum(r => r.Records);
+            }
+            var few = await Admitted();
+            BridgeBurnLookupTests.FillThePast(300);
+            VBTCWithdrawalRequest.GetVBTCWithdrawalRequestDb()!.InsertBulk(Enumerable.Range(0, 300).Select(_ => Done(Txid())));
+            DbContext.DB_vBTC.GetCollection<FrostSignedWithdrawalEvidence>(FrostSignedWithdrawalEvidence.CollectionName)
+                .InsertBulk(Enumerable.Range(0, 300).Select(_ => new FrostSignedWithdrawalEvidence { ScUID = legacy.Uid, WithdrawalRequestHash = Txid(), BtcTxId = Txid(), Timestamp = 1 }));
+            Assert.Equal(few, await Admitted());
+        }
+
         private static decimal Ledger(string vault, V holder) =>
             SmartContractStateTrei.GetSmartContractState(vault)!.SCStateTreiTokenizationTXes!
                 .Where(t => t.FromAddress == holder.Address || t.ToAddress == holder.Address).Sum(t => t.Amount);

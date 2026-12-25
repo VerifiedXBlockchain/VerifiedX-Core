@@ -36,6 +36,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static void OnBlockStart(long vfxHeight, LiteDatabase? db = null, long blockTimestamp = 0)
         {
             if (!BtcAttestRules.Recording(vfxHeight)) return;
+            GiveBackLocks.Forget(); // kept for one block
             try
             {
                 if (BtcAttestStore.GetMeta(db) == null)
