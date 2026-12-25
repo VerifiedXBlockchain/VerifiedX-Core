@@ -46,6 +46,10 @@ namespace VerifiedXCore.Data
         public LedgerIntegrityRules.NftStepText? NftStep { get; }
         /// <summary>The stored contract whose body it would read (LedgerIntegrityRules.StoredBodyNamedBy), or null.</summary>
         public string? StoredBody { get; }
+        /// <summary>How many characters its Data has.</summary>
+        public int DataChars { get; }
+        /// <summary>How many withdrawals it counts for in a block (BlockWithdrawalCap.CountOf).</summary>
+        public int WithdrawalCount { get; }
         /// <summary>The bytes a block counts for it (MempoolSizeUtility.CandidateBytes), as the pool holds it (with its row id).</summary>
         public long Bytes { get; private set; }
         /// <summary>The name or shop address a registration claims (TransactionData.NameClaimOf), null for any other.</summary>
@@ -54,7 +58,7 @@ namespace VerifiedXCore.Data
         public SlashingEvidence.Pending? Evidence { get; }
         /// <summary>A stalled report as it reads (BtcReport.TryParse), null for any other.</summary>
         public VerifiedXCore.Bitcoin.Attestation.BtcReport? StalledReport { get; }
-        /// <summary>A bridge transaction's Data as the block's bridge guard reads it (BridgeIntraBlockGuard.ReadData), null for any other.</summary>
+        /// <summary>What the block's bridge guard reads of a bridge transaction's Data, as plain values (BridgeIntraBlockGuard.ReadOf), null for any other.</summary>
         public VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.Read? BridgeData { get; }
         /// <summary>Why the bridge guard cannot read its Allocations (BridgeIntraBlockGuard.UnreadableAllocationsRefusal), or null.</summary>
         public string? BridgeUnreadable { get; }
@@ -86,6 +90,8 @@ namespace VerifiedXCore.Data
             SiblingKey = Safe(() => TransactionData.ContractSiblingKey(tx), (null, false, false));
             NftStep = Safe(() => LedgerIntegrityRules.NftStepTextOf(tx, height), null);
             StoredBody = Safe(() => LedgerIntegrityRules.StoredBodyNamedBy(tx, height), null);
+            DataChars = tx.Data?.Length ?? 0;
+            WithdrawalCount = Safe(() => BlockWithdrawalCap.CountOf(tx), 0);
             Bytes = MempoolSizeUtility.CandidateBytes(tx);
             NameClaim = Safe(() => TransactionData.NameClaimOf(tx), null);
             Evidence = tx.TransactionType == TransactionType.VALIDATOR_EVIDENCE ? Safe(() => SlashingEvidence.PendingOf(tx), null) : null;
@@ -93,8 +99,7 @@ namespace VerifiedXCore.Data
                 && VerifiedXCore.Bitcoin.Attestation.BtcReport.TryParse(tx.Data, out var report, out _) ? report : null;
             if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.AppliesTo(tx.TransactionType))
             {
-                BridgeData = new VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.Read(string.IsNullOrWhiteSpace(tx.Data) ? null
-                    : Safe(() => VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.ReadData(tx, height), null));
+                BridgeData = Safe(() => VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.ReadOf(tx, height), null); // plain values, not the document
                 BridgeUnreadable = Safe(() => VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.UnreadableAllocationsRefusal(tx, height), null);
                 BridgeNamesLockNotDrawn = Safe(() => VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.NamesLockItDoesNotDrawRefusal(tx), null);
             }
@@ -128,11 +133,55 @@ namespace VerifiedXCore.Data
             var height = (Globals.LastBlock?.Height ?? 0) + 1;
             if (string.IsNullOrEmpty(tx?.Hash)) return new CandidateFacts(tx!, height);
             var facts = ByHash.GetOrAdd(tx.Hash, _ => new CandidateFacts(tx, height));
-            if (facts.ReadAt == height || !ARuleStartsBetween(facts.ReadAt, height))
+            if (SameRules(facts.ReadAt, height))
                 return facts;
-            var again = new CandidateFacts(tx, height) { WaitedAt = facts.WaitedAt };
+            // Read already for the coming rule's height by the background read (ReadAhead), or read again now.
+            var again = Ahead.TryRemove(tx.Hash, out var ahead) && SameRules(ahead.ReadAt, height) ? ahead : new CandidateFacts(tx, height);
+            again.WaitedAt = facts.WaitedAt;
             ByHash[tx.Hash] = again;
             return again;
+        }
+
+        /// <summary>Whether the facts held for <paramref name="hash"/>, or those read ahead for it, hold at <paramref name="height"/>.</summary>
+        private static bool Current(string hash, long height) =>
+            (ByHash.TryGetValue(hash, out var held) && SameRules(held.ReadAt, height))
+            || (Ahead.TryGetValue(hash, out var ahead) && SameRules(ahead.ReadAt, height));
+
+        /// <summary>Facts read for the coming rule's height (<see cref="ReadAheadOfTheNextRule"/>), by hash, until that height comes.</summary>
+        private static readonly ConcurrentDictionary<string, CandidateFacts> Ahead = new(StringComparer.Ordinal);
+
+        /// <summary>How many blocks before a rule's height the background read reads the pool's facts for it.</summary>
+        internal const int ReadAheadBlocks = 3;
+
+        /// <summary>
+        /// The next rule height within <see cref="ReadAheadBlocks"/> of the next block's, or null: the background read reads the
+        /// pool's facts for it then, so that no proposal at the height reads them.
+        /// </summary>
+        internal static long? NextRuleHeightAhead()
+        {
+            var next = (Globals.LastBlock?.Height ?? 0) + 1;
+            if (_ruleHeights == null) ReadRuleHeights();
+            var i = Array.BinarySearch(_ruleHeights!, next + 1);
+            if (i < 0) i = ~i;
+            return i < _ruleHeights!.Length && _ruleHeights[i] - next <= ReadAheadBlocks ? _ruleHeights[i] : null;
+        }
+
+        /// <summary>
+        /// Reads, for the coming rule's height (<see cref="NextRuleHeightAhead"/>), the facts of those of <paramref name="rows"/> not
+        /// read for it yet, until <paramref name="mostMs"/> of <paramref name="clock"/> are used. Returns how many are left to read.
+        /// </summary>
+        internal static int ReadAheadOfTheNextRule(IReadOnlyList<Transaction> rows, long mostMs, Func<long> clock)
+        {
+            if (NextRuleHeightAhead() is not { } at) { Ahead.Clear(); return 0; }
+            var started = clock();
+            var left = 0;
+            foreach (var tx in rows.Where(t => !string.IsNullOrEmpty(t.Hash) && !(Ahead.TryGetValue(t.Hash, out var a) && SameRules(a.ReadAt, at))))
+            {
+                if (clock() - started >= mostMs) { left++; continue; }
+                try { Ahead[tx.Hash] = new CandidateFacts(tx, at); }
+                catch (Exception ex) { ErrorLogUtility.LogError($"Reading the facts of {tx.Hash} ahead failed: {ex.Message}", "CandidateFacts.ReadAheadOfTheNextRule()"); }
+            }
+            return left;
         }
 
         /// <summary>
@@ -166,6 +215,9 @@ namespace VerifiedXCore.Data
             .Where(h => h > 0 && h < long.MaxValue)
             .Distinct().OrderBy(h => h).ToArray();
 
+        /// <summary>Whether what was read of a text for height <paramref name="a"/> holds for height <paramref name="b"/>: no rule starts between them.</summary>
+        internal static bool SameRules(long a, long b) => a == b || !ARuleStartsBetween(a, b);
+
         /// <summary>Whether a rule starts at a height in (<paramref name="a"/>, <paramref name="b"/>], whichever is lower.</summary>
         private static bool ARuleStartsBetween(long a, long b)
         {
@@ -187,7 +239,9 @@ namespace VerifiedXCore.Data
         /// </summary>
         internal static HashSet<string> ReadMissing(IReadOnlyList<Transaction> rows, long mostMs, Func<long> clock)
         {
-            var missing = rows.Where(t => !string.IsNullOrEmpty(t.Hash) && !ByHash.ContainsKey(t.Hash)).ToList();
+            // Missing: no facts, or facts read before a rule's height that has come since (and none read ahead for it).
+            var height = (Globals.LastBlock?.Height ?? 0) + 1;
+            var missing = rows.Where(t => !string.IsNullOrEmpty(t.Hash) && !Current(t.Hash, height)).ToList();
             var left = new HashSet<string>(StringComparer.Ordinal);
             if (missing.Count == 0) return left;
             var started = clock();
@@ -228,13 +282,15 @@ namespace VerifiedXCore.Data
 
         public static void Forget(string? hash)
         {
-            if (!string.IsNullOrEmpty(hash)) ByHash.TryRemove(hash, out _);
+            if (!string.IsNullOrEmpty(hash)) { ByHash.TryRemove(hash, out _); Ahead.TryRemove(hash, out _); }
         }
 
         /// <summary>Drops the facts of every row the pool no longer holds.</summary>
         public static void KeepOnly(ICollection<string> live)
         {
             ReadRuleHeights();
+            foreach (var gone in Ahead.Keys.Where(h => !live.Contains(h)).ToList())
+                Ahead.TryRemove(gone, out _);
             foreach (var gone in ByHash.Keys.Where(h => !live.Contains(h)).ToList())
                 ByHash.TryRemove(gone, out _);
         }
@@ -245,6 +301,6 @@ namespace VerifiedXCore.Data
         /// <summary>How many times a row's text was read (tests).</summary>
         internal static long ReadsForTests => System.Threading.Interlocked.Read(ref _readsForTests);
         private static long _readsForTests;
-        internal static void ForgetAllForTests() { ByHash.Clear(); _ruleHeights = null; }
+        internal static void ForgetAllForTests() { ByHash.Clear(); Ahead.Clear(); _ruleHeights = null; }
     }
 }

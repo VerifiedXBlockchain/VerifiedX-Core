@@ -802,17 +802,6 @@ namespace VerifiedXCore.Data
             : function == "BTCAdnrTransfer()" ? (string?)call["BTCToAddress"] : null;
 
         /// <summary>
-        /// Name (ADNR) and shop (DSTR) registrations in the order this node first saw them, each in a slot one of them held:
-        /// the pool is sorted by the sender's Timestamp, so a registration backdated by up to the age limit sorted ahead of
-        /// an earlier one for the same name, which was then dropped. A pool row's id is made when it is inserted. Everything
-        /// else keeps its place. Producer-local: no block's validity changes.
-        /// </summary>
-        /// <summary>
-        /// Of the pool's ADNR transactions naming one name, or DSTR transactions naming one shop URL (any case), the one this
-        /// node saw first; later ones for it stay in the pool and wait for a later block. Everything else passes as it is.
-        /// Producer-local: no block's validity changes.
-        /// </summary>
-        /// <summary>
         /// What a registration claims, first come: a name (ADNR) or a shop address (DSTR), keyed by kind; null for any other
         /// transaction, and for one whose Data does not read.
         /// </summary>
@@ -831,6 +820,11 @@ namespace VerifiedXCore.Data
                 catch (Exception ex) when (ex is Newtonsoft.Json.JsonException || ex is InvalidCastException || ex is ArgumentException || ex is InvalidOperationException) { return null; }
         }
 
+        /// <summary>
+        /// Of the pool's ADNR transactions naming one name, or DSTR transactions naming one shop URL (any case), the one this
+        /// node saw first; later ones for it stay in the pool and wait for a later block. Everything else passes as it is.
+        /// Producer-local: no block's validity changes.
+        /// </summary>
         internal static List<Transaction> EarliestRegistrationPerName(List<Transaction> pool)
         {
             // A row of the pool's claim is in its facts (read once from its text).
@@ -844,6 +838,12 @@ namespace VerifiedXCore.Data
             return pool.Where(t => NameOf(t) is not { Length: > 0 } name || ReferenceEquals(earliest[name], t)).ToList();
         }
 
+        /// <summary>
+        /// Name (ADNR) and shop (DSTR) registrations in the order this node first saw them, each in a slot one of them held:
+        /// the pool is sorted by the sender's Timestamp, so a registration backdated by up to the age limit sorted ahead of
+        /// an earlier one for the same name, which was then dropped. A pool row's id is made when it is inserted. Everything
+        /// else keeps its place. Producer-local: no block's validity changes.
+        /// </summary>
         internal static List<Transaction> RegistrationsInArrivalOrder(List<Transaction> txs)
         {
             static bool IsRegistration(Transaction t) => t.TransactionType == TransactionType.ADNR || t.TransactionType == TransactionType.DSTR;
@@ -984,6 +984,8 @@ namespace VerifiedXCore.Data
             // share of the proposal's time, and the rest wait for the next proposal or the background read.
             var cutStarted = proposalStarted; // the pool's load, the facts read and the lanes' orders
             var unread = CandidateFacts.ReadMissing(memPoolTxList, MempoolSizeUtility.FactsReadMsPerProposal, ProposalMilliseconds);
+            if (unread.Count > 0 || CandidateFacts.NextRuleHeightAhead() != null)
+                MempoolCleanupService.ReadFactsAgain(); // the background read reads the rest, or the facts for the coming rule's height
             // A name or shop registration is claimed first come (EarliestRegistrationPerName), and one not read yet names nothing
             // the cut can see: while one that came earlier is unread, every later registration waits for a later proposal.
             var unreadRegistrations = memPoolTxList.Where(t => unread.Contains(t.Hash) && t.TransactionType is TransactionType.ADNR or TransactionType.DSTR).ToList();
@@ -1022,7 +1024,7 @@ namespace VerifiedXCore.Data
 
                     if (approvedMemPoolList.Any(a => a.FromAddress == leftOut.FromAddress && a.Nonce == leftOut.Nonce))
                         continue;
-                    if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(leftOut, poolBridgeState, proposedHeight).Ok)
+                    if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(leftOut, poolBridgeState, proposedHeight, CandidateFacts.Known(leftOut)?.BridgeData).Ok)
                     {
                         approvedMemPoolList.Add(leftOut);
                         leftOutForClaims.Remove(leftOut);
@@ -1178,7 +1180,7 @@ namespace VerifiedXCore.Data
                     contractReads.LeftOut(tx);
                 }
                 var again = leftOutForClaims.Where(t => !approvedMemPoolList.Any(a => a.FromAddress == t.FromAddress && a.Nonce == t.Nonce) // its nonce is free (TakeLeftOut)
-                    && VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(t, poolBridgeState.Clone(), proposedHeight).Ok).ToList();
+                    && VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(t, poolBridgeState.Clone(), proposedHeight, CandidateFacts.Known(t)?.BridgeData).Ok).ToList();
                 foreach (var t in again)
                 {
                     leftOutForClaims.Remove(t);
@@ -1383,6 +1385,7 @@ namespace VerifiedXCore.Data
                     if (round >= MempoolSizeUtility.MaxRefillRoundsPerBlock || budget.PastTheChecksDeadline?.Invoke() == true)
                         yield break; // (the closing passes of a refill take time too: none once the checks' time is gone)
                     bool freed;
+                    var settling = ProposalMilliseconds();
                     try { using (Holding(_checking)) freed = Settle(); }
                     catch (Exception ex)
                     {
@@ -1390,6 +1393,7 @@ namespace VerifiedXCore.Data
                         ErrorLogUtility.LogError($"Reading the closing passes failed: {ex.Message}", "TransactionData.ProcessTxPool()");
                         freed = false;
                     }
+                    budget.TookBeforeTheLanes(ProposalMilliseconds() - settling); // the closing passes and the held rows: the lanes' time
                     if (!freed)
                         yield break;
                 }
@@ -1987,7 +1991,7 @@ namespace VerifiedXCore.Data
 
                                                     var (bridgeBatchOk, bridgeBatchReason) = approvedMemPoolList.Any(a => a.FromAddress == tx.FromAddress && a.Nonce == tx.Nonce)
                                                         ? (false, $"nonce {tx.Nonce} of {tx.FromAddress} is already taken in this block")
-                                                        : VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, poolBridgeState, proposedHeight);
+                                                        : VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, poolBridgeState, proposedHeight, CandidateFacts.Known(tx)?.BridgeData);
 
                                                     if (bridgeBatchOk)
 
@@ -2011,7 +2015,7 @@ namespace VerifiedXCore.Data
                                             else if (tx.Nonce == expectedNonce)
                                             {
                                                 // Nonce is sequential - accept it
-                                                var (bridgeBatchOk, bridgeBatchReason) = VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, poolBridgeState, proposedHeight);
+                                                var (bridgeBatchOk, bridgeBatchReason) = VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, poolBridgeState, proposedHeight, CandidateFacts.Known(tx)?.BridgeData);
                                                 if (bridgeBatchOk)
                                                     approvedMemPoolList.Add(tx);
                                                 else
@@ -2029,7 +2033,7 @@ namespace VerifiedXCore.Data
                                         }
                                         else
                                         {
-                                            var (bridgeBatchOk, bridgeBatchReason) = VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, poolBridgeState, proposedHeight);
+                                            var (bridgeBatchOk, bridgeBatchReason) = VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, poolBridgeState, proposedHeight, CandidateFacts.Known(tx)?.BridgeData);
                                             if (bridgeBatchOk)
                                                 approvedMemPoolList.Add(tx);
                                             else

@@ -79,7 +79,9 @@ namespace VerifiedXCore.Utilities
         private static (int Fresh, string Hash) StalledOrder(Transaction tx, long height)
         {
             // A row of the pool's report is in its facts, read once from its text; the signers' credit is read from the state.
-            var report = Data.CandidateFacts.Known(tx) is { } facts ? facts.StalledReport
+            // The facts' report is held for every proposal (and the operator's API beside it): Hash() sets its signatures aside
+            // while it hashes, so a copy is hashed.
+            var report = Data.CandidateFacts.Known(tx) is { } facts ? facts.StalledReport?.Copy()
                 : VerifiedXCore.Bitcoin.Attestation.BtcReport.TryParse(tx.Data, out var read, out _) ? read : null;
             if (report == null) return (0, "");
             try { return (VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.FreshSignerCount(report, height), report.Hash()); }

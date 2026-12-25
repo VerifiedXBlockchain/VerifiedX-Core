@@ -57,7 +57,11 @@ namespace VerifiedXCore.Services
                 if (!unit.Entered) return -1;
                 var rows = VerifiedXCore.Data.TransactionData.GetPool()?.FindAll().ToList();
                 if (rows == null) return -1;
+                var started = Environment.TickCount64;
                 var left = VerifiedXCore.Data.CandidateFacts.ReadMissing(rows, FactsReadPassMs, () => Environment.TickCount64).Count;
+                // Then, a few blocks before a rule's height, the facts for that height (CandidateFacts.ReadAheadOfTheNextRule).
+                if (left == 0)
+                    left = VerifiedXCore.Data.CandidateFacts.ReadAheadOfTheNextRule(rows, Math.Max(1, FactsReadPassMs - (Environment.TickCount64 - started)), () => Environment.TickCount64);
                 if (left == 0) _factsTimer?.Change(Timeout.Infinite, Timeout.Infinite);
                 return left;
             }
@@ -68,6 +72,12 @@ namespace VerifiedXCore.Services
             }
             finally { Interlocked.Exchange(ref _readingFacts, 0); }
         }
+
+        /// <summary>
+        /// Starts the background read of the pool's facts again (it stops once nothing is left to read): a proposal that found
+        /// rows unread, or a rule's height coming, asks for it.
+        /// </summary>
+        internal static void ReadFactsAgain() => _factsTimer?.Change(0, FactsReadPassMs);
 
         /// <summary>
         /// Stop the mempool cleanup timer
