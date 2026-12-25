@@ -10,6 +10,7 @@ using Microsoft.AspNetCore.Routing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using VerifiedXCore.Arbiter;
+using VerifiedXCore.Models;
 using VerifiedXCore.Trillium;
 using Xunit;
 
@@ -38,21 +39,38 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void EveryRouteThatCanReadContractCode_IsKnown()
         {
+            var routes = RoutesThatReach(typeof(ContractRequestReads).GetMethod(nameof(ContractRequestReads.Place), Own)!);
+            var listed = ContractReadingRoutes.Names.Where(n => !n.StartsWith('/')).Concat(OnlyAtTimes);
+            Assert.Empty(routes.Except(listed));
+            Assert.Empty(listed.Except(routes));
+        }
+
+        /// <summary>A route that can come to go over the contracts of the state is held back too, whether it reads their code or not.</summary>
+        [Fact]
+        public void EveryRouteThatCanListTheContracts_IsKnown()
+        {
+            var contracts = typeof(SmartContractStateTrei);
+            var routes = RoutesThatReach(contracts.GetMethods(Own).Where(m => m.Name is nameof(SmartContractStateTrei.GetSmartContractsOwnedByAddress)
+                or nameof(SmartContractStateTrei.GetvBTCSmartContracts) or nameof(SmartContractStateTrei.All)).ToArray());
+            var listed = ContractReadingRoutes.Names.Concat(ContractReadingRoutes.Listings).Concat(OnlyAtTimes);
+            Assert.Empty(routes.Except(listed));
+            Assert.Empty(ContractReadingRoutes.Listings.Except(routes));
+        }
+
+        /// <summary>The routes from which one of these methods can be reached, by the compiled code.</summary>
+        private static HashSet<string> RoutesThatReach(params MethodBase[] methods)
+        {
             var callers = new Dictionary<MethodBase, List<MethodBase>>();
             foreach (var type in typeof(Globals).Assembly.GetTypes())
                 foreach (var method in type.GetMethods(Own).Cast<MethodBase>().Concat(type.GetConstructors(Own)))
                     foreach (var called in Calls(method))
                         (callers.TryGetValue(called, out var known) ? known : callers[called] = new()).Add(method);
-            var reached = new HashSet<MethodBase> { typeof(ContractRequestReads).GetMethod(nameof(ContractRequestReads.Place), Own)! };
+            var reached = new HashSet<MethodBase>(methods);
             for (var next = new Queue<MethodBase>(reached); next.Count > 0;)
                 foreach (var caller in callers.TryGetValue(next.Dequeue(), out var known) ? known : new())
                     if (!Ends.Any(e => caller.Name == e || caller.DeclaringType!.Name.StartsWith($"<{e}>")) && reached.Add(caller))
                         next.Enqueue(caller);
-
-            var routes = reached.Where(m => m.DeclaringType!.IsSubclassOf(typeof(ControllerBase)) && LockedWalletPolicyTests.AllApiActions().Contains(NameOf(m))).Select(NameOf);
-            var listed = ContractReadingRoutes.Names.Where(n => !n.StartsWith('/')).Concat(OnlyAtTimes);
-            Assert.Empty(routes.Distinct().Except(listed));
-            Assert.Empty(listed.Except(routes));
+            return reached.Where(m => m.DeclaringType!.IsSubclassOf(typeof(ControllerBase)) && LockedWalletPolicyTests.AllApiActions().Contains(NameOf(m))).Select(NameOf).ToHashSet();
         }
 
         /// <summary>Each name on the list is one of a route as the door names it.</summary>
@@ -64,7 +82,7 @@ namespace VerifiedXCore.Tests
                 using var host = new TestServer(b);
                 return host.Services.GetRequiredService<EndpointDataSource>().Endpoints.Select(ContractReadingRoutes.NameOf).ToList();
             }).ToHashSet();
-            Assert.Empty(ContractReadingRoutes.Names.Where(n => !routes.Contains(n)));
+            Assert.Empty(ContractReadingRoutes.Names.Concat(ContractReadingRoutes.Listings).Where(n => !routes.Contains(n)));
         }
 
         private static string NameOf(MethodBase action) => $"{action.DeclaringType!.Name[..^"Controller".Length]}.{action.Name}";

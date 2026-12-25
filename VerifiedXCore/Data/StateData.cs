@@ -204,7 +204,7 @@ namespace VerifiedXCore.Data
                         || lite.ErrorCode == LiteDB.LiteException.FILE_NOT_FOUND || lite.ErrorCode == LiteDB.LiteException.INVALID_DATABASE
                         || lite.ErrorCode == LiteDB.LiteException.FILE_SIZE_EXCEEDED || lite.ErrorCode == LiteDB.LiteException.ALREADY_OPEN_DATAFILE))
                     return true;
-                if (IsLiteDbIntegrityFailure(e))
+                if (IsLiteDbIntegrityFailure(e) || IsStoreFull(e))
                     return true;
                 // A stored row that no longer reads back into its class (a field that no longer converts): the store's
                 // decoding threw it, and only stored rows are decoded there. It throws what a transaction's own data throws
@@ -264,6 +264,13 @@ namespace VerifiedXCore.Data
         /// <summary>LiteDB's refusal of a document over its size, matched on its message: the bundled 5.0 build throws it with code 0.</summary>
         internal static bool IsDocumentTooLarge(Exception? e) =>
             e is LiteDB.LiteException && e.Message.StartsWith("Document size exceed", StringComparison.Ordinal);
+
+        /// <summary>
+        /// LiteDB's refusal of a query or a write while its database has as many open (100) as it takes, matched on its message:
+        /// the bundled 5.0 build throws it with code 0. It says how busy this node is, and nothing about what was asked.
+        /// </summary>
+        internal static bool IsStoreFull(Exception? e) =>
+            e is LiteDB.LiteException && e.Message.StartsWith("Maximum number of transactions reached", StringComparison.Ordinal);
 
         /// <summary>
         /// Whether an exception on the wallet's own record of a vault leaves a block, or a reserve settlement, applied in part:

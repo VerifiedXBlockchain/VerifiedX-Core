@@ -19,7 +19,7 @@ namespace VerifiedXCore.Trillium
     /// route has them without asking.
     /// A read that has begun to wait is never refused: many callers take a read that failed for an answer ("not a vault", "no holders").
     /// Its wait holds a thread (<see cref="Threads"/>), so requests are held back before that, at the door (<see cref="EnterAsync"/>): of the
-    /// routes that read contract code (<see cref="ContractReadingRoutes"/>, and any other seen to), <see cref="MostInside"/> requests are
+    /// routes that read contract code or list the contracts (<see cref="ContractReadingRoutes"/>, and any other seen to read), <see cref="MostInside"/> requests are
     /// worked on at a time. One that finds no room waits there, holding no thread, and is told the node is busy once that took
     /// <see cref="DoorWaitMs"/>, with nothing done for it yet.
     /// Both go round the callers (<see cref="RemoteIp.Group"/>), so one caller's many requests do not keep another's waiting, and this
@@ -185,7 +185,7 @@ namespace VerifiedXCore.Trillium
         {
             lock (Gate)
             {
-                if (request.Route == null || !(Routes.Contains(request.Route) || ContractReadingRoutes.Names.Contains(ContractReadingRoutes.NameOf(request.Route) ?? ""))) return true;
+                if (request.Route == null || !(Routes.Contains(request.Route) || ContractReadingRoutes.HeldBack(request.Route))) return true;
                 var caller = Of(request.Caller);
                 if (HasRoom(request, caller.Inside, Inside.Count, MostInside)) { CountInside(request); return true; }
                 if (!HasRoom(request, caller.AtDoor, Door.Count, MostAtDoor)) { Forget(request.Caller); return false; }

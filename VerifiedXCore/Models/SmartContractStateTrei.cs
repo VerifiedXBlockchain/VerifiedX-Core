@@ -195,19 +195,11 @@ namespace VerifiedXCore.Models
                 .Select(x => new { x.TokenDetails }).FirstOrDefault()?.TokenDetails;
         }
 
+        /// <summary>The address's contracts in the order they were made, null when it has none: found by its index, and read by <see cref="OneByOne"/>.</summary>
         public static IEnumerable<SmartContractStateTrei>? GetSmartContractsOwnedByAddress(string address)
         {
-            var scs = GetSCST();
-            if (scs != null)
-            {
-                var scList = scs.Query().Where(x => x.OwnerAddress == address).ToEnumerable();
-                if (scList.Count() > 0)
-                {
-                    return scList;
-                }
-            }
-
-            return null;
+            var owned = OwnedByChange(address, "").Where(c => c.Contract != null).Select(c => c.Contract!.Id).Distinct().OrderBy(id => id).ToList();
+            return owned.Count > 0 ? OneByOne(owned) : null;
         }
 
         public static IEnumerable<SmartContractStateTrei>? GetvBTCSmartContracts(string address)
