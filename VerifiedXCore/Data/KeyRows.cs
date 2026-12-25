@@ -28,6 +28,12 @@ namespace VerifiedXCore.Data
         {
             using var unit = DbBackgroundWork.Enter();
             if (!unit.Entered) throw new KeyNotSavedException("the node is closing.");
+            SaveInside(db, write, undo);
+        }
+
+        /// <summary>As <see cref="Save"/>, for a caller that keeps the stores from closing itself, over more than one save.</summary>
+        internal static void SaveInside(LiteDatabase? db, Action write, Action? undo = null)
+        {
             try { write(); }
             catch (KeyNotSavedException) { throw; }
             catch (Exception ex) { throw new KeyNotSavedException(ex.Message, ex); }
@@ -37,7 +43,7 @@ namespace VerifiedXCore.Data
             throw new KeyNotSavedException($"{why}.");
         }
 
-        /// <summary>As <see cref="Save(LiteDatabase, Action)"/>, for an update of a row that must be there.</summary>
+        /// <summary>As <see cref="Save"/>, for an update of a row that must be there.</summary>
         internal static void SaveChange(LiteDatabase? db, Func<bool> update) =>
             Save(db, () => { if (!update()) throw new KeyNotSavedException("its row is gone."); });
     }

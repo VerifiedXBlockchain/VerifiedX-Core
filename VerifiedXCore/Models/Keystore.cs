@@ -135,7 +135,8 @@ namespace VerifiedXCore.Models
         /// <summary>
         /// Makes 1,000 new keys, sealed under the password in memory, and with <paramref name="convertCurrentAddr"/> seals the
         /// accounts' own (WalletEncryptionService.EncryptAll, which has seen that none is sealed yet). Throws when the records or
-        /// the sealed accounts are not known to be on disk; the accounts may be sealed all the same then.
+        /// the sealed accounts are not known to be on disk; the accounts may be sealed all the same then. When it is the records,
+        /// none is: this try's records go again, or the next start would take the wallet for an encrypted one.
         /// </summary>
         public static async Task GenerateKeystoreAddresses(bool convertCurrentAddr = true)
         {
@@ -195,10 +196,12 @@ namespace VerifiedXCore.Models
                 });
 
             // The records that open the keys first, on disk, and only then the accounts' keys in their sealed form: a key whose
-            // record is missing is lost.
-            KeyRows.Save(DbContext.DB_Keystore, () =>
+            // record is missing is lost. The stores do not close between the two.
+            using var unit = DbBackgroundWork.Enter();
+            if (!unit.Entered) throw new KeyNotSavedException("the node is closing.");
+            var records = DbContext.DB_Keystore.GetCollection<Keystore>(DbContext.RSRV_KEYSTORE);
+            KeyRows.SaveInside(DbContext.DB_Keystore, () =>
             {
-                var records = DbContext.DB_Keystore.GetCollection<Keystore>(DbContext.RSRV_KEYSTORE);
                 if (!convertCurrentAddr) { records.InsertBulk(keystoreList); return; }
                 // No account is sealed yet, so the records an earlier try left open nothing. They are sealed under that try's
                 // password: its new keys would be given out as this one's, and the right password be refused. All go, with the new
@@ -211,10 +214,10 @@ namespace VerifiedXCore.Models
                     DbContext.DB_Keystore.Commit();
                 }
                 catch { DbContext.DB_Keystore.Rollback(); throw; }
-            });
+            }, undo: !convertCurrentAddr ? null : () => { if (!AnyAccountSealed()) records.DeleteAll(); });      // all are this try's
             if (!convertCurrentAddr) return;
             foreach (var (account, sealedKey) in converted) account.PrivateKey = sealedKey;
-            KeyRows.Save(DbContext.DB_Wallet, () => accounts.Update(converted.Select(x => x.Account)));      // one transaction: all are sealed, or none
+            KeyRows.SaveInside(DbContext.DB_Wallet, () => accounts.Update(converted.Select(x => x.Account)));      // one transaction: all are sealed, or none
         }
 
         #endregion

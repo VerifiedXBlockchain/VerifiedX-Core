@@ -171,10 +171,16 @@ namespace VerifiedXCore.Tests
             Assert.True(took < TimeSpan.FromSeconds(3), $"it took {took}");
         }
 
-        /// <summary>The records that open the sealed keys come first: a wallet whose encryption stops half-way keeps its keys.</summary>
-        [Fact]
-        public async Task AnEncryptionWhoseRecordsCannotBeSaved_LeavesTheKeysAsTheyWere_AndTheNextTryOpensThem()
+        /// <summary>
+        /// The records that open the sealed keys come first. When they cannot be saved the wallet is as it was, for this process
+        /// and for the next start, and can be encrypted then.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AnEncryptionWhoseRecordsCannotBeSaved_LeavesTheWalletAsItWas_AndTheNextTryEncryptsIt(bool startsAgain)
         {
+            var password = Globals.EncryptPassword = new System.Security.SecureString();
             var account = AccountData.CreateNewAccount()!;
             var key = account.GetKey;
             StoreCheckpoint.DurableWait = TimeSpan.FromMilliseconds(300);
@@ -182,12 +188,19 @@ namespace VerifiedXCore.Tests
             Assert.Equal("Fail", (string)JObject.Parse(await new V1Controller().GetEncryptWallet("pw"))["Result"]!);
             Assert.False(Globals.IsWalletEncrypted);
             Assert.Equal(key, AccountData.GetSingleAccount(account.Address)!.PrivateKey);
+            Assert.Same(password, Globals.EncryptPassword);
             release();
-
-            // The failed try left records of its own.
-            Assert.Null(StoreCheckpoint.Try(DbContext.DB_Keystore));
-            Assert.NotNull(Keystore.GetKeystore()!.FindOne(x => x.Address == account.Address));
             StoreCheckpoint.DurableWait = _priorWait;
+            Assert.Null(StoreCheckpoint.OnDisk(DbContext.DB_Keystore));
+            if (startsAgain)
+            {
+                Restart(NodeShutdownTests.CopyOfTheFiles());
+                Assert.False(Globals.IsWalletEncrypted);
+                Assert.Equal(key, AccountData.GetSingleAccount(account.Address)!.PrivateKey);
+                Assert.Equal(0, Keystore.GetKeystore()!.Count());
+            }
+            // A record that a try left which could not take it out again goes with the next one.
+            else Keystore.SaveKeystore(new Keystore { Address = account.Address, PrivateKey = "sealed", PublicKey = "pub", Key = PasswordKeyWrap.Wrap("key", "pw") });
             Assert.Equal("Success", (string)JObject.Parse(await new V1Controller().GetEncryptWallet("another"))["Result"]!);
             Assert.NotEqual(key, AccountData.GetSingleAccount(account.Address)!.PrivateKey);
             Assert.Equal(key, AccountData.GetSingleAccount(account.Address)!.GetKey);
@@ -201,6 +214,25 @@ namespace VerifiedXCore.Tests
             Assert.All(Keystore.GetKeystore()!.FindAll().Take(20), x => Assert.True(PasswordKeyWrap.TryUnwrap(x.Key, "another", out _, out _)));
             var next = await Keystore.GetNextKeystore()!;
             Assert.True(WalletEncryptionService.IsPlainKey(next!.GetKey));
+        }
+
+        /// <summary>A stop that is asked for between the two waits until the accounts are sealed as well.</summary>
+        [Fact]
+        public async Task AnEncryption_IsNotCutOffByTheClose_BetweenItsRecordsAndTheAccounts()
+        {
+            var account = AccountData.CreateNewAccount()!;
+            var key = account.GetKey;
+            StoreCheckpoint.DurableWait = TimeSpan.FromSeconds(60);
+            var release = NodeShutdownTests.HoldTheLogWriter(DbContext.DB_Keystore);
+            var encryption = Task.Run(() => new V1Controller().GetEncryptWallet("pw"));
+            Assert.True(System.Threading.SpinWait.SpinUntil(() => Keystore.GetKeystore()!.Count() > 0 || encryption.IsCompleted, 60_000));
+            var close = Task.Run(() => { using (DbBackgroundWork.BeginClose(TimeSpan.FromSeconds(60), out var left)) return left; });
+            Assert.True(System.Threading.SpinWait.SpinUntil(() => DbBackgroundWork.CloseRequested, 10_000));
+            release();
+            Assert.Equal("Success", (string)JObject.Parse(await encryption)["Result"]!);
+            Assert.Equal(0, await close);
+            Assert.NotEqual(key, AccountData.GetSingleAccount(account.Address)!.PrivateKey);
+            Assert.Equal(key, AccountData.GetSingleAccount(account.Address)!.GetKey);
         }
 
         /// <summary>The node starts again on these files, and knows nothing but what is in them.</summary>

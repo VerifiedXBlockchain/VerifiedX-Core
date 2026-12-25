@@ -68,6 +68,7 @@ namespace VerifiedXCore.Services
 			try
 			{
 				if (Globals.IsWalletEncrypted || Keystore.AnyAccountSealed()) return (false, already);
+				var before = Globals.EncryptPassword;
 				Globals.EncryptPassword = password;
 				string? notOnDisk = null;
 				try { await Keystore.GenerateKeystoreAddresses(); }
@@ -76,6 +77,7 @@ namespace VerifiedXCore.Services
 					notOnDisk = ex.Message;
 					Utilities.ErrorLogUtility.LogError($"The wallet was encrypted, and that is not known to be on disk: {ex.Message}", "WalletEncryptionService.EncryptAll()");
 				}
+				catch { Globals.EncryptPassword = before; throw; }      // no account is sealed: this password opens nothing
 				Globals.IsWalletEncrypted = true;
 				Bitcoin.Services.BitcoinKeystore.SealPlaintextAccountsIfUnlocked(); // VX-13: Bitcoin keys follow the wallet
 				Bitcoin.FROST.Models.FrostValidatorKeyStore.SealPlaintextSharesIfUnlocked(); // FROST key shares follow the wallet too
