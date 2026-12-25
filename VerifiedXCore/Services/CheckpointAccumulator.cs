@@ -1037,9 +1037,10 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// The folds of an earlier epoch, which its checkpoint took in, and the elements they kept, are deleted a part at a time:
-        /// at each fold twice the fold budget's entries, or what is left of them, oldest first, so that the checkpoint's block
-        /// does not walk them. Each fold makes at most about twice the budget's entries (a unit of work makes at most one, but a
-        /// later key folded with budget to spare makes two: its element and its entry in the set), so the deletions keep up: what
+        /// at each fold twice the fold budget's entries in small rows (<see cref="FoldEntries"/>), or what is left of them, oldest
+        /// first, so that the checkpoint's block does not walk them. Each fold makes at most about twice that many entries (a small
+        /// row's work makes at most one, but a later key folded with budget to spare makes two: its element and its entry in the
+        /// set), so the deletions keep up: what
         /// is left of an epoch's is gone within the next epoch. The folds stay until their entries are gone; none of them is read again (they were
         /// made from another kept value).
         /// </summary>
@@ -1213,7 +1214,7 @@ namespace VerifiedXCore.Services
                 var through = meta!["Through"].AsInt64;
                 if (height <= through) return;
                 if (through < Globals.CheckpointFoldHeight) return;              // the first checkpoint from the fold height builds it whole
-                // Folds taken back first, the budget's elements at a block start; while some are left, no fold is made.
+                // Folds taken back first, the budget's elements in small rows at a block start; while some are left, no fold is made.
                 if (!SettleFolds(d, meta, FoldEntries)) return;
                 DeleteStaleFolds(d, through, meta["ThroughHash"].AsString);
                 var last = LastFold(d);
@@ -1248,8 +1249,8 @@ namespace VerifiedXCore.Services
 
                 // The rows after a run's cursor through block upTo, of all kept collections merged in the folds' order (by write
                 // height, then collection, then id), taken while their work stays within the allowance (at least one). A large
-                // row is passed, not folded (passed above): one known as large is passed on its place alone, for one unit; one read
-                // whole and found large is passed for an eighth of its work, about what reading it costs.
+                // row is passed, not folded (passed above): one known as large is passed on its place alone, for a small row's work;
+                // one read whole and found large is passed for an eighth of its work and a small row's, about what reading it costs.
                 (Region Cursor, bool Exhausted, long Work) Run(Region region, long upTo, long allowance)
                 {
                     var buffers = new Queue<(long Height, string Place, BsonValue RowId, BsonDocument? Row, BsonValue? Key, long Work, bool Pass)>[sources.Count];
