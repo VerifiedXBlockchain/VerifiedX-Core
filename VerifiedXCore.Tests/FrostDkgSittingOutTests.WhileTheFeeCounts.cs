@@ -572,6 +572,31 @@ namespace VerifiedXCore.Tests
             Assert.Contains($"a priority fee of {(isOlder ? "at least " : "")}1.51 VFX would have won it places there; 1 VFX of it is paid and still counts.", run.Error);
         }
 
+        /// <summary>
+        /// A web wallet's owner signed few starts, and the fee is paid. As many validators as the floor can spare stay full, and another is at its network's most until some blocks
+        /// after the fee: asked in turns without a wait between them, they used up the starts in seconds, as the fee counted for forty blocks more.
+        /// </summary>
+        [Theory]
+        [InlineData(4, 40)]
+        [InlineData(5, 28)]
+        [InlineData(6, 40)]
+        public async Task FewSignedStarts_AreSpreadOverTheBlocksTheFeeCountsIn(int signed, int atLeast)
+        {
+            var completed = 0;
+            for (var blocks = 1; blocks <= 47; blocks++)
+            {
+                using var network = new Timed(20, slow: 0);
+                var most = network.All[^1].ValidatorAddress;
+                foreach (var full in network.All.Take(20 - network.Needed)) network.NoRoomIn[full.ValidatorAddress] = Enumerable.Range(1, 80).ToArray();
+                network.FullFor[most] = blocks;
+                network.AtTheirMost.Add(most);
+                var run = await network.Create(signed);
+                Assert.Equal(1, network.Paid);
+                if (run.Result != null) completed++;
+            }
+            Assert.True(completed >= atLeast, $"{completed} of 47 complete with {signed} starts");
+        }
+
         /// <summary>What was said while the fee counted is looked at in the end, when it counts no more: those that asked for it then are not taken for ones with room.</summary>
         [Theory]
         [InlineData(40)]

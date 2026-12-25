@@ -600,6 +600,13 @@ namespace VerifiedXCore.Bitcoin.Services
         internal const int StartsLeftToRunSeconds = 300;
 
         /// <summary>
+        /// The least that the owner's signatures must still be good for, in seconds, to send a fee again whose block the chain dropped: for it to be
+        /// mined and the start after it to be sent. Less than for the first payment (<see cref="StartsLeftToRunSeconds"/>): this fee is paid already,
+        /// and is most often mined again in the next block. Settable for tests only.
+        /// </summary>
+        internal static int StartsLeftToSendAgainSeconds = 90;
+
+        /// <summary>
         /// Until when validators take the starts that a web wallet's owner signed beforehand. They judge a start's age by the time its owner
         /// signed for; a delegated one's, from CeremonyLivenessHeight, by the time its coordinator sends it (<see cref="BroadcastDKGStart"/>), and
         /// that lasts longer than any ceremony here. Null then, and for a leader whose key is here.
@@ -797,6 +804,7 @@ namespace VerifiedXCore.Bitcoin.Services
             bool FeeCountsOn() => WinsAPlace(VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.LeaderTicketAhead(ownerAddress, 2));
             // Not past the time its owner's signatures are good for either: no validator takes a start then.
             var startsGoodUntil = StartsGoodUntil(preSignedAuths);
+            bool StartsNearlyOver(int seconds = StartsLeftToRunSeconds) => startsGoodUntil - TimeUtil.GetTime() < seconds;
             var readAt = Globals.LastBlock?.Height;                            // the tip who counts was read at before the last start
             bool AskedForLongEnough(string address) => !feePaid && (waitedOn.GetValueOrDefault(address) >= VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.DKG_UNPROGRESSED_SECONDS || startsGoodUntil - 30 <= TimeUtil.GetTime());
             double LeftToWait() => feePaid && !FeeCountsOn() ? 0 : Math.Min(WaitForPlacesSeconds - waited, (startsGoodUntil - 30 - TimeUtil.GetTime()) ?? double.MaxValue);
@@ -1017,22 +1025,24 @@ namespace VerifiedXCore.Bitcoin.Services
                         // attempt left to run with them. Not paid, they are asked once more all the same: a place may be free by now.
                         feeAsked = true;
                         // Nor where its owner's signatures may lapse before it is mined: no validator would take the start it was paid for.
-                        paid = !(startsGoodUntil - TimeUtil.GetTime() < StartsLeftToRunSeconds) && await payPriorityFee!();
+                        paid = !StartsNearlyOver() && await payPriorityFee!();
                         feeNotPaid = !paid;
                         LogUtility.Log($"[FROST MPC] {asking} validator(s) asked for the priority fee; " +
                             (paid ? "sent and mined, running again with them." : "it could not be paid."), "FrostMPCService.CoordinateDKGCeremony");
                     }
                     else if (feePaid && refusedLast.Count > 0)
                     {
-                        // After a wait for places (above) too: that is not spread over the fee's blocks. Others than those that just refused are asked at once.
-                        if (back.Any(sits => refusedLast.Contains(sits.Key))) await WaitToAskAgain();
+                        // After a wait for places (above) too: that is not spread over the fee's blocks. Others than those that just refused are asked at once,
+                        // but where few starts are signed: they were used up in seconds, by validators that refused in turn, as the fee counted on.
+                        if (fewSigned || back.Any(sits => refusedLast.Contains(sits.Key))) await WaitToAskAgain();
                         refusedLast.Clear();
                         // Refused all the same: the chain may have dropped the block with the fee since. It counts nowhere until it is mined again,
                         // whoever is asked next.
                         if (DkgPriorityFee.Dropped(paidWith) is { Count: > 0 } dropped)
                         {
                             progressCallback?.Invoke(0, 5);
-                            paid = await DkgPriorityFee.MinedAgainAsync(dropped, stillWanted);
+                            // Not sent again for starts that are nearly over, as it is not paid for them: only looked for in the blocks.
+                            paid = await DkgPriorityFee.MinedAgainAsync(dropped, () => !StartsNearlyOver(StartsLeftToSendAgainSeconds) && stillWanted?.Invoke() != false);
                             (feePaid, feeNotPaid) = (paid, !paid);
                             LogUtility.Log($"[FROST MPC] The priority fee was in a block the chain dropped; " +
                                 (paid ? "it is mined again, running again with it." : "it was not mined again in time."), "FrostMPCService.CoordinateDKGCeremony");
@@ -1239,7 +1249,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var stillThere = everyone.Count(v => !run.Excluded.ContainsKey(v.ValidatorAddress) && !CountsAsLost(v.ValidatorAddress));
             if (fullForItsNetwork > 0 && stillWanted?.Invoke() != false && ShortfallOf(stillThere) != null && ShortfallOf(stillThere + fullForItsNetwork) == null)
                 run.Error += $" {fullForItsNetwork} validator(s) it needs have as many key ceremonies from this leader's network under way as they take: begin again once some of those have ended.";
-            if (startsGoodUntil - TimeUtil.GetTime() < StartsLeftToRunSeconds && stillWanted?.Invoke() != false)
+            if (StartsNearlyOver() && stillWanted?.Invoke() != false)
                 run.Error += " Validators take the starts its owner signed for half an hour, which is over or nearly so: prepare and sign it again.";
             if (stillWanted?.Invoke() != false && (feeThatWins.Count > 0 || gavePlaceAway.Count > 0 || asksAgain.Count > 0))
             {
