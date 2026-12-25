@@ -157,6 +157,14 @@ namespace VerifiedXCore.Tests
             renamed.PinnedToRef = "a withdrawal's";
             BtcAttestStore.SaveCoin(renamed, coin);
             Assert.Equal("a,b,c", Free());
+
+            // The same by the writer of coins of which only the holders changed.
+            VaultCoinRow Held(string holder) { var c = JsonConvert.DeserializeObject<VaultCoinRow>(JsonConvert.SerializeObject(coin))!; (c.Status, c.PinnedToRef) = (VaultCoinStatus.Pinned, holder); return c; }
+            var (before, after) = (Held(part.Ref), Held("a withdrawal's"));
+            BtcAttestStore.SaveCoin(before, renamed);
+            Assert.Equal("a,b", Free());
+            BtcAttestStore.SaveCoinHolders(new[] { (after, before) });
+            Assert.Equal("a,b,c", Free());
         }
 
         /// <summary>A coin of the vault that names another vault's part: an open one counts for its own vault alone, a paid one as the coin says.</summary>

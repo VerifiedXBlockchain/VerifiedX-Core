@@ -927,6 +927,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 coin.Outpoint = coin.Outpoint.ToLowerInvariant();
                 coin.FreeOf = coin.Status == VaultCoinStatus.Unspent ? coin.SmartContractUID : null;
                 coin.LastModifiedHeight = StateWriteContext.StampHeight;
+                GiveBackLocks.CoinWritten(coin, previous);
                 coins.Add(coin);
                 if (coin.Status == previous.Status || coin.ValueSats == 0) continue; // both held: the totals move only between free and pinned
                 var freed = coin.Status == VaultCoinStatus.Unspent ? coin.ValueSats : -coin.ValueSats;
