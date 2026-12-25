@@ -1113,8 +1113,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <summary>
         /// Settles a session just put under its id, called with the lock every place settles under held: its leader's earlier sessions for
         /// the UID give way to it, and its places are counted. When one of them refuses it, it is taken out again and its leader's
-        /// earlier sessions are put back. An earlier session that it replaces, one for the UID or an attempt at the same vault whose place it takes, is ended
-        /// last, judged again under its own step lock (<see cref="EvictDkg"/>): one that received its shares meanwhile finishes, and the new start is refused.
+        /// earlier sessions are put back. The earlier sessions that it replaces, those for the UID and an attempt at the same vault whose place it takes, are ended
+        /// last, all of them or none, judged again under their step locks: one that received its shares meanwhile finishes, and the new start is refused.
         /// </summary>
         private static DkgKeep SettleKept(DKGSession kept, Func<DKGSession, bool> settle, long nowSeconds, out int superseded)
         {
@@ -1136,14 +1136,28 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             if (place != null) TakePlace(place, kept, nowSeconds);
             // Its place counts for all the ceremony will hold here (FullCeremonyBytes), so its room is made now or not at all.
             bool HasMemory(DKGSession s) { lock (DkgMemoryGate) return DropForRoom(s, 0, nowSeconds); }
+            // Ends all of them or none: each is judged under its step lock, and ended with the locks of all of them held.
+            var ending = last == null ? ofTheUid : ofTheUid.Append(last).ToList();
+            DkgKeep EndEarlier(int at)
+            {
+                if (at == ending.Count) return DkgKeep.Kept;
+                var session = ending[at];
+                lock (session.StageGate)
+                {
+                    var isLast = ReferenceEquals(session, last);
+                    if (!session.IsAborted && (session.IsCompleted || (isLast ? HoldsItsShares(session) : !GivesWayTo(kept, session)))) return isLast ? DkgKeep.RoomFull : DkgKeep.EarlierOneFinishes;
+                    var others = EndEarlier(at + 1);
+                    if (others == DkgKeep.Kept) AbortDkg(session);
+                    return others;
+                }
+            }
             var outcome = DkgKeep.RoomFull;
             try
             {
                 return outcome = !KeepsItsPlaceAfterStart(kept) ? DkgKeep.LeaderSignedOneRuns
                     : !SettleLeaderPlaces(kept, nowSeconds) ? DkgKeep.LeaderPlacesFull
-                    : (place == null && !settle(kept)) || !HasMemory(kept) || !(last == null || EvictDkg(last) || last.IsAborted) ? DkgKeep.RoomFull
-                    : !ofTheUid.All(s => EndsFor(kept, s)) ? DkgKeep.EarlierOneFinishes
-                    : DkgKeep.Kept;
+                    : (place == null && !settle(kept)) || !HasMemory(kept) ? DkgKeep.RoomFull
+                    : EndEarlier(0);
             }
             finally
             {
@@ -1166,12 +1180,6 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// its leader did not sign it in full and did sign this start. Anybody may have opened that one, with shares of their own making.
         /// </summary>
         private static bool GivesWayTo(DKGSession start, DKGSession earlier) => (start.LeaderSigned && !earlier.LeaderSigned) || !HoldsItsShares(earlier);
-
-        /// <summary>Ends such a session, judged under its step lock (<see cref="EvictDkg"/>). False where it does not give way, or has its key by now.</summary>
-        private static bool EndsFor(DKGSession start, DKGSession earlier)
-        {
-            lock (earlier.StageGate) return earlier.IsAborted || (GivesWayTo(start, earlier) && AbortDkg(earlier));
-        }
 
         /// <summary>
         /// How long after a start took a place that is kept (<see cref="KeptDkgPlace"/>) it is that leader's for the next one, in seconds. An attempt that fails is over
@@ -2735,7 +2743,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             var oldDKG = DKGSessions.Where(kvp => kvp.Value.StartTimestamp < oneHourAgo).Select(kvp => kvp.Key).ToList();
             foreach (var key in oldDKG)
             {
-                if (DKGSessions.TryRemove(key, out var old)) old.EndRequests();
+                // Ended with it, or it could still finish, and keep a key under its UID beside a later ceremony's there. A finished one is only dropped.
+                if (DKGSessions.TryRemove(key, out var old) && !AbortDkg(old)) old.EndRequests();
             }
             
             // Cleanup signing sessions (a shorter life than a key ceremony's: see SIGNING_SESSION_SECONDS), and sooner
