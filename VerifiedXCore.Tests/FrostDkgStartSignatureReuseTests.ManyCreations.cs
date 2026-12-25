@@ -204,7 +204,7 @@ namespace VerifiedXCore.Tests
         private static List<PreSignedLeaderAuth> SignedBeforehand(V owner, string uid, FrostCoordinatorKey? coordinator)
         {
             var at = TimeUtil.GetTime();
-            return Enumerable.Range(0, coordinator == null ? FrostMPCService.MaxPreSignedDkgAttempts : FrostMPCService.MaxDelegatedDkgAttempts).Select(i =>
+            return Enumerable.Range(0, FrostMPCService.PreSignedAttemptsFor(coordinator != null, validators: 40)).Select(i =>
             {
                 var (id, itsUid) = (coordinator == null ? Guid.NewGuid().ToString() : FrostDkgLeaderAuth.NewSessionId(owner.Address), i == 0 ? uid : FrostDkgAttestation.NewContractUid(owner.Address));
                 return new PreSignedLeaderAuth
@@ -356,7 +356,7 @@ namespace VerifiedXCore.Tests
                 var uid = FrostDkgAttestation.NewContractUid(owner.Address);
                 var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, all, 51, participantShortfall: n => n >= needed ? null : $"Only {n} validator(s) are reachable;",
                     payPriorityFee: () => { Assert.True(tookIt, "paid while its network has as many there as it may"); paid++; return Task.FromResult(true); },
-                    preSignedAuths: attempts < FrostMPCService.MaxDkgAttempts ? SignedBeforehand(owner, uid, CoordinatorKeyFor(uid)).Take(attempts).ToList() : null);
+                    preSignedAuths: attempts < FrostMPCService.MaxDkgAttempts(0) ? SignedBeforehand(owner, uid, CoordinatorKeyFor(uid)).Take(attempts).ToList() : null);
                 Assert.True((run.Result != null) == completes, $"{run.Error} after {run.Attempts}");
                 Assert.Equal((completes ? 1 : 0, completes ? 1 : 0), (paid, startsAfterTheFee));
                 if (!completes) Assert.Contains($"{each} validator(s) it needs have as many key ceremonies from this leader's network", run.Error);
