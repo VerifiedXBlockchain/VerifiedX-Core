@@ -634,6 +634,57 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The key store trims a contract id and does not tell large letters from small ones, and the rules for who leads a ceremony under an id do. A start
+        /// under another spelling of an owner's id is refused, so its key is never filed under that id, whoever leads it; so is one under no id.
+        /// The owner's own start under it, and a re-key's under the id of its new key, are taken as before.
+        /// </summary>
+        [Theory]
+        [InlineData("a space behind")]
+        [InlineData("a space before")]
+        [InlineData("a line break behind")]
+        [InlineData("a space that does not break")]
+        [InlineData("one large letter")]
+        [InlineData("large letters")]
+        [InlineData("another alphabet")]
+        [InlineData("empty")]
+        [InlineData("none")]
+        [InlineData("a space alone")]
+        public async Task AStartUnderAnotherSpellingOfAnOwnersId_IsRefused(string spelling)
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var (owner, other) = (Signers[3], Signers[2]);
+            using var room = new FewPlaces(owner.Address) { Paid = 0M };
+            string uid;
+            do uid = FrostDkgAttestation.NewContractUid(owner.Address); while (!uid.Any(char.IsLetter));
+            var letter = uid.First(char.IsLetter);
+            var at = uid.IndexOf(letter);
+            var spelled = spelling switch
+            {
+                "a space behind" => uid + " ",
+                "a space before" => " " + uid,
+                "a line break behind" => uid + "\n",
+                "a space that does not break" => uid + "\u00a0",
+                "one large letter" => uid[..at] + char.ToUpperInvariant(letter) + uid[(at + 1)..],
+                "large letters" => uid.ToUpperInvariant(),
+                "another alphabet" => uid + "\u0660",
+                "empty" => "",
+                "a space alone" => " ",
+                _ => null,
+            };
+            foreach (var leader in new[] { other, owner })
+            {
+                var (status, body) = await TryStart(server, StartedFrom, NetworkStart(spelled!, leader));
+                Assert.True(status == HttpStatusCode.BadRequest, $"{(int)status} {body}");
+                Assert.Contains("Invalid SmartContractUID", body);
+            }
+            Assert.Empty(FrostSessionStorage.DKGSessions);
+            await Taken(server, NetworkStart(uid, owner));
+            Assert.True(FrostSessionStorage.IsDkgContractUid(FrostDkgAttestation.NewContractUid()));
+        }
+
+        /// <summary>
         /// Rows this validator cannot use, a start and a kept place without an id, starts without a leader: a restart comes to its end, what else is
         /// written down is known, and an owner's start is taken after it. Nor does what cannot be read at all keep the server from starting.
         /// </summary>
