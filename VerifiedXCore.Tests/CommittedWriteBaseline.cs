@@ -12,6 +12,7 @@ namespace VerifiedXCore.Tests
             ["Bitcoin/Attestation/BtcReportOutage.cs"] = 7,
             ["Bitcoin/Attestation/BtcWithdrawals.Exits.cs"] = 5,
             ["Bitcoin/Attestation/BtcWithdrawals.Rewind.cs"] = 1,
+            ["Bitcoin/Attestation/FixedWithdrawal.cs"] = 2,
             ["Bitcoin/Attestation/VaultClaims.cs"] = 4,
             ["Bitcoin/Attestation/VaultFigures.cs"] = 9,
             ["Bitcoin/Attestation/VaultLedgerStore.cs"] = 6,
