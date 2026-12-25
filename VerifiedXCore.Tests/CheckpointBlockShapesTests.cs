@@ -4,6 +4,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using LiteDB;
 using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Bitcoin.FROST;
 using VerifiedXCore.Data;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
@@ -30,7 +31,8 @@ namespace VerifiedXCore.Tests
         private static VaultLedgerEntry Ledger(long height, int i, string tag) =>
             new() { Id = VaultLedgerStore.EntryId(Vaults[i % 25], Address($"{tag} {i}")), ContractUid = Vaults[i % 25], Address = Address($"{tag} {i}"), Balance = 0.0001M * (height % 7 + 1), LastModifiedHeight = height };
 
-        private async Task<Applied> AnEpoch(int blocks, Action<long, int> write)
+        /// <param name="lastWritten">The large keys the last block written may leave the checkpoint (passed there, its own).</param>
+        private async Task<Applied> AnEpoch(int blocks, Action<long, int> write, int lastWritten = 0)
         {
             await Apply(Gate + 1);
             var (taken, built) = (CheckpointAccumulator.LaterTakenInForTests, CheckpointAccumulator.BuiltWholeForTests);
@@ -45,7 +47,7 @@ namespace VerifiedXCore.Tests
             var last = await Apply(Gate + Epoch + 1);
             Out.WriteLine($"SHAPE {last.Listed:N0} rows and {CheckpointAccumulator.LaterTakenInForTests - taken:N0} large keys left to the checkpoint: {last.StartMs / 1000:N2} s, CPU {last.CpuMs / 1000:N2} s; dearest start CPU {dearest / 1000:N2} s; budget {CheckpointAccumulator.FoldBudget:N0}");
             Assert.Equal(0, last.Listed);
-            Assert.Equal(0, CheckpointAccumulator.LaterTakenInForTests - taken);
+            Assert.InRange(CheckpointAccumulator.LaterTakenInForTests - taken, 0, lastWritten);
             Assert.Equal(built, CheckpointAccumulator.BuiltWholeForTests);
             CommitmentIsTheOneBuiltWhole(Gate + Epoch);
             return last;
@@ -114,6 +116,64 @@ namespace VerifiedXCore.Tests
                 VaultLedgerStore.Entries().InsertBulk(Enumerable.Range(0, ledger).Select(k => Ledger(h, k, $"x{h}")));
                 Assert.Equal(payers, trei.InsertBulkSafe(Enumerable.Range(0, payers).Select(k => new AccountStateTrei { Id = 3_000_000 + i * payers + k, Key = Address($"payer {h} {k}"), Balance = 1M, StateRoot = "root" }).ToList()));
             }));
+        }
+
+        /// <summary>
+        /// The code the node writes for a vault of <paramref name="validators"/> validators, with a proof as their key ceremony writes
+        /// it (about 735 characters a validator).
+        /// </summary>
+        private static string VaultBody(int validators)
+        {
+            var signers = Enumerable.Range(0, validators).Select(_ =>
+            {
+                var key = new VerifiedXCore.EllipticCurve.PrivateKey("secp256k1");
+                var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
+                return (Key: key, Pub: pub, Address: AccountData.GetHumanAddress(pub));
+            }).ToList();
+            var (uid, owner) = ($"{Guid.NewGuid():N}:1795000000", signers[0].Address);
+            var groupKey = Convert.ToHexString(new NBitcoin.Key().PubKey.ToBytes()[1..]).ToLowerInvariant();
+            var address = FrostDkgAttestation.DeriveTaprootAddress(groupKey, NBitcoin.Network.Main)!;
+            var participants = FrostDkgAttestation.Canonical(signers.Select(v => v.Address).ToList());
+            var threshold = Math.Max(2, validators * 2 / 3);
+            var package = FrostDkgAttestation.KeyPackageHash("pkp|" + uid);
+            var message = FrostDkgAttestation.Message(uid, groupKey, address, owner, threshold, participants, keyPackageHash: package);
+            var proof = FrostDkgAttestation.BuildProof(uid, groupKey, address, owner, threshold, participants,
+                signers.Select(v => new FrostDkgAttestation.Attestation { ValidatorAddress = v.Address, Signature = SignatureService.CreateSignature(message, v.Key, v.Pub) }), package,
+                signers.ToDictionary(v => v.Address, _ => new FrostDkgAttestation.Round1Proof
+                {
+                    ConstantTerm = "02" + Convert.ToHexString(new NBitcoin.Key().ToBytes()).ToLowerInvariant(),
+                    PossessionSignature = Convert.ToHexString(new NBitcoin.Key().ToBytes().Concat(new NBitcoin.Key().ToBytes()).ToArray()).ToLowerInvariant(),
+                }));
+            return VbtcTestContracts.VaultContractData(uid, owner, address, groupKey, isS3C: true, snapshot: participants, dkgProof: proof);
+        }
+
+        /// <summary>
+        /// 9,500 vaults, the contract row of each written again in every block by 380 transfers over 25 vaults each, beside the
+        /// transfers' 19,000 ledger rows and 380 payers' accounts: vaults of 20 validators, folded where they are met, which the
+        /// budget holds beside the ledger rows (at 1/48, over the last 48 blocks); vaults of 512, passed after their first fold
+        /// (at 1/192, over the last 12 blocks).
+        /// </summary>
+        [Theory]
+        [InlineData(20, 48, 48)]
+        [InlineData(512, 192, 12)]
+        public async Task VaultsOfManyValidators_WrittenAgainInEveryBlock_BesideTheirTransfersRows(int validators, int small, int blocks)
+        {
+            var scale = Scale(small);
+            CheckpointAccumulator.FoldBudget /= scale;
+            var (vaults, ledger, payers) = (9_500 / scale, 19_000 / scale, Math.Max(1, 380 / scale));
+            var body = VaultBody(validators);
+            var scs = SmartContractStateTrei.GetSCST();
+            At(Seed, () => { for (var v = 0; v < vaults; v++) scs.InsertSafe(new SmartContractStateTrei { SmartContractUID = Uid($"v{v}"), OwnerAddress = Address("owner"), MinterAddress = Address("owner"), ContractData = body }); });
+            var work = CheckpointAccumulator.WorkOf(DbContext.DB_SmartContractStateTrei.GetCollection(DbContext.RSRV_SCSTATE_TREI).FindAll().First());
+            Out.WriteLine($"{vaults:N0} vaults of {validators} validators, a body of {body.Length:N0} characters: {work} units a row");
+            Assert.True(validators < 100 ? work <= CheckpointAccumulator.FoldWhereMetWork : work > CheckpointAccumulator.FoldWhereMetWork && work <= CheckpointAccumulator.LargeRowWork);
+            var trei = StateData.GetAccountStateTrei();
+            await AnEpoch(blocks, (h, i) => At(h, () =>
+            {
+                foreach (var c in scs.FindAll().ToList()) { c.OwnerAddress = Address($"owner {h % 3}"); Assert.True(scs.UpdateSafe(c)); }
+                VaultLedgerStore.Entries().InsertBulk(Enumerable.Range(0, ledger).Select(k => Ledger(h, k, $"x{h}")));
+                Assert.Equal(payers, trei.InsertBulkSafe(Enumerable.Range(0, payers).Select(k => new AccountStateTrei { Id = 3_000_000 + i * payers + k, Key = Address($"payer {h} {k}"), Balance = 1M, StateRoot = "root" }).ToList()));
+            }), lastWritten: validators < 100 ? 0 : vaults);   // vaults passed in the last block written are its own keys
         }
 
         private static void SeedTokenAt(string uid, string owner, int topics, long h) =>
