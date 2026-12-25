@@ -18,10 +18,9 @@ namespace VerifiedXCore.Tests
         public static LiteDatabase InPlaceOf(LiteDatabase open, string file, Action<string, string?> called)
         {
             using (VerifiedXCore.Data.DbBackgroundWork.BeginClose()) VerifiedXCore.Data.StoreCheckpoint.Release(open);
-            var engine = Create<ILiteEngine, WatchedStore>();
-            ((WatchedStore)(object)engine)._inner = new LiteEngine(GetPathUtility.GetDatabasePath() + file);
-            ((WatchedStore)(object)engine)._called = called;
-            return new LiteDatabase(engine);
+            var db = VerifiedXCore.Data.StoreCheckpoint.Open(GetPathUtility.GetDatabasePath() + file);     // as the node opens it: it can look into the store
+            Over(db, called);
+            return db;
         }
 
         /// <summary>As <see cref="InPlaceOf"/>, for a store that stays open: its log writer can still be held, and what the node knows of the store stays true.</summary>

@@ -511,7 +511,8 @@ namespace VerifiedXCore.Tests
         public async Task AnEncryptionWhoseAccountsAreNotKnownToBeOnDisk_CountsAsDone_AndItsPasswordOpensTheKeys(bool reachesTheDiskLater)
         {
             var accounts = Enumerable.Range(0, 5).Select(_ => AccountData.CreateNewAccount()!).Select(x => (x.Address, Key: x.GetKey)).ToList();
-            StoreCheckpoint.DurableWait = TimeSpan.FromMilliseconds(300);
+            // The records before them have the usual time: where those are late, no account is sealed.
+            WatchedStore.Over(DbContext.DB_Wallet, (call, _) => { if (call.StartsWith("Update")) StoreCheckpoint.DurableWait = TimeSpan.FromMilliseconds(300); });
             var release = NodeShutdownTests.HoldTheLogWriter(DbContext.DB_Wallet);
             var answer = JObject.Parse(await new V1Controller().GetEncryptWallet("pw"));
             Assert.Equal("Fail", (string)answer["Result"]!);
