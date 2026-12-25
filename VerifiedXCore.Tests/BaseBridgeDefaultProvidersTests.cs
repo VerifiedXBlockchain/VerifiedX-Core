@@ -33,6 +33,7 @@ namespace VerifiedXCore.Tests
         private readonly string _priorContract = BaseBridgeService.ContractAddress;
         private readonly int _priorChainId = BaseBridgeService.BaseChainId;
         private readonly bool[] _priorLeftOut = BaseBridgeService.ProvidersLeftOut;
+        private readonly long _priorVbtcPrivacyGate = Globals.VbtcPrivacyDisableHeight;                  // a property: not among the fields
         private readonly string _tempRoot;
 
         public BaseBridgeDefaultProvidersTests()
@@ -50,6 +51,7 @@ namespace VerifiedXCore.Tests
         {
             foreach (var (field, value) in _priorFields)
                 field.SetValue(null, value);
+            Globals.VbtcPrivacyDisableHeight = _priorVbtcPrivacyGate;
             Globals.ClientSettings = _priorClientSettings;
             Globals.STUNServers = new ConcurrentBag<StunServer>(_priorStun);
             BaseBridgeService.BaseRpcUrl = _priorRpc;
@@ -106,6 +108,37 @@ namespace VerifiedXCore.Tests
             Assert.Equal(before, File.ReadAllText(ConfigFile));
             Assert.Equal(BaseRpc.MainnetDefaultProviders, providers);
             Assert.Equal(3, BaseRpc.DistinctProviders().Count);
+        }
+
+        /// <summary>
+        /// A config.txt from before 6.0 names no contract. The node takes its network's, the one a new config.txt names, and so signs
+        /// for its place on the Base list without its operator adding a line. An address the operator wrote is kept.
+        /// </summary>
+        [Theory]
+        [InlineData(false, false, "0x09096c6eBf35F0aDAEeC02D06a0dE77E790F132D")]
+        [InlineData(true, false, "0xF683163F8B1f7EC5bE070D9ad949C252Fb9ADfBc")]
+        [InlineData(true, true, "0xcb19DFF4Fa8B0B02D5551B2DB801f8814b976D0D")]
+        public void AConfigFileThatNamesNoContract_TakesTheNetworksOwn(bool testNet, bool custom, string contract)
+        {
+            (Globals.IsTestNet, Globals.IsCustomTestNet) = (testNet, custom);
+            string Started(params string[] more)
+            {
+                BaseBridgeService.ContractAddress = "";                                                       // a node that starts
+                if (more.Length > 0) File.WriteAllText(ConfigFile, string.Join(Environment.NewLine, new[] { "Port=3338", "TestNet=" + testNet.ToString().ToLowerInvariant() }.Concat(more)));
+                var before = File.Exists(ConfigFile) ? File.ReadAllText(ConfigFile) : null;
+                StartNode();
+                if (before != null) Assert.Equal(before, File.ReadAllText(ConfigFile));
+                Assert.True(BaseBridgeService.IsBridgeConfigured);
+                Assert.Equal(BaseBridgeService.ContractAddress, Globals.VBTCbContractAddress);
+                return BaseBridgeService.ContractAddress;
+            }
+            Assert.Equal(contract, Started());                                                                // a new file
+            Assert.Contains("BaseBridgeContract=" + contract, File.ReadAllLines(ConfigFile));
+            Assert.Equal(contract, Started("APIPort=7292"));
+            Assert.Equal(contract, Started("BaseBridgeContract="));
+            var own = "0x" + new string('a', 40);
+            Assert.Equal(own, Started("BaseBridgeContract=" + own));
+            Assert.Equal(own, Started("BaseBridgeV2Contract=" + own));
         }
 
         [Fact]
