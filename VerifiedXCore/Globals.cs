@@ -1889,9 +1889,9 @@ namespace VerifiedXCore
         /// blocks carried (ValidatorSeats.HeardFrom): blocks without its heartbeats take it off the key only once more than half
         /// of the reference said, at a change point, that they did not hear from it either, or more than a third while blocks show
         /// no more than half of it alive (ValidatorSeats.SilentForTheirKeys). It holds for the holders a key is counted by
-        /// (BtcVaultKeys.CheckHealth, and with it whether the vault can sign) and for the rooms rule (BtcVaultKeys.SeatRooms), and a node
-        /// asks such a holder to take part in a public key ceremony, and takes part with it (UnlistedSeats). It
-        /// starts with the first set of seats taken from this height, and suspends nobody. A seat that goes away is off its keys
+        /// (BtcVaultKeys.CheckHealth, and with it whether the vault can sign) and for the rooms rule (BtcVaultKeys.SeatRooms). It
+        /// starts with the first set of seats taken from this height, and suspends nobody. With that set a node also asks such a seat to take part
+        /// in a public key ceremony, and takes part with it, though no recent block carries its heartbeat (UnlistedSeats). A seat that goes away is off its keys
         /// at the first change point 1,000 blocks after its last sign of life, so up to a term later than before the height. A
         /// holder that is no seat, and an S3C key's, counts as before. No earlier than SeatRollCallHeight, CeremonyLivenessHeight and
         /// SweepAndStepAgreeHeight. Unset (long.MaxValue) on every network.
