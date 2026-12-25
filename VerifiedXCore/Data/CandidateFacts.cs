@@ -54,8 +54,10 @@ namespace VerifiedXCore.Data
         public int WithdrawalCount { get; }
         /// <summary>The bytes a block counts for it (MempoolSizeUtility.CandidateBytes), as the pool holds it (with its row id).</summary>
         public long Bytes { get; private set; }
-        /// <summary>The name or shop address a registration claims (TransactionData.NameClaimOf), null for any other.</summary>
-        public string? NameClaim { get; }
+        /// <summary>What a registration claims, as the producer keys it (TransactionData.ClaimOf), empty for any other.</summary>
+        public string NameClaim { get; }
+        /// <summary>The reserve call the pool's passes tell apart (MempoolSizeUtility.ReserveCallOf), empty for any other.</summary>
+        public string ReserveCall { get; }
         /// <summary>The offence a piece of evidence records (SlashingEvidence.PendingOf), null for any other.</summary>
         public SlashingEvidence.Pending? Evidence { get; }
         /// <summary>A stalled report as it reads (BtcReport.TryParse), null for any other.</summary>
@@ -99,7 +101,8 @@ namespace VerifiedXCore.Data
             _textDigest = DigestOf(tx.Data);
             WithdrawalCount = Safe(() => BlockWithdrawalCap.CountOf(tx), 0);
             Bytes = MempoolSizeUtility.CandidateBytes(tx);
-            NameClaim = Safe(() => TransactionData.NameClaimOf(tx), null);
+            NameClaim = Safe(() => TransactionData.ClaimOf(tx), "");
+            ReserveCall = Safe(() => MempoolSizeUtility.ReserveCallOf(tx), "");
             Evidence = tx.TransactionType == TransactionType.VALIDATOR_EVIDENCE ? Safe(() => SlashingEvidence.PendingOf(tx), null) : null;
             StalledReport = tx.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT
                 && VerifiedXCore.Bitcoin.Attestation.BtcReport.TryParse(tx.Data, out var report, out _) ? report : null;
@@ -244,7 +247,7 @@ namespace VerifiedXCore.Data
         }
 
         /// <summary>Whether <paramref name="tx"/> carries the text these facts were read from (its SHA-256).</summary>
-        private bool ReadFrom(Transaction tx) => _textDigest.AsSpan().SequenceEqual(DigestOf(tx.Data));
+        private bool ReadFrom(Transaction tx) => DataChars == (tx.Data?.Length ?? 0) && _textDigest.AsSpan().SequenceEqual(DigestOf(tx.Data));
 
         private static byte[] DigestOf(string? text) => System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text ?? ""));
 
@@ -327,6 +330,9 @@ namespace VerifiedXCore.Data
         /// <summary>Keeps facts read ahead (<see cref="ReadAhead"/>) for the row just taken; reads them now when there are none.</summary>
         public static void Keep(Transaction tx, CandidateFacts? read)
         {
+            // A row just taken into the pool: facts kept for its hash from another text give way to its own.
+            if (!string.IsNullOrEmpty(tx?.Hash) && ByHash.TryGetValue(tx.Hash, out var held) && !held.ReadFrom(tx))
+                ByHash.TryRemove(new KeyValuePair<string, CandidateFacts>(tx.Hash, held));
             if (read == null || string.IsNullOrEmpty(tx?.Hash)) { Note(tx!); return; }
             read.Bytes = MempoolSizeUtility.CandidateBytes(tx); // with the id the insert gave it
             ByHash.TryAdd(tx.Hash, read);

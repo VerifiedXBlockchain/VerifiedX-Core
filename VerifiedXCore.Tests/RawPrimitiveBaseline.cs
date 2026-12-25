@@ -139,7 +139,7 @@ namespace VerifiedXCore.Tests
             ["Data/StateData.cs|contract-state"] = 33,
             ["Data/StateData.cs|json-parse"] = 3,
             ["Data/TransactionData.cs|contract-state"] = 2,
-            ["Data/TransactionData.cs|json-parse"] = 16,
+            ["Data/TransactionData.cs|json-parse"] = 14,
             ["EllipticCurve/Base.cs|base64"] = 1,
             ["Extensions/GenericExtensions.cs|base64"] = 4,
             ["Models/Account.cs|base64"] = 2,

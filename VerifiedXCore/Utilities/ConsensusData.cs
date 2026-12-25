@@ -140,6 +140,62 @@ namespace VerifiedXCore.Utilities
         }
 
         /// <summary>
+        /// The text one field of Data holds, read as tokens: nothing is built of the rest. The same text as
+        /// <c>(string?)ParseObjectNoDates(data)[name]</c>, or with <paramref name="inner"/> that field of the object
+        /// <paramref name="name"/> holds; null too where that throws: Data that does not read as an object, or a field that holds an
+        /// object or a list. For what a node decides for itself over many transactions. Numbers are converted all the same, so Data
+        /// full of them takes nearly as long as built whole: a pass that comes back to the same transactions keeps the answers
+        /// (<see cref="WaitingDataReads"/>).
+        /// </summary>
+        public static string? TextOf(string? data, string name, string? inner = null)
+        {
+            if (string.IsNullOrEmpty(data)) return null;
+            try
+            {
+                using var reader = new JsonTextReader(new StringReader(data)) { DateParseHandling = DateParseHandling.None };
+                if (!NextValue(reader) || reader.TokenType != JsonToken.StartObject) return null;
+                string? text = null;
+                var (inside, ended) = (false, false); // inside: in the object the field name holds
+                while (Next(reader))
+                {
+                    if (reader.TokenType == JsonToken.EndObject)
+                    {
+                        if (reader.Depth == 0) ended = true;
+                        else if (reader.Depth == 1) inside = false;
+                    }
+                    else if (reader.TokenType == JsonToken.PropertyName && reader.Depth == (inside ? 2 : 1) && (string?)reader.Value == (inside ? inner : name))
+                    {
+                        text = null; // of a name given again the last counts
+                        if (!NextValue(reader)) return null;
+                        if (reader.TokenType is JsonToken.StartObject or JsonToken.StartArray or JsonToken.StartConstructor)
+                            inside |= inner != null && reader.TokenType == JsonToken.StartObject;
+                        else if (inside || inner == null)
+                            text = (string?)JToken.ReadFrom(reader);
+                    }
+                }
+                return ended ? text : null;
+            }
+            catch (Exception) { return null; }
+        }
+
+        /// <summary>Moves to the next token; false at the end of the text. A constructor without a name is refused, as when it is built.</summary>
+        private static bool Next(JsonTextReader reader)
+        {
+            if (!reader.Read()) return false;
+            if (reader.TokenType == JsonToken.StartConstructor && string.IsNullOrEmpty(reader.Value as string))
+                throw new JsonReaderException("A constructor has no name.");
+            return true;
+        }
+
+        /// <summary>Moves to the next token that is no comment; false at the end of the text.</summary>
+        private static bool NextValue(JsonTextReader reader)
+        {
+            while (Next(reader))
+                if (reader.TokenType != JsonToken.Comment) return true;
+            return false;
+        }
+
+        /// <summary>
         /// Data as an array, read exactly as <c>JsonConvert.DeserializeObject&lt;JArray&gt;</c> reads it, except that from
         /// <see cref="Globals.DataDatesAsTextHeight"/> a string stays the string it is (see <see cref="ParseObjectNoDates"/>).
         /// </summary>

@@ -447,7 +447,7 @@ namespace VerifiedXCore.Data
                 }
                 if (TransactionPool.InsertSafe(transaction) == null)
                     return false;
-                CandidateFacts.Keep(transaction, facts);
+                CandidateFacts.Keep(transaction, facts); // with what the pool's passes ask of it (MempoolSizeUtility.ReadAhead)
                 VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(transaction);
                 VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.DropCopiesReplacedBy(transaction);
                 MempoolEvictionUtility.GiveWayToRecover(transaction, TransactionPool);
@@ -806,41 +806,35 @@ namespace VerifiedXCore.Data
             : function == "BTCAdnrTransfer()" ? (string?)call["BTCToAddress"] : null;
 
         /// <summary>
-        /// What a registration claims, first come: a name (ADNR) or a shop address (DSTR), keyed by kind; null for any other
-        /// transaction, and for one whose Data does not read.
-        /// </summary>
-        internal static string? NameClaimOf(Transaction t)
-        {
-                if (string.IsNullOrEmpty(t.Data)) return null;
-                try
-                {
-                    // A name (ADNR) and a shop URL (DSTR) are claimed first come, so each is keyed by what it claims.
-                    if (t.TransactionType == TransactionType.ADNR)
-                        return ((string?)JObject.Parse(t.Data)["Name"]) is { Length: > 0 } name ? "adnr|" + name.ToLowerInvariant() : null;
-                    if (t.TransactionType == TransactionType.DSTR)
-                        return ((string?)JObject.Parse(t.Data)["DecShop"]?["DecShopURL"]) is { Length: > 0 } url ? "dstr|" + url.ToLowerInvariant() : null;
-                    return null;
-                }
-                catch (Exception ex) when (ex is Newtonsoft.Json.JsonException || ex is InvalidCastException || ex is ArgumentException || ex is InvalidOperationException) { return null; }
-        }
-
-        /// <summary>
         /// Of the pool's ADNR transactions naming one name, or DSTR transactions naming one shop URL (any case), the one this
         /// node saw first; later ones for it stay in the pool and wait for a later block. Everything else passes as it is.
         /// Producer-local: no block's validity changes.
         /// </summary>
         internal static List<Transaction> EarliestRegistrationPerName(List<Transaction> pool)
         {
-            // A row of the pool's claim is in its facts (read once from its text).
-            static string? NameOf(Transaction t) => t.TransactionType is TransactionType.ADNR or TransactionType.DSTR
-                ? (CandidateFacts.Known(t) is { } facts ? facts.NameClaim : NameClaimOf(t)) : null;
+            // A row of the pool's claim is in its facts, read once as ClaimOf reads it; another's is read by ClaimOf.
+            var claims = pool.Select(t => (Tx: t, Name: CandidateFacts.Known(t) is { } facts ? facts.NameClaim : ClaimOf(t))).ToList();
             var earliest = new Dictionary<string, Transaction>(StringComparer.Ordinal);
-            foreach (var t in pool)
-                if (NameOf(t) is { Length: > 0 } name
+            foreach (var (t, name) in claims)
+                if (name.Length > 0
                     && (!earliest.TryGetValue(name, out var kept) || (t.Id ?? LiteDB.ObjectId.Empty).CompareTo(kept.Id ?? LiteDB.ObjectId.Empty) < 0))
                     earliest[name] = t;
-            return pool.Where(t => NameOf(t) is not { Length: > 0 } name || ReferenceEquals(earliest[name], t)).ToList();
+            return claims.Where(c => c.Name.Length == 0 || ReferenceEquals(earliest[c.Name], c.Tx)).Select(c => c.Tx).ToList();
         }
+
+        /// <summary>
+        /// What <see cref="EarliestRegistrationPerName"/> keys a transaction by, empty when it claims nothing: a name (ADNR) and a
+        /// shop URL (DSTR) are claimed first come, so each is keyed by what it claims.
+        /// </summary>
+        internal static string ClaimOf(Transaction t) => string.IsNullOrEmpty(t.Data) ? ""
+            : t.TransactionType == TransactionType.ADNR ? ClaimedNames.Of(t.Data) : t.TransactionType == TransactionType.DSTR ? ClaimedShops.Of(t.Data) : "";
+
+        internal static readonly WaitingDataReads ClaimedNames = new(static data => Claim("adnr|", ConsensusData.TextOf(data, "Name")));
+        internal static readonly WaitingDataReads ClaimedShops = new(static data => Claim("dstr|", ConsensusData.TextOf(data, "DecShop", "DecShopURL")));
+
+        /// <summary>A claim in any case, short whatever was claimed: a text no rule takes as a name is told by its digest, whose capitals no other claim has.</summary>
+        private static string Claim(string kind, string? claimed) => string.IsNullOrEmpty(claimed) ? ""
+            : kind + (claimed.Length <= 256 ? claimed.ToLowerInvariant() : WaitingDataReads.Digest(claimed.ToLowerInvariant()));
 
         /// <summary>
         /// Name (ADNR) and shop (DSTR) registrations in the order this node first saw them, each in a slot one of them held:
