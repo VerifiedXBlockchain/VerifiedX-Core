@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Bitcoin.ElectrumX.Results;
 using VerifiedXCore.Utilities;
 
 namespace VerifiedXCore.Bitcoin.ElectrumX
@@ -10,7 +12,8 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
     ///     of rotating by use count onto whichever server is worst;
     ///   - a failure puts the server in a cooldown that doubles with each consecutive failure (15 s up to 10 min),
     ///     and the first success clears it;
-    ///   - a server more than <see cref="MaxTipLagBlocks"/> behind the others is used only when nothing else is;
+    ///   - a server more than <see cref="MaxTipLagBlocks"/> behind the others is used only when no two others can be, and after
+    ///     the one that can;
     ///   - when every server is cooling down there is no candidate: callers get "no answer" at once instead of
     ///     waiting out a timeout per server. The health probe brings servers back.
     /// </summary>
@@ -37,9 +40,11 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             {
                 var ready = servers.Where(s => s.CooldownUntilUtc <= nowUtc).ToList();
                 var inStep = ready.Where(s => !s.IsLagging).ToList();
+                // One alone is followed by those behind: some questions take two servers' answers.
                 // OrderBy is stable: servers never measured keep their configured order.
-                return (inStep.Any() ? inStep : ready)
-                    .OrderBy(s => s.FailCount)
+                return (inStep.Count > 1 ? inStep : ready)
+                    .OrderBy(s => s.IsLagging)
+                    .ThenBy(s => s.FailCount)
                     .ThenBy(s => s.LastLatencyMs ?? long.MaxValue)
                     .ToList();
             }
@@ -231,14 +236,19 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                 return;
             }
 
-            await Task.WhenAll(servers.Select(async s =>
+            var tips = await Task.WhenAll(servers.Select(async s =>
             {
-                var (ok, tip) = await AttemptAsync(s, c => c.GetTipHeight());
-                lock (_lock)
-                    s.TipHeight = ok ? tip : null;
+                var (ok, tip) = await AttemptAsync(s, c => c.GetTip());
+                return (Server: s, Tip: ok ? tip : null);
             }));
+            var highestIsShown = await HighestIsShownAsync(tips);
 
-            ApplyTipLag(servers);
+            lock (_lock)
+            {
+                foreach (var (s, tip) in tips)
+                    s.TipHeight = tip?.Height;
+                ApplyTipLag(servers, highestIsShown);
+            }
 
             if (servers.Any(s => s.FailCount == 0 && s.LastSuccessUtc != null))
             {
@@ -252,19 +262,54 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         }
 
         /// <summary>
-        /// Marks servers more than <see cref="MaxTipLagBlocks"/> behind the reference tip. The reference is the
-        /// second-highest tip reported, so one server claiming a false height cannot sideline all the others.
+        /// Whether the server that says the highest tip, when that is far above every other's, shows the first blocks after the next one's
+        /// last. Of two servers so far apart one is wrong, and no third says which. But a block's header names the block before
+        /// it and carries its proof of work: headers that follow on a server's own last block cannot be made up, so it is behind.
         /// </summary>
-        internal static void ApplyTipLag(IReadOnlyCollection<ClientSettings> servers)
+        private static async Task<bool> HighestIsShownAsync(IEnumerable<(ClientSettings Server, BlockchainHeadersSubscribeResult? Tip)> tips)
+        {
+            var top = tips.Where(t => t.Tip != null).OrderByDescending(t => t.Tip!.Height).Take(2).ToList();
+            if (top.Count < 2 || (long)top[0].Tip!.Height - top[1].Tip!.Height <= MaxTipLagBlocks)
+                return false;
+            var next = top[1].Tip!;
+            FailuresTellNothing.Value = true; // (in here:) it has just answered, and is not put aside for what it does not show
+            var (ok, shown) = await AttemptAsync(top[0].Server, c => c.GetBlockHeadersHex(next.Height + 1, MaxTipLagBlocks + 1));
+            return ok && FollowOn(next.BlockHeader, shown?.Hex);
+        }
+
+        /// <summary>Whether <paramref name="headers"/> (hex, one after the other) are <see cref="MaxTipLagBlocks"/> + 1 blocks mined on the one with the header <paramref name="last"/>.</summary>
+        internal static bool FollowOn(string? last, string? headers)
+        {
+            const int size = 2 * BtcHeader.Size;
+            if (headers?.Length != (MaxTipLagBlocks + 1) * size || !BtcHeader.TryParse(last, out var before))
+                return false;
+            for (var at = 0; at < headers.Length; at += size)
+            {
+                // (Bitcoin makes a block at most four times easier than the one before it.)
+                if (!BtcHeader.TryParse(headers.Substring(at, size), out var next) || next!.PrevHash != before!.Hash
+                    || !next.MeetsOwnTarget() || next.Work() < before.Work() / 4)
+                    return false;
+                before = next;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Marks servers more than <see cref="MaxTipLagBlocks"/> behind the reference tip. The reference is the
+        /// second-highest tip reported, so one server claiming a false height cannot sideline all the others; or the
+        /// highest, when the server that says it shows the blocks for it. One that did not answer keeps its mark.
+        /// </summary>
+        /// <param name="highestIsShown">See <see cref="HighestIsShownAsync"/>.</param>
+        internal static void ApplyTipLag(IReadOnlyCollection<ClientSettings> servers, bool highestIsShown = false)
         {
             lock (_lock)
             {
-                var tips = servers.Where(s => s.TipHeight.HasValue).Select(s => s.TipHeight!.Value).OrderByDescending(h => h).ToList();
-                var reference = tips.Count >= 2 ? tips[1] : tips.FirstOrDefault();
+                var tips = servers.Where(s => s.TipHeight.HasValue).Select(s => (long)s.TipHeight!.Value).OrderByDescending(h => h).ToList();
+                var reference = tips.Count >= 2 && !highestIsShown ? tips[1] : tips.FirstOrDefault();
 
-                foreach (var s in servers)
+                foreach (var s in servers.Where(s => s.TipHeight.HasValue))
                 {
-                    var lagging = s.TipHeight.HasValue && reference - s.TipHeight.Value > MaxTipLagBlocks;
+                    var lagging = reference - s.TipHeight!.Value > MaxTipLagBlocks;
                     if (lagging && !s.IsLagging)
                         ErrorLogUtility.LogError($"Electrum server {s.Label} is behind: height {s.TipHeight} vs {reference}; used only as a last resort",
                             "ElectrumServerPool.ApplyTipLag()");

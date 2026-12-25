@@ -5,8 +5,8 @@ using VerifiedXCore.Bitcoin.Services;
 
 namespace VerifiedXCore.Bitcoin.ElectrumX
 {
-    /// <summary>A deposit address's confirmed BTC balance, or the fact that no server answered.</summary>
-    public readonly record struct DepositBalanceAnswer(bool Answered, decimal ConfirmedBtc, string? Server, bool NoOtherServer)
+    /// <summary>A deposit address's confirmed BTC balance, with when its server was asked for it, or the fact that no server answered.</summary>
+    public readonly record struct DepositBalanceAnswer(bool Answered, decimal ConfirmedBtc, string? Server, bool NoOtherServer, DateTime AtUtc = default)
     {
         public static DepositBalanceAnswer NoAnswer(bool noOtherServer = false) => new(false, 0M, null, noOtherServer);
     }
@@ -58,19 +58,19 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         /// <param name="address">The Bitcoin address.</param>
         /// <param name="bypassCache">Ask the network even when a recent answer is remembered.</param>
         /// <param name="excludeServer">Label of a server not to ask (the one whose answer is being double-checked).</param>
-        /// <param name="after">The balance is to go with this history: from the same server, and asked for after it.</param>
+        /// <param name="of">The balance has to be of one of these servers, by label, and asked for after this time. Null: of any.</param>
         /// <param name="allowance">What the question counts in. When it is used up nobody is asked.</param>
-        public static async Task<DepositBalanceAnswer> GetConfirmedBalanceAsync(string address, bool bypassCache = false, string? excludeServer = null, DepositHistory? after = null,
+        public static async Task<DepositBalanceAnswer> GetConfirmedBalanceAsync(string address, bool bypassCache = false, string? excludeServer = null, IReadOnlyDictionary<string, DateTime>? of = null,
             LookupAllowance? allowance = null)
         {
             if (string.IsNullOrEmpty(address))
                 return DepositBalanceAnswer.NoAnswer();
 
             if (!bypassCache && _cache.TryGetValue(address, out var hit) && IsRecent(hit.AtUtc)
-                && (after == null || (hit.Server == after.Server && hit.AtUtc >= after.AtUtc)))
-                return new DepositBalanceAnswer(true, hit.Btc, hit.Server, false);
+                && (of == null || (of.TryGetValue(hit.Server, out var since) && hit.AtUtc >= since)))
+                return new DepositBalanceAnswer(true, hit.Btc, hit.Server, false, hit.AtUtc);
 
-            var candidates = ElectrumServerPool.GetCandidates().Where(s => after == null ? s.Label != excludeServer : s.Label == after.Server).ToList();
+            var candidates = ElectrumServerPool.GetCandidates().Where(s => of == null ? s.Label != excludeServer : of.ContainsKey(s.Label)).ToList();
             if (candidates.Count == 0)
                 return DepositBalanceAnswer.NoAnswer(noOtherServer: NoneBesides(excludeServer));
 
@@ -86,7 +86,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             var (server, btc) = found.Value;
             if (excludeServer == null) // a second opinion does not take the place of the first: that one goes with the remembered history
                 Remember(address, (btc, server.Label, askedAt));
-            return new DepositBalanceAnswer(true, btc, server.Label, false);
+            return new DepositBalanceAnswer(true, btc, server.Label, false, askedAt);
         }
 
         private static bool IsRecent(DateTime atUtc) => DateTime.UtcNow - atUtc < CacheTtl;
