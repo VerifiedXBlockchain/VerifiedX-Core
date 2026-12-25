@@ -11,8 +11,10 @@ namespace VerifiedXCore.Data
     /// A place is an index key: whose row it is, the height and the id. Whose a row is can be whatever text a transaction names. An index
     /// key over 1,023 bytes is refused with its write, and how texts of other characters than letters and digits sort depends on the machine
     /// (its version of the sort rules, a half character kept as another), so that a reader could miss rows or go round for ever. So a text
-    /// that is no address, longer than any or with other characters, has an empty key (<see cref="IndexBy"/>): such a row is written as
-    /// before and is found under no one.
+    /// that is no address, longer than any or with other characters, has no such key (<see cref="IndexBy"/>): the row is written as before
+    /// and is found under no one. Its key is empty where the database might still take the text for an address, which it does not when the
+    /// text has a sign or a space in it, as names and the chain's own placeholder addresses (Token_Base) have, of whose rows there can be any
+    /// number: those have a null key and are read by no one.
     /// </summary>
     internal static class ChangeOrder
     {
@@ -20,7 +22,9 @@ namespace VerifiedXCore.Data
         internal const string HeightExpression = "FORMAT(COALESCE($.LastModifiedHeight, 0), 'D19')";
 
         /// <summary>The index expression for the rows of whom <paramref name="whose"/> names, each with its <paramref name="id"/>.</summary>
-        internal static string IndexBy(string whose, string id) => $"IIF(IS_MATCH({whose}, '[^0-9A-Za-z]') = true OR LENGTH({whose}) > 128, '', {whose} + '|' + {HeightExpression} + '|' + {id})";
+        internal static string IndexBy(string whose, string id) => $"IIF(IS_MATCH({whose}, '{SignOrSpace}') = true, null, IIF(IS_MATCH({whose}, '[^0-9A-Za-z]') = true OR LENGTH({whose}) > 128, '', {whose} + '|' + {HeightExpression} + '|' + {id}))";
+        /// <summary>The characters of ASCII that are seen and are no letter or digit: no sort rules leave them out of a comparison.</summary>
+        private const string SignOrSpace = "[ -/:-@[-`{-~]";
 
         /// <summary>How many rows one query takes at most, and how long it goes on for: a document can be some megabytes.</summary>
         internal const int RowsAQuery = 64;
@@ -64,7 +68,7 @@ namespace VerifiedXCore.Data
         /// <summary>All rows of <paramref name="whose"/>, and of others among them as <see cref="After"/> has them, in one query: for a block, which waits for all of them.</summary>
         internal static IEnumerable<T> All<T>(ILiteCollection<T> rows, string index, string whose) => Read(rows, BsonExpression.Create(index + " BETWEEN @0 AND @1", Start(whose), End(whose)));
 
-        /// <summary>The rows of a text that is no address, whosever they are.</summary>
+        /// <summary>The rows of a text that is no address, but that the database might take for one.</summary>
         internal static IEnumerable<T> OfNoAddress<T>(ILiteCollection<T> rows, string index) => Read(rows, DbQuery.EQ(index, ""));
 
         private static IEnumerable<T> Read<T>(ILiteCollection<T> rows, BsonExpression which)
