@@ -12,6 +12,7 @@ namespace VerifiedXCore.Tests
     /// Puts a counting engine under the database that holds the bridge's exits, locks, redeemed burns and refunds: for each
     /// query, how the database reads its collection and how many records it gives. Counted at the database itself, so a full
     /// read is seen however the code asks for it. Opened after DbContext.Initialize; closed with the other databases.
+    /// <see cref="OpenAttestation"/> does the same for every collection of the database the seats and finality are kept in.
     /// </summary>
     internal sealed class BridgeStoreReads
     {
@@ -31,12 +32,23 @@ namespace VerifiedXCore.Tests
         };
 
         private readonly List<Read> _reads = new();
+        /// <summary>The collections counted; null for all.</summary>
+        private string[]? _counted = Stores;
 
         public static BridgeStoreReads Open()
         {
             var reads = new BridgeStoreReads();
             DbContext.DB_VBTCWithdrawalRequests.Dispose();
             DbContext.DB_VBTCWithdrawalRequests = new LiteDatabase(new Engine(new LiteEngine(GetDatabasePath() + DbContext.RSRV_DB_VBTC_WITHDRAWAL_REQUESTS), reads));
+            return reads;
+        }
+
+        public static BridgeStoreReads OpenAttestation()
+        {
+            var reads = new BridgeStoreReads { _counted = null };
+            var mapper = DbContext.DB_BtcAttest.Mapper;
+            DbContext.DB_BtcAttest.Dispose();
+            DbContext.DB_BtcAttest = new LiteDatabase(new Engine(new LiteEngine(GetDatabasePath() + DbContext.RSRV_DB_BTC_ATTEST), reads), mapper);
             return reads;
         }
 
@@ -70,7 +82,7 @@ namespace VerifiedXCore.Tests
 
             public IBsonDataReader Query(string collection, Query query)
             {
-                if (!Stores.Contains(collection) || query.ExplainPlan) return _inner.Query(collection, query);
+                if (_owner._counted?.Contains(collection) == false || query.ExplainPlan) return _inner.Query(collection, query);
                 var read = new Read { Collection = collection };
                 query.ExplainPlan = true;
                 using (var plan = _inner.Query(collection, query))

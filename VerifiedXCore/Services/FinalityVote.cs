@@ -225,7 +225,7 @@ namespace VerifiedXCore.Services
                     if (known.Count >= 2) return "two votes of this voter for this target are held already";
                 }
             // After the look above: seats pass on votes the others hold already (SeatRollCallService.RelayOnceAsync), and this
-            // reads every voter's row.
+            // reads the database.
             if (!IsVoter(vote.Voter, vote.SourceEpoch)) return "the voter is not one of its link's voters";
             // Verified before anything is kept: a refused vote leaves no entry behind.
             if (string.IsNullOrEmpty(signature) || !SignatureService.VerifySignature(vote.Voter, vote.Text, signature)) return "the signature is not the voter's";
