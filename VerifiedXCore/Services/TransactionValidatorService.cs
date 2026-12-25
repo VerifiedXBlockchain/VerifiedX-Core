@@ -74,6 +74,15 @@ namespace VerifiedXCore.Services
 
         /// <summary>The start of the refusal of a transaction whose nonce is not the one its sender's state expects (TXHeightRule4).</summary>
         public const string InvalidNonceReason = "Invalid transaction nonce";
+
+        /// <summary>
+        /// Why a reserve account's transaction would take its balance below the 0.5 VFX it must keep, or null: the rule of the
+        /// full check for a reserve's send (not its Register(), CallBack() or Recover()), which the block producer's precheck asks
+        /// too (Data.ProposalPrecheck), so the two cannot differ.
+        /// </summary>
+        internal static string? ReserveFloorRefusal(Transaction tx, decimal balance) => balance - (tx.Fee + tx.Amount) < 0.5M
+            ? "This transaction will make the balance too low. Must maintain a balance above 0.5 VFX with a Reserve Account." : null;
+
         /// <summary>Why a transaction from an address with no account is refused.</summary>
         public const string NewAccountNoBalanceReason = "This is a new account with no balance, or your wallet does not have all the blocks in the chain.";
 
@@ -5030,9 +5039,8 @@ namespace VerifiedXCore.Services
                     txRequest.TransactionType != TransactionType.VBTC_V2_TRANSFER)
                     return (txResult, "Invalid Transaction Type was selected.");
 
-                var balanceTooLow = from.Balance - (txRequest.Fee + txRequest.Amount) < 0.5M ? true : false;
-                if (balanceTooLow)
-                    return (txResult, "This transaction will make the balance too low. Must maintain a balance above 0.5 VFX with a Reserve Account.");
+                if (ReserveFloorRefusal(txRequest, from.Balance) is { } belowTheFloor)
+                    return (txResult, belowTheFloor);
 
                 if (ClockRules.ReserveUnlockTimeRefusal(txRequest, blockTime) is { } unlockTimeRefusal)
                     return (txResult, unlockTimeRefusal);

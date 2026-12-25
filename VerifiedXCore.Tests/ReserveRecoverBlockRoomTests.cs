@@ -2183,6 +2183,66 @@ namespace VerifiedXCore.Tests
             Assert.Equal(state.Balance - transfer.Fee, ReserveAccount.GetReserveAccountSingle(_owner.Address)!.AvailableBalance);
         }
 
+        /// <summary>A reserve's send of 1 VFX, its balance then lowered by another of its transactions mined elsewhere (here: written to the state).</summary>
+        private static Transaction AReserveSendLeftUnderItsFloor(long at, decimal leftWith = 1.2M)
+        {
+            var r = NewReserve();
+            var tx = Sign(new Transaction
+            {
+                FromAddress = r.Address, ToAddress = AccountData.GetHumanAddress(NewKey().Pub), Amount = (1M).ToNormalizeDecimal(), Nonce = 0,
+                TransactionType = TransactionType.TX, UnlockTime = TimeUtil.GetReserveTime(),
+            }, r.Vault, at);
+            var row = StateData.GetSpecificAccountStateTrei(r.Address)!;
+            row.Balance = leftWith; // covers the send, but leaves less than 0.5 VFX
+            StateData.GetAccountStateTrei().UpdateSafe(row);
+            return tx;
+        }
+
+        /// <summary>
+        /// A transaction valid when it came, made invalid for good by a change of the state another of its sender's transactions
+        /// made: the producer's precheck finds it dead with the very refusal its full check gives.
+        /// </summary>
+        [Theory]
+        [InlineData("a reserve's send left under its floor")]
+        public async Task ARowTheStateMadeInvalid_IsFoundDeadByThePrecheck_AsItsFullCheckFindsIt(string shape)
+        {
+            var tx = shape switch
+            {
+                "a reserve's send left under its floor" => AReserveSendLeftUnderItsFloor(TimeUtil.GetTime() - 30),
+                _ => throw new ArgumentOutOfRangeException(nameof(shape)),
+            };
+            var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
+            Assert.False(ok);
+            Assert.Equal(why, new ProposalPrecheck(Globals.LastBlock.Height + 1).DeadReason(tx));
+        }
+
+        /// <summary>
+        /// Many reserves' sends left under their floor before five honest payments, with room for ten full checks: the precheck
+        /// removes them all unchecked and the honest payments are proposed at once.
+        /// </summary>
+        [Fact]
+        public async Task RowsTheStateMadeInvalid_AreRemovedUnchecked_AndHonestPaymentsGoIn()
+        {
+            var prior = MempoolSizeUtility.MaxCandidatesCheckedPerBlock;
+            MempoolSizeUtility.MaxCandidatesCheckedPerBlock = 10;
+            var seam = TransactionData.FullCheckingForTests;
+            try
+            {
+                var now = TimeUtil.GetTime();
+                var dead = Enumerable.Range(0, 40).Select(i => AReserveSendLeftUnderItsFloor(now - 300 + i)).ToList();
+                var honest = Enumerable.Range(0, 5).Select(i => Paying(Funded(), now - 10 + i)).ToList();
+                foreach (var tx in dead.Concat(honest)) { Pooled(tx); MempoolEvictionUtility.NoteInserted(tx); }
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+                var checkedInFull = new HashSet<string>();
+                TransactionData.FullCheckingForTests = t => { seam?.Invoke(t); lock (checkedInFull) checkedInFull.Add(t.Hash); };
+                var chosen = (await TransactionData.ProcessTxPool()).Select(t => t.Hash).ToHashSet();
+                Assert.All(honest, h => Assert.Contains(h.Hash, chosen));
+                Assert.All(dead, d => Assert.DoesNotContain(d.Hash, checkedInFull));
+                Assert.All(dead, d => Assert.False(InPool(d)));
+            }
+            finally { (MempoolSizeUtility.MaxCandidatesCheckedPerBlock, TransactionData.FullCheckingForTests) = (prior, seam); }
+        }
+
         /// <summary>
         /// A reconcile of the reserve's wallet runs while this node's own Recover() is sent, between its insert and its balance
         /// write: the reconcile counts the row as waiting, and the send's write would take its fee off a second time; the send

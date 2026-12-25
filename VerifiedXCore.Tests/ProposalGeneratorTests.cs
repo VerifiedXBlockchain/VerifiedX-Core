@@ -156,7 +156,7 @@ namespace VerifiedXCore.Tests
         private static bool InPool(Transaction tx) => TransactionData.GetPool().Exists(x => x.Hash == tx.Hash);
 
         /// <summary>The shapes; each adds rows of one kind to the pool.</summary>
-        private enum Shape { PastTheirHour, BrokeWithDenseData, ReadAsAMintOfAWaitingCall, RefusedByARuleNoPrecheckKnows, ExpiredRecovers, OtherReservesRecovers, LargePayments, ManySenders, PaymentsTooMuchTogether }
+        private enum Shape { PastTheirHour, BrokeWithDenseData, ReadAsAMintOfAWaitingCall, RefusedByARuleNoPrecheckKnows, ExpiredRecovers, OtherReservesRecovers, LargePayments, ManySenders, PaymentsTooMuchTogether, ReserveSendsUnderTheirFloor }
 
         [Theory]
         [InlineData(1.0)]
@@ -244,6 +244,22 @@ namespace VerifiedXCore.Tests
                             break;
                         case Shape.ManySenders:
                             { var tx = Payment(Funded(), now - 200 + i); Pooled(tx); validAhead[MempoolSizeUtility.Lane.Payments].Add(tx); }
+                            break;
+                        case Shape.ReserveSendsUnderTheirFloor:
+                            {
+                                // A reserve's send, its balance then lowered by another of its transactions: less than 0.5 VFX would be left.
+                                var r = NewReserve();
+                                var tx = Signed(new Transaction
+                                {
+                                    FromAddress = r.Address, ToAddress = NewKey().Address, Amount = (1M).ToNormalizeDecimal(), Nonce = 0, TransactionType = TransactionType.TX,
+                                    Timestamp = now - 420 + i, UnlockTime = TimeUtil.GetReserveTime(), Data = random.Next(2) == 0 ? null : JsonConvert.SerializeObject(new { Pad = Enumerable.Repeat(0, 10_000) }),
+                                }, r.Vault);
+                                Pooled(tx);
+                                var row = StateData.GetSpecificAccountStateTrei(r.Address)!;
+                                row.Balance = 1.2M;
+                                StateData.GetAccountStateTrei().UpdateSafe(row);
+                                dead.Add(tx);
+                            }
                             break;
                         case Shape.PaymentsTooMuchTogether:
                             if (i % 3 == 0)

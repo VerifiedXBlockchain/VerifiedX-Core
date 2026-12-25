@@ -59,10 +59,17 @@ namespace VerifiedXCore.Data
             // Text written as a date that no date can hold: the full check refuses it in a mempool and a proposal at every height.
             if (facts.DateTextRefusal is { } dateText && !VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.GoesBackAsMined(tx))
                 return dateText;
-            // The producer's own first check (signature, then balance) deletes one whose sender cannot pay what it spends.
-            if (!PrivateTransactionTypes.IsZkAuthorizedPrivate(tx.TransactionType) && !string.IsNullOrEmpty(tx.FromAddress)
-                && AccountStateTrei.GetAccountBalance(tx.FromAddress) < tx.Amount + tx.Fee)
-                return "its sender's balance does not cover its amount and fee";
+            // The producer's own first check (signature, then balance) deletes one whose sender cannot pay what it spends. The
+            // same row of the sender says too whether a reserve's send would leave less than the reserve must keep, which the
+            // full check refuses for good.
+            if (!PrivateTransactionTypes.IsZkAuthorizedPrivate(tx.TransactionType) && !string.IsNullOrEmpty(tx.FromAddress))
+            {
+                var from = StateData.GetSpecificAccountStateTrei(tx.FromAddress);
+                if ((from?.Balance ?? 0M) < tx.Amount + tx.Fee)
+                    return "its sender's balance does not cover its amount and fee";
+                if (from != null && ReserveFloorApplies(tx, facts) && TransactionValidatorService.ReserveFloorRefusal(tx, from.Balance) is { } belowTheFloor)
+                    return belowTheFloor;
+            }
             // Every rule of the full check that a transaction valid when it came can fail by waiting (ClockRules.Dying).
             if (ClockRules.ProducerRefusal(tx, facts.Clock) is { } byTheClock)
                 return byTheClock;
@@ -78,6 +85,15 @@ namespace VerifiedXCore.Data
                 return bridge;
             return null;
         }
+
+        /// <summary>
+        /// The reserve's sends the full check holds to the 0.5 VFX a reserve keeps (TransactionValidatorService.ReserveFloorRefusal):
+        /// those of a reserve's types but its Register(), CallBack() and Recover(), which the full check judges by their own rules.
+        /// </summary>
+        private static bool ReserveFloorApplies(Transaction tx, CandidateFacts facts) =>
+            tx.FromAddress.StartsWith("xRBX") && tx.TransactionType is TransactionType.TX or TransactionType.RESERVE or TransactionType.NFT_TX
+                or TransactionType.FTKN_TX or TransactionType.TKNZ_TX or TransactionType.SC_TX or TransactionType.VBTC_V2_TRANSFER
+            && !(tx.TransactionType == TransactionType.RESERVE && facts.Clock.Function is "Register()" or "CallBack()" or "Recover()");
 
         private string? CreationRefused(Transaction tx, CandidateFacts facts)
         {
