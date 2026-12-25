@@ -13,7 +13,8 @@ namespace VerifiedXCore.Tests
     /// query, how the database reads its collection and how many records it gives. Counted at the database itself, so a full
     /// read is seen however the code asks for it. Opened after DbContext.Initialize; closed with the other databases.
     /// <see cref="OpenAttestation"/> does the same for every collection of the database the seats and finality are kept in,
-    /// <see cref="OpenBlocks"/> for the blocks, <see cref="OpenSigningRecords"/> for what this validator signed.
+    /// <see cref="OpenBlocks"/> for the blocks, <see cref="OpenSigningRecords"/> for what this validator signed,
+    /// <see cref="OpenOwnLocks"/> for the bridge locks this node made itself.
     /// </summary>
     internal sealed class BridgeStoreReads
     {
@@ -57,6 +58,13 @@ namespace VerifiedXCore.Tests
         public static BridgeStoreReads OpenSigningRecords()
         {
             var reads = new BridgeStoreReads { _counted = new[] { FrostSignedWithdrawalEvidence.CollectionName } };
+            DbContext.DB_vBTC = reads.InPlaceOf(DbContext.DB_vBTC, DbContext.RSRV_DB_VBTC);
+            return reads;
+        }
+
+        public static BridgeStoreReads OpenOwnLocks()
+        {
+            var reads = new BridgeStoreReads { _counted = new[] { "rsrv_bridge_locks" } }; // BridgeLockRecord.COLLECTION_NAME
             DbContext.DB_vBTC = reads.InPlaceOf(DbContext.DB_vBTC, DbContext.RSRV_DB_VBTC);
             return reads;
         }
