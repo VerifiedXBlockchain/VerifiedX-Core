@@ -105,6 +105,33 @@ namespace VerifiedXCore.Bitcoin.Controllers
         internal static bool StillHeld(string ceremonyId, MPCCeremonyState ceremony) =>
             _ceremonies.TryGetValue(ceremonyId, out var held) && ReferenceEquals(held, ceremony);
 
+        /// <summary>The longest that a creation waits for its turn: as long as a ceremony without progress is held.</summary>
+        private static readonly TimeSpan LongestWaitForATurn = TimeSpan.FromHours(1);
+
+        /// <summary>
+        /// Waits until a creation may run beside the others this node runs (FrostMPCService.TurnToCreate). Each creation takes its turn before it
+        /// looks for its validators, and holds it to its end. Null when it was cancelled meanwhile, or, ended here, when its turn did not
+        /// come in time. <paramref name="signedUntil"/>: until when the starts its owner signed beforehand are good.
+        /// </summary>
+        private static async Task<IDisposable?> ItsTurn(MPCCeremonyState ceremony, long? signedUntil = null)
+        {
+            bool Wanted() => StillHeld(ceremony.CeremonyId, ceremony) && !IsCeremonyTerminal(ceremony.Status);
+            var usable = signedUntil is { } until ? TimeSpan.FromSeconds(until - Services.FrostMPCService.StartsLeftToRunSeconds - TimeUtil.GetTime()) : TimeSpan.MaxValue;
+            var turn = await Services.FrostMPCService.TurnToCreate(ceremony.OwnerAddress, ceremony.IsS3C, usable < LongestWaitForATurn ? usable : LongestWaitForATurn, Wanted,
+                stillWaiting: () => (ceremony.WaitsItsTurn, ceremony.LastProgressTimestamp) = (true, TimeUtil.GetTime()));
+            ceremony.WaitsItsTurn = false;
+            // By the height it runs at: a rule may have begun while it waited.
+            ceremony.RequiredThreshold = FrostDkgAttestation.CreationThresholdPercent(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight, ceremony.IsS3C);
+            if (turn == null && Wanted())
+            {
+                ceremony.Status = CeremonyStatus.Failed;
+                ceremony.ErrorMessage = $"This node runs {VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE} vault creations at once, as many as a validator takes from one network, " +
+                    (usable < LongestWaitForATurn ? "and this one's turn did not come while its owner's signatures were good. Prepare and sign it again." : "and this one's turn did not come within the hour. Begin it again.");
+                ceremony.CompletedTimestamp = TimeUtil.GetTime();
+            }
+            return turn;
+        }
+
         /// <summary>
         /// Static method to initiate a ceremony — called by both the local VBTCController endpoint
         /// and the public FrostStartup endpoint. Returns a JSON string result.
@@ -243,6 +270,9 @@ namespace VerifiedXCore.Bitcoin.Controllers
             {
                 if (!_ceremonies.TryGetValue(ceremonyId, out var ceremony))
                     return;
+
+                using var turn = await ItsTurn(ceremony);
+                if (turn == null) return;
 
                 // This runs on a validator node — coordinate locally
                 ceremony.Status = CeremonyStatus.ValidatingValidators;
@@ -690,6 +720,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     ErrorMessage = ceremony.ErrorMessage,
                     // It failed for want of places: the priority fee that would have won them, for its owner to decide on. Null otherwise.
                     PriorityFeeThatWins = ceremony.PriorityFeeThatWins,
+                    // It has asked no validator yet: this node runs a few creations at once, and the others wait their turn.
+                    WaitsItsTurn = ceremony.WaitsItsTurn,
                     // Only include results if completed
                     // NEW-26 (follow-up): the deposit address is served by GetMPCDepositAddress once the contract is on chain;
                     // BTC sent to it before then has no contract (and no withdrawal path) if the contract is refused.
@@ -905,6 +937,9 @@ namespace VerifiedXCore.Bitcoin.Controllers
         /// </summary>
         private async Task ExecuteMPCCeremonyLocally(string ceremonyId, MPCCeremonyState ceremony)
         {
+            using var turn = await ItsTurn(ceremony);
+            if (turn == null) return;
+
             // Update status: Validating validators
             ceremony.Status = CeremonyStatus.ValidatingValidators;
             ceremony.ProgressPercentage = 5;
@@ -4301,7 +4336,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 string? DelegationFor(string uid) => coordinatorAddress == null ? null
                     : VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.DelegationMessage(VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, uid, coordinatorAddress);
                 var delegationMessage = DelegationFor(ceremonyId);
-                var retrySessions = Enumerable.Range(1, Services.FrostMPCService.PreSignedAttemptsFor(signedStarts) - 1).Select(i =>
+                var retrySessions = Enumerable.Range(1, Services.FrostMPCService.PreSignedAttemptsFor(signedStarts, allValidators.Count) - 1).Select(i =>
                 {
                     var retrySessionId = RawCeremonySessionId(payload.OwnerAddress, VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight, coordinatorAddress);
                     var retryStart = startTimestamp + 2 * i;
@@ -4385,8 +4420,12 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     return JsonConvert.SerializeObject(new { Success = false, Message = feeRefusal });
 
                 // Optional pre-signed sessions for reruns (see PrepareMPCCeremonyRaw).
+                // No more of them than Prepare gives among the validators there are: each is three signatures to check here.
+                var retries = (payload.RetrySessions ?? new List<RawCeremonySession>()).Take(Services.FrostMPCService.PreSignedAttemptsFor(
+                    VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight),
+                    VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.CeremonyValidatorsNow()) - 1).ToList();
                 var retryAuths = new List<VerifiedXCore.Bitcoin.FROST.Models.PreSignedLeaderAuth>();
-                foreach (var retry in (payload.RetrySessions ?? new List<RawCeremonySession>()).Take(Services.FrostMPCService.PreSignedAttemptsFor(VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight)) - 1))
+                foreach (var retry in retries)
                 {
                     if (string.IsNullOrEmpty(retry.SessionId) || retry.SessionId == payload.SessionId
                         || !SignatureService.VerifySignature(payload.OwnerAddress, $"{retry.SessionId}.{payload.OwnerAddress}.{retry.StartTimestamp}", retry.StartSignature)
@@ -4420,7 +4459,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                             payload.DelegationSignature))
                         return JsonConvert.SerializeObject(new { Success = false, Message = "Invalid delegation signature" });
                     // Each rerun under the UID Prepare gave it, with the owner's delegation naming that UID.
-                    foreach (var retry in (payload.RetrySessions ?? new List<RawCeremonySession>()).Take(Services.FrostMPCService.PreSignedAttemptsFor(VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight)) - 1))
+                    foreach (var retry in retries)
                         if (string.IsNullOrEmpty(retry.ContractUid) || string.IsNullOrEmpty(retry.DelegationSignature)
                             || !SignatureService.VerifySignature(payload.OwnerAddress,
                                 VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.DelegationMessage(VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, retry.ContractUid, coordinator.Address),
@@ -4471,7 +4510,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     DelegationSignature = delegation?.Signature,
                     Coordinator = delegation?.Key,
                 };
-                foreach (var (retryAuth, retry) in retryAuths.Zip(payload.RetrySessions ?? new List<RawCeremonySession>()))
+                foreach (var (retryAuth, retry) in retryAuths.Zip(retries))
                 {
                     retryAuth.Coordinator = delegation?.Key;
                     retryAuth.DelegationSignature = delegation == null ? null : retry.DelegationSignature;
@@ -4483,6 +4522,10 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 {
                     try
                     {
+                        // Not for as long as its signed fee is good: few need one, and the ceremony goes on without one that has lapsed.
+                        using var turn = await ItsTurn(ceremony, Services.FrostMPCService.StartsGoodUntil(new[] { preSignedAuth }.Concat(retryAuths)));
+                        if (turn == null) return;
+
                         ceremony.Status = CeremonyStatus.ValidatingValidators;
                         ceremony.ProgressPercentage = 5;
 

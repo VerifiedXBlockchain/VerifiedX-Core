@@ -127,6 +127,23 @@ namespace VerifiedXCore.Services
             }
             
         }
+        /// <summary>
+        /// The address of the key that a signature carries, read as <see cref="VerifySignature"/> reads it, or null. It says whose the signature
+        /// claims to be, before anything is checked: not that it is. <paramref name="orOf"/> where the key is that Reserve account's.
+        /// </summary>
+        public static string? ClaimedSigner(string? sigScript, string? orOf = null)
+        {
+            try
+            {
+                var halves = (sigScript ?? "").Split('.', 2);
+                if (halves.Length < 2 || halves[1].Length == 0) return null;
+                var key = "04" + SignatureSpelling.KeyHexAsRead(HexByteUtility.ByteToHex(BoundedDecode.Base58(halves[1], maxBytes: 65)));
+                if (key.Length != 130) return null;
+                return orOf?.StartsWith("xRBX") == true && ReserveAccount.GetHumanAddress(key) == orOf ? orOf : AccountData.GetHumanAddress(key);
+            }
+            catch { return null; }
+        }
+
         private static string ByteToHex(byte[] pubkey)
         {
             return Convert.ToHexString(pubkey).ToLower();

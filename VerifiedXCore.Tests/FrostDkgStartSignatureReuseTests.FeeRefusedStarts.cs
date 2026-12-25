@@ -139,7 +139,7 @@ namespace VerifiedXCore.Tests
             Assert.Contains(FrostSessionStorage.DkgStartUsedReason, staleBody);
         }
 
-        /// <summary>Only its own coordinator, or its leader, gives a refused start up; an abort of a start this validator does not know is not found.</summary>
+        /// <summary>Only its own coordinator, or its leader, gives a refused start up; an abort of a start this validator does not know is not found (its leader's own is taken: <see cref="AStartEndedBeforeItWasKnownHere_IsNotTakenLater"/>).</summary>
         [Fact]
         public async Task ARefusedStart_IsGivenUpOnlyByTheKeysThatSignedIt()
         {
@@ -149,8 +149,8 @@ namespace VerifiedXCore.Tests
             var owner = Signers[3];
             using var room = new FewPlaces(owner.Address) { Paid = 0M };
             EveryPlaceTaken();
-            var (start, _) = NextStart(true, owner);
-            Assert.Equal(HttpStatusCode.NotFound, (await Abort(server, AbortOf(start, m => SignedBy(owner, m)))).Status);
+            var (start, itsCoordinator) = NextStart(true, owner);
+            Assert.Equal(HttpStatusCode.NotFound, (await Abort(server, AbortOf(start, itsCoordinator))).Status);
             Assert.Equal(HttpStatusCode.TooManyRequests, (await TryStart(server, StartedFrom, start)).Status);
 
             Assert.Equal(HttpStatusCode.Forbidden, (await Abort(server, AbortOf(start, m => SignedBy(Holder, m)))).Status);
@@ -297,11 +297,12 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A validator (this node's own FROST server) refuses the start for a reason no fee answers: the ceremonies one network may have
-        /// there, the age of the owner's signature, a full room for a start its owner signed alone. The coordinator asks once more, and
-        /// pays nothing.
+        /// there or one leader may, the age of the owner's signature, a full room for a start its owner signed alone. The coordinator asks once more, or for as
+        /// long as it waits for a place of its network's (here no time at all), and pays nothing.
         /// </summary>
         [Theory]
         [InlineData("its network's ceremonies")]
+        [InlineData("its leader's ceremonies")]
         [InlineData("an old signature")]
         [InlineData("a full room, signed alone")]
         [InlineData("a key under the ceremony's name")]
@@ -316,6 +317,8 @@ namespace VerifiedXCore.Tests
             var (full, uid) = (Globals.ValidatorAddress, FrostDkgAttestation.NewContractUid(owner.Address));
             var hasAKey = why.StartsWith("a key");
             if (why.StartsWith("its network")) for (var i = 0; i < FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE; i++) UnderWayFrom(StartedFrom);
+            if (why.StartsWith("its leader"))
+                for (var i = 0; i < FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER; i++) UnderWayFrom("203.0.113.5").LeaderAddress = owner.Address;
             if (why.StartsWith("a full")) EveryPlaceTaken();
             if (hasAKey) FrostValidatorKeyStore.SaveKeyPackage(new FrostValidatorKeyStore { SmartContractUID = uid, ValidatorAddress = full, KeyPackage = "{}", PubkeyPackage = "{}", GroupPublicKey = "aa" });
             var at = TimeUtil.GetTime() - (why.StartsWith("an old") ? FrostSessionStorage.DKG_START_MAX_AGE_SECONDS + 60 : 0);
@@ -335,6 +338,7 @@ namespace VerifiedXCore.Tests
                 return Answer(status, body);
             })) { Timeout = TimeSpan.FromSeconds(30) };
             FrostMPCService.UnshownDkgFailures.Clear();
+            using var waits = new Waits();
             var (paid, attempts) = (0, 0);
             try
             {
@@ -352,7 +356,8 @@ namespace VerifiedXCore.Tests
             }
             Assert.Equal(0, paid);
             Assert.All(answers, a => Assert.True(a.Status == (hasAKey ? HttpStatusCode.Conflict : HttpStatusCode.TooManyRequests) && !a.Body.Contains(DkgPriorityFee.Marker), a.Body));
-            Assert.Equal(hasAKey ? 1 : 2, attempts);
+            if (why.StartsWith("its network")) Assert.True(attempts > 2 && waits.Seconds >= FrostMPCService.WaitForPlacesSeconds - 1, $"{attempts} attempts in {waits.Seconds} s");
+            else Assert.Equal((hasAKey ? 1 : 2, 0), (attempts, waits.Seconds));
         }
 
         /// <summary>
@@ -655,6 +660,7 @@ namespace VerifiedXCore.Tests
             using var room = new FewPlaces(owner.Address) { Paid = 0M };
             EveryPlaceTaken();
             var (perLeader, prior) = (FrostSessionStorage.MaxDkgStartsAskedForFeePerLeader, FrostSessionStorage.MaxDkgStartsAskedForFee);
+            Assert.True(perLeader >= FrostMPCService.MaxCreationAttempts(512), "a creation's own later starts push out its earlier ones");
             FrostSessionStorage.MaxDkgStartsAskedForFee = 300;
             try
             {

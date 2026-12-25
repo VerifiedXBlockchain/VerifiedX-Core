@@ -1552,6 +1552,7 @@ namespace VerifiedXCore.Nodes
                         List<string> ExcludeValList = new List<string>();
                         var verifySw = Stopwatch.StartNew();
                         int verifyAttempts = 0;
+                        ProofUtility.StartOfSearch();
                         while (!verificationResult && verifySw.ElapsedMilliseconds < WINNER_VERIFY_TIMEOUT_MS)
                         {
                             if (winningCasterProof != null)
@@ -1586,9 +1587,7 @@ namespace VerifiedXCore.Nodes
                                     }
                                     ExcludeValList.Add(winningCasterProof.Address);
                                     // FIX B: Re-select from all validator proofs, not just caster proofs
-                                    winningCasterProof = await ProofUtility.SortProofs(candidateProofs
-                                        .Where(x => !ExcludeValList.Contains(x.Address)).ToList()
-                                    );
+                                    winningCasterProof = await NextCandidateAsync(candidateProofs, ExcludeValList);
 
                                     if (winningCasterProof == null)
                                     {
@@ -4550,9 +4549,25 @@ namespace VerifiedXCore.Nodes
         /// Whether a candidate's failed check at <paramref name="height"/> is counted against it. One that failed only
         /// because the block it served is not on this node's tip, is stamped ahead of this node's clock, or starts the
         /// membership chain without a record this node holds, is not: the candidate answered, and the difference may be this node's.
+        /// Nor is one passed over because it is on state probation.
         /// </summary>
         internal static bool CountsAgainstCandidate(NetworkValidator? candidate, string? address, long height) =>
-            candidate != null && !ProofUtility.NotTakenOnThisNodesAccount(address, height);
+            candidate != null && !ProofUtility.NotTakenOnThisNodesAccount(address, height) && !ProofUtility.WasPassedOverOnProbation(address);
+
+        /// <summary>
+        /// The candidate a round checks after those in <paramref name="excluded"/>, or null when none is left. Those passed over
+        /// only for their state probation come back once there is no other, and are taken then: a round has a candidate as long
+        /// as one node can serve a block.
+        /// </summary>
+        internal static async Task<Proof?> NextCandidateAsync(List<Proof> candidates, List<string> excluded)
+        {
+            var next = await ProofUtility.SortProofs(candidates.Where(x => !excluded.Contains(x.Address)).ToList());
+            if (next != null) return next;
+            var passedOver = ProofUtility.TakeThePassedOver();
+            if (passedOver.Count == 0) return null;
+            excluded.RemoveAll(passedOver.Contains);
+            return await ProofUtility.SortProofs(candidates.Where(x => !excluded.Contains(x.Address)).ToList());
+        }
 
         /// <summary>
         /// Whether <paramref name="block"/> is a copy of the block this caster's round holds at its height (the same hash)
