@@ -32,6 +32,8 @@ namespace VerifiedXCore.Models
         [VerifiedXCore.Utilities.JsonBound(Bytes = 1024 * 1024)]
         public string? Data { get { TextReadForTests?.Invoke(); return _data; } set => _data = value; }
         private string? _data;
+        /// <summary>The length of <see cref="Data"/>, read without reading the text (no <see cref="TextReadForTests"/>).</summary>
+        internal int DataLength => _data?.Length ?? 0;
         /// <summary>Test seam: runs as any code reads a transaction's <see cref="Data"/>.</summary>
         internal static Action? TextReadForTests;
         public long? UnlockTime { get; set; } = null;

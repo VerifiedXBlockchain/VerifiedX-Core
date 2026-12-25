@@ -241,13 +241,13 @@ namespace VerifiedXCore.Data
             if (string.IsNullOrEmpty(tx?.Hash) || !ByHash.TryGetValue(tx.Hash, out var held)) return null;
             // A copy of the hash that does not carry the text the facts were read from (a transaction handed in that its hash
             // check is still to refuse) has none of them: by its length at once, by its digest where the facts would be read again.
-            if (held.DataChars != (tx.Data?.Length ?? 0)) return null;
+            if (held.DataChars != tx.DataLength) return null;
             var height = (Globals.LastBlock?.Height ?? 0) + 1;
             return SameRules(held.ReadAt, height) || Ahead.ContainsKey(tx.Hash) || held.ReadFrom(tx) ? Of(tx) : null;
         }
 
         /// <summary>Whether <paramref name="tx"/> carries the text these facts were read from (its SHA-256).</summary>
-        private bool ReadFrom(Transaction tx) => DataChars == (tx.Data?.Length ?? 0) && _textDigest.AsSpan().SequenceEqual(DigestOf(tx.Data));
+        private bool ReadFrom(Transaction tx) => DataChars == tx.DataLength && _textDigest.AsSpan().SequenceEqual(DigestOf(tx.Data));
 
         private static byte[] DigestOf(string? text) => System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text ?? ""));
 
