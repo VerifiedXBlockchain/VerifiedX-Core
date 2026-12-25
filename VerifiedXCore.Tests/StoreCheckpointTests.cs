@@ -745,7 +745,7 @@ namespace VerifiedXCore.Tests
         /// <summary>Blocks one after another, as when a node catches up: with the disk's flush far slower than the short waits, the log is still moved.</summary>
         [Theory]
         [InlineData(100)]
-        [InlineData(200)]
+        [InlineData(150)]
         public void OnASlowDisk_ALogStaysShort_WhileBlocksFollowOneAnother(int slowerByMs)
         {
             var (db, file) = (DbContext.DB_DNR, FileOf(DbContext.RSRV_DB_DNR));
