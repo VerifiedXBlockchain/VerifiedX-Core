@@ -50,11 +50,28 @@ namespace VerifiedXCore.Tests
                     var tip = due + window * BtcVaultKeyService.TurnBlocks + 7;
                     var holders = order.Where(a => BtcVaultKeyService.HoldsTurn(vault, a, tip)).ToList();
                     Assert.Equal(new[] { order[window % order.Count] }, holders);
-                    foreach (var tipOfIt in new[] { tip - 7, tip, tip + 22 })
-                        Assert.All(order, a => Assert.Equal(a == holders[0] ? tip - 7 : null, BtcVaultKeyService.TurnHeldSince(vault, a, tipOfIt)));
+                    // The turn it holds, and in a turn's first and last block also the one next to it: the leader's tip may be one block apart from this node's.
+                    var (first, before, after) = (tip - 7, order[(window + order.Count - 1) % order.Count], order[(window + 1) % order.Count]);
+                    void Holds(long tipOfIt, string? alsoThis, long since) => Assert.All(order, a =>
+                        Assert.Equal(a == holders[0] ? first : a == alsoThis ? since : null, BtcVaultKeyService.TurnHeldSince(vault, a, tipOfIt)?.Since));
+                    Holds(first, window == 0 ? null : before, first - BtcVaultKeyService.TurnBlocks);
+                    foreach (var tipOfIt in new[] { first + 1, tip, first + 28 }) Holds(tipOfIt, null, 0);
+                    Holds(first + 29, after, first + BtcVaultKeyService.TurnBlocks);
                 }
-                Assert.Null(BtcVaultKeyService.TurnHeldSince(vault, order[0], due - 1));
+                Assert.Equal(due, BtcVaultKeyService.TurnHeldSince(vault, order[0], due - 1)?.Since);
+                Assert.Null(BtcVaultKeyService.TurnHeldSince(vault, order[0], due - 2));
+                Assert.Null(BtcVaultKeyService.TurnHeldSince(vault, Signers[3].Address, due));
                 Assert.Null(BtcVaultKeyService.TurnHeldSince("no-such-vault", order[0], due));
+                // With the floor its re-key is held to: lower once the key has been due for three days.
+                var priorStep = Globals.RekeyFloorStepHeight;
+                Globals.RekeyFloorStepHeight = due;
+                try
+                {
+                    double FloorAt(long tip) => BtcVaultKeyService.TurnHeldSince(vault, order.Single(a => BtcVaultKeyService.HoldsTurn(vault, a, tip)), tip)!.Value.Floor;
+                    Assert.Equal(FrostDkgAttestation.RekeyParticipation(due + 1), FloorAt(due));
+                    Assert.Equal(0.80, FloorAt(due + FrostDkgAttestation.RekeyStepAfterBlocks));
+                }
+                finally { Globals.RekeyFloorStepHeight = priorStep; }
                 Assert.False(BtcVaultKeyService.HoldsTurn(vault, order[0], due - 1));
                 Assert.False(BtcVaultKeyService.HoldsTurn(vault, Signers[3].Address, due)); // left: not eligible
                 Assert.False(BtcVaultKeyService.HoldsTurn("no-such-vault", order[0], due));

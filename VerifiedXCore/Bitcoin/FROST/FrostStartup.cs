@@ -1084,6 +1084,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
+                            var turn = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeyService.TurnHeldSince(request.RekeyOf, request.LeaderAddress, Globals.LastBlock?.Height ?? 0);
                             // Create DKG session in memory with FROST state
                             var session = new DKGSession
                             {
@@ -1096,7 +1097,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 LastProgressTimestamp = TimeUtil.GetTime(),
                                 SourceIp = dkgSource,
                                 RekeyOf = string.IsNullOrEmpty(request.RekeyOf) ? null : request.RekeyOf,
-                                TurnSince = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeyService.TurnHeldSince(request.RekeyOf, request.LeaderAddress, Globals.LastBlock?.Height ?? 0),
+                                TurnSince = turn?.Since, RekeyFloor = turn?.Floor ?? FrostDkgAttestation.RekeyParticipationShare,
                                 LeaderSigned = leaderSignedStart,
                                 ContentSigner = contentSigner,
                                 StartRemoteIp = FrostSigningAuthorization.NormalizeRemoteIp(context.Connection.RemoteIpAddress),

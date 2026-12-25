@@ -27,6 +27,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             public string? ContentSigner { get; set; }
             public string? RekeyOf { get; set; }
             public long? TurnSince { get; set; }
+            public double? RekeyFloor { get; set; }
         }
 
         public sealed class Row

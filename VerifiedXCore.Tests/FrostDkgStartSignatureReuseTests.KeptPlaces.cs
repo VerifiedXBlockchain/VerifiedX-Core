@@ -1568,6 +1568,51 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        private sealed class OneGivesNoCommitment : DelegatingHandler
+        {
+            public OneGivesNoCommitment(HttpMessageHandler inner) : base(inner) { }
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel) =>
+                request.RequestUri!.Host.EndsWith(".1", StringComparison.Ordinal) && request.RequestUri.AbsolutePath.Contains("/round1", StringComparison.Ordinal)
+                    ? Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError) { Content = new StringContent("no") }) : base.SendAsync(request, cancel);
+        }
+
+        /// <summary>
+        /// A re-key that ends without its key leaves its vault to the next leader, and its places at once to whoever needs them: all that took its last start
+        /// are told. The places of a creation that ends so stay its owner's, who may begin again with the fee it paid.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task TheCoordinator_GivesTheReKeysPlacesBack_WhenItEndsWithoutItsKey(bool rekey)
+        {
+            using var server = await ParticipantServer();                                   // the validators' registered keys
+            using var gate = Gate(atTheHeight: true);
+            var (leader, uid) = (Signers[3], FrostDkgAttestation.NewContractUid(Signers[3].Address));
+            var signed = Attempts(leader, uid, 8);
+            var (prior, priorCeremony, priorLibrary, priorNetwork) = (FrostMPCService.SigningHttpForTests, FrostMPCService.CeremonyHttpForTests, Globals.FrostFFIAvailable, Globals.BTCNetwork);
+            try
+            {
+                var ceremony = new AWholeCeremony(Signers, rekeyOf: rekey ? "vault" : null);
+                (Globals.FrostFFIAvailable, Globals.BTCNetwork) = (true, FrostDkgAttestation.ConsensusNetwork);
+                FrostMPCService.RecentDkgFailures.Clear();
+                FrostMPCService.SigningHttpForTests = FrostMPCService.CeremonyHttpForTests = new HttpClient(new OneGivesNoCommitment(ceremony)) { Timeout = TimeSpan.FromSeconds(10) };
+                var run = await FrostMPCService.CoordinateDKGCeremony(uid, leader.Address, ceremony.Validators(), 51, preSignedAuths: signed, participantShortfall: k => k >= Signers.Count ? null : $"Only {k}", rekeyOf: rekey ? "vault" : null);
+                Assert.Null(run.Result);
+                Assert.Equal(1, run.Attempts);
+                var took = rekey ? Signers.Select(s => s.Address).Where(a => a != ceremony.Older).OrderBy(a => a, StringComparer.Ordinal).ToList() : new List<string>(); // one of an older version keeps none
+                List<string> Told() => ceremony.Came.Where(c => c.Abort is { Finished: true } && c.Abort.SessionId == signed[0].SessionId).Select(c => c.By).OrderBy(a => a, StringComparer.Ordinal).ToList();
+                if (rekey) SpinWait.SpinUntil(() => Told().Count >= took.Count, TimeSpan.FromSeconds(10)); else await Task.Delay(1000);
+                Assert.Equal(took, Told());
+                Assert.Equal(Signers.Count, ceremony.Came.Count(c => c.Abort is { Finished: false }));
+            }
+            finally
+            {
+                (FrostMPCService.SigningHttpForTests, FrostMPCService.CeremonyHttpForTests) = (prior, priorCeremony);
+                (Globals.FrostFFIAvailable, Globals.BTCNetwork) = (priorLibrary, priorNetwork);
+                FrostMPCService.RecentDkgFailures.Clear();
+            }
+        }
+
         /// <summary>
         /// A validator that took its place and was dropped later keeps it for the start it took: it is told that the creation has its key as
         /// well, and not before that. Here it is this validator, with its own routes: the ceremony was given up when its attempt failed, and the

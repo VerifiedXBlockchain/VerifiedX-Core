@@ -137,13 +137,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// The block in which the turn that <paramref name="leader"/> holds for a public vault's due key at <paramref name="tip"/> began
-        /// (<see cref="HoldsTurn"/>), or null when it holds none. Null for an S3C vault's move, whose turn does not pass on.
+        /// (<see cref="HoldsTurn"/>), or a block before or after it, as this node's tip may be one apart from the leader's; and the share of the
+        /// validators its re-key needs. Null when it holds none, and for an S3C vault's move, whose turn does not pass on.
         /// </summary>
-        public static long? TurnHeldSince(string? vaultUid, string? leader, long tip)
+        public static (long Since, double Floor)? TurnHeldSince(string? vaultUid, string? leader, long tip)
         {
             var key = string.IsNullOrEmpty(vaultUid) || string.IsNullOrEmpty(leader) ? null : BtcAttestStore.ScriptRowForVault(vaultUid);
-            if (key == null || key.RetiredAtVfxHeight != 0 || key.MoveRequestedAtVfxHeight > 0 || !string.Equals(TurnHolder(key, tip, Eligible(tip)), leader, StringComparison.Ordinal)) return null;
-            return tip - (tip - key.RekeyDueSinceVfxHeight) % TurnBlocks;
+            if (key == null || key.RetiredAtVfxHeight != 0 || key.MoveRequestedAtVfxHeight > 0) return null;
+            var eligible = Eligible(tip);
+            foreach (var at in new[] { tip, tip + 1, tip - 1 })
+                if (string.Equals(TurnHolder(key, at, eligible), leader, StringComparison.Ordinal))
+                    return (at - (at - key.RekeyDueSinceVfxHeight) % TurnBlocks, FrostDkgAttestation.RekeyParticipation(tip + 1, key.RekeyDueSinceVfxHeight));
+            return null;
         }
 
         /// <summary>The validator holding the turn for a due key at <paramref name="tip"/>, among <paramref name="eligible"/>.</summary>

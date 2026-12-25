@@ -385,8 +385,6 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         public static int MaxDkgAttempts(int spare) => Math.Max(LeastDkgAttempts, 3 * Math.Min(spare, MostToSpare) + 12);
 
-        /// <summary>The attempts a ceremony has at the least. A creation asks for the priority fee once so many would leave it none to spare, however many it has.</summary>
-        private const int LeastDkgAttempts = 64;
         /// <summary>
         /// The attempts of a ceremony that no validator asks a fee of, once those of <see cref="MaxDkgAttempts"/> are used up: for each that the floor can
         /// spare two more, refused at their start and over in seconds. There a validator may say twice that it has no room, or as often that
@@ -394,6 +392,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         internal static int MostAttemptsWithoutAFee(int spare) => MaxDkgAttempts(spare) + 2 * Math.Min(spare, MostToSpare);
 
+        /// <summary>The attempts a ceremony has at the least. A creation asks for the priority fee once so many would leave it none to spare, however many it has.</summary>
+        private const int LeastDkgAttempts = 64;
 
         /// <summary>The most that any floor can spare: of as many participants as a ceremony takes, by a re-key's lowest floor.</summary>
         private static int MostToSpare => FrostDkgAttestation.MaxParticipants
@@ -903,6 +903,13 @@ namespace VerifiedXCore.Bitcoin.Services
                 return run;
             }
 
+            // No start of this ceremony follows the last one that each of these took: the place it keeps for one is free.
+            void TellPlacesAreFree(IEnumerable<KeyValuePair<string, (string SessionId, PreSignedLeaderAuth? Auth)>> took)
+            {
+                foreach (var last in took.GroupBy(t => t.Value, t => t.Key))
+                    _ = AbortDkgAttempt(last.Key.SessionId, leaderAddress, validators.Where(v => last.Contains(v.ValidatorAddress)).ToList(), last.Key.Auth, finished: true);
+            }
+
             for (int attempt = 1; attempt <= attempts; attempt++)
             {
                 SomebodyCountsNoMore();
@@ -1104,8 +1111,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     async Task TellOfEarlierStarts()
                     {
                         await outcome.HeldPlacesLetGo;
-                        foreach (var took in tookPlace.Where(t => !outcome.TookPlace.Contains(t.Key)).GroupBy(t => t.Value, t => t.Key))
-                            _ = AbortDkgAttempt(took.Key.SessionId, leaderAddress, validators.Where(v => took.Contains(v.ValidatorAddress)).ToList(), took.Key.Auth, finished: true);
+                        TellPlacesAreFree(tookPlace.Where(t => !outcome.TookPlace.Contains(t.Key)));
                     }
                     _ = TellOfEarlierStarts();
                     run.Result = outcome.Result;
@@ -1217,15 +1223,18 @@ namespace VerifiedXCore.Bitcoin.Services
                 // Refused in the last attempt because the chain dropped the fee's block meanwhile: one more is made, once the fee is mined again (above).
                 // Not for a web wallet, whose owner signed no other start: sent again then, the fee would be paid for a ceremony that is over.
                 if (attempt == attempts && attempts == mostAttempts && preSignedAuths is not { Count: > 0 } && refusedLast.Count > 0 && DkgPriorityFee.Dropped(paidWith).Count > 0) attempts++;
+                if (attempt == attempts && attempts == mostAttempts && preSignedAuths is not { Count: > 0 } && !feeWanted && !feePaid) attempts = MostAttemptsWithoutAFee(spare);
             }
 
+            // A re-key that ends without its key leaves its vault to the next leader. Its places, kept on for ten minutes, kept the re-keys of the other vaults
+            // out meanwhile. Not a creation's: its owner may begin again with the fee it paid.
+            if (rekeyOf != null) TellPlacesAreFree(tookPlace);
             if (stillWanted?.Invoke() == false) run.Error = "The ceremony was cancelled.";
             var fullForItsNetwork = everyone.Count(v => FullForItsNetwork(v.ValidatorAddress));
             var stillThere = everyone.Count(v => !run.Excluded.ContainsKey(v.ValidatorAddress) && !CountsAsLost(v.ValidatorAddress));
             if (fullForItsNetwork > 0 && stillWanted?.Invoke() != false && ShortfallOf(stillThere) != null && ShortfallOf(stillThere + fullForItsNetwork) == null)
                 run.Error += $" {fullForItsNetwork} validator(s) it needs have as many key ceremonies from this leader's network under way as they take: begin again once some of those have ended.";
             if (startsGoodUntil - TimeUtil.GetTime() < StartsLeftToRunSeconds && stillWanted?.Invoke() != false)
-                if (attempt == attempts && attempts == mostAttempts && preSignedAuths is not { Count: > 0 } && !feeWanted && !feePaid) attempts = MostAttemptsWithoutAFee(spare);
                 run.Error += " Validators take the starts its owner signed for half an hour, which is over or nearly so: prepare and sign it again.";
             if (stillWanted?.Invoke() != false && (feeThatWins.Count > 0 || gavePlaceAway.Count > 0 || asksAgain.Count > 0))
             {

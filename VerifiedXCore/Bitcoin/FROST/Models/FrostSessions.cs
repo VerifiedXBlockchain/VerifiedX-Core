@@ -23,6 +23,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public string? RekeyOf { get; set; }
         /// <summary>A public vault's re-key whose leader held the vault's turn at its start: the block that turn began in (BtcVaultKeyService.TurnHeldSince).</summary>
         internal long? TurnSince;
+        /// <summary>The share of the validators that such a re-key needed then, by which it is known how many it may have to get past (<see cref="FrostDkgAttestation.RekeyParticipation"/>).</summary>
+        internal double RekeyFloor = FrostDkgAttestation.RekeyParticipationShare;
         /// <summary>The leader signed the start in full (<see cref="FrostDkgLeaderAuth"/>): its Round 2 set and share batch must be signed too.</summary>
         public bool LeaderSigned { get; set; }
         /// <summary>The address the start, Round 2 set and share batches are signed by: the coordinator a web wallet's owner named, else the leader.</summary>
@@ -1154,18 +1156,26 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>
         /// How long a re-key's place is kept, in seconds, from the last start that its leader held the vault's turn at. Six minutes, the most an
-        /// attempt takes, for each validator that the lowest floor of a re-key can spare, and an hour for the attempts that are refused.
+        /// attempt takes, for each validator that its floor can spare (<see cref="DKGSession.RekeyFloor"/>), and an hour for the attempts that are refused.
         /// </summary>
-        internal static long RekeyPlaceKeptSeconds()
+        internal static long RekeyPlaceKeptSeconds(double floor)
         {
             var validators = CeremonyValidatorsNow();
-            return 3600 + 360L * (validators - FrostDkgAttestation.RequiredParticipants(validators, FrostDkgAttestation.RekeyParticipationShare));
+            return 3600 + 360L * (validators - FrostDkgAttestation.RequiredParticipants(validators, floor));
         }
+
+        /// <summary>
+        /// Of the <paramref name="slots"/> places that stay with their re-keys (<see cref="RekeyPlaceToTake"/>), for how long the one numbered
+        /// <paramref name="slot"/> stays with this one: a third of them for as long as the longest re-key takes, a third for a sixth of that,
+        /// about an hour, and a third for a sixth of that again. With each of them given for hours, a few leaders that held on and never made a
+        /// key kept every re-key out that took longer than its leader's turn, which one validator that fails slowly is enough for.
+        /// </summary>
+        private static long StaysFor(KeptDkgPlace rekey, int slot, int slots) => RekeyPlaceKeptSeconds(rekey.RekeyFloor) / (3 * slot / slots) switch { 0 => 1, 1 => 6, _ => 36 };
 
         /// <summary>Whether a kept place is its leader's still: not given up, and within the starts, or for a re-key the time, that it is kept for.</summary>
         private static bool IsKept(KeptDkgPlace place, long nowSeconds) => !place.IsAborted && (string.IsNullOrEmpty(place.RekeyOf)
             ? place.Starts < VerifiedXCore.Bitcoin.Services.FrostMPCService.MaxCreationAttempts(CeremonyValidatorsNow())
-            : nowSeconds - place.PaidAt <= RekeyPlaceKeptSeconds());
+            : nowSeconds - place.PaidAt <= RekeyPlaceKeptSeconds(place.RekeyFloor));
 
         /// <summary>Whether a kept place waits for its leader's next start: within its time, and the start that took it last is under way here no more.</summary>
         private static bool WaitsForItsLeader(KeptDkgPlace place, long nowSeconds) => nowSeconds - place.TakenAt <= DKG_PLACE_KEPT_SECONDS && IsKept(place, nowSeconds)
@@ -1230,7 +1240,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             }
             if (kept.TurnSince == null) return;
             place ??= KeepNewPlace(kept, nowSeconds);
-            (place.RekeyOf, place.TurnSince, place.Starts, place.PaidAt) = (kept.RekeyOf, kept.TurnSince, 1, nowSeconds);
+            (place.RekeyOf, place.TurnSince, place.RekeyFloor, place.Starts, place.PaidAt) = (kept.RekeyOf, kept.TurnSince, kept.RekeyFloor, 1, nowSeconds);
         }
 
         /// <summary>
@@ -1253,7 +1263,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         private static void SaveKeptDkgPlaces() => KeptDkgPlaceStore.Save(KeptDkgPlaces.Select(p => new KeptDkgPlaceStore.Place
         {
             KeptFor = p.KeptFor, TakenBy = p.TakenBy, TakenAt = p.TakenAt, Starts = p.Starts, PaidAt = p.PaidAt, SourceIp = p.SourceIp, ContentSigner = p.ContentSigner,
-            RekeyOf = p.RekeyOf, TurnSince = p.TurnSince,
+            RekeyOf = p.RekeyOf, TurnSince = p.TurnSince, RekeyFloor = p.RekeyFloor,
         }).ToList());
 
         /// <summary>The same, after a start of <paramref name="leader"/>: where a place is kept for it.</summary>
@@ -1279,7 +1289,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 KeptDkgPlaces = saved.Select(p => new KeptDkgPlace
                 {
                     KeptFor = p.KeptFor, TakenBy = p.TakenBy, TakenAt = p.TakenAt, Starts = p.Starts, PaidAt = p.PaidAt, SourceIp = p.SourceIp, ContentSigner = p.ContentSigner,
-                    RekeyOf = p.RekeyOf, TurnSince = p.TurnSince,
+                    RekeyOf = p.RekeyOf, TurnSince = p.TurnSince, RekeyFloor = p.RekeyFloor ?? FrostDkgAttestation.RekeyParticipationShare,
                 }).ToArray();
             }
             VerifiedXCore.Utilities.LogUtility.Log($"[FROST] {saved.Count} key ceremony place(s) are kept on after the restart, for leaders that paid the priority fee or held a vault's turn.", "FrostSessionStorage.RestoreKeptDkgPlaces");
@@ -1346,6 +1356,14 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 && Math.Max(s.StartTimestamp, s.LastProgressTimestamp) >= nowSeconds - DKG_UNPROGRESSED_SECONDS));
 
         /// <summary>
+        /// Whether what holds a place counts toward the places <paramref name="leader"/> may have here, of its starts signed in full or of the others.
+        /// So does the place a re-key of its waits for; not a creation's, which its owner paid for.
+        /// </summary>
+        private static bool CountsFor(DKGSession s, string? leader, bool? leaderSigned) => s is KeptDkgPlace kept
+            ? leaderSigned != false && !string.IsNullOrEmpty(kept.RekeyOf) && string.Equals(kept.KeptFor, leader, StringComparison.Ordinal)
+            : string.Equals(s.LeaderAddress, leader, StringComparison.Ordinal) && (leaderSigned == null || s.LeaderSigned == leaderSigned);
+
+        /// <summary>
         /// Why a ceremony start is refused for want of room, age or novelty; null when it may go on. Counted over the
         /// sessions given, so the rule can be tested without the store. With no leader given only what can be judged
         /// before the leader's signature is checked (the validator's total, the start's age) is judged.
@@ -1370,7 +1388,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             var perLeader = rekey ? MAX_REKEY_DKG_SESSIONS_PER_LEADER : MAX_DKG_SESSIONS_PER_LEADER;
             // A leader's signed starts and its unsigned ones have places of their own: an unsigned start's signature may be one
             // the leader gave for something else, carried here by another, and must not fill the places its own node needs.
-            if (underWay.Count(s => string.Equals(s.LeaderAddress, leaderAddress, StringComparison.Ordinal) && (leaderSigned == null || s.LeaderSigned == leaderSigned)) >= perLeader)
+            if (underWay.Count(s => CountsFor(s, leaderAddress, leaderSigned)) >= perLeader)
                 return $"Too many open DKG sessions for this leader (cap {perLeader}). Finish or abandon them first.";
             if (!rekey && !string.IsNullOrEmpty(sourceIp) && underWay.Count(s => string.Equals(s.SourceIp, sourceIp, StringComparison.Ordinal)) >= MAX_DKG_SESSIONS_PER_SOURCE)
                 return $"{NetworkHasAsManyAsItMay} (cap {MAX_DKG_SESSIONS_PER_SOURCE}). Try again shortly.";
@@ -1598,7 +1616,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// holding the turn. A re-key begun in turn, whose place is kept (<see cref="KeptDkgPlace"/>), gives it up after all that are not:
         /// the one whose turn began last, those that are not their vault's first before those that are. Up to half the places stay
         /// theirs whoever asks: a re-key that has to get past many validators runs on for hours after its turn, while each due vault's turn passes
-        /// from one leader to the next. Ranked by the chain, so that every validator keeps the places of the same ones. When every one of them is led in turn, the leader that holds the most gives up one, to a start
+        /// from one leader to the next. Some of these stay for hours, the others for less (<see cref="StaysFor"/>). Ranked by the chain, so that every validator keeps the places of the same ones. When every one of them is led in turn, the leader that holds the most gives up one, to a start
         /// whose leader (<paramref name="leaderAddress"/>) then still holds fewer. The turn of an S3C vault's move does not pass
         /// on: it stays its owner's while the move is open, and owners holding one place each would keep another's move out for
         /// as long as they liked. So where each holds one, a move of a vault (<paramref name="vaultUid"/>) whose owner holds none
@@ -1630,10 +1648,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             KeptDkgPlace? KeptFor(DKGSession s) => kept.FirstOrDefault(p => ReferenceEquals(p, s) || string.Equals(p.TakenBy, s.SessionId, StringComparison.Ordinal));
             var outOfTurn = places.Where(s => !FinishesAtOnce(s) && !string.Equals(HolderOf(s.RekeyOf!), Of(s), StringComparison.Ordinal)).Select(s => (Place: s, Kept: KeptFor(s))).ToList();
             var ranked = outOfTurn.Where(s => s.Kept != null).GroupBy(s => s.Kept!.RekeyOf, StringComparer.Ordinal)
-                .SelectMany(vault => vault.OrderBy(s => s.Kept!.TurnSince).ThenBy(s => Of(s.Place), StringComparer.Ordinal).Select((s, rank) => (s.Place, Rank: rank, s.Kept!.TurnSince, Vault: vault.Key)))
-                .OrderBy(s => s.Rank).ThenBy(s => s.TurnSince).ThenBy(s => s.Vault, StringComparer.Ordinal).Select(s => s.Place).ToList();
-            var stay = ranked.Take(DkgPlaces(rekey: true) / 2).ToHashSet();
-            var gives = Least(outOfTurn.Where(s => s.Kept == null).Select(s => s.Place)) ?? ranked.LastOrDefault(s => !stay.Contains(s));
+                .SelectMany(vault => vault.OrderBy(s => s.Kept!.TurnSince).ThenBy(s => Of(s.Place), StringComparer.Ordinal).Select((s, rank) => (s.Place, Kept: s.Kept!, Rank: rank, Vault: vault.Key)))
+                .OrderBy(s => s.Rank).ThenBy(s => s.Kept.TurnSince).ThenBy(s => s.Vault, StringComparer.Ordinal).ToList();
+            var (stay, slots) = (new HashSet<DKGSession>(), DkgPlaces(rekey: true) / 2);
+            foreach (var s in ranked)
+                if (stay.Count < slots && nowSeconds - s.Kept.PaidAt <= StaysFor(s.Kept, stay.Count, slots)) stay.Add(s.Place);
+            var gives = Least(outOfTurn.Where(s => s.Kept == null).Select(s => s.Place)) ?? ranked.Select(s => s.Place).LastOrDefault(s => !stay.Contains(s));
             if (gives != null || string.IsNullOrEmpty(leaderAddress)) return gives;
             var mine = places.Count(s => string.Equals(Of(s), leaderAddress, StringComparison.Ordinal));
             var ofMost = places.GroupBy(Of, StringComparer.Ordinal).Where(g => g.Count() > mine + 1).OrderByDescending(g => g.Count()).ThenBy(g => g.Key, StringComparer.Ordinal)
@@ -1660,7 +1680,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             var places = DkgPlaceHolders().Where(s => DkgIsUnderWay(s, nowSeconds) && !string.IsNullOrEmpty(s.RekeyOf) && !string.Equals(s.SessionId, exceptSessionId, StringComparison.Ordinal)).ToList();
             var own = places.Where(s => string.Equals(s.LeaderAddress, leaderAddress, StringComparison.Ordinal)).ToList();
             var room = DkgPlaces(rekey: true);
-            if (own.Count == 0 || places.Count > room || (places.Count < room && own.Count < MAX_REKEY_DKG_SESSIONS_PER_LEADER)) return null;
+            if (own.Count == 0 || places.Count > room || (places.Count < room && places.Count(s => CountsFor(s, leaderAddress, null)) < MAX_REKEY_DKG_SESSIONS_PER_LEADER)) return null;
             return own.Where(s => string.Equals(s.RekeyOf, vaultUid, StringComparison.Ordinal) && (s.LeaderSignedTime, s.StartNamesTime).CompareTo((signedAt, namesTime)) < 0 && !HoldsItsShares(s))
                 .OrderBy(s => (s.LeaderSignedTime, s.StartNamesTime)).ThenBy(s => s.SessionId, StringComparer.Ordinal).FirstOrDefault();
         }
@@ -1713,7 +1733,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 var rekey = !string.IsNullOrEmpty(kept.RekeyOf);
                 var underWay = DkgPlaceHolders().Where(s => DkgIsUnderWay(s, nowSeconds) && string.IsNullOrEmpty(s.RekeyOf) != rekey).ToList();
                 var perLeader = rekey ? MAX_REKEY_DKG_SESSIONS_PER_LEADER : MAX_DKG_SESSIONS_PER_LEADER;
-                var overLeader = underWay.Count(s => string.Equals(s.LeaderAddress, kept.LeaderAddress, StringComparison.Ordinal) && s.LeaderSigned == kept.LeaderSigned) > perLeader;
+                var overLeader = underWay.Count(s => CountsFor(s, kept.LeaderAddress, kept.LeaderSigned)) > perLeader;
                 var overSource = !rekey && !string.IsNullOrEmpty(kept.SourceIp)
                     && underWay.Count(s => string.Equals(s.SourceIp, kept.SourceIp, StringComparison.Ordinal)) > MAX_DKG_SESSIONS_PER_SOURCE;
                 if (!overLeader && !overSource) return true;

@@ -54,12 +54,13 @@ namespace VerifiedXCore.Tests
         /// </summary>
         private sealed class Room
         {
-            private sealed class Other { public string Leader = "", Vault = ""; public DKGSession? Session; public long Since, Lasts, RefusedFor; }
+            private sealed class Other { public string Leader = "", Vault = ""; public DKGSession? Session; public long Since, Lasts, RefusedFor; public int Fails; }
 
             private const int Slow = 330;
             private readonly Random _random;
             private readonly List<string> _all;
             private readonly int _vaults;
+            private readonly double _floor;
             private readonly List<Other> _others = new();
             private readonly long _due = 1_000_000;
             private long _began = -1;
@@ -67,16 +68,22 @@ namespace VerifiedXCore.Tests
             public long Now = 1_000_000;
             public readonly string Me;
             public int Failing, PlacesLost, Refused, MostAtOnce, HonestThatRefuse;
+            /// <summary>The first leaders of so many vaults hold on: a start each nine minutes, given up at once, and never a key.</summary>
+            public int HoldOn;
+            /// <summary>With it, the other leaders' re-keys complete once so many of their attempts failed slowly, and their vaults are due no more. Null: they never do.</summary>
+            public int? OthersFail;
+            /// <summary>When each vault had its new key.</summary>
+            public readonly Dictionary<string, long> Done = new();
 
             /// <param name="vaults">How many vaults are due; the first is the one the re-key under test is for.</param>
-            /// <param name="myTurn">Which of its turns this leader's is. The leaders before it never complete their own re-keys.</param>
-            public Room(int validators, int failing, int vaults, int myTurn, int seed)
+            /// <param name="myTurn">Which of its turns this leader's is, none if it is below 0. The leaders before it never complete their own re-keys.</param>
+            public Room(int validators, int failing, double floor, int vaults, int myTurn, int seed)
             {
-                (_random, Failing, _vaults, Me) = (new Random(seed), failing, vaults, $"v0-L{myTurn}");
+                (_random, Failing, _floor, _vaults, Me) = (new Random(seed), failing, floor, vaults, $"v0-L{myTurn}");
                 _all = Validators(validators).Select(v => v.ValidatorAddress).ToList();
                 FrostSessionStorage.CeremonyValidatorsForTests = () => validators;
                 FrostSessionStorage.DueKeysForTests = () => vaults;
-                FrostSessionStorage.RekeyTurnHolderForTests = vault => $"{vault}-L{Turn}";
+                FrostSessionStorage.RekeyTurnHolderForTests = vault => Done.ContainsKey(vault) ? null : $"{vault}-L{Turn}";
                 FrostMPCService.WaitBetweenAttempts = time => { Pass((long)time.TotalSeconds); return Task.CompletedTask; };
                 FrostMPCService.AttemptRunnerForTests = Run;
                 Pass(myTurn * TurnSeconds);
@@ -88,6 +95,7 @@ namespace VerifiedXCore.Tests
             /// <summary>A start as the validator's route takes it (FrostStartup).</summary>
             private DKGSession? Start(string leader, string vault)
             {
+                if (Done.ContainsKey(vault)) return null;
                 var (id, holds) = ("s" + ++_ids, $"{vault}-L{Turn}" == leader);
                 var own = FrostSessionStorage.KeptPlaceFor(leader, true, vault, Now) ?? FrostSessionStorage.EarlierRekeyAttempt(vault, leader, true, Now, Now, id, Now);
                 var why = FrostSessionStorage.DkgStartRefusal(FrostSessionStorage.DkgPlaceHolders().Where(s => !ReferenceEquals(s, own)), Now, id, Now, leader, "ip", vault, true, countRoom: own == null);
@@ -98,7 +106,7 @@ namespace VerifiedXCore.Tests
                 if (why != null) return null;
                 var session = new DKGSession
                 {
-                    SessionId = id, SmartContractUID = "uid" + id, LeaderAddress = leader, RekeyOf = vault, TurnSince = holds ? Turn * 30 : null, LeaderSigned = true, StartTimestamp = Now, LastProgressTimestamp = Now,
+                    SessionId = id, SmartContractUID = "uid" + id, LeaderAddress = leader, RekeyOf = vault, TurnSince = holds ? Turn * 30 : null, RekeyFloor = _floor, LeaderSigned = true, StartTimestamp = Now, LastProgressTimestamp = Now,
                     LeaderSignedTime = Now, StartNamesTime = Now, RequiredThreshold = 67, ParticipantAddresses = _all, SourceIp = "ip",
                 };
                 var kept = FrostSessionStorage.KeepDkgStart(session, s => FrostSessionStorage.SettleDkgPlace(take, s, Now, out _), Now, out _) == FrostSessionStorage.DkgKeep.Kept;
@@ -116,7 +124,15 @@ namespace VerifiedXCore.Tests
 
             private static void GiveUp(DKGSession s) { FrostSessionStorage.AbortDkg(s); FrostSessionStorage.DKGSessions.TryRemove(s.SessionId, out _); }
 
-            private void Pass(long seconds, DKGSession? mine = null, long since = 0)
+            private void Completes(Other other)
+            {
+                Done.Add(other.Vault, Now);
+                foreach (var over in _others.Where(o => o.Vault == other.Vault && o.Session is { IsAborted: false })) GiveUp(over.Session!);
+                foreach (var told in _others.Where(o => o.Vault == other.Vault && o.Session != null)) FrostSessionStorage.GiveBackDkgPlace(told.Session!.SessionId, told.Leader, told.Leader);
+                _others.RemoveAll(o => o.Vault == other.Vault);
+            }
+
+            public void Pass(long seconds, DKGSession? mine = null, long since = 0)
             {
                 for (var end = Now + seconds; Now < end;)
                 {
@@ -124,8 +140,20 @@ namespace VerifiedXCore.Tests
                     if (mine != null) Steps(mine, Now - since);
                     foreach (var other in _others.OrderBy(_ => _random.Next()).ToList())
                     {
-                        if (other.Session is { IsAborted: false } runs && Now - other.Since < other.Lasts) { Steps(runs, Now - other.Since); continue; }
-                        if (other.Session is { IsAborted: false } over) GiveUp(over);
+                        if (Done.ContainsKey(other.Vault)) continue;
+                        if (int.Parse(other.Vault[1..]) < HoldOn && other.Leader.EndsWith("-L0", StringComparison.Ordinal))
+                        {
+                            if (other.Since > 0 && Now - other.Since < 540) continue;
+                            if (Start(other.Leader, other.Vault) is { } holdsOn) GiveUp(holdsOn);
+                            other.Since = Now;
+                            continue;
+                        }
+                        if (other.Session is { IsAborted: false } runs && Now - other.Since < (other.Fails == OthersFail ? 60 : other.Lasts)) { Steps(runs, Now - other.Since); continue; }
+                        if (other.Session is { IsAborted: false } over)
+                        {
+                            if (other.Fails++ == OthersFail) { Completes(other); continue; }
+                            GiveUp(over);
+                        }
                         (other.Session, other.Since, other.Lasts) = (Start(other.Leader, other.Vault), Now, Lasts());
                         // A coordinator goes on asking for two minutes in all.
                         if (other.Session != null) other.RefusedFor = 0;
@@ -133,7 +161,7 @@ namespace VerifiedXCore.Tests
                     }
                     for (; _began < Turn; _began++)
                         for (var v = 0; v < _vaults; v++)
-                            if ($"v{v}-L{_began + 1}" is var leader && leader != Me)
+                            if ($"v{v}-L{_began + 1}" is var leader && leader != Me && !Done.ContainsKey("v" + v))
                                 _others.Add(new Other { Leader = leader, Vault = "v" + v });
                     MostAtOnce = Math.Max(MostAtOnce, _others.Count(o => o.Session != null));
                 }
@@ -186,14 +214,14 @@ namespace VerifiedXCore.Tests
         [InlineData(512, 0.80, 10, 0)]
         [InlineData(350, 0.80, 1, 7)]
         [InlineData(512, 0.80, 1, 2)]
-        [InlineData(512, 0.80, 1, 4)]
+        [InlineData(512, 0.80, 1, 3)]
         public async Task ARekeyWithAsManyFailingSlowlyAsItCanSpare_Completes_WhileTheTurnPassesOn(int validators, double share, int vaults, int leadersBefore)
         {
             var needed = FrostDkgAttestation.RequiredParticipants(validators, share);
             for (var seed = 1; seed <= 3; seed++)
             {
                 Clear();
-                var room = new Room(validators, validators - needed, vaults, leadersBefore, seed);
+                var room = new Room(validators, validators - needed, share, vaults, leadersBefore, seed);
                 var began = room.Now;
                 var run = await FrostMPCService.CoordinateDKGCeremony("key", room.Me, Validators(validators), 67, participantShortfall: k => k >= needed ? null : $"Only {k} of the {needed} needed", rekeyOf: "v0");
                 Assert.True(run.Result != null, $"seed {seed}, after {(room.Now - began) / 3600.0:0.0} hours, {run.Attempts} attempts, place lost {room.PlacesLost} times, start refused {room.Refused} times, {room.MostAtOnce} others at once: {run.Error}");
@@ -202,17 +230,37 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// The first leaders of some vaults hold on to their places and never make a key, as many as there are places that stay. The re-keys that take
+        /// longer than their leader's turn, for two validators that fail slowly, are kept waiting for minutes, not for as long as the longest re-key may take.
+        /// </summary>
+        [Theory]
+        [InlineData(512, 4, 3)]
+        [InlineData(512, 6, 3)]
+        [InlineData(350, 10, 8)]
+        public void LeadersThatHoldOn_KeepNoVaultsReKeyOut_ForHours(int validators, int vaults, int holdOn)
+        {
+            for (var seed = 1; seed <= 3; seed++)
+            {
+                Clear();
+                var room = new Room(validators, 0, FrostDkgAttestation.PublicParticipationShare, vaults, myTurn: -1, seed) { HoldOn = holdOn, OthersFail = 2 };
+                var began = room.Now;
+                while (room.Done.Count < vaults && room.Now - began < 6 * 3600) room.Pass(60);
+                Assert.True(room.Done.Count == vaults && room.Now - began <= 2 * 3600, $"seed {seed}: {room.Done.Count} of {vaults} vaults have their new key after {(room.Now - began) / 3600.0:0.0} hours");
+            }
+        }
+
         private long _now = 1_000_000;
 
         /// <summary>A start that this validator, which has seven places, takes; <paramref name="turnSince"/> when its leader holds the vault's turn.</summary>
-        private DKGSession Begins(string leader, string vault, long? turnSince = null, DKGSession? inPlaceOf = null)
+        private DKGSession Begins(string leader, string vault, long? turnSince = null, DKGSession? inPlaceOf = null, double floor = FrostDkgAttestation.RekeyParticipationShare)
         {
             FrostSessionStorage.CeremonyValidatorsForTests = () => 512;
             FrostSessionStorage.DueKeysForTests = () => 1;
             var id = Guid.NewGuid().ToString();
             var session = new DKGSession
             {
-                SessionId = id, SmartContractUID = "uid" + id, LeaderAddress = leader, RekeyOf = vault, TurnSince = turnSince, LeaderSigned = true, StartTimestamp = _now, LastProgressTimestamp = _now,
+                SessionId = id, SmartContractUID = "uid" + id, LeaderAddress = leader, RekeyOf = vault, TurnSince = turnSince, RekeyFloor = floor, LeaderSigned = true, StartTimestamp = _now, LastProgressTimestamp = _now,
                 LeaderSignedTime = _now, StartNamesTime = _now, RequiredThreshold = 67, ParticipantAddresses = new() { "xS0", "xS1", "xS2" },
             };
             Assert.Equal(FrostSessionStorage.DkgKeep.Kept, FrostSessionStorage.KeepDkgStart(session, s => FrostSessionStorage.SettleDkgPlace(inPlaceOf, s, _now, out _), _now, out _));
@@ -256,6 +304,88 @@ namespace VerifiedXCore.Tests
             // Their vault's key is due no more: nothing is kept for them.
             FrostSessionStorage.RekeyTurnHolderForTests = _ => null;
             Assert.NotNull(GivesItsPlace());
+        }
+
+        /// <summary>
+        /// Of the three places that stay in a room of seven, one is given for as long as the longest re-key may take by its floor, one for a sixth of that and one for
+        /// a sixth of that again. A re-key past the time of its own gives its place up as any later one does, and the next in line has what is left.
+        /// </summary>
+        [Theory]
+        [InlineData(FrostDkgAttestation.PublicParticipationShare, 21_960)]
+        [InlineData(FrostDkgAttestation.SteppedRekeyParticipationPercent / 100.0, 40_320)]
+        public void ThePlacesThatStay_AreGivenForHours_ForAnHourOrTwo_AndForMinutes(double floor, long longest)
+        {
+            FrostSessionStorage.RekeyTurnHolderForTests = vault => vault + "-inTurn";
+            var (began, leaders) = (_now, new List<string> { "a", "b", "c", "d" });
+            for (var i = 0; i < leaders.Count; i++) FrostSessionStorage.AbortDkg(Begins(leaders[i], "v" + i, i, floor: floor));
+            // Who gives a place up, the last in line first, until only those that stay are left.
+            List<string> Stay()
+            {
+                var (places, gave) = (FrostSessionStorage.DkgPlaceHolders().Where(p => FrostSessionStorage.DkgIsUnderWay(p, _now)).ToList(), new HashSet<DKGSession>());
+                while (FrostSessionStorage.RekeyPlaceToTake(places.Where(p => !gave.Contains(p)), _now, "xNew", "v0") is { } gives) gave.Add(gives);
+                return places.Except(gave).Cast<KeptDkgPlace>().Select(p => p.KeptFor).ToList();
+            }
+            void After(long seconds)
+            {
+                while (_now < began + seconds)
+                {
+                    _now = Math.Min(_now + 500, began + seconds);
+                    for (var i = 0; i < leaders.Count; i++) FrostSessionStorage.AbortDkg(Begins(leaders[i], "v" + i, floor: floor));
+                }
+            }
+            Assert.Equal(new[] { "a", "b", "c" }, Stay());
+            After(longest / 36);
+            Assert.Equal(new[] { "a", "b", "c" }, Stay());
+            After(longest / 36 + 1);
+            Assert.Equal(new[] { "a", "b" }, Stay());
+            leaders.Add("e");
+            FrostSessionStorage.AbortDkg(Begins("e", "v4", 5, floor: floor));
+            Assert.Equal(new[] { "a", "b", "e" }, Stay());
+            After(longest / 6);
+            Assert.Equal(new[] { "a", "b" }, Stay());
+            After(longest / 6 + 1);
+            Assert.Equal(new[] { "a", "e" }, Stay());                               // e has an hour of its own from b's end on
+            After(longest);
+            Assert.Equal(new[] { "a" }, Stay());
+            Assert.NotNull(Kept("a"));
+            _now++;
+            Assert.Null(Kept("a"));
+        }
+
+        /// <summary>The place that waits for a re-key's next start counts among the two its leader may have here: with it and one other, there is no third.</summary>
+        [Fact]
+        public void APlaceThatWaits_IsOneOfItsLeadersTwo()
+        {
+            FrostSessionStorage.RekeyTurnHolderForTests = _ => "xTurn";
+            string? Refusal(string leader, string vault, DKGSession? own = null) =>
+                FrostSessionStorage.DkgStartRefusal(FrostSessionStorage.DkgPlaceHolders().Where(s => !ReferenceEquals(s, own)), _now, "new", _now, leader, "ip", vault, true);
+            FrostSessionStorage.AbortDkg(Begins("leader", "v0", 0));
+            Assert.Null(Refusal("leader", "v1"));
+            Begins("leader", "v1");
+            Assert.StartsWith("Too many open DKG sessions for this leader (cap 2)", Refusal("leader", "v2"));
+            Assert.Null(Refusal("leader", "v0", own: Kept("leader")));                // the one it waits for
+            Assert.Null(Refusal("other", "v2"));
+            // Two starts at once each found room: the second is not kept.
+            var third = new DKGSession { SessionId = "third", SmartContractUID = "uid3", LeaderAddress = "leader", RekeyOf = "v2", LeaderSigned = true, StartTimestamp = _now, LastProgressTimestamp = _now, ParticipantAddresses = new() };
+            Assert.Equal(FrostSessionStorage.DkgKeep.LeaderPlacesFull, FrostSessionStorage.KeepDkgStart(third, _ => true, _now, out _));
+            Begins("leader", "v0");
+        }
+
+        /// <summary>
+        /// Where a place waits for one of its re-keys, a leader's next attempt at another, whose last one was not told to be given up, takes that one's place:
+        /// beside it, it would be the leader's third.
+        /// </summary>
+        [Fact]
+        public void BesideAPlaceThatWaits_TheNextAttemptTakesTheLastOnesPlace()
+        {
+            FrostSessionStorage.RekeyTurnHolderForTests = _ => "xTurn";
+            FrostSessionStorage.AbortDkg(Begins("leader", "v0", 0));
+            var last = Begins("leader", "v1");
+            _now += 60;
+            Assert.Same(last, FrostSessionStorage.EarlierRekeyAttempt("v1", "leader", true, _now, _now, "new", _now));
+            Begins("leader", "v1");
+            Assert.True(last.IsAborted);
+            Assert.NotNull(Kept("leader"));
         }
 
         /// <summary>The place a leader left behind is given before that of a ceremony that runs, both begun out of turn or of no vault that is due.</summary>
@@ -371,12 +501,12 @@ namespace VerifiedXCore.Tests
             try
             {
                 FrostSessionStorage.RekeyTurnHolderForTests = _ => "xTurn";
-                Begins("leader", "v0", 30);
+                Begins("leader", "v0", 30, floor: 0.80);
                 FrostSessionStorage.DKGSessions.Clear();
                 FrostSessionStorage.ForgetDkgStarts();
                 Assert.Null(Kept("leader"));
                 FrostSessionStorage.RestoreKeptDkgPlaces(_now + 30);
-                Assert.Equal(("v0", 30L, _now), (Kept("leader")!.RekeyOf, Kept("leader")!.TurnSince, Kept("leader")!.PaidAt));
+                Assert.Equal(("v0", 30L, _now, 0.80), (Kept("leader")!.RekeyOf, Kept("leader")!.TurnSince, Kept("leader")!.PaidAt, Kept("leader")!.RekeyFloor));
                 Assert.Null(FrostSessionStorage.KeptPlaceFor("leader", true, null, _now));
                 Assert.Null(GivesItsPlace());
             }
