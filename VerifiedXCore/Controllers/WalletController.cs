@@ -92,10 +92,16 @@ namespace VerifiedXCore.Controllers
             catch (Exception ex) { return StatusCode(500, new { success = false, message = ApiErrorText.For(ex) }); }
         }
 
+        /// <summary>The address's vBTC contracts. When there are more than one answer goes over, its header X-Next is what to ask with as after for the next ones.</summary>
         [HttpGet("api/vbtc/{address}")]
-        public IActionResult GetVBTC(string address)
+        public IActionResult GetVBTC(string address, [FromQuery] long after = 0)
         {
-            try { return Ok(WalletVbtcService.GetVBTCContracts(address)); }
+            try
+            {
+                var contracts = WalletVbtcService.GetVBTCContracts(address, out var next, after);
+                if (next != null) Response.Headers["X-Next"] = next.ToString();
+                return Ok(contracts);
+            }
             catch (Exception ex) { return StatusCode(500, new { error = ApiErrorText.For(ex) }); }
         }
 
