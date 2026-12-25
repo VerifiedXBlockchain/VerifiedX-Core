@@ -101,7 +101,7 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         /// <summary>
         /// Holds the withdrawal requests in <paramref name="removed"/> that this validator gave a share for, before the
-        /// blocks go. Returns how many were held. Throws when a request cannot be saved or the evidence cannot be read:
+        /// blocks go. Returns how many were held, on disk. Throws when a request cannot be saved or the evidence cannot be read:
         /// the caller must not remove the blocks then, or a signed-for request would be lost with them.
         /// </summary>
         public static int Hold(IEnumerable<Block> removed)
@@ -134,6 +134,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                     ConsoleWriterService.Output(line);
                 }
             }
+            // The blocks are deleted for good after this, and what they held is then only here.
+            if (held > 0 && StoreCheckpoint.OnDisk(DbContext.DB_vBTC, StoreCheckpoint.RepairWait) is { } why)
+                throw new System.IO.IOException($"what is held is not known to be on disk: {why}");
             return held;
         }
 

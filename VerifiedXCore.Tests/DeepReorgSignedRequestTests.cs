@@ -220,7 +220,20 @@ namespace VerifiedXCore.Tests
             Assert.Equal(1, EscrowDebits(vault.Uid, Minter.Address, 0.0003M));
             Assert.Empty(SignedRequestCarry.Held());
 
+            // Nor one that has saved it and does not know it on disk: the block would be gone there, and what is held not yet.
             SignedRequestCarry.SignedFor = _priorSignedFor;
+            var priorWait = StoreCheckpoint.RepairWait;
+            var release = StoreCheckpointTests.HoldTheLogWriter(DbContext.DB_vBTC);
+            try
+            {
+                StoreCheckpoint.RepairWait = TimeSpan.FromMilliseconds(300);
+                Assert.False(await SnapshotRestoreUtility.TryRestoreAsync(slotHeight));
+                Assert.False(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+                Assert.True(StateTreiStatusService.IsSynced());
+                Assert.NotNull(BlockchainData.GetBlockByHeight(requestHeight));
+            }
+            finally { StoreCheckpoint.RepairWait = priorWait; release(); }
+
             Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(slotHeight));
             Assert.Null(BlockchainData.GetBlockByHeight(requestHeight));
             Assert.Equal(request.Hash, Assert.Single(SignedRequestCarry.Held()).TxHash);
