@@ -68,12 +68,12 @@ namespace VerifiedXCore.Tests
         private List<Seat> Office => _seats.Take(5).ToList();
 
         /// <summary>
-        /// The network of ten with its committee in office, seen by the node of the seat after them. The first checkpoints are
+        /// The network, of ten or more, with its committee in office, seen by the node of the seat after them. The first checkpoints are
         /// carried as they should be: 61 is final.
         /// </summary>
-        private async Task NetworkWithCommittee()
+        private async Task NetworkWithCommittee(int seats = 10)
         {
-            await Network(10, Start);
+            await Network(seats, Start);
             (Globals.VreeActivationHeight, Globals.VrfSeedHeight, Globals.CertEnforceHeight) = (1, Start + Globals.VrfAnchorLagBlocks, 1); // an election's seed is block Start's
             CasterMembershipStore.InvalidateCache();
             VreeService.ResetForTests();
@@ -236,6 +236,15 @@ namespace VerifiedXCore.Tests
             Assert.True(Finality.LastFinal()!.Epoch >= 90);
         }
 
+        /// <summary>The committee carries each vote this node passes on to it two blocks later.</summary>
+        private static void CarryWhatIsPassedOn(List<(FinalityVotePool.Received Vote, long At)> due) => FinalityVoteService.Post = (_, json) =>
+        {
+            var m = Newtonsoft.Json.JsonConvert.DeserializeObject<FinalityVoteMessage>(json)!;
+            Assert.True(FinalityVote.TryParse(m.Text, out var v, out _));
+            lock (due) if (due.All(d => d.Vote.Vote.Text != v!.Text)) due.Add((new FinalityVotePool.Received(v!, m.Signature), Globals.LastBlock.Height + 2));
+            return Task.FromResult<string?>("held");
+        };
+
         /// <summary>
         /// Three seats are away and the committee carries the votes of six, one fewer than needed. The tenth shows its vote to every seat
         /// but the committee's, in time or too late for the seats to pass it on. Passed on it is carried and finality goes on; too
@@ -248,18 +257,67 @@ namespace VerifiedXCore.Tests
         {
             await NetworkWithCommittee();
             var due = new List<(FinalityVotePool.Received Vote, long At)>();
-            FinalityVoteService.Post = (_, json) =>                                               // the committee carries what is passed on to it
-            {
-                var m = Newtonsoft.Json.JsonConvert.DeserializeObject<FinalityVoteMessage>(json)!;
-                Assert.True(FinalityVote.TryParse(m.Text, out var v, out _));
-                lock (due) if (due.All(d => d.Vote.Vote.Text != v!.Text)) due.Add((new FinalityVotePool.Received(v!, m.Signature), Globals.LastBlock.Height + 2));
-                return Task.FromResult<string?>("held");
-            };
+            CarryWhatIsPassedOn(due);
             var hiding = _seats[9].Address;
             await RunCommittee(Opens(95), _ => _seats.Take(6).Append(_seats[9]), (_, votes, tip) => votes.Where(v => v.Vote.Voter != hiding).Select(v => (v, tip + 2)), NotBlamed,
                 s => s.Address == hiding ? shownAfter : 0, due: due);
             Assert.Equal(shownAfter == 4, due.Any(d => d.Vote.Vote.Voter == hiding));
             Assert.Equal(shownAfter == 4, Finality.LastFinal()!.Epoch >= 90);
+        }
+
+        /// <summary>
+        /// Of sixty seats, forty needed, twenty are away and eighteen show their votes to this node alone, which passes on sixteen a
+        /// turn. With a turn at every block the committee gets them all, and finality goes on. With one turn in time it gets sixteen, as
+        /// what is sent later is lost: the other two are no proof against it, whether every second checkpoint is justified or none.
+        /// </summary>
+        [Theory]
+        [InlineData(true, false)]
+        [InlineData(false, false)]
+        [InlineData(false, true)]
+        public async Task VotesThisNodeHadNoTimeToPassOn_AreNoProofAgainstTheCommittee(bool turnAtEveryBlock, bool everySecondJustified)
+        {
+            await NetworkWithCommittee(60);
+            var due = new List<(FinalityVotePool.Received Vote, long At)>();
+            CarryWhatIsPassedOn(due);
+            var carries = FinalityVoteService.Post;
+            static long After(long tip) => tip - Opens(FinalityVoteService.TargetEpochAt(tip));
+            FinalityVoteService.Post = (ip, json) => turnAtEveryBlock || After(Globals.LastBlock.Height) == 5 ? carries(ip, json) : Task.FromResult<string?>(null);
+            var hiding = _seats.Skip(22).Take(18).Select(s => s.Address).ToHashSet();
+            await RunCommittee(Opens(78), _ => _seats.Take(40), (target, votes, tip) => votes.Where(v => !hiding.Contains(v.Vote.Voter) || (everySecondJustified && target % 2 == 0)).Select(v => (v, tip + 2)), NotBlamed,
+                noTurn: tip => !turnAtEveryBlock && After(tip) is > 5 and < 9, due: due);
+            Assert.True(due.Count(d => hiding.Contains(d.Vote.Vote.Voter)) > 0);
+            Assert.Equal(turnAtEveryBlock, Finality.LastFinal()!.Epoch > 62);
+        }
+
+        /// <summary>
+        /// A committee of thirty seats, twenty needed, carries none of the votes for every second checkpoint. This node has one turn in time
+        /// to pass sixteen of them on: all it heard count, as so many do not hide theirs.
+        /// </summary>
+        [Fact]
+        public async Task MoreVotesThanThisNodeHadTimeToPassOn_AreAProof_WhenNoneIsCarried()
+        {
+            await NetworkWithCommittee(30);
+            await RunCommittee(Opens(75), _ => _seats, Dishonest(Carrying.EveryOther), noTurn: tip => tip - Opens(FinalityVoteService.TargetEpochAt(tip)) is > 5 and < 9);
+            Assert.StartsWith("nothing became final", Finality.CommitteeCensorsVotes(Globals.LastBlock.Height));
+        }
+
+        /// <summary>
+        /// This node was behind at three checkpoints and passed their votes on too late. Then its chain is set back by more than a
+        /// checkpoint. What it passed on by the tip it had before does not become in time by that.
+        /// </summary>
+        [Fact]
+        public async Task ARollback_MakesNothingPassedOnInTime()
+        {
+            await NetworkWithCommittee();
+            var cut = _seats.Skip(5).Select(s => s.Address).ToHashSet();
+            static bool Behind(long tip) => FinalityVoteService.TargetEpochAt(tip) is var t && t % 2 == 1 && tip > Opens(t);
+            await RunCommittee(Opens(74), _ => _seats, (target, votes, tip) => votes.Where(v => target % 2 == 0 || !cut.Contains(v.Vote.Voter)).Select(v => (v, tip + 2)), NotBlamed,
+                noTurn: tip => Behind(tip) && FinalityVoteService.TargetEpochAt(tip - 6) != FinalityVoteService.TargetEpochAt(tip), seconds: h => Behind(h - 1) ? 1 : 12);
+            var tip = Globals.LastBlock;
+            Globals.LastBlock = BlockchainData.GetBlockByHeight(Opens(67) - 1)!;                  // for one look of its loop
+            await FinalityVoteService.StepAsync();
+            Globals.LastBlock = tip;
+            await RunCommittee(tip.Height + 2, _ => _seats.Take(0), Honest, NotBlamed);
         }
 
         /// <summary>
@@ -337,6 +395,7 @@ namespace VerifiedXCore.Tests
                 var target = FinalityVoteService.TargetEpochAt(h - 1);
                 if (h - 1 == Opens(target))
                     foreach (var v in _seats.Skip(3).Select(s => Vote(s, 61, target))) Assert.Null(FinalityVotePool.Receive(v.Vote.Text, v.Signature));
+                _seconds += 12;
                 await Apply(h);
                 NotBlamed(h);
             }

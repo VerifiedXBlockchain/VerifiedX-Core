@@ -326,6 +326,7 @@ namespace VerifiedXCore.Tests
                         Globals.ValidatorAddress = s.Address;
                         txs.Add(Signed(s, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, VBTCValidatorHeartbeatService.HeartbeatData(new { ValidatorAddress = s.Address, IPAddress = "8.8.8.8", FrostPublicKey = s.Pub, IsS3C = false }, h)));
                     }
+                _seconds += 12;
                 await Apply(h, txs.ToArray());
             }
         }

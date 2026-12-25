@@ -443,7 +443,7 @@ namespace VerifiedXCore.Services
                 var uncarried = !SeatRollCall.Active(tipHeight + 1) ? mayCount.Count
                     : !SeatRollCallService.WasPassedOn(target) ? 0
                     : mayCount.Count * 3 > voters.Count ? mayCount.Count
-                    : mayCount.Count(r => SeatRollCallService.WasPassedOn(r.Vote));
+                    : mayCount.Count(r => SeatRollCallService.WasPassedOn(r.Vote.Voter, target));
                 var counted = Votes(db).Find(x => x.TargetEpoch == target && x.SourceEpoch == source.Epoch && x.Counted).ToList()
                     .Count(x => Countable(x.Voter, voters, targetHeight, db));
                 if (uncarried == 0 || uncarried + counted < need) { QuorumSeen.TryRemove(target, out _); continue; }
@@ -461,11 +461,12 @@ namespace VerifiedXCore.Services
         /// Whether blocks held back votes that would have justified checkpoint <paramref name="target"/>: from one source, those
         /// carried before voting for the next checkpoint began are fewer than needed, and those of <paramref name="heard"/> (votes
         /// that count on this chain) carried later or not at all make up the difference. A voter with another vote carried for the
-        /// checkpoint adds nothing: a block takes one of each. Where every vote heard was carried nothing was held back, whatever
+        /// checkpoint adds nothing: a block takes one of each. Nor does one whose vote was not <paramref name="passedOn"/> to the
+        /// committee, unless those left are more than a third of the voters: so many do not hide theirs. Where every vote heard was carried nothing was held back, whatever
         /// the count needed is by now (<paramref name="atHeight"/>): seats suspended since lower it. <paramref name="votersBySource"/>
         /// keeps the voters of each source read, for the next checkpoint asked about.
         /// </summary>
-        internal static bool HeldBack(long target, IEnumerable<FinalityVote> heard, long atHeight, Dictionary<long, List<string>> votersBySource, LiteDatabase? db = null)
+        internal static bool HeldBack(long target, IEnumerable<FinalityVote> heard, Func<string, bool> passedOn, long atHeight, Dictionary<long, List<string>> votersBySource, LiteDatabase? db = null)
         {
             var targetHeight = FinalityVote.HeightOf(target);
             var rows = Votes(db).Find(x => x.TargetEpoch == target).ToDictionary(x => x.Voter, StringComparer.Ordinal);
@@ -478,7 +479,9 @@ namespace VerifiedXCore.Services
                 if (!votersBySource.TryGetValue(link.Key, out var voters)) votersBySource[link.Key] = voters = VotersFor(link.Key, db, atHeight);
                 var need = Need(voters.Count);
                 var carried = inTime.Count(a => Countable(a, voters, targetHeight, db));
-                if (carried < need && carried + others.Count(a => Countable(a, voters, targetHeight, db) && BondHoldsNow(a, atHeight - 1, db)) >= need) return true;
+                if (carried >= need) continue;
+                var left = others.Where(a => Countable(a, voters, targetHeight, db) && BondHoldsNow(a, atHeight - 1, db)).ToList();
+                if (carried + (left.Count * 3 > voters.Count ? left.Count : left.Count(passedOn)) >= need) return true;
             }
             return false;
         }
