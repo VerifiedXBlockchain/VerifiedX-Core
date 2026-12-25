@@ -232,6 +232,40 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Right after a restart, when this node has counted no row's reads: 12 valid payments carrying heavy contract code,
+        /// older than two larger mints, keep them out of no proposal: both are in the first.
+        /// </summary>
+        [Fact]
+        public async Task AfterARestart_LargerMints_AreProposedFirst_BesidePaymentsCarryingHeavyCode()
+        {
+            try
+            {
+                ClockStandsStill();
+                ContractReadRules();
+                await Start();
+                var now = Now;
+                for (var i = 0; i < 12; i++)
+                {
+                    var from = Funded();
+                    var bodies = Enumerable.Range(0, 21).Select(_ => new { Data = HeavyBody(NewContractUid(), from.Address, 1, 13, "\nvar x = = 1\n") }).ToArray(); // each with a line that does not compile
+                    var payment = Sign(new Transaction
+                    {
+                        FromAddress = from.Address, ToAddress = AKey().Address, Amount = (0.1M).ToNormalizeDecimal(), Nonce = 0, TransactionType = TransactionType.TX,
+                        Data = JsonConvert.SerializeObject(bodies),
+                    }, from, now - 100 + i);
+                    Assert.True(await PeerTakes(payment), "a payment carrying code is taken");
+                }
+                var mints = new[] { AMint(heavy: true, now - 20), AMint(heavy: true, now - 19) };
+                foreach (var m in mints) Assert.True(await PeerTakes(m));
+                ContractAdmissionReads.Forget(); // a node just restarted has counted none of their reads
+                Assert.Null(ContractAdmissionReads.BlockUnitsOf(mints[0].Hash));
+
+                Assert.Equal(1, await ProposalTheyAreIn(mints, 6));
+            }
+            finally { RestoreLanes(); }
+        }
+
+        /// <summary>
         /// From the read allowance's height a Recover(), a heartbeat and a validator registration carrying no contract code keep
         /// their place in the priority lane; one carrying code takes its turn with the rest lane's readers.
         /// </summary>
