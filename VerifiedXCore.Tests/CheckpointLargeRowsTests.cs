@@ -254,7 +254,7 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A block of small accounts, the budget's worth, beside 66 contracts of 15 vote topics folded where they are met, all at
+        /// A block of small accounts, the budget's worth, beside 66 contracts of 15 vote topics written once and folded where they are met, all at
         /// one height: once what the folds hold ahead reaches the allowance, each part lists only what the allowance can still
         /// take, so the fold lists about the places of the rows it takes, not a part of 512 for each of its last rows. At a scale
         /// of 16.
@@ -267,7 +267,8 @@ namespace VerifiedXCore.Tests
             var accounts = CheckpointAccumulator.FoldBudget / CheckpointAccumulator.RowUnit;
             var uids = Enumerable.Range(0, 66).Select(t => Uid($"token{t}")).ToList();
             foreach (var uid in uids) SeedToken(uid, Address("token owner"), 15);
-            Assert.InRange(WorkOfContract(uids[0]), CheckpointAccumulator.RowUnit + 1, CheckpointAccumulator.FoldWhereMetWork);
+            // Written once, a contract is folded where it is met up to the large-row line (the written-again line is for rows written again).
+            Assert.InRange(WorkOfContract(uids[0]), CheckpointAccumulator.RowUnit + 1, CheckpointAccumulator.LargeRowWork);
             await Apply(Gate + 1);
             await Apply(Gate + 2);
             At(Gate + 2, () =>

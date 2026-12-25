@@ -89,7 +89,7 @@ namespace VerifiedXCore.Tests
                 foreach (var k in Enumerable.Range(set * accounts, accounts)) Assert.True(trei.UpdateSafe(Holder(k, 1M + h)));
                 var rows = Enumerable.Range(set * ledger, ledger).Select(k => Ledger(h, k, "twice")).ToList();
                 if (i < sets) VaultLedgerStore.Entries().InsertBulk(rows); else Assert.Equal(rows.Count, VaultLedgerStore.Entries().Update(rows));
-            }));
+            }), lastWritten: accounts);   // the accounts written again in the last block written, passed there: its own keys
         }
 
         /// <summary>
@@ -149,12 +149,18 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// 9,500 vaults, the contract row of each written again in every block by 380 transfers over 25 vaults each, beside the
-        /// transfers' 19,000 ledger rows and 380 payers' accounts: vaults of 20 validators, folded where they are met, which the
-        /// budget holds beside the ledger rows (at 1/48, over the last 48 blocks); vaults of 512, passed after their first fold
-        /// (at 1/192, over the last 12 blocks).
+        /// transfers' 19,000 ledger rows and 380 payers' accounts: vaults of 3 validators, folded where they are met, which the
+        /// budget holds beside the ledger rows; vaults of 20 and more, passed after their first fold, so the ledger rows behind
+        /// them are not held back (at 1/48 over the last 48 blocks; the largest at 1/192 over the last 12).
         /// </summary>
         [Theory]
+        [InlineData(3, 48, 48)]
         [InlineData(20, 48, 48)]
+        [InlineData(25, 48, 48)]
+        [InlineData(35, 48, 48)]
+        [InlineData(50, 48, 48)]
+        [InlineData(160, 192, 12)]
+        [InlineData(300, 192, 12)]
         [InlineData(512, 192, 12)]
         public async Task VaultsOfManyValidators_WrittenAgainInEveryBlock_BesideTheirTransfersRows(int validators, int small, int blocks)
         {
@@ -166,14 +172,14 @@ namespace VerifiedXCore.Tests
             At(Seed, () => { for (var v = 0; v < vaults; v++) scs.InsertSafe(new SmartContractStateTrei { SmartContractUID = Uid($"v{v}"), OwnerAddress = Address("owner"), MinterAddress = Address("owner"), ContractData = body }); });
             var work = CheckpointAccumulator.WorkOf(DbContext.DB_SmartContractStateTrei.GetCollection(DbContext.RSRV_SCSTATE_TREI).FindAll().First());
             Out.WriteLine($"{vaults:N0} vaults of {validators} validators, a body of {body.Length:N0} characters: {work} units a row");
-            Assert.True(validators < 100 ? work <= CheckpointAccumulator.FoldWhereMetWork : work > CheckpointAccumulator.FoldWhereMetWork && work <= CheckpointAccumulator.LargeRowWork);
+            Assert.True(work <= CheckpointAccumulator.LargeRowWork && (validators > 3) == (work > CheckpointAccumulator.FoldWhereMetWork));
             var trei = StateData.GetAccountStateTrei();
             await AnEpoch(blocks, (h, i) => At(h, () =>
             {
                 foreach (var c in scs.FindAll().ToList()) { c.OwnerAddress = Address($"owner {h % 3}"); Assert.True(scs.UpdateSafe(c)); }
                 VaultLedgerStore.Entries().InsertBulk(Enumerable.Range(0, ledger).Select(k => Ledger(h, k, $"x{h}")));
                 Assert.Equal(payers, trei.InsertBulkSafe(Enumerable.Range(0, payers).Select(k => new AccountStateTrei { Id = 3_000_000 + i * payers + k, Key = Address($"payer {h} {k}"), Balance = 1M, StateRoot = "root" }).ToList()));
-            }), lastWritten: validators < 100 ? 0 : vaults);   // vaults passed in the last block written are its own keys
+            }), lastWritten: work > CheckpointAccumulator.FoldWhereMetWork ? vaults : 0);   // vaults passed in the last block written are its own keys
         }
 
         private static void SeedTokenAt(string uid, string owner, int topics, long h) =>

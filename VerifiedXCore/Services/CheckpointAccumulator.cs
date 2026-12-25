@@ -90,15 +90,16 @@ namespace VerifiedXCore.Services
         internal static int LargeRowWork = 32 * RowUnit;
         /// <summary>
         /// The work of a key's rows up to which a fold folds a row where it meets it though its key was folded already in the
-        /// epoch (above it the row is passed for a small row's work and its key folded once later): 6 small rows' work. Passing
-        /// costs a small row more than folding a cheap row again. A full block of transfers over 25 vaults each writes the
-        /// contract rows of up to 9,500 vaults again: those of up to about 400 validators (a body of about 735 characters a
-        /// validator) are folded where they are met, a row still behind when it is written again once, at its latest value;
-        /// larger ones are passed for a small row's work each. An account of up to about 70 tokens written again is folded where
-        /// it is met. Over the searched mixes of up to three kinds of rows, transfers over the same 3,800 or 9,500
-        /// vaults of 3 to 512 validators in every block leave the checkpoint at most a few hundred keys.
+        /// epoch (above it the row is passed for a small row's work and its key folded once later): a small row and a half.
+        /// Derived from the budget: a full block of 380 transfers over 25 vaults each writes 19,000 ledger rows and 380 payers'
+        /// accounts (19,380 small rows) and the contract rows of up to 9,500 vaults again, which come before the ledger rows of
+        /// their height; what the budget leaves for each of those vault rows is 26 units. A vault row written again that costs
+        /// more than that and is folded where it is met in every block holds back the ledger rows behind it, block after block;
+        /// passed (16 units) it is not. So the line is under 26, with a margin: vault rows of up to 3 validators (20 units) are
+        /// folded where they are met, larger ones passed. An account of more than a few tokens written again is passed too, and
+        /// its key folded with what the budget leaves.
         /// </summary>
-        internal static int FoldWhereMetWork = 6 * RowUnit;
+        internal static int FoldWhereMetWork = 24;
         /// <summary>The seeks one read transaction of the rows' store serves (<see cref="ReadKeys"/>).</summary>
         internal const int SeeksPerReadTransaction = 2_000;
         /// <summary>Test seam: false turns the fold off (each checkpoint then reads all its epoch's keys, as before).</summary>
