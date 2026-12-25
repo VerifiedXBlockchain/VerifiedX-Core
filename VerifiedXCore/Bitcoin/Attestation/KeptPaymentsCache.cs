@@ -609,7 +609,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// The vault's kept payments written after <paramref name="afterHeight"/> (BtcAttestStore.EachPaymentChangedSince), packed one at a time,
         /// held by nobody; null once what they hold counts more than <paramref name="mostUnits"/> (BtcWithdrawals.SizeOf), read no further.
-        /// <paramref name="unitsRead"/> is what was read either way.
+        /// <paramref name="unitsRead"/> is what was read, and with null one more than <paramref name="mostUnits"/>: the store gives those
+        /// payments in an order of its own, and how far past the most its reading went depends on it, so every node counts that alike.
         /// </summary>
         internal static KeptSet? ChangedSince(string scUID, long afterHeight, long seenFrom, long mostUnits, LiteDatabase? db, out long unitsRead)
         {
@@ -623,7 +624,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 count++;
                 items += (whole.Outputs?.Count ?? 0) + (whole.Inputs?.Count ?? 0);
                 unitsRead = count + (items + BtcWithdrawals.OutputsPerUnit - 1) / BtcWithdrawals.OutputsPerUnit;
-                if (unitsRead > mostUnits) return null;
+                if (unitsRead > mostUnits) { unitsRead = mostUnits + 1; return null; }
                 payments.Add(Pack(ViewOf(whole), store!, share: false));
             }
             return KeptSet.Of(payments);

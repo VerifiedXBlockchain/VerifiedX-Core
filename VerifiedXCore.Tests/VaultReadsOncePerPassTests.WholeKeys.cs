@@ -30,6 +30,39 @@ namespace VerifiedXCore.Tests
             foreach (var doc in Enumerable.Reverse(all)) rows.Insert(doc);
         }
 
+        /// <summary>
+        /// The payments written since a mark, more than a mark may read: what reading them counts is the same whatever order the store holds
+        /// them in (one more than the most), though how far the read went before it stopped is not.
+        /// </summary>
+        [Fact]
+        public async Task TooManyPaymentsSinceAMark_CountTheSame_WhateverOrderTheStoreHoldsThem()
+        {
+            await Start();
+            var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+            StateWriteContext.SetHeight(Tip);
+            for (var n = 0; n < 12; n++)
+                BtcAttestStore.SavePayment(new VaultPaymentRow
+                {
+                    Txid = NBitcoin.Crypto.Hashes.DoubleSHA256(System.Text.Encoding.UTF8.GetBytes($"{vault.Uid}|since|{n}")).ToString(), SmartContractUID = vault.Uid, TxHex = "",
+                    Inputs = new List<string> { new string('c', 64) + ":" + n }, InputSats = 100_000, BitcoinHeight = 1, SeenAtVfxHeight = Tip,
+                    Outputs = Enumerable.Range(0, n % 4 == 0 ? 400 : 1).Select(o => new BtcTxOutput { ScriptHex = "0014" + new string('d', 40), Sats = 600 + o }).ToList(),
+                });
+            StateWriteContext.Clear();
+            long Counted()
+            {
+                KeptPaymentsCache.ForgetAll();
+                Assert.Null(KeptPaymentsCache.ChangedSince(vault.Uid, Tip - 1, 0, 20, null, out var units));
+                return units;
+            }
+            var asWritten = Counted();
+            var payments = DbContext.DB_BtcAttest.GetCollection(BtcAttestStore.Payments);
+            var all = payments.FindAll().ToList();
+            payments.DeleteAll();
+            foreach (var doc in Enumerable.Reverse(all)) payments.Insert(doc);
+            Assert.Equal(asWritten, Counted());
+            Assert.Equal(21, asWritten);
+        }
+
         [Fact]
         public async Task TiedHeldRowsOfALargeVault_StartTheSamePasses_WhateverOrderTheStoreHoldsThem_AlsoAfterASnapshotRestore()
         {
