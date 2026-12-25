@@ -442,6 +442,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// other row and before the height, so such a row reads, and commits, as it did.
         /// </summary>
         public long? CancelRequestedAtVfxHeight { get; set; }
+        /// <summary>
+        /// From Globals.WithdrawalMatchBudgetHeight, on a large vault's row (BtcWithdrawals.IsLargeVault): matched in its vault's turn to every
+        /// kept payment and not paid. While the vault is no shorter than <see cref="MatchMark.ShortSats"/> with no less backing than
+        /// <see cref="MatchMark.BackingSats"/>, the same key rows and the same given back, only payments written after the mark's height
+        /// are matched to it (none older can pay it then); otherwise it waits for its vault's next turn. Null elsewhere and below the height.
+        /// </summary>
+        public MatchMark? MatchMark { get; set; }
         /// <summary>The coins its live transactions spend, each once, in the order they name them.</summary>
         public List<string> LiveCoins() => Pins.Where(p => !p.Dead).SelectMany(p => p.Inputs).Distinct(StringComparer.Ordinal).ToList();
         public string? SettledTxid { get; set; }
@@ -477,6 +484,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// on after a deep VFX rewind has not seen the request whose payment this is. The id is "txid|scUID". Never deleted;
     /// one is claimable for <see cref="BtcAttestRules.RememberedPaymentBlocks"/> blocks after it was seen.
     /// </summary>
+    /// <summary>What a large vault's turn found for a row it matched and nothing paid (VaultWithdrawalRow.MatchMark), all from the state.</summary>
+    public sealed class MatchMark
+    {
+        /// <summary>The block of the turn: payments written after it are matched to the row as any are.</summary>
+        public long Height { get; set; }
+        /// <summary>The most the vault may be short (sats), and the least backing it may hold, for the mark to stand.</summary>
+        public long ShortSats { get; set; }
+        public long BackingSats { get; set; }
+        /// <summary>How many key rows the vault had, and what the row had been given back, at the turn.</summary>
+        public int KeyRows { get; set; }
+        public long GivenBackSats { get; set; }
+        /// <summary>Since when the row has waited: kept when the mark falls void, so the row keeps its place.</summary>
+        public long Since { get; set; }
+        /// <summary>It no longer stands (the vault got shorter, its keys or the row's given back changed, or too much was written since): the row waits for its vault's turn.</summary>
+        public bool Void { get; set; }
+    }
+
     public sealed class VaultPaymentRow
     {
         [BsonId] public string Id { get; set; } = "";
@@ -1084,6 +1108,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             Interlocked.Increment(ref _withdrawalWrites);
             if (!reasonOnly) BtcWithdrawals.DropNote(row.Ref);
             if (row.State != VaultWithdrawalState.Waiting) row.HeldSinceVfxHeight = null; // held only while waiting (set from Globals.WithdrawalMatchBudgetHeight)
+            if (row.State != VaultWithdrawalState.Waiting) row.MatchMark = null; // and marked: a row reopened is matched at its vault's next turn
             // No figure of a vault's held coins reads a withdrawal row (HeldCoinsVersion).
             if (!(reasonOnly && row.State == VaultWithdrawalState.Waiting)) NoteWritten(keepsHeldCoins: true);
             // What is noted of its coins goes when it is no longer fixed on them, and is noted again when it is again.
@@ -1257,7 +1282,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Tests only: how many kept payments were read one by one.</summary>
         internal static long PaymentReadsForTests => Interlocked.Read(ref _paymentReads);
 
-        public static void SavePayment(VaultPaymentRow row, LiteDatabase? db = null)
+        public static void SavePayment(VaultPaymentRow row, LiteDatabase? db = null) => SavePayment(row, db, null);
+
+        /// <summary>
+        /// What the store held of a payment before it is saved, as its writer knows it: none (a new one), or one seen at
+        /// <paramref name="SeenAtVfxHeight"/> (its outputs and coins never change). Keeps the vaults' sums in step without reading it again.
+        /// </summary>
+        internal readonly record struct PaymentWas(bool New, long SeenAtVfxHeight);
+
+        internal static void SavePayment(VaultPaymentRow row, LiteDatabase? db, PaymentWas? was)
         {
             if (row.IsMatchingView) throw new InvalidOperationException($"Kept payment {row.Id}: a matching view is never written (read it whole).");
             KeptPaymentsCache.NoteWriting();
@@ -1265,9 +1298,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             row.LastModifiedHeight = StateWriteContext.StampHeight;
             NoteWritten();
             var payments = (db ?? Db).GetCollection<VaultPaymentRow>(Payments);
-            var was = PaymentSizesBuilt(db ?? Db) ? payments.FindById(row.Id) : null;
+            var built = PaymentSizesBuilt(db ?? Db);
+            var stored = !built ? null : was is { } known ? (known.New ? null : new VaultPaymentRow { SmartContractUID = row.SmartContractUID, SeenAtVfxHeight = known.SeenAtVfxHeight, Outputs = row.Outputs, Inputs = row.Inputs })
+                : payments.FindById(row.Id);
             payments.Upsert(row);
-            NotePaymentSize(db ?? Db, was, row); // in the same transaction as the row
+            if (built) NotePaymentSize(db ?? Db, stored, row); // in the same transaction as the row
             KeptPaymentsCache.NoteWritten(row, db); // and after: a read between the two is not kept, and what is kept of it changes
             NoteWritten(); // and after, as for a coin
         }
@@ -1317,19 +1352,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal const string PaymentChangedIndexName = "PaymentVaultChanged";
 
         /// <summary>
-        /// The vault's kept payments written after <paramref name="afterHeight"/> and seen from <paramref name="seenFrom"/>: new ones, ones
-        /// confirmed again, claimed or given back, dropped or no longer dropped. In the order <see cref="PaymentsOfSeenSince"/> gives them.
+        /// The vault's kept payments written after <paramref name="afterHeight"/> and seen from <paramref name="seenFrom"/>, one at a time as
+        /// the index on the vault and the block a payment was last written in gives them: new ones, ones confirmed again, claimed, dropped or
+        /// no longer dropped. Only those are read.
         /// </summary>
-        internal static List<VaultPaymentRow> PaymentsChangedSince(string scUID, long afterHeight, long seenFrom, LiteDatabase? db = null)
+        internal static IEnumerable<VaultPaymentRow> EachPaymentChangedSince(string scUID, long afterHeight, long seenFrom, LiteDatabase? db = null)
         {
             var d = db ?? Db;
-            var col = d.GetCollection<VaultPaymentRow>(Payments);
             var collation = d.Collation;
-            static string Key(string vault, long height) => (vault.Length <= 200 ? vault : "|long") + "|" + height.ToString("D19", System.Globalization.CultureInfo.InvariantCulture);
-            var changed = col.Find(DbQuery.Between(PaymentChangedIndexExpression, Key(scUID, Math.Max(0, afterHeight)), (scUID.Length <= 200 ? scUID : "|long") + "|" + new string('9', 20)))
-                .Where(x => x.LastModifiedHeight > afterHeight && x.SeenAtVfxHeight >= seenFrom && !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0)
-                .Select(x => x.Id).ToHashSet(StringComparer.Ordinal);
-            return changed.Count == 0 ? new List<VaultPaymentRow>() : EachPaymentSeenSince(scUID, seenFrom, db).Where(x => changed.Contains(x.Id)).ToList();
+            var vaultKey = scUID.Length <= 200 ? scUID : "|long";
+            var from = vaultKey + "|" + Math.Max(0, afterHeight + 1).ToString("D19", System.Globalization.CultureInfo.InvariantCulture);
+            var to = vaultKey + "|" + long.MaxValue.ToString("D19", System.Globalization.CultureInfo.InvariantCulture);
+            foreach (var row in d.GetCollection<VaultPaymentRow>(Payments).Find(DbQuery.Between(PaymentChangedIndexExpression, from, to)))
+                if (row.LastModifiedHeight > afterHeight && row.SeenAtVfxHeight >= seenFrom && !string.IsNullOrEmpty(row.SmartContractUID)
+                    && collation.Compare(row.SmartContractUID, scUID) == 0)
+                    yield return row;
         }
 
         // ── Each vault's kept payments by size: node-local, derived from the payments, never in a snapshot or a commitment ──────────

@@ -880,12 +880,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     if (unmatched != null) unmatched[key] = BtcAttestStore.WritesVersion;
                     return false;
                 }
+                var wasSeenAt = kept.SeenAtVfxHeight;
                 kept.Dropped = false;
                 kept.BitcoinHeight = spend.BitcoinHeight;
                 kept.SeenAtVfxHeight = vfxHeight;
                 kept.ReportHash = report?.Hash;
                 kept.ReportTimestamp = report?.Timestamp ?? 0;
-                BtcAttestStore.SavePayment(kept, db);
+                BtcAttestStore.SavePayment(kept, db, new BtcAttestStore.PaymentWas(false, wasSeenAt));
                 MarkKeptOpen(key);
                 if (unmatched != null) unmatched[key] = BtcAttestStore.WritesVersion;
                 return false;
@@ -896,7 +897,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 Txid = spend.Txid, SmartContractUID = vault, TxHex = spend.TxHex ?? "", Inputs = inputs.ToList(), InputSats = inputSats,
                 Outputs = spend.Outputs.Select(o => new BtcTxOutput { ScriptHex = o.ScriptHex, Sats = o.Sats }).ToList(),
                 BitcoinHeight = spend.BitcoinHeight, SeenAtVfxHeight = vfxHeight, ReportHash = report?.Hash, ReportTimestamp = report?.Timestamp ?? 0,
-            }, db);
+            }, db, new BtcAttestStore.PaymentWas(true, 0)); // none was kept (read above)
             MarkKeptOpen(key);
             if (unmatched != null) unmatched[key] = BtcAttestStore.WritesVersion;
             SCLogUtility.Log($"Vault {vault}: Bitcoin transaction {spend.Txid} spent its coins and paid nothing open on it; kept for a request or exit part for what it paid, for {BtcAttestRules.RememberedPaymentBlocks} blocks.", "BtcWithdrawals.AttributeSpend()");
@@ -942,6 +943,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var budgeted = MatchBudgeted(vfxHeight, db);
             if (budgeted && !evenIfSpent && MatchSpent(row.SmartContractUID, vfxHeight, db)) return false;
             if (budgeted) ClaimsMatchedForTests++;
+            // A large vault's row: matched at its vault's turn, and between turns to the payments written since (from the height).
+            if (IsLargeVault(row.SmartContractUID, vfxHeight, db)) return ClaimOnLargeVault(row, vfxHeight, db, ref figure, budgeted || MatchCountedOutsidePass(vfxHeight, db));
             var set = PaymentsSeenSince(row.SmartContractUID, vfxHeight - BtcAttestRules.RememberedPaymentBlocks, vfxHeight, db);
             // What matching this row reads of them: the views of its destination (KeptPaymentsCache.Reduced), the same answers as whole ones.
             var kept = KeptPaymentsCache.Reduced(set, row.DestinationScriptHex!, OwnScriptsOf(row.SmartContractUID, db));
@@ -954,7 +957,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var seenFrom = vfxHeight - BtcAttestRules.RememberedPaymentBlocks;
                 if (!budgeted || (_chargedPayments ??= new HashSet<string>(StringComparer.Ordinal)).Add($"{seenFrom}|{row.SmartContractUID}"))
                     ChargePaymentsRead(row.SmartContractUID, SizeOf(set));
-                ChargeMatch(row.SmartContractUID, PinMatchCharge + OpenPaymentsTo(row, kept, db));
+                ChargeMatch(row.SmartContractUID, PinMatchCharge + OpenPaymentsCharge(row, kept, db));
             }
             if (!PaymentIndexOffForTests) return ClaimRememberedPaymentIndexed(row, kept, vfxHeight, db, ref figure);
             VaultPaymentRow? lastPassedOver = null;
@@ -1004,7 +1007,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         private static bool MatchHeldBack(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db) =>
             MatchBudgeted(vfxHeight, db) && MatchSpent(row.SmartContractUID, vfxHeight, db) && BtcAttestRules.PaysByDestination(vfxHeight)
-            && row.State == VaultWithdrawalState.Waiting && !row.IsSweep && !string.IsNullOrEmpty(row.DestinationScriptHex);
+            && row.State == VaultWithdrawalState.Waiting && !row.IsSweep && !string.IsNullOrEmpty(row.DestinationScriptHex)
+            || HeldForVaultTurn(row, vfxHeight, db); // a large vault's row without a standing mark: at its vault's turn
 
         /// <summary>
         /// A waiting row takes a kept payment that pays it: the payment is claimed by it and settles it. One matched as a view
@@ -1022,7 +1026,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 KeptPaymentsCache.NoteClaimed(payment);
             }
             whole.ClaimedByRef = row.Ref;
-            BtcAttestStore.SavePayment(whole, db);
+            // Read whole from the store just now when matched as a view; otherwise as read: its sizes and when it was seen are as stored.
+            BtcAttestStore.SavePayment(whole, db, payment.IsMatchingView ? new BtcAttestStore.PaymentWas(false, whole.SeenAtVfxHeight) : null);
             SettleByPayment(row, whole.Txid, whole.TxHex, whole.Inputs, whole.InputSats, whole.Outputs, paid, report, vfxHeight, db);
         }
 
@@ -1414,7 +1419,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             foreach (var payment in BtcAttestStore.PaymentsConfirmedAbove(bitcoinHeight, db).OrderBy(p => p.Id, StringComparer.Ordinal))
             {
                 payment.Dropped = true;
-                BtcAttestStore.SavePayment(payment, db);
+                BtcAttestStore.SavePayment(payment, db, new BtcAttestStore.PaymentWas(false, payment.SeenAtVfxHeight)); // read just now
             }
         }
 

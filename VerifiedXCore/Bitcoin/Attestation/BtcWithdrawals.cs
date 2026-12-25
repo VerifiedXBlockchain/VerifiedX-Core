@@ -202,7 +202,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var pin = row.Pins.FirstOrDefault(p => !p.Dead && string.Equals(p.Txid, txid, StringComparison.OrdinalIgnoreCase));
             if (pin == null) return (false, "Only the Bitcoin transaction fixed in state for this withdrawal may be signed");
             if (signingAtHeight != null && row.CancelRequestedAtVfxHeight != null)
-                return (false, "Its exit's cancel is taken: it is closed at its turn, matched to the payments Bitcoin shows first; nothing is signed for it");
+                return (false, row.IsBridgeExit
+                    ? "Its exit's cancel is taken: it is closed at its turn, matched to the payments Bitcoin shows first; nothing is signed for it"
+                    : "Its cancel is taken: it is closed at its vault's turn, matched to the payments Bitcoin shows first; nothing is signed for it");
             if (signingAtHeight != null && signingAtHeight.Value < pin.PinnedAtVfxHeight + BtcWithdrawalSigner.SettleBlocks)
                 return (false, $"This transaction was fixed at block {pin.PinnedAtVfxHeight}; it is signed from block {pin.PinnedAtVfxHeight + BtcWithdrawalSigner.SettleBlocks}, once the block that fixed it has settled");
             if (signingAtHeight != null && VerifiedXCore.Services.Finality.BitcoinActRefusal(pin.PinnedAtVfxHeight) is { } notFinal)
@@ -622,6 +624,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         ExpireExit(row, vfxHeight, db); // an exit is failed as a whole, once
                 }
                 RetryWaitingForTakeover(vfxHeight, db);
+                RunLargeVaultTurn(vfxHeight, db); // from Globals.WithdrawalMatchBudgetHeight: one large vault's rows matched, before they are tried
                 RetryHeldByPinBudget(vfxHeight, db); // from Globals.VaultPinBudgetHeight
                 PayBackShares(vfxHeight, db); // from Globals.VaultShortfallSharedFromStartHeight
                 RefundUnpaidExitParts(vfxHeight, db); // from Globals.ExitPartRefundHeight
@@ -710,7 +713,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static bool ResolveCancelTaken(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db)
         {
             // Within the closes' allowance (CloseAllowance), not the vault's share: closes never hold back the vault's other rows.
-            if (ClosesSpent(vfxHeight, db))
+            // A large vault's row without a standing mark: closed at its vault's turn, when it has been matched to every payment.
+            if (ClosesSpent(vfxHeight, db) || HeldForVaultTurn(row, vfxHeight, db))
             {
                 NoteWaiting(row, PinBudgetWaitingReason, vfxHeight, db);
                 return false;
@@ -824,7 +828,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (row.WaitingReason == reason) return;
             // From Globals.WithdrawalMatchBudgetHeight, when it was first held back by the budget (HeldInTurn); none once it waits for anything else.
             if (vfxHeight >= Globals.WithdrawalMatchBudgetHeight)
-                row.HeldSinceVfxHeight = reason == PinBudgetWaitingReason ? vfxHeight : null;
+                // A row waiting again for its large vault's turn keeps the place its mark held.
+                row.HeldSinceVfxHeight = reason != PinBudgetWaitingReason ? null : row.MatchMark is { } mark && mark.Since < vfxHeight ? mark.Since : vfxHeight;
             else if (row.HeldSinceVfxHeight != null && reason != PinBudgetWaitingReason) row.HeldSinceVfxHeight = null;
             row.WaitingReason = reason;
             if (KeepNote(row, vfxHeight, db)) return;
@@ -835,6 +840,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <remarks><paramref name="vaultsOfCoins"/>, when given, is told the vault of each coin it holds (PinInPass).</remarks>
         private static void Pin(VaultWithdrawalRow row, BtcCanonicalTx tx, long vfxHeight, LiteDatabase? db, HashSet<string>? vaultsOfCoins = null)
         {
+            if (CheckFixesAgainstKeptForTests) CheckNotPaidAlready(row, "fixed on coins", vfxHeight, db);
             ChargePinWork(vfxHeight, PinFixCharge + PinCoinWriteCharge * tx.Inputs.Count);
             foreach (var outpoint in tx.Inputs)
             {
@@ -887,6 +893,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             row.State = VaultWithdrawalState.Settled;
             row.SettledTxid = txid;
             row.ClosedAtVfxHeight = vfxHeight;
+            // Paid: a cancel taken before is spent. Kept, a rewind that drops the payment would leave the row pinned and never signed.
+            row.CancelRequestedAtVfxHeight = null;
             NoteShareToReturn(row, txid, vfxHeight, db);
             BtcAttestStore.SaveWithdrawal(row, db);
             ReleasePinnedCoins(row, db); // those of the request's other transactions; the ones this transaction spent are Spent already
@@ -932,6 +940,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Closes a request that will never be paid (void, expired, cancelled): its coins are freed and its requester refunded.</summary>
         private static void Close(VaultWithdrawalRow row, VaultWithdrawalState state, long vfxHeight, LiteDatabase? db, string why)
         {
+            if (CheckFixesAgainstKeptForTests && state is VaultWithdrawalState.Cancelled or VaultWithdrawalState.Expired) CheckNotPaidAlready(row, $"closed {state}", vfxHeight, db);
+            OnClosingForTests?.Invoke(row, db);
             row.State = state;
             row.ClosedAtVfxHeight = vfxHeight;
             row.WaitingReason = why;

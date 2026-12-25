@@ -102,8 +102,10 @@ namespace VerifiedXCore.Tests
         {
             var prior = (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.WithdrawalMatchBudgetHeight, Globals.VreeActivationHeight,
                 Globals.ExitHolderControlHeight, Globals.ExitCancelBeforePinHeight, BtcWithdrawalSigner.SettleBlocksOverride);
+            var refundHeight = Globals.ExitPartRefundHeight;
             try
             {
+                Globals.ExitPartRefundHeight = 1; // the exit records its burner, whom a part is refunded to by rule
                 BtcWithdrawalSigner.SettleBlocksOverride = 10;
                 await Start();
                 if (VerifiedXCore.Data.BlockchainData.GetBlockByHeight(0) == null)
@@ -136,12 +138,13 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(VaultWithdrawalState.Settled, Part(burn, a.Uid).State);
                 Assert.Equal(pay.GetHash().ToString(), Part(burn, a.Uid).SettledTxid);
                 Assert.Equal(VaultWithdrawalState.Void, Part(burn, b.Uid).State);
-                Assert.NotNull(Part(burn, b.Uid).ExitRefundedAtVfxHeight); // the other part refunded by rule
+                Assert.True(Part(burn, b.Uid).ExitRefundedAtVfxHeight > 0, "the other part is not refunded by rule");
                 Assert.False(Record(burn).IsFailedRecord);
                 Assert.False((await Verify(Refund(burn, 400_000, HolderAddress, VBTCBridgeRefundState.HolderCancelledReason), Tip + 1)).Ok); // not the whole burn
             }
             finally
             {
+                Globals.ExitPartRefundHeight = refundHeight;
                 BtcWithdrawals.PinBudgetStartsUsedForTests = null;
                 (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.WithdrawalMatchBudgetHeight, Globals.VreeActivationHeight,
                     Globals.ExitHolderControlHeight, Globals.ExitCancelBeforePinHeight, BtcWithdrawalSigner.SettleBlocksOverride) = prior;

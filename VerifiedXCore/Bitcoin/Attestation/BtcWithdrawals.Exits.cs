@@ -512,14 +512,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
-        /// An exit that was never pinned and is past its window: its parts are closed, its locks restored (and left in
-        /// use: nothing is wrong with them), and its record marked failed so that it can be made again. From
-        /// <see cref="Globals.ExitPartTakeoverHeight"/> an exit whose part was voided after it had a transaction waits
-        /// until the voiding spend is buried: that transaction is signed, and failed sooner its exit could be made again
-        /// elsewhere and paid twice should a reorganisation drop the spend. Once it is buried the exit is fixed again on its
-        /// vaults' free coins if they can pay it, and failed otherwise.
-        /// </summary>
-        /// <summary>
         /// An exit whose holder's cancel was taken while a part of it was held (from Globals.WithdrawalMatchBudgetHeight, CancelExit), at its
         /// turn: every waiting part is matched to its vault's kept payments first, within the closes' allowance (<see cref="CloseAllowance"/>;
         /// while it is spent the exit stays held). When none was paid, the exit is cancelled as before (coins and locks back, the burn
@@ -528,7 +520,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         private static bool ResolveExitCancel(VaultWithdrawalRow anyPart, List<VaultWithdrawalRow> parts, long vfxHeight, LiteDatabase? db)
         {
-            if (ClosesSpent(vfxHeight, db))
+            // Each waiting part on a large vault matched at its vault's turn first, and its mark standing (HeldForVaultTurn).
+            if (ClosesSpent(vfxHeight, db) || parts.Any(p => HeldForVaultTurn(p, vfxHeight, db)))
             {
                 foreach (var part in parts.Where(p => p.State == VaultWithdrawalState.Waiting)) NoteWaiting(part, PinBudgetWaitingReason, vfxHeight, db);
                 return false;
@@ -548,13 +541,35 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return any;
             });
             parts = BtcAttestStore.ExitParts(anyPart.RequestHash, anyPart.RequestVfxHeight, db).OrderBy(p => p.Ref, StringComparer.Ordinal).ToList();
-            if (!paid && !parts.Any(p => p.State == VaultWithdrawalState.Settled))
+            var paidOnce = paid || parts.Any(p => p.State == VaultWithdrawalState.Settled) || PaidForOnce(exit, parts);
+            if (!paidOnce)
             {
                 CancelExitNow(exit, parts, vfxHeight, db);
                 return false;
             }
-            const string why = "its holder cancelled the exit, and a payment Bitcoin showed paid another part of it first";
-            foreach (var part in parts.Where(p => p.State is VaultWithdrawalState.Waiting or VaultWithdrawalState.Pinned))
+            // Bitcoin has paid for the exit once (its burn consumed, a part refunded by rule or fixed on a live transaction): never
+            // cancelled as a whole, or the burn would be neither exited nor refunded. Its open parts are closed by rule, each once, and
+            // not while a part's voiding spend may still be dropped (its earlier transaction could then confirm as well).
+            if (parts.Any(p => p.State is VaultWithdrawalState.Waiting or VaultWithdrawalState.Pinned && VoidingSpendNotBuried(p, db)))
+            {
+                foreach (var part in parts.Where(p => p.State == VaultWithdrawalState.Waiting)) NoteWaiting(part, PinBudgetWaitingReason, vfxHeight, db);
+                return false;
+            }
+            // A part is refunded by rule to the exit's burner on Base (as RefundUnpaidExitParts requires one). With none recorded the cancel
+            // is spent, and the parts not paid are fixed and paid as any paying exit's.
+            if (string.IsNullOrEmpty(exit.BaseBurner))
+            {
+                foreach (var part in parts.Where(p => p.CancelRequestedAtVfxHeight != null))
+                {
+                    part.CancelRequestedAtVfxHeight = null;
+                    BtcAttestStore.SaveWithdrawal(part, db);
+                }
+                return paid;
+            }
+            var why = parts.Any(p => p.State == VaultWithdrawalState.Settled)
+                ? "its holder cancelled the exit, and a payment Bitcoin showed paid another part of it first"
+                : "its holder cancelled the exit after Bitcoin had paid for it once";
+            foreach (var part in parts.Where(p => p.State is VaultWithdrawalState.Waiting or VaultWithdrawalState.Pinned && !RefundedByRule(p)))
             {
                 ReleasePinnedCoins(part, db);
                 CloseWhatRestedOnItsOtherTransactions(part, null, vfxHeight, db);
@@ -563,6 +578,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return true;
         }
 
+        /// <summary>
+        /// An exit that was never pinned and is past its window: its parts are closed, its locks restored (and left in
+        /// use: nothing is wrong with them), and its record marked failed so that it can be made again. From
+        /// <see cref="Globals.ExitPartTakeoverHeight"/> an exit whose part was voided after it had a transaction waits
+        /// until the voiding spend is buried: that transaction is signed, and failed sooner its exit could be made again
+        /// elsewhere and paid twice should a reorganisation drop the spend. Once it is buried the exit is fixed again on its
+        /// vaults' free coins if they can pay it, and failed otherwise.
+        /// </summary>
         private static void ExpireExit(VaultWithdrawalRow anyPart, long vfxHeight, LiteDatabase? db)
         {
             var exitTxHash = anyPart.RequestHash;
@@ -622,6 +645,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static bool RefundedByRule(VaultWithdrawalRow part) => part.ExitRefundedAtVfxHeight > 0;
 
         /// <summary>
+        /// Whether Bitcoin has paid for an exit once, though no part is settled now: its burn consumed (a settlement a rewind took back),
+        /// a part refunded by rule, or a part fixed on a transaction still live. Such an exit is never cancelled as a whole (ResolveExitCancel).
+        /// </summary>
+        private static bool PaidForOnce(VBTCBridgeBtcExitState exit, List<VaultWithdrawalRow> parts) =>
+            VerifiedXCore.Bitcoin.Models.VBTCBridgeConsumedBurn.IsConsumed(parts.FirstOrDefault()?.ExitBurnHash ?? exit.BaseBurnTxHash) || parts.Any(RefundedByRule)
+            || parts.Any(p => p.State == VaultWithdrawalState.Pinned && p.Pins.Any(pin => !pin.Dead && !pin.IsRelease));
+
+        /// <summary>
         /// From Globals.ExitPartRefundHeight, every <see cref="BtcAttestRules.TakeRetryBlocks"/> blocks: a part of an exit
         /// that is paying (another part paid, pinned or refunded), voided and reopened, and still waiting
         /// <see cref="BtcAttestRules.ExitPartRefundBlocks"/> Bitcoin blocks after its voiding spend is buried, is tried once
@@ -672,6 +703,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         private static void RefundPartByRule(VaultWithdrawalRow part, VBTCBridgeBtcExitState exit, string why, long vfxHeight, LiteDatabase? db)
         {
+            OnClosingForTests?.Invoke(part, db);
             part.State = VaultWithdrawalState.Void;
             part.ClosedAtVfxHeight = vfxHeight;
             part.ExitRefundedAtVfxHeight = vfxHeight;
@@ -738,8 +770,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
             VBTCBridgeConsumedBurn.TryMarkConsumed(row.ExitBurnHash, "BTC_EXIT_COMPLETE", report?.Hash ?? "", vfxHeight);
 
             var exit = VBTCBridgeBtcExitState.GetByBurnHash(row.ExitBurnHash ?? "");
-            if (exit == null || exit.IsComplete || !IsPartOf(row, exit)) return;
             var parts = BtcAttestStore.ExitParts(row.RequestHash, row.RequestVfxHeight, db).OrderBy(p => p.Ref, StringComparer.Ordinal).ToList();
+            // The exit is paying: its holder's cancel, if taken, is spent on every part (the parts not paid are closed by rule at its
+            // turn, or fixed). Kept, a rewind that drops this payment would leave the exit cancelled with its burn consumed.
+            foreach (var part in parts.Where(p => p.CancelRequestedAtVfxHeight != null && p.Ref != row.Ref))
+            {
+                part.CancelRequestedAtVfxHeight = null;
+                BtcAttestStore.SaveWithdrawal(part, db);
+            }
+            if (exit == null || exit.IsComplete || !IsPartOf(row, exit)) return;
             if (parts.Any(p => p.State != VaultWithdrawalState.Settled && !ClosedAsNeverPayable(p, vfxHeight, db) && !RefundedByRule(p))) return;
 
             exit.IsComplete = true;

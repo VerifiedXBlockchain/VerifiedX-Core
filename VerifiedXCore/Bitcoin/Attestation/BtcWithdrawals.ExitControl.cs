@@ -258,6 +258,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             foreach (var part in allParts.OrderBy(p => p.Ref, StringComparer.Ordinal))
             {
+                OnClosingForTests?.Invoke(part, db);
                 part.State = VaultWithdrawalState.Cancelled;
                 part.ClosedAtVfxHeight = vfxHeight;
                 part.WaitingReason = "its holder cancelled the exit before any of its transactions could be signed";

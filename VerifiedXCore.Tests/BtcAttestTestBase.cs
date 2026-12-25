@@ -122,6 +122,8 @@ namespace VerifiedXCore.Tests
             try { DbContext.CloseDB(); } catch { }
             KeptPaymentsCache.ClearForTests(); // nothing kept in memory of this test's stores
             (KeptPaymentsCache.MaxBytesForTests, KeptPaymentsCache.BlockMaxBytesForTests) = (null, null);
+            // Tests only: a rule of the large vaults' matching left out for a whole run (VFX_LARGE_RULE_OFF), to show which tests fail without it.
+            BtcWithdrawals.LargeRuleOffForTests = Environment.GetEnvironmentVariable("VFX_LARGE_RULE_OFF");
             StateWriteContext.Clear();
             BtcChainRules.OverrideForTests = null;
             BtcAttestRules.DepthOverride = null;
@@ -224,7 +226,11 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>The block at the recording height: the Bitcoin view starts and the first signer set is stored.</summary>
-        protected static Task Start() => Apply(H1);
+        protected static Task Start()
+        {
+            BtcWithdrawals.LargeRuleOffForTests = Environment.GetEnvironmentVariable("VFX_LARGE_RULE_OFF"); // tests only: see Dispose
+            return Apply(H1);
+        }
 
         /// <summary>What <paramref name="work"/> returns, and how many signature checks it ran (each held up by <paramref name="slowBy"/>).</summary>
         protected static async Task<(T Result, int Checks)> CountingChecks<T>(Func<Task<T>> work, int slowBy = 0)

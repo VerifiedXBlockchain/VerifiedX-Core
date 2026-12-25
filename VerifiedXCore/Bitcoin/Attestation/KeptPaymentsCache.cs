@@ -36,6 +36,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public int[] Ends = Array.Empty<int>();
             /// <summary>The outputs whose script is not lower-case hex of whole bytes, by place, kept as given.</summary>
             public Dictionary<int, string?>? Odd;
+            /// <summary>Of a large vault's turn (<see cref="TurnSet"/>): each output's place among the payment's outputs of at least dust (-1 for a sum).</summary>
+            public int[]? Places;
             public int Users;
             public long Bytes;
         }
@@ -76,6 +78,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             /// <summary>How many payments, and how many outputs and coins they hold as stored whole: what reading them counts (BtcWithdrawals.SizeOf).</summary>
             public long PaymentCount, Items;
             internal (string Destination, HashSet<string> Own, long Version, List<VaultPaymentRow> Views)? Last;
+            /// <summary>Of a large vault's turn (<see cref="TurnSet"/>): for each destination asked, the payments with an output of at least dust to it.</summary>
+            internal Dictionary<string, List<PackedPayment>>? ByDestination;
+            /// <summary>Of a large vault's turn: the set of one destination's payments and the last open one, as <see cref="TurnViews"/> last made it.</summary>
+            internal Dictionary<string, KeptSet>? OfDestination;
+            /// <summary>Of a large vault's turn: the token each asked destination's outputs are kept under (<see cref="TurnSet"/>).</summary>
+            internal Dictionary<string, string>? Tokens;
             internal static KeptSet Of(List<PackedPayment> payments) => new()
             {
                 Payments = payments, PaymentCount = payments.Count,
@@ -292,13 +300,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// them is asked when matching a row to that destination. The views of the last destination asked are kept until a kept payment is
         /// written. Tests: matching on them gives what matching on whole views gives (KeptPaymentsMatchedAsKeptInMemory_..., the histories).
         /// </summary>
-        internal static List<VaultPaymentRow> Reduced(KeptSet set, string destination, HashSet<string> ownScripts)
+        internal static List<VaultPaymentRow> Reduced(KeptSet set, string destination, HashSet<string> ownScripts, byte[]? askedAs = null)
         {
             lock (Gate)
             {
                 if (set.Last is { } last && last.Version == _writes && (ReferenceEquals(last.Own, ownScripts) || last.Own.SetEquals(ownScripts))
                     && string.Equals(last.Destination, destination, StringComparison.OrdinalIgnoreCase)) return last.Views;
-                var asked = TryBytes(destination);
+                var asked = askedAs ?? TryBytes(destination);
                 var own = ownScripts.Select(TryBytes).Where(b => b != null).ToList();
                 // What a payment paid the vault besides its outputs to the destination, under an address of the vault that is not the destination
                 // (so it is no output to the destination); under the destination itself, when that is the vault's only address, in pieces under
@@ -326,7 +334,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         if (atLeastDust && toAsked)
                         {
                             outputs.Add(new BtcTxOutput { ScriptHex = destination, Sats = sats });
-                            places.Add(place);
+                            places.Add(packed.Places != null ? packed.Places[i] : place);
                             toDestination += sats;
                         }
                         else if (isOdd ? odd != null && ownScripts.Contains(odd) : IsAny(script, own)) toOwn += sats;
@@ -373,6 +381,122 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (view.PackedOrigin is not PackedPayment origin) return;
             lock (Gate) origin.ClaimedByRef = view.ClaimedByRef;
+        }
+
+        /// <summary>
+        /// A large vault's kept payments for its one turn (BtcWithdrawals.RunLargeVaultTurn): the store's rows read one at a time, and of each
+        /// only what matching a row to one of <paramref name="destinations"/> reads (its outputs of at least dust to them, with their places,
+        /// what it paid the vault besides, and the rest of its value in one), packed before the next row is read. About 19 bytes an output to
+        /// one of those destinations and about 100 a payment; held by the turn alone. <see cref="Reduced"/> makes of it what it makes of a
+        /// whole set for each of those destinations.
+        /// </summary>
+        internal static KeptSet TurnSet(string scUID, long seenFrom, IReadOnlyCollection<string> destinations, HashSet<string> ownScripts, LiteDatabase? db)
+        {
+            var store = db ?? BtcAttestStore.Db;
+            var asked = new HashSet<string>(destinations, StringComparer.OrdinalIgnoreCase);
+            var ownScript = ownScripts.FirstOrDefault(o => !asked.Contains(o));
+            var payments = new List<PackedPayment>();
+            var byDestination = new Dictionary<string, List<PackedPayment>>(StringComparer.OrdinalIgnoreCase);
+            // Each asked destination's outputs are kept under a three-byte token of it, not its script: about 19 bytes an output.
+            var tokens = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var destination in asked) tokens[destination] = TurnToken(tokens.Count);
+            long bytes = 0;
+            Interlocked.Increment(ref _storeReads);
+            foreach (var whole in BtcAttestStore.EachPaymentSeenSince(scUID, seenFrom, db))
+            {
+                var view = ViewOf(whole);
+                var outputs = new List<BtcTxOutput>();
+                var places = new List<int>();
+                long total = 0, toOwn = 0, toAsked = 0;
+                var place = 0;
+                var touched = new List<List<PackedPayment>>(1);
+                foreach (var output in view.Outputs)
+                {
+                    total += output.Sats;
+                    var atLeastDust = output.Sats >= BtcCanonicalWithdrawal.DustSats;
+                    if (atLeastDust && output.ScriptHex != null && tokens.TryGetValue(output.ScriptHex, out var token))
+                    {
+                        outputs.Add(new BtcTxOutput { ScriptHex = token, Sats = output.Sats });
+                        places.Add(place);
+                        toAsked += output.Sats;
+                        if (!byDestination.TryGetValue(output.ScriptHex, out var to)) byDestination[output.ScriptHex] = to = new List<PackedPayment>();
+                        if (!touched.Contains(to)) touched.Add(to);
+                    }
+                    else if (output.ScriptHex != null && ownScripts.Contains(output.ScriptHex)) toOwn += output.Sats;
+                    if (atLeastDust) place++;
+                }
+                if (toOwn != 0)
+                {
+                    if (ownScript != null || toOwn < BtcCanonicalWithdrawal.DustSats) { outputs.Add(new BtcTxOutput { ScriptHex = ownScript ?? ownScripts.First(), Sats = toOwn }); places.Add(-1); }
+                    else
+                        for (var left = toOwn; left > 0; left -= BtcCanonicalWithdrawal.DustSats - 1)
+                        {
+                            outputs.Add(new BtcTxOutput { ScriptHex = ownScripts.First(), Sats = Math.Min(left, BtcCanonicalWithdrawal.DustSats - 1) });
+                            places.Add(-1);
+                        }
+                }
+                outputs.Add(new BtcTxOutput { ScriptHex = "", Sats = total - toAsked - toOwn });
+                places.Add(-1);
+                view.Outputs = outputs;
+                var one = Pack(view, store!, share: false);
+                one.Outputs.Places = places.ToArray();
+                bytes += BytesOf(one) + one.Outputs.Bytes + 4L * places.Count;
+                payments.Add(one);
+                foreach (var to in touched) { to.Add(one); bytes += 8; } // once for each destination it pays
+            }
+            lock (Gate) TurnPeakBytesForTests = Math.Max(TurnPeakBytesForTests, bytes);
+            var set = KeptSet.Of(payments);
+            set.ByDestination = byDestination;
+            set.Tokens = tokens;
+            return set;
+        }
+
+        private static string TurnToken(int index) => "fe" + (index & 0xff).ToString("x2") + ((index >> 8) & 0xff).ToString("x2") + (index >> 16 > 0 ? (index >> 16).ToString("x2") : "");
+
+        /// <summary>
+        /// What <see cref="Reduced"/> gives for a large vault's turn (<see cref="TurnSet"/>), of only the payments that could pay the destination
+        /// and the last open payment of all (whose share a row is left with when no payment pays it): matching a row reads no other.
+        /// </summary>
+        internal static List<VaultPaymentRow> TurnViews(KeptSet set, string destination, HashSet<string> ownScripts)
+        {
+            PackedPayment? last = null;
+            lock (Gate)
+                foreach (var payment in set.Payments)
+                    if (payment.ClaimedByRef == null && !payment.Dropped
+                        && (last == null || payment.BitcoinHeight > last.BitcoinHeight || payment.BitcoinHeight == last.BitcoinHeight && string.CompareOrdinal(payment.Txid, last.Txid) > 0))
+                        last = payment;
+            var paying = set.ByDestination != null && set.ByDestination.TryGetValue(destination, out var to) ? to : new List<PackedPayment>();
+            var of = set.OfDestination ??= new Dictionary<string, KeptSet>(StringComparer.OrdinalIgnoreCase);
+            var payments = last == null || paying.Contains(last) ? paying : paying.Append(last).ToList();
+            if (!of.TryGetValue(destination, out var sub) || sub.Payments.Count != payments.Count || !sub.Payments.SequenceEqual(payments))
+                of[destination] = sub = new KeptSet { Payments = payments };
+            return Reduced(sub, destination, ownScripts, set.Tokens != null && set.Tokens.TryGetValue(destination, out var token) ? Convert.FromHexString(token) : null);
+        }
+
+        /// <summary>Tests only: the most a large vault's turn has held of its payments since the last <see cref="ClearForTests"/>.</summary>
+        internal static long TurnPeakBytesForTests;
+
+        /// <summary>
+        /// The vault's kept payments written after <paramref name="afterHeight"/> (BtcAttestStore.EachPaymentChangedSince), packed one at a time,
+        /// held by nobody; null once what they hold counts more than <paramref name="mostUnits"/> (BtcWithdrawals.SizeOf), read no further.
+        /// <paramref name="unitsRead"/> is what was read either way.
+        /// </summary>
+        internal static KeptSet? ChangedSince(string scUID, long afterHeight, long seenFrom, long mostUnits, LiteDatabase? db, out long unitsRead)
+        {
+            var store = db ?? BtcAttestStore.Db;
+            Interlocked.Increment(ref _storeReads);
+            var payments = new List<PackedPayment>();
+            long count = 0, items = 0;
+            unitsRead = 0;
+            foreach (var whole in BtcAttestStore.EachPaymentChangedSince(scUID, afterHeight, seenFrom, db))
+            {
+                count++;
+                items += (whole.Outputs?.Count ?? 0) + (whole.Inputs?.Count ?? 0);
+                unitsRead = count + (items + BtcWithdrawals.OutputsPerUnit - 1) / BtcWithdrawals.OutputsPerUnit;
+                if (unitsRead > mostUnits) return null;
+                payments.Add(Pack(ViewOf(whole), store!, share: false));
+            }
+            return KeptSet.Of(payments);
         }
 
         /// <summary>A script's bytes when it is hex of whole bytes (either case), as a packed script holds them; else null.</summary>
@@ -468,7 +592,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Nothing is kept: a store is opened or closed (BtcAttestStore.EnsureIndexes, DbContext.CloseDB), and in tests.</summary>
         internal static void ForgetAll()
         {
-            lock (Gate) { _byVault.Clear(); _byTxid.Clear(); _uses.Clear(); ClearBlock(); BlockPeakBytesForTests = 0; _bytes = 0; _writes++; }
+            lock (Gate) { _byVault.Clear(); _byTxid.Clear(); _uses.Clear(); ClearBlock(); BlockPeakBytesForTests = 0; TurnPeakBytesForTests = 0; _bytes = 0; _writes++; }
         }
 
         /// <summary>Tests only: nothing is kept (<see cref="ForgetAll"/>).</summary>

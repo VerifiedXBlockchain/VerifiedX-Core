@@ -336,6 +336,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public LiteDatabase? Db; public long Height; public long Used; public long HeldRows;
             /// <summary>From Globals.WithdrawalMatchBudgetHeight: what closing rows matched first has counted this block (<see cref="CloseAllowance"/>).</summary>
             public long Closes;
+            /// <summary>From Globals.WithdrawalMatchBudgetHeight: each (vault, address) whose open kept payments a close has counted this block (<see cref="OpenPaymentsCharge"/>).</summary>
+            public HashSet<string>? ClosedAddresses;
             /// <summary>From Globals.WithdrawalMatchBudgetHeight: what matching to kept payments has counted for each vault (<see cref="ChargeMatch"/>).</summary>
             public Dictionary<string, long>? MatchByVault;
             /// <summary>
@@ -403,10 +405,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static long VaultMatchShareNow => (PinCoinReadBudgetForTests ?? PinCoinReadBudget) / 10;
 
         /// <summary>
-        /// Counts matching work of <paramref name="scUID"/> (from Globals.WithdrawalMatchBudgetHeight): all of it for the vault's share,
-        /// and for the block's budget up to <see cref="VaultMatchShare"/>.
-        /// </summary>
-        /// <summary>
         /// From Globals.WithdrawalMatchBudgetHeight: what closing rows whose cancel (or end) is recorded may count in a block, over all
         /// vaults, in the order their vaults' turns come (<see cref="CloseInTurn"/>, <see cref="ResolveRecorded"/>): an allowance of its own,
         /// outside each vault's share and the block's budget, so closes never take from tries, nor tries from closes. A fifth of the
@@ -414,8 +412,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public const int CloseAllowance = PinCoinReadBudget / 5;
         private static long CloseAllowanceNow => (PinCoinReadBudgetForTests ?? PinCoinReadBudget) / 5;
-        /// <summary>The most one vault's read of its kept payments counts for <see cref="CloseAllowance"/> (the rest is the vault's own affair).</summary>
-        private static long CloseReadCapNow => CloseAllowanceNow / 4;
 
         /// <summary>While set, every charge counts for <see cref="CloseAllowance"/> (a close matched first, on this thread).</summary>
         [ThreadStatic] private static bool _chargingCloses;
@@ -436,9 +432,25 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Tests only: what closes counted in this block (<see cref="CloseAllowance"/>).</summary>
         internal static long ClosesUsedForTests => _pinBudget?.Closes ?? 0;
 
-        /// <summary>A vault's read of its kept payments (<see cref="SizeOf"/>): for a close, counted up to <see cref="CloseReadCapNow"/>.</summary>
-        private static void ChargePaymentsRead(string scUID, long units) => ChargeMatch(scUID, _chargingCloses ? Math.Min(units, CloseReadCapNow) : units);
+        /// <summary>A vault's read of its kept payments (<see cref="SizeOf"/>), in full for a close too: a large vault is read at its turn only.</summary>
+        private static void ChargePaymentsRead(string scUID, long units) => ChargeMatch(scUID, units);
 
+        /// <summary>
+        /// What matching a row counts besides <see cref="PinMatchCharge"/>: one for each open kept payment to its address. For a close, once a
+        /// block for each vault and address: the closes after it to the same address go through the same list, read once and kept.
+        /// </summary>
+        private static long OpenPaymentsCharge(VaultWithdrawalRow row, List<VaultPaymentRow> kept, LiteDatabase? db)
+        {
+            if (_chargingCloses && _pinBudget != null
+                && !(_pinBudget.ClosedAddresses ??= new HashSet<string>(StringComparer.Ordinal)).Add($"{row.SmartContractUID}|{row.DestinationScriptHex?.ToLowerInvariant()}"))
+                return 0;
+            return OpenPaymentsTo(row, kept, db);
+        }
+
+        /// <summary>
+        /// Counts matching work of <paramref name="scUID"/> (from Globals.WithdrawalMatchBudgetHeight): all of it for the vault's share,
+        /// and for the block's budget up to <see cref="VaultMatchShare"/>.
+        /// </summary>
         private static void ChargeMatch(string scUID, long units)
         {
             if (_pinBudget == null || units <= 0) return;
@@ -517,13 +529,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public PinWorkApart(PinBudget? block)
             {
                 _block = block;
-                if (block != null) _pinBudget = new PinBudget { Db = block.Db, Height = block.Height };
+                // The closes' allowance is the block's, not one of its own (CloseAllowance): closes made apart are counted there.
+                if (block != null) _pinBudget = new PinBudget { Db = block.Db, Height = block.Height, Closes = block.Closes };
             }
             public void Dispose()
             {
                 if (_block == null || _pinBudget == null) return;
                 _block.Used += _pinBudget.Used;
                 _block.HeldRows += _pinBudget.HeldRows;
+                _block.Closes = _pinBudget.Closes;
                 // And what matching counted for each vault's share (from Globals.WithdrawalMatchBudgetHeight), for the rest of the block.
                 if (_pinBudget.MatchByVault is { } apart)
                     foreach (var (vault, units) in apart)
@@ -620,31 +634,30 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (_pinBudget == null || vfxHeight % BtcAttestRules.TakeRetryBlocks == 0) return; // that block retries every waiting row
             var exitsToo = vfxHeight >= Globals.CoinsInValueOrderHeight;
             var inTurn = ExitsFirst(HeldInTurn(HeldRows(vfxHeight, db).Where(w => !w.IsBridgeExit || exitsToo), vfxHeight), vfxHeight).ToList();
-            // From Globals.WithdrawalMatchBudgetHeight each vault's held rows to close (a cancel taken, a window passed), in the order above:
-            // all of them at the vault's first turn its matching has room for, on the one read of its kept payments.
-            var toClose = vfxHeight < Globals.WithdrawalMatchBudgetHeight ? null
-                : inTurn.Where(w => !w.IsBridgeExit && (w.CancelRequestedAtVfxHeight != null || PastItsWindow(w, vfxHeight)))
-                    .GroupBy(w => w.SmartContractUID ?? "", StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
             var done = new HashSet<string>(StringComparer.Ordinal);
             using (RetryReadsOnce(db))
+            {
+                // From Globals.WithdrawalMatchBudgetHeight the held rows to close first (a cancel taken, a window passed), within the closes' allowance.
+                if (vfxHeight >= Globals.WithdrawalMatchBudgetHeight)
+                    foreach (var close in ClosesInTurn(inTurn, vfxHeight, db))
+                    {
+                        if (ClosesSpent(vfxHeight, db)) break;
+                        BeginRowReads();
+                        if (close.IsBridgeExit)
+                        {
+                            foreach (var part in BtcAttestStore.ExitParts(close.RequestHash, close.RequestVfxHeight, db)) done.Add(part.Ref);
+                            TryPin(close, vfxHeight, db); // its holder's cancel resolved (ResolveExitCancel), within the allowance
+                        }
+                        else
+                        {
+                            ChargingCloses(() => { CloseInTurn(close, vfxHeight, db); return true; });
+                            done.Add(close.Ref);
+                        }
+                    }
                 foreach (var held in inTurn)
                 {
                     if (done.Contains(held.Ref)) continue;
                     BeginRowReads();
-                    // The vault's first turn while the closes' allowance has room (CloseAllowance: closes take nothing from the vault's share or
-                    // the block's budget, so its other rows are tried as before). What one turn leaves is closed at a later one.
-                    if (toClose != null && !held.IsBridgeExit && toClose.TryGetValue(held.SmartContractUID ?? "", out var closing) && !ClosesSpent(vfxHeight, db))
-                    {
-                        toClose.Remove(held.SmartContractUID ?? "");
-                        foreach (var row in closing.Take(ClosedPerTurn))
-                        {
-                            if (ClosesSpent(vfxHeight, db)) break;
-                            BeginRowReads();
-                            ChargingCloses(() => { CloseInTurn(row, vfxHeight, db); return true; });
-                            done.Add(row.Ref);
-                        }
-                        if (done.Contains(held.Ref)) continue;
-                    }
                     if (!held.IsBridgeExit && PinBudgetSpent(vfxHeight, db))
                     {
                         // From Globals.WithdrawalMatchBudgetHeight not matched either (ClaimRememberedPayment does nothing then): it stays held.
@@ -655,13 +668,39 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     }
                     TryPin(held, vfxHeight, db);
                 }
+            }
         }
 
         /// <summary>
-        /// The most held rows of one vault closed at its turn (<see cref="RetryHeldByPinBudget"/>), each one look-up among the vault's
-        /// kept payments read once, and at most <see cref="CloseCharge"/> of writes; the rest at its turn in a later block.
+        /// From Globals.WithdrawalMatchBudgetHeight, the held rows to close at a block's start, in one order for plain rows and exits alike:
+        /// round the vaults, each vault's longest waiting close first, then the second of each, and so on; within a round the longest
+        /// waiting first. A plain row whose cancel was taken, or whose window passed, waits from then; an exit (once, by its first part,
+        /// under that part's vault) from its holder's cancel. One vault's many closes, or many exits cancelled every block, hold back
+        /// another vault's close by a round at most.
         /// </summary>
-        internal const int ClosedPerTurn = 100;
+        internal static List<VaultWithdrawalRow> ClosesInTurn(IEnumerable<VaultWithdrawalRow> held, long vfxHeight, LiteDatabase? db)
+        {
+            var closes = new List<(VaultWithdrawalRow Row, string Vault, long Since)>();
+            var exits = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var row in held)
+            {
+                if (row.State != VaultWithdrawalState.Waiting) continue;
+                if (row.IsBridgeExit)
+                {
+                    if (row.CancelRequestedAtVfxHeight == null || !exits.Add($"{row.RequestHash}@{row.RequestVfxHeight}")) continue;
+                    var parts = BtcAttestStore.ExitParts(row.RequestHash, row.RequestVfxHeight, db).OrderBy(p => p.Ref, StringComparer.Ordinal).ToList();
+                    var first = parts.FirstOrDefault() ?? row;
+                    closes.Add((first, first.SmartContractUID ?? "", parts.Where(p => p.CancelRequestedAtVfxHeight != null).Min(p => p.CancelRequestedAtVfxHeight!.Value)));
+                }
+                else if (row.CancelRequestedAtVfxHeight is { } cancelled) closes.Add((row, row.SmartContractUID ?? "", cancelled));
+                else if (PastItsWindow(row, vfxHeight)) closes.Add((row, row.SmartContractUID ?? "", row.RequestVfxHeight + VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.EXPIRY_BLOCKS));
+            }
+            return closes
+                .GroupBy(c => c.Vault, StringComparer.Ordinal)
+                .SelectMany(vault => vault.OrderBy(c => c.Since).ThenBy(c => c.Row.Ref, StringComparer.Ordinal).Select((c, round) => (c.Row, c.Since, Round: round)))
+                .OrderBy(c => c.Round).ThenBy(c => c.Since).ThenBy(c => c.Row.Ref, StringComparer.Ordinal)
+                .Select(c => c.Row).ToList();
+        }
 
         /// <summary>Whether a waiting row's window has passed, as the block's start closes rows (BtcWithdrawals.PastTheirWindow).</summary>
         private static bool PastItsWindow(VaultWithdrawalRow row, long vfxHeight) =>
@@ -676,6 +715,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static void CloseInTurn(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db)
         {
             if (row.State != VaultWithdrawalState.Waiting) return;
+            if (HeldForVaultTurn(row, vfxHeight, db)) return; // a large vault's row without a standing mark: closed after its vault's turn
             VaultShortfall? figure = null;
             if (ClaimRememberedPayment(row, vfxHeight, db, ref figure, evenIfSpent: true)) return;
             if (row.CancelRequestedAtVfxHeight != null)
