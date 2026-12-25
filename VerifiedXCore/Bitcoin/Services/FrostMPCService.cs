@@ -912,8 +912,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 starts.Add((sessionId, auth));
             }
             // No start of this ceremony follows the last one that each of these took: the place it keeps for one is free. Where starts were left unanswered since,
-            // only the validator knows which of them has it: it is told of the next one only once it says that it freed none. A second place that it frees would
-            // be another creation's of the leader. Once they lapse nothing is left to free.
+            // only the validator knows which of them has it: it is told of the next one only once it says that it freed none, for whatever reason. A second place that
+            // it frees would be another creation's of the leader; one alone never is, as the leader's places serve any of its starts, one for one. Once they lapse
+            // nothing is left to free.
             void TellPlacesAreFree(IEnumerable<string> addresses)
             {
                 async Task Tell(VBTCValidator validator, List<(string SessionId, PreSignedLeaderAuth? Auth)> starts)

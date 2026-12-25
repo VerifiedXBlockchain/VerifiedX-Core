@@ -505,6 +505,135 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A start takes another leader's place in a full room, and is refused after that: an earlier ceremony of its id gets its last share just then, or a read it is
+        /// judged by fails. The other leader's ceremony goes on, and so does the place kept for it. Where the start is kept, both are gone.
+        /// </summary>
+        [Theory]
+        [InlineData("its last share comes")]
+        [InlineData("a read fails")]
+        [InlineData("")]
+        public async Task AStartRefusedAtTheEnd_LeavesTheOtherLeadersPlace(string meanwhile)
+        {
+            await InAnS3CMovesRekeyRoom((vault, key, pool, client) =>
+            {
+                var now = TimeUtil.GetTime();
+                DKGSession Of(string leader, string uid, string rekeyOf, int secondsAgo) => new()
+                {
+                    SessionId = Guid.NewGuid().ToString(), SmartContractUID = uid, RekeyOf = rekeyOf, LeaderAddress = leader, LeaderSigned = true, LeaderSignedTime = now - secondsAgo, StartNamesTime = now - secondsAgo,
+                    ParticipantAddresses = pool.ToList(), RequiredThreshold = FrostDkgAttestation.RekeyThresholdPercent, StartTimestamp = now - secondsAgo, LastProgressTimestamp = now - secondsAgo,
+                    Round1SecretPackage = "secret", Round2Secret = "secret",
+                };
+                var theirs = Of("xOther", "rk-theirs", "ended-fill-0", 10);
+                (theirs.TurnSince, theirs.RekeyFloor) = (1, FrostDkgAttestation.RekeyParticipationShare);
+                Assert.Equal(FrostSessionStorage.DkgKeep.Kept, FrostSessionStorage.KeepDkgStart(theirs, _ => true, now, out _));
+                KeptDkgPlace? Kept() => FrostSessionStorage.DkgPlaceHolders().OfType<KeptDkgPlace>().SingleOrDefault(p => p.KeptFor == "xOther");
+                Assert.Equal(theirs.SessionId, Kept()?.TakenBy);
+                var (ofItsId, start) = (Of(Minter.Address, "rk-one", vault, 300), Of(Minter.Address, "rk-one", vault, 0));   // the first holds no place any more
+                Assert.True(FrostSessionStorage.DKGSessions.TryAdd(ofItsId.SessionId, ofItsId));
+                for (var i = 1; FrostSessionStorage.DkgPlaces(rekey: true) > RekeysUnderWay(); i++)
+                {
+                    var filler = Of("xFill" + i, "theirs-" + i, "ended-fill-" + i, 5);
+                    Assert.True(FrostSessionStorage.DKGSessions.TryAdd(filler.SessionId, filler));
+                }
+                var (places, dealers) = (RekeysUnderWay(), pool.Where(p => p != Globals.ValidatorAddress).ToList());
+                foreach (var d in dealers.Skip(1)) Assert.True(FrostSessionStorage.TakeDkgShare(ofItsId, d, "share"));
+
+                DKGSession? gaveUp = null;
+                FrostSessionStorage.DkgKeep Keep() => FrostSessionStorage.KeepDkgStart(start, s =>
+                {
+                    var settled = FrostSessionStorage.SettleDkgPlace(theirs, s, now, out gaveUp);
+                    if (meanwhile == "a read fails") throw new InvalidOperationException(meanwhile);
+                    if (meanwhile == "its last share comes") Assert.True(FrostSessionStorage.TakeDkgShare(ofItsId, dealers[0], "share"));
+                    return settled;
+                }, now, out _);
+                if (meanwhile == "a read fails") Assert.Throws<InvalidOperationException>(() => Keep());
+                else Assert.Equal(meanwhile == "" ? FrostSessionStorage.DkgKeep.Kept : FrostSessionStorage.DkgKeep.EarlierOneFinishes, Keep());
+
+                Assert.Same(theirs, gaveUp);
+                var refused = meanwhile != "";
+                foreach (var earlier in new[] { theirs, ofItsId })
+                    Assert.Equal((refused, !refused), (FrostSessionStorage.DKGSessions.ContainsKey(earlier.SessionId), earlier.IsAborted));
+                Assert.Equal((!refused, refused), (FrostSessionStorage.DKGSessions.ContainsKey(start.SessionId), start.IsAborted));
+                Assert.Equal(refused ? theirs.SessionId : null, Kept()?.TakenBy);
+                Assert.Equal(places, RekeysUnderWay());
+                if (refused) Assert.True(FrostSessionStorage.TakeDkgShare(theirs, dealers[0], "share"));
+                return Task.CompletedTask;
+            });
+        }
+
+        /// <summary>The number of validators cannot be read while a start is settled: the start is gone, and its leader's earlier ceremony of the same id goes on.</summary>
+        [Fact]
+        public async Task AStartWhosePlacesCannotBeCounted_LeavesTheEarlierOneOfItsId()
+        {
+            await InAnS3CMovesRekeyRoom((vault, key, pool, client) =>
+            {
+                var now = TimeUtil.GetTime();
+                DKGSession Of(int secondsAgo) => new()
+                {
+                    SessionId = Guid.NewGuid().ToString(), SmartContractUID = "rk-one", RekeyOf = vault, LeaderAddress = Minter.Address, LeaderSigned = true, LeaderSignedTime = now - secondsAgo, StartNamesTime = now - secondsAgo,
+                    ParticipantAddresses = pool.ToList(), RequiredThreshold = FrostDkgAttestation.RekeyThresholdPercent, StartTimestamp = now - secondsAgo, LastProgressTimestamp = now - secondsAgo,
+                };
+                var (first, other, start) = (Of(40), Of(20), Of(0));
+                other.SmartContractUID = "rk-two";
+                foreach (var s in new[] { first, other }) Assert.True(FrostSessionStorage.DKGSessions.TryAdd(s.SessionId, s));
+                FrostSessionStorage.CeremonyValidatorsForTests = () => throw new InvalidOperationException("the store is full");
+                Assert.Throws<InvalidOperationException>(() => FrostSessionStorage.KeepDkgStart(start, _ => true, now, out _));
+                Assert.Equal((true, false), (FrostSessionStorage.DKGSessions.ContainsKey(first.SessionId), first.IsAborted));
+                Assert.Equal((false, true), (FrostSessionStorage.DKGSessions.ContainsKey(start.SessionId), start.IsAborted));
+                return Task.CompletedTask;
+            });
+        }
+
+        /// <summary>
+        /// A ceremony finishes at any moment while a second start under its id is settled: the second is never kept beside it, as its key is the one kept for the id.
+        /// Many other sessions are held, so that the moment falls between the steps often.
+        /// </summary>
+        [Fact]
+        public async Task ACeremonyThatFinishes_WhileAStartUnderItsIdIsSettled_IsNeverHeldBesideIt()
+        {
+            await InAnS3CMovesRekeyRoom((vault, key, pool, client) =>
+            {
+                var now = TimeUtil.GetTime();
+                DKGSession Of(string leader, string uid) => new()
+                {
+                    SessionId = Guid.NewGuid().ToString(), SmartContractUID = uid, LeaderAddress = leader, LeaderSigned = true, ParticipantAddresses = pool.ToList(), StartTimestamp = now, LastProgressTimestamp = now,
+                };
+                for (var i = 0; i < 3000; i++)
+                {
+                    var ended = Of("xEnded" + i, "ended-" + i);
+                    ended.IsCompleted = true;
+                    Assert.True(FrostSessionStorage.DKGSessions.TryAdd(ended.SessionId, ended));
+                }
+                var (finished, givenUp, beside, longest, random, time) = (0, 0, 0, 0L, new Random(1), System.Diagnostics.Stopwatch.StartNew());
+                while (time.ElapsedMilliseconds < 4000)
+                {
+                    var (first, second, wait) = (Of("xLeader", "sc-one"), Of("xLeader", "sc-one"), (long)(random.NextDouble() * longest));
+                    Assert.True(FrostSessionStorage.DKGSessions.TryAdd(first.SessionId, first));
+                    using var go = new System.Threading.Barrier(2);
+                    var finishes = Task.Run(() =>
+                    {
+                        go.SignalAndWait();
+                        var since = System.Diagnostics.Stopwatch.GetTimestamp();
+                        while (System.Diagnostics.Stopwatch.GetTimestamp() - since < wait) System.Threading.Thread.SpinWait(1);
+                        return FrostSessionStorage.FinishDkg(first);
+                    });
+                    go.SignalAndWait();
+                    var began = System.Diagnostics.Stopwatch.GetTimestamp();
+                    var kept = FrostSessionStorage.KeepDkgStart(second, _ => true, now, out _) == FrostSessionStorage.DkgKeep.Kept;
+                    longest = System.Diagnostics.Stopwatch.GetTimestamp() - began;                // the next one finishes at some moment of as long a time
+                    var itsKey = finishes.Result;
+                    if (itsKey) finished++; else givenUp++;
+                    if (itsKey && kept) beside++;
+                    foreach (var s in new[] { first, second }) FrostSessionStorage.DKGSessions.TryRemove(s.SessionId, out _);
+                    FrostSessionStorage.ForgetDkgStarts();
+                }
+                Assert.True(beside == 0, $"{beside} times of {finished + givenUp} a start was kept beside a finished ceremony of its id");
+                Assert.True(finished > 0 && givenUp > 0, $"{finished} finished, {givenUp} were ended");
+                return Task.CompletedTask;
+            });
+        }
+
+        /// <summary>
         /// The room for ended and refused starts is full, and those of another leader fill it, which holds what a leader needs once for all of them: they are
         /// forgotten first, not the one that an S3C vault's owner ended, though its account holds nothing.
         /// </summary>

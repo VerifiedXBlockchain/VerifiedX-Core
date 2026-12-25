@@ -167,12 +167,14 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Two creations of one owner with a paid place each, at this validator's own routes. The first one's second start takes the place that was the second's, and its
         /// answer is lost. Once the first has its key one place is free and one stays, for the second's next start, also where the validator does not say that it freed
-        /// one (as an earlier version), or that answer is lost.
+        /// one (as an earlier version), or that answer is lost. So it is where the validator was too busy to look at the first message: it freed none by that, and the
+        /// place that this one names is there for the second creation.
         /// </summary>
         [Theory]
         [InlineData("")]
         [InlineData("older")]
         [InlineData("lost")]
+        [InlineData("busy")]
         public async Task ACreationThatIsOver_LeavesThePlaceOfItsOwnersOtherOne(string how)
         {
             using var server = await ParticipantServer();
@@ -209,10 +211,10 @@ namespace VerifiedXCore.Tests
                 };
                 var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, validators, 51, preSignedAuths: signed);
                 Assert.True(run.Result != null, run.Error);
-                Assert.True(SpinWait.SpinUntil(() => way.Finished.Count > (how == "lost" ? 1 : 0), TimeSpan.FromSeconds(10)));
+                Assert.True(SpinWait.SpinUntil(() => way.Finished.Count > (how == "busy" ? 3 : how == "lost" ? 1 : 0), TimeSpan.FromSeconds(10)));
                 await Task.Delay(500);
                 Assert.Single(KeptPlaces());
-                Assert.Single(way.Finished.Distinct());
+                Assert.Equal(how == "busy" ? new[] { signed[0].SessionId, signed[1].SessionId } : new[] { signed[0].SessionId }, way.Finished.Distinct());
                 OthersTakeEveryFreePlace();
                 room.Paid = 0M;                                                                   // the fees count no more
                 await Taken(server, NextStart(false, owner).Start);
@@ -237,6 +239,13 @@ namespace VerifiedXCore.Tests
             {
                 if (request.RequestUri!.Host != Address) return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}") };
                 var (path, body) = (request.RequestUri.AbsolutePath, await request.Content!.ReadAsStringAsync(cancel));
+                if (How == "busy" && Finished.Count < 3 && path.EndsWith("/abort", StringComparison.Ordinal) && JsonConvert.DeserializeObject<FrostDKGAbortRequest>(body)! is { Finished: true } refused)
+                {
+                    Finished.Enqueue(refused.SessionId);
+                    var busy = new HttpResponseMessage(HttpStatusCode.TooManyRequests) { Content = new StringContent("{}") };
+                    busy.Headers.Add(KeptDkgPlace.FreedHeader, "0");                                      // as the route answers when its checks are used up
+                    return busy;
+                }
                 var answer = await _here.SendAsync(new HttpRequestMessage(HttpMethod.Post, "http://localhost" + path) { Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json") }, cancel);
                 if (path.EndsWith("/start", StringComparison.Ordinal))
                     return body.Contains(LosesTheAnswerTo, StringComparison.Ordinal) ? throw new TaskCanceledException("lost on the way") : answer;
