@@ -225,6 +225,7 @@ namespace VerifiedXCore.Tests
         {
             for (var i = 0; i < 200; i++)
                 Assert.True(TransactionData.GetPool().InsertSafe(CallBack(i.ToString("x64"), padding: 20_000)) != null);
+            TestStores.WaitForThePoolsWrites();
             var other = OtherSend(0);
             Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(other, TransactionData.GetPool())); // the pool is read once, at its first admission
 

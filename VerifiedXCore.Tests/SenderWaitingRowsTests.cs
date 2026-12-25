@@ -71,6 +71,7 @@ namespace VerifiedXCore.Tests
         private static void FillWithUnlimitedKinds(int each, int chars, bool withShields = true)
         {
             Pool.DeleteAll();
+            TestStores.WaitForThePoolsWrites();
             var nonce = 0;
             var kinds = new List<TransactionType> { TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, TransactionType.VBTC_V2_WITHDRAWAL_CANCEL, TransactionType.VBTC_V2_CONTRACT_CREATE };
             if (withShields) kinds.Add(TransactionType.VFX_SHIELD);

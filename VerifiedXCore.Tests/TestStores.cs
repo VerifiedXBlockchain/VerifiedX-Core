@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Linq;
 using VerifiedXCore.Data;
+using Xunit;
 
 namespace VerifiedXCore.Tests
 {
@@ -13,6 +14,9 @@ namespace VerifiedXCore.Tests
     internal static class TestStores
     {
         internal static TimeSpan Patience = TimeSpan.FromSeconds(60);
+
+        /// <summary>For a test that fills the pool by itself: the node takes nothing more into it while so much waits for the disk.</summary>
+        internal static void WaitForThePoolsWrites() => Assert.Null(StoreCheckpoint.OnDisk(DbContext.DB_Mempool, Patience));
 
         internal static void CloseAll(Action<string>? tell = null)
         {
