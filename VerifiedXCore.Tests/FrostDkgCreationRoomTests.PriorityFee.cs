@@ -416,7 +416,7 @@ namespace VerifiedXCore.Tests
             try
             {
                 var auths = owner != "signed elsewhere" ? null : Enumerable.Range(0, 3)
-                    .Select(_ => new PreSignedLeaderAuth { SessionId = Guid.NewGuid().ToString(), StartSignature = "s", StartTimestamp = 1 }).ToList();
+                    .Select(_ => new PreSignedLeaderAuth { SessionId = Guid.NewGuid().ToString(), StartSignature = "s", StartTimestamp = VerifiedXCore.Utilities.TimeUtil.GetTime() }).ToList();
                 var run = await chain.Until(FrostMPCService.CoordinateDKGCeremony("c", key.Address, validators, 51, preSignedAuths: auths,
                     participantShortfall: n => n >= 15 ? null : $"Only {n} validator(s) are reachable"));
 

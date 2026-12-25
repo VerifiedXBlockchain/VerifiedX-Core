@@ -1465,7 +1465,7 @@ namespace VerifiedXCore.Tests
                 FrostMPCService.HoldPlacesAgainAfter = TimeSpan.FromMilliseconds(10);
                 FrostMPCService.SigningHttpForTests = new HttpClient(new ToTheServer(server, older: false) { Lost = lost, Late = TimeSpan.FromMilliseconds(late) });
                 var here = validators.Where(v => v.ValidatorAddress == Globals.ValidatorAddress).ToList();
-                var letGo = FrostMPCService.HoldPlaces(from.SessionId, uid, owner.Address, validators.Except(here).ToList(), here, 51, signed);
+                var letGo = FrostMPCService.HoldPlaces(from.SessionId, uid, owner.Address, validators.Except(here).ToList(), here, 51, signed, new FrostMPCService.DkgAttempt());
                 Assert.True(SpinWait.SpinUntil(() => KeptPlaces().Any(p => p.TakenBy == from.SessionId), TimeSpan.FromSeconds(10)));
                 var session = FrostSessionStorage.DKGSessions[from.SessionId];
                 Assert.Equal(validators.Count, session.ParticipantAddresses.Count);
@@ -1519,7 +1519,7 @@ namespace VerifiedXCore.Tests
                 FrostMPCService.SigningHttpForTests = new HttpClient(way);
                 var here = validators.Where(v => v.ValidatorAddress == Globals.ValidatorAddress).ToList();
                 steps.Hold(step, 1);
-                var letGo = FrostMPCService.HoldPlaces(from.SessionId, uid, owner.Address, validators.Except(here).ToList(), here, 51, signed);
+                var letGo = FrostMPCService.HoldPlaces(from.SessionId, uid, owner.Address, validators.Except(here).ToList(), here, 51, signed, new FrostMPCService.DkgAttempt());
                 await steps.Reached(step, 1);
                 if (waitsItsTurn)
                 {
@@ -1847,7 +1847,10 @@ namespace VerifiedXCore.Tests
             Assert.False(FrostSessionStorage.DKGSessions.ContainsKey(start.SessionId));
         }
 
-        /// <summary>The coordinator's own start, sent to this validator's own route: the answer says that it keeps places, a repeated start's and a refusal's too.</summary>
+        /// <summary>
+        /// The coordinator's own start, sent to this validator's own route: the answer says that it keeps places, a repeated start's and a refusal's too.
+        /// Asked for a place beside an attempt, one that takes the start had room, whether or not it says that it keeps places.
+        /// </summary>
         [Theory]
         [InlineData(false, false)]
         [InlineData(true, false)]
@@ -1878,6 +1881,9 @@ namespace VerifiedXCore.Tests
                     Assert.Equal(full ? validators.Count : 0, failed.Count);
                     Assert.Equal((older ? 0 : validators.Count, older || full ? 0 : validators.Count), (attempt.KeepPlaces.Count, attempt.TookPlace.Count));
                 }
+                var (beside, last) = (new FrostMPCService.DkgAttempt(), validators.Last());
+                await FrostMPCService.HoldPlaces(from.SessionId, uid, owner.Address, validators.SkipLast(1).ToList(), new List<VBTCValidator> { last }, 51, signed, beside)(false);
+                Assert.Equal((older || full ? "" : last.ValidatorAddress, full ? "" : last.ValidatorAddress), (string.Join(",", beside.TookPlace), string.Join(",", beside.HadRoom)));
             }
             finally { FrostMPCService.SigningHttpForTests = prior; }
         }

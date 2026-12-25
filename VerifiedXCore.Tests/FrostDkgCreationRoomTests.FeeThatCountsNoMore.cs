@@ -48,7 +48,7 @@ namespace VerifiedXCore.Tests
             var coordinator = signedAttempts == null ? null : FrostCoordinatorKeys.NewFor(Guid.NewGuid().ToString());
             return FrostMPCService.CoordinateDKGCeremony("c", owner.Address, validators, 51, participantShortfall: n => n >= 15 ? null : $"Only {n} validator(s) are reachable",
                 progressCallback: progress == null ? null : (_, _) => progress(),
-                preSignedAuths: signedAttempts is { } count ? Enumerable.Range(0, count).Select(i => new PreSignedLeaderAuth { SessionId = "s" + i, StartSignature = "x", Coordinator = coordinator }).ToList() : null,
+                preSignedAuths: signedAttempts is { } count ? Enumerable.Range(0, count).Select(i => new PreSignedLeaderAuth { SessionId = "s" + i, StartSignature = "x", StartTimestamp = VerifiedXCore.Utilities.TimeUtil.GetTime(), Coordinator = coordinator }).ToList() : null,
                 payPriorityFee: signed == null ? null : () => DkgPriorityFee.SendAndWaitAsync(signed, begunAt, stillWanted), stillWanted: stillWanted, priorityFee: chosen);
         }
 
