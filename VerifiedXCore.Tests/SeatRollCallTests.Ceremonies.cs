@@ -125,15 +125,15 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Seats that hold their stake and answer at an address of their own; from block 602 on, blocks carry the heartbeats of the
         /// <paramref name="carried"/> first alone, up to block 1,750. This node is the last seat, and its own list knows where the carried ones
-        /// are. Keys count their holders by the seats' roll call from <paramref name="bySeatFrom"/>. With <paramref name="lastOfTheOthers"/> one block more has the others'.
+        /// are. Keys count their holders by the seats' roll call from the start. With <paramref name="lastOfTheOthers"/> one block more has the others'.
         /// </summary>
-        private async Task WithHeartbeatsLeftOut(int seats, int carried, Func<Task> test, long bySeatFrom = Start, long? lastOfTheOthers = null)
+        private async Task WithHeartbeatsLeftOut(int seats, int carried, Func<Task> test, long? lastOfTheOthers = null)
         {
             var known = Globals.NetworkValidators.ToArray();
             var prior = (Globals.VbtcV2DkgAttestationHeight, Globals.FrostFFIAvailable, Globals.BTCNetwork, Globals.RekeyFloorStepHeight, Globals.SweepAndStepAgreeHeight, Globals.SeatWatchBlocks, Globals.RekeyBudgetBlocks, Globals.KeyHoldersBySeatHeight);
             try
             {
-                (Globals.VbtcV2DkgAttestationHeight, Globals.FrostFFIAvailable, Globals.BTCNetwork, Globals.KeyHoldersBySeatHeight) = (1, true, NBitcoin.Network.Main, bySeatFrom);
+                (Globals.VbtcV2DkgAttestationHeight, Globals.FrostFFIAvailable, Globals.BTCNetwork, Globals.KeyHoldersBySeatHeight) = (1, true, NBitcoin.Network.Main, Start);
                 await Network(seats, Start);
                 BtcAttestStore.SaveMeta(new AttestationMetaRow());
                 await Apply(602, _seats.Select((s, i) => Life(s, ip: IpOf(i))).ToArray());
@@ -346,11 +346,12 @@ namespace VerifiedXCore.Tests
         [InlineData("no seat", false)]
         [InlineData("asked to leave", false)]
         [InlineData("without its stake", false)]
+        [InlineData("slashed", false)]
         [InlineData("not heard", false)]
         [InlineData("before the height", false)]
         public Task AStartNamingOneTheRegistryDoesNotList_IsJoinedOnlyForASeatThatCounts(string which, bool joined) => WithHeartbeatsLeftOut(10, 9, async () =>
         {
-            var priorMigrate = Globals.MigrateFirstHeight;
+            var prior = (Globals.MigrateFirstHeight, Globals.SlashBurnHeight);
             try
             {
                 Globals.MigrateFirstHeight = 1;
@@ -363,6 +364,13 @@ namespace VerifiedXCore.Tests
                     var row = ValidatorSeats.Row(named.Address)!;
                     row.LeaveRequestedAtHeight = 1_700;
                     SeatRows.Upsert(row);
+                }
+                if (which == "slashed")
+                {
+                    Globals.SlashBurnHeight = 1;
+                    var bond = ValidatorBond.Row(named.Address)!;
+                    bond.SlashedAtHeight = 1_700;
+                    DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection).Upsert(bond);
                 }
                 if (which == "not heard")
                 {
@@ -388,7 +396,7 @@ namespace VerifiedXCore.Tests
                 Assert.True(joined == (attempt.Failed.Count == 0), validators.Refusal ?? "joined");
                 if (!joined) Assert.Contains($"Participant {named.Address} is not a registered active vBTC validator", validators.Refusal);
             }
-            finally { Globals.MigrateFirstHeight = priorMigrate; }
+            finally { (Globals.MigrateFirstHeight, Globals.SlashBurnHeight) = prior; }
         });
 
         /// <summary>

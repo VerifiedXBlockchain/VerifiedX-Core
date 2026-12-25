@@ -544,7 +544,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 .Concat(UnlistedSeats.At(tip).Values.Select(UnlistedSeats.WithAddress)).DistinctBy(v => v.ValidatorAddress, StringComparer.Ordinal).ToList();
         }
 
-        /// <summary>What a validator says of a participant that is not in its registry, when it refuses a ceremony's start.</summary>
+        /// <summary>What a validator says of a participant that is neither in its registry nor one of <see cref="UnlistedSeats"/>, when it refuses a ceremony's start.</summary>
         public const string NotActiveRefusal = "is not a registered active vBTC validator";
         /// <summary>What it says of one that is, and that the chain does not count (<see cref="EligibleAtTip"/>).</summary>
         public const string NotCountedRefusal = "is not a vBTC validator that counts for a key ceremony";

@@ -74,13 +74,13 @@ namespace VerifiedXCore.Tests
             Assert.Contains(me.Address, BtcVaultKeyService.Eligible(Tip));
             Globals.ValidatorAddress = me.Address;
             AccountData.GetAccounts().InsertSafe(new Account { Address = me.Address, PublicKey = me.Pub, PrivateKey = "0" + me.Key.secret.ToString("x"), Balance = 5_000M });
-            // Whose turn it is goes by the block the key fell due in: one shortly before that gives it to this one.
+            // Whose turn it is goes by the block the key fell due in: one shortly before that gives it to this one. The chain is three days past
+            // the step, so there are over 21,000 blocks to find one in, each with a chance of one in the number of seats.
             var key = BtcAttestStore.ScriptRowForVault(vault)!;
-            while (!BtcVaultKeyService.HoldsTurn(vault, me.Address, Tip))
-            {
-                key.RekeyDueSinceVfxHeight--;
-                BtcAttestStore.SaveScript(key);
-            }
+            var eligible = BtcVaultKeyService.Eligible(Tip);
+            while (BtcVaultKeyService.TurnHolder(key, Tip, eligible) != me.Address)
+                Assert.True(--key.RekeyDueSinceVfxHeight > 0, "no block gives this seat the turn");
+            BtcAttestStore.SaveScript(key);
             return BtcVaultKeyService.TickAsync(me.Address, Tip);
         }
 
@@ -97,7 +97,7 @@ namespace VerifiedXCore.Tests
             {
                 await Start();
                 var vault = await CreateVault(H1 + 1, keyHolders: Signers);
-                await Apply(H1 + 10 + FrostDkgAttestation.RekeyStepAfterBlocks);
+                await Apply(H1 + 10 + 2 * FrostDkgAttestation.RekeyStepAfterBlocks);
                 var seats = Enumerable.Range(0, 60).Select(_ => NewKey()).ToList();
                 string IpOf(V s) => $"45.33.{seats.IndexOf(s) + 1}.7";
                 void Heartbeats(long height, IEnumerable<V> of) => BlockchainData.GetBlocks().InsertSafe(new VfxBlock

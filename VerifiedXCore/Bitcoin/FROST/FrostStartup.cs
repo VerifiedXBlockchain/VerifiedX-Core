@@ -741,7 +741,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
-                            // Verify all participants are registered active validators
+                            // Verify all participants are registered active validators, or seats that take part without a recent heartbeat on chain (UnlistedSeats)
                             var participantKeys = new Dictionary<string, string>(StringComparer.Ordinal);
                             foreach (var participantAddr in request.ParticipantAddresses)
                             {
@@ -3829,7 +3829,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
-                            // Verify owner is a registered active validator, or holds a share of a recorded key that still
+                            // Verify owner is a registered active validator, or such a seat (UnlistedSeats), or holds a share of a recorded key that still
                             // holds coins (a holder that has stopped validating must still keep its share backed up).
                             var ownerValidator = UnlistedSeats.Find(ownerAddress);
                             if ((ownerValidator == null || !ownerValidator.IsActive) && !FrostHolderIdentity.HoldsLiveKey(ownerAddress))
@@ -4005,7 +4005,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
-                            // Verify requester is a registered active validator, or a holder of a recorded key that still
+                            // Verify requester is a registered active validator, or such a seat (UnlistedSeats), or a holder of a recorded key that still
                             // holds coins (it must be able to get its share back after it has stopped validating).
                             var requesterValidator = UnlistedSeats.Find(requesterAddress);
                             if ((requesterValidator == null || !requesterValidator.IsActive) && !FrostHolderIdentity.HoldsLiveKey(requesterAddress))
