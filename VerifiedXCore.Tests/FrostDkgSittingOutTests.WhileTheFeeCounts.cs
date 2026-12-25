@@ -20,11 +20,12 @@ namespace VerifiedXCore.Tests
     {
         /// <summary>
         /// Validators that are all full and see the fee for as long as it counts; as many as the floor can spare fail slowly, one after
-        /// another. The chain's height is the time: a refused start takes a block, an attempt that fails at its last step twenty-six.
+        /// another. The chain's height is the time: an attempt that fails at its last step takes twenty-six blocks, one that is refused five seconds.
         /// </summary>
         private sealed class Timed : IDisposable
         {
             private readonly Block _prior = Globals.LastBlock;
+            private readonly Func<TimeSpan, Task> _priorWait = FrostMPCService.WaitBetweenAttempts;
             private readonly Dictionary<string, long> _place = new(StringComparer.Ordinal);
             private long _paidAt = long.MinValue / 2;
             public readonly List<VBTCValidator> All;
@@ -33,6 +34,8 @@ namespace VerifiedXCore.Tests
             public readonly Dictionary<string, int> Behind = new(StringComparer.Ordinal);
             /// <summary>The attempts a validator has no room in, for a reason no fee answers.</summary>
             public readonly Dictionary<string, int[]> NoRoomIn = new(StringComparer.Ordinal);
+            /// <summary>For so many blocks after the fee, a validator has no room for it either: others hold its places that paid more.</summary>
+            public readonly Dictionary<string, int> FullFor = new(StringComparer.Ordinal);
             /// <summary>The fee a validator without room says would win a place.</summary>
             public readonly Dictionary<string, decimal> Names = new(StringComparer.Ordinal);
             /// <summary>These keep no place, as validators of an older version do not.</summary>
@@ -58,6 +61,18 @@ namespace VerifiedXCore.Tests
             public decimal OtherFees;
             /// <summary>The fee the owner chose.</summary>
             public decimal? Chosen;
+            /// <summary>The blocks that passed since the fee, as each attempt with it started.</summary>
+            public readonly List<long> AskedAt = new();
+            /// <summary>Of <see cref="FullFor"/>: those where this node's network has as many ceremonies as it may.</summary>
+            public readonly HashSet<string> AtTheirMost = new(StringComparer.Ordinal);
+            /// <summary>The blocks waited for between two attempts, each time.</summary>
+            public readonly List<long> Waited = new();
+            /// <summary>The blocks after the fee from which the floor needs one more; and the attempts that had too few for it then.</summary>
+            public int? OneMoreAfter;
+            public int Short;
+            private int NeededNow => Needed + (Paid > 0 && Globals.LastBlock.Height >= _paidAt + OneMoreAfter ? 1 : 0);
+            /// <summary>For how long yet the starts signed beforehand are good, in seconds.</summary>
+            public int SignedFor = FrostSessionStorage.DKG_START_MAX_AGE_SECONDS;
             /// <summary>Called as an attempt starts, with its number.</summary>
             public Action<int>? Starts;
 
@@ -68,11 +83,27 @@ namespace VerifiedXCore.Tests
                 Slow = All.TakeLast(slow ?? n - Needed).Select(v => v.ValidatorAddress).ToList();
                 Globals.LastBlock = new Block { Height = 1_000 };
                 FrostSessionStorage.TicketFeesForTests = _ => Globals.LastBlock.Height >= _paidAt && Globals.LastBlock.Height < _paidAt + FrostSessionStorage.DkgTicketBlocks ? (Chosen ?? FrostSessionStorage.DkgPriorityFeePerPlace) + OtherFees : Paid > 0 ? OtherFees : 0M;
+                FrostSessionStorage.BlocksAFeeStillCountsForTests = (_, _) => Math.Max(-1, _paidAt + FrostSessionStorage.DkgTicketBlocks - 1 - Globals.LastBlock.Height);
+                FrostMPCService.BlocksPassForTests = count => { Waited.Add(count); BlocksPass((int)count); return Task.CompletedTask; };
+                FrostMPCService.WaitBetweenAttempts = time => { SecondsPass((int)Math.Ceiling(time.TotalSeconds)); return Task.CompletedTask; };
             }
 
             public int Needed { get; }
-            public void Dispose() => (Globals.LastBlock, FrostMPCService.PlacesHeldForTests, FrostSessionStorage.TicketFeesForTests) = (_prior, null, null);
-            private static void BlocksPass(int count) => Globals.LastBlock = new Block { Height = Globals.LastBlock.Height + count };
+            public void Dispose()
+            {
+                (Globals.LastBlock, FrostMPCService.PlacesHeldForTests, FrostMPCService.BlocksPassForTests) = (_prior, null, null);
+                (FrostSessionStorage.TicketFeesForTests, FrostSessionStorage.BlocksAFeeStillCountsForTests) = (null, null);
+                FrostMPCService.WaitBetweenAttempts = _priorWait;
+            }
+            private void BlocksPass(int count) => (_seconds, Globals.LastBlock) = (0, new Block { Height = Globals.LastBlock.Height + count });
+            private int _seconds;                                                                // since the last block
+            private void SecondsPass(int count)
+            {
+                if ((_seconds += count) < 12) return;
+                var rest = _seconds - 12;
+                BlocksPass(1);
+                _seconds = rest;
+            }
 
             /// <summary>What a validator says to a start, or null once it takes it: it has the creation's place from then on, unless it is of an older version.</summary>
             private string? Refuses(string a, long height, bool busy = true)
@@ -81,6 +112,7 @@ namespace VerifiedXCore.Tests
                 var counts = height >= paidAt && height < paidAt + FrostSessionStorage.DkgTicketBlocks;
                 var kept = HasPlace(a, height);
                 if (busy && NoRoomIn.TryGetValue(a, out var attempts) && attempts.Contains(Asked.Count)) return "refused the DKG start (HTTP 429)";
+                if (Paid > 0 && FullFor.TryGetValue(a, out var blocks) && height < _paidAt + blocks) return "refused the DKG start (HTTP 429)";
                 if (!counts && !kept && !Roomy.Contains(a)) return FrostMPCService.PriorityFeeNeededFailure;
                 _place[a] = height;
                 return null;
@@ -92,6 +124,8 @@ namespace VerifiedXCore.Tests
             {
                 var (height, attempt, here) = (Globals.LastBlock.Height, new FrostMPCService.DkgAttempt { Error = "failed" }, participants.Select(p => p.ValidatorAddress).ToList());
                 Asked.Add(here.ToHashSet(StringComparer.Ordinal));
+                if (here.Count < NeededNow) Short++;
+                if (Paid > 0) AskedAt.Add(height - _paidAt);
                 Starts?.Invoke(Asked.Count);
                 WholeSet.Add(wholeSet);
                 attempt.KeepPlaces.UnionWith(here.Where(a => !Older.Contains(a)));
@@ -101,6 +135,7 @@ namespace VerifiedXCore.Tests
                     {
                         attempt.Failed[a] = why;
                         attempt.Busy.Add(a);
+                        if (why != FrostMPCService.PriorityFeeNeededFailure && AtTheirMost.Contains(a)) attempt.AtItsMost.Add(a);
                         if (why == FrostMPCService.PriorityFeeNeededFailure) { if (!Older.Contains(a)) attempt.FeeThatWins[a] = FrostSessionStorage.DkgPriorityFeePerPlace; }
                         else if (Names.TryGetValue(a, out var wins)) attempt.FeeThatWins[a] = wins;
                     }
@@ -111,7 +146,7 @@ namespace VerifiedXCore.Tests
                     if (Refuses(a, height) != null && attempt.Failed.Count == 0) Refuses(a, height + 2, busy: !HasPlace(a, height + 2));
                 if (attempt.Failed.Count > 0)
                 {
-                    BlocksPass(1);
+                    SecondsPass(5);
                     return Task.FromResult(attempt);
                 }
                 attempt.Began = true;
@@ -138,7 +173,9 @@ namespace VerifiedXCore.Tests
             {
                 FrostMPCService.AttemptRunnerForTests = Run;
                 FrostMPCService.PlacesHeldForTests = held => Held.Add(held.Select(v => v.ValidatorAddress).ToHashSet(StringComparer.Ordinal));
-                return FrostMPCService.CoordinateDKGCeremony("c", "xOwner", All, 51, preSignedAuths: signed is { } count ? Delegated(count) : null, participantShortfall: k => k >= Needed ? null : $"Only {k} of the {Needed} needed",
+                var starts = signed is { } count ? Delegated(count) : null;
+                starts?.ForEach(start => start.StartTimestamp += SignedFor - FrostSessionStorage.DKG_START_MAX_AGE_SECONDS);
+                return FrostMPCService.CoordinateDKGCeremony("c", "xOwner", All, 51, preSignedAuths: starts, participantShortfall: k => k >= NeededNow ? null : $"Only {k} of the {NeededNow} needed",
                     priorityFee: Chosen, payPriorityFee: () =>
                     {
                         if (!CanPay) return Task.FromResult(false);
@@ -148,6 +185,93 @@ namespace VerifiedXCore.Tests
                         return Task.FromResult(true);
                     });
             }
+        }
+
+        /// <summary>
+        /// Validators that the creation needs stay full though the fee is paid, and each has a place again some blocks later: whenever that is while
+        /// the fee counts, the creation completes with them. An attempt that is refused is over in seconds: made one after another, all
+        /// of them were made in the first half of that time.
+        /// </summary>
+        [Theory]
+        [InlineData(5, null)]
+        [InlineData(40, null)]
+        [InlineData(512, null)]
+        [InlineData(5, 3)]    // one is asked for the fee, and two are left
+        [InlineData(40, 6)]
+        [InlineData(40, 20)]
+        [InlineData(162, 40)]
+        public async Task ValidatorsThatStayFull_AreAskedForAsLongAsTheFeeCounts(int n, int? signed)
+        {
+            for (var blocks = 1; blocks < FrostSessionStorage.DkgTicketBlocks - 1; blocks++)
+            {
+                using var network = new Timed(n, slow: 0);
+                foreach (var v in network.All.Take(n - network.Needed + 1)) network.FullFor[v.ValidatorAddress] = blocks;
+                var run = await network.Create(signed);
+                Assert.True(run.Result != null, $"full for {blocks} blocks: {run.Error} after {run.Attempts} attempts, asked at {string.Join(" ", network.AskedAt)}");
+                Assert.Equal((1, 0), (network.Paid, run.Excluded.Count));
+                // One a block at the most, so what is left of them is there for those that fail later.
+                Assert.Equal(network.AskedAt.Distinct(), network.AskedAt);
+                if (signed == null) Assert.All(network.Waited, wait => Assert.Equal(1, wait));    // more attempts than blocks: 165 of them at 512
+            }
+        }
+
+        /// <summary>
+        /// Once the fee is paid, one where this node's network has as many ceremonies as it may is waited for in its own way as well, for up to 150
+        /// seconds at a time. The creation completes with it, and with those that are full for anything else, unless the place comes free in the
+        /// last blocks the fee counts in: one of those waits may go past them.
+        /// </summary>
+        [Theory]
+        [InlineData(5, null, 0)]
+        [InlineData(5, 6, 0)]
+        [InlineData(5, 20, 0)]
+        [InlineData(40, null, 0)]
+        [InlineData(40, null, 2)]
+        [InlineData(40, 20, 2)]
+        [InlineData(162, 40, 5)]
+        public async Task OneAtItsNetworksMost_AndOneThatStaysFull_AreAskedForAsLongAsTheFeeCounts(int n, int? signed, int stayFull)
+        {
+            for (var blocks = 1; blocks <= FrostSessionStorage.DkgTicketBlocks - 14; blocks++)
+            {
+                using var network = new Timed(n, slow: 0);
+                foreach (var (v, i) in network.All.Take(n - network.Needed + 1).Select((v, i) => (v.ValidatorAddress, i)))
+                {
+                    network.FullFor[v] = blocks;
+                    if (i >= stayFull) network.AtTheirMost.Add(v);
+                }
+                var run = await network.Create(signed);
+                Assert.True(run.Result != null, $"full for {blocks} blocks: {run.Error} after {run.Attempts} attempts, asked at {string.Join(" ", network.AskedAt)}");
+                Assert.Equal(1, network.Paid);
+            }
+        }
+
+        /// <summary>The floor goes by the tip, which moves on while a place is waited for: no start is sent with too few for it then.</summary>
+        [Fact]
+        public async Task TheFloorThatRisesDuringTheWait_IsMetByTheNextAttempt()
+        {
+            using var network = new Timed(40, slow: 0) { OneMoreAfter = 1 };
+            network.FullFor[network.All[0].ValidatorAddress] = 1;
+            foreach (var v in network.All.TakeLast(40 - network.Needed)) FrostMPCService.RecentDkgFailures[v.ValidatorAddress] = (long.MaxValue, "did not finish the key ceremony");
+            var run = await network.Create();
+            Assert.True(run.Result != null, run.Error);
+            Assert.Equal((3, 1, 0), (run.Attempts, network.Paid, network.Short));
+            Assert.InRange(run.Result!.ParticipantAddresses.Count, network.Needed + 1, 40);
+        }
+
+        /// <summary>
+        /// The starts a web wallet's owner signed may lapse before the fee counts no more: the attempts left are made by then, and none is kept for a
+        /// time in which no validator would take it.
+        /// </summary>
+        [Theory]
+        [InlineData(330, 25)]
+        [InlineData(FrostSessionStorage.DKG_START_MAX_AGE_SECONDS, 48)]
+        public async Task TheLastSignedStart_IsSentWhileItIsGood(int signedFor, int lastWaitAtMost)
+        {
+            using var network = new Timed(5, slow: 0) { SignedFor = signedFor };
+            foreach (var v in network.All) network.FullFor[v.ValidatorAddress] = 64;
+            var run = await network.Create(signed: 3);
+            Assert.Null(run.Result);
+            Assert.Equal((1, 3), (network.Paid, run.Attempts));
+            Assert.InRange(Assert.Single(network.Waited), lastWaitAtMost - 2, lastWaitAtMost);
         }
 
         public enum SatOut { ABlockBehindTheFee, ThreeBlocksBehindTheFee, RememberedForAnEarlierFailure, BusyForAMoment, BusyWhenItHadItsPlace, BusyAtTwoMoments, FullTwiceBeforeTheFee, OutbidBeforeTheFee }
@@ -194,13 +318,13 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Once the fee is paid, one that is needed and has no room is asked again at once, and is never dropped for that: it may get a place for as long
+        /// Once the fee is paid, one that is needed and has no room is asked again with the next block, and is never dropped for that: it may get a place for as long
         /// as the fee counts. That holds as well where the floor cannot be met by those that keep places.
         /// </summary>
         [Theory]
         [InlineData(5, 1, 0, true, 3)]    // every validator is needed
         [InlineData(5, 49, 0, true, 51)]
-        [InlineData(5, 50, 0, false, 64)] // by then the fee counts no more
+        [InlineData(5, 56, 0, false, 64)] // by then the fee counts no more
         [InlineData(20, 20, 0, true, 22)]
         [InlineData(5, 1, 1, true, 3)]
         [InlineData(5, 2, 1, true, 4)]
@@ -658,7 +782,7 @@ namespace VerifiedXCore.Tests
         [Theory]
         [InlineData(30, null)]
         [InlineData(49, null)]
-        [InlineData(50, 1.0)]  // by then the fee counts no more, and it asks for that again
+        [InlineData(56, 1.0)]  // by then the fee counts no more, and it asks for that again
         [InlineData(63, 1.01)]
         public async Task OneThatNamesAHigherFeeThanWasPaid_IsAskedAgain_AndItsFeeToldInTheEnd(int refusals, double? told)
         {

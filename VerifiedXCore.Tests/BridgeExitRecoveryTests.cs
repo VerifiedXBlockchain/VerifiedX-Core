@@ -715,14 +715,16 @@ namespace VerifiedXCore.Tests
                 () => Globals.BridgeBurnRefundHeight = long.MaxValue);
         }
 
-        [Fact]
-        public async Task ARefundReadFromARecentBlock_ThatAReorganisationThenRemoves_IsVotedOnAgain()
+        [Theory]
+        [InlineData("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4")]
+        [InlineData("/Date(9999999999999999)/")] // the destination is whatever the burner wrote
+        public async Task ARefundReadFromARecentBlock_ThatAReorganisationThenRemoves_IsVotedOnAgain(string destination)
         {
             var burn = Burn(56);
             var refundTx = new Transaction
             {
                 Hash = "refund-tx", TransactionType = TransactionType.VBTC_V2_BRIDGE_BURN_REFUND, FromAddress = "xCaster", ToAddress = "xCaster",
-                Data = JsonConvert.SerializeObject(new { Function = "VBTCBridgeBurnRefund()", BaseBurnTxHash = burn }),
+                Data = JsonConvert.SerializeObject(new { Function = "VBTCBridgeBurnRefund()", BaseBurnTxHash = burn, Destination = destination }),
             };
             BlockData.GetBlocks().Insert(new Block { Height = 990, Hash = "b990", Transactions = new List<Transaction> { refundTx } });
             RefundOnChain(burn, 990);

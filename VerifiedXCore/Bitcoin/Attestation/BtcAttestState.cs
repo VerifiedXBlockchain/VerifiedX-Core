@@ -903,6 +903,46 @@ namespace VerifiedXCore.Bitcoin.Attestation
             NoteWritten(pinsOnly); // and after: a figure read meanwhile by another flow is read again
         }
 
+        /// <summary>
+        /// Writes coins of which only the holders changed (a closed withdrawal's, freed), as <see cref="SaveCoin"/> writes each:
+        /// the same rows and the same totals, the coins in one write and each vault's totals in one. Written one by one, every
+        /// coin wrote its vault's totals again. A coin with more changed than who holds it is written by SaveCoin.
+        /// </summary>
+        internal static void SaveCoinHolders(IEnumerable<(VaultCoinRow Coin, VaultCoinRow Previous)> changes, LiteDatabase? db = null)
+        {
+            var d = db ?? Db;
+            var coins = new List<VaultCoinRow>();
+            var moved = new SortedDictionary<string, (long Unspent, long Pinned)>(StringComparer.Ordinal);
+            foreach (var (coin, previous) in changes)
+            {
+                if (!PinsOnly(coin, previous, d))
+                {
+                    SaveCoin(coin, previous, d);
+                    continue;
+                }
+                coin.Outpoint = coin.Outpoint.ToLowerInvariant();
+                coin.FreeOf = coin.Status == VaultCoinStatus.Unspent ? coin.SmartContractUID : null;
+                coin.LastModifiedHeight = StateWriteContext.StampHeight;
+                coins.Add(coin);
+                if (coin.Status == previous.Status || coin.ValueSats == 0) continue; // both held: the totals move only between free and pinned
+                var freed = coin.Status == VaultCoinStatus.Unspent ? coin.ValueSats : -coin.ValueSats;
+                var (unspent, pinned) = moved.GetValueOrDefault(coin.SmartContractUID);
+                moved[coin.SmartContractUID] = (unspent + freed, pinned - freed);
+            }
+            if (coins.Count == 0) return;
+            NoteWritten(keepsHeldCoins: true);
+            d.GetCollection<VaultCoinRow>(Coins).Upsert(coins);
+            foreach (var (vault, by) in moved)
+            {
+                var total = Total(vault, d);
+                total.UnspentSats += by.Unspent;
+                total.PinnedSats += by.Pinned;
+                total.LastModifiedHeight = StateWriteContext.StampHeight;
+                d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
+            }
+            NoteWritten(keepsHeldCoins: true); // and after, as for a coin
+        }
+
         public static void AddSettledExit(string scUID, long sats, LiteDatabase? db = null)
         {
             var d = db ?? Db;
@@ -993,6 +1033,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static void SaveWithdrawal(VaultWithdrawalRow row, LiteDatabase? db, bool reasonOnly)
         {
             if (!reasonOnly) BtcWithdrawals.DropNote(row.Ref);
+            BtcWithdrawals.RowSaved(row);
             // No figure of a vault's held coins reads a withdrawal row (HeldCoinsVersion).
             if (!(reasonOnly && row.State == VaultWithdrawalState.Waiting)) NoteWritten(keepsHeldCoins: true);
             // What is noted of its coins goes when it is no longer fixed on them, and is noted again when it is again.
@@ -1017,6 +1058,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static void SaveWaitingReasons(IReadOnlyCollection<VaultWithdrawalRow> rows, LiteDatabase? db)
         {
             foreach (var row in rows) row.LastModifiedHeight = StateWriteContext.WriteHeight;
+            BtcWithdrawals.RowsSaved();
             (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Update(rows);
         }
 

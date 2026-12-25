@@ -610,6 +610,10 @@ namespace VerifiedXCore.Services
             return oldest != null ? DrawnTerm(oldest) : null;
         }
 
+        /// <summary>The first block of the term of the committee that made the block at <paramref name="height"/> (<see cref="TermOf"/>), or null when it has none.</summary>
+        internal static long? TermStartAt(long height) =>
+            TermOf(CasterMembershipStore.GetForHeight(height), MembershipChain.ActiveAt(height) ? MembershipChain.BySeqAt(height) : CasterMembershipStore.GetBySeq)?.EffectiveFromHeight;
+
         /// <summary>
         /// The record governing <paramref name="height"/>: the newest at or below <paramref name="head"/> in effect there. An
         /// election ratified but not yet in effect is not it: the committee stalled at the tip is the one below.

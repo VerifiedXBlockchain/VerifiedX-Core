@@ -400,6 +400,13 @@ namespace VerifiedXCore.Services
             if ((blockHeight == null || blockHeight >= Globals.DataEdgeWhitespaceHeight) && LedgerIntegrityRules.DataHasEdgeWhitespace(txRequest.Data))
                 return (false, "A transaction's Data may not start or end with whitespace.");
 
+            // Data one JSON reader takes and another throws on, over text shaped as a date, does not read the same to every
+            // rule below: refused at admission always, in a block from SameBlockReadsHeight. A withdrawal request this node holds
+            // to put back on the chain was mined as it is, and goes in again while blocks still take it.
+            if ((blockHeight == null || blockHeight >= Globals.SameBlockReadsHeight) && ConsensusData.DateTextRefusal(txRequest) is { } dateTextError
+                && (blockHeight != null || !Bitcoin.FROST.SignedRequestCarry.GoesBackAsMined(txRequest)))
+                return (false, dateTextError);
+
             // From StrictDataReaderHeight Data that is a JSON object or array is read by one strict reader in validation
             // and in state application; Data that reader refuses is refused here, before any rule reads it, on admission
             // and in a block.

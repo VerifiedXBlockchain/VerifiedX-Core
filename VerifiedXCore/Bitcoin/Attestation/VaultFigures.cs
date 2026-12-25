@@ -218,7 +218,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>What a coin adds to its Bitcoin block's credits (<see cref="BtcDepositMaturity.BlockCreditSats"/>): its value, unless the vault made it or it was orphaned.</summary>
         private static long Credit(VaultCoinRow c) => !c.VaultMade && c.Status != VaultCoinStatus.Orphaned ? c.ValueSats : 0;
 
-        /// <summary>Called by <see cref="BtcAttestStore.SaveCoin"/>, the one place coins are written: moves the block credits by the change.</summary>
+        /// <summary>Called by <see cref="BtcAttestStore.SaveCoin"/>: moves the block credits by the change. Who holds a coin changes none (<see cref="BtcAttestStore.SaveCoinHolders"/>, the only other place coins are written).</summary>
         internal static void OnCoinSaved(VaultCoinRow coin, VaultCoinRow? previous, LiteDatabase d)
         {
             if (!Built(d)) return;
