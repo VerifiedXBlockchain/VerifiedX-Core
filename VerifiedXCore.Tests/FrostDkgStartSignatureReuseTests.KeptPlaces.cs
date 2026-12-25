@@ -1655,6 +1655,8 @@ namespace VerifiedXCore.Tests
                 if (rekey) SpinWait.SpinUntil(() => Told().Count >= took.Count, TimeSpan.FromSeconds(10)); else await Task.Delay(1000);
                 Assert.Equal(took, Told());
                 Assert.Equal(Signers.Count, ceremony.Came.Count(c => c.Abort is { Finished: false }));
+                // A validator that knows nothing of the start sees by the vault whether its owner may end it.
+                Assert.All(ceremony.Came.Where(c => c.Abort != null), c => Assert.Equal(rekey ? "vault" : null, c.Abort!.RekeyOf));
             }
             finally
             {

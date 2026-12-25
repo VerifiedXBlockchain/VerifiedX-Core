@@ -308,6 +308,50 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// An S3C vault's owner leads its move whatever its account holds. A start of it that did not arrive here, or was refused, and that it ended, is not
+        /// taken when a copy comes later; its next start is. Of a leader that has no move of that vault open, and may lead nothing else, nothing is kept.
+        /// </summary>
+        [Theory]
+        [InlineData(0, false)]
+        [InlineData(0, true)]
+        [InlineData(1000, false)]
+        public async Task AnS3COwnersEndedStart_IsNotTakenLater_WhateverItsAccountHolds(int balance, bool refusedForRoom)
+        {
+            await InAnS3CMovesRekeyRoom(async (vault, key, pool, client) =>
+            {
+                void Holds(string address)
+                {
+                    var states = VerifiedXCore.Data.StateData.GetAccountStateTrei();
+                    var account = VerifiedXCore.Data.StateData.GetSpecificAccountStateTrei(address);
+                    if (account == null) states.Insert(new VerifiedXCore.Models.AccountStateTrei { Key = address, Balance = balance });
+                    else { account.Balance = balance; states.Update(account); }
+                    FrostSessionStorage.ForgetLeaderBalances();
+                }
+                Holds(Minter.Address);
+                Assert.Equal(balance == 0, FrostSessionStorage.LeaderBalanceRefusal(Minter.Address) != null);
+                FrostDKGAbortRequest End(FrostDKGStartRequest start, V leader, string? of) { var end = EndOf(start, leader); end.RekeyOf = of; return end; }
+
+                var others = refusedForRoom ? OthersHoldTheRekeyPlaces(pool, null) : new List<DKGSession>();
+                var ended = RekeyStartOf(key, vault, Minter, pool, secondsAgo: 5);
+                if (refusedForRoom) Assert.Equal(HttpStatusCode.TooManyRequests, (await Send(client, "start", ended)).Status);
+                Assert.Equal(HttpStatusCode.OK, (await Send(client, "abort", End(ended, Minter, vault))).Status);
+                foreach (var s in others) FrostSessionStorage.AbortDkg(s);
+                var (status, body) = await Send(client, "start", ended);
+                Assert.Equal(HttpStatusCode.TooManyRequests, status);
+                Assert.Contains(FrostSessionStorage.DkgStartUsedReason, body);
+                var next = await Send(client, "start", RekeyStartOf(key, vault, Minter, pool));
+                Assert.True(next.Status == HttpStatusCode.OK, next.Body);
+
+                // Somebody else, whose account holds nothing: the vault is not its own, or it names none.
+                var stranger = NewKey();
+                balance = 0;
+                Holds(stranger.Address);
+                foreach (var of in new[] { vault, vault.ToUpperInvariant(), "no-such-vault", "", null })
+                    Assert.Equal(HttpStatusCode.NotFound, (await Send(client, "abort", End(RekeyStartOf(key, vault, stranger, pool), stranger, of))).Status);
+            });
+        }
+
+        /// <summary>
         /// A leader's second start under the id of its first: one key is kept here for an id. Where the first has every share, or its key, it is that one's, and
         /// the second is refused and leaves everything as it was. Where it has not, the first is ended, and takes no share after that.
         /// </summary>

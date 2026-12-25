@@ -2324,7 +2324,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                         // the owner's signature over that id (anybody can make an id that names a key of its own).
                         var startUnknown = session == null && startSigners.Count == 0 && keptPlaceSigner == null;
                         var ownersWord = !string.Equals(claimedSigner, request.LeaderAddress, StringComparison.Ordinal);
-                        if (startUnknown && (!dkgAbortInDate || claimedSigner == null || !FrostSessionStorage.MayGiveUpUnknownDkgStart(request.SessionId, request.LeaderAddress, claimedSigner)
+                        if (startUnknown && (!dkgAbortInDate || claimedSigner == null || !FrostSessionStorage.MayGiveUpUnknownDkgStart(request.SessionId, request.LeaderAddress, claimedSigner, request.RekeyOf)
                             || (ownersWord && (string.IsNullOrEmpty(request.OwnerSignature) || request.OwnerTimestamp is not { } ownerSignedAt || FrostSessionStorage.DelegatedOwnerTimeRefusal(ownerSignedAt, TimeUtil.GetTime()) != null))))
                         {
                             context.Response.StatusCode = StatusCodes.Status404NotFound;
@@ -2386,7 +2386,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                         // meanwhile. A copy of a message acted on before has nothing left to do.
                         var givenUp = dkgAbortSigner == null ? null : FrostSessionStorage.GiveUpDkgStartAskedForFee(request.SessionId, request.LeaderAddress, dkgAbortSigner, startUnknown);
                         var aborted = givenUp != null && FrostSessionStorage.AbortDkg(givenUp);
-                        if (request.Finished && dkgAbortSigner != null) FrostSessionStorage.GiveBackDkgPlace(request.SessionId, request.LeaderAddress, dkgAbortSigner);
+                        if (request.Finished && dkgAbortSigner != null && FrostSessionStorage.GiveBackDkgPlace(request.SessionId, request.LeaderAddress, dkgAbortSigner))
+                            context.Response.Headers[KeptDkgPlace.FreedHeader] = "1";
                         if (aborted) LogUtility.Log($"[FROST] DKG session {request.SessionId} given up by its leader {request.LeaderAddress}.", "FrostStartup.DKGAbort");
                         context.Response.StatusCode = StatusCodes.Status200OK;
                         await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = true, Aborted = aborted }));

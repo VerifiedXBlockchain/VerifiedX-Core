@@ -399,6 +399,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
     {
         /// <summary>In a validator's answers to a start, a refusal too: it keeps places so (one of an older version does not).</summary>
         internal const string Header = "X-Frost-Keeps-Places";
+        /// <summary>In its answer to the leader that says no start follows (<see cref="FrostSessionStorage.GiveBackDkgPlace"/>): a place was kept, and is free now.</summary>
+        internal const string FreedHeader = "X-Frost-Freed-Place";
 
         /// <summary>The leader it is kept for. Not <see cref="DKGSession.LeaderAddress"/>: it counts toward no leader's cap.</summary>
         internal string KeptFor = "";
@@ -924,15 +926,17 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// Whether <paramref name="signedBy"/> may give up a start of <paramref name="leaderAddress"/> that this validator knows nothing of: its request
         /// was lost, or it was refused before its signatures were looked at. A copy of it, sent on by a participant, was taken for as long as it was
         /// recent, and held one of the leader's places. The id must be the leader's, or name no leader, and name <paramref name="signedBy"/> where that
-        /// is not the leader itself; it is not that of a start taken before; and the leader has an account that may lead a ceremony. It is kept as a refused start is
+        /// is not the leader itself; it is not that of a start taken before; and the leader has an account that may lead a ceremony, or, where the start was a
+        /// re-key's of <paramref name="rekeyOf"/>, has a move of that vault open, which its owner leads whatever its account holds. It is kept as a refused start is
         /// (<see cref="NoteDkgStartAskedForFee"/>).
         /// </summary>
-        public static bool MayGiveUpUnknownDkgStart(string sessionId, string leaderAddress, string signedBy)
+        public static bool MayGiveUpUnknownDkgStart(string sessionId, string leaderAddress, string signedBy, string? rekeyOf = null)
         {
             if (!IsDkgSessionId(sessionId) || FrostDkgLeaderAuth.IsReserved(sessionId)) return false;
             if (FrostDkgLeaderAuth.IsTagged(sessionId) && !sessionId.StartsWith(FrostDkgLeaderAuth.LeaderTag(leaderAddress), StringComparison.Ordinal)) return false;
             if (!string.Equals(signedBy, leaderAddress, StringComparison.Ordinal) && !string.Equals(FrostDkgLeaderAuth.CoordinatorTagOf(sessionId), FrostDkgLeaderAuth.CoordinatorTag(signedBy), StringComparison.Ordinal)) return false;
-            return !DkgStartWasSeen(sessionId) && (LeaderBalanceRefusal(leaderAddress) == null || RekeyLeaderRefusal(leaderAddress) == null);
+            return !DkgStartWasSeen(sessionId) && (LeaderBalanceRefusal(leaderAddress) == null || RekeyLeaderRefusal(leaderAddress) == null
+                || (VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.ScriptRowForVault(rekeyOf) is { MoveRequestedAtVfxHeight: > 0 } move && string.Equals(move.MoveRequestedBy, leaderAddress, StringComparison.Ordinal)));
         }
 
         /// <summary>
@@ -1340,11 +1344,16 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// The creation, or re-key, a start was for has its key (its leader says so): no start follows, and the place kept for one is
         /// free. A validator finishes before the slowest does, whose failing makes another start necessary, so it does not know it itself;
         /// nor does one that was dropped, or whose place was only held for the creation: its ceremony here is given up. Not a place that
-        /// another start of the leader has taken since, or that one another key than <paramref name="signedBy"/> signed has.
+        /// another start of the leader has taken since, or that one another key than <paramref name="signedBy"/> signed has. False when none was kept.
         /// </summary>
-        public static void GiveBackDkgPlace(string sessionId, string leaderAddress, string signedBy)
+        public static bool GiveBackDkgPlace(string sessionId, string leaderAddress, string signedBy)
         {
-            lock (DkgPlaceGate) if (KeptPlaceOf(sessionId, leaderAddress) is { } place && IsTheLeadersOr(place.ContentSigner, signedBy, leaderAddress)) KeepNoPlaceOf(place);
+            lock (DkgPlaceGate)
+            {
+                if (KeptPlaceOf(sessionId, leaderAddress) is not { } place || !IsTheLeadersOr(place.ContentSigner, signedBy, leaderAddress)) return false;
+                KeepNoPlaceOf(place);
+                return true;
+            }
         }
 
         /// <summary>The settled session held under an id, or null: one still being settled (<see cref="KeepDkgStart"/>) is waited for, and may yet be refused.</summary>
