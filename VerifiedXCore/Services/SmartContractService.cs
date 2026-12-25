@@ -21,7 +21,10 @@ namespace VerifiedXCore.Services
     public static class SmartContractService
     {
         #region MintSmartContractTx
-        public static async Task<Transaction?> MintSmartContractTx(SmartContractMain scMain, TransactionType txType = TransactionType.NFT_MINT)
+        /// <param name="onNotSent">Told why, in TransactionData.NotSentMessage's words, when the transaction was not sent:
+        /// this node's mempool did not take it, so it was not relayed (TransactionData.RelayOwn); null is then returned. One
+        /// the mempool took is returned whatever the peers answered.</param>
+        public static async Task<Transaction?> MintSmartContractTx(SmartContractMain scMain, TransactionType txType = TransactionType.NFT_MINT, Action<string>? onNotSent = null)
         {
             Transaction? scTx = null;
 
@@ -114,28 +117,11 @@ namespace VerifiedXCore.Services
                 {
                     scTx.TransactionStatus = TransactionStatus.Pending;
 
-                    if (account.IsValidating == true && (account.Balance - (scTx.Fee + scTx.Amount) < ValidatorService.ValidatorRequiredAmount()))
+                    if (await WalletService.SendTransaction(scTx, account) is { } notSent)
                     {
-                        var validator = Validators.Validator.GetAll().FindOne(x => x.Address.ToLower() == scTx.FromAddress.ToLower());
-                        ValidatorService.StopValidating(validator);
-                        await TransactionData.AddToPool(scTx);
-                        await TransactionData.AddTxToWallet(scTx, true);
-                        await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
-                        await P2PClient.SendTXMempool(scTx);//send out to mempool
-                    }
-                    else if (account.IsValidating)
-                    {
-                        await TransactionData.AddToPool(scTx);
-                        await TransactionData.AddTxToWallet(scTx, true);
-                        await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
-                        await P2PValidatorClient.SendTXMempool(scTx);//send directly to adjs
-                    }
-                    else
-                    {
-                        await TransactionData.AddToPool(scTx);
-                        await TransactionData.AddTxToWallet(scTx, true);
-                        await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
-                        await P2PClient.SendTXMempool(scTx);//send out to mempool
+                        SCLogUtility.Log(TransactionData.NotSentMessage(scTx, notSent), "SmartContractService.MintSmartContractTx()");
+                        onNotSent?.Invoke(TransactionData.NotSentMessage(scTx, notSent));
+                        return null;
                     }
                     return scTx;
                 }
@@ -159,7 +145,10 @@ namespace VerifiedXCore.Services
 
         #region Update SC for BTC Tokenize
 
-        public static async Task<Transaction?> UpdateSmartContractTX(SmartContractMain scMain)
+        /// <param name="onNotSent">Told why, in TransactionData.NotSentMessage's words, when the transaction was not sent:
+        /// this node's mempool did not take it, so it was not relayed (TransactionData.RelayOwn); null is then returned. One
+        /// the mempool took is returned whatever the peers answered.</param>
+        public static async Task<Transaction?> UpdateSmartContractTX(SmartContractMain scMain, Action<string>? onNotSent = null)
         {
             Transaction? scTx = null;
 
@@ -248,28 +237,11 @@ namespace VerifiedXCore.Services
                 {
                     scTx.TransactionStatus = TransactionStatus.Pending;
 
-                    if (account.IsValidating == true && (account.Balance - (scTx.Fee + scTx.Amount) < ValidatorService.ValidatorRequiredAmount()))
+                    if (await WalletService.SendTransaction(scTx, account) is { } notSent)
                     {
-                        var validator = Validators.Validator.GetAll().FindOne(x => x.Address.ToLower() == scTx.FromAddress.ToLower());
-                        ValidatorService.StopValidating(validator);
-                        await TransactionData.AddToPool(scTx);
-                        await TransactionData.AddTxToWallet(scTx, true);
-                        await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
-                        await P2PClient.SendTXMempool(scTx);//send out to mempool
-                    }
-                    else if (account.IsValidating)
-                    {
-                        await TransactionData.AddToPool(scTx);
-                        await TransactionData.AddTxToWallet(scTx, true);
-                        await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
-                        await P2PValidatorClient.SendTXMempool(scTx);//send directly to adjs
-                    }
-                    else
-                    {
-                        await TransactionData.AddToPool(scTx);
-                        await TransactionData.AddTxToWallet(scTx, true);
-                        await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
-                        await P2PClient.SendTXMempool(scTx);//send out to mempool
+                        SCLogUtility.Log(TransactionData.NotSentMessage(scTx, notSent), "SmartContractService.UpdateSmartContractTX()");
+                        onNotSent?.Invoke(TransactionData.NotSentMessage(scTx, notSent));
+                        return null;
                     }
                     return scTx;
                 }
@@ -436,17 +408,18 @@ namespace VerifiedXCore.Services
                     if (result.Item1 == true)
                     {
                         scTx.TransactionStatus = TransactionStatus.Pending;
+                        string? notSent = null;
 
                         if (account != null)
                         {
-                            await WalletService.SendTransaction(scTx, account);
+                            notSent = await WalletService.SendTransaction(scTx, account);
                         }
                         if(rAccount != null)
                         {
-                            await WalletService.SendReserveTransaction(scTx, rAccount, true);
+                            notSent = await WalletService.SendReserveTransaction(scTx, rAccount, true);
                         }
                         
-                        SCLogUtility.Log($"TX Success. SCUID: {scMain.SmartContractUID}", "SmartContractService.TransferSmartContract()");
+                        SCLogUtility.Log(notSent == null ? $"TX Success. SCUID: {scMain.SmartContractUID}" : TransactionData.NotSentMessage(scTx, notSent), "SmartContractService.TransferSmartContract()");
                         return;
                     }
                     else
@@ -919,7 +892,8 @@ namespace VerifiedXCore.Services
 
                 var specialAmount = scTx.Amount + scTx.Fee + scTxList.Select(x => x.Amount + x.Fee).Sum();
 
-                await WalletService.SendTransaction(scTx, account, specialAmount);
+                if (await WalletService.SendTransaction(scTx, account, specialAmount) is { } notSent)
+                    return (null, TransactionData.NotSentMessage(scTx, notSent));
 
                 return (scTx, "TX Sent to Mempool");
             }
@@ -931,7 +905,10 @@ namespace VerifiedXCore.Services
         #endregion
 
         #region BurnSmartContract
-        public static async Task<Transaction?> BurnSmartContract(SmartContractMain scMain)
+        /// <param name="onNotSent">Told why, in TransactionData.NotSentMessage's words, when the transaction was not sent:
+        /// this node's mempool did not take it, so it was not relayed (TransactionData.RelayOwn); null is then returned. One
+        /// the mempool took is returned whatever the peers answered.</param>
+        public static async Task<Transaction?> BurnSmartContract(SmartContractMain scMain, Action<string>? onNotSent = null)
         {
             Transaction? scTx = null;
 
@@ -1011,28 +988,11 @@ namespace VerifiedXCore.Services
                 {
                     scTx.TransactionStatus = TransactionStatus.Pending;
 
-                    if (account.IsValidating == true && (account.Balance - (scTx.Fee + scTx.Amount) < ValidatorService.ValidatorRequiredAmount()))
+                    if (await WalletService.SendTransaction(scTx, account) is { } notSent)
                     {
-                        var validator = Validators.Validator.GetAll().FindOne(x => x.Address.ToLower() == scTx.FromAddress.ToLower());
-                        ValidatorService.StopValidating(validator);
-                        await TransactionData.AddToPool(scTx);
-                        await TransactionData.AddTxToWallet(scTx, true);
-                        await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
-                        await P2PClient.SendTXMempool(scTx);//send out to mempool
-                    }
-                    else if (account.IsValidating)
-                    {
-                        await TransactionData.AddToPool(scTx);
-                        await TransactionData.AddTxToWallet(scTx, true);
-                        await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
-                        await P2PValidatorClient.SendTXMempool(scTx);//send directly to adjs
-                    }
-                    else
-                    {
-                        await TransactionData.AddToPool(scTx);
-                        await TransactionData.AddTxToWallet(scTx, true);
-                        await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
-                        await P2PClient.SendTXMempool(scTx);//send out to mempool
+                        SCLogUtility.Log(TransactionData.NotSentMessage(scTx, notSent), "SmartContractService.BurnSmartContract()");
+                        onNotSent?.Invoke(TransactionData.NotSentMessage(scTx, notSent));
+                        return null;
                     }
                     return scTx;
                 }
@@ -1054,7 +1014,10 @@ namespace VerifiedXCore.Services
         #endregion
 
         #region BurnSmartContract
-        public static async Task<Transaction?> BurnSmartContractBypass(string scUID)
+        /// <param name="onNotSent">Told why, in TransactionData.NotSentMessage's words, when the transaction was not sent:
+        /// this node's mempool did not take it, so it was not relayed (TransactionData.RelayOwn); null is then returned. One
+        /// the mempool took is returned whatever the peers answered.</param>
+        public static async Task<Transaction?> BurnSmartContractBypass(string scUID, Action<string>? onNotSent = null)
         {
             Transaction? scTx = null;
 
@@ -1127,28 +1090,11 @@ namespace VerifiedXCore.Services
                 {
                     scTx.TransactionStatus = TransactionStatus.Pending;
 
-                    if (account.IsValidating == true && (account.Balance - (scTx.Fee + scTx.Amount) < ValidatorService.ValidatorRequiredAmount()))
+                    if (await WalletService.SendTransaction(scTx, account) is { } notSent)
                     {
-                        var validator = Validators.Validator.GetAll().FindOne(x => x.Address.ToLower() == scTx.FromAddress.ToLower());
-                        ValidatorService.StopValidating(validator);
-                        await TransactionData.AddToPool(scTx);
-                        await TransactionData.AddTxToWallet(scTx, true);
-                        await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
-                        await P2PClient.SendTXMempool(scTx);//send out to mempool
-                    }
-                    else if (account.IsValidating)
-                    {
-                        await TransactionData.AddToPool(scTx);
-                        await TransactionData.AddTxToWallet(scTx, true);
-                        await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
-                        await P2PValidatorClient.SendTXMempool(scTx);//send directly to adjs
-                    }
-                    else
-                    {
-                        await TransactionData.AddToPool(scTx);
-                        await TransactionData.AddTxToWallet(scTx, true);
-                        await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
-                        await P2PClient.SendTXMempool(scTx);//send out to mempool
+                        SCLogUtility.Log(TransactionData.NotSentMessage(scTx, notSent), "SmartContractService.BurnSmartContractBypass()");
+                        onNotSent?.Invoke(TransactionData.NotSentMessage(scTx, notSent));
+                        return null;
                     }
                     return scTx;
                 }
@@ -1170,7 +1116,10 @@ namespace VerifiedXCore.Services
         #endregion
 
         #region EvolveSmartContract
-        public static async Task<Transaction?> EvolveSmartContract(string scUID, string toAddress)
+        /// <param name="onNotSent">Told why, in TransactionData.NotSentMessage's words, when the transaction was not sent:
+        /// this node's mempool did not take it, so it was not relayed (TransactionData.RelayOwn); null is then returned. One
+        /// the mempool took is returned whatever the peers answered.</param>
+        public static async Task<Transaction?> EvolveSmartContract(string scUID, string toAddress, Action<string>? onNotSent = null)
         {
             Transaction? scTx = null;
 
@@ -1262,28 +1211,11 @@ namespace VerifiedXCore.Services
                 {
                     scTx.TransactionStatus = TransactionStatus.Pending;
 
-                    if (account.IsValidating == true && (account.Balance - (scTx.Fee + scTx.Amount) < ValidatorService.ValidatorRequiredAmount()))
+                    if (await WalletService.SendTransaction(scTx, account) is { } notSent)
                     {
-                        var validator = Validators.Validator.GetAll().FindOne(x => x.Address.ToLower() == scTx.FromAddress.ToLower());
-                        ValidatorService.StopValidating(validator);
-                        await TransactionData.AddToPool(scTx);
-                        await TransactionData.AddTxToWallet(scTx, true);
-                        await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
-                        await P2PClient.SendTXMempool(scTx);//send out to mempool
-                    }
-                    else if (account.IsValidating)
-                    {
-                        await TransactionData.AddToPool(scTx);
-                        await TransactionData.AddTxToWallet(scTx, true);
-                        await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
-                        await P2PValidatorClient.SendTXMempool(scTx);//send directly to adjs
-                    }
-                    else
-                    {
-                        await TransactionData.AddToPool(scTx);
-                        await TransactionData.AddTxToWallet(scTx, true);
-                        await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
-                        await P2PClient.SendTXMempool(scTx);//send out to mempool
+                        SCLogUtility.Log(TransactionData.NotSentMessage(scTx, notSent), "SmartContractService.EvolveSmartContract()");
+                        onNotSent?.Invoke(TransactionData.NotSentMessage(scTx, notSent));
+                        return null;
                     }
                     return scTx;
                 }
@@ -1306,7 +1238,10 @@ namespace VerifiedXCore.Services
         #endregion
 
         #region DevolveSmartContract
-        public static async Task<Transaction?> DevolveSmartContract(string scUID, string toAddress)
+        /// <param name="onNotSent">Told why, in TransactionData.NotSentMessage's words, when the transaction was not sent:
+        /// this node's mempool did not take it, so it was not relayed (TransactionData.RelayOwn); null is then returned. One
+        /// the mempool took is returned whatever the peers answered.</param>
+        public static async Task<Transaction?> DevolveSmartContract(string scUID, string toAddress, Action<string>? onNotSent = null)
         {
             Transaction? scTx = null;
 
@@ -1398,28 +1333,11 @@ namespace VerifiedXCore.Services
                 {
                     scTx.TransactionStatus = TransactionStatus.Pending;
 
-                    if (account.IsValidating == true && (account.Balance - (scTx.Fee + scTx.Amount) < ValidatorService.ValidatorRequiredAmount()))
+                    if (await WalletService.SendTransaction(scTx, account) is { } notSent)
                     {
-                        var validator = Validators.Validator.GetAll().FindOne(x => x.Address.ToLower() == scTx.FromAddress.ToLower());
-                        ValidatorService.StopValidating(validator);
-                        await TransactionData.AddToPool(scTx);
-                        await TransactionData.AddTxToWallet(scTx, true);
-                        await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
-                        await P2PClient.SendTXMempool(scTx);//send out to mempool
-                    }
-                    else if (account.IsValidating)
-                    {
-                        await TransactionData.AddToPool(scTx);
-                        await TransactionData.AddTxToWallet(scTx, true);
-                        await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
-                        await P2PValidatorClient.SendTXMempool(scTx);//send directly to adjs
-                    }
-                    else
-                    {
-                        await TransactionData.AddToPool(scTx);
-                        await TransactionData.AddTxToWallet(scTx, true);
-                        await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
-                        await P2PClient.SendTXMempool(scTx);//send out to mempool
+                        SCLogUtility.Log(TransactionData.NotSentMessage(scTx, notSent), "SmartContractService.DevolveSmartContract()");
+                        onNotSent?.Invoke(TransactionData.NotSentMessage(scTx, notSent));
+                        return null;
                     }
                     return scTx;
                 }
@@ -1442,7 +1360,10 @@ namespace VerifiedXCore.Services
         #endregion
 
         #region ChangeEvolveStateSpecific
-        public static async Task<Transaction?> ChangeEvolveStateSpecific(string scUID, string toAddress, int evoState)
+        /// <param name="onNotSent">Told why, in TransactionData.NotSentMessage's words, when the transaction was not sent:
+        /// this node's mempool did not take it, so it was not relayed (TransactionData.RelayOwn); null is then returned. One
+        /// the mempool took is returned whatever the peers answered.</param>
+        public static async Task<Transaction?> ChangeEvolveStateSpecific(string scUID, string toAddress, int evoState, Action<string>? onNotSent = null)
         {
             Transaction? scTx = null;
 
@@ -1534,28 +1455,11 @@ namespace VerifiedXCore.Services
                 {
                     scTx.TransactionStatus = TransactionStatus.Pending;
 
-                    if (account.IsValidating == true && (account.Balance - (scTx.Fee + scTx.Amount) < ValidatorService.ValidatorRequiredAmount()))
+                    if (await WalletService.SendTransaction(scTx, account) is { } notSent)
                     {
-                        var validator = Validators.Validator.GetAll().FindOne(x => x.Address.ToLower() == scTx.FromAddress.ToLower());
-                        ValidatorService.StopValidating(validator);
-                        await TransactionData.AddToPool(scTx);
-                        await TransactionData.AddTxToWallet(scTx, true);
-                        await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
-                        await P2PClient.SendTXMempool(scTx);//send out to mempool
-                    }
-                    else if (account.IsValidating)
-                    {
-                        await TransactionData.AddToPool(scTx);
-                        await TransactionData.AddTxToWallet(scTx, true);
-                        await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
-                        await P2PValidatorClient.SendTXMempool(scTx);//send directly to adjs
-                    }
-                    else
-                    {
-                        await TransactionData.AddToPool(scTx);
-                        await TransactionData.AddTxToWallet(scTx, true);
-                        await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
-                        await P2PClient.SendTXMempool(scTx);//send out to mempool
+                        SCLogUtility.Log(TransactionData.NotSentMessage(scTx, notSent), "SmartContractService.ChangeEvolveStateSpecific()");
+                        onNotSent?.Invoke(TransactionData.NotSentMessage(scTx, notSent));
+                        return null;
                     }
                     return scTx;
                 }
@@ -2032,7 +1936,8 @@ namespace VerifiedXCore.Services
 
                 var specialAmount = scTx.Amount + scTx.Fee + scTxList.Select(x => x.Amount + x.Fee).Sum();
 
-                await WalletService.SendTransaction(scTx, account, specialAmount);
+                if (await WalletService.SendTransaction(scTx, account, specialAmount) is { } notSent)
+                    return (null, TransactionData.NotSentMessage(scTx, notSent));
 
                 return (scTx, "TX Sent to Mempool");
             }
@@ -2107,7 +2012,8 @@ namespace VerifiedXCore.Services
 
                 scTx.TransactionStatus = TransactionStatus.Pending;
 
-                await WalletService.SendTransaction(scTx, account);
+                if (await WalletService.SendTransaction(scTx, account) is { } notSent)
+                    return (null, TransactionData.NotSentMessage(scTx, notSent));
 
                 return (scTx, $"Success! Tx Hash: {txHash}");
             }

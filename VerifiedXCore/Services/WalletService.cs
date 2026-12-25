@@ -86,7 +86,7 @@ namespace VerifiedXCore.Services
 
                     //RWCjeJ1pcwEqRS9ksgQs3987x78WVYsaFT
                     var result = await SendTXOut(fromAddress, toAddress, amount);
-                    Console.WriteLine(result);
+                    Console.WriteLine(result); // a send no peer took says so in its Message (WalletService.SendTXOut)
                 }
 
                 else
@@ -255,18 +255,22 @@ namespace VerifiedXCore.Services
                     }
 
                     nTx.TransactionStatus = TransactionStatus.Pending;
-                    await SendTransaction(nTx, account);
+                    var notSent = await SendTransaction(nTx, account);
 
                     // Update original TX status locally
                     var localTxDb = TransactionData.GetAll();
                     var localOriginalTx = localTxDb.FindOne(x => x.Hash == ReplacingTxHash);
-                    if (localOriginalTx != null)
+                    // Only while it still waits: a block may have mined it during the relay, and a replacement that was
+                    // not sent replaces nothing.
+                    if (localOriginalTx != null && notSent == null && localOriginalTx.TransactionStatus == TransactionStatus.Pending)
                     {
                         localOriginalTx.TransactionStatus = TransactionStatus.ReplacedByFee;
                         localTxDb.UpdateSafe(localOriginalTx);
                     }
 
-                    output = JsonConvert.SerializeObject(new { Result = "Success", Message = $"RBF transaction has been broadcasted.", NewHash = nTx.Hash, ReplacedHash = ReplacingTxHash });
+                    output = notSent != null
+                        ? JsonConvert.SerializeObject(new { Result = "Fail", Message = TransactionData.NotSentMessage(nTx, notSent), NewHash = nTx.Hash, ReplacedHash = ReplacingTxHash })
+                        : JsonConvert.SerializeObject(new { Result = "Success", Message = $"RBF transaction has been broadcasted.", NewHash = nTx.Hash, ReplacedHash = ReplacingTxHash });
                 }
                 else
                 {
@@ -349,9 +353,9 @@ namespace VerifiedXCore.Services
                     }
 
                     nTx.TransactionStatus = TransactionStatus.Pending;
-                    await SendTransaction(nTx, account);
-
-                    output = JsonConvert.SerializeObject(new { Result = "Success", Message = $"Transaction has been broadcasted.", Hash = nTx.Hash });
+                    output = await SendTransaction(nTx, account) is { } notSent
+                        ? JsonConvert.SerializeObject(new { Result = "Fail", Message = TransactionData.NotSentMessage(nTx, notSent), Hash = nTx.Hash })
+                        : JsonConvert.SerializeObject(new { Result = "Success", Message = TransactionData.NotRelayedNoteFor(nTx.Hash) is { } waits ? NotRelayedAnswer.Warning(waits) : $"Transaction has been broadcasted.", Hash = nTx.Hash });
                 }
                 else
                 {
@@ -452,63 +456,48 @@ namespace VerifiedXCore.Services
 
         }
 
-        public static async Task SendTransaction(Transaction txRequest, Account account, decimal? specialAmount = null)
+        /// <summary>
+        /// Sends a transaction of an account of this wallet: into this node's mempool, its wallet and its local balance, and
+        /// out to the peers, waiting for their answers (TransactionData.RelayOwn). Null when a peer took it; otherwise why
+        /// not, for the endpoint to say so (TransactionData.NotSentMessage) rather than report it sent.
+        /// </summary>
+        public static async Task<string?> SendTransaction(Transaction txRequest, Account account, decimal? specialAmount = null)
         {
             if (account.IsValidating == true && (account.Balance - (txRequest.Fee + txRequest.Amount) < ValidatorService.ValidatorRequiredAmount()))
             {
                 var validator = Validators.Validator.GetAll().FindOne(x => x.Address.ToLower() == txRequest.FromAddress.ToLower());
                 ValidatorService.StopValidating(validator);
-                await TransactionData.AddToPool(txRequest);
-                await TransactionData.AddTxToWallet(txRequest, true);
-                await AccountData.UpdateLocalBalance(txRequest.FromAddress, specialAmount == null ? (txRequest.Fee + txRequest.Amount) : specialAmount.Value);
-                await P2PClient.SendTXMempool(txRequest);//send out to mempool
             }
-            else if (account.IsValidating)
+            // Recorded in the wallet and charged only once this node's mempool has it: one it refuses is not relayed.
+            var pooled = await TransactionData.AddToPool(txRequest);
+            if (pooled)
             {
-                await TransactionData.AddToPool(txRequest);
                 await TransactionData.AddTxToWallet(txRequest, true);
                 await AccountData.UpdateLocalBalance(txRequest.FromAddress, specialAmount == null ? (txRequest.Fee + txRequest.Amount) : specialAmount.Value);
-                await P2PValidatorClient.SendTXMempool(txRequest);//send directly to adjs
             }
-            else
-            {
-                await TransactionData.AddToPool(txRequest);
-                await TransactionData.AddTxToWallet(txRequest, true);
-                await AccountData.UpdateLocalBalance(txRequest.FromAddress, specialAmount == null ? (txRequest.Fee + txRequest.Amount) : specialAmount.Value);
-                await P2PClient.SendTXMempool(txRequest);//send out to mempool
-            }
+            return await TransactionData.RelayOwn(txRequest, pooled);
         }
 
-        public static async Task SendReserveTransaction(Transaction txRequest, ReserveAccount account, bool noLockUp = false)
+        /// <summary>
+        /// Sends a transaction of a reserve account of this wallet as <see cref="SendTransaction"/> sends one. Null when a
+        /// peer took it; otherwise why not.
+        /// </summary>
+        public static async Task<string?> SendReserveTransaction(Transaction txRequest, ReserveAccount account, bool noLockUp = false)
         {
-            if(!string.IsNullOrEmpty(Globals.ValidatorAddress))
+            // Recorded in the wallet and charged only once this node's mempool has it: one it refuses is not relayed.
+            var pooled = await TransactionData.AddToPool(txRequest);
+            if (!pooled)
+                return await TransactionData.RelayOwn(txRequest, pooled);
+            await TransactionData.AddTxToWallet(txRequest, true);
+            if (txRequest.TransactionType == TransactionType.RESERVE || noLockUp)
             {
-                await TransactionData.AddToPool(txRequest);
-                await TransactionData.AddTxToWallet(txRequest, true);
-                if (txRequest.TransactionType == TransactionType.RESERVE || noLockUp)
-                {
-                    ReserveAccount.UpdateOnlyBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount));
-                }
-                else
-                {
-                    ReserveAccount.UpdateLocalBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount), txRequest.Amount);
-                }
-                await P2PValidatorClient.SendTXMempool(txRequest);//send directly to adjs
+                ReserveAccount.UpdateOnlyBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount));
             }
             else
             {
-                await TransactionData.AddToPool(txRequest);
-                await TransactionData.AddTxToWallet(txRequest, true);
-                if(txRequest.TransactionType == TransactionType.RESERVE || noLockUp)
-                {
-                    ReserveAccount.UpdateOnlyBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount));
-                }
-                else
-                {
-                    ReserveAccount.UpdateLocalBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount), txRequest.Amount);
-                }
-                await P2PClient.SendTXMempool(txRequest);//send out to mempool
+                ReserveAccount.UpdateLocalBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount), txRequest.Amount);
             }
+            return await TransactionData.RelayOwn(txRequest, pooled);
         }
     }
 }

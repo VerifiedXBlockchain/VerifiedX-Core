@@ -343,7 +343,8 @@ namespace VerifiedXCore.Models
                 if (result.Item1 == true)
                 {
                     topicTx.TransactionStatus = TransactionStatus.Pending;
-                    await WalletService.SendTransaction(topicTx, account);
+                    if (await WalletService.SendTransaction(topicTx, account) is { } notSent)
+                        return (null, TransactionData.NotSentMessage(topicTx, notSent));
                     //await TransactionData.AddToPool(topicTx);
                     //await TransactionData.AddTxToWallet(topicTx, true);
                     //await AccountData.UpdateLocalBalance(topicTx.FromAddress, (topicTx.Fee + topicTx.Amount));

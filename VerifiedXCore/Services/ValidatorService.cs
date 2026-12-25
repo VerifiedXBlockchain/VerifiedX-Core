@@ -211,11 +211,15 @@ namespace VerifiedXCore.Services
                 var mempool = TransactionData.GetPool();
                 if (mempool == null || mempool.Count() == 0) return;
 
+                // An exit waiting from before the restart is kept, not cleaned: the operator asked for it, and its send may have
+                // waited for its peers' answers when the node stopped. The node does not announce the validator again while it
+                // waits (Globals.ValidatorExitSent), as it would not have before the restart.
+                if (mempool.FindOne(x => x.FromAddress == Globals.ValidatorAddress && x.TransactionType == TransactionType.VBTC_V2_VALIDATOR_EXIT) != null)
+                    Globals.ValidatorExitSent = true;
                 var staleTxTypes = new[]
                 {
                     TransactionType.VBTC_V2_VALIDATOR_REGISTER,
                     TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT,
-                    TransactionType.VBTC_V2_VALIDATOR_EXIT
                 };
 
                 var staleTxs = mempool.FindAll()
@@ -1173,7 +1177,9 @@ namespace VerifiedXCore.Services
                 // From here this node does not announce the validator again (see Globals.ValidatorExitSent). Set once
                 // the exit is in the pool: set before, a failure there left the node silent and not exited.
                 if (address == Globals.ValidatorAddress) Globals.ValidatorExitSent = true;
-                await P2PClient.SendTXMempool(exitTx);
+                // A pooled exit is answered as sent whatever the peers answer (TransactionData.RelayOwn): the node stops, as
+                // it did before (ExitValidator); the API marks the answer when no peer took it yet.
+                await TransactionData.RelayOwn(exitTx, pooled: true);
                 LogUtility.Log($"Validator {address} exit transaction sent: {exitTx.Hash}", "ValidatorService.SendValidatorExit()");
                 return (true, exitTx.Hash);
             }
@@ -1203,7 +1209,7 @@ namespace VerifiedXCore.Services
                     {
                         var (ok, message) = await SendValidatorExit(address);
                         exitNote = ok
-                            ? $"Exit transaction sent for {address}: {message}. Its {ValidatorRequiredAmount()} VFX stake unlocks {ValidatorBond.WaitForAnExitNowWords} after the exit is mined."
+                            ? $"Exit transaction {(TransactionData.NotRelayedNoteFor(message) is { } waits ? $"accepted by this node for {address}: {message}; {NotRelayedAnswer.Warning(waits)}" : $"sent for {address}: {message}.")} Its {ValidatorRequiredAmount()} VFX stake unlocks {ValidatorBond.WaitForAnExitNowWords} after the exit is mined."
                             : !ValidatorBond.Active((Globals.LastBlock?.Height ?? 0) + 1) ? message
                             : $"The exit transaction for {address} was NOT sent: {message}. The stake stays bonded until an exit is mined (ExitValidator).";
                     }

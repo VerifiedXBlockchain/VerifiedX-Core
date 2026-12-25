@@ -1222,7 +1222,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 await VBTCContractV2.SaveSmartContract(result.Item2, result.Item1, payload.OwnerAddress);
 
                 // Create and broadcast mint transaction
-                var scTx = await SmartContractService.MintSmartContractTx(result.Item2, TransactionType.VBTC_V2_CONTRACT_CREATE);
+                string? notSent = null;
+                var scTx = await SmartContractService.MintSmartContractTx(result.Item2, TransactionType.VBTC_V2_CONTRACT_CREATE, onNotSent: why => notSent = why);
                 if (scTx == null)
                 {
                     // NEW-26 (follow-up): the contract was refused; drop the local records saved above so no deposit
@@ -1231,7 +1232,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     return JsonConvert.SerializeObject(new
                     {
                         Success = false,
-                        Message = "Failed to create or broadcast smart contract transaction"
+                        Message = notSent ?? "Failed to create or broadcast smart contract transaction"
                     });
                 }
 
@@ -1555,13 +1556,14 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 await VBTCContractV2.SaveSmartContract(result.Item2, result.Item1, payload.OwnerAddress);
 
                 // Create and broadcast mint transaction
-                var scTx = await SmartContractService.MintSmartContractTx(result.Item2, TransactionType.VBTC_V2_CONTRACT_CREATE);
+                string? notSent = null;
+                var scTx = await SmartContractService.MintSmartContractTx(result.Item2, TransactionType.VBTC_V2_CONTRACT_CREATE, onNotSent: why => notSent = why);
                 if (scTx == null)
                 {
                     // NEW-26 (follow-up): the contract was refused; drop the local records saved above so no deposit
                     // address for a contract that does not exist is kept or served.
                     try { VBTCContractV2.DeleteContract(scUID); SmartContractMain.SmartContractData.DeleteSmartContract(scUID); } catch { }
-                    return JsonConvert.SerializeObject(new { Success = false, Message = "Failed to create or broadcast smart contract transaction" });
+                    return JsonConvert.SerializeObject(new { Success = false, Message = notSent ?? "Failed to create or broadcast smart contract transaction" });
                 }
 
                 if (Globals.VBTCDefaultAssetOnly)
@@ -2181,14 +2183,16 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
                 var (ok, result) = await Services.VBTCCancellationVoteService.CastVote(cancellation, payload.Approve,
                     payload.Approve ? null : signedTxId,
-                    payload.Approve ? reason : $"operator reject; {reason}");
+                    payload.Approve ? reason : $"operator reject; {reason}", waitForAPeer: true);
                 if (!ok)
                     return JsonConvert.SerializeObject(new { Success = false, Message = result });
 
                 return JsonConvert.SerializeObject(new
                 {
                     Success = true,
-                    Message = "Vote transaction broadcast. It counts once it is mined.",
+                    Message = TransactionData.NotRelayedNoteFor(result) is { } waits
+                        ? $"Vote transaction accepted by this node. It counts once it is mined. {NotRelayedAnswer.Warning(waits)}"
+                        : "Vote transaction broadcast. It counts once it is mined.",
                     VoteTxHash = result,
                     CancellationUID = payload.CancellationUID,
                     Approve = payload.Approve,
@@ -3204,20 +3208,27 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 var rawReserveAccount = pendingTx.FromAddress.StartsWith("xRBX")
                     ? ReserveAccount.GetReserveAccountSingle(pendingTx.FromAddress)
                     : null;
+                string? notSent;
                 if (rawReserveAccount != null)
                 {
-                    await WalletService.SendReserveTransaction(pendingTx, rawReserveAccount, true);
+                    notSent = await WalletService.SendReserveTransaction(pendingTx, rawReserveAccount, true);
                 }
                 else
                 {
-                    await TransactionData.AddTxToWallet(pendingTx, true);
-                    // Externally-keyed xRBX senders have neither an Account nor a local
-                    // ReserveAccount row — skip local balance bookkeeping entirely.
-                    if (!pendingTx.FromAddress.StartsWith("xRBX"))
-                        await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
-                    await TransactionData.AddToPool(pendingTx);
-                    await P2P.P2PClient.SendTXMempool(pendingTx);
+                    // Recorded in the wallet and charged only once this node's mempool has it: one it refuses is not relayed.
+                    var pooled = await TransactionData.AddToPool(pendingTx);
+                    if (pooled)
+                    {
+                        await TransactionData.AddTxToWallet(pendingTx, true);
+                        // Externally-keyed xRBX senders have neither an Account nor a local
+                        // ReserveAccount row — skip local balance bookkeeping entirely.
+                        if (!pendingTx.FromAddress.StartsWith("xRBX"))
+                            await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
+                    }
+                    notSent = await TransactionData.RelayOwn(pendingTx, pooled);
                 }
+                if (notSent != null)
+                    return JsonConvert.SerializeObject(new { Success = false, Hash = pendingTx.Hash, Message = TransactionData.NotSentMessage(pendingTx, notSent) });
 
                 return JsonConvert.SerializeObject(new { Success = true, Hash = pendingTx.Hash, Message = "vBTC transfer transaction broadcast successfully." });
             }
@@ -3622,10 +3633,15 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 if (!_pendingRawVbtcTxs.TryRemove(body.Hash, out _))
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction {body.Hash} was already submitted." });
 
-                await TransactionData.AddTxToWallet(pendingTx, true);
-                await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
-                await TransactionData.AddToPool(pendingTx);
-                await P2P.P2PClient.SendTXMempool(pendingTx);
+                // Recorded in the wallet and charged only once this node's mempool has it: one it refuses is not relayed.
+                var pooled = await TransactionData.AddToPool(pendingTx);
+                if (pooled)
+                {
+                    await TransactionData.AddTxToWallet(pendingTx, true);
+                    await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
+                }
+                if (await TransactionData.RelayOwn(pendingTx, pooled) is { } notSent)
+                    return JsonConvert.SerializeObject(new { Success = false, Hash = pendingTx.Hash, Message = TransactionData.NotSentMessage(pendingTx, notSent) });
 
                 return JsonConvert.SerializeObject(new { Success = true, Hash = pendingTx.Hash, Message = "Withdrawal request transaction broadcast successfully." });
             }
@@ -3785,10 +3801,15 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 if (!_pendingRawVbtcTxs.TryRemove(body.Hash, out _))
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction {body.Hash} was already submitted." });
 
-                await TransactionData.AddTxToWallet(pendingTx, true);
-                await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
-                await TransactionData.AddToPool(pendingTx);
-                await P2P.P2PClient.SendTXMempool(pendingTx);
+                // Recorded in the wallet and charged only once this node's mempool has it: one it refuses is not relayed.
+                var pooled = await TransactionData.AddToPool(pendingTx);
+                if (pooled)
+                {
+                    await TransactionData.AddTxToWallet(pendingTx, true);
+                    await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
+                }
+                if (await TransactionData.RelayOwn(pendingTx, pooled) is { } notSent)
+                    return JsonConvert.SerializeObject(new { Success = false, Hash = pendingTx.Hash, Message = TransactionData.NotSentMessage(pendingTx, notSent) });
 
                 return JsonConvert.SerializeObject(new { Success = true, Hash = pendingTx.Hash, Message = "Withdrawal completion transaction broadcast successfully." });
             }
@@ -3923,10 +3944,15 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 if (!_pendingRawVbtcTxs.TryRemove(body.Hash, out _))
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction {body.Hash} was already submitted." });
 
-                await TransactionData.AddTxToWallet(pendingTx, true);
-                await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
-                await TransactionData.AddToPool(pendingTx);
-                await P2P.P2PClient.SendTXMempool(pendingTx);
+                // Recorded in the wallet and charged only once this node's mempool has it: one it refuses is not relayed.
+                var pooled = await TransactionData.AddToPool(pendingTx);
+                if (pooled)
+                {
+                    await TransactionData.AddTxToWallet(pendingTx, true);
+                    await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
+                }
+                if (await TransactionData.RelayOwn(pendingTx, pooled) is { } notSent)
+                    return JsonConvert.SerializeObject(new { Success = false, Hash = pendingTx.Hash, Message = TransactionData.NotSentMessage(pendingTx, notSent) });
 
                 return JsonConvert.SerializeObject(new { Success = true, Hash = pendingTx.Hash, Message = "Withdrawal cancel transaction broadcast successfully." });
             }
@@ -4106,7 +4132,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"Not broadcast: together with this address's transactions still waiting to be mined it would overspend ({waitingOverspend}). Submit it again once they are mined." });
                 if (!_pendingRawVbtcTxs.TryRemove(body.Hash, out _))
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction {body.Hash} was already submitted." });
-                if (await TransactionData.SubmitOwnTransaction(pendingTx, pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount) is { } notTaken)
+                if (await TransactionData.SubmitOwnTransaction(pendingTx, pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount, waitForAPeer: true) is { } notTaken)
                     return JsonConvert.SerializeObject(new { Success = false, Message = notTaken });
                 return JsonConvert.SerializeObject(new { Success = true, Hash = pendingTx.Hash, Message = "Move request broadcast. Once it is mined, the owner leads the key ceremony (LeadS3CVaultMove on a node holding its key)." });
             }
@@ -4226,10 +4252,15 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 if (!_pendingRawVbtcTxs.TryRemove(body.Hash, out _))
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction {body.Hash} was already submitted." });
 
-                await TransactionData.AddTxToWallet(pendingTx, true);
-                await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
-                await TransactionData.AddToPool(pendingTx);
-                await P2P.P2PClient.SendTXMempool(pendingTx);
+                // Recorded in the wallet and charged only once this node's mempool has it: one it refuses is not relayed.
+                var pooled = await TransactionData.AddToPool(pendingTx);
+                if (pooled)
+                {
+                    await TransactionData.AddTxToWallet(pendingTx, true);
+                    await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
+                }
+                if (await TransactionData.RelayOwn(pendingTx, pooled) is { } notSent)
+                    return JsonConvert.SerializeObject(new { Success = false, Hash = pendingTx.Hash, Message = TransactionData.NotSentMessage(pendingTx, notSent) });
 
                 return JsonConvert.SerializeObject(new
                 {
@@ -4832,12 +4863,17 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 if (!_pendingRawVbtcTxs.TryRemove(body.Hash, out _))
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction {body.Hash} was already submitted." });
 
-                await TransactionData.AddTxToWallet(pendingTx, true);
-                await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
-                await TransactionData.AddToPool(pendingTx);
-                await P2P.P2PClient.SendTXMempool(pendingTx);
+                // Recorded in the wallet and charged only once this node's mempool has it: one it refuses is not relayed.
+                var pooled = await TransactionData.AddToPool(pendingTx);
+                if (pooled)
+                {
+                    await TransactionData.AddTxToWallet(pendingTx, true);
+                    await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
+                }
+                if (await TransactionData.RelayOwn(pendingTx, pooled) is { } notSent)
+                    return JsonConvert.SerializeObject(new { Success = false, Hash = pendingTx.Hash, Message = TransactionData.NotSentMessage(pendingTx, notSent) });
 
-                // Mark contract as published
+                // Mark contract as published (one that waits in this node's mempool for a peer too)
                 try
                 {
                     // Extract scUID from TX data
@@ -5835,7 +5871,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     return JsonConvert.SerializeObject(new { Success = false, Message = refusal });
                 var tx = VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.Create(TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL,
                     VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitControlData(control));
-                var (ok, why) = await VerifiedXCore.Bitcoin.Attestation.BtcReportService.SubmitAsync(tx);
+                var (ok, why) = await VerifiedXCore.Bitcoin.Attestation.BtcReportService.SubmitAsync(tx, waitForAPeer: true);
                 return JsonConvert.SerializeObject(new { Success = ok, Message = ok ? "The exit control was sent." : why, Hash = ok ? tx.Hash : null });
             }
             catch (Exception ex)

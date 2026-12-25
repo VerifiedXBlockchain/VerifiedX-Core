@@ -84,8 +84,9 @@ namespace VerifiedXCore.BrowserWalletServices
 
             var result = await WalletService.SendTXOut(from, to, amount);
 
-            var success = result.Contains("Success") || result.Contains("Hash") ||
-                (!result.Contains("Fail") && !result.Contains("fail") && !result.Contains("Error"));
+            // A transaction no peer took is answered "Fail" with its Hash (WalletService.SendTXOut).
+            var success = !result.Contains("\"Result\":\"Fail\"") && (result.Contains("Success") || result.Contains("Hash") ||
+                (!result.Contains("Fail") && !result.Contains("fail") && !result.Contains("Error")));
             return (success, result);
         }
     }

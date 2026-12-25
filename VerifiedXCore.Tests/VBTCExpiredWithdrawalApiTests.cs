@@ -42,6 +42,9 @@ namespace VerifiedXCore.Tests
         private readonly long _priorEscrowHeight;
         private readonly VBTCController _api = new VBTCController();
 
+        /// <summary>A peer takes what this node sends: what it relays is not what these tests check.</summary>
+        private readonly PeersTakeEverySend _peers = new();
+
         public VBTCExpiredWithdrawalApiTests()
         {
             FrostSigningAuthorization.UnwatchedVaultsSignedForTests = true; // the vault is unwatched; the answers behind its refusal are under test
@@ -71,6 +74,7 @@ namespace VerifiedXCore.Tests
 
         public void Dispose()
         {
+            _peers.Dispose();
             FrostSigningAuthorization.UnwatchedVaultsSignedForTests = false;
             try { DbContext.CloseDB(); } catch { }
             Globals.WithdrawalEscrowHeight = _priorEscrowHeight;

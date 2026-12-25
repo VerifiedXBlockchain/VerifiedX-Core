@@ -975,7 +975,8 @@ namespace VerifiedXCore.Models
                 {
                     tx.TransactionStatus = TransactionStatus.Pending;
 
-                    await WalletService.SendReserveTransaction(tx, account);
+                    if (await WalletService.SendReserveTransaction(tx, account) is { } notSent)
+                        return (null, TransactionData.NotSentMessage(tx, notSent));
 
                     return (tx, "");
                 }
@@ -1151,7 +1152,8 @@ namespace VerifiedXCore.Models
                 {
                     tx.TransactionStatus = TransactionStatus.Pending;
 
-                    await WalletService.SendReserveTransaction(tx, account);
+                    if (await WalletService.SendReserveTransaction(tx, account) is { } notSent)
+                        return (null, TransactionData.NotSentMessage(tx, notSent));
 
                     return (tx, "");
                 }
@@ -1228,7 +1230,8 @@ namespace VerifiedXCore.Models
                 {
                     tx.TransactionStatus = TransactionStatus.Pending;
 
-                    await WalletService.SendReserveTransaction(tx, account);
+                    if (await WalletService.SendReserveTransaction(tx, account) is { } notSent)
+                        return (null, TransactionData.NotSentMessage(tx, notSent));
 
                     return (tx, "");
                 }

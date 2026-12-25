@@ -21,6 +21,8 @@ namespace VerifiedXCore.Controllers
 
         public override void OnActionExecuting(ActionExecutingContext filterContext)
         {
+            NotRelayedAnswer.Start(filterContext.HttpContext);
+
             // Resolve the real controller/action from the descriptor. The old code matched any route
             // VALUE (e.g. a path segment equal to "SendTransaction") and read the action positionally.
             var descriptor = filterContext.ActionDescriptor as ControllerActionDescriptor;
@@ -111,6 +113,13 @@ namespace VerifiedXCore.Controllers
                 }
             }
             catch { /* logging only */ }
+        }
+
+        /// <summary>An answer about a transaction this action sent that no peer took says so in fields (NotRelayedAnswer).</summary>
+        public override void OnActionExecuted(ActionExecutedContext filterContext)
+        {
+            try { NotRelayedAnswer.Mark(filterContext); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Marking an answer about a transaction no peer took failed: {ex.Message}", "ActionFilterController.OnActionExecuted()"); }
         }
     }
 }

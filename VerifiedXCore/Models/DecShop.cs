@@ -504,7 +504,8 @@ namespace VerifiedXCore.Models
                 {
                     decShopTx.TransactionStatus = TransactionStatus.Pending;
 
-                    await WalletService.SendTransaction(decShopTx, account);
+                    if (await WalletService.SendTransaction(decShopTx, account) is { } notSent)
+                        return (null, TransactionData.NotSentMessage(decShopTx, notSent));
 
                     return (decShopTx, "");
                 }
@@ -584,7 +585,8 @@ namespace VerifiedXCore.Models
                 {
                     decShopTx.TransactionStatus = TransactionStatus.Pending;
 
-                    await WalletService.SendTransaction(decShopTx, account);
+                    if (await WalletService.SendTransaction(decShopTx, account) is { } notSent)
+                        return (null, TransactionData.NotSentMessage(decShopTx, notSent));
 
                     return (decShopTx, "");
                 }
@@ -662,7 +664,8 @@ namespace VerifiedXCore.Models
                 {
                     decShopTx.TransactionStatus = TransactionStatus.Pending;
 
-                    await WalletService.SendTransaction(decShopTx, account);
+                    if (await WalletService.SendTransaction(decShopTx, account) is { } notSent)
+                        return (null, TransactionData.NotSentMessage(decShopTx, notSent));
 
                     return (decShopTx, "");
                 }

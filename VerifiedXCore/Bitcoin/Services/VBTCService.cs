@@ -1395,19 +1395,26 @@ namespace VerifiedXCore.Bitcoin.Services
                 var result = await TransactionValidatorService.VerifyTX(tokenTx);
                 if (result.Item1)
                 {
+                    string? notSent;
                     if (isReserveAccount)
                     {
                         // Reserve dispatch keeps the reserve balance bookkeeping consistent.
                         // noLockUp: true — VFX Amount is 0, only the fee moves.
-                        await VerifiedXCore.Services.WalletService.SendReserveTransaction(tokenTx, rAccount, true);
+                        notSent = await VerifiedXCore.Services.WalletService.SendReserveTransaction(tokenTx, rAccount, true);
                     }
                     else
                     {
-                        await TransactionData.AddTxToWallet(tokenTx, true);
-                        await AccountData.UpdateLocalBalance(fromAddress, tokenTx.Fee + tokenTx.Amount);
-                        await TransactionData.AddToPool(tokenTx);
-                        await P2PClient.SendTXMempool(tokenTx);
+                        // Recorded in the wallet and charged only once this node's mempool has it: one it refuses is not relayed.
+                        var pooled = await TransactionData.AddToPool(tokenTx);
+                        if (pooled)
+                        {
+                            await TransactionData.AddTxToWallet(tokenTx, true);
+                            await AccountData.UpdateLocalBalance(fromAddress, tokenTx.Fee + tokenTx.Amount);
+                        }
+                        notSent = await TransactionData.RelayOwn(tokenTx, pooled);
                     }
+                    if (notSent != null)
+                        return (false, TransactionData.NotSentMessage(tokenTx, notSent));
                     SCLogUtility.Log($"vBTC V2 Transfer TX Success. SCUID: {scUID}, TxHash: {tokenTx.Hash}", "VBTCService.TransferVBTC()");
                     return (true, tokenTx.Hash);
                 }
@@ -1874,10 +1881,15 @@ namespace VerifiedXCore.Bitcoin.Services
                 var result = await TransactionValidatorService.VerifyTX(tokenTx);
                 if (result.Item1)
                 {
-                    await TransactionData.AddTxToWallet(tokenTx, true);
-                    await AccountData.UpdateLocalBalance(fromAddress, tokenTx.Fee + tokenTx.Amount);
-                    await TransactionData.AddToPool(tokenTx);
-                    await P2PClient.SendTXMempool(tokenTx);
+                    // Recorded in the wallet and charged only once this node's mempool has it: one it refuses is not relayed.
+                    var pooled = await TransactionData.AddToPool(tokenTx);
+                    if (pooled)
+                    {
+                        await TransactionData.AddTxToWallet(tokenTx, true);
+                        await AccountData.UpdateLocalBalance(fromAddress, tokenTx.Fee + tokenTx.Amount);
+                    }
+                    if (await TransactionData.RelayOwn(tokenTx, pooled) is { } notSent)
+                        return (false, TransactionData.NotSentMessage(tokenTx, notSent), null);
 
                     SCLogUtility.Log($"vBTC V2 Multi Transfer TX Success. Inputs: {allocations.Count}, TxHash: {tokenTx.Hash}", "VBTCService.TransferVBTCMulti()");
                     return (true, tokenTx.Hash, allocations);
@@ -1902,8 +1914,11 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <param name="btcAddress">Bitcoin destination address</param>
         /// <param name="amount">Amount to withdraw</param>
         /// <param name="feeRate">Bitcoin fee rate (sats/vB)</param>
+        /// <param name="waitForAPeer">Wait for the peers' answers and say it was not sent when none took it
+        /// (TransactionData.RelayOwn), as a wallet endpoint does. A background run that follows the request through the
+        /// chain passes false: its request waits in this node's mempool, which sends it again.</param>
         /// <returns>Withdrawal request transaction hash</returns>
-        public static async Task<(bool, string)> RequestWithdrawal(string scUID, string requestorAddress, string btcAddress, decimal amount, int feeRate)
+        public static async Task<(bool, string)> RequestWithdrawal(string scUID, string requestorAddress, string btcAddress, decimal amount, int feeRate, bool waitForAPeer = true)
         {
             try
             {
@@ -2014,10 +2029,17 @@ namespace VerifiedXCore.Bitcoin.Services
                     result = CheckPendingWithdrawalDebits(withdrawalTx);
                 if (result.Item1)
                 {
-                    await TransactionData.AddTxToWallet(withdrawalTx, true);
-                    await AccountData.UpdateLocalBalance(requestorAddress, withdrawalTx.Fee + withdrawalTx.Amount);
-                    await TransactionData.AddToPool(withdrawalTx);
-                    await P2PClient.SendTXMempool(withdrawalTx);
+                    // Recorded in the wallet and charged only once this node's mempool has it: one it refuses is not relayed.
+                    var pooled = await TransactionData.AddToPool(withdrawalTx);
+                    if (pooled)
+                    {
+                        await TransactionData.AddTxToWallet(withdrawalTx, true);
+                        await AccountData.UpdateLocalBalance(requestorAddress, withdrawalTx.Fee + withdrawalTx.Amount);
+                    }
+                    if (!waitForAPeer)
+                        await P2PClient.SendTXMempool(withdrawalTx);
+                    else if (await TransactionData.RelayOwn(withdrawalTx, pooled) is { } notSent)
+                        return (false, TransactionData.NotSentMessage(withdrawalTx, notSent));
                     SCLogUtility.Log($"vBTC V2 Withdrawal Request TX Success. SCUID: {scUID}, TxHash: {withdrawalTx.Hash}", "VBTCService.RequestWithdrawal()");
                     return (true, withdrawalTx.Hash);
                 }
@@ -2208,10 +2230,15 @@ namespace VerifiedXCore.Bitcoin.Services
                     result = CheckPendingWithdrawalDebits(withdrawalTx);
                 if (result.Item1)
                 {
-                    await TransactionData.AddTxToWallet(withdrawalTx, true);
-                    await AccountData.UpdateLocalBalance(requestorAddress, withdrawalTx.Fee + withdrawalTx.Amount);
-                    await TransactionData.AddToPool(withdrawalTx);
-                    await P2PClient.SendTXMempool(withdrawalTx);
+                    // Recorded in the wallet and charged only once this node's mempool has it: one it refuses is not relayed.
+                    var pooled = await TransactionData.AddToPool(withdrawalTx);
+                    if (pooled)
+                    {
+                        await TransactionData.AddTxToWallet(withdrawalTx, true);
+                        await AccountData.UpdateLocalBalance(requestorAddress, withdrawalTx.Fee + withdrawalTx.Amount);
+                    }
+                    if (await TransactionData.RelayOwn(withdrawalTx, pooled) is { } notSent)
+                        return (false, TransactionData.NotSentMessage(withdrawalTx, notSent), null);
 
                     SCLogUtility.Log($"vBTC V2 Multi Withdrawal Request TX Success. Inputs: {allocations.Count}, TxHash: {withdrawalTx.Hash}", "VBTCService.RequestWithdrawalMulti()");
                     return (true, withdrawalTx.Hash, allocations);
@@ -3537,10 +3564,15 @@ namespace VerifiedXCore.Bitcoin.Services
                 var result = await TransactionValidatorService.VerifyTX(cancelTx);
                 if (result.Item1)
                 {
-                    await TransactionData.AddTxToWallet(cancelTx, true);
-                    await AccountData.UpdateLocalBalance(requestorAddress, cancelTx.Fee + cancelTx.Amount);
-                    await TransactionData.AddToPool(cancelTx);
-                    await P2PClient.SendTXMempool(cancelTx);
+                    // Recorded in the wallet and charged only once this node's mempool has it: one it refuses is not relayed.
+                    var pooled = await TransactionData.AddToPool(cancelTx);
+                    if (pooled)
+                    {
+                        await TransactionData.AddTxToWallet(cancelTx, true);
+                        await AccountData.UpdateLocalBalance(requestorAddress, cancelTx.Fee + cancelTx.Amount);
+                    }
+                    if (await TransactionData.RelayOwn(cancelTx, pooled) is { } notSent)
+                        return (false, TransactionData.NotSentMessage(cancelTx, notSent));
                     SCLogUtility.Log($"vBTC V2 Withdrawal Cancel TX Success. SCUID: {scUID}, TxHash: {cancelTx.Hash}", "VBTCService.CancelWithdrawal()");
                     return (true, cancelTx.Hash);
                 }
@@ -3627,10 +3659,15 @@ namespace VerifiedXCore.Bitcoin.Services
                     SCLogUtility.Log($"vBTC V2 withdrawal {(release ? "release" : "fee bump")} refused: {scUID} / {withdrawalRequestHash}. Result: {result.Item2}", "VBTCService.BumpWithdrawalFee()");
                     return (false, result.Item2);
                 }
-                await TransactionData.AddTxToWallet(bumpTx, true);
-                await AccountData.UpdateLocalBalance(requestorAddress, bumpTx.Fee + bumpTx.Amount);
-                await TransactionData.AddToPool(bumpTx);
-                await P2PClient.SendTXMempool(bumpTx);
+                // Recorded in the wallet and charged only once this node's mempool has it: one it refuses is not relayed.
+                var pooled = await TransactionData.AddToPool(bumpTx);
+                if (pooled)
+                {
+                    await TransactionData.AddTxToWallet(bumpTx, true);
+                    await AccountData.UpdateLocalBalance(requestorAddress, bumpTx.Fee + bumpTx.Amount);
+                }
+                if (await TransactionData.RelayOwn(bumpTx, pooled) is { } notSent)
+                    return (false, TransactionData.NotSentMessage(bumpTx, notSent));
                 SCLogUtility.Log($"vBTC V2 withdrawal {(release ? "release" : "fee bump")} sent. SCUID: {scUID}, withdrawal: {withdrawalRequestHash}, fee rate: {feeRate}, TxHash: {bumpTx.Hash}", "VBTCService.BumpWithdrawalFee()");
                 return (true, bumpTx.Hash);
             }
@@ -3678,7 +3715,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 tx.Signature = signature;
                 var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
                 if (!ok) return (false, why);
-                if (await TransactionData.SubmitOwnTransaction(tx, ownerAddress, tx.Fee + tx.Amount) is { } notTaken) return (false, notTaken);
+                if (await TransactionData.SubmitOwnTransaction(tx, ownerAddress, tx.Fee + tx.Amount, waitForAPeer: true) is { } notTaken) return (false, notTaken);
                 SCLogUtility.Log($"S3C vault move requested. SCUID: {scUID}, owner: {ownerAddress}, TxHash: {tx.Hash}", "VBTCService.RequestS3CVaultMove()");
                 return (true, tx.Hash);
             }
@@ -3738,7 +3775,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (resultError != null) return (false, resultError);
                 var rekey = new Attestation.BtcRekey { ContractUID = scUID, DKGProof = result.DKGProof ?? "" };
                 var tx = Attestation.BtcAttestTxValidator.Create(TransactionType.VBTC_V2_VAULT_REKEY, rekey.ToCanonicalJson());
-                var (ok, why) = await Attestation.BtcReportService.SubmitAsync(tx);
+                var (ok, why) = await Attestation.BtcReportService.SubmitAsync(tx, waitForAPeer: true);
                 return ok ? (true, tx.Hash) : (false, why);
             }
             catch (Exception ex) { return (false, $"Error: {ApiErrorText.For(ex)}"); }
@@ -3975,7 +4012,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     // Into the mempool first: a lock it does not take (its sender has the most locks waiting it allows) is
                     // not recorded in the wallet, charged or sent, and the caller is told.
-                    if (await TransactionData.SubmitOwnTransaction(lockTx, ownerAddress, lockTx.Fee + lockTx.Amount) is { } notSent)
+                    if (await TransactionData.SubmitOwnTransaction(lockTx, ownerAddress, lockTx.Fee + lockTx.Amount, waitForAPeer: true) is { } notSent)
                     {
                         SCLogUtility.Log($"vBTC V2 Bridge Lock TX not admitted to the mempool: {scUID}: {notSent}", "VBTCService.CreateBridgeLockTx()");
                         return (false, notSent, string.Empty);

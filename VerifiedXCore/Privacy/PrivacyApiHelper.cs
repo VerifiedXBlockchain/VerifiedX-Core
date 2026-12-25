@@ -205,12 +205,21 @@ namespace VerifiedXCore.Privacy
             if (!result.Item1)
                 return (false, Newtonsoft.Json.JsonConvert.SerializeObject(new { Success = false, Message = result.Item2 }));
 
-            await BroadcastAdmittedPrivateTxAsync(tx);
+            // Not sent: this node's mempool did not take it, so it was not relayed and the caller's rollback of the spend
+            // it marked is right. One the mempool took is answered as broadcast whatever the peers answered; the API marks
+            // the answer when no peer took it yet (NotRelayedAnswer).
+            if (await BroadcastAdmittedPrivateTxAsync(tx) is { } notSent)
+                return (false, Newtonsoft.Json.JsonConvert.SerializeObject(new { Success = false, Message = TransactionData.NotSentMessage(tx, notSent), Hash = tx.Hash }));
             return (true, Newtonsoft.Json.JsonConvert.SerializeObject(new { Success = true, Message = "Broadcast.", Hash = tx.Hash }));
         }
 
-        /// <summary>The tail of <see cref="BroadcastVerifiedPrivateTxAsync"/>: rating, local mempool, peers. The caller has verified the transaction.</summary>
-        public static async Task BroadcastAdmittedPrivateTxAsync(Transaction tx)
+        /// <summary>
+        /// The tail of <see cref="BroadcastVerifiedPrivateTxAsync"/>: rating, local mempool, peers. The caller has verified the
+        /// transaction. Waits for the peers' answers (TransactionData.RelayOwn) and returns why it was not sent (this node's
+        /// mempool did not take it, so it was not relayed), or null when the mempool took it (the API marks the answer when
+        /// no peer took it yet: NotRelayedAnswer).
+        /// </summary>
+        public static async Task<string?> BroadcastAdmittedPrivateTxAsync(Transaction tx)
         {
             if (tx.TransactionRating == null)
             {
@@ -218,8 +227,8 @@ namespace VerifiedXCore.Privacy
                 tx.TransactionRating = rating;
             }
 
-            await TransactionData.AddToPool(tx);
-            await P2PClient.SendTXMempool(tx);
+            var pooled = await TransactionData.AddToPool(tx);
+            return await TransactionData.RelayOwn(tx, pooled);
         }
 
         /// <summary>

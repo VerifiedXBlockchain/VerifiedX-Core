@@ -265,7 +265,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Builds, signs and broadcasts this validator's vote. Verified against consensus first, so a vote the network
         /// would refuse (not a voter of the contract, already voted, window closed) never leaves the node.
         /// </summary>
-        public static async Task<(bool Ok, string TxHashOrError)> CastVote(VBTCWithdrawalCancellation cancellation, bool approve, string? signedBtcTxId, string reason)
+        /// <param name="waitForAPeer">For a vote an operator casts through the API: wait for the peers' answers
+        /// (TransactionData.SubmitOwnTransaction), so the answer says when no peer took it. The automatic votes leave it false.</param>
+        public static async Task<(bool Ok, string TxHashOrError)> CastVote(VBTCWithdrawalCancellation cancellation, bool approve, string? signedBtcTxId, string reason, bool waitForAPeer = false)
         {
             try
             {
@@ -305,7 +307,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (!valid)
                     return (false, $"Vote refused: {verifyReason}");
 
-                if (await TransactionData.SubmitOwnTransaction(voteTx, address, voteTx.Fee + voteTx.Amount) is { } notSent)
+                if (await TransactionData.SubmitOwnTransaction(voteTx, address, voteTx.Fee + voteTx.Amount, waitForAPeer) is { } notSent)
                     return (false, notSent);
 
                 LogUtility.Log($"[VBTC V2] Cancellation vote broadcast: {(approve ? "APPROVE" : "REJECT")} {cancellation.CancellationUID} (withdrawal {cancellation.WithdrawalRequestHash} on {cancellation.SmartContractUID}) - {reason}. Tx: {voteTx.Hash}",

@@ -116,6 +116,18 @@ namespace VerifiedXCore.Bitcoin.Models
             return active.Sum(x => x.Amount);
         }
 
+        /// <summary>
+        /// Marks a lock record saved after its lock transaction may already have been applied (its send waits for the peers'
+        /// answers, and a block can carry it meanwhile, when there was no record yet to mark): confirmed, with its height,
+        /// when the chain holds the lock under this record's transaction. Block apply marks one saved before it.
+        /// </summary>
+        public static void MarkIfAlreadyApplied(BridgeLockRecord record)
+        {
+            if (VBTCBridgeLockState.GetByLockId(record.LockId) is { } applied
+                && string.Equals(applied.LockTxHash, record.VfxLockTxHash, StringComparison.OrdinalIgnoreCase))
+                TryMarkVfxLockConfirmed(record.LockId, applied.LockTxHash, applied.LockBlockHeight);
+        }
+
         /// <summary>Called when a VBTC_V2_BRIDGE_LOCK is applied chain-wide (state trei update).</summary>
         public static bool TryMarkVfxLockConfirmed(string lockId, string vfxTxHash, long vfxBlockHeight = 0)
         {
