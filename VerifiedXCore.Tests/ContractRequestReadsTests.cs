@@ -363,6 +363,29 @@ namespace VerifiedXCore.Tests
             finally { SmartContractMain.SmartContractData.CreateForTests = null; }
         }
 
+        /// <summary>An evolution that waits for its place has not unpacked the contract: one that cannot be unpacked is not told so yet.</summary>
+        [Theory]
+        [InlineData("evolve")]
+        [InlineData("devolve")]
+        [InlineData("to a state")]
+        public async Task AnEvolutionThatWaits_HoldsNoText(string what)
+        {
+            await Start();
+            using var api = Host<Startup>();
+            using var host = HostOf(async context =>
+            {
+                var read = what == "evolve" ? EvolvingFeature.GetNewEvolveState("no body") : what == "devolve" ? EvolvingFeature.GetNewDevolveState("no body") : EvolvingFeature.GetNewSpecificState("no body", 1);
+                await context.Response.WriteAsync((await Xunit.Record.ExceptionAsync(() => read))?.GetType().Name ?? "read");
+            });
+            var held = await TakeEveryPlace(api);
+            var asked = Ask(host, "/");
+            await Until(() => Now.Waiting == 1 || asked.IsCompleted, "the evolution waits");
+            Assert.False(asked.IsCompleted);
+            _release.Set();
+            Assert.Equal("FormatException", (await asked).Text);
+            await held;
+        }
+
         // ── Blocks and transactions ─────────────────────────────────────────────────────────────────────────────
 
         /// <summary>A block and a transaction, also one sent through the API, are judged while requests hold every place and fill the node's room for them.</summary>

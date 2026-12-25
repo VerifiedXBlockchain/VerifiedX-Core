@@ -123,11 +123,11 @@ namespace VerifiedXCore.Models.SmartContracts
 
         public static async Task<(bool, string)> GetNewEvolveState(string scText)
         {
+            using var place = VerifiedXCore.Trillium.ContractRequestReads.Place(); // for a request: a few are read at a time, and none holds the text while it waits
             var byteArrayFromBase64 = scText.FromBase64ToByteArray();
             var decompressedByteArray = SmartContractUtility.Decompress(byteArrayFromBase64);
             var textFromByte = Encoding.Unicode.GetString(decompressedByteArray);
 
-            using var place = VerifiedXCore.Trillium.ContractRequestReads.Place(); // for a request: a few are read at a time
             using var budget = VerifiedXCore.Trillium.ContractReadBudget.Begin(); // the contract's code, within one read's budget
             var repl = new TrilliumRepl();
             repl.Run("#reset");
@@ -173,11 +173,11 @@ namespace VerifiedXCore.Models.SmartContracts
         #region GetNewDevolveState
         public static async Task<(bool, string)> GetNewDevolveState(string scText)
         {
+            using var place = VerifiedXCore.Trillium.ContractRequestReads.Place(); // for a request: a few are read at a time, and none holds the text while it waits
             var byteArrayFromBase64 = scText.FromBase64ToByteArray();
             var decompressedByteArray = SmartContractUtility.Decompress(byteArrayFromBase64);
             var textFromByte = Encoding.Unicode.GetString(decompressedByteArray);
 
-            using var place = VerifiedXCore.Trillium.ContractRequestReads.Place(); // for a request: a few are read at a time
             using var budget = VerifiedXCore.Trillium.ContractReadBudget.Begin(); // the contract's code, within one read's budget
             var repl = new TrilliumRepl();
             repl.Run("#reset");
@@ -223,11 +223,11 @@ namespace VerifiedXCore.Models.SmartContracts
 
         public static async Task<(bool, string)> GetNewSpecificState(string scText, int evoState)
         {
+            using var place = VerifiedXCore.Trillium.ContractRequestReads.Place(); // for a request: a few are read at a time, and none holds the text while it waits
             var byteArrayFromBase64 = scText.FromBase64ToByteArray();
             var decompressedByteArray = SmartContractUtility.Decompress(byteArrayFromBase64);
             var textFromByte = Encoding.Unicode.GetString(decompressedByteArray);
 
-            using var place = VerifiedXCore.Trillium.ContractRequestReads.Place(); // for a request: a few are read at a time
             using var budget = VerifiedXCore.Trillium.ContractReadBudget.Begin(); // the contract's code, within one read's budget
             var repl = new TrilliumRepl();
             repl.Run("#reset");
