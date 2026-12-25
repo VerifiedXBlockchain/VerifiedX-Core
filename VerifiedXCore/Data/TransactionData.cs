@@ -190,6 +190,10 @@ namespace VerifiedXCore.Data
                     txCheck.TransactionStatus = txStatus;
                     txCheck.Height = blockHeight;
                     await txs.UpdateSafeAsync(txCheck);
+                    // A reserve of this wallet: its balances worked out again from the state the block left, as for a
+                    // transaction this wallet holds no record of (above). The record does not say what the pool's upkeep gave
+                    // back meanwhile (the fee of a CallBack() it removed unmined, which a peer's block then carried).
+                    await ReconcileReserveWallet(transaction.FromAddress);
                 }
             }
             else

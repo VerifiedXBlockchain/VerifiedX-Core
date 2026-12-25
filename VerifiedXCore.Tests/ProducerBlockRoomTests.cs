@@ -348,6 +348,55 @@ namespace VerifiedXCore.Tests
             Assert.Equal(state.Balance, ReserveAccount.GetReserveAccountSingle(reserve.Address)!.AvailableBalance);
         }
 
+        /// <summary>
+        /// This node's own CallBack() of a pending payment of its reserve, sent by its wallet, is removed by the pool's upkeep once
+        /// the payment's time has come by this node's clock (its fee given back); a peer's block then carries it, still valid by
+        /// that block's time. Once the block is applied the reserve's wallet balances equal its state: the fee is taken once and
+        /// the payment's amount comes back once.
+        /// </summary>
+        [Fact]
+        public async Task ThisNodesOwnCallBack_RemovedUnmined_ThenMinedFromAPeersBlock_LeavesTheWalletEqualToState()
+        {
+            await Start();
+            var reserve = AReserve();
+            const decimal amount = 5M;
+            var settles = Now + 3;
+            var paymentHash = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
+            Assert.True(ReserveTransactions.SaveReserveTx(new ReserveTransactions
+            {
+                Hash = paymentHash, FromAddress = reserve.Address, ToAddress = AKey().Address, Amount = amount, Fee = 0.00001M, Nonce = 0,
+                ConfirmTimestamp = settles, UnlockTime = settles, Timestamp = Now - 100, TransactionType = TransactionType.TX,
+                ReserveTransactionStatus = ReserveTransactionStatus.Pending,
+            }));
+            var held = StateData.GetSpecificAccountStateTrei(reserve.Address)!; // the payment's amount locked until it settles
+            (held.Balance, held.LockedBalance, held.Nonce) = (1000M - amount, amount, 1);
+            StateData.GetAccountStateTrei().UpdateSafe(held);
+            await ReserveAccount.SaveReserveAccount(new ReserveAccount { Address = reserve.Address, PublicKey = reserve.Vault.Pub, RecoveryAddress = reserve.Recovery.Address, AvailableBalance = held.Balance, LockedBalance = amount });
+            var callBack = Sign(new Transaction
+            {
+                FromAddress = reserve.Address, ToAddress = "Reserve_Base", Amount = 0M, Nonce = 1, TransactionType = TransactionType.RESERVE,
+                Data = JsonConvert.SerializeObject(new { Function = "CallBack()", Hash = paymentHash }),
+            }, reserve.Vault);
+            var (valid, why) = await TransactionValidatorService.VerifyTX(callBack);
+            Assert.True(valid, why);
+            callBack.TransactionRating = TransactionRating.A;
+            callBack.TransactionStatus = TransactionStatus.Pending;
+            // As the wallet sends it: into the pool and the wallet, its fee off the reserve's available balance.
+            Assert.True(await TransactionData.AddToPool(callBack));
+            await TransactionData.AddTxToWallet(callBack, true);
+            ReserveAccount.UpdateOnlyBalance(reserve.Address, callBack.Fee + callBack.Amount);
+            while (Now <= settles) await Task.Delay(200);
+            await StartupService.ClearStaleMempool();
+            Assert.False(TransactionData.GetPool().Exists(x => x.Hash == callBack.Hash));
+
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, callBack)), false));
+
+            var state = StateData.GetSpecificAccountStateTrei(reserve.Address)!;
+            Assert.Equal(1000M - callBack.Fee, state.Balance); // the amount back, the fee taken
+            var wallet = ReserveAccount.GetReserveAccountSingle(reserve.Address)!;
+            Assert.Equal((state.Balance, state.LockedBalance), (wallet.AvailableBalance, wallet.LockedBalance));
+        }
+
         private static string Pack(string source)
         {
             using var packed = new System.IO.MemoryStream();
