@@ -32,11 +32,21 @@ namespace VerifiedXCore.Tests
         private static string Root([System.Runtime.CompilerServices.CallerFilePath] string thisFile = "") =>
             Path.GetDirectoryName(Path.GetDirectoryName(thisFile))!;
 
-        /// <summary>A call named as a write to a collection is. Insert at a place given as a number, Insert(0, x), is one into a list in memory.</summary>
-        private static bool IsWrite(InvocationExpressionSyntax call) =>
-            call.Expression is MemberAccessExpressionSyntax m && WriteCalls.Contains(m.Name.Identifier.Text)
-            && !(m.Name.Identifier.Text == "Insert" && call.ArgumentList.Arguments.Count == 2
-                && call.ArgumentList.Arguments[0].Expression.IsKind(SyntaxKind.NumericLiteralExpression));
+        /// <summary>
+        /// Inserts into a list in memory, each read. By its look such a call is no different from a row stored under a fixed id, so a
+        /// new one, or one of these that changes, counts as a write until it is read and put here.
+        /// </summary>
+        private static readonly HashSet<(string File, string Call)> InMemory = new()
+        {
+            ("Bitcoin/FROST/Models/FrostSessions.cs", "counts.Insert(0, counts[0] + paid)"),
+            ("Bitcoin/Services/BitcoinTransactionService.cs", "rest.Insert(0, smallestCovering)"),
+            ("Services/RecoveryTokens.cs", "held.Insert(0, Entry(token, height))"),
+        };
+
+        /// <summary>The calls of <paramref name="file"/> named as a write to a collection, without those known to be into a list in memory.</summary>
+        private static int Writes(string file, SyntaxNode root) => root.DescendantNodes().OfType<InvocationExpressionSyntax>()
+            .Count(call => call.Expression is MemberAccessExpressionSyntax m && WriteCalls.Contains(m.Name.Identifier.Text)
+                && !InMemory.Contains((file, call.ToString())));
 
         private static SortedDictionary<string, int> Count()
         {
@@ -49,7 +59,7 @@ namespace VerifiedXCore.Tests
                 if (rel.StartsWith("bin/") || rel.StartsWith("obj/")) continue;
                 var root = CSharpSyntaxTree.ParseText(File.ReadAllText(path)).GetRoot();
                 if (!root.DescendantNodes().OfType<IdentifierNameSyntax>().Any(n => rowTypes.Contains(n.Identifier.Text))) continue;
-                var writes = root.DescendantNodes().OfType<InvocationExpressionSyntax>().Count(IsWrite);
+                var writes = Writes(rel, root);
                 if (writes > 0) counts[rel] = writes;
             }
             return counts;
@@ -83,7 +93,7 @@ namespace VerifiedXCore.Tests
             {
                 var allowed = CommittedWriteBaseline.Allowed.TryGetValue(file, out var a) ? a : 0;
                 if (n > allowed)
-                    problems.Add($"{file}: {n} writes, the list allows {allowed}. Check each new write to a committed row stamps LastModifiedHeight with StateWriteContext.StampHeight (the checkpoint set hash and the snapshots read changes by it), then raise the entry (VFX_WRITE_COMMITTED_BASELINE=1).");
+                    problems.Add($"{file}: {n} writes, the list allows {allowed}. Check each new write to a committed row stamps LastModifiedHeight with StateWriteContext.StampHeight (the checkpoint set hash and the snapshots read changes by it), then raise the entry (VFX_WRITE_COMMITTED_BASELINE=1). An insert into a list in memory goes in InMemory instead.");
                 else if (n < allowed)
                     problems.Add($"{file}: {n} writes, the list still allows {allowed}. Lower the entry (VFX_WRITE_COMMITTED_BASELINE=1).");
             }
@@ -93,10 +103,14 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public void An_insert_into_a_list_in_memory_is_no_write_and_one_under_an_id_is()
+        public void Only_an_insert_known_to_be_into_a_list_in_memory_is_no_write()
         {
-            var code = "class C { void A() { held.Insert(0, x); rows.Insert(row); rows.Insert(row.Id, row); rows.Insert(id, new Row { Id = id }); rows.InsertSafe(1, row); rows.Upsert(row); other.Add(row); } }";
-            Assert.Equal(5, CSharpSyntaxTree.ParseText(code).GetRoot().DescendantNodes().OfType<InvocationExpressionSyntax>().Count(IsWrite)); // all but the first and the last
+            static int Of(string file, string calls) => Writes(file, CSharpSyntaxTree.ParseText($"class C {{ void A() {{ {calls} }} }}").GetRoot());
+
+            Assert.Equal(5, Of("Any.cs", "rows.Insert(row); rows.Insert(row.Id, row); rows.Insert(1, row); rows.InsertSafe(row); rows.Upsert(row); rows.Add(row);")); // all but Add
+            Assert.Equal(0, Of("Services/RecoveryTokens.cs", "held.Insert(0, Entry(token, height));"));
+            Assert.Equal(1, Of("Services/RecoveryTokens.cs", "held.Insert(0, row);"));
+            Assert.Equal(1, Of("Any.cs", "held.Insert(0, Entry(token, height));"));
         }
     }
 }

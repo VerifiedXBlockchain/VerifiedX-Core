@@ -36,7 +36,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void Every_test_over_the_nodes_code_carries_the_mark()
         {
-            var tests = TestsOverTheCode(Directory.EnumerateFiles(Path.Combine(Root(), "VerifiedXCore.Tests"), "*.cs").Select(File.ReadAllText));
+            var tests = TestsOverTheCode(FilesOf(Path.Combine(Root(), "VerifiedXCore.Tests")).Select(File.ReadAllText));
             Assert.True(tests.Count >= 60, $"Only {tests.Count} tests over the node's code were found: the search no longer sees how they reach it.");
             var unmarked = tests.Where(t => !t.Marked && !Measured.Contains(t.Test)).Select(t => t.Test).OrderBy(t => t, StringComparer.Ordinal).ToList();
             Assert.True(unmarked.Count == 0, "Add [Trait(\"Category\", \"CodeRules\")] to:" + Environment.NewLine + string.Join(Environment.NewLine, unmarked));
@@ -79,6 +79,29 @@ namespace VerifiedXCore.Tests
                     "Paths.ByAHelper", "Paths.ByItsCases", "Paths.Marked marked", "Relative.ByAFilesName", "Routes.OfAHost" },
                 tests.Select(t => t.Test + (t.Marked ? " marked" : "")).OrderBy(t => t, StringComparer.Ordinal));
         }
+
+        [Fact]
+        public void A_test_in_a_folder_of_the_project_is_searched_too_and_what_a_build_wrote_is_not()
+        {
+            var project = Path.Combine(Path.GetTempPath(), "vfx_code_rules_" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                foreach (var file in new[] { "Top.cs", "Bridge/Exits/Deep.cs", "Bridge/obj/Named.cs", "obj/Debug/Made.cs", "bin/Debug/Copied.cs", "Fixtures/a.txt" })
+                {
+                    var path = Path.Combine(project, file);
+                    Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                    File.WriteAllText(path, "");
+                }
+                Assert.Equal(new[] { "Bridge/Exits/Deep.cs", "Bridge/obj/Named.cs", "Top.cs" },
+                    FilesOf(project).Select(f => Path.GetRelativePath(project, f).Replace('\\', '/')).OrderBy(f => f, StringComparer.Ordinal));
+            }
+            finally { Directory.Delete(project, recursive: true); }
+        }
+
+        /// <summary>The source files a project is built from: those of its folder and the folders in it, but for its own bin and obj.</summary>
+        private static IEnumerable<string> FilesOf(string project) =>
+            Directory.EnumerateFiles(project, "*.cs", SearchOption.AllDirectories)
+                .Where(f => Path.GetRelativePath(project, f).Split(Path.DirectorySeparatorChar)[0] is not ("bin" or "obj"));
 
         /// <summary>
         /// The tests of these files that come to the node's code: by the path of a test's own file, by going up from the build to
