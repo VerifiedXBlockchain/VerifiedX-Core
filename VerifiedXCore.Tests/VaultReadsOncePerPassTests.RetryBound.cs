@@ -42,5 +42,26 @@ namespace VerifiedXCore.Tests
             }
             finally { RestoreBudgetHeights(prior); }
         }
+
+        /// <summary>
+        /// Rows tied on every number of their place in an order (held since, asked at) are taken by their refs in ordinal order, whatever
+        /// order the store's collation gives refs of punctuation and letters: which rows a block takes is the same on every system.
+        /// </summary>
+        [Fact]
+        public async Task RowsTiedOnTheirPlace_AreTakenByTheirRefsInOrdinalOrder_NotTheStoresOrder()
+        {
+            await Start();
+            var rng = new Random(4);
+            const string alphabet = "0123456789abcdefABCDEF:|.-_~ ";
+            var refs = Enumerable.Range(0, 60).Select(_ => new string(Enumerable.Range(0, 6).Select(_ => alphabet[rng.Next(alphabet.Length)]).ToArray()) + "|v").Distinct().ToList();
+            foreach (var reference in refs)
+                BtcAttestStore.SaveWithdrawal(new VaultWithdrawalRow
+                {
+                    Ref = reference, SmartContractUID = "v", RequestHash = Guid.NewGuid().ToString("N"), AmountSats = 1_000, RequestVfxHeight = 7,
+                    State = VaultWithdrawalState.Waiting, WaitingReason = BtcWithdrawals.PinBudgetWaitingReason, HeldSinceVfxHeight = 5,
+                });
+            var taken = BtcAttestStore.HeldInOrder(10).Select(r => r.Ref).ToList();
+            Assert.Equal(refs.OrderBy(r => r, StringComparer.Ordinal).Take(10), taken);
+        }
     }
 }

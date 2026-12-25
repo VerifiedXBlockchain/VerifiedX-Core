@@ -1304,11 +1304,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         internal static List<VaultWithdrawalRow> HeldInOrder(int most, LiteDatabase? db = null)
         {
-            var col = (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals);
-            static string Key(VaultWithdrawalRow x) => $"{(x.HeldSinceVfxHeight ?? 0).ToString("D19", System.Globalization.CultureInfo.InvariantCulture)}|{x.RequestVfxHeight.ToString("D19", System.Globalization.CultureInfo.InvariantCulture)}|{x.Ref}";
-            var rows = col.Query().Where(DbQuery.GT(HeldOrderIndexExpression, "")).OrderBy(BsonExpression.Create(HeldOrderIndexExpression)).Limit(most).ToList()
-                .Where(x => x.State == VaultWithdrawalState.Waiting && x.WaitingReason == BtcWithdrawals.PinBudgetWaitingReason)
-                .OrderBy(Key, StringComparer.Ordinal).ToList();
+            static string? Key(VaultWithdrawalRow x) => x.State == VaultWithdrawalState.Waiting && x.WaitingReason == BtcWithdrawals.PinBudgetWaitingReason
+                ? $"{D19(x.HeldSinceVfxHeight ?? 0)}|{D19(x.RequestVfxHeight)}|{x.Ref}" : null;
+            var rows = FirstByKey(HeldOrderIndexExpression, most, 2, Key, _ => true, db);
             Interlocked.Add(ref _heldRowsRead, rows.Count);
             return rows;
         }
@@ -1346,12 +1344,34 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         internal static List<VaultWithdrawalRow> WaitingInRetryOrder(int most, LiteDatabase? db = null)
         {
-            var rows = (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Query().Where(DbQuery.GT(RetryOrderIndexExpression, ""))
-                .OrderBy(BsonExpression.Create(RetryOrderIndexExpression)).Limit(most).ToList()
-                .Where(x => x.State == VaultWithdrawalState.Waiting).ToList();
+            static string? Key(VaultWithdrawalRow x) => x.State == VaultWithdrawalState.Waiting
+                ? $"{(x.IsBridgeExit ? "0" : "1")}|{D19(1_000_000_000_000_000 - x.FeeRate)}|{D19(x.RequestVfxHeight)}|{x.Ref}" : null;
+            var rows = FirstByKey(RetryOrderIndexExpression, most, 3, Key, _ => true, db);
             Interlocked.Add(ref _waitingRowsRead, rows.Count);
             return rows;
         }
+
+        /// <summary>
+        /// The first <paramref name="most"/> rows of an index whose keys are fixed-width numbers joined by '|' and end in a ref, in the
+        /// ordinal order of their keys (<paramref name="keyOf"/>). The store's order of keys is the collation's, which agrees with that
+        /// order on the numbers but not, on every system, on the refs' punctuation: so the rows tied with the last one taken on its numbers
+        /// (its first <paramref name="numbers"/> of them) are all read and ordered by key here, and no row is chosen by the store's order.
+        /// </summary>
+        private static List<VaultWithdrawalRow> FirstByKey(string expression, int most, int numbers, Func<VaultWithdrawalRow, string?> keyOf, Func<VaultWithdrawalRow, bool> take, LiteDatabase? db)
+        {
+            var col = (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals);
+            var rows = col.Query().Where(DbQuery.GT(expression, "")).OrderBy(BsonExpression.Create(expression)).Limit(most).ToList();
+            if (rows.Count >= most && keyOf(rows[^1]) is { } last)
+            {
+                var parts = last.Split('|');
+                var tied = string.Join("|", parts.Take(numbers));
+                var next = string.Join("|", parts.Take(numbers - 1).Append(D19(long.Parse(parts[numbers - 1], System.Globalization.CultureInfo.InvariantCulture) + 1)));
+                rows = rows.Concat(col.Find(DbQuery.Between(expression, tied, next))).GroupBy(x => x.Ref, StringComparer.Ordinal).Select(g => g.First()).ToList();
+            }
+            return rows.Where(x => take(x) && keyOf(x) != null).OrderBy(x => keyOf(x), StringComparer.Ordinal).Take(most).ToList();
+        }
+
+        private static string D19(long n) => Math.Max(0, n).ToString("D19", System.Globalization.CultureInfo.InvariantCulture);
 
         private static List<VaultWithdrawalRow> HeldByPinBudget(LiteDatabase? db) =>
             (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Find(DbQuery.EQ(PinBudgetHeldIndexExpression, "held"))
