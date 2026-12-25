@@ -76,6 +76,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 + (r.Network == null && r.CoordinatorAddress == null ? "" : $"|{r.Network}|{r.CoordinatorAddress}")
                 + (r.OwnerTimestamp == null ? "" : $"|{r.OwnerTimestamp}"));
 
+        /// <summary>When a start's leader signed its session: a delegated start names that time beside its own.</summary>
+        public static long LeaderSignedTime(FrostDKGStartRequest r) => !string.IsNullOrEmpty(r.CoordinatorAddress) && r.OwnerTimestamp is { } at ? at : r.Timestamp;
+
         /// <summary>From this height every key ceremony's start is signed in full, names its network, and its round messages are signed (TM-K1).</summary>
         public static bool StartSignedActive(long height) => height >= Globals.CeremonyStartSignedHeight;
 

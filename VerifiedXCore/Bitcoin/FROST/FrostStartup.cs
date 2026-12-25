@@ -703,7 +703,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // holds its vault's turn (read from committed state here), since it may take the place of one that
                             // does not, or has an earlier attempt here, whose place it takes.
                             if (dkgRoomRefusal == FrostSessionStorage.RekeyRoomFullReason && !string.IsNullOrEmpty(request.BodySignature)
-                                && (FrostSessionStorage.EarlierRekeyAttempt(request.RekeyOf, request.LeaderAddress, leaderSigned: true, request.Timestamp, request.SessionId, dkgNow) != null
+                                && (FrostSessionStorage.EarlierRekeyAttempt(request.RekeyOf, request.LeaderAddress, leaderSigned: true, FrostDkgLeaderAuth.LeaderSignedTime(request), request.Timestamp, request.SessionId, dkgNow) != null
                                     || VerifiedXCore.Bitcoin.Attestation.BtcVaultKeyService.HoldsTurn(request.RekeyOf, request.LeaderAddress, Globals.LastBlock?.Height ?? 0)))
                                 dkgRoomRefusal = null;
                             if (dkgRoomRefusal != null)
@@ -882,7 +882,7 @@ namespace VerifiedXCore.Bitcoin.FROST
 
                             // A delegated start (its content signed by the coordinator, checked below) names the time the owner
                             // signed the session at beside its own; any other start is signed at its own time.
-                            var ownerTime = !string.IsNullOrEmpty(request.CoordinatorAddress) && request.OwnerTimestamp.HasValue ? request.OwnerTimestamp.Value : request.Timestamp;
+                            var ownerTime = FrostDkgLeaderAuth.LeaderSignedTime(request);
                             var leaderMessage = $"{request.SessionId}.{request.LeaderAddress}.{ownerTime}";
                             var leaderSigValid = CountedStartCheck(request.LeaderAddress, leaderMessage, request.LeaderSignature, ownerTime);
                             if (startChecksBusy)
@@ -961,7 +961,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // also in a room that has fewer places by now (FrostSessionStorage.DkgPlaces). So is, for a re-key that finds no other, that of its
                             // leader's earlier attempt at the same vault.
                             var dkgOwnPlace = FrostSessionStorage.KeptPlaceFor(request.LeaderAddress, leaderSignedStart, request.RekeyOf, dkgNow)
-                                ?? FrostSessionStorage.EarlierRekeyAttempt(request.RekeyOf, request.LeaderAddress, leaderSignedStart, request.Timestamp, request.SessionId, dkgNow);
+                                ?? FrostSessionStorage.EarlierRekeyAttempt(request.RekeyOf, request.LeaderAddress, leaderSignedStart, ownerTime, request.Timestamp, request.SessionId, dkgNow);
                             var dkgLeaderRefusal = dkgMayNotLead
                                 ?? FrostSessionStorage.DkgStartRefusal(DkgSessionsBesideHeld().Where(s => !ReferenceEquals(s, dkgOwnPlace)), dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, countRoom: dkgOwnPlace == null, replacesHeld: replacesHeld);
                             // Every creation's place taken: for a start its leader signed in full, its own limits as if there
@@ -1099,7 +1099,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 ContentSigner = contentSigner,
                                 StartRemoteIp = FrostSigningAuthorization.NormalizeRemoteIp(context.Connection.RemoteIpAddress),
                                 StartBodyHash = startBodyHash,
-                                StartNamesTime = request.Timestamp,
+                                StartNamesTime = request.Timestamp, LeaderSignedTime = ownerTime,
                                 MyParticipantIndex = myParticipantId,
                                 Round1SecretPackage = secretPackage,
                                 ParticipantKeys = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(participantKeys, StringComparer.Ordinal),

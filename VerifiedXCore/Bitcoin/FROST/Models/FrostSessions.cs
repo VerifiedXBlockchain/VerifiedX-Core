@@ -34,6 +34,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public string? StartBodyHash { get; set; }
         /// <summary>The time that start names (<see cref="FrostDKGStartRequest.Timestamp"/>), by its sender's clock: how old it, and any copy of it, is.</summary>
         internal long StartNamesTime;
+        /// <summary>When its leader signed it: the time that start names, or, of one that a coordinator signed for its owner, <see cref="FrostDKGStartRequest.OwnerTimestamp"/>.</summary>
+        internal long LeaderSignedTime;
         
         // FROST native library state for this validator's participation
         public ushort MyParticipantIndex { get; set; }         // This validator's 1-based index
@@ -996,7 +998,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         private static DkgKeep SettleKept(DKGSession kept, Func<DKGSession, bool> settle, long nowSeconds, out int superseded)
         {
             var earlier = TakeOwnDkgSessions(kept.SmartContractUID, kept.LeaderAddress, kept.SessionId, kept.LeaderSigned);
-            if (EarlierRekeyAttempt(kept.RekeyOf, kept.LeaderAddress, kept.LeaderSigned, kept.StartNamesTime, kept.SessionId, nowSeconds) is { } last
+            if (EarlierRekeyAttempt(kept.RekeyOf, kept.LeaderAddress, kept.LeaderSigned, kept.LeaderSignedTime, kept.StartNamesTime, kept.SessionId, nowSeconds) is { } last
                 && DKGSessions.TryRemove(new KeyValuePair<string, DKGSession>(last.SessionId, last))) earlier.Add(last);
             superseded = earlier.Count;
             // The place kept for this leader is this start's: one for one, so its room is not settled again.
@@ -1439,17 +1441,19 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <summary>
         /// Where a re-key's start finds no place, its room or its leader's own two being taken: the place that an earlier attempt of the same leader
         /// at the same vault still holds, the earliest of them, or null. What ended that attempt did not arrive, and the next one waited two minutes for
-        /// it. One for one, so nobody else gives a place up for it. By the times the two starts name: a copy of an older start does not end the attempt
-        /// after it. Not one that has received its shares, which finishes at once.
+        /// it. One for one, so nobody else gives a place up for it, and in a room over its size it would be one over still: the rule for any start holds
+        /// there. By when the leader signed the two, <paramref name="signedAt"/> and, where that is the same, by the time each names, <paramref name="namesTime"/>: neither a copy of
+        /// an older start nor a coordinator that the owner has replaced since ends the attempt after it. Not one that has received its shares, which finishes at once.
         /// </summary>
-        public static DKGSession? EarlierRekeyAttempt(string? vaultUid, string? leaderAddress, bool leaderSigned, long startNamesTime, string? exceptSessionId, long nowSeconds)
+        public static DKGSession? EarlierRekeyAttempt(string? vaultUid, string? leaderAddress, bool leaderSigned, long signedAt, long namesTime, string? exceptSessionId, long nowSeconds)
         {
             if (!leaderSigned || string.IsNullOrEmpty(vaultUid) || string.IsNullOrEmpty(leaderAddress)) return null;
             var places = DKGSessions.Values.Where(s => DkgIsUnderWay(s, nowSeconds) && !string.IsNullOrEmpty(s.RekeyOf) && !string.Equals(s.SessionId, exceptSessionId, StringComparison.Ordinal)).ToList();
             var own = places.Where(s => string.Equals(s.LeaderAddress, leaderAddress, StringComparison.Ordinal)).ToList();
-            if (own.Count == 0 || (places.Count < DkgPlaces(rekey: true) && own.Count < MAX_REKEY_DKG_SESSIONS_PER_LEADER)) return null;
-            return own.Where(s => string.Equals(s.RekeyOf, vaultUid, StringComparison.Ordinal) && s.StartNamesTime < startNamesTime && !HoldsItsShares(s))
-                .OrderBy(s => s.StartNamesTime).ThenBy(s => s.SessionId, StringComparer.Ordinal).FirstOrDefault();
+            var room = DkgPlaces(rekey: true);
+            if (own.Count == 0 || places.Count > room || (places.Count < room && own.Count < MAX_REKEY_DKG_SESSIONS_PER_LEADER)) return null;
+            return own.Where(s => string.Equals(s.RekeyOf, vaultUid, StringComparison.Ordinal) && (s.LeaderSignedTime, s.StartNamesTime).CompareTo((signedAt, namesTime)) < 0 && !HoldsItsShares(s))
+                .OrderBy(s => (s.LeaderSignedTime, s.StartNamesTime)).ThenBy(s => s.SessionId, StringComparer.Ordinal).FirstOrDefault();
         }
 
         /// <summary>Whether a re-key of this vault is an S3C vault's move: it is made by every validator its owner named, so one ended here is made again from its start.</summary>

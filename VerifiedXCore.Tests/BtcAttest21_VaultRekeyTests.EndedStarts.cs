@@ -136,26 +136,8 @@ namespace VerifiedXCore.Tests
         [InlineData(1, false, true)]
         public async Task AnS3COwnersNextAttempt_TakesThePlaceOfItsLast_InAFullRoom(int last, bool older, bool hasItsShares)
         {
-            var (priorMove, priorSynced, priorValidator) = (Globals.S3CVaultMoveHeight, Globals.IsChainSynced, Globals.ValidatorAddress);
-            try
+            await InAnS3CMovesRekeyRoom(async (vault, key, pool, client) =>
             {
-                var vault = await S3CVaultAndANewPool();
-                Globals.S3CVaultMoveHeight = Tip + 1;
-                await Apply(Tip + 1, MoveBy(Minter, vault));
-                var (key, pool) = (BtcAttestStore.ScriptRowForVault(vault)!, _pool.Select(p => p.Address).ToList());
-                (Globals.IsChainSynced, Globals.ValidatorAddress) = (true, _pool[0].Address);
-                FrostSessionStorage.CeremonyValidatorsForTests = () => 162;
-                FrostSessionStorage.ForgetDkgStarts();
-                FrostSessionStorage.DKGSessions.Clear();
-                FrostSessionStorage.ForgetDueKeys();
-                foreach (var theirs in Enumerable.Range(0, FrostSessionStorage.DkgPlaces(rekey: true)).Select(i => "ended-fill-" + i))
-                    BtcAttestStore.SaveScript(new VaultDepositScriptRow
-                    {
-                        ScriptHex = "5120" + theirs, SmartContractUID = theirs, RekeyDueSinceVfxHeight = key.RekeyDueSinceVfxHeight, MoveRequestedAtVfxHeight = key.MoveRequestedAtVfxHeight, MoveTo = key.MoveTo,
-                        MoveRequestedBy = "xFill" + theirs.Split('-')[2],
-                    });
-                FrostSessionStorage.ForgetDueKeys();
-                var client = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>()).CreateClient();
                 var before = Enumerable.Range(0, last).Select(i => RekeyStartOf(key, vault, Minter, pool, secondsAgo: 40 - 10 * i)).ToList();
                 foreach (var start in before)
                 {
@@ -178,6 +160,96 @@ namespace VerifiedXCore.Tests
                 Assert.All(others, s => Assert.False(s.IsAborted));
                 Assert.Equal(places, RekeysUnderWay());
                 if (takesIt) Assert.Equal(HttpStatusCode.TooManyRequests, (await Send(client, "start", before[0])).Status); // its start is used all the same
+            });
+        }
+
+        /// <summary>A move's start signed by a coordinator the owner delegated to, over a session id the owner signed <paramref name="ownerSecondsAgo"/> ago.</summary>
+        private static FrostDKGStartRequest DelegatedMoveStart(VaultDepositScriptRow key, string vault, V owner, List<string> pool, FrostCoordinatorKey coordinator, string uid, int ownerSecondsAgo, int secondsAgo)
+        {
+            var now = TimeUtil.GetTime();
+            var id = FrostDkgLeaderAuth.NewSessionId(owner.Address, coordinator.Address);
+            var start = new FrostDKGStartRequest
+            {
+                SessionId = id, SmartContractUID = uid, LeaderAddress = owner.Address, Timestamp = now - secondsAgo, OwnerTimestamp = now - ownerSecondsAgo,
+                LeaderSignature = SignatureService.CreateSignature($"{id}.{owner.Address}.{now - ownerSecondsAgo}", owner.Key, owner.Pub),
+                ParticipantAddresses = pool.ToList(), RequiredThreshold = FrostDkgAttestation.RekeyThresholdPercent, RekeyOf = vault,
+                Network = ConsensusMessageFormatter.NetworkName, CoordinatorAddress = coordinator.Address,
+            };
+            start.DelegationSignature = SignatureService.CreateSignature(FrostDkgLeaderAuth.DelegationMessage(start.Network, uid, coordinator.Address), owner.Key, owner.Pub);
+            start.BodySignature = coordinator.Sign(FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(start)));
+            return start;
+        }
+
+        /// <summary>
+        /// A node that the owner had coordinate the move before kept session ids that the owner signed for it, and starts one while the owner's new
+        /// attempt runs with another coordinator: it does not end that attempt, however late the time that its own signature names. The new
+        /// coordinator's next attempt takes the place of its last one all the same, and that of a former one's too.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AFormerCoordinatorsStart_DoesNotEndTheOwnersAttemptAfterIt(bool fullRoom)
+        {
+            await InAnS3CMovesRekeyRoom(async (vault, key, pool, client) =>
+            {
+                var (uid, formersUid) = (BtcVaultKeys.NewKeyUid(key, Minter.Address), BtcVaultKeys.NewKeyUid(key, Minter.Address));
+                var (current, former) = (FrostCoordinatorKeys.NewFor(uid)!, FrostCoordinatorKeys.NewFor(formersUid)!);
+                FrostDKGStartRequest Its(int secondsAgo) => DelegatedMoveStart(key, vault, Minter, pool, current, uid, 60, secondsAgo);
+                FrostDKGStartRequest Formers(int secondsAgo) => DelegatedMoveStart(key, vault, Minter, pool, former, BtcVaultKeys.NewKeyUid(key, Minter.Address) is var u && secondsAgo == 5 ? formersUid : u, 6 * 3_600, secondsAgo);
+                var running = Its(20);
+                Assert.Equal(HttpStatusCode.OK, (await Send(client, "start", running)).Status);
+                var others = OthersHoldTheRekeyPlaces(pool, null, free: fullRoom ? 1 : 10);
+                for (var i = 5; i > 3; i--) await Send(client, "start", Formers(i));
+                Assert.True(FrostSessionStorage.DKGSessions.ContainsKey(running.SessionId));
+
+                uid = BtcVaultKeys.NewKeyUid(key, Minter.Address);
+                current = FrostCoordinatorKeys.NewFor(uid)!;
+                var next = await Send(client, "start", Its(0));
+                Assert.True(next.Status == HttpStatusCode.OK, next.Body);
+                Assert.All(others, s => Assert.False(s.IsAborted));
+            });
+        }
+
+        /// <summary>
+        /// The room holds one more than it has places by now, as it became smaller. The leader whose turn it is has an attempt here whose end did not arrive: its next
+        /// takes a place by its turn, as it did where it had none here; the place of its own would leave the room over its size.
+        /// </summary>
+        [Fact]
+        public async Task TheTurnHoldersNextAttempt_IsTaken_WhereTheRoomIsOverItsSize()
+        {
+            await InAPublicVaultsRekeyRoom(async (vault, key, order, client) =>
+            {
+                var leader = Signer(order[0]);
+                Assert.Equal(HttpStatusCode.OK, (await Send(client, "start", RekeyStartOf(key, vault, leader, order, secondsAgo: 40))).Status);
+                OthersHoldTheRekeyPlaces(order, null, free: 0);
+                Assert.Equal(FrostSessionStorage.DkgPlaces(rekey: true) + 1, RekeysUnderWay());
+                var next = await Send(client, "start", RekeyStartOf(key, vault, leader, order));
+                Assert.True(next.Status == HttpStatusCode.OK, next.Body);
+                Assert.InRange(RekeysUnderWay(), 1, FrostSessionStorage.DkgPlaces(rekey: true) + 1);
+            });
+        }
+
+        private async Task InAnS3CMovesRekeyRoom(Func<string, VaultDepositScriptRow, List<string>, HttpClient, Task> run)
+        {
+            var (priorMove, priorSynced, priorValidator) = (Globals.S3CVaultMoveHeight, Globals.IsChainSynced, Globals.ValidatorAddress);
+            try
+            {
+                var vault = await S3CVaultAndANewPool();
+                Globals.S3CVaultMoveHeight = Tip + 1;
+                await Apply(Tip + 1, MoveBy(Minter, vault));
+                var (key, pool) = (BtcAttestStore.ScriptRowForVault(vault)!, _pool.Select(p => p.Address).ToList());
+                (Globals.IsChainSynced, Globals.ValidatorAddress) = (true, _pool[0].Address);
+                FrostSessionStorage.CeremonyValidatorsForTests = () => 162;
+                FrostSessionStorage.ForgetDkgStarts();
+                FrostSessionStorage.DKGSessions.Clear();
+                foreach (var theirs in Enumerable.Range(0, FrostSessionStorage.DkgPlaces(rekey: true)).Select(i => "ended-fill-" + i))
+                    BtcAttestStore.SaveScript(new VaultDepositScriptRow
+                    {
+                        ScriptHex = "5120" + theirs, SmartContractUID = theirs, RekeyDueSinceVfxHeight = key.RekeyDueSinceVfxHeight, MoveRequestedAtVfxHeight = key.MoveRequestedAtVfxHeight, MoveTo = key.MoveTo,
+                        MoveRequestedBy = "xFill" + theirs.Split('-')[2],
+                    });
+                FrostSessionStorage.ForgetDueKeys();
+                await run(vault, key, pool, new TestServer(new WebHostBuilder().UseStartup<FrostStartup>()).CreateClient());
             }
             finally
             {
