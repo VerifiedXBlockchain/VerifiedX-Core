@@ -113,7 +113,13 @@ namespace VerifiedXCore.Utilities
         internal static int MaxRowsLookedAtPerBlock = 50_000;
 
         /// <summary>The time one proposal's checking may take, all lanes together: a third of the block time, on this node's clock. Node-local.</summary>
-        public static long ProposalTimeMs => Globals.BlockTime / 3;
+        public static long ProposalTimeMs => BlockTimeForProposals() / 3;
+
+        /// <summary>
+        /// The block time a proposal's time limits are taken from (<see cref="ProposalTimeMs"/>, <see cref="MostProposalMs"/>):
+        /// Globals.BlockTime. Replaceable for tests that run other work at a block time of a few milliseconds.
+        /// </summary>
+        internal static Func<long> BlockTimeForProposals = () => Globals.BlockTime;
 
         /// <summary>
         /// The most a whole proposal takes (TransactionData.ProcessTxPool), all of it counted from its start on its clock: two thirds
@@ -125,7 +131,7 @@ namespace VerifiedXCore.Utilities
         /// gone, and past that less the closing passes' time the removals take only their own share: so only the step under way
         /// when the checks' limit is reached (one full check) may run past it.
         /// </summary>
-        public static long MostProposalMs => Globals.BlockTime * 2 / 3;
+        public static long MostProposalMs => BlockTimeForProposals() * 2 / 3;
 
         /// <summary>The time the proposal keeps for its closing passes at the end (<see cref="MostProposalMs"/>).</summary>
         public const long ClosingPassesMs = 500;
