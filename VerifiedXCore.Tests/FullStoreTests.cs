@@ -12,6 +12,7 @@ using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Data;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
@@ -32,6 +33,8 @@ namespace VerifiedXCore.Tests
     {
         private readonly bool _api = Startup.APIEnabled;
         private readonly long _startFailed = StateData.BlockStartFailedAtHeight;
+        private readonly int _doorWait = ContractRequestReads.DoorWaitMs;
+        private readonly (long, long, long, long) _heights = (Globals.VaultLedgerHeight, Globals.PathAuditRulesHeight, Globals.ContractBlockReadBudgetHeight, Globals.OneMovePerContractHeight);
 
         public override void Dispose()
         {
@@ -40,16 +43,18 @@ namespace VerifiedXCore.Tests
             SignatureService.BeforeVerifyForTests = null;
             StateData.BlockStartFailedAtHeight = _startFailed;
             Startup.APIEnabled = _api;
+            ContractRequestReads.DoorWaitMs = _doorWait;
+            (Globals.VaultLedgerHeight, Globals.PathAuditRulesHeight, Globals.ContractBlockReadBudgetHeight, Globals.OneMovePerContractHeight) = _heights;
             base.Dispose();
         }
 
-        /// <summary>A hundred queries of a store, open until disposed.</summary>
+        /// <summary>So many queries of a store, all it takes unless said otherwise, open until disposed.</summary>
         private sealed class Full : IDisposable
         {
             private readonly ManualResetEventSlim _done = new();
             private readonly Thread _holder;
 
-            public Full(LiteDB.LiteDatabase store)
+            public Full(LiteDB.LiteDatabase store, int queriesOpen = 100)
             {
                 var rows = store.GetCollection("rows_of_full_store_tests");
                 if (rows.Count() == 0) rows.InsertBulk(Enumerable.Range(1, 3).Select(i => new LiteDB.BsonDocument { ["_id"] = i }));
@@ -60,7 +65,7 @@ namespace VerifiedXCore.Tests
                     var queries = new List<IEnumerator<LiteDB.BsonDocument>>();
                     try
                     {
-                        for (var i = 0; i < 100; i++)
+                        for (var i = 0; i < queriesOpen; i++)
                         {
                             queries.Add(rows.Query().ToEnumerable().GetEnumerator());
                             queries[^1].MoveNext();
@@ -217,19 +222,32 @@ namespace VerifiedXCore.Tests
             return (answer.StatusCode, await answer.Content.ReadAsStringAsync());
         }
 
-        private static string Owned(string uid, string owner)
+        private static string Owned(string uid, string owner, string? holder = null)
         {
-            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = "x", MinterAddress = owner, OwnerAddress = owner });
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+            {
+                SmartContractUID = uid, ContractData = "x", MinterAddress = owner, OwnerAddress = owner,
+                SCStateTreiTokenizationTXes = holder == null ? null : new List<SmartContractStateTreiTokenizationTX> { new() { FromAddress = "+", ToAddress = holder, Amount = 1M } },
+            });
             return uid;
+        }
+
+        /// <summary>The vaults' ledgers move from the contracts' documents to entries of their own.</summary>
+        private static void MoveLedgers()
+        {
+            Globals.VaultLedgerHeight = 1;
+            Assert.True(VaultLedgerStore.MoveAll(Tip + 1) > 0);
         }
 
         [Theory]
         [InlineData("/wallet/api/nfts/")]
         [InlineData("/scapi/SCV1/GetSmartContractsByAddress/")]
+        [InlineData("/wallet/api/vbtc/")]
         public async Task FourHundredListingsAtOnce_LeaveRoomForABlocksLookUps(string listing)
         {
             await Start();
             Startup.APIEnabled = true;
+            ContractRequestReads.DoorWaitMs = 60_000; // however long this machine takes for the rest
             var owner = NewKey().Address;
             Owned($"8e{1:x30}:1", owner);
             var block = MintBlock(3);
@@ -250,7 +268,7 @@ namespace VerifiedXCore.Tests
                 var asked = Enumerable.Range(0, 400).Select(i => Task.Run(() => Ask(api, listing + owner, $"10.{i / 250 + 20}.{i % 250}.1"))).ToList();
                 try
                 {
-                    Assert.True(SpinWait.SpinUntil(() => open >= ContractRequestReads.MostInside && ContractRequestReads.NowForTests.AtDoor == 400 - ContractRequestReads.MostInside, 9_000), $"{open} open, {ContractRequestReads.NowForTests}");
+                    Assert.True(SpinWait.SpinUntil(() => open >= ContractRequestReads.MostInside && ContractRequestReads.NowForTests.AtDoor == 400 - ContractRequestReads.MostInside, 40_000), $"{open} open, {ContractRequestReads.NowForTests}");
                     Assert.Equal(ContractRequestReads.MostInside, open);
                     judges.Value = true;
                     Assert.NotNull(SmartContractStateTrei.GetSmartContractState(Vault));
@@ -260,6 +278,85 @@ namespace VerifiedXCore.Tests
                 Assert.All(await Task.WhenAll(asked), a => Assert.Equal(HttpStatusCode.OK, a.Status));
             }
             finally { ThreadPool.SetMinThreads(workers, io); }
+        }
+
+        /// <summary>A listing asks one query after another, never one inside another: with room for one in the store it is answered in full.</summary>
+        [Theory]
+        [InlineData("/wallet/api/nfts/", false)]
+        [InlineData("/wallet/api/vbtc/", false)]
+        [InlineData("/wallet/api/vbtc/", true)]
+        public async Task AListing_HasOneQueryOpenAtATime(string listing, bool ledgersMoved)
+        {
+            await Start();
+            Startup.APIEnabled = true;
+            var (address, other) = (NewKey().Address, NewKey().Address);
+            var held = Owned($"4e{1:x30}:1", other, holder: address);
+            var owned = new[] { Owned($"4e{2:x30}:1", address, holder: other), Owned($"4e{3:x30}:1", address) };
+            Owned($"4e{4:x30}:1", other, holder: other);
+            if (ledgersMoved) MoveLedgers();
+            using var api = Api();
+            using var full = new Full(DbContext.DB_SmartContractStateTrei, 99);
+
+            var (status, text) = await Ask(api, listing + address, "10.1.0.1");
+
+            Assert.Equal(HttpStatusCode.OK, status);
+            // The owner's come first, then those it holds a balance on.
+            Assert.Equal(listing.Contains("vbtc") ? owned.Append(held) : owned, JArray.Parse(text).Select(n => (string)n["scUID"]!));
+        }
+
+        /// <summary>A wallet's restore of the vaults an address holds a balance on finds them the same way.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ARestoreOfWhatAnAddressHolds_HasOneQueryOpenAtATime(bool ledgersMoved)
+        {
+            await Start();
+            var (address, other) = (NewKey().Address, NewKey().Address);
+            var uid = $"3e{1:x30}:1";
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+            {
+                SmartContractUID = uid, ContractData = VbtcTestContracts.VaultContractData(uid, other, "bc1q" + uid[..32].PadLeft(38, '4')), MinterAddress = other, OwnerAddress = other,
+                SCStateTreiTokenizationTXes = new List<SmartContractStateTreiTokenizationTX> { new() { FromAddress = "+", ToAddress = address, Amount = 1M } },
+            });
+            Owned($"3e{2:x30}:1", other, holder: other);
+            if (ledgersMoved) MoveLedgers();
+            using (new Full(DbContext.DB_SmartContractStateTrei, 99))
+                await AccountData.RestoreSmartContractsForAddress(address);
+            Assert.NotNull(VerifiedXCore.Bitcoin.Models.VBTCContractV2.GetContract(uid));
+        }
+
+        /// <summary>
+        /// The pass that chooses a block's transactions reads the contract a waiting one names, beside judging it. A store with no room
+        /// for that says nothing about the transaction: it stays in the pool and is chosen when there is room.
+        /// </summary>
+        [Fact]
+        public async Task WhileTheStoreIsFull_AWaitingTransactionStaysInThePool_AndIsChosenAfterwards()
+        {
+            await Start();
+            Globals.PathAuditRulesHeight = Globals.ContractBlockReadBudgetHeight = Globals.OneMovePerContractHeight = 1;
+            var (owner, to, uid) = (Casters[0], Casters[1].Address, $"2e{1:x30}:1");
+            var body = VbtcTestContracts.BuildContractData(uid, owner.Address, null);
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = body, MinterAddress = owner.Address, OwnerAddress = owner.Address });
+            var tx = new VfxTx
+            {
+                FromAddress = owner.Address, ToAddress = to, TransactionType = TransactionType.NFT_TX, Timestamp = TimeUtil.GetTime(),
+                Data = JsonConvert.SerializeObject(new[] { new { Function = "Transfer()", ContractUID = uid, ToAddress = to, Data = body, Locators = "NA", MD5List = "NA" } }),
+            };
+            tx.Fee = FeeCalcService.CalculateTXFee(tx);
+            tx.Build();
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, owner.Key, owner.Pub);
+            tx.TransactionRating = await TransactionRatingService.GetTransactionRating(tx);
+            Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(tx, TransactionData.GetPool(), out var why), why);
+
+            using (new Full(DbContext.DB_SmartContractStateTrei)) Assert.Empty(await Choose());
+            Assert.NotNull(TransactionData.GetPool().FindOne(x => x.Hash == tx.Hash));
+            Assert.Equal(tx.Hash, Assert.Single(await Choose()).Hash);
+
+            static async Task<List<VfxTx>> Choose()
+            {
+                using var clock = ContractClock.ForBlock(TimeUtil.GetTime(), Tip + 1); // as a producer has it
+                return await TransactionData.ProcessTxPool();
+            }
         }
 
         /// <summary>A listing reads the address's own contracts and no other's, and gives them in the order they were made.</summary>

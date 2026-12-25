@@ -51,7 +51,7 @@ namespace VerifiedXCore.Tests
         {
             var contracts = typeof(SmartContractStateTrei);
             var routes = RoutesThatReach(contracts.GetMethods(Own).Where(m => m.Name is nameof(SmartContractStateTrei.GetSmartContractsOwnedByAddress)
-                or nameof(SmartContractStateTrei.GetvBTCSmartContracts) or nameof(SmartContractStateTrei.All)).ToArray());
+                or nameof(SmartContractStateTrei.GetvBTCSmartContracts) or nameof(SmartContractStateTrei.WithLedgerNaming) or nameof(SmartContractStateTrei.All)).ToArray());
             var listed = ContractReadingRoutes.Names.Concat(ContractReadingRoutes.Listings).Concat(OnlyAtTimes);
             Assert.Empty(routes.Except(listed));
             Assert.Empty(ContractReadingRoutes.Listings.Except(routes));
