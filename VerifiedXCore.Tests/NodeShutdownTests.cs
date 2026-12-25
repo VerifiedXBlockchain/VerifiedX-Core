@@ -504,7 +504,9 @@ namespace VerifiedXCore.Tests
             AccountData.GetAccounts().Insert(account);
             Validators.Validator.GetAll().Insert(new Validators { Address = tx.FromAddress, UniqueName = "name", Signature = "sig", NodeIP = "ip" });
             var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var other = Task.Run(async () => { using var send = NodeShutdown.BeginSend(); await held.Task; });      // keeps the stores open until the look at them
+            var begun = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var other = Task.Run(async () => { using var send = NodeShutdown.BeginSend(); begun.SetResult(); await held.Task; });      // keeps the stores open until the look at them
+            await begun.Task;
             var leaving = Task.Run(() => NodeShutdown.ExitAsync(0, "test"));
             Assert.True(SpinWait.SpinUntil(() =>
             {
