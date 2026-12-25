@@ -137,7 +137,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// Each address's key and address as its latest registration or heartbeat gives them, whatever came after (an exit
         /// sent asks to leave P, it does not take the key away): over a seat's sign-of-life window, a change point and the
-        /// exit wait, which covers every seat in P and every seat inside its hold. Chain data only.
+        /// exit wait, and for a seat with none in that window as <see cref="ContactsBefore"/> finds it. So every seat in P and
+        /// every seat inside its hold has one, whatever keeps it a seat. Chain data only.
         /// </summary>
         public static Dictionary<string, (string PublicKey, string IPAddress)> SeatContactsV6(long tip)
         {
@@ -150,8 +151,9 @@ namespace VerifiedXCore.Bitcoin.Services
             // at change points, so each comes up to one later than its period.
             if (tip + 1 >= Globals.BaseListReferenceRuleHeight)
                 window = Math.Max(window, Globals.SeatSuspendedExitBlocks + Math.Max(Globals.SeatSignOfLifeBlocks, Globals.SeatSuspendBlocks) + 2 * Globals.SeatChangePointBlocks);
-            var latest = new Dictionary<string, (string, string)>(StringComparer.Ordinal);
-            foreach (var (height, tx) in VBTCValidatorRegistry.ValidatorTxsWithin(tip, (int)Math.Min(int.MaxValue, window)))
+            window = Math.Min(int.MaxValue, window);
+            var latest = new Dictionary<string, (string PublicKey, string IPAddress)>(StringComparer.Ordinal);
+            foreach (var (height, tx) in VBTCValidatorRegistry.ValidatorTxsWithin(tip, (int)window))
             {
                 if (tx.TransactionType != VerifiedXCore.Models.TransactionType.VBTC_V2_VALIDATOR_REGISTER
                     && tx.TransactionType != VerifiedXCore.Models.TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT) continue;
@@ -160,17 +162,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     // Read once per kept transaction (VBTCValidatorRegistry.ReadOnce); a transaction that does not parse is passed over.
                     var asText = height >= Globals.DataDatesAsTextHeight;
-                    var (parsed, pub, ip) = VBTCValidatorRegistry.ReadOnce(tx, asText ? "contact-text" : "contact", () =>
-                    {
-                        try
-                        {
-                            var data = VerifiedXCore.Utilities.ConsensusData.ParseObjectNoDates(tx.Data, height);
-                            return (true,
-                                data["FrostPublicKey"]?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)data["FrostPublicKey"] : null,
-                                data["IPAddress"]?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)data["IPAddress"] : null);
-                        }
-                        catch { return (false, (string?)null, (string?)null); }
-                    });
+                    var (parsed, pub, ip) = VBTCValidatorRegistry.ReadOnce(tx, asText ? "contact-text" : "contact", () => ReadContact(tx, height));
                     if (!parsed) continue;
                     // A transaction may carry the key, the IP or both: what it carries replaces what was known, the rest stays
                     // (a heartbeat that moves a validator to a new IP without restating its key, as the registry reads it).
@@ -180,7 +172,134 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
                 catch { }
             }
+            // A seat needs neither to stay one: a finality vote is a sign of life too, and one the other seats still hear is not
+            // suspended however long no block carries anything of it.
+            var from = Math.Max(0, tip - window);
+            foreach (var address in _earlierContacts.Keys.Where(latest.ContainsKey).ToList()) _earlierContacts.TryRemove(address, out _);
+            var others = VerifiedXCore.Services.ValidatorSeats.AllRows()
+                .Where(r => !latest.ContainsKey(r.Address) && (r.State != VerifiedXCore.Services.SeatState.Out || r.LastSignOfLifeHeight >= from)).ToList();
+            foreach (var (address, contact) in ContactsBefore(others, from, tip)) latest[address] = contact;
             return latest;
+        }
+
+        /// <summary>What a registration or heartbeat says of its sender's key and address; not parsed when its data does not read.</summary>
+        private static (bool Parsed, string? PublicKey, string? IPAddress) ReadContact(VerifiedXCore.Models.Transaction tx, long height)
+        {
+            try
+            {
+                var data = VerifiedXCore.Utilities.ConsensusData.ParseObjectNoDates(tx.Data, height);
+                return (true,
+                    data["FrostPublicKey"]?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)data["FrostPublicKey"] : null,
+                    data["IPAddress"]?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)data["IPAddress"] : null);
+            }
+            catch { return (false, null, null); }
+        }
+
+        /// <summary>
+        /// The key and address of seats with no registration or heartbeat that gives a key from <paramref name="from"/> on. The key
+        /// is the one its last sign of life was signed with (<see cref="OwnKeyOf"/>: one block, whatever its age), the address the
+        /// one its row keeps from Globals.SeatRollCallHeight. What that does not give is looked up in the blocks below
+        /// <paramref name="from"/> (<see cref="SearchEarlier"/>).
+        /// </summary>
+        private static IEnumerable<(string Address, (string PublicKey, string IPAddress) Contact)> ContactsBefore(List<VerifiedXCore.Services.ValidatorSeatRow> rows, long from, long tip)
+        {
+            FindOwnKeys(rows);
+            var rowsHaveAddresses = VerifiedXCore.Services.SeatRollCall.Active(tip);
+            SearchEarlier(rows.Where(r => !_ownKeys.ContainsKey(r.Address) || (r.LastIPAddress == null && !rowsHaveAddresses)).Select(r => r.Address), from);
+            foreach (var r in rows)
+            {
+                var earlier = _earlierContacts.TryGetValue(r.Address, out var e) ? e : (PublicKey: "", IPAddress: "");
+                var key = _ownKeys.TryGetValue(r.Address, out var own) ? own : earlier.PublicKey;
+                if (key.Length > 0) yield return (r.Address, (key, r.LastIPAddress ?? earlier.IPAddress));
+            }
+        }
+
+        /// <summary>Each address's own key once found. An address has one key, so what is kept holds on any chain.</summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _ownKeys = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Finds the keys of <paramref name="rows"/> in the block of each one's last sign of life: whoever sent the registration or
+        /// heartbeat there, or cast a finality vote it carries, signed it, and a signature gives its signer's key.
+        /// </summary>
+        private static void FindOwnKeys(IEnumerable<VerifiedXCore.Services.ValidatorSeatRow> rows)
+        {
+            foreach (var at in rows.Where(r => !_ownKeys.ContainsKey(r.Address)).GroupBy(r => r.LastSignOfLifeHeight))
+            {
+                var wanted = at.Select(r => r.Address).ToHashSet(StringComparer.Ordinal);
+                void Keep(string? address, string? signature)
+                {
+                    if (address != null && wanted.Contains(address) && OwnKeyOf(signature, address) is { } key) _ownKeys[address] = key;
+                }
+                foreach (var tx in BlockchainData.GetBlockByHeight(at.Key)?.Transactions ?? new List<VerifiedXCore.Models.Transaction>())
+                {
+                    Keep(tx.FromAddress, tx.Signature);
+                    if (tx.TransactionType != VerifiedXCore.Models.TransactionType.FINALITY_VOTES) continue;
+                    foreach (var c in VerifiedXCore.Services.Finality.Parse(tx.Data, at.Key) ?? new List<VerifiedXCore.Services.Finality.Carried>())
+                        Keep(c.Vote.Voter, c.Signature);
+                }
+            }
+        }
+
+        /// <summary>The key <paramref name="signature"/> was made with, as it names it, when <paramref name="address"/> is that key's; else null.</summary>
+        private static string? OwnKeyOf(string? signature, string address)
+        {
+            if (signature?.Split('.', 2) is not { Length: 2 } halves) return null;
+            try
+            {
+                var key = "04" + Convert.ToHexString(VerifiedXCore.Utilities.BoundedDecode.Base58(halves[1], 64)).ToLowerInvariant().PadLeft(128, '0');
+                return VerifiedXCore.Bitcoin.FROST.FrostShareCrypto.IsOwnKey(key, address) ? key : null;
+            }
+            catch (FormatException) { return null; }
+        }
+
+        /// <summary>
+        /// What <see cref="SearchEarlier"/> found, "" for what it did not. An address the window gives again is taken out
+        /// (<see cref="SeatContactsV6"/>), so once it has left the window it is searched for anew, and found where it left.
+        /// </summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string PublicKey, string IPAddress)> _earlierContacts = new(StringComparer.Ordinal);
+        private static readonly object _searchEarlier = new();
+
+        /// <summary>
+        /// Looks for the latest registration or heartbeat of each of <paramref name="addresses"/> below <paramref name="from"/>, down
+        /// to the blocks the first seats were read from (every seat has one there or later). Once for each address: a node that
+        /// runs as one leaves the window finds it in the first blocks read, one started later reads back to it.
+        /// </summary>
+        private static void SearchEarlier(IEnumerable<string> addresses, long from)
+        {
+            var asked = addresses.Where(a => !_earlierContacts.ContainsKey(a)).ToList();
+            if (asked.Count == 0) return;
+            lock (_searchEarlier)
+            {
+                var missing = asked.Where(a => !_earlierContacts.ContainsKey(a)).ToDictionary(a => a, _ => (PublicKey: "", IPAddress: ""), StringComparer.Ordinal);
+                var oldest = Math.Max(0, Globals.SeatPopulationHeight - Globals.SeatSignOfLifeBlocks);
+                // Ten blocks a query, read forward, as ValidatorSeats.ReadAddresses does and for its reasons.
+                for (var to = from - 1; to >= oldest && missing.Count > 0; to -= 10)
+                {
+                    var blocks = BlockchainData.GetBlocks().Query().Where(DbQuery.Between(nameof(VerifiedXCore.Models.Block.Height), Math.Max(oldest, to - 9), to)).OrderBy(b => b.Height).ToList();
+                    foreach (var block in Enumerable.Reverse(blocks))
+                        foreach (var tx in Enumerable.Reverse(block.Transactions ?? new List<VerifiedXCore.Models.Transaction>()))
+                        {
+                            if (tx.TransactionType != VerifiedXCore.Models.TransactionType.VBTC_V2_VALIDATOR_REGISTER
+                                && tx.TransactionType != VerifiedXCore.Models.TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT) continue;
+                            if (tx.FromAddress == null || !missing.TryGetValue(tx.FromAddress, out var known)) continue;
+                            var (_, pub, ip) = ReadContact(tx, block.Height);
+                            if (known.PublicKey.Length == 0 && VerifiedXCore.Bitcoin.FROST.FrostShareCrypto.IsOwnKey(pub, tx.FromAddress)) known.PublicKey = pub!;
+                            if (known.IPAddress.Length == 0) known.IPAddress = ip ?? "";
+                            missing[tx.FromAddress] = known;
+                            if (known.PublicKey.Length == 0 || known.IPAddress.Length == 0) continue;
+                            _earlierContacts[tx.FromAddress] = known;
+                            missing.Remove(tx.FromAddress);
+                        }
+                }
+                foreach (var (address, known) in missing) _earlierContacts[address] = known;
+            }
+        }
+
+        /// <summary>Forgets the keys and addresses found before the window, as a restart does (tests).</summary>
+        internal static void ForgetContacts()
+        {
+            _ownKeys.Clear();
+            _earlierContacts.Clear();
         }
 
         /// <summary>
@@ -696,16 +815,19 @@ namespace VerifiedXCore.Bitcoin.Services
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<(string Address, long At), (string Hash, string Base)> _slashedBase = new();
 
         /// <summary>
-        /// The Base address of the key <paramref name="address"/>'s latest registration or heartbeat gives, as of the block
-        /// that slashed it (<paramref name="slashedAt"/>), when that key is its own; "" otherwise. From the next block a slashed
-        /// address sends neither, so this is its latest at any tip above. Searched back from that block over the window
-        /// <see cref="SeatContactsV6"/> reads there, and kept by that block's hash: a reorganisation below it searches again.
-        /// Chain data only.
+        /// The Base address of <paramref name="address"/>'s own key: the one its last sign of life was signed with
+        /// (<see cref="FindOwnKeys"/>; for a seat that only votes that is a vote). Where that gives none, the key its latest
+        /// registration or heartbeat gives, as of the block that slashed it (<paramref name="slashedAt"/>), when that key is its
+        /// own; "" otherwise. From the next block a slashed address sends neither, so this is its latest at any tip above. Searched
+        /// back from that block over the window <see cref="SeatContactsV6"/> reads there, and kept by that block's hash: a
+        /// reorganisation below it searches again. Chain data only.
         /// </summary>
         internal static string SlashedBaseAddressOf(string address, long slashedAt)
         {
             var hash = BlockchainData.GetBlockByHeight(slashedAt)?.Hash;
             if (string.IsNullOrEmpty(hash)) return "";
+            if (VerifiedXCore.Services.ValidatorSeats.Row(address) is { } row) FindOwnKeys(new[] { row });
+            if (_ownKeys.TryGetValue(address, out var own)) return BaseAddressOf(own).ToLowerInvariant();
             if (_slashedBase.TryGetValue((address, slashedAt), out var known) && known.Hash == hash) return known.Base;
             var window = Globals.SeatSignOfLifeBlocks + Globals.SeatChangePointBlocks + VerifiedXCore.Services.ValidatorBond.WaitAfter(slashedAt);
             var found = "";
@@ -728,11 +850,8 @@ namespace VerifiedXCore.Bitcoin.Services
             if (tx.TransactionType != VerifiedXCore.Models.TransactionType.VBTC_V2_VALIDATOR_REGISTER
                 && tx.TransactionType != VerifiedXCore.Models.TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT) return null;
             if (tx.FromAddress != address) return null;
-            Newtonsoft.Json.Linq.JObject data;
             // Data that does not parse gives no key, as the contact window reads it.
-            try { data = VerifiedXCore.Utilities.ConsensusData.ParseObjectNoDates(tx.Data, height); }
-            catch (Exception) { return null; }
-            var pub = data["FrostPublicKey"]?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)data["FrostPublicKey"] : null;
+            var pub = ReadContact(tx, height).PublicKey;
             return string.IsNullOrEmpty(pub) ? null : pub;
         }
 
