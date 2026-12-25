@@ -625,6 +625,45 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The same for the UID a vault gets that is made for its owner, 48 characters and the time: the one contract on chain that carries the key is
+        /// not that vault, and does not get its share, neither when it signs, nor from the binding, nor from an operator. The report says so.
+        /// </summary>
+        [Fact]
+        public void KeyShareUnderAnOwnersUid_StaysItsVaults()
+        {
+            var priorSynced = Globals.IsChainSynced;
+            try
+            {
+                Globals.IsChainSynced = true;
+                FrostKeyShareBinding.ResetForTests();
+                var (itsVault, key) = (FrostDkgAttestation.NewContractUid(_owner.Address), Key('6'));
+                var another = LegacyVault(key, proof: null);
+                var share = Share(itsVault, key);
+
+                Assert.False(FrostDkgGuard.MayAdoptKeyRecord(itsVault, another, key, out var reason));
+                Assert.Contains(itsVault, reason);
+                var bound = FrostKeyShareBinding.BindSessionShares();
+                Assert.False(bound.ContractsNotReadYet, string.Join("; ", bound.Notes));
+                Assert.DoesNotContain(bound.Notes, n => n.Contains(itsVault));
+                Assert.False(FrostKeyShareBinding.BindByOperator(share.Id, another).Ok);
+                Assert.Equal(itsVault, FrostValidatorKeyStore.GetAllKeyPackages().Single(x => x.Id == share.Id).SmartContractUID);
+                var row = FrostKeyShareBinding.Report(Me).Keys.Single(k => k.Id == share.Id);
+                Assert.Equal((true, false, FrostKeyShareBinding.StateUnderContractKeyCopied), (row.IsContractUid, row.UnderSessionId, row.State));
+
+                // One under a session id still goes to the one vault that carries its key.
+                var (older, olderKey) = (Guid.NewGuid().ToString(), Key('7'));
+                var (olderVault, olderShare) = (LegacyVault(olderKey, proof: null), Share(older, olderKey));
+                Assert.Equal(1, FrostKeyShareBinding.BindSessionShares().Bound);
+                Assert.Equal(olderVault, FrostValidatorKeyStore.GetAllKeyPackages().Single(x => x.Id == olderShare.Id).SmartContractUID);
+            }
+            finally
+            {
+                Globals.IsChainSynced = priorSynced;
+                FrostKeyShareBinding.ResetForTests();
+            }
+        }
+
+        /// <summary>
         /// Third review: the predicate must test the proof TYPE. Every legacy vault carries a DKG_COMPLETION_FROST_NATIVE proof
         /// and keeps its share under the ceremony id until first use; treating presence as "attested" locked those vaults
         /// out of signing. The real predicate runs here against chain state, no mock.
@@ -667,6 +706,10 @@ namespace VerifiedXCore.Tests
             Assert.False(FrostDkgGuard.IsContractUid(Guid.NewGuid().ToString("N") + ":"));
             Assert.False(FrostDkgGuard.IsContractUid(Guid.NewGuid().ToString("N") + ":12a"));
             Assert.False(FrostDkgGuard.IsContractUid(null));
+            Assert.True(FrostDkgGuard.IsContractUid(FrostDkgAttestation.NewContractUid(_owner.Address)));
+            Assert.False(FrostDkgGuard.IsContractUid(new string('a', 48)));
+            Assert.False(FrostDkgGuard.IsContractUid(new string('a', 47) + "g:1"));
+            Assert.False(FrostDkgGuard.IsContractUid(new string('a', 40) + ":1"));
         }
     }
 }

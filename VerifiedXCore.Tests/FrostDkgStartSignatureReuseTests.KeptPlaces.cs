@@ -634,6 +634,87 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The key store trims a contract id and does not tell large letters from small ones, and the rules for who leads a ceremony under an id do. A start
+        /// under another spelling of an owner's id is refused, so its key is never filed under that id, whoever leads it; so is one under no id.
+        /// The owner's own start under it, and a re-key's under the id of its new key, are taken as before.
+        /// </summary>
+        [Theory]
+        [InlineData("a space behind")]
+        [InlineData("a space before")]
+        [InlineData("a line break behind")]
+        [InlineData("a space that does not break")]
+        [InlineData("one large letter")]
+        [InlineData("large letters")]
+        [InlineData("another alphabet")]
+        [InlineData("empty")]
+        [InlineData("none")]
+        [InlineData("a space alone")]
+        public async Task AStartUnderAnotherSpellingOfAnOwnersId_IsRefused(string spelling)
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var (owner, other) = (Signers[3], Signers[2]);
+            using var room = new FewPlaces(owner.Address) { Paid = 0M };
+            string uid;
+            do uid = FrostDkgAttestation.NewContractUid(owner.Address); while (!uid.Any(char.IsLetter));
+            var letter = uid.First(char.IsLetter);
+            var at = uid.IndexOf(letter);
+            var spelled = spelling switch
+            {
+                "a space behind" => uid + " ",
+                "a space before" => " " + uid,
+                "a line break behind" => uid + "\n",
+                "a space that does not break" => uid + "\u00a0",
+                "one large letter" => uid[..at] + char.ToUpperInvariant(letter) + uid[(at + 1)..],
+                "large letters" => uid.ToUpperInvariant(),
+                "another alphabet" => uid + "\u0660",
+                "empty" => "",
+                "a space alone" => " ",
+                _ => null,
+            };
+            foreach (var leader in new[] { other, owner })
+            {
+                var (status, body) = await TryStart(server, StartedFrom, NetworkStart(spelled!, leader));
+                Assert.True(status == HttpStatusCode.BadRequest, $"{(int)status} {body}");
+                Assert.Contains("Invalid SmartContractUID", body);
+            }
+            Assert.Empty(FrostSessionStorage.DKGSessions);
+            await Taken(server, NetworkStart(uid, owner));
+            Assert.True(FrostSessionStorage.IsDkgContractUid(FrostDkgAttestation.NewContractUid()));
+        }
+
+        /// <summary>
+        /// No id that a start is taken under is an owner's id to the key store, but that id itself: not with one character more anywhere, a hyphen and an
+        /// apostrophe among them, nor with another in the place of one. Compared as the store of a node does it (en-US, set by Program.Main).
+        /// </summary>
+        [Fact]
+        public void NoOtherIdThatAStartIsTakenUnder_IsAnOwnersIdToTheKeyStore()
+        {
+            var asANodeDoes = new LiteDB.Collation(1033, System.Globalization.CompareOptions.IgnoreCase);
+            var owner = Signers[3].Address;
+            var taken = 0;
+            foreach (var id in new[] { FrostDkgAttestation.NewContractUid(), FrostDkgAttestation.NewContractUid(owner), FrostDkgAttestation.NewContractUid() + "123456" })   // the last as a re-key's
+                for (var at = 0; at <= id.Length; at++)
+                    for (var c = (char)1; c < 128; c++)
+                        foreach (var other in new[] { id.Insert(at, c.ToString()), at < id.Length ? id[..at] + c + id[(at + 1)..] : id })
+                        {
+                            if (other == id || !FrostSessionStorage.IsDkgContractUid(other)) continue;
+                            taken++;
+                            Assert.True(asANodeDoes.Compare(id, other) != 0, $"{other} is taken for {id}");
+                        }
+            Assert.True(taken > 20_000, $"{taken} were looked at");
+
+            // Through the store itself: a share filed first under the id with a mark in it leaves the owner's id free, and each is found under its own.
+            var (uid, validator) = (FrostDkgAttestation.NewContractUid(owner), Signers[0].Address);
+            FrostValidatorKeyStore Share(string under, string group) => new() { SmartContractUID = under, ValidatorAddress = validator, KeyPackage = "key of " + group, GroupPublicKey = group, PubkeyPackage = "{}", ParticipantOrderJson = "[]" };
+            var ids = new[] { uid.Insert(7, "-"), uid + "-", uid.Insert(7, "'"), uid + "'", uid.Insert(33, ":"), uid };
+            for (var i = 0; i < ids.Length; i++) Assert.True(FrostValidatorKeyStore.SaveKeyPackage(Share(ids[i], "group-" + i)), ids[i]);
+            for (var i = 0; i < ids.Length; i++) Assert.Equal("group-" + i, FrostValidatorKeyStore.GetKeyPackage(ids[i], validator)?.GroupPublicKey);
+            Assert.False(FrostValidatorKeyStore.SaveKeyPackage(Share(uid.ToUpperInvariant(), "group-large")));   // as a store that takes two for one answers
+        }
+
+        /// <summary>
         /// Rows this validator cannot use, a start and a kept place without an id, starts without a leader: a restart comes to its end, what else is
         /// written down is known, and an owner's start is taken after it. Nor does what cannot be read at all keep the server from starting.
         /// </summary>
@@ -1604,6 +1685,8 @@ namespace VerifiedXCore.Tests
                 if (rekey) SpinWait.SpinUntil(() => Told().Count >= took.Count, TimeSpan.FromSeconds(10)); else await Task.Delay(1000);
                 Assert.Equal(took, Told());
                 Assert.Equal(Signers.Count, ceremony.Came.Count(c => c.Abort is { Finished: false }));
+                // A validator that knows nothing of the start sees by the vault whether its owner may end it.
+                Assert.All(ceremony.Came.Where(c => c.Abort != null), c => Assert.Equal(rekey ? "vault" : null, c.Abort!.RekeyOf));
             }
             finally
             {
