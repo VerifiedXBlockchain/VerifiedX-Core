@@ -57,17 +57,19 @@ namespace VerifiedXCore.Tests
         private static List<string> SilentAt(long changePoint) => ValidatorSeats.SetAt(changePoint)!.SilentMembers!;
 
         /// <summary>
-        /// Blocks carry the heartbeats of a group under a third of the seats alone, each naming every other seat, and no vote, for
-        /// four terms. Every holder of a public key still counts: its vault can sign, its key is not due and a replaced key's coins
-        /// still back the vault. Without the rule the vaults read as unable to sign and their keys as due, also with sixty
-        /// seats, where the rooms rule judges the keys too. An S3C key's holders count by their heartbeats either way.
+        /// Blocks carry the heartbeats of a group under a third of the seats alone, each naming every other seat, for four terms, and of
+        /// the votes just enough to finalize once a term and to justify every fifth checkpoint, or none at all. Every holder of a public key still counts: its vault can sign, its key is not due and a replaced key's coins still
+        /// back the vault. Without the rule the vaults read as unable to sign and their keys as due, also with sixty seats, where
+        /// the rooms rule judges the keys too. An S3C key's holders count by their heartbeats either way.
         /// </summary>
         [Theory]
-        [InlineData(10, 3, true)]
-        [InlineData(60, 19, true)]
-        [InlineData(10, 3, false)]
-        [InlineData(60, 19, false)]
-        public Task LeavingHeartbeatsOutOfBlocks_TakesNoHolderOffAPublicKey(int seats, int group, bool rule) => WithKeys(seats, rule ? Start : long.MaxValue, async () =>
+        [InlineData(10, 3, true, true)]
+        [InlineData(60, 19, true, true)]
+        [InlineData(10, 3, false, true)]
+        [InlineData(60, 19, false, true)]
+        [InlineData(10, 3, true, false)]
+        [InlineData(60, 19, true, false)]
+        public Task LeavingHeartbeatsOutOfBlocks_TakesNoHolderOffAPublicKey(int seats, int group, bool votes, bool rule) => WithKeys(seats, rule ? Start : long.MaxValue, async () =>
         {
             var (bad, others) = (_seats.Take(group).ToList(), _seats.Skip(group).ToList());
             var held = seats == 60 ? _seats.Take(55).ToList() : _seats;
@@ -75,15 +77,21 @@ namespace VerifiedXCore.Tests
             Key("aa", held, threshold);
             Key("bb", held, threshold, retiredAt: 1);
             Key("cc", held, threshold, isS3C: true);
+            var carried = votes ? bad.Concat(others).Take(Finality.Need(seats)).ToList() : bad;
+            long source = 60;
             for (var cp = 1_200L; cp <= 3_000; cp += Term)
             {
-                foreach (var h in new[] { cp - 250, cp - 100 })
+                var first = FinalityVote.EpochOf(cp - Term) + 1;
+                for (var t = first; Opens(t) < cp - 20; t = t == first ? t + 1 : t + 5)
                 {
-                    await Through(h - 1);
-                    await Apply(h, bad.Select(s => Life(s, rollCall: Naming(others, cp))).ToArray());
+                    if (votes) await Carry(source, t, carried);
+                    else await Through(Opens(t));
+                    source = t;
+                    await Apply(Globals.LastBlock.Height + 1, bad.Select(s => Life(s, rollCall: Naming(others, cp))).ToArray());
                 }
                 await Through(cp);
                 if (rule) Assert.Equal((held.Count, 0L), (KeyRow("aa").HealthyHolders, KeyRow("aa").RekeyDueSinceVfxHeight));
+                if (rule) Assert.Empty(SilentAt(cp));
             }
             Assert.Equal(seats, Seated(_seats));                                                  // the roll call keeps them all in P
             Assert.Equal(rule, CanSign("aa", 3_001));
@@ -91,7 +99,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(rule, KeyRow("aa").RekeyDueSinceVfxHeight == 0);
             Assert.Equal(rule, KeyRow("bb").StrandedSinceVfxHeight == 0);
             Assert.Equal(group, KeyRow("cc").HealthyHolders);
-            if (seats == 60) Assert.Equal(rule ? 0 : 55 - group, BtcVaultKeys.SeatRooms.For(3_001, null)!.Gone(held.Select(s => s.Address)));
+            if (seats == 60) Assert.Equal(rule ? 0 : held.Except(carried).Count(), BtcVaultKeys.SeatRooms.For(3_001, null)!.Gone(held.Select(s => s.Address)));
         });
 
         /// <summary>
@@ -110,48 +118,142 @@ namespace VerifiedXCore.Tests
         });
 
         /// <summary>
-        /// Two of ten holders are really away, and the nodes' own heartbeats say so. At the first change point 1,000 blocks after their
-        /// last sign of life they stop counting: the vault cannot sign and its key is due, while they are still seats and nothing
-        /// happened to them. Before the rule that came once they left the registry. A heartbeat brings one back and a carried
-        /// vote the other. A holder that is no seat counts by its heartbeats throughout.
+        /// Three of ten seats are really away, and the nodes' own heartbeats say so. At the first change point 1,000 blocks after their
+        /// last sign of life they stop counting: the key all ten hold is due, and the vault whose key they hold with two others
+        /// cannot sign, while they are still seats and nothing happened to them. Before the rule that came once they left the
+        /// registry. A heartbeat brings one back and a carried vote another. A holder that is no seat counts by its heartbeats
+        /// throughout.
         /// </summary>
         [Theory]
         [InlineData(true)]
         [InlineData(false)]
         public Task HoldersThatAreReallyAway_CountAsGone_AndAreBackWithASignOfLife(bool rule) => WithKeys(10, rule ? Start : long.MaxValue, async () =>
         {
-            var (here, away) = (_seats.Take(8).ToList(), _seats.Skip(8).ToList());
+            var (here, away) = (_seats.Take(7).ToList(), _seats.Skip(7).ToList());
             var noSeat = NewSeat();
             DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection).Upsert(new ValidatorBondRow { Address = noSeat.Address, BondedAtHeight = 600, FundedSinceHeight = 600 });
-            Key("aa", _seats, 9);
-            Key("bb", here.Append(noSeat), 5);
+            Key("aa", _seats, FrostDkgAttestation.PairThreshold(10));
+            Key("bb", here.Append(noSeat), FrostDkgAttestation.PairThreshold(8));
+            Key("dd", _seats.Skip(5), FrostDkgAttestation.PairThreshold(5));
             Task Run(long before) => RunTerm(here, new List<Seat>(), Voting.Regular, 61, before);
 
             await Run(1_480);
             await Apply(1_480, Life(noSeat));
             await Run(1_701);
-            Assert.Equal(rule ? 10 : 8, KeyRow("aa").HealthyHolders);                              // gone from the registry since 1,602
+            Assert.Equal(rule ? 10 : 7, KeyRow("aa").HealthyHolders);                              // gone from the registry since 1,602
             await Run(1_901);
             Assert.All(away, s => Assert.Equal(SeatState.Seat, StateOf(s)));
             if (rule) Assert.Equal(away.Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal), SilentAt(1_800));
             else Assert.Null(ValidatorSeats.SetAt(1_800)!.SilentMembers);
-            Assert.Equal(8, KeyRow("aa").HealthyHolders);
+            Assert.Equal((7, 2), (KeyRow("aa").HealthyHolders, KeyRow("dd").HealthyHolders));
             Assert.Equal(rule ? 1_900 : 1_700, KeyRow("aa").RekeyDueSinceVfxHeight);
-            Assert.False(CanSign("aa", 1_901));
-            Assert.Equal(9, KeyRow("bb").HealthyHolders);
+            Assert.True(CanSign("aa", 1_901));
+            Assert.False(CanSign("dd", 1_901));
+            Assert.Equal(8, KeyRow("bb").HealthyHolders);
             Assert.Equal(0, KeyRow("bb").RekeyDueSinceVfxHeight);
 
             await Run(1_940);
             await Apply(1_940, Life(away[0]));
             await Run(2_001);
-            Assert.Equal(9, KeyRow("aa").HealthyHolders);
-            Assert.True(CanSign("aa", 2_001));
+            Assert.Equal(8, KeyRow("aa").HealthyHolders);
+            Assert.True(CanSign("dd", 2_001));
             if (!rule) return;                                                                     // a vote alone never brought one back
             var target = FinalityVoteService.TargetEpochAt(2_002);
             await Run(2_003);
             await Apply(2_003, VotesTx(new[] { Vote(away[1], Finality.LastJustified()!.Epoch, target) }, 2_003));
             await Run(2_101);
+            Assert.Equal((9, 4), (KeyRow("aa").HealthyHolders, KeyRow("dd").HealthyHolders));
+        });
+
+        /// <summary>
+        /// Half of the seats or more are really away, so no more than half can name them. Blocks show as few alive, and then the word of
+        /// more than a third is enough, also of nodes that hear no more than half. A key all ten hold, at the threshold a new key
+        /// gets, reads as unable to sign and as due from the first change point 1,000 blocks after their last sign of life, and as
+        /// able again once they are back. With seven away the three left are no more than a third, and name nobody.
+        /// </summary>
+        [Theory]
+        [InlineData(5)]
+        [InlineData(6)]
+        [InlineData(7)]
+        public Task WithHalfOfTheSeatsAway_MoreThanAThirdTakeThemOffTheirKeys(int gone) => WithKeys(10, Start, async () =>
+        {
+            var (here, away) = (_seats.Take(10 - gone).ToList(), _seats.Skip(10 - gone).ToList());
+            Key("aa", _seats, FrostDkgAttestation.PairThreshold(10));
+            await RunTerm(here, new List<Seat>(), Voting.Regular, 61, 1_901);
+            Assert.Equal(10, Seated(_seats));                                                      // nobody is suspended for it
+            if (gone == 7)
+            {
+                Assert.Empty(SilentAt(1_800));
+                Assert.True(CanSign("aa", 1_901));
+                return;
+            }
+            Assert.Equal(away.Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal), SilentAt(1_800));
+            Assert.Equal((10 - gone, 1_900L), (KeyRow("aa").HealthyHolders, KeyRow("aa").RekeyDueSinceVfxHeight));
+            Assert.False(CanSign("aa", 1_901));
+            await Apply(1_901, away.Select(s => Life(s)).ToArray());
+            await Through(2_000);
             Assert.Equal((10, 0L), (KeyRow("aa").HealthyHolders, KeyRow("aa").RekeyDueSinceVfxHeight));
+            Assert.True(CanSign("aa", 2_001));
+        });
+
+        /// <summary>
+        /// A node that hears no more than half of the reference is cut off, and names nobody, while blocks show more than half alive.
+        /// When blocks show no more either, it names those it does not hear, but none that the change point could suspend: their
+        /// names count for a suspension as before the rule. Those found silent earlier stay off their keys all the same.
+        /// </summary>
+        [Theory]
+        [InlineData(2, false)]
+        [InlineData(0, true)]
+        public Task ANodeThatHearsNoMoreThanHalf_SpeaksOnlyWhenBlocksShowNoMore(int onlyHeartbeats, bool speaks) => WithKeys(10, Start, async () =>
+        {
+            var (voting, silentOnes) = (_seats.Take(5).ToList(), _seats.Skip(5 + onlyHeartbeats).ToList());
+            string? SaysAt(long height)
+            {
+                Globals.ValidatorAddress = _seats[0].Address;
+                return SeatRollCallService.StatementFor(height)?.Silent;
+            }
+            Task Run(long before) => RunTerm(voting, _seats.Skip(5).Take(onlyHeartbeats).ToList(), Voting.Stopped, 61, before);
+            await Run(1_790);
+            if (!speaks)
+            {
+                Assert.Null(SaysAt(1_790));
+                return;
+            }
+            Assert.Equal(silentOnes.Select(s => s.Address).ToHashSet(), Said(SaysAt(1_790)));
+            await Run(2_990);                                                                      // the next change point could suspend them
+            Assert.All(silentOnes, s => Assert.True(ValidatorSeats.QuietAt(ValidatorSeats.Row(s.Address)!, 3_000)));
+            Assert.Null(SaysAt(2_990));
+            await Run(3_002);
+            Assert.Equal(10, Seated(_seats));
+            Assert.Equal(silentOnes.Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal), SilentAt(3_000));
+        });
+
+        /// <summary>
+        /// Three seats that are away were found silent at 1,800. Then blocks leave every heartbeat, and with them the roll calls, out of the
+        /// window before the next change point, while the votes go on: nobody names the three there, and they still do not
+        /// count, for a term and the ones after it. The key stays due, and the coins under a replaced key that cannot move
+        /// stay marked. A sign of life brings one back at once.
+        /// </summary>
+        [Fact]
+        public Task ASeatFoundSilent_StaysOffItsKeys_WhenBlocksLeaveTheNextRollCallOut() => WithKeys(10, Start, async () =>
+        {
+            var (here, away) = (_seats.Take(7).ToList(), _seats.Skip(7).ToList());
+            var silent = away.Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal).ToList();
+            Key("aa", _seats, FrostDkgAttestation.PairThreshold(10));
+            Key("bb", _seats.Skip(5), FrostDkgAttestation.PairThreshold(5), retiredAt: 1);
+            await RunTerm(here, new List<Seat>(), Voting.Regular, 61, 2_100);
+            Assert.Equal(silent, SilentAt(1_800));
+            await RunTerm(new List<Seat>(), here, Voting.Regular, 61, 2_901, carryOthersHeartbeats: false);
+            Assert.All(here, s => Assert.NotEqual(2_400, ValidatorSeats.Row(s.Address)!.RollCallFor));
+            Assert.Equal(silent, SilentAt(2_400));
+            Assert.Equal((7, 1_900L), (KeyRow("aa").HealthyHolders, KeyRow("aa").RekeyDueSinceVfxHeight));
+            Assert.Equal((2, 1_900L), (KeyRow("bb").HealthyHolders, KeyRow("bb").StrandedSinceVfxHeight));
+            await RunTerm(new List<Seat>(), here, Voting.Regular, 61, 2_950, carryOthersHeartbeats: false);
+            await Apply(2_950, Life(away[0]));
+            await RunTerm(new List<Seat>(), here, Voting.Regular, 61, 3_101, carryOthersHeartbeats: false);
+            Assert.Equal(silent.Where(a => a != away[0].Address), SilentAt(3_000));
+            Assert.Equal((8, 3), (KeyRow("aa").HealthyHolders, KeyRow("bb").HealthyHolders));
+            Assert.Equal(0, KeyRow("bb").StrandedSinceVfxHeight);
         });
 
         /// <summary>

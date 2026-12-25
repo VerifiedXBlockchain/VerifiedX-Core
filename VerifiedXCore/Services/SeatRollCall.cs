@@ -24,7 +24,8 @@ namespace VerifiedXCore.Services
     /// <item>Leaving roll calls out of blocks can only keep a seat in P, or keep it named by those that did not hear from it
     /// earlier in the same window: nobody is named whom more than half of the reference did not miss.</item>
     /// <item><b>For the keys it holds</b> (from <see cref="Globals.KeyHoldersBySeatHeight"/>) a seat named as not heard from at all is gone
-    /// long before it could be suspended, and back at its next sign of life (<see cref="ValidatorSeats.HeardFrom"/>).</item>
+    /// long before it could be suspended, and back at its next sign of life, not when a later roll call no longer names it
+    /// (<see cref="ValidatorSeats.HeardFrom"/>).</item>
     /// </list>
     /// </summary>
     public static class SeatRollCall
@@ -43,8 +44,8 @@ namespace VerifiedXCore.Services
         /// <summary>What one seat says of the others: bitmaps in hex over the order of the set in force at the change point; null for nobody.</summary>
         public sealed record Statement(long ChangePoint, string? Silent, string? NotVoting);
 
-        /// <summary>The addresses named by more than half of the reference.</summary>
-        public sealed record Named(HashSet<string> Silent, HashSet<string> NotVoting);
+        /// <summary>The addresses named by more than half of the reference, and those named silent by more than a third of it (ValidatorSeats.SilentForTheirKeys).</summary>
+        public sealed record Named(HashSet<string> Silent, HashSet<string> NotVoting, HashSet<string> SilentToMoreThanAThird);
 
         /// <summary>The change point a heartbeat mined at <paramref name="height"/> speaks for, or null outside every window.</summary>
         public static long? ChangePointJudged(long height)
@@ -113,11 +114,11 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// Whom the seats' roll calls for <paramref name="changePoint"/> name: the members of the set in force there named by so
         /// many of <paramref name="seats"/> (the rows of the seats that still hold theirs) that they are more than half of its
-        /// reference.
+        /// reference, or more than a third.
         /// </summary>
         public static Named NamedAt(long changePoint, IEnumerable<ValidatorSeatRow> seats, LiteDatabase? db = null)
         {
-            var named = new Named(new HashSet<string>(StringComparer.Ordinal), new HashSet<string>(StringComparer.Ordinal));
+            var named = new Named(new HashSet<string>(StringComparer.Ordinal), new HashSet<string>(StringComparer.Ordinal), new HashSet<string>(StringComparer.Ordinal));
             var set = ValidatorSeats.SetInForceAt(changePoint, db);
             if (set == null) return named;
             var silent = new int[set.Members.Count];
@@ -130,6 +131,7 @@ namespace VerifiedXCore.Services
             for (var i = 0; i < set.Members.Count; i++)
             {
                 if (silent[i] * 2 > set.Reference) named.Silent.Add(set.Members[i]);
+                if (silent[i] * 3 > set.Reference) named.SilentToMoreThanAThird.Add(set.Members[i]);
                 if (notVoting[i] * 2 > set.Reference) named.NotVoting.Add(set.Members[i]);
             }
             return named;

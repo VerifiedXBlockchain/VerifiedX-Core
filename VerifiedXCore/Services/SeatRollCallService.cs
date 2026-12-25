@@ -132,6 +132,9 @@ namespace VerifiedXCore.Services
         /// False when it cannot say: outside a window, not a seat, not there to hear the votes for at least
         /// <see cref="Finality.RegularVotesNeeded"/> of the checkpoints judged, or not hearing from more than half of the
         /// reference, as then it is the one that is cut off. A checkpoint whose votes it missed counts for everyone.
+        /// From Globals.KeyHoldersBySeatHeight, when blocks show no more than half of the reference alive either
+        /// (ValidatorSeats.FewShowLife), it need not be cut off: it names those it did not hear from that the change point could
+        /// take off their keys' count but not suspend. Whom it could suspend is still named only by a node that hears more than half.
         /// </summary>
         private static bool TryJudge(long height, out SeatRollCall.Statement? statement)
         {
@@ -147,10 +150,12 @@ namespace VerifiedXCore.Services
             if (listened.Count < Finality.RegularVotesNeeded) return false;
 
             var heard = set.Members.Where(m => m == self || targets.Any(t => Votes.ContainsKey((m, t)))).ToHashSet(StringComparer.Ordinal);
-            if (heard.Count * 2 <= set.Reference) return false;
+            var hearsMost = heard.Count * 2 > set.Reference;
+            if (!hearsMost && (changePoint < Globals.KeyHoldersBySeatHeight
+                || !ValidatorSeats.FewShowLife(set, set.Members.Select(m => ValidatorSeats.Row(m)).OfType<ValidatorSeatRow>().Where(r => r.State == SeatState.Seat), height))) return false;
             var silent = set.Members.Where(m => !heard.Contains(m) && !LifeSeen.ContainsKey(m)
                 && ValidatorSeats.Row(m) is { State: SeatState.Seat } row
-                && (ValidatorSeats.QuietAt(row, changePoint) || ValidatorSeats.QuietForItsKeysAt(row, changePoint))).ToHashSet(StringComparer.Ordinal);
+                && (ValidatorSeats.QuietAt(row, changePoint) ? hearsMost : ValidatorSeats.QuietForItsKeysAt(row, changePoint))).ToHashSet(StringComparer.Ordinal);
 
             string? notVoting = null;
             var final = Finality.LastFinal();
