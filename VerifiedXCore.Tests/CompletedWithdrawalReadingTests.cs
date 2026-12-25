@@ -316,11 +316,35 @@ namespace VerifiedXCore.Tests
 
             DepositBalanceLookup.ClearCache();
             _server.Settings.CooldownUntilUtc = DateTime.MinValue;
-            (_server.Silent, _server.HistoryDelayMs) = (true, 0);
-            Assert.Null(await DepositBalanceLookup.GetHistoryAsync(Vault.ToString()));
-            _server.Settings.CooldownUntilUtc = DateTime.MinValue;
-            (_server.Silent, _server.NoHistory) = (false, false);
+            _server.NoHistory = false;                             // a while later it is asked again
             Assert.NotEmpty((await DepositBalanceLookup.GetHistoryAsync(Vault.ToString()))!.Heights);
+        }
+
+        /// <summary>
+        /// Servers that hang up when they are asked for a vault's history, which some do when it is very long. A look-up ends after three, and the
+        /// next goes on with the others. None is asked again for a while: the vault is verified without its history, and no other vault waits.
+        /// </summary>
+        [Fact]
+        public async Task ServersThatHangUpOnAHistory_AreLeftAloneWithIt()
+        {
+            Completed(Withdrawal(3, 100));
+            _server.Balance = 100_000_000;
+            var servers = Enumerable.Range(0, 4).Select(_ => new BitcoinServer(_server) { HangsUpOnHistory = true }).ToList();
+            try
+            {
+                Globals.ClientSettings = servers.Select(s => s.Settings).ToList();
+                Assert.Equal(OwnerDepositStatus.Unverifiable, (await OwnerNeeds(1M, _vault)).Status);
+                Assert.Equal(3, servers.Sum(s => s.Histories));
+                foreach (var server in servers) server.Settings.CooldownUntilUtc = DateTime.MinValue;
+                Assert.Null(await DepositBalanceLookup.GetHistoryAsync(Vault.ToString()));
+                Assert.All(servers, s => Assert.Equal(1, s.Histories));
+
+                foreach (var server in servers) (server.Settings.CooldownUntilUtc, server.Settings.FailCount) = (DateTime.MinValue, 0);
+                Assert.Equal(new OwnerDepositCheck(OwnerDepositStatus.Checked, 1M), await OwnerNeeds(1M, _vault));
+                Assert.All(servers, s => Assert.Equal(1, s.Histories));
+                Assert.Equal(4, ElectrumServerPool.GetCandidates().Count); // none is put aside for it any more
+            }
+            finally { servers.ForEach(s => s.Dispose()); }
         }
 
         /// <summary>
@@ -458,7 +482,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The histories count too. A pass that has used up its allowance asks for none, however many vaults are left; these have no answer in
-        /// it, and are the first the next pass has an allowance for.
+        /// it, and the next pass gets on to them for as long as it remembers the histories asked for before.
         /// </summary>
         [Fact]
         public async Task APassAsksForNoMoreHistories_ThanItsAllowanceIsFor()
@@ -609,16 +633,109 @@ namespace VerifiedXCore.Tests
             Assert.Equal(left, await OwnerNeeds(0.5M, _vault));
             Assert.Equal(1, behind.Histories);
 
-            // Without a history from the one that is behind, or from both.
+            // Without a history from the one that is behind: whether its balance is without the withdrawal is not known, so the 0.1 is
+            // not given on it, and nothing is refused on it either.
             (_server.NoBalance, behind.NoHistory) = (false, true);
-            foreach (var none in new[] { false, true })
+            DepositBalanceLookup.ClearCache();
+            Assert.Equal(left, await OwnerNeeds(0.9M, _vault));
+            Assert.Equal(NotVerified, await OwnerNeeds(0.95M, _vault));
+            (_server.NoHistory, behind.Balance) = (true, 90_000_000);  // from neither
+            DepositBalanceLookup.ClearCache();
+            Assert.Equal(new OwnerDepositCheck(OwnerDepositStatus.Checked, 0.8M), await OwnerNeeds(0.8M, _vault));
+            Assert.Equal(NotVerified, await OwnerNeeds(0.85M, _vault));
+            Assert.Equal(new OwnerDepositCheck(OwnerDepositStatus.Checked, 0.8M), await OwnerNeeds(0.95M, _vault)); // more than there can be
+        }
+
+        private static readonly OwnerDepositCheck NotVerified = new(OwnerDepositStatus.Unverifiable, 0M);
+
+        /// <summary>
+        /// The owner sends all that is left after a withdrawal that has 3 confirmations, at a moment when no history goes with the balance: no
+        /// server gives one, the one that would is put aside or hangs up, or the only one fails once, at the history or after it. The
+        /// transaction is not in this block. It stays in the pool, and is in a later one.
+        /// </summary>
+        [Theory]
+        [InlineData("none gives it")]
+        [InlineData("put aside")]
+        [InlineData("hangs up")]
+        [InlineData("history fails once")]
+        [InlineData("balance fails once")]
+        public async Task WhatMayHaveLeftTheVault_DropsNoTransaction(string trouble)
+        {
+            await InAPool(async () =>
             {
-                _server.NoHistory = none;
-                DepositBalanceLookup.ClearCache();
-                var most = none ? 0.8M : 0.9M;                     // neither says the withdrawal is deep: 0.1 is held back from both balances
-                if (none) behind.Balance = 90_000_000;
-                Assert.Equal(new OwnerDepositCheck(OwnerDepositStatus.Checked, most), await OwnerNeeds(0.95M, _vault));
-            }
+                _server.Balance = 90_000_000;
+                var (_, tx) = Pending(1, 0.9M, address: Vault, withdrawn: Withdrawal(10, 3));
+                using var first = new BitcoinServer(_server) { NoHistory = true };
+                using var second = new BitcoinServer(_server) { NoHistory = true };
+                if (!trouble.EndsWith("once")) Globals.ClientSettings = new List<ClientSettings> { first.Settings, second.Settings, _server.Settings };
+                if (trouble == "none gives it") _server.NoHistory = true;
+                if (trouble == "put aside") _server.Settings.CooldownUntilUtc = DateTime.UtcNow.AddMinutes(1);
+                if (trouble == "hangs up") _server.HangsUpOnHistory = true;
+                if (trouble == "history fails once") _server.FailsOnce = "blockchain.scripthash.get_history";
+                if (trouble == "balance fails once") _server.FailsOnce = "blockchain.scripthash.get_balance";
+
+                Assert.Empty(await TransactionData.ProcessTxPool());
+                Assert.NotNull(TransactionData.GetPool().FindOne(t => t.Hash == tx.Hash));
+
+                (_server.NoHistory, _server.HangsUpOnHistory, _server.Settings.CooldownUntilUtc) = (false, false, DateTime.MinValue);
+                DepositBalanceLookup.ClearCache();                 // a while later
+                Assert.Equal(tx.Hash, Assert.Single(await TransactionData.ProcessTxPool()).Hash);
+            });
+        }
+
+        /// <summary>One server, and a withdrawal is mined after its history was given and before its balance is: that is no shortfall.</summary>
+        [Fact]
+        public async Task AWithdrawalMinedAfterTheHistory_IsNoShortfall()
+        {
+            var withdrawal = Withdrawal(10, 0);
+            Completed(withdrawal);
+            Assert.NotNull(await DepositBalanceLookup.GetHistoryAsync(Vault.ToString()));
+            _server.Confirm(withdrawal.Txid, 1);
+            _server.Balance = 90_000_000;
+            Assert.Equal(NotVerified, await OwnerNeeds(0.9M, _vault));
+            DepositBalanceLookup.ClearCache();
+            Assert.Equal(new OwnerDepositCheck(OwnerDepositStatus.Checked, 0.9M), await OwnerNeeds(0.9M, _vault));
+
+            // Without a history: what was known of it minutes ago is no more than that either. Asked now, it is.
+            var next = Withdrawal(10, 0);
+            Completed(next);
+            _server.NoHistory = true;
+            DepositBalanceLookup.ClearCache();
+            var there = new OwnerDepositCheck(OwnerDepositStatus.Checked, 0.7M);  // 0.1 has 1 confirmation, 0.1 has none
+            Assert.Equal(there, await OwnerNeeds(0.85M, _vault));
+            _server.Confirm(next.Txid, 1);
+            _server.Balance = 80_000_000;
+            DepositBalanceLookup.ClearCache();
+            Assert.Equal(NotVerified, await OwnerNeeds(0.8M, _vault));
+        }
+
+        /// <summary>
+        /// What an owner can spend is then so much in any case, and it is said that there may be more: a plan that does not reach for that says so, and
+        /// a peer's second transaction is not refused for it. A block takes only what there is in any case.
+        /// </summary>
+        [Fact]
+        public async Task WhatMayHaveLeftTheVault_IsSaidWithTheBalance()
+        {
+            await InAPool(async () =>
+            {
+                (_server.Balance, _server.NoHistory) = (90_000_000, true);
+                var withdrawn = Withdrawal(10, 3);
+                var (uid, tx) = Pending(1, 0.5M, address: Vault, withdrawn: withdrawn);
+                var balance = await VBTCService.TryGetAvailableTransparentVbtcBalance(uid, tx.FromAddress);
+                Assert.Equal((true, 0.8M, VbtcOwnerDeposit.UnverifiableReason), balance);
+                Assert.Contains("could not be verified yet", (await VBTCService.BuildTransferAllocationPlan(tx.FromAddress, 0.35M)).Error);
+                Assert.True((await VBTCService.BuildTransferAllocationPlan(tx.FromAddress, 0.3M)).Ok);
+
+                var second = Send(uid, tx.FromAddress, 0.35M, nonce: 1);
+                using (ElectrumCheckScope.Enter(ElectrumCheckMode.PeerAdmission))
+                    Assert.False(await TransactionData.DoubleSpendReplayCheck(second));
+                TransactionData.GetPool().InsertSafe(second);
+                Assert.Equal(tx.Hash, Assert.Single(await TransactionData.ProcessTxPool()).Hash);
+                Assert.NotNull(TransactionData.GetPool().FindOne(t => t.Hash == second.Hash));
+                _server.Confirm(withdrawn.Txid, CacheAfterConfirmations);
+                ResetForTests();                                   // a while later
+                Assert.Equal(2, (await TransactionData.ProcessTxPool()).Count);
+            });
         }
 
         /// <summary>
@@ -714,48 +831,71 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task WhatOthersWithdrawalsName_KeepsNoOwnerOutOfABlock()
         {
+            await InAPool(async () =>
+            {
+                _server.Balance = 500_000_000;
+                for (var i = 0; i < 4; i++) Pending(i, 0.5M, secondsAgo: 60, withdrawn: new[] { Foreign(1, signature: 1_000_000), Foreign(1, signature: 1_000_000) });
+                var fifth = new NBitcoin.Key().PubKey.GetAddress(ScriptPubKeyType.TaprootBIP86, Net);
+                Pending(4, 0.5M, address: fifth, withdrawn: Withdrawal(1, 3, from: fifth));
+                Assert.Equal(5, (await TransactionData.ProcessTxPool()).Count);
+                Assert.Equal(2, _server.Asked.Count);              // the fifth owner's withdrawal and the deposit it spends
+            });
+        }
+
+        /// <summary>On a validator, at a height at which the rules for blocks apply.</summary>
+        private static async Task InAPool(Func<Task> test)
+        {
             var (priorBlock, priorValidator) = (Globals.LastBlock, Globals.ValidatorAddress);
             try
             {
                 Globals.LastBlock = new VerifiedXCore.Models.Block { Height = Height + 200_000, Timestamp = TimeUtil.GetTime() };
                 Globals.ValidatorAddress = "xValidator";
-                _server.Balance = 500_000_000;
-                static (VerifiedXCore.EllipticCurve.PrivateKey Key, string Pub, string Address) Account()
-                {
-                    var key = new VerifiedXCore.EllipticCurve.PrivateKey("secp256k1");
-                    var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
-                    return (key, pub, AccountData.GetHumanAddress(pub));
-                }
-                var to = Account().Address;
-                for (var i = 0; i < 5; i++)
-                {
-                    var (key, pub, owner) = Account();
-                    StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = owner, Balance = 100M, Nonce = 0 });
-                    var (uid, address) = ($"1092{i:x28}:1786715889", new NBitcoin.Key().PubKey.GetAddress(ScriptPubKeyType.TaprootBIP86, Net));
-                    SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
-                    {
-                        SmartContractUID = uid, ContractData = VbtcTestContracts.VaultContractData(uid, owner, address.ToString()), MinterAddress = owner, OwnerAddress = owner,
-                        SCStateTreiTokenizationTXes = new List<SmartContractStateTreiTokenizationTX>(),
-                    });
-                    if (i < 4) for (var n = 0; n < 2; n++) Completed(Foreign(1, signature: 1_000_000), uid);
-                    else Completed(Withdrawal(1, 3, from: address), uid);
-
-                    var tx = new VerifiedXCore.Models.Transaction
-                    {
-                        Timestamp = TimeUtil.GetTime() - (i < 4 ? 60 : 0), FromAddress = owner, ToAddress = to, Amount = 0M, Nonce = 0, TransactionType = TransactionType.VBTC_V2_TRANSFER,
-                        Data = JsonConvert.SerializeObject(new { Function = "TransferVBTCV2()", ContractUID = uid, FromAddress = owner, ToAddress = to, Amount = 0.5M }),
-                    };
-                    tx.Fee = VerifiedXCore.Services.FeeCalcService.CalculateTXFee(tx);
-                    tx.Build();
-                    tx.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, key, pub);
-                    tx.TransactionRating = TransactionRating.A;
-                    TransactionData.GetPool().InsertSafe(tx);
-                }
-
-                Assert.Equal(5, (await TransactionData.ProcessTxPool()).Count);
-                Assert.Equal(2, _server.Asked.Count);              // the fifth owner's withdrawal and the deposit it spends
+                await test();
             }
             finally { (Globals.LastBlock, Globals.ValidatorAddress) = (priorBlock, priorValidator); }
+        }
+
+        private readonly Dictionary<string, (VerifiedXCore.EllipticCurve.PrivateKey Key, string Pub)> _keys = new();
+
+        private string Account()
+        {
+            var key = new VerifiedXCore.EllipticCurve.PrivateKey("secp256k1");
+            var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
+            var address = AccountData.GetHumanAddress(pub);
+            _keys[address] = (key, pub);
+            return address;
+        }
+
+        /// <summary>A vault of a new owner's, who has made these withdrawals of it, and a waiting transaction in which they send <paramref name="amount"/> of it.</summary>
+        private (string Uid, VerifiedXCore.Models.Transaction Tx) Pending(int number, decimal amount, int secondsAgo = 0, BitcoinAddress? address = null, params (string Txid, decimal Amount)[] withdrawn)
+        {
+            var (uid, owner) = ($"1092{number:x28}:1786715889", Account());
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = owner, Balance = 100M, Nonce = 0 });
+            address ??= new NBitcoin.Key().PubKey.GetAddress(ScriptPubKeyType.TaprootBIP86, Net);
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+            {
+                SmartContractUID = uid, ContractData = VbtcTestContracts.VaultContractData(uid, owner, address.ToString()), MinterAddress = owner, OwnerAddress = owner,
+                SCStateTreiTokenizationTXes = withdrawn.Select(w => new SmartContractStateTreiTokenizationTX { FromAddress = owner, ToAddress = "-", Amount = -w.Amount }).ToList(),
+            });
+            foreach (var withdrawal in withdrawn) Completed(withdrawal, uid);
+            var tx = Send(uid, owner, amount, secondsAgo: secondsAgo);
+            TransactionData.GetPool().InsertSafe(tx);
+            return (uid, tx);
+        }
+
+        private VerifiedXCore.Models.Transaction Send(string uid, string owner, decimal amount, long nonce = 0, int secondsAgo = 0)
+        {
+            var to = Account();
+            var tx = new VerifiedXCore.Models.Transaction
+            {
+                Timestamp = TimeUtil.GetTime() - secondsAgo, FromAddress = owner, ToAddress = to, Amount = 0M, Nonce = nonce, TransactionType = TransactionType.VBTC_V2_TRANSFER,
+                Data = JsonConvert.SerializeObject(new { Function = "TransferVBTCV2()", ContractUID = uid, FromAddress = owner, ToAddress = to, Amount = amount }),
+            };
+            tx.Fee = VerifiedXCore.Services.FeeCalcService.CalculateTXFee(tx);
+            tx.Build();
+            tx.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, _keys[owner].Key, _keys[owner].Pub);
+            tx.TransactionRating = TransactionRating.A;
+            return tx;
         }
 
         /// <summary>A Bitcoin server over TLS on loopback, one request a connection.</summary>
@@ -804,8 +944,10 @@ namespace VerifiedXCore.Tests
             public string? LongHistory { get; set; }
             public int DelayMs { get; set; }
             public int HistoryDelayMs { get; set; }
-            /// <summary>Hangs up in place of any answer.</summary>
-            public bool Silent { get; set; }
+            /// <summary>Hangs up when it is asked for a history.</summary>
+            public bool HangsUpOnHistory { get; set; }
+            /// <summary>The next question of this kind is answered with an error.</summary>
+            public string? FailsOnce { get; set; }
             /// <summary>Left out of the histories.</summary>
             public string? Hidden { get; set; }
             /// <summary>What was just mined is listed as waiting too, before its block (true) or after it.</summary>
@@ -819,6 +961,11 @@ namespace VerifiedXCore.Tests
 
             private JToken? Answer(string? method, JArray p)
             {
+                if (method == FailsOnce)
+                {
+                    FailsOnce = null;
+                    return null;
+                }
                 switch (method)
                 {
                     case "blockchain.scripthash.get_balance":
@@ -855,7 +1002,7 @@ namespace VerifiedXCore.Tests
                         var reply = new JObject { ["jsonrpc"] = "2.0", ["id"] = request["id"] };
                         if (Answer((string?)request["method"], (JArray)request["params"]!) is { } result) reply["result"] = result;
                         else reply["error"] = new JObject { ["code"] = 2, ["message"] = "not found" };
-                        if (Silent) return;
+                        if (HangsUpOnHistory && (string?)request["method"] == "blockchain.scripthash.get_history") return;
                         if (DelayMs > 0) await Task.Delay(DelayMs);
                         if (HistoryDelayMs > 0 && (string?)request["method"] == "blockchain.scripthash.get_history") await Task.Delay(HistoryDelayMs);
                         var bytes = Encoding.UTF8.GetBytes(reply.ToString(Newtonsoft.Json.Formatting.None) + "\n");

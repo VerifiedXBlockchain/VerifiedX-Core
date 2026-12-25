@@ -87,6 +87,7 @@ namespace VerifiedXCore.Bitcoin.Services
         private readonly string? _address;
         private readonly bool _bypassCache;
         private readonly string[] _exclude;
+        private readonly DateTime _from = DateTime.UtcNow;
         private Task<DepositHistory?>? _asked;
 
         /// <param name="exclude">Labels of servers not to ask.</param>
@@ -96,12 +97,24 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>The history a server gave for this look. Null when none was needed, or none was given.</summary>
         public DepositHistory? Used => _asked is { IsCompletedSuccessfully: true } asked && asked.Result is { Server.Length: > 0 } given ? given : null;
+
+        /// <summary>It was given for an earlier look: the balance can be from after a block that is not in it.</summary>
+        public bool Remembered => Used?.AtUtc < _from;
+
+        /// <summary>The completed withdrawals counted as still in the vault that may have left it (<see cref="CompletedWithdrawalConfirmation.BtcTxFacts.MayHaveLeft"/>), in BTC.</summary>
+        public decimal MayHaveLeft { get; set; }
     }
 
-    /// <summary>A vault's Bitcoin (<paramref name="Balance"/>) and the completed withdrawals that are still in it (<paramref name="NotCounted"/>).</summary>
-    public readonly record struct DepositReading(DepositBalanceAnswer Balance, decimal NotCounted, bool ByHistory)
+    /// <summary>
+    /// A vault's Bitcoin (<paramref name="Balance"/>), the completed withdrawals that count as still in it (<paramref name="NotCounted"/>), and
+    /// what of those may have left it.
+    /// </summary>
+    public readonly record struct DepositReading(DepositBalanceAnswer Balance, decimal NotCounted, bool ByHistory, decimal MayHaveLeft = 0M)
     {
+        /// <summary>What there is in any case.</summary>
         public decimal Btc => Balance.ConfirmedBtc - NotCounted;
+        /// <summary>What there is if all that may have left the vault has.</summary>
+        public decimal MostBtc => Btc + MayHaveLeft;
     }
 
     /// <summary>
@@ -114,7 +127,8 @@ namespace VerifiedXCore.Bitcoin.Services
     ///   plain node relaying           -> Trusted, no query
     ///   validator admitting, no answer -> Trusted (block proposal checks again)
     ///   local submit / proposal, no answer -> Unverifiable ("could not verify, please retry"; proposal keeps it in the mempool)
-    ///   a shortfall                   -> double-checked on a second server before it counts
+    ///   a shortfall                   -> double-checked on a second server before it counts, and no answer when it
+    ///                                    is one only without a withdrawal that may have left the vault
     /// </summary>
     public static class VbtcOwnerDeposit
     {
@@ -171,11 +185,12 @@ namespace VerifiedXCore.Bitcoin.Services
             // A shortfall counts only once a second server agrees: a lagging server under-reports. The higher answer
             // wins. With no other server configured, the one answer stands.
             var second = await ReadAsync(scUID, currentHeight, depositAddress, secondTo: first);
-            if (second.Balance.Answered)
-                return new OwnerDepositCheck(OwnerDepositStatus.Checked, Math.Max(first.Btc, second.Btc));
-            if (second.Balance.NoOtherServer)
-                return new OwnerDepositCheck(OwnerDepositStatus.Checked, first.Btc);
-            return NoAnswer(mode);
+            if (!second.Balance.Answered && !second.Balance.NoOtherServer)
+                return NoAnswer(mode);
+            var (there, most) = second.Balance.Answered ? (Math.Max(first.Btc, second.Btc), Math.Max(first.MostBtc, second.MostBtc)) : (first.Btc, first.MostBtc);
+            return there < neededFromDeposit && most >= neededFromDeposit
+                ? NoAnswer(mode)
+                : new OwnerDepositCheck(OwnerDepositStatus.Checked, there);
         }
 
         private const int MostTries = 3;
@@ -198,8 +213,9 @@ namespace VerifiedXCore.Bitcoin.Services
             for (var tries = 1; ; tries++)
             {
                 var history = new VaultHistory(depositAddress, bypassCache: first != null, not.ToArray());
+                var same = secondTo is { ByHistory: false } ? secondTo : null; // nothing that server said of the vault is in it
                 var notCounted = string.IsNullOrEmpty(scUID) ? 0M
-                    : secondTo is { ByHistory: false } same ? same.NotCounted // nothing that server said of the vault is in it
+                    : same != null ? same.Value.NotCounted
                     : await CompletedWithdrawalConfirmation.NotYetCountedAmountAsync(scUID, currentHeight, depositAddress, share, history);
                 if (notCounted == null)
                     return new DepositReading(DepositBalanceAnswer.NoAnswer(), 0M, false);
@@ -207,7 +223,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 var asked = DepositBalanceLookup.GetConfirmedBalanceAsync(depositAddress, bypassCache: first != null, first, after: history.Used);
                 var balance = await (share?.NotCounting(asked) ?? asked);
                 if (balance.Answered || history.Used == null || tries == MostTries)
-                    return new DepositReading(balance, notCounted.Value, history.Used != null);
+                    return new DepositReading(balance, notCounted.Value, history.Used != null, same?.MayHaveLeft ?? history.MayHaveLeft);
                 not.Add(history.Used.Server); // it gives a history and no balance: another is asked for both
             }
         }

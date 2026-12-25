@@ -93,12 +93,13 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         internal static int HistoriesForTests { get { lock (_histories) return _histories.Count; } }
 
         /// <summary>
-        /// How long a server that refused an address's history is not asked for it again. A refusal can take as long as a pass may wait, and a
-        /// pass that begins with one each time would never get to what is asked without a history.
+        /// How long a server that refused an address's history, or did not answer, is not asked for it again. Either can take as long as a pass
+        /// may wait, and a pass that begins with one each time would never get to what is asked without a history. And some servers hang on
+        /// a very long one: asked each time, they would be put aside for all vaults because of one.
         /// </summary>
         private static readonly TimeSpan RefusedTtl = TimeSpan.FromMinutes(10);
         private const int MostRefusals = 1_000;
-        /// <summary>So many servers that do not answer make a look-up end. They are put aside, so the next begins with others.</summary>
+        /// <summary>So many servers that do not answer make a look-up end. The next begins with others.</summary>
         private const int MostSilent = 3;
         private static readonly Dictionary<(string Address, string Server), DateTime> _refused = new();
 
@@ -137,9 +138,8 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                 allowance?.TookAHistory(bytes, Environment.TickCount64 - from);
                 if (ok)
                     return Keep(address, server, rows);
-                // It said no, or began one that is longer than is read here. One that did not answer may the next time.
-                if (heard) Refused(address, server.Label);
-                else silent++;
+                Refused(address, server.Label);
+                if (!heard) silent++; // it did not say no, nor begin one that is longer than is read here
             }
             return null;
         }

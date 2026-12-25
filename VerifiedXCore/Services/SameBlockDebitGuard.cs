@@ -310,13 +310,12 @@ namespace VerifiedXCore.Services
             try
             {
                 var (ok, available, error) = Bitcoin.Services.VBTCService.TryGetAvailableTransparentVbtcBalance(key.ContractUid, key.Holder).GetAwaiter().GetResult();
-                if (ok)
-                    return available;
-                // No Electrum answer: a validator admitting a peer's transaction does not judge it (block proposal
-                // will); otherwise use the ledger-only lower bound, so a debit the ledger covers is not dropped.
+                // No Electrum answer, or one that leaves open whether there is more: a validator admitting a peer's
+                // transaction does not judge it (block proposal will); otherwise use the lower bound (without an
+                // answer the ledger alone), so a debit that it covers is not dropped.
                 if (Bitcoin.Services.VbtcOwnerDeposit.IsUnverifiable(error))
                     return Bitcoin.Services.ElectrumCheckScope.Current == Bitcoin.Services.ElectrumCheckMode.PeerAdmission ? null : available;
-                return 0M;
+                return ok ? available : 0M;
             }
             catch { return 0M; }
         }

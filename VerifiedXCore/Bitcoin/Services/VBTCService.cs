@@ -901,7 +901,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// Spendable transparent vBTC. For a vault owner that includes the deposit address's confirmed BTC; when no
         /// Electrum server answers, success is false with <see cref="VbtcOwnerDeposit.UnverifiableReason"/> and the
-        /// balance is the ledger alone (a lower bound).
+        /// balance is the ledger alone (a lower bound). With success and that reason, there is so much in any case, and
+        /// there may be more: a withdrawal may have left the vault already.
         /// </summary>
         /// <param name="share">For a pass over vaults: its share, in which the waits for a Bitcoin server do not count.</param>
         public static async Task<(bool success, decimal availableBalance, string? error)> TryGetAvailableTransparentVbtcBalance(string scUid, string fromAddress, long? blockHeight = null,
@@ -964,6 +965,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 // The balance returned with that error is the ledger alone, a lower bound (a deposit is never
                 // negative), which the same-block debit guard uses at block proposal.
                 decimal btcDepositBalance = 0M;
+                string? mayBeMore = null;
                 if (!string.IsNullOrEmpty(depositAddress))
                 {
                     // Fund-loss audit item 8: a Completed withdrawal whose Bitcoin transaction has not confirmed is
@@ -972,9 +974,10 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (!deposit.Balance.Answered)
                         return (false, ledgerBalance, VbtcOwnerDeposit.UnverifiableReason);
                     btcDepositBalance = deposit.Btc;
+                    if (deposit.MayHaveLeft > 0M) mayBeMore = VbtcOwnerDeposit.UnverifiableReason;
                 }
 
-                return (true, btcDepositBalance + ledgerBalance, null);
+                return (true, btcDepositBalance + ledgerBalance, mayBeMore);
             }
             catch (Exception ex)
             {

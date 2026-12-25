@@ -66,6 +66,11 @@ namespace VerifiedXCore.Bitcoin.Services
             /// of their coins is the vault's. With any, the facts hold for that history.
             /// </summary>
             public ulong[] NotRead { get; set; } = Array.Empty<ulong>();
+            /// <summary>
+            /// It counts as unconfirmed, but may be in a block, and its coin gone from the vault: no history says whether the balance is
+            /// without the coin, or what is known of it is from before this check.
+            /// </summary>
+            public bool MayHaveLeft { get; set; }
 
             public long SpentFrom(string? address) => Inputs.Where(i => SameAddress(i.Address, address)).Sum(i => i.Sats);
             public long PaidTo(string? address) => Outputs.Where(o => SameAddress(o.Address, address)).Sum(o => o.Sats);
@@ -256,6 +261,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (facts.Confirmations < 1 && facts.NotExamined == null)
                     {
                         notCounted += c.Amount; // in the mempool, or withheld: the vault still holds the coin
+                        if (facts.MayHaveLeft) check.History.MayHaveLeft += c.Amount;
                         continue;
                     }
                     if (IsTheWithdrawalsTransaction(facts, c.Destination, depositAddress, c.Amount, out why))
@@ -559,15 +565,17 @@ namespace VerifiedXCore.Bitcoin.Services
             if (history != null)
             {
                 if (!history.Heights.TryGetValue(txid, out var height) || height < 1)
-                    return new BtcTxFacts();
+                    return new BtcTxFacts { MayHaveLeft = check.History.Remembered };
                 confirmations = Math.Max(1, (history.TipHeight ?? 0) - height + 1);
                 if (_onlyPay.TryGetValue(onlyPays, out var spent) && !spent.Any(history.Lists))
                     return new BtcTxFacts { Confirmations = confirmations, NotRead = spent };
             }
             else
             {
+                var remembered = true;
                 if (_seen.Find(txid) is not { } seen || (seen.Item1 < CacheAfterConfirmations && DateTime.UtcNow - seen.Item2 >= SeenTtl))
                 {
+                    remembered = false;
                     var lookup = await BitcoinTransactionService.GetTransactionConfirmationsResilient(txid, check.Allowance, CacheAfterConfirmations).ConfigureAwait(false);
                     if (lookup.Confirmations == null)
                         return null;
@@ -576,7 +584,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
                 confirmations = seen.Item1;
                 if (confirmations < CacheAfterConfirmations)
-                    return new BtcTxFacts();
+                    return new BtcTxFacts { MayHaveLeft = confirmations > 0 || remembered };
             }
 
             var network = Globals.BTCNetwork ?? FrostDkgAttestation.ConsensusNetwork;
