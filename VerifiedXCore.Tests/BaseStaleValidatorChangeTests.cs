@@ -90,6 +90,8 @@ namespace VerifiedXCore.Tests
             foreach (var (f, v) in _saved) f.SetValue(null, v);
             (Globals.ValidatorAddress, Globals.LastBlock, Globals.IsChainSynced, Globals.IsResyncing, Globals.StopAllTimers) = _priorNode;
             VBTCValidatorRegistry.InvalidateCache();
+            BaseSignerSetPolicy.ForgetEjections();
+            BaseSignerSetPolicy.ForgetContacts();
             try { DbContext.CloseDB(); } catch { }
             Globals.CustomPath = _priorPath;
             try { Directory.Delete(_root, recursive: true); } catch { }
@@ -1680,6 +1682,256 @@ namespace VerifiedXCore.Tests
             row.LeaveRequestedAtHeight = Tip;
             DbContext.DB_BtcAttest.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection).Upsert(row);
             Assert.DoesNotContain(seats[0].Base, BaseSignerSetPolicy.KeptForRemovalV6At(Tip));
+        }
+
+        // ── A seat with no registration or heartbeat in the window its key is read from ─────────────────────────────
+
+        /// <summary>A block's votes transaction with this seat's vote, as a caster gathers it, signed with the seat's own key.</summary>
+        private static Transaction VoteTx(V v, long height)
+        {
+            string Hash(string of) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(of))).ToLowerInvariant();
+            var target = FinalityVote.EpochOf(height) - 1;
+            var vote = new FinalityVote { ChainId = "test", SourceEpoch = target - 1, SourceHash = Hash("s" + target), TargetEpoch = target,
+                TargetHash = Hash("t" + target), TargetCommitment = Hash("c" + target), Voter = v.Vfx };
+            return VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.Create(TransactionType.FINALITY_VOTES,
+                Finality.ToData(new[] { new FinalityVotePool.Received(vote, VerifiedXCore.Services.SignatureService.CreateSignature(vote.Text, v.Key, v.Pub)) }));
+        }
+
+        /// <summary>One change point and the blocks that settle it: a heartbeat from <paramref name="live"/>, and what <paramref name="voter"/> does instead of one.</summary>
+        private async Task DayWithout(IEnumerable<V> live, Func<long, Task>? voter = null)
+        {
+            var next = ValidatorSeats.ChangePointAtOrBelow(Tip) + Day;
+            await Apply(next - 200, Life(live));
+            if (voter != null) await voter(next - 100);
+            await Apply(next);
+            await Apply(next + BaseSignerSetPolicy.SettleBlocks);
+        }
+
+        private static long Window => 33 * Day;                                                  // SeatContactsV6: the exit time, a sign of life and two change points
+
+        /// <summary>What the list, a change and a removal make of a seat that counts: it stays, by any of them.</summary>
+        private async Task StaysOnTheList(V seat, V signer)
+        {
+            Assert.Equal(SeatState.Seat, Row(seat).State);
+            Assert.Contains(seat.Vfx, P());
+            Assert.Equal(seat.Pub, BaseSignerSetPolicy.SeatContactsV6(Tip)[seat.Vfx].PublicKey);
+            Assert.True(Due().Empty, $"block {Tip}: the change due removes {Due().Remove.Count}");
+            Assert.Contains(seat.Base, BaseSignerSetPolicy.KeptForRemovalV6At(Tip));
+            Globals.ValidatorAddress = signer.Vfx;
+            var (signature, reason) = await BaseValidatorSyncService.SignValidatorUpdateAsync(BaseValidatorSyncService.SignedRequest(
+                "CHANGE", Array.Empty<string>(), new[] { seat.Base }, ValidatorSeats.ChangePointAtOrBelow(Tip), _contract.Nonce.ToString()));
+            Assert.True(signature == null, "an honest node signs its removal");
+            Assert.Contains("Not the change", reason);
+        }
+
+        /// <summary>
+        /// A seat whose signs of life are noted with nothing of it in their blocks: its key and address are those of its last
+        /// heartbeat, however far back, on a node that ran all along and on one just started, and looked for once.
+        /// </summary>
+        [Fact]
+        public async Task ASeatWhoseLastHeartbeatIsBelowTheWindow_StaysOnTheList()
+        {
+            var seats = New(10);
+            await Start(seats);
+            var voter = seats[0];
+            Task Noted(long _) { ValidatorSeats.NoteSignOfLife(voter.Vfx, Tip); return Task.CompletedTask; }
+            for (var day = 0; day < 40; day++)
+            {
+                await DayWithout(seats.Skip(1), Noted);
+                if (day % 5 != 4 && day < 31) continue;
+                await StaysOnTheList(voter, seats[1]);
+                Assert.Equal(voter.Ip, BaseSignerSetPolicy.SeatContactsV6(Tip)[voter.Vfx].IPAddress);
+            }
+            Assert.True(Tip - Window > Seats - 100);
+            BaseSignerSetPolicy.ForgetContacts();
+            await StaysOnTheList(voter, seats[1]);
+
+            // Found once: the blocks it came from are not read again.
+            var old = BlockchainData.GetBlocks().Query().Where(b => b.Height == Seats - 100).First();
+            BlockchainData.GetBlocks().DeleteMany(b => b.Height < Seats);
+            await StaysOnTheList(voter, seats[1]);
+            Assert.Equal(voter.Ip, BaseSignerSetPolicy.SeatContactsV6(Tip)[voter.Vfx].IPAddress);
+            BlockchainData.GetBlocks().InsertSafe(old);
+
+            // A heartbeat from another address, itself below the window later: that one is given, not the one found before.
+            var moved = voter with { Ip = "10.9.9.9" };
+            await Apply(Tip + 5, Life(new[] { moved }));
+            Assert.Equal(moved.Ip, BaseSignerSetPolicy.SeatContactsV6(Tip)[voter.Vfx].IPAddress);
+            for (var day = 0; day < 34; day++) await DayWithout(seats.Skip(1), Noted);
+            Assert.Equal(moved.Ip, BaseSignerSetPolicy.SeatContactsV6(Tip)[voter.Vfx].IPAddress);
+            await StaysOnTheList(voter, seats[1]);
+
+            // Suspended once it falls silent, it counts still and is found still. It goes when its seat has ended, and not before.
+            for (var day = 0; day < 4; day++) await DayWithout(seats.Skip(1));
+            Assert.Equal(SeatState.Suspended, Row(voter).State);
+            Assert.Equal(voter.Pub, BaseSignerSetPolicy.SeatContactsV6(Tip)[voter.Vfx].PublicKey);
+            Assert.True(Due().Empty);
+            for (var day = 0; day < 28; day++) await DayWithout(seats.Skip(1));
+            Assert.Equal(SeatState.Out, Row(voter).State);
+            Assert.Equal(new[] { voter.Base }, Due().Remove);
+        }
+
+        /// <summary>
+        /// The same for votes that blocks carry: the vote is signed with the seat's key, so one block gives it, and from the roll
+        /// call the seat's row has its address. Nothing below the window is needed, also on a node just started.
+        /// </summary>
+        [Fact]
+        public async Task ASeatThatOnlyVotes_StaysOnTheList_ByTheKeyItVotesWith()
+        {
+            Set("FinalityVoteHeight", Seats); Set("FinalityEnforceHeight", Seats); Set("FinalityEpochBlocks", 50L); Set("SeatRollCallHeight", Seats);
+            var seats = New(10);
+            await Start(seats);
+            var voter = seats[0];
+            for (var day = 0; day < 40; day++) await DayWithout(seats.Skip(1), h => Apply(h, new[] { VoteTx(voter, h) }));
+            Assert.True(Row(voter).LastSignOfLifeHeight > Tip - Day);
+            BlockchainData.GetBlocks().DeleteMany(b => b.Height < Tip - Window);
+            BaseSignerSetPolicy.ForgetContacts();
+            await StaysOnTheList(voter, seats[1]);
+            Assert.Equal(voter.Ip, BaseSignerSetPolicy.SeatContactsV6(Tip)[voter.Vfx].IPAddress);
+
+            // Slashed, it is off at once: ejected by its own key while its last vote is in the window, and after that.
+            var bonds = DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection);
+            Set("SlashBurnHeight", Seats);
+            var bond = bonds.FindById(voter.Vfx);
+            var slash = Tip;
+            bond.SlashedAtHeight = slash;
+            bonds.Upsert(bond);
+            await DayWithout(seats.Skip(1));
+            Assert.Equal(SeatState.Out, Row(voter).State);
+            BaseSignerSetPolicy.ForgetEjections();
+            Assert.Equal(slash, BaseSignerSetPolicy.EjectionsAt(Tip)[voter.Base]);
+            Assert.DoesNotContain(voter.Base, BaseSignerSetPolicy.KeptForRemovalV6At(Tip));
+            Assert.Equal(new[] { voter.Base }, Due().Remove);
+            var lastVote = Row(voter).LastSignOfLifeHeight;
+            while (Tip - Window <= lastVote) await DayWithout(seats.Skip(1));
+            BaseSignerSetPolicy.ForgetEjections();
+            BaseSignerSetPolicy.ForgetContacts();
+            Assert.DoesNotContain(voter.Vfx, BaseSignerSetPolicy.SeatContactsV6(Tip).Keys);
+            Assert.Equal(slash, BaseSignerSetPolicy.EjectionsAt(Tip)[voter.Base]);
+        }
+
+        /// <summary>
+        /// Where a seat that only votes is asked, over the start of the roll call between two change points: a seat's row has its
+        /// address from the next change point on, and until then its last heartbeat says. On a node just started, each time.
+        /// </summary>
+        [Fact]
+        public async Task ASeatThatOnlyVotes_IsAskedAtItsAddress_BeforeAndAfterTheRollCallStarts()
+        {
+            Set("FinalityVoteHeight", Seats); Set("FinalityEnforceHeight", Seats); Set("FinalityEpochBlocks", 50L);
+            var seats = New(10);
+            await Start(seats);
+            var voter = seats[0];
+            Task Votes(long h) => Apply(h, new[] { VoteTx(voter, h) });
+            async Task Asked()
+            {
+                BaseSignerSetPolicy.ForgetContacts();
+                Assert.Equal((voter.Pub, voter.Ip), BaseSignerSetPolicy.SeatContactsV6(Tip)[voter.Vfx]);
+                Assert.Contains(UserBridgeMintService.ContractSigners((await BaseBridgeService.ReadSignerViewForTests!())!), s => s.VfxAddress == voter.Vfx && s.IPAddress == voter.Ip);
+                await StaysOnTheList(voter, seats[1]);
+            }
+            for (var day = 0; day < 34; day++) await DayWithout(seats.Skip(1), Votes);
+            await Asked();
+
+            Set("SeatRollCallHeight", Tip + 10);
+            await Apply(Tip + 20);
+            Assert.True(SeatRollCall.Active(Tip));
+            Assert.Null(Row(voter).LastIPAddress);
+            await Asked();
+
+            await DayWithout(seats.Skip(1), Votes);
+            Assert.Equal(voter.Ip, Row(voter).LastIPAddress);
+            BlockchainData.GetBlocks().DeleteMany(b => b.Height < Tip - Window);
+            await Asked();
+        }
+
+        /// <summary>A heartbeat may leave its key out: the key is then the one it is signed with, and its address the newest one, with nothing read below the window.</summary>
+        [Fact]
+        public async Task ASeatWhoseHeartbeatsGiveNoKey_StaysOnTheList_AtItsNewestAddress()
+        {
+            var seats = New(10);
+            await Start(seats);
+            var seat = seats[0];
+            Func<long, Task> From(string ip) => h =>
+            {
+                var tx = Tx(seat, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT);
+                tx.Data = JsonConvert.SerializeObject(new { ValidatorAddress = seat.Vfx, IPAddress = ip, IsS3C = false });
+                tx.Build();
+                tx.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, seat.Key, seat.Pub);
+                return Apply(h, new[] { tx });
+            };
+            for (var day = 0; day < 34; day++) await DayWithout(seats.Skip(1), From("10.9.9.9"));
+            await DayWithout(seats.Skip(1), From("10.8.8.8"));
+            BlockchainData.GetBlocks().DeleteMany(b => b.Height < Tip - Window);
+            BaseSignerSetPolicy.ForgetContacts();
+            Assert.Equal((seat.Pub, "10.8.8.8"), BaseSignerSetPolicy.SeatContactsV6(Tip)[seat.Vfx]);
+            await StaysOnTheList(seat, seats[1]);
+        }
+
+        /// <summary>
+        /// A seat that only votes was looked up below the window, and then moves with a heartbeat that leaves its key out. It is asked
+        /// at the new address, also once that heartbeat has left the window, on a node that ran all along as on one just started. If the
+        /// heartbeat's block is rolled back and another takes its place, the address found before is its last one again.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ASeatThatMovedWithoutGivingItsKey_IsAskedWhereTheChainSays(bool rolledBack)
+        {
+            Set("FinalityVoteHeight", Seats); Set("FinalityEnforceHeight", Seats); Set("FinalityEpochBlocks", 50L);
+            var seats = New(10);
+            await Start(seats);
+            var voter = seats[0];
+            Task Votes(long h) => Apply(h, new[] { VoteTx(voter, h) });
+            for (var day = 0; day < 34; day++) await DayWithout(seats.Skip(1), Votes);
+            Assert.Equal((voter.Pub, voter.Ip), BaseSignerSetPolicy.SeatContactsV6(Tip)[voter.Vfx]);
+
+            var moved = Tx(voter, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT);
+            moved.Data = JsonConvert.SerializeObject(new { ValidatorAddress = voter.Vfx, IPAddress = "10.8.8.8", IsS3C = false });
+            await Apply(Tip + 5, new[] { moved });
+            var at = Tip;
+            Assert.Equal((voter.Pub, "10.8.8.8"), BaseSignerSetPolicy.SeatContactsV6(Tip)[voter.Vfx]);
+            if (rolledBack)
+            {
+                var parent = BlockchainData.GetBlockByHeight(at - 1)!;
+                BlockchainData.GetBlocks().DeleteMany(b => b.Height >= at);
+                (_mined, Globals.LastBlock) = ((parent.Height, parent.Hash), parent);
+                await Votes(at);
+                Assert.Equal((voter.Pub, voter.Ip), BaseSignerSetPolicy.SeatContactsV6(Tip)[voter.Vfx]);
+            }
+            var last = (voter.Pub, rolledBack ? voter.Ip : "10.8.8.8");
+            for (var day = 0; day < 34; day++)
+            {
+                await DayWithout(seats.Skip(1), Votes);
+                Assert.Equal(last, BaseSignerSetPolicy.SeatContactsV6(Tip)[voter.Vfx]);
+            }
+            Assert.True(at < Tip - Window);
+            BaseSignerSetPolicy.ForgetContacts();
+            Assert.Equal(last, BaseSignerSetPolicy.SeatContactsV6(Tip)[voter.Vfx]);
+            await StaysOnTheList(voter, seats[1]);
+        }
+
+        /// <summary>
+        /// From the roll call a seat the others still hear is not suspended, however long no block carries anything of it. Its key
+        /// is in the last block that did.
+        /// </summary>
+        [Fact]
+        public async Task ASeatNoBlockCarriesAnythingOf_StaysOnTheList_WhileItIsOne()
+        {
+            Set("SeatRollCallHeight", Seats);
+            var seats = New(10);
+            await Start(seats);
+            var quiet = seats[0];
+            var last = Tx(quiet, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT);
+            last.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(last.Hash, quiet.Key, quiet.Pub);
+            await Apply(Tip + 5, new[] { last });
+            var at = Tip;
+            for (var day = 0; day < 36; day++) await DayWithout(seats.Skip(1));
+            Assert.Equal(at, Row(quiet).LastSignOfLifeHeight);
+            Assert.True(at < Tip - Window);
+            BlockchainData.GetBlocks().DeleteMany(b => b.Height < at);
+            BaseSignerSetPolicy.ForgetContacts();
+            await StaysOnTheList(quiet, seats[1]);
+            Assert.Equal(quiet.Ip, BaseSignerSetPolicy.SeatContactsV6(Tip)[quiet.Vfx].IPAddress);
         }
     }
 }
