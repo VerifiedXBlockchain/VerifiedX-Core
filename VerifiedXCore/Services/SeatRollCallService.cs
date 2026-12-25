@@ -298,7 +298,8 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// The seconds a committee is given to carry votes passed on to it: casters gather every five, for one of the next blocks. A node
         /// catching up after it was cut off goes through the rest of the checkpoint faster than that: what it passes on by its
-        /// own tip comes too late, and counts for nothing.
+        /// own tip comes too late, and counts for nothing. At ten blocks a checkpoint, the custom testnet's, blocks at the
+        /// pace casters keep (Globals.BlockTimeMin) leave that time, and much faster ones do not.
         /// </summary>
         internal static long CarriedWithinSeconds => Math.Max(30, Globals.FinalityEpochBlocks);
 

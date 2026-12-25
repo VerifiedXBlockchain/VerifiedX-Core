@@ -444,6 +444,18 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// At ten blocks a checkpoint, and blocks as fast as casters make them, the time left to carry what is passed on is short, and still
+        /// enough for a proof.
+        /// </summary>
+        [Fact]
+        public async Task AtTheFastestPaceOfCasters_WhatIsHeldBackIsProven()
+        {
+            await NetworkWithCommittee();
+            await RunCommittee(Opens(75), _ => _seats, Dishonest(Carrying.EveryOther), seconds: _ => Globals.BlockTimeMin / 1_000);
+            Assert.StartsWith("nothing became final", Finality.CommitteeCensorsVotes(Globals.LastBlock.Height));
+        }
+
+        /// <summary>
         /// Five seats, this node's among them, are cut off from the others at every second checkpoint until voting for the next has begun.
         /// They hear each other's votes in time, by their own tip, and the committee never gets them. This node had no turn to pass
         /// them on in, or one as the blocks it missed came in, a second each. It does not blame the committee.
