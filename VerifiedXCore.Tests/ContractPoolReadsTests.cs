@@ -342,6 +342,48 @@ function NftMain(q : string) : string {{ if q == ""getroyaltydata"" {{ return ""
             Assert.All(bodies, body => Assert.True(reads.GetValueOrDefault(body) >= 1));
         }
 
+        /// <summary>
+        /// Packed code whose fault is at the end of the data (its checksum) is unpacked in full to be found out. That is done once where the
+        /// transaction that carries it is offered, once by the producer of its block, and once by a node that judges and applies the block.
+        /// </summary>
+        [Fact]
+        public async Task PackedCodeWithAFaultAtItsEnd_IsUnpackedOnce_OfferedMadeAndJudged()
+        {
+            await Start();
+            var attested = Globals.VbtcV2DkgAttestationHeight;
+            (Globals.PathAuditRulesHeight, Globals.VbtcV2DkgAttestationHeight) = (1, 1);                              // as on every network: a mint is asked whether it makes a vault
+            AccountData.GetAccounts().InsertSafe(new Account { Address = Producer.Address, PublicKey = Producer.Pub, PrivateKey = "0" + Producer.Key.secret.ToString("x") });
+            Globals.ValidatorAddress = Producer.Address;
+            var minted = Enumerable.Range(0, 3).Select(i => (Uid: NewUid(), By: Casters[i])).Select(m => (m.Uid, m.By, Body: ContractTextReadCountTests.WithAWrongChecksum(Pack(m.Uid + new string(' ', 1_000_000))))).ToList();
+            var unpacked = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
+            void EachOnce(string when)
+            {
+                Assert.All(minted, m => Assert.True(unpacked.GetValueOrDefault(m.Body) == 1, $"{when}: {unpacked.GetValueOrDefault(m.Body)} times"));
+                unpacked.Clear();
+                LedgerIntegrityRules.ForgetStoredFeatureReads();                                                    // the next is another node, or this one after a start
+            }
+            SmartContractUtility.UnpackForTests = packed => unpacked.AddOrUpdate(Convert.ToBase64String(packed), 1, (_, n) => n + 1);
+            try
+            {
+                foreach (var (uid, by, body) in minted) await Offer(Mint(uid, body, by));
+                EachOnce("offered");
+                var height = Tip + 1;
+                var answer = ProofUtility.ComputeVrf(Producer.Pub, height, VrfSeed.ThirdInput(height, Globals.LastBlock.Hash) ?? Globals.LastBlock.Hash).ProofHash;
+                var block = await BlockchainData.CraftBlock_V5(Producer.Address, 1, answer, height, false, true);
+                Assert.Equal(1 + minted.Count, block?.Transactions.Count);
+                EachOnce("made");
+                Assert.True(await BlockValidatorService.ValidateBlock(Relayed(block!), false));
+                Assert.Equal(height, Tip);
+                EachOnce("judged and applied");
+                Assert.All(minted, m => Assert.Equal(m.Body, SmartContractStateTrei.GetSmartContractState(m.Uid)?.ContractData));
+            }
+            finally
+            {
+                SmartContractUtility.UnpackForTests = null;
+                Globals.VbtcV2DkgAttestationHeight = attested;
+            }
+        }
+
         /// <summary>What is taken from an earlier pass over the same transactions counts, is kept and is refused as its first reading was, and only for the block it was read for.</summary>
         [Fact]
         public async Task WhatWasReadInMakingABlock_CountsTheSame_AndStandsForThatBlockAlone()

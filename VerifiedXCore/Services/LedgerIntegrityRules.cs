@@ -1401,7 +1401,7 @@ namespace VerifiedXCore.Services
             fault = facts.Fault;
             for (var more = 2; more > 0 && facts.NotTimeless == CannotBeRead; more--)
             {
-                facts = ParseFacts(body);
+                facts = ParseFacts(body, again: true);
                 if (facts.Fault == null) _bodyFacts.Set(BodyDigest(body), facts);
                 fault ??= facts.Fault;
             }
@@ -1543,6 +1543,23 @@ namespace VerifiedXCore.Services
                 }
         }
 
+        /// <summary>
+        /// The text <paramref name="body"/> unpacks to, for each of its readers after the contract-body rule. Data found faulty before in the
+        /// block, or the judgement at admission, open on this flow is not unpacked again (ContractReadWork.KeepFaultyPacked): it fails
+        /// as it did. The rule itself does not ask: it goes no further than a body's most characters, and data that is longer and faulty past
+        /// that is refused by it, not passed over. <paramref name="packed"/>: the packed data, from a reader that has decoded it.
+        /// </summary>
+        internal static string UnpackedText(string body, byte[]? packed = null)
+        {
+            if (VerifiedXCore.Trillium.ContractReadWork.FaultOfPacked(body) is { } fault) throw new System.IO.InvalidDataException(fault);
+            try { return System.Text.Encoding.Unicode.GetString(SmartContractUtility.Decompress(packed ?? Convert.FromBase64String(body))); }
+            catch (System.IO.InvalidDataException ex)
+            {
+                VerifiedXCore.Trillium.ContractReadWork.KeepFaultyPacked(body, ex.Message);
+                throw;
+            }
+        }
+
         /// <summary>Tests only: runs as <see cref="ReadText"/> is about to read a contract's code, with the code.</summary>
         internal static Action<string>? ReadTextForTests;
 
@@ -1565,7 +1582,8 @@ namespace VerifiedXCore.Services
         /// <summary>Tests only: runs as a body's text is read for its facts (a fault of this node while reading it).</summary>
         internal static Action<string>? ParseFactsForTests;
 
-        private static BodyFacts ParseFacts(string body)
+        /// <summary><paramref name="again"/>: the text is unpacked again also where it was found not to unpack (<see cref="UnpackedText"/>).</summary>
+        private static BodyFacts ParseFacts(string body, bool again = false)
         {
             TimelessParses++;
             byte[]? packed = null;
@@ -1576,7 +1594,7 @@ namespace VerifiedXCore.Services
             {
                 ParseFactsForTests?.Invoke(body);
                 packed = Convert.FromBase64String(body);
-                var text = System.Text.Encoding.Unicode.GetString(SmartContractUtility.Decompress(packed));
+                var text = again ? System.Text.Encoding.Unicode.GetString(SmartContractUtility.Decompress(packed)) : UnpackedText(body, packed);
                 var length = VerifiedXCore.Trillium.ContractReadWork.TextUnits(text);
                 textUnits = length;
                 if (text.TrimStart().StartsWith("#", StringComparison.Ordinal)) return All("it is a console command, not code");
@@ -1820,6 +1838,8 @@ namespace VerifiedXCore.Services
                 }
                 catch (Exception ex) when (!TextFaultIsThisNodes(ex, body)) // not a contract body: nothing ever runs it, but every reader unpacks it as far as this did
                 {
+                    // Its other readers go no further into it than this did: they are told of the fault.
+                    if (ex is System.IO.InvalidDataException) VerifiedXCore.Trillium.ContractReadWork.KeepFaultyPacked(body, ex.Message);
                     counted.AddText(VerifiedXCore.Trillium.ContractReadWork.UnpackUnits(packed, 2 * MaxContractBodyChars));
                     if (OverRoom() is { } unpackedOverRoom) return unpackedOverRoom;
                     continue;
