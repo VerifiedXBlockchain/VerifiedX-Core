@@ -223,41 +223,35 @@ namespace VerifiedXCore.Models
                 .Select(x => new { x.TokenDetails }).FirstOrDefault()?.TokenDetails;
         }
 
+        /// <summary>The address's contracts in the order they were made, null when it has none: found by its index, and read by <see cref="OneByOne"/>.</summary>
         public static IEnumerable<SmartContractStateTrei>? GetSmartContractsOwnedByAddress(string address)
         {
-            var scs = GetSCST();
-            if (scs != null)
-            {
-                var scList = scs.Query().Where(x => x.OwnerAddress == address).ToEnumerable();
-                if (scList.Count() > 0)
-                {
-                    return scList;
-                }
-            }
-
-            return null;
+            var owned = OwnedBy(address);
+            return owned.Count > 0 ? OneByOne(owned).Where(contract => contract.OwnerAddress == address) : null; // not one that has changed hands since
         }
 
+        /// <summary>The address's contracts and then those whose ledger names it, each in the order they were made, null when there are none. Read as above.</summary>
         public static IEnumerable<SmartContractStateTrei>? GetvBTCSmartContracts(string address)
         {
-            var scs = GetSCST();
-            if (scs == null)
-                return null;
-
-            // First, get contracts where user is direct owner - this part works fine with LiteDB
-            var ownerContracts = scs.Query()
-                .Where(contract => contract.OwnerAddress == address)
-                .ToEnumerable();
-
-            // Then, load all contracts and filter in memory for transaction matches
-            // This is less efficient but works around LiteDB limitations
-            var allContracts = scs.Query().ToEnumerable();
-            var txContracts = allContracts.Where(contract => VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Names(contract, address));
-
-            // Combine and return results
-            var result = ownerContracts.Concat(txContracts).Select(contract => contract.Id).Distinct().ToList();
+            var result = OwnedBy(address).Concat(WithLedgerNaming(address)).Distinct().ToList();
             return result.Count > 0 ? OneByOne(result) : null;
         }
+
+        /// <summary>The ids of the contracts <paramref name="address"/> owns.</summary>
+        private static List<long> OwnedBy(string address) =>
+            OwnedByChange(address, "").Where(c => c.Contract != null).Select(c => c.Contract!.Id).Distinct().OrderBy(id => id).ToList();
+
+        /// <summary>
+        /// The ids of the contracts whose ledger names <paramref name="address"/>, found by the index of the holders, and, until all ledgers have
+        /// moved to the holders' entries, by that of the contracts that keep one in their document. Those move one after another: the documents
+        /// are read first, so one that moves meanwhile is found in the entries. No query is open while another is asked: each request had two
+        /// then, and the store has a limited number.
+        /// </summary>
+        internal static List<long> WithLedgerNaming(string address) =>
+            (VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.MovedInThisState() ? Enumerable.Empty<long>()
+                : WithLedgerByChange("").Where(c => VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Names(c.Contract, address)).Select(c => c.Contract.Id))
+            .Concat(VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.MovedLedgersNaming(address, "").Where(c => c.ContractUid != null).Select(c => GetSmartContractHeader(c.ContractUid!)?.Id ?? 0))
+            .Where(id => id > 0).Distinct().OrderBy(id => id).ToList();
 
         /// <summary>
         /// The contracts with these ids, each read as it is asked for. For who reads their code, or waits, between them: a query of the
