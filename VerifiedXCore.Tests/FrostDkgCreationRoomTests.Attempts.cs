@@ -48,7 +48,7 @@ namespace VerifiedXCore.Tests
         /// </summary>
         [Theory]
         [InlineData(40, 64)]
-        [InlineData(512, 165)]
+        [InlineData(512, 216)]
         public async Task AWebWallet_SignsAsManyAttemptsAsItsCreationMayNeed(int validators, int attempts)
         {
             using var reachable = new Reachable();

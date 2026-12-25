@@ -211,7 +211,7 @@ namespace VerifiedXCore.Tests
                 Assert.Equal((1, 0), (network.Paid, run.Excluded.Count));
                 // One a block at the most, so what is left of them is there for those that fail later.
                 Assert.Equal(network.AskedAt.Distinct(), network.AskedAt);
-                if (signed == null) Assert.All(network.Waited, wait => Assert.Equal(1, wait));    // more attempts than blocks: 165 of them at 512
+                if (signed == null) Assert.All(network.Waited, wait => Assert.Equal(1, wait));    // more attempts than blocks: 216 of them at 512
             }
         }
 
@@ -508,7 +508,7 @@ namespace VerifiedXCore.Tests
         {
             using var network = new Timed(n, slow: 2);
             var (full, older) = (network.All[0].ValidatorAddress, network.All[1].ValidatorAddress);
-            if (anotherNames) (network.NoRoomIn[full], network.Names[full]) = (Enumerable.Range(2, 63).ToArray(), 1.01M);
+            if (anotherNames) (network.NoRoomIn[full], network.Names[full]) = (Enumerable.Range(2, FrostMPCService.MaxCreationAttempts(n) - 1).ToArray(), 1.01M);
             network.Older.Add(older);
             if (refusedWhileItCounted) network.NoRoomIn[older] = new[] { 2 };
             foreach (var v in network.All.Skip(2).Take(n - network.Needed - 2)) network.Silent.Add(v.ValidatorAddress);
@@ -536,20 +536,20 @@ namespace VerifiedXCore.Tests
         public async Task TheFeeToldInTheEnd_KnowsThatOneAskedForItAgain(int n, bool anotherNames, double otherFees, InTheEnd does, string? told)
         {
             using var network = new Timed(n, slow: 2) { OtherFees = (decimal)otherFees };
-            var (full, older) = (network.All[0].ValidatorAddress, network.All[1].ValidatorAddress);
-            if (anotherNames) (network.NoRoomIn[full], network.Names[full]) = (Enumerable.Range(2, 63).ToArray(), 1.01M);
+            var (full, older, last) = (network.All[0].ValidatorAddress, network.All[1].ValidatorAddress, FrostMPCService.MaxCreationAttempts(n));
+            if (anotherNames) (network.NoRoomIn[full], network.Names[full]) = (Enumerable.Range(2, last - 1).ToArray(), 1.01M);
             network.Older.Add(older);
             foreach (var v in network.All.Skip(2).Take(n - network.Needed - 2)) network.Silent.Add(v.ValidatorAddress);
             network.Starts = attempt =>
             {
-                if (attempt < 64) return;
+                if (attempt < last) return;
                 Assert.Contains(older, network.Asked[^1]);
                 if (does == InTheEnd.AnswersNothing) network.Silent.Add(older);
                 else if (does != InTheEnd.AsksForAFee) network.NoRoomIn[older] = new[] { attempt };
                 if (does == InTheEnd.NamesAFee) network.Names[older] = 1.5M;
             };
             var run = await network.Create();
-            Assert.Equal((null, 64, 1), (run.Result, run.Attempts, network.Paid));
+            Assert.Equal((null, last, 1), (run.Result, run.Attempts, network.Paid));
             if (told != null) Assert.Contains(told, run.Error);
             else Assert.Equal("failed", run.Error);
         }

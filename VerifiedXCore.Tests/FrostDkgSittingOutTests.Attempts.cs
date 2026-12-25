@@ -121,6 +121,49 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Each of the validators that the floor can spare refuses two starts for want of a place, in turn with the others of them, and then fails one that began; each of
+        /// the others has no room for a moment in one start of a thousand. The creation has attempts for all of that.
+        /// </summary>
+        [Theory]
+        [InlineData(162, false)]
+        [InlineData(350, true)]
+        [InlineData(512, false)]
+        [InlineData(512, true)]
+        public async Task ACreation_HasAttemptsForAsManyAsTheFloorCanSpare_EachRefusingTwiceAndThenFailing(int n, bool webWallet)
+        {
+            for (var seed = 1; seed <= 12; seed++)
+            {
+                ForgetFailures();
+                var (all, random, did, paid) = (Validators(n), new Random(seed), new Dictionary<string, int>(), false);
+                var failing = all.TakeLast(n - Needed(n)).Select(v => v.ValidatorAddress).ToHashSet(StringComparer.Ordinal);
+                FrostSessionStorage.TicketFeesForTests = _ => paid ? FrostSessionStorage.DkgPriorityFeePerPlace : 0M;
+                FrostMPCService.AttemptRunnerForTests = (uid, _, participants, _, _) =>
+                {
+                    var attempt = new FrostMPCService.DkgAttempt { Error = "failed" };
+                    var here = participants.Select(p => p.ValidatorAddress).ToList();
+                    attempt.KeepPlaces.UnionWith(here);
+                    void Refuses(string address, string reason) { attempt.Failed[address] = reason; attempt.Busy.Add(address); }
+                    if (!paid) here.ForEach(a => Refuses(a, FrostMPCService.PriorityFeeNeededFailure));
+                    else foreach (var honest in here.Where(a => !failing.Contains(a) && random.Next(1_000) == 0)) Refuses(honest, "refused the DKG start (HTTP 429)");
+                    var next = paid ? here.Where(failing.Contains).OrderBy(a => did.GetValueOrDefault(a)).FirstOrDefault() : null;
+                    if (next != null && did.GetValueOrDefault(next) < 2) { did[next] = did.GetValueOrDefault(next) + 1; Refuses(next, "refused the DKG start (HTTP 429)"); }
+                    if (attempt.Failed.Count > 0) return Task.FromResult(attempt);
+                    attempt.Began = true;
+                    if (next != null) attempt.Failed[next] = "did not finish the key ceremony";
+                    else attempt.Result = new FrostDKGResult { TaprootAddress = "tb1q" + uid, ParticipantAddresses = here };
+                    return Task.FromResult(attempt);
+                };
+                try
+                {
+                    var run = await FrostMPCService.CoordinateDKGCeremony("c", "xOwner", all, 51, preSignedAuths: webWallet ? Delegated(FrostMPCService.PreSignedAttemptsFor(true, n)) : null,
+                        participantShortfall: k => k >= Needed(n) ? null : $"Only {k} of the {Needed(n)} needed", payPriorityFee: () => Task.FromResult(paid = true));
+                    Assert.True(run.Result != null, $"seed {seed}: {run.Error} after {run.Attempts} attempts");
+                }
+                finally { FrostSessionStorage.TicketFeesForTests = null; }
+            }
+        }
+
+        /// <summary>
         /// As many validators as the floor can spare say one after another that they have no room, and say so as often as they are asked, while each
         /// of the others has none for a moment in one start of a thousand. One of the others that is needed again comes back before all of those.
         /// </summary>
@@ -453,11 +496,11 @@ namespace VerifiedXCore.Tests
                     var spare = n - FrostDkgAttestation.RequiredParticipants(n, share);
                     Assert.True(FrostMPCService.MaxDkgAttempts(spare) >= Math.Max(64, 2 * spare + 12), $"{n} at {share}");
                 }
-            Assert.Equal((64, 64, 165), (FrostMPCService.MaxCreationAttempts(4), FrostMPCService.MaxCreationAttempts(170), FrostMPCService.MaxCreationAttempts(512)));
+            Assert.Equal((64, 76, 216), (FrostMPCService.MaxCreationAttempts(4), FrostMPCService.MaxCreationAttempts(162), FrostMPCService.MaxCreationAttempts(512)));
             Assert.Equal(FrostMPCService.MaxCreationAttempts(512), FrostMPCService.MaxDelegatedDkgAttempts);
-            Assert.Equal((516, 852), (FrostMPCService.MaxDkgAttempts(int.MaxValue), FrostMPCService.MostAttemptsWithoutAFee(int.MaxValue)));
+            Assert.Equal((684, 852), (FrostMPCService.MaxDkgAttempts(int.MaxValue), FrostMPCService.MostAttemptsWithoutAFee(int.MaxValue)));
             Assert.True(FrostMPCService.MostAttemptsWithoutAFee(int.MaxValue) <= FrostSessionStorage.MaxSeenDkgStartsPerLeader, "a validator refuses a leader its last starts");
-            Assert.Equal((64, 165, FrostMPCService.MaxPreSignedDkgAttempts), (FrostMPCService.PreSignedAttemptsFor(true, 100), FrostMPCService.PreSignedAttemptsFor(true), FrostMPCService.PreSignedAttemptsFor(false, 512)));
+            Assert.Equal((64, 216, FrostMPCService.MaxPreSignedDkgAttempts), (FrostMPCService.PreSignedAttemptsFor(true, 100), FrostMPCService.PreSignedAttemptsFor(true), FrostMPCService.PreSignedAttemptsFor(false, 512)));
         }
     }
 }

@@ -378,19 +378,19 @@ namespace VerifiedXCore.Bitcoin.Services
         /// floor leaves room for (the bound the trust model sets), however they take turns.
         /// <para>
         /// It was 64 for every size: a re-key's floor spares 70 of 350 and up to 168 of 512, so its attempts ran out first, and a creation's
-        /// spares 51 of 512, which left 12 for all the validators that have no room for a moment. Three for each that the floor can spare:
-        /// one that fails, may say once before that it has no room, and the third is for those it cannot spare, of which there are more to
+        /// spares 51 of 512, which left 12 for all the validators that have no room for a moment. Four for each that the floor can spare:
+        /// one that fails may say twice before that it has no room, and the fourth is for those it cannot spare, of which there are more to
         /// refuse a start the larger the ceremony is.
         /// </para>
         /// </summary>
-        public static int MaxDkgAttempts(int spare) => Math.Max(LeastDkgAttempts, 3 * Math.Min(spare, MostToSpare) + 12);
+        public static int MaxDkgAttempts(int spare) => Math.Max(LeastDkgAttempts, 4 * Math.Min(spare, MostToSpare) + 12);
 
         /// <summary>
-        /// The attempts of a ceremony that no validator asks a fee of, once those of <see cref="MaxDkgAttempts"/> are used up: for each that the floor can
-        /// spare two more, refused at their start and over in seconds. There a validator may say twice that it has no room, or as often that
-        /// somebody else does not count, before it is lost to the floor, and then still fail.
+        /// The attempts of a ceremony that no validator asks a fee of, once those of <see cref="MaxDkgAttempts"/> are used up: five for each that the floor
+        /// can spare, and two for each beside the least a ceremony has. Those two are refused at their start and over in seconds. There a validator
+        /// may say twice that it has no room, or as often that somebody else does not count, before it is lost to the floor, and then still fail.
         /// </summary>
-        internal static int MostAttemptsWithoutAFee(int spare) => MaxDkgAttempts(spare) + 2 * Math.Min(spare, MostToSpare);
+        internal static int MostAttemptsWithoutAFee(int spare) => Math.Max(LeastDkgAttempts + 2 * Math.Min(spare, MostToSpare), 5 * Math.Min(spare, MostToSpare) + 12);
 
         /// <summary>The attempts a ceremony has at the least. A creation asks for the priority fee once so many would leave it none to spare, however many it has.</summary>
         private const int LeastDkgAttempts = 64;
