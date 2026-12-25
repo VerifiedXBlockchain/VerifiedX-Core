@@ -4690,6 +4690,7 @@ namespace VerifiedXCore.Bitcoin.Services
                                 var look = BackfillLook.At(contract.SmartContractUID, progress.Asked);
                                 if (!gaveWay && look is { Stands: false } && VerifiedXCore.Trillium.ContractReadScope.BlockAtWork) done = false;
                                 else if (look != null) yield return (contract, local, look);
+                                else progress.NotRead++;
                             }
                             worked += BackfillClockMs() - from;
                         }

@@ -574,6 +574,25 @@ namespace VerifiedXCore.Tests
             finally { VBTCService.BackfillRequestWaitMs = wait; }
         }
 
+        /// <summary>A contract whose rows a fault of this node keeps it from reading is passed over, and the answer says so.</summary>
+        [Fact]
+        public async Task AContractWhoseRowsCannotBeRead_IsCountedInTheAnswer()
+        {
+            var me = await StartWallet();
+            var (vault, other) = (StoredVault(me), StoredVault(me));
+            SmartContractStateTrei.HeaderReadForTests = uid => { if (uid == vault) throw new System.IO.IOException("the disk"); };
+            JObject answer;
+            try { answer = await Resync(); }
+            finally { SmartContractStateTrei.HeaderReadForTests = null; }
+            Assert.Equal((1, 1), ((int)answer["CouldNotBeRead"]!, (int)answer["RecordsCreated"]!));
+            Assert.Contains("1 could not be read", (string?)answer["Message"]);
+            Assert.NotNull(VBTCContractV2.GetContract(other));
+            Assert.Null(VBTCContractV2.GetContract(vault));
+            answer = await Resync();
+            Assert.Equal((0, 1), ((int)answer["CouldNotBeRead"]!, (int)answer["RecordsCreated"]!));
+            Assert.NotNull(VBTCContractV2.GetContract(vault));
+        }
+
         [Fact]
         public async Task APassAFaultOfThisNodeEnded_IsNotCalledComplete()
         {
