@@ -143,9 +143,9 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A start that folds 6,000 rows does not keep a store's log from being moved into its file: other threads' checkpoints
-        /// of the contracts' store and of the accounts', asked for while the start folds contracts, are through before it ends,
-        /// though it reads no more accounts. And after a start, one that stopped part way too, nothing is open in any store.
+        /// A start that folds 6,000 rows does not keep a store's log from being moved into its file. That takes the store's lock
+        /// alone: other threads that ask for the contracts' and the accounts' while the start folds contracts have it before the
+        /// start ends, though it reads no more accounts. And after a start, one that stopped part way too, every lock is free.
         /// </summary>
         [Fact]
         public async Task AStart_LetsAStoresLogBeMovedWhileItReads_AndLeavesNothingOpen()
@@ -156,7 +156,7 @@ namespace VerifiedXCore.Tests
                 {
                     Assert.True(db.BeginTrans());                                                    // none left on this thread
                     db.Rollback();
-                    Assert.True(Task.Run(db.Checkpoint).Wait(TimeSpan.FromSeconds(20)), "a checkpoint of a store waits for something left open");
+                    Assert.True(Task.Run(() => HeldAlone(db)).Result, "something was left open in a store");
                 }
             }
             await Apply(Gate + 1);
@@ -171,19 +171,19 @@ namespace VerifiedXCore.Tests
             Assert.Equal(3_000, steps);
             NothingOpen();
 
-            At(Gate + 2, () =>                                                                       // something in both logs to move
+            At(Gate + 2, () =>                                                                       // one more to fold in both stores
             {
                 StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = Address("one more"), Balance = 1M });
                 SmartContractStateTrei.GetSCST().InsertBulkSafe(new[] { new SmartContractStateTrei { SmartContractUID = Uid("one more"), OwnerAddress = Address("owner"), MinterAddress = Address("minter"), ContractData = "c" } });
             });
-            Task? moved = null;
+            Task<bool[]>? moved = null;
             var (step, movedAt) = (0, 0);
             CheckpointAccumulator.FoldStepForTests = () =>
             {
                 step++;
                 if (step == 100)
                 {
-                    var both = new[] { DbContext.DB_SmartContractStateTrei, DbContext.DB_AccountStateTrei }.Select(db => (Task)Task.Run(db.Checkpoint)).ToArray();
+                    var both = new[] { DbContext.DB_SmartContractStateTrei, DbContext.DB_AccountStateTrei }.Select(db => Task.Run(() => HeldAlone(db))).ToArray();
                     Assert.Equal(-1, Task.WaitAny(both, 300));                                       // they wait for the reads under way
                     moved = Task.WhenAll(both);
                 }
@@ -194,10 +194,52 @@ namespace VerifiedXCore.Tests
             Out.WriteLine($"asked for at key 100, through by key {movedAt:N0} of {step:N0}");
             Assert.Equal(6_002, step);
             Assert.InRange(movedAt, 101, 4_000);
-            await moved!;
+            Assert.All(await moved!, Assert.True);
             NothingOpen();
             for (var h = Gate + 4; h <= Gate + Epoch; h++) await Apply(h);
             await ApplyCheckpoint(Gate + Epoch);
+        }
+
+        /// <summary>Takes the lock LiteDB moves a store's log under, which every read and commit holds with others while it lasts, and gives it back. The log itself is not moved: LiteDB can fail at that while it still writes the last commit.</summary>
+        private static bool HeldAlone(LiteDatabase db)
+        {
+            object Inside(object of, string name) => of.GetType().GetField(name, System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(of)!;
+            var held = (System.Threading.ReaderWriterLockSlim)Inside(Inside(Inside(db, "_engine"), "_locker"), "_transaction");
+            if (!held.TryEnterWriteLock(TimeSpan.FromSeconds(20))) return false;
+            held.ExitWriteLock();
+            return true;
+        }
+
+        /// <summary>A store whose read cannot be ended does not keep the others' open: each is ended, and the first failure is the one thrown.</summary>
+        [Fact]
+        public void EveryStoresRead_IsEnded_ThoughOneFailsTo()
+        {
+            var ended = new List<string>();
+            ILiteDatabase Store(string name, bool fails)
+            {
+                var store = System.Reflection.DispatchProxy.Create<ILiteDatabase, StoreThatEnds>();
+                ((StoreThatEnds)(object)store).Rollback = () => { ended.Add(name); if (fails) throw new InvalidOperationException(name); };
+                return store;
+            }
+            var stores = new[] { Store("first", false), Store("second", true), Store("third", true), Store("fourth", false) };
+            var reads = new CheckpointAccumulator.ReadTransactions();
+            foreach (var store in stores) reads.Next(store);
+            Assert.Equal("second", Assert.Throws<InvalidOperationException>(reads.End).Message);
+            Assert.Equal(new[] { "first", "second", "third", "fourth" }, ended);
+            foreach (var store in stores) reads.Next(store);
+            reads.Dispose();                                                                         // on the way out of a failure: that one goes on
+            Assert.Equal(8, ended.Count);
+        }
+
+        /// <summary>A store with nothing but transactions.</summary>
+        public class StoreThatEnds : System.Reflection.DispatchProxy
+        {
+            internal Action Rollback = () => { };
+            protected override object? Invoke(System.Reflection.MethodInfo? method, object?[]? args)
+            {
+                if (method!.Name == nameof(ILiteDatabase.Rollback)) Rollback();
+                return method.Name is nameof(ILiteDatabase.Rollback) or nameof(ILiteDatabase.BeginTrans) ? true : throw new NotSupportedException(method.Name);
+            }
         }
 
         private static List<SmartContractStateTrei> Contracts(string owner, int count) => Enumerable.Range(0, count).Select(i => new SmartContractStateTrei

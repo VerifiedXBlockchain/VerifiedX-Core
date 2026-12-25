@@ -573,6 +573,105 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The same over every kept collection, the rows written to the stores as they are: number and text ids, ids too long for
+        /// a place, keys that differ only in case, large rows, in blocks of up to 120 writes and folds of 1 to 39 small rows, some
+        /// skipped, some stopped part way, with rollbacks inside an epoch (rows put back as they were, or stamped above the tip).
+        /// Every checkpoint is the one built whole, no fold leaves a transaction open, and folds stopped inside each collection.
+        /// </summary>
+        [Fact]
+        public void RandomHistoriesOverEveryKeptCollection_GiveTheCommitmentsBuiltWhole()
+        {
+            var sources = CheckpointAccumulator.KeptSources.ToList();
+            var stops = new System.Collections.Generic.HashSet<string>();
+            // LiteDB can store a write and then throw, when it moves its log inside the commit: not here.
+            foreach (var db in sources.Select(s => s.Db()!).Distinct()) db.CheckpointSize = 0;
+            var takenBack = CheckpointAccumulator.FoldsTakenBackForTests;
+            for (var seed = 0; seed < 4; seed++) RandomHistoryOverEveryKeptCollection(seed, sources, stops);
+            Assert.Empty(sources.Select(s => s.Tag).Except(stops));
+            Assert.True(CheckpointAccumulator.FoldsTakenBackForTests > takenBack);
+        }
+
+        private static void RandomHistoryOverEveryKeptCollection(int seed, System.Collections.Generic.List<(string Tag, Func<LiteDatabase?> Db, string Coll)> sources, System.Collections.Generic.HashSet<string> stops)
+        {
+            var random = new Random(seed);
+            CheckpointAccumulator.FoldBudget = random.Next(1, 40) * CheckpointAccumulator.RowUnit;
+            CheckpointAccumulator.LargeRowWork = random.Next(2) == 0 ? 512 : 40;
+            CheckpointAccumulator.FoldWhereMetWork = random.Next(3) == 0 ? 0 : 24;
+            ILiteCollection<BsonDocument> Rows(int s) => sources[s].Db()!.GetCollection(sources[s].Coll);
+            StateData.NoteStateAppliedThrough(Gate - 1);
+            VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.WipeAll();
+            for (var s = 0; s < sources.Count; s++) Rows(s).DeleteAll();
+            StateData.NoteStateAppliedThrough(1_000_000);
+            var keyFields = sources.Select(s => CheckpointCommitment.NaturalKeyOf(s.Tag)).ToArray();
+            var before = new System.Collections.Generic.Dictionary<long, System.Collections.Generic.List<(int Source, BsonValue Id, BsonDocument? Row)>>();
+            long serial = 0;
+            void Write(long height, int s, int k)
+            {
+                BsonValue id = CheckpointAccumulator.OrderOf(sources[s].Tag).Text == CheckpointAccumulator.FoldOrder ? k + 1L : $"id{k:D3}" + (k % 7 == 0 ? new string('x', 320) : "");
+                before[height].Add((s, id, Rows(s).FindById(id)));
+                var row = new BsonDocument { ["_id"] = id, ["LastModifiedHeight"] = height, ["V"] = ++serial };
+                if (keyFields[s] is { } field) row[field] = k % 5 == 0 ? $"Key{k / 10}" : k % 5 == 1 ? $"kEY{k / 10}" : $"key-{k}";
+                if (sources[s].Tag == "astate") row["Balance"] = random.Next(4) == 0 ? 0M : 1M + serial;
+                if (random.Next(5) == 0) row["Text"] = new string('t', random.Next(1, 40_000));
+                Rows(s).Upsert(row);
+            }
+            void PutBack(long tip, long target)
+            {
+                var asTheyWere = random.Next(2) == 0;
+                CheckpointAccumulator.StateTakenBackTo(target);
+                for (var b = tip; b > target; b--)
+                {
+                    if (!before.Remove(b, out var writes)) continue;
+                    foreach (var (s, id, row) in Enumerable.Reverse(writes))
+                    {
+                        if (row == null)
+                        {
+                            var now = Rows(s).FindById(id);
+                            CheckpointAccumulator.NoteRemoved(sources[s].Tag, now != null && keyFields[s] is { } field ? now[field] : id);
+                            Rows(s).Delete(id);
+                            continue;
+                        }
+                        if (!asTheyWere) row["LastModifiedHeight"] = tip + 1;
+                        Rows(s).Upsert(row);
+                    }
+                }
+            }
+            CheckpointAccumulator.BringTo(Gate);
+            for (var h = Gate + 1; h <= Gate + 41;)
+            {
+                var tip = h - 1;
+                if (tip > Gate && tip % 10 == 0)
+                    Assert.True(CheckpointAccumulator.FromScratch(tip) == CheckpointAccumulator.BringTo(tip), $"history {seed}, checkpoint {tip}");
+                else if (tip > Gate && random.Next(8) != 0)
+                {
+                    var (step, at) = (0, random.Next(12) == 0 ? random.Next(1, 20) : -1);
+                    CheckpointAccumulator.FoldStepForTests = () => { if (++step == at) throw new IOException("stopped in a fold"); };
+                    try { CheckpointAccumulator.FoldTo(tip); }
+                    finally { CheckpointAccumulator.FoldStepForTests = null; }
+                    if (DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.FoldsCollection).FindAll().OrderBy(f => f["_id"].AsInt32).LastOrDefault() is { } last)
+                        stops.UnionWith(last["Regions"].AsArray.Select(r => r["PartialTag"].AsString).Append(last["PartialTag"].AsString));
+                }
+                foreach (var db in sources.Select(s => s.Db()!).Distinct())
+                {
+                    Assert.True(db.BeginTrans());                                       // none left open on this thread
+                    db.Rollback();
+                }
+                var epochStart = tip - tip % 10;
+                if (tip > epochStart && random.Next(5) == 0)                            // a rollback of a few blocks
+                {
+                    var target = Math.Max(epochStart, tip - random.Next(1, 4));
+                    PutBack(tip, target);
+                    h = target + 1;
+                    continue;
+                }
+                before[h] = new();
+                var writes = random.Next(6) == 0 ? random.Next(50, 120) : random.Next(0, 30);
+                for (var w = 0; w < writes; w++) Write(h, random.Next(sources.Count), random.Next(30));
+                h++;
+            }
+        }
+
+        /// <summary>
         /// Each block's fold reads the keys the block before wrote, no more; the checkpoint then reads only the last block's.
         /// A fold whose block was replaced is not used. A block that writes more keys than a fold's budget is folded anyway, and
         /// the blocks after it fold as before. The commitment is the one built whole throughout.

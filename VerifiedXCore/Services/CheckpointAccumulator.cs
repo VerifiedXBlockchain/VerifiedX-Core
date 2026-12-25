@@ -963,6 +963,7 @@ namespace VerifiedXCore.Services
                     reads.Took(Refresh(s.Tag, Source(sdb, s.Coll, s.Tag), e["Key"], CheckpointCommitment.DefaultFields(s.Tag, sdb), healing: true, spell: spelling).Sum(WorkOf));
                 }
                 Flush();
+                reads.End();
                 if (inTransaction) d.Commit();
             }
             catch
@@ -1224,15 +1225,15 @@ namespace VerifiedXCore.Services
         /// (<see cref="Took"/>), of all stores together: none stays open while only another store is read. A store already in a
         /// transaction of this thread is read in that one, so with what that one wrote.
         /// </summary>
-        private sealed class ReadTransactions : IDisposable
+        internal sealed class ReadTransactions : IDisposable
         {
-            private readonly Dictionary<LiteDatabase, bool> _begun = new();
+            private readonly Dictionary<ILiteDatabase, bool> _begun = new();
             private long _reads;
 
             /// <summary>Before each read of a store, with no read before it still going on.</summary>
-            public void Next(LiteDatabase db)
+            public void Next(ILiteDatabase db)
             {
-                if (_reads >= SeeksPerReadTransaction) Dispose();
+                if (_reads >= SeeksPerReadTransaction) End();
                 _reads++;
                 if (!_begun.ContainsKey(db)) _begun[db] = db.BeginTrans();
             }
@@ -1240,11 +1241,24 @@ namespace VerifiedXCore.Services
             /// <summary>After rows of this work were read whole (<see cref="WorkOf"/>): counted as the small rows they are worth.</summary>
             public void Took(long work) => _reads += work / RowUnit;
 
-            public void Dispose()
+            /// <summary>Ends every one, also when one of them fails to; the first failure is thrown then.</summary>
+            public void End()
             {
-                foreach (var (db, begun) in _begun) if (begun) db.Rollback();
+                var open = _begun.Where(x => x.Value).Select(x => x.Key).ToList();
                 _begun.Clear();
                 _reads = 0;
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo? first = null;
+                foreach (var db in open)
+                    try { db.Rollback(); }
+                    catch (Exception ex) { first ??= System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex); }
+                first?.Throw();
+            }
+
+            /// <summary>On the way out of a failure: what fails here is logged, so that the failure itself goes on. Work that did not fail calls <see cref="End"/>.</summary>
+            public void Dispose()
+            {
+                try { End(); }
+                catch (Exception ex) { ErrorLogUtility.LogError($"A read of the state could not be ended: {ex.Message}", "CheckpointAccumulator.ReadTransactions"); }
             }
         }
 
@@ -1326,13 +1340,13 @@ namespace VerifiedXCore.Services
                     + (CheckpointCommitment.NaturalKeyOf(x.Tag) is { } natural ? ", k: $." + natural : "") + " }")).ToArray();
                 var keptElements = Elements(d);
 
+                using var reads = new ReadTransactions();                    // the rows' stores, for choosing and for folding
                 // The rows after a run's cursor through block upTo, of all kept collections merged in the folds' order (by write
                 // height, then collection, then id), taken while their work stays within the allowance (at least one). A large
                 // row is passed, not folded (passed above): one known as large is passed on its place alone, for a small row's work;
                 // one read whole and found large is passed for an eighth of its work and a small row's, about what reading it costs.
                 (Region Cursor, bool Exhausted, long Work) Run(Region region, long upTo, long allowance)
                 {
-                    using var reads = new ReadTransactions();
                     var buffers = new Queue<(long Height, string Place, BsonValue RowId, BsonDocument? Row, BsonValue? Key, long Work, bool Pass)>[sources.Count];
                     var places = new string?[sources.Count];                  // the last row read of each, to read on after it
                     var done = new bool[sources.Count];
@@ -1358,6 +1372,7 @@ namespace VerifiedXCore.Services
                         var sdb = sources[s].Db()!;
                         reads.Next(sdb);
                         var listed = colls[s].Query().Where(Within(OrderOf(sources[s].Tag), from, upTo + 1)).Select(placeOnly[s]).Limit(limit).ToList();
+                        reads.End();                                         // it read the pages of every row listed, those only passed too
                         PlacesListedForTests += listed.Count;
                         long held = 0;
                         var stopped = false;
@@ -1451,6 +1466,7 @@ namespace VerifiedXCore.Services
                     Take(r, (FoldBudget - spent + gapsLeft - 1) / gapsLeft);
                 }
                 Take(newest, FoldBudget - spent);
+                reads.End();                                                 // before the fold's own transaction begins
                 // A run whose gap is all folded is joined to the next.
                 var merged = new List<Region>();
                 for (var r = 0; r < cursors.Count; r++)
@@ -1483,7 +1499,6 @@ namespace VerifiedXCore.Services
                 var undo = UndoEntries(d);
                 var entries = 0;
                 var began = d.BeginTrans();
-                using var rowReads = new ReadTransactions();
                 try
                 {
                     // Folds a key's element from its rows now; the rows' work. The rows read are left in lastRows.
@@ -1493,12 +1508,12 @@ namespace VerifiedXCore.Services
                         var tag = sources[source].Tag;
                         KeysFoldedForTests++;
                         FoldStepForTests?.Invoke();
-                        rowReads.Next(sources[source].Db()!);
+                        reads.Next(sources[source].Db()!);
                         var rows = RowsUnder(coll, tag, taken);
                         RowsFoldReadForTests += rows.Count;
                         lastRows = rows;
                         var rowsWork = rows.Sum(WorkOf);
-                        rowReads.Took(rowsWork);
+                        reads.Took(rowsWork);
                         var key = SpelledAs(tag, taken, rows, defaults);
                         var id = ElementId(tag, key, own);
                         var kept = elements.FindById(id);
@@ -1621,6 +1636,7 @@ namespace VerifiedXCore.Services
                             ["PartialTag"] = r.Partial?.Tag ?? "", ["PartialKey"] = r.Partial?.Key ?? BsonValue.Null,
                         })),
                     });
+                    reads.End();
                     if (began) d.Commit();
                     FoldsForTests++;
                 }
