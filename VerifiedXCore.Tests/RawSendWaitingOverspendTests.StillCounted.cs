@@ -238,5 +238,340 @@ namespace VerifiedXCore.Tests
             TransactionData.GetPool().InsertSafe(Recover(0));
             Assert.True(await TransactionData.DoubleSpendReplayCheck(Recover(1)));
         }
+
+        // ── Submitted at the same moment ───────────────────────────────────────────────────────────
+
+        /// <summary>Holds each of the first <paramref name="together"/> submissions, once judged, until all of them are.</summary>
+        private static async Task<T[]> AtOnce<T>(int together, params Func<Task<T>>[] submissions)
+        {
+            using var judged = new Barrier(together);
+            var arrived = 0;
+            TransactionData.BeforeSubmittedAdmittedForTests = () => { if (Interlocked.Increment(ref arrived) <= together) judged.SignalAndWait(TimeSpan.FromSeconds(20)); };
+            try { return await Task.WhenAll(submissions.Select(s => Task.Run(s))); }
+            finally { TransactionData.BeforeSubmittedAdmittedForTests = null; }
+        }
+
+        [Fact]
+        public async Task TwoPaymentsSubmittedAtOnceThatDoNotFitTogether_OneIsAnsweredAsSent()
+        {
+            BalanceIsNow(100M);
+            var (first, second) = (Pay(60M, 0), Pay(60M, 1));
+
+            var answers = await AtOnce(2, () => Submit(first), () => Submit(second));
+
+            var sent = Assert.Single(answers, a => (string?)a["Result"] == "Success");
+            var refused = Assert.Single(answers, a => (string?)a["Result"] == "Fail");
+            Assert.StartsWith("Not broadcast: together with", (string?)refused["Message"]);
+            Assert.Equal((string?)sent["Hash"], Assert.Single(Pooled()));
+        }
+
+        [Fact]
+        public async Task ManyPaymentsSubmittedAtOnceThatFit_AreAllSent()
+        {
+            var payments = Enumerable.Range(0, 8).Select(i => Pay(10M + i / 10M, i)).ToArray();
+
+            var answers = await AtOnce(payments.Length, payments.Select(p => (Func<Task<JObject>>)(() => Submit(p))).ToArray());
+
+            Assert.All(answers, a => Assert.True((string?)a["Result"] == "Success", a.ToString(Formatting.None)));
+            Assert.Equal(payments.Length, Pooled().Length);
+        }
+
+        private async Task<RawVBTCTxSubmission> BuiltVbtc(VBTCController api, decimal amount)
+        {
+            var built = JObject.Parse(await api.GetRawTransferVBTCData(new VBTCTransferPayload { FromAddress = _sender.Address, ToAddress = _other.Address, SmartContractUID = Vault, Amount = amount }));
+            Assert.True((bool?)built["Success"] == true, built.ToString(Formatting.None));
+            var hash = (string)built["Hash"]!;
+            return new RawVBTCTxSubmission { Hash = hash, Signature = SignatureService.CreateSignature(hash, _sender.Key, _sender.Pub), PublicKey = _sender.Pub };
+        }
+
+        [Fact]
+        public async Task TwoVbtcTransfersSubmittedAtOnceThatDoNotFitTogether_OneIsAnsweredAsSent_AndTheOthersBuildIsKept()
+        {
+            var api = new VBTCController();
+            var (first, second) = (await BuiltVbtc(api, 0.7M), await BuiltVbtc(api, 0.8M)); // of 1.2
+
+            var answers = await AtOnce(2, async () => JObject.Parse(await api.SendRawTransferVBTCTx(first)), async () => JObject.Parse(await api.SendRawTransferVBTCTx(second)));
+
+            var sent = Assert.Single(answers, a => (bool)a["Success"]!);
+            Assert.StartsWith("Not broadcast: together with", (string?)Assert.Single(answers, a => !(bool)a["Success"]!)["Message"]);
+            Assert.Equal((string?)sent["Hash"], Assert.Single(Pooled()));
+            var refused = (string?)sent["Hash"] == first.Hash ? second : first;
+            Assert.Null(TransactionData.GetTxByHash(refused.Hash));    // nothing of it is in the wallet
+
+            // Once the other is gone, the same build is sent.
+            TransactionData.GetPool().DeleteAll();
+            var again = JObject.Parse(await api.SendRawTransferVBTCTx(refused));
+            Assert.True((bool)again["Success"]!, again.ToString(Formatting.None));
+        }
+
+        /// <summary>A raw transfer of a reserve account held by this node is recorded by the reserve's sender, which put it in the pool itself: it now waits there already.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AReserveTransactionThatWaitsAlready_IsNotPutInThePoolTwice(bool pooled)
+        {
+            var tx = SendVbtc(0.1M, 0);
+            if (pooled) Assert.True(await TransactionData.AddToPool(tx));
+            await WalletService.SendReserveTransaction(tx, new ReserveAccount { Address = _sender.Address }, noLockUp: true, pooled: pooled);
+            Assert.Equal(tx.Hash, Assert.Single(Pooled()));
+        }
+
+        [Fact]
+        public async Task OneBuildSubmittedTwiceAtOnce_IsSentOnce()
+        {
+            var api = new VBTCController();
+            var build = await BuiltVbtc(api, 0.7M);
+
+            var answers = await AtOnce(2, async () => JObject.Parse(await api.SendRawTransferVBTCTx(build)), async () => JObject.Parse(await api.SendRawTransferVBTCTx(build)));
+
+            Assert.Single(answers, a => (bool)a["Success"]!);
+            Assert.Contains("already submitted", (string?)Assert.Single(answers, a => !(bool)a["Success"]!)["Message"]);
+            Assert.Equal(build.Hash, Assert.Single(Pooled()));
+        }
+
+        /// <summary>A vBTC route answered "broadcast" also when this node's own mempool did not take the transaction, and used up the build.</summary>
+        [Fact]
+        public async Task SendRawTransferVBTCTx_WhenTheMempoolDoesNotTakeIt_SaysSo_AndKeepsTheBuild()
+        {
+            var api = new VBTCController();
+            var build = await BuiltVbtc(api, 0.1M);
+            var pool = TransactionData.GetPool();
+            for (var i = 0; i < MempoolEvictionUtility.MaxPendingVbtcTransfersPerSender; i++) pool.InsertSafe(SendVbtc(0.0001M, i));
+
+            var refused = JObject.Parse(await api.SendRawTransferVBTCTx(build));
+
+            Assert.False((bool)refused["Success"]!);
+            Assert.Contains("vBTC transfers waiting to be mined", (string?)refused["Message"]);
+            Assert.DoesNotContain(build.Hash, Pooled());
+            Assert.Null(TransactionData.GetTxByHash(build.Hash));
+            pool.DeleteAll();
+            var sent = JObject.Parse(await api.SendRawTransferVBTCTx(build));
+            Assert.True((bool)sent["Success"]!, sent.ToString(Formatting.None));
+            Assert.Equal(build.Hash, Assert.Single(Pooled()));
+        }
+
+        [Fact]
+        public async Task TwoShieldsSubmittedAtOnceThatDoNotFitTogether_OneIsAnsweredAsSent()
+        {
+            Globals.PrivateTxProofRulesHeight = 999_999_999_999; // a shield without a proof: this is about its sender's VFX
+            var to = ShieldedHdDerivation.DeriveShieldedKeyMaterial(string.Concat(Enumerable.Repeat("01", 64)), ShieldedAddressConstants.DefaultBip44CoinType, 21);
+            RawPrivateTxSubmission Built(decimal amount)
+            {
+                var build = PrivateRawTxService.BuildShield(_sender.Address, to.ZfxAddress, amount, null, null, DbContext.DB_Privacy, Globals.LastBlock.Height + 1);
+                Assert.True(build.Success, build.Message);
+                return new RawPrivateTxSubmission { Hash = build.Hash!, Signature = SignatureService.CreateSignature(build.Hash!, _sender.Key, _sender.Pub) };
+            }
+            var (first, second) = (Built(70M), Built(80M)); // of 120
+            var api = new PrivacyV1Controller();
+            // A wrong signature for a build does not replace the right one another submission of it brings.
+            Assert.True(PrivateRawTxService.TryGetPending(first.Hash, out var one) && PrivateRawTxService.TryGetPending(first.Hash, out var two) && !ReferenceEquals(one, two));
+
+            var answers = await AtOnce(2, async () => JObject.Parse(await api.SendRawPrivateTx(first)), async () => JObject.Parse(await api.SendRawPrivateTx(second)));
+
+            Assert.Single(answers, a => (bool)a["Success"]!);
+            Assert.StartsWith("Not broadcast: together with", (string?)Assert.Single(answers, a => !(bool)a["Success"]!)["Message"]);
+            Assert.Single(Pooled());
+        }
+
+        /// <summary>A transaction submitted again while it waits is answered as sent, as before, whatever came to wait after it.</summary>
+        [Fact]
+        public async Task ATransactionSubmittedAgainWhileItWaits_IsAnsweredAsSent()
+        {
+            var first = Pay(60M, 0);
+            await Waits(first);
+            await Waits(Pay(50M, 1));
+            BalanceIsNow(100M);
+            await Waits(first);
+            Assert.Equal(2, Pooled().Length);
+
+            // Signed anew, as a signer that draws a new nonce for each signature does.
+            var signature = first.Signature;
+            first.Signature = Resigned(first.Hash, first.Signature);
+            await Waits(first);
+            Assert.Equal(2, Pooled().Length);
+            Assert.Equal(signature, TransactionData.GetPool().FindOne(x => x.Hash == first.Hash).Signature);
+
+            // It still waits, and goes out once a deposit covers it: not answered as failed though its sender now holds less.
+            BalanceIsNow(40M);
+            await Waits(first);
+            Assert.Equal(2, Pooled().Length);
+        }
+
+        /// <summary>The same when it comes in from a peer, or is mined, while it is judged here, whatever then refuses it.</summary>
+        [Fact]
+        public async Task ATransactionThatIsSentWhileItIsJudged_IsAnsweredAsSent()
+        {
+            var tx = Pay(60M, 0);
+            var answer = await TransactionData.AdmitSubmitted(tx, () =>
+            {
+                TransactionData.GetPool().InsertSafe(tx);
+                BalanceIsNow(10M);
+                return Task.FromResult<string?>(null);
+            });
+            Assert.Equal((null, false), answer);
+
+            // Mined under rules that read its amount otherwise than the next block does.
+            var prior = Globals.CanonicalInputHeight;
+            var old = Signed(TransactionType.VBTC_V2_TRANSFER, 0M, 1, new { Function = "TransferVBTCV2()" });
+            old.Amount = 0M;
+            old.Build();
+            old.Amount = 0.0M;
+            Globals.CanonicalInputHeight = Globals.LastBlock.Height;
+            Globals.MemBlocks[old.Hash] = Globals.LastBlock.Height - 1;
+            try { Assert.Equal((null, false), await TransactionData.AdmitSubmitted(old, () => Task.FromResult<string?>("refused"))); }
+            finally
+            {
+                Globals.CanonicalInputHeight = prior;
+                Globals.MemBlocks.TryRemove(old.Hash, out _);
+            }
+        }
+
+        private string Resigned(string hash, string before)
+        {
+            var again = VerifiedXCore.EllipticCurve.Ecdsa.sign(hash, _sender.Key).toBase64() + "." + before.Split('.')[1];
+            Assert.NotEqual(before, again);
+            return again;
+        }
+
+        /// <summary>
+        /// A caller whose first submission timed out submits again: told that it failed, or that there is no build, it would
+        /// build and send a second payment.
+        /// </summary>
+        [Fact]
+        public async Task ATransactionSubmittedAgainAfterItIsMined_IsNotAnsweredAsFailed()
+        {
+            var api = new VBTCController();
+            var (payment, build) = (Pay(60M, 0), await BuiltVbtc(api, 0.7M));
+            await Waits(payment);
+            Assert.True((bool)JObject.Parse(await api.SendRawTransferVBTCTx(build))["Success"]!);
+
+            async Task AlreadySubmitted() => Assert.Equal($"Transaction {build.Hash} was already submitted.", (string?)JObject.Parse(await api.SendRawTransferVBTCTx(build))["Message"]);
+            await AlreadySubmitted();
+            foreach (var hash in new[] { payment.Hash, build.Hash }) Globals.MemBlocks[hash] = Globals.LastBlock.Height;
+            try
+            {
+                TransactionData.GetPool().DeleteAll();
+                await Mined(payment); // it leaves less than it takes: judged again, it would be refused for its sender's balance
+                Assert.InRange(Holds(), 0M, 60M);
+                var again = await Submit(payment);
+                Assert.Equal(("Success", payment.Hash), ((string?)again["Result"], (string?)again["Hash"]));
+                await AlreadySubmitted();
+                Assert.Empty(Pooled());
+
+                // Another transaction that names a mined one's hash was never sent.
+                var forged = Pay(1M, 5);
+                forged.Hash = payment.Hash;
+                Assert.Equal("Fail", (string?)(await Submit(forged))["Result"]);
+                var unshield = new Transaction
+                {
+                    Hash = payment.Hash, FromAddress = PrivacyConstants.ShieldedPoolAddress, ToAddress = _other.Address, Amount = 500M, Fee = 0.1M, Data = "{}",
+                    TransactionType = TransactionType.VFX_UNSHIELD, Timestamp = TimeUtil.GetTime(), Signature = "x",
+                };
+                Assert.Equal("Fail", (string?)(await Submit(unshield))["Result"]);
+            }
+            finally { foreach (var hash in new[] { payment.Hash, build.Hash }) Globals.MemBlocks.TryRemove(hash, out _); }
+
+            var unknown = new RawVBTCTxSubmission { Hash = new string('a', 64), Signature = build.Signature, PublicKey = build.PublicKey };
+            Assert.StartsWith("No pending transaction found", (string?)JObject.Parse(await api.SendRawTransferVBTCTx(unknown))["Message"]);
+        }
+
+        /// <summary>It waits in the mempool and goes out: a fault in this node's own wallet records does not make the answer "not sent".</summary>
+        [Fact]
+        public async Task ASubmittedTransactionThatWaits_IsAnsweredAsSent_WhenThisNodesWalletCanNotRecordIt()
+        {
+            var api = new VBTCController();
+            var build = await BuiltVbtc(api, 0.7M);
+            TransactionData.BeforeSubmittedAdmittedForTests = () => DbContext.DB_Wallet.Dispose();
+            JObject answer;
+            try { answer = JObject.Parse(await api.SendRawTransferVBTCTx(build)); }
+            finally { TransactionData.BeforeSubmittedAdmittedForTests = null; }
+
+            Assert.True((bool)answer["Success"]!, answer.ToString(Formatting.None));
+            Assert.Equal(build.Hash, Assert.Single(Pooled()));
+        }
+
+        /// <summary>The same of a reserve's transfer, which looks its account up in the wallet first.</summary>
+        [Fact]
+        public async Task ASubmittedReserveTransferThatWaits_IsAnsweredAsSent_WhenThisNodesWalletCanNotBeRead()
+        {
+            var api = new VBTCController();
+            var (key, pub, _) = NewKey();
+            while (!ReserveAccount.GetHumanAddress(pub).StartsWith("xRBX")) (key, pub, _) = NewKey();
+            var reserve = ReserveAccount.GetHumanAddress(pub);
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = reserve, Balance = 10M, Nonce = 0 });
+            var vault = SmartContractStateTrei.GetSmartContractState(Vault)!;
+            vault.SCStateTreiTokenizationTXes!.Add(new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = reserve, Amount = 1M });
+            SmartContractStateTrei.UpdateSmartContract(vault);
+            var built = JObject.Parse(await api.GetRawTransferVBTCData(new VBTCTransferPayload { FromAddress = reserve, ToAddress = _other.Address, SmartContractUID = Vault, Amount = 0.5M }));
+            Assert.True((bool?)built["Success"] == true, built.ToString(Formatting.None));
+            var hash = (string)built["Hash"]!;
+
+            TransactionData.BeforeSubmittedAdmittedForTests = () => DbContext.DB_Wallet.Dispose();
+            JObject answer;
+            try { answer = JObject.Parse(await api.SendRawTransferVBTCTx(new RawVBTCTxSubmission { Hash = hash, Signature = SignatureService.CreateSignature(hash, key, pub), PublicKey = pub })); }
+            finally { TransactionData.BeforeSubmittedAdmittedForTests = null; }
+
+            Assert.True((bool)answer["Success"]!, answer.ToString(Formatting.None));
+            Assert.Equal(hash, Assert.Single(Pooled()));
+        }
+
+        /// <summary>All shielded transactions name one sender: another person's, coming in while one is judged, is no reason to judge it again.</summary>
+        [Fact]
+        public async Task AShieldedTransaction_IsJudgedOnce_HoweverManyOfOthersComeIn()
+        {
+            Transaction Private() => new()
+            {
+                Hash = Guid.NewGuid().ToString("N"), FromAddress = PrivacyConstants.ShieldedPoolAddress, ToAddress = PrivacyConstants.ShieldedPoolAddress, Fee = 0.1M, Data = "{}",
+                TransactionType = TransactionType.VFX_PRIVATE_TRANSFER, Timestamp = TimeUtil.GetTime(), Signature = PrivacyConstants.PlonkSignatureSentinel,
+            };
+            var judged = 0;
+            TransactionData.BeforeSubmittedAdmittedForTests = () => TransactionData.GetPool().InsertSafe(Private());
+            try { await TransactionData.AdmitSubmitted(Private(), () => { judged++; return Task.FromResult<string?>(null); }); }
+            finally { TransactionData.BeforeSubmittedAdmittedForTests = null; }
+            Assert.Equal(1, judged);
+        }
+
+        // ── What it is advised ─────────────────────────────────────────────────────────────────────
+
+        [Fact]
+        public async Task SendRawTransaction_ThatOverspendsByItself_BesideAnUnrelatedWaitingPayment_IsNotToldToSubmitItAgain()
+        {
+            await Waits(Pay(1M, 0));
+            var sigInput = "raw" + Guid.NewGuid().ToString("N")[..8];
+            var input = new VBTCTransferInput
+            {
+                SCUID = V1Vault, FromAddress = _sender.Address, Amount = 5M,
+                Signature = SignatureService.CreateSignature(sigInput + _other.Address + _sender.Address, _sender.Key, _sender.Pub),
+            };
+
+            var message = await IsRefusedHereAndByAPeer(Signed(TransactionType.TKNZ_TX, 0M, 1, new { Function = "TransferCoinMulti()", Inputs = new[] { input, input }, Amount = 10M, SignatureInput = sigInput }));
+
+            Assert.StartsWith("Not broadcast: by itself it would overspend", message);
+            Assert.DoesNotContain("again", message);
+        }
+
+        /// <summary>A reserve registers once: a second Register() beside a waiting one is not told to come again.</summary>
+        [Fact]
+        public async Task ASecondRegisterOfAReserve_IsNotToldToSubmitItAgain()
+        {
+            var prior = Globals.PathAuditRulesHeight;
+            Globals.PathAuditRulesHeight = 0;
+            try
+            {
+                const string reserve = "xRBXreserveThatRegistersTwice0000000";
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = reserve, Balance = 10M, Nonce = 0 });
+                Transaction Register(long nonce) => new()
+                {
+                    Hash = Guid.NewGuid().ToString("N"), FromAddress = reserve, ToAddress = "Reserve_Base", Amount = 0M, Fee = 0.00001M, Nonce = nonce, TransactionType = TransactionType.RESERVE,
+                    Timestamp = TimeUtil.GetTime(), Signature = "s", Data = JsonConvert.SerializeObject(new { Function = "Register()", RecoveryAddress = _other.Address }),
+                };
+                TransactionData.GetPool().InsertSafe(Register(0));
+                var (refused, _) = await TransactionData.AdmitSubmitted(Register(1), () => Task.FromResult<string?>(null));
+                Assert.StartsWith("Not broadcast: ", refused);
+                Assert.Contains("more than once", refused);
+                Assert.DoesNotContain("again", refused);
+            }
+            finally { Globals.PathAuditRulesHeight = prior; }
+        }
     }
 }

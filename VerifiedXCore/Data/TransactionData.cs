@@ -1852,9 +1852,103 @@ namespace VerifiedXCore.Data
             catch { return null; }
         }
 
-        /// <summary>Whether another transaction of this one's sender waits in the mempool.</summary>
-        internal static bool AnotherOfItsSenderWaits(Transaction tx) =>
-            WaitingRows(GetPool(), x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash).Count > 0;
+        /// <summary>
+        /// Puts a transaction submitted already signed into this node's pool when a peer would take it there: no refusal once it
+        /// waits (or was mined already), otherwise the answer to give, and whether it was this call that put it there. Every raw
+        /// route comes through here. Judged beside its sender's waiting transactions first, which can ask the network, and put
+        /// in the pool under the admission lock only when none of its sender's has come in since: two submitted at the same
+        /// moment were each judged without the other, and both were answered as sent although every peer refused the second.
+        /// When one has come in it is judged again.
+        /// </summary>
+        /// <param name="verified">Judges the transaction by the rules (TransactionValidatorService.VerifyTX) and gives the route's own answer when they refuse it, or null.</param>
+        internal static async Task<(string? Refused, bool Added)> AdmitSubmitted(Transaction tx, Func<Task<string?>> verified)
+        {
+            try
+            {
+                // Submitted again while it waits or once it is mined, perhaps signed anew, it is sent already, and answered so
+                // whatever the rules would say of it now: its own payment may have left its sender less than it takes. Asked again
+                // when it is refused: it may have come in, or been mined, while it was judged.
+                if (WasSubmitted(tx)) return (null, false);
+                var answer = await JudgeAndAdmit(tx, verified);
+                return answer.Refused != null && WasSubmitted(tx) ? (null, false) : answer;
+            }
+            finally
+            {
+                MempoolNullifierTracker.ReleaseClaimsIfNotPooled(tx.Hash); // refused: claims nothing
+            }
+        }
+
+        private static async Task<(string? Refused, bool Added)> JudgeAndAdmit(Transaction tx, Func<Task<string?>> verified)
+        {
+            var pool = GetPool();
+            for (var judged = 0; judged < MostSubmittedJudgements; judged++)
+            {
+                // Read before anything is judged: what comes in from here on may not have been judged with.
+                var beside = OthersOfItsSender(tx, pool);
+                if (await verified() is { } refused) return (refused, false);
+                tx.TransactionRating = await TransactionRatingService.GetTransactionRating(tx); // the node's own; one supplied by the caller is ignored
+                if (tx.TransactionRating == TransactionRating.F) return ("Transaction was rated F and cannot be added to the mempool.", false);
+                if (PendingOverspendReason(tx) is { } overspend) return (NotBroadcast(tx, overspend, pool), false);
+                BeforeSubmittedAdmittedForTests?.Invoke();
+                lock (MempoolEvictionUtility.AdmitLock)
+                {
+                    if (WasSubmitted(tx)) return (null, false);
+                    if (!OthersOfItsSender(tx, pool).IsSubsetOf(beside)) continue;
+                    if (IsPoolConflict(tx)) return ("Transaction conflicts with one already in the mempool.", false);
+                    return MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason) ? (null, true) : ($"Transaction was not admitted to the mempool: {reason}", false);
+                }
+            }
+            return ("Not broadcast: other transactions of this address kept coming in while it was judged. Submit it again.", false);
+        }
+
+        /// <summary>Each judgement after the first follows another transaction of the sender's that got in, so this is not reached but by a sender that never stops.</summary>
+        private const int MostSubmittedJudgements = 100;
+
+        /// <summary>Tests only: runs once a submitted transaction is judged, before it is put in the pool.</summary>
+        internal static Action? BeforeSubmittedAdmittedForTests;
+
+        /// <summary>The hashes of its sender's other waiting transactions; none for one whose sender is a name that others share (the shielded pool's).</summary>
+        private static HashSet<string> OthersOfItsSender(Transaction tx, LiteDB.ILiteCollection<Transaction> pool) =>
+            LedgerIntegrityRules.ProposalCutSender(tx) == null ? new HashSet<string>()
+            : WaitingRows(pool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash).Select(x => x.Hash).ToHashSet(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Records and sends a transaction a raw route has put in the pool. It goes out whatever fails here (a waiting transaction
+        /// is sent again until it is mined), so a fault in this node's own records is logged and not answered: told that it was
+        /// not sent, the caller would build and send a second one.
+        /// </summary>
+        internal static async Task SendSubmitted(Transaction tx, Func<Task>? record = null, Func<Task>? send = null)
+        {
+            send ??= () => P2P.P2PClient.SendTXMempool(tx);
+            foreach (var step in new[] { record, send })
+            {
+                try { if (step != null) await step(); }
+                catch (Exception ex) { ErrorLogUtility.LogError($"{tx.Hash} waits in the mempool; recording or sending it failed: {ex}", "TransactionData.SendSubmitted()"); }
+            }
+        }
+
+        /// <summary>Whether a transaction with this hash waits in this node's mempool or was mined in one of its last blocks: a raw build of it is used up.</summary>
+        internal static bool WasSubmitted(string? hash) =>
+            !string.IsNullOrWhiteSpace(hash) && (Globals.MemBlocks.ContainsKey(hash) || GetPool()?.FindOne(x => x.Hash == hash)?.Hash == hash);
+
+        /// <summary>The same of the transaction submitted: what waits or was mined under its hash is this one, not another whose hash it names.</summary>
+        private static bool WasSubmitted(Transaction tx)
+        {
+            // Read by the rules of the block that took it.
+            var height = Globals.MemBlocks.TryGetValue(tx.Hash ?? "", out var minedAt) ? minedAt : (Globals.LastBlock?.Height ?? 0) + 1;
+            return WasSubmitted(tx.Hash) && (PrivateTransactionTypes.IsPrivateTransaction(tx.TransactionType)
+                ? PrivateTransactionValidatorService.VerifyPrivateHash(tx, height) : ForkCorrectionService.HashMatchesStrictly(tx, height));
+        }
+
+        /// <summary>
+        /// What a raw route answers a transaction refused for <paramref name="reason"/> (<see cref="PendingOverspendReason"/>). It is
+        /// advised to be submitted again only when that can help: not when the transaction overspends with none of its sender's
+        /// others beside it, nor when it is a second reserve call of a kind that waits.
+        /// </summary>
+        private static string NotBroadcast(Transaction tx, string reason, LiteDB.ILiteCollection<Transaction> pool) =>
+            OverspendWithWaiting(tx, new List<WaitingRow>(), pool) is { } alone ? $"Not broadcast: by itself it would overspend ({alone})."
+            : SameBlockDebitGuard.IsReserveRecover(tx) || SameBlockDebitGuard.IsReserveRegister(tx, null) ? $"Not broadcast: {reason}"
+            : $"Not broadcast: together with this address's transactions still waiting to be mined it would overspend ({reason}). Submit it again once they are mined, if the address then still holds enough for it.";
 
         /// <summary>Reads a row passed to the debit guard without its Data whole, by its id (null when it is gone).</summary>
         private static Func<Transaction, Transaction?> WholeRowOf(LiteDB.ILiteCollection<Transaction> pool) => row => pool.FindById(row.Id);

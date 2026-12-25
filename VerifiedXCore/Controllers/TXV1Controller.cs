@@ -1145,59 +1145,31 @@ namespace VerifiedXCore.Controllers
                         transaction.Signature = SignatureSpelling.NodeForm(transaction.Signature);
 
                     var twSkipVerify = transaction.TransactionType == TransactionType.TKNZ_WD_OWNER ? true : false;
-                    var result = !twSkipVerify ? await TransactionValidatorService.VerifyTX(transaction) : await TransactionValidatorService.VerifyTX(transaction, false, false, true);
-                    if (result.Item1 == true)
+                    var (refused, added) = await TransactionData.AdmitSubmitted(transaction, async () =>
                     {
+                        var result = !twSkipVerify ? await TransactionValidatorService.VerifyTX(transaction) : await TransactionValidatorService.VerifyTX(transaction, false, false, true);
+                        if (!result.Item1)
+                            return "Transaction was not verified.";
                         // A bridge lock sent raw is held to what this node asks of one it makes itself: Base's signers can mint it.
-                        if (transaction.TransactionType == TransactionType.VBTC_V2_BRIDGE_LOCK
-                            && await VerifiedXCore.Bitcoin.Services.BaseMintReadiness.RefusalAsync() is { } cannotMint)
+                        return transaction.TransactionType == TransactionType.VBTC_V2_BRIDGE_LOCK ? await VerifiedXCore.Bitcoin.Services.BaseMintReadiness.RefusalAsync() : null;
+                    });
+                    if (refused != null)
+                        return JsonConvert.SerializeObject(new { Result = "Fail", Message = refused });
+                    // Submitted again once it is mined, it is as sent as one submitted again while it waits: told that it failed, the caller would send a second one.
+                    if (!added && Globals.MemBlocks.ContainsKey(transaction.Hash))
+                        return JsonConvert.SerializeObject(new { Result = "Success", Message = "Transaction has already been mined.", Hash = transaction.Hash });
+
+                    await TransactionData.SendSubmitted(transaction,
+                        // A sale completion sent raw uses this wallet's bid, as one built here does.
+                        record: () => { VerifiedXCore.Models.DST.Bid.MarkUsedByCompletion(transaction); return Task.CompletedTask; },
+                        // Submitted again while it waits, it goes out again as it waits: this copy was not judged.
+                        send: added ? null : async () =>
                         {
-                            VerifiedXCore.Privacy.MempoolNullifierTracker.ReleaseClaimsIfNotPooled(transaction.Hash); // refused: claims nothing
-                            return JsonConvert.SerializeObject(new { Result = "Fail", Message = cannotMint });
-                        }
+                            var waiting = TransactionData.GetPool().FindOne(x => x.Hash == transaction.Hash);
+                            if (waiting?.Amount == transaction.Amount && waiting.Fee == transaction.Fee) await P2PClient.SendTXMempool(waiting);
+                        });
 
-                        // The node rates the transaction itself; a rating supplied by the caller is ignored.
-                        transaction.TransactionRating = await TransactionRatingService.GetTransactionRating(transaction);
-                        if (transaction.TransactionRating == TransactionRating.F)
-                        {
-                            VerifiedXCore.Privacy.MempoolNullifierTracker.ReleaseClaimsIfNotPooled(transaction.Hash); // refused: claims nothing
-                            return JsonConvert.SerializeObject(new { Result = "Fail", Message = "Transaction was rated F and cannot be added to the mempool." });
-                        }
-
-                        // What every peer checks on receipt: with this sender's transactions already waiting it must not overspend.
-                        var waitingOverspend = TransactionData.PendingOverspendReason(transaction);
-                        if (waitingOverspend != null)
-                        {
-                            VerifiedXCore.Privacy.MempoolNullifierTracker.ReleaseClaimsIfNotPooled(transaction.Hash); // refused: claims nothing (round 27)
-                            var notBroadcast = TransactionData.AnotherOfItsSenderWaits(transaction)
-                                ? $"Not broadcast: together with this address's transactions still waiting to be mined it would overspend ({waitingOverspend}). Submit it again once they are mined."
-                                : $"Not broadcast: by itself it would overspend ({waitingOverspend}).";
-                            return JsonConvert.SerializeObject(new { Result = "Fail", Message = notBroadcast });
-                        }
-
-                        if (TransactionData.IsPoolConflict(transaction))
-                        {
-                            VerifiedXCore.Privacy.MempoolNullifierTracker.ReleaseClaimsIfNotPooled(transaction.Hash); // refused: claims nothing
-                            return JsonConvert.SerializeObject(new { Result = "Fail", Message = "Transaction conflicts with one already in the mempool." });
-                        }
-
-                        // Checked and inserted in one locked step, as on the peer paths.
-                        if (!MempoolEvictionUtility.TryAdmitAndInsert(transaction, TransactionData.GetPool(), out var admissionReason))
-                        {
-                            VerifiedXCore.Privacy.MempoolNullifierTracker.ReleaseClaimsIfNotPooled(transaction.Hash); // refused: claims nothing
-                            return JsonConvert.SerializeObject(new { Result = "Fail", Message = $"Transaction was not admitted to the mempool: {admissionReason}" });
-                        }
-
-                        VerifiedXCore.Models.DST.Bid.MarkUsedByCompletion(transaction);   // a sale completion sent raw uses this wallet's bid, as one built here does
-                        await P2PClient.SendTXMempool(transaction);//send out to mempool
-
-                        output = JsonConvert.SerializeObject(new { Result = "Success", Message = $"Transaction has been broadcasted.", Hash = transaction.Hash });
-                    }
-                    else
-                    {
-                        VerifiedXCore.Privacy.MempoolNullifierTracker.ReleaseClaimsIfNotPooled(transaction.Hash); // refused: claims nothing (round 28)
-                        output = JsonConvert.SerializeObject(new { Result = "Fail", Message = $"Transaction was not verified." });
-                    }
+                    output = JsonConvert.SerializeObject(new { Result = "Success", Message = $"Transaction has been broadcasted.", Hash = transaction.Hash });
                 }
                 else
                 {

@@ -2842,6 +2842,41 @@ namespace VerifiedXCore.Bitcoin.Controllers
         #region Raw Transaction Endpoints (Web Wallet / External Signer)
 
         /// <summary>
+        /// Puts a submitted vBTC transaction into this node's mempool (<see cref="TransactionData.AdmitSubmitted"/>) and claims its
+        /// build: null when the caller is to record and send it, otherwise the answer to give. Claimed only once it waits in the
+        /// mempool: a build that was refused is kept, so a wrong signature can be corrected and one refused beside its sender's
+        /// others submitted again. Of two submissions of one build, the one that put it there sends it.
+        /// </summary>
+        private static async Task<string?> AdmitRawVbtc(Transaction pendingTx, bool oneWaitingPerSender = false)
+        {
+            var (refused, added) = await TransactionData.AdmitSubmitted(pendingTx, async () =>
+            {
+                var (valid, reason) = await TransactionValidatorService.VerifyTX(pendingTx);
+                if (!valid)
+                    return $"Transaction verification failed: {reason}";
+                return oneWaitingPerSender ? AccountStateTrei.NonceForOwnTransaction(pendingTx.FromAddress).Waits : null;
+            });
+            if (refused != null) return refused;
+            _pendingRawVbtcTxs.TryRemove(pendingTx.Hash, out _);
+            return added ? null : AlreadySubmitted(pendingTx.Hash);
+        }
+
+        private static string AlreadySubmitted(string hash) => $"Transaction {hash} was already submitted.";
+
+        /// <summary>What a submission with no build is answered: that it was submitted already when it was, so that its caller does not build and send a second one.</summary>
+        private static string NoBuild(string hash, string otherwise) =>
+            JsonConvert.SerializeObject(new { Success = false, Message = TransactionData.WasSubmitted(hash) ? AlreadySubmitted(hash) : otherwise });
+
+        /// <summary>Records a raw vBTC transaction that waits in this node's mempool in its wallet, and sends it.</summary>
+        private static Task SendRawVbtc(Transaction tx) => TransactionData.SendSubmitted(tx, async () =>
+        {
+            await TransactionData.AddTxToWallet(tx, true);
+            // Externally-keyed xRBX senders have neither an Account nor a local ReserveAccount row: no local balance to keep.
+            if (!tx.FromAddress.StartsWith("xRBX"))
+                await AccountData.UpdateLocalBalance(tx.FromAddress, tx.Fee + tx.Amount);
+        });
+
+        /// <summary>
         /// In-memory store for unsigned vBTC transactions waiting to be signed externally.
         /// Keyed by tx Hash. Web wallet signs the Hash offline and submits via SendRaw* endpoints.
         /// </summary>
@@ -3180,44 +3215,25 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     return JsonConvert.SerializeObject(new { Success = false, Message = "Hash, Signature, and PublicKey are required" });
 
                 if (!_pendingRawVbtcTxs.TryGetValue(body.Hash, out var pendingTx))
-                    return JsonConvert.SerializeObject(new { Success = false, Message = $"No pending transaction found for hash {body.Hash}. Call GetRawTransferVBTCData first." });
+                    return NoBuild(body.Hash, $"No pending transaction found for hash {body.Hash}. Call GetRawTransferVBTCData first.");
 
                 pendingTx.Signature = body.Signature;
 
-                var (valid, reason) = await TransactionValidatorService.VerifyTX(pendingTx);
-                if (!valid)
-                    return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction verification failed: {reason}" });
-
-                // Claim the build only now that it is known-good. Removing it BEFORE verification
-                // (the old order) meant a bad signature or fee shortfall destroyed the build, and the
-                // corrected retry got a misleading "No pending transaction found". The atomic remove
-                // also stops a concurrent duplicate submit of the same hash from broadcasting twice.
-                // What every peer checks on receipt: with this sender's transactions already waiting it must not overspend.
-                var waitingOverspend = TransactionData.PendingOverspendReason(pendingTx);
-                if (waitingOverspend != null)
-                    return JsonConvert.SerializeObject(new { Success = false, Message = $"Not broadcast: together with this address's transactions still waiting to be mined it would overspend ({waitingOverspend}). Submit it again once they are mined." });
-                if (!_pendingRawVbtcTxs.TryRemove(body.Hash, out _))
-                    return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction {body.Hash} was already submitted." });
+                if (await AdmitRawVbtc(pendingTx) is { } refused)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = refused });
 
                 // Reserve (xRBX) senders have no AccountData row — dispatch through the reserve
                 // path so local fee bookkeeping hits the ReserveAccount balance instead.
-                var rawReserveAccount = pendingTx.FromAddress.StartsWith("xRBX")
-                    ? ReserveAccount.GetReserveAccountSingle(pendingTx.FromAddress)
-                    : null;
-                if (rawReserveAccount != null)
+                await TransactionData.SendSubmitted(pendingTx, send: async () =>
                 {
-                    await WalletService.SendReserveTransaction(pendingTx, rawReserveAccount, true);
-                }
-                else
-                {
-                    await TransactionData.AddTxToWallet(pendingTx, true);
-                    // Externally-keyed xRBX senders have neither an Account nor a local
-                    // ReserveAccount row — skip local balance bookkeeping entirely.
-                    if (!pendingTx.FromAddress.StartsWith("xRBX"))
-                        await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
-                    await TransactionData.AddToPool(pendingTx);
-                    await P2P.P2PClient.SendTXMempool(pendingTx);
-                }
+                    var rawReserveAccount = pendingTx.FromAddress.StartsWith("xRBX")
+                        ? ReserveAccount.GetReserveAccountSingle(pendingTx.FromAddress)
+                        : null;
+                    if (rawReserveAccount != null)
+                        await WalletService.SendReserveTransaction(pendingTx, rawReserveAccount, true, pooled: true);
+                    else
+                        await SendRawVbtc(pendingTx);
+                });
 
                 return JsonConvert.SerializeObject(new { Success = true, Hash = pendingTx.Hash, Message = "vBTC transfer transaction broadcast successfully." });
             }
@@ -3600,32 +3616,17 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     return JsonConvert.SerializeObject(new { Success = false, Message = "Hash, Signature, and PublicKey are required" });
 
                 if (!_pendingRawVbtcTxs.TryGetValue(body.Hash, out var pendingTx))
-                    return JsonConvert.SerializeObject(new { Success = false, Message = $"No pending transaction found for hash {body.Hash}. Call GetRawRequestWithdrawalTxData first." });
+                    return NoBuild(body.Hash, $"No pending transaction found for hash {body.Hash}. Call GetRawRequestWithdrawalTxData first.");
 
                 if (pendingTx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_REQUEST)
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"Invalid TX type: {pendingTx.TransactionType}" });
 
                 pendingTx.Signature = body.Signature;
 
-                var (valid, reason) = await TransactionValidatorService.VerifyTX(pendingTx);
-                if (!valid)
-                    return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction verification failed: {reason}" });
+                if (await AdmitRawVbtc(pendingTx) is { } refused)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = refused });
 
-                // Claim the build only now that it is known-good. Removing it BEFORE verification
-                // (the old order) meant a bad signature or fee shortfall destroyed the build, and the
-                // corrected retry got a misleading "No pending transaction found". The atomic remove
-                // also stops a concurrent duplicate submit of the same hash from broadcasting twice.
-                // What every peer checks on receipt: with this sender's transactions already waiting it must not overspend.
-                var waitingOverspend = TransactionData.PendingOverspendReason(pendingTx);
-                if (waitingOverspend != null)
-                    return JsonConvert.SerializeObject(new { Success = false, Message = $"Not broadcast: together with this address's transactions still waiting to be mined it would overspend ({waitingOverspend}). Submit it again once they are mined." });
-                if (!_pendingRawVbtcTxs.TryRemove(body.Hash, out _))
-                    return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction {body.Hash} was already submitted." });
-
-                await TransactionData.AddTxToWallet(pendingTx, true);
-                await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
-                await TransactionData.AddToPool(pendingTx);
-                await P2P.P2PClient.SendTXMempool(pendingTx);
+                await SendRawVbtc(pendingTx);
 
                 return JsonConvert.SerializeObject(new { Success = true, Hash = pendingTx.Hash, Message = "Withdrawal request transaction broadcast successfully." });
             }
@@ -3763,32 +3764,17 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     return JsonConvert.SerializeObject(new { Success = false, Message = "Hash, Signature, and PublicKey are required" });
 
                 if (!_pendingRawVbtcTxs.TryGetValue(body.Hash, out var pendingTx))
-                    return JsonConvert.SerializeObject(new { Success = false, Message = $"No pending transaction found for hash {body.Hash}. Call GetRawCompleteWithdrawalTxData first." });
+                    return NoBuild(body.Hash, $"No pending transaction found for hash {body.Hash}. Call GetRawCompleteWithdrawalTxData first.");
 
                 if (pendingTx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_COMPLETE)
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"Invalid TX type: {pendingTx.TransactionType}" });
 
                 pendingTx.Signature = body.Signature;
 
-                var (valid, reason) = await TransactionValidatorService.VerifyTX(pendingTx);
-                if (!valid)
-                    return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction verification failed: {reason}" });
+                if (await AdmitRawVbtc(pendingTx) is { } refused)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = refused });
 
-                // Claim the build only now that it is known-good. Removing it BEFORE verification
-                // (the old order) meant a bad signature or fee shortfall destroyed the build, and the
-                // corrected retry got a misleading "No pending transaction found". The atomic remove
-                // also stops a concurrent duplicate submit of the same hash from broadcasting twice.
-                // What every peer checks on receipt: with this sender's transactions already waiting it must not overspend.
-                var waitingOverspend = TransactionData.PendingOverspendReason(pendingTx);
-                if (waitingOverspend != null)
-                    return JsonConvert.SerializeObject(new { Success = false, Message = $"Not broadcast: together with this address's transactions still waiting to be mined it would overspend ({waitingOverspend}). Submit it again once they are mined." });
-                if (!_pendingRawVbtcTxs.TryRemove(body.Hash, out _))
-                    return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction {body.Hash} was already submitted." });
-
-                await TransactionData.AddTxToWallet(pendingTx, true);
-                await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
-                await TransactionData.AddToPool(pendingTx);
-                await P2P.P2PClient.SendTXMempool(pendingTx);
+                await SendRawVbtc(pendingTx);
 
                 return JsonConvert.SerializeObject(new { Success = true, Hash = pendingTx.Hash, Message = "Withdrawal completion transaction broadcast successfully." });
             }
@@ -3901,32 +3887,17 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     return JsonConvert.SerializeObject(new { Success = false, Message = "Hash, Signature, and PublicKey are required" });
 
                 if (!_pendingRawVbtcTxs.TryGetValue(body.Hash, out var pendingTx))
-                    return JsonConvert.SerializeObject(new { Success = false, Message = $"No pending transaction found for hash {body.Hash}. Call GetRawCancelWithdrawalTxData first." });
+                    return NoBuild(body.Hash, $"No pending transaction found for hash {body.Hash}. Call GetRawCancelWithdrawalTxData first.");
 
                 if (pendingTx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_CANCEL)
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"Invalid TX type: {pendingTx.TransactionType}" });
 
                 pendingTx.Signature = body.Signature;
 
-                var (valid, reason) = await TransactionValidatorService.VerifyTX(pendingTx);
-                if (!valid)
-                    return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction verification failed: {reason}" });
+                if (await AdmitRawVbtc(pendingTx) is { } refused)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = refused });
 
-                // Claim the build only now that it is known-good. Removing it BEFORE verification
-                // (the old order) meant a bad signature or fee shortfall destroyed the build, and the
-                // corrected retry got a misleading "No pending transaction found". The atomic remove
-                // also stops a concurrent duplicate submit of the same hash from broadcasting twice.
-                // What every peer checks on receipt: with this sender's transactions already waiting it must not overspend.
-                var waitingOverspend = TransactionData.PendingOverspendReason(pendingTx);
-                if (waitingOverspend != null)
-                    return JsonConvert.SerializeObject(new { Success = false, Message = $"Not broadcast: together with this address's transactions still waiting to be mined it would overspend ({waitingOverspend}). Submit it again once they are mined." });
-                if (!_pendingRawVbtcTxs.TryRemove(body.Hash, out _))
-                    return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction {body.Hash} was already submitted." });
-
-                await TransactionData.AddTxToWallet(pendingTx, true);
-                await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
-                await TransactionData.AddToPool(pendingTx);
-                await P2P.P2PClient.SendTXMempool(pendingTx);
+                await SendRawVbtc(pendingTx);
 
                 return JsonConvert.SerializeObject(new { Success = true, Hash = pendingTx.Hash, Message = "Withdrawal cancel transaction broadcast successfully." });
             }
@@ -4094,20 +4065,14 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 if (body == null || string.IsNullOrWhiteSpace(body.Hash) || string.IsNullOrWhiteSpace(body.Signature))
                     return JsonConvert.SerializeObject(new { Success = false, Message = "Hash and Signature are required" });
                 if (!_pendingRawVbtcTxs.TryGetValue(body.Hash, out var pendingTx))
-                    return JsonConvert.SerializeObject(new { Success = false, Message = $"No pending transaction found for hash {body.Hash}. Call GetRawS3CVaultMoveTxData first." });
+                    return NoBuild(body.Hash, $"No pending transaction found for hash {body.Hash}. Call GetRawS3CVaultMoveTxData first.");
                 if (pendingTx.TransactionType != TransactionType.VBTC_V2_S3C_VAULT_MOVE)
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"Invalid TX type: {pendingTx.TransactionType}" });
                 pendingTx.Signature = body.Signature;
-                var (valid, reason) = await TransactionValidatorService.VerifyTX(pendingTx);
-                if (!valid)
-                    return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction verification failed: {reason}" });
-                var waitingOverspend = TransactionData.PendingOverspendReason(pendingTx);
-                if (waitingOverspend != null)
-                    return JsonConvert.SerializeObject(new { Success = false, Message = $"Not broadcast: together with this address's transactions still waiting to be mined it would overspend ({waitingOverspend}). Submit it again once they are mined." });
-                if (!_pendingRawVbtcTxs.TryRemove(body.Hash, out _))
-                    return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction {body.Hash} was already submitted." });
-                if (await TransactionData.SubmitOwnTransaction(pendingTx, pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount) is { } notTaken)
-                    return JsonConvert.SerializeObject(new { Success = false, Message = notTaken });
+                // Beside another of its sender's it waits its turn once nonces are enforced, as one this node makes (SubmitOwnTransaction).
+                if (await AdmitRawVbtc(pendingTx, oneWaitingPerSender: true) is { } refused)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = refused });
+                await SendRawVbtc(pendingTx);
                 return JsonConvert.SerializeObject(new { Success = true, Hash = pendingTx.Hash, Message = "Move request broadcast. Once it is mined, the owner leads the key ceremony (LeadS3CVaultMove on a node holding its key)." });
             }
             catch (Exception ex) { return JsonConvert.SerializeObject(new { Success = false, Message = $"Error: {ApiErrorText.For(ex)}" }); }
@@ -4203,7 +4168,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     return JsonConvert.SerializeObject(new { Success = false, Message = "Hash, Signature, and PublicKey are required" });
 
                 if (!_pendingRawVbtcTxs.TryGetValue(body.Hash, out var pendingTx))
-                    return JsonConvert.SerializeObject(new { Success = false, Message = $"No pending transaction found for hash {body.Hash}. Call {(release ? "GetRawReleaseWithdrawalTxData" : "GetRawBumpWithdrawalFeeTxData")} first." });
+                    return NoBuild(body.Hash, $"No pending transaction found for hash {body.Hash}. Call {(release ? "GetRawReleaseWithdrawalTxData" : "GetRawBumpWithdrawalFeeTxData")} first.");
 
                 if (pendingTx.TransactionType != TransactionType.VBTC_V2_COIN_PIN)
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"Invalid TX type: {pendingTx.TransactionType}" });
@@ -4214,22 +4179,10 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
                 pendingTx.Signature = body.Signature;
 
-                var (valid, reason) = await TransactionValidatorService.VerifyTX(pendingTx);
-                if (!valid)
-                    return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction verification failed: {reason}" });
+                if (await AdmitRawVbtc(pendingTx) is { } refused)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = refused });
 
-                // Claimed only once it is known-good, so a bad signature does not destroy the build (as for the other raw routes).
-                // What every peer checks on receipt: with this sender's transactions already waiting it must not overspend.
-                var waitingOverspend = TransactionData.PendingOverspendReason(pendingTx);
-                if (waitingOverspend != null)
-                    return JsonConvert.SerializeObject(new { Success = false, Message = $"Not broadcast: together with this address's transactions still waiting to be mined it would overspend ({waitingOverspend}). Submit it again once they are mined." });
-                if (!_pendingRawVbtcTxs.TryRemove(body.Hash, out _))
-                    return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction {body.Hash} was already submitted." });
-
-                await TransactionData.AddTxToWallet(pendingTx, true);
-                await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
-                await TransactionData.AddToPool(pendingTx);
-                await P2P.P2PClient.SendTXMempool(pendingTx);
+                await SendRawVbtc(pendingTx);
 
                 return JsonConvert.SerializeObject(new
                 {
@@ -4813,29 +4766,14 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     return JsonConvert.SerializeObject(new { Success = false, Message = "Hash, Signature, and PublicKey are required" });
 
                 if (!_pendingRawVbtcTxs.TryGetValue(body.Hash, out var pendingTx))
-                    return JsonConvert.SerializeObject(new { Success = false, Message = $"No pending transaction found for hash {body.Hash}." });
+                    return NoBuild(body.Hash, $"No pending transaction found for hash {body.Hash}.");
 
                 pendingTx.Signature = body.Signature;
 
-                var (valid, reason) = await TransactionValidatorService.VerifyTX(pendingTx);
-                if (!valid)
-                    return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction verification failed: {reason}" });
+                if (await AdmitRawVbtc(pendingTx) is { } refused)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = refused });
 
-                // Claim the build only now that it is known-good. Removing it BEFORE verification
-                // (the old order) meant a bad signature or fee shortfall destroyed the build, and the
-                // corrected retry got a misleading "No pending transaction found". The atomic remove
-                // also stops a concurrent duplicate submit of the same hash from broadcasting twice.
-                // What every peer checks on receipt: with this sender's transactions already waiting it must not overspend.
-                var waitingOverspend = TransactionData.PendingOverspendReason(pendingTx);
-                if (waitingOverspend != null)
-                    return JsonConvert.SerializeObject(new { Success = false, Message = $"Not broadcast: together with this address's transactions still waiting to be mined it would overspend ({waitingOverspend}). Submit it again once they are mined." });
-                if (!_pendingRawVbtcTxs.TryRemove(body.Hash, out _))
-                    return JsonConvert.SerializeObject(new { Success = false, Message = $"Transaction {body.Hash} was already submitted." });
-
-                await TransactionData.AddTxToWallet(pendingTx, true);
-                await AccountData.UpdateLocalBalance(pendingTx.FromAddress, pendingTx.Fee + pendingTx.Amount);
-                await TransactionData.AddToPool(pendingTx);
-                await P2P.P2PClient.SendTXMempool(pendingTx);
+                await SendRawVbtc(pendingTx);
 
                 // Mark contract as published
                 try

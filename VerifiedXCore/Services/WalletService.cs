@@ -479,11 +479,12 @@ namespace VerifiedXCore.Services
             }
         }
 
-        public static async Task SendReserveTransaction(Transaction txRequest, ReserveAccount account, bool noLockUp = false)
+        /// <param name="pooled">Whether the caller has put the transaction in this node's mempool already.</param>
+        public static async Task SendReserveTransaction(Transaction txRequest, ReserveAccount account, bool noLockUp = false, bool pooled = false)
         {
             if(!string.IsNullOrEmpty(Globals.ValidatorAddress))
             {
-                await TransactionData.AddToPool(txRequest);
+                if (!pooled) await TransactionData.AddToPool(txRequest);
                 await TransactionData.AddTxToWallet(txRequest, true);
                 if (txRequest.TransactionType == TransactionType.RESERVE || noLockUp)
                 {
@@ -497,7 +498,7 @@ namespace VerifiedXCore.Services
             }
             else
             {
-                await TransactionData.AddToPool(txRequest);
+                if (!pooled) await TransactionData.AddToPool(txRequest);
                 await TransactionData.AddTxToWallet(txRequest, true);
                 if(txRequest.TransactionType == TransactionType.RESERVE || noLockUp)
                 {
