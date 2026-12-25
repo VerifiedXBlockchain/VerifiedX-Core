@@ -64,8 +64,8 @@ namespace VerifiedXCore.Services
         /// blocks of payments and transfers, written once or again (a cheap row written again is folded where it is met,
         /// <see cref="FoldWhereMetWork"/>), and drain what is behind, and the checkpoint reads about its last block's keys; and
         /// the deletions keep up with what the folds make. Full blocks that write anew rows dearer than about seven units each
-        /// ask more than the budget, and what the folds cannot reach is left to the checkpoint. About 2.5 s at most on the
-        /// test machine.
+        /// ask more than the budget, and what the folds cannot reach is left to the checkpoint. A start that folds a full block
+        /// of 18,450 ledger rows took 5.0 s of CPU on average, 5.3 s at most (eight starts, measured on a busy machine).
         /// </summary>
         internal static int FoldBudget = 24_576;
         /// <summary>At most about how much work of rows a fold holds read from one collection ahead of what it takes (<see cref="WorkOf"/>).</summary>
