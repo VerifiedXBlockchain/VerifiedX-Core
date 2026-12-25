@@ -86,18 +86,19 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Runs the chain through <paramref name="until"/>. Each seat of <paramref name="voting"/> votes for a checkpoint from the newest
         /// justified one, as voting opens or <paramref name="delay"/> blocks later, and this node hears it; the blocks carry what
-        /// <paramref name="plan"/> says. This node takes a turn of its vote loop at every block; <paramref name="atTip"/> is asked after each.
+        /// <paramref name="plan"/> says and what is added to <paramref name="due"/>. This node takes a turn of its vote loop at every block
+        /// but those of <paramref name="noTurn"/>; <paramref name="atTip"/> is asked after each.
         /// </summary>
-        private static async Task RunCommittee(long until, Func<long, IEnumerable<Seat>> voting, Plan plan, Action<long>? atTip = null, Func<Seat, long>? delay = null)
+        private static async Task RunCommittee(long until, Func<long, IEnumerable<Seat>> voting, Plan plan, Action<long>? atTip = null, Func<Seat, long>? delay = null,
+            Func<long, bool>? noTurn = null, List<(FinalityVotePool.Received Vote, long At)>? due = null)
         {
-            var due = new List<(FinalityVotePool.Received Vote, long At)>();
+            due ??= new List<(FinalityVotePool.Received Vote, long At)>();
             for (var h = Globals.LastBlock.Height + 1; h <= until; h++)
             {
-                await FinalityVoteService.StepAsync();
+                if (noTurn?.Invoke(h - 1) != true) await FinalityVoteService.StepAsync();
                 var target = FinalityVoteService.TargetEpochAt(h - 1);
-                if (target > Finality.FirstEpoch)
+                if (target > Finality.FirstEpoch && Finality.LastJustified()!.Epoch is var source && source < target)
                 {
-                    var source = Finality.LastJustified()!.Epoch;
                     var votes = voting(target).Where(s => h - 1 == Opens(target) + (delay?.Invoke(s) ?? 0)).Select(s => Vote(s, source, target)).ToList();
                     foreach (var v in votes) Assert.Null(FinalityVotePool.Receive(v.Vote.Text, v.Signature));
                     if (votes.Count > 0) due.AddRange(plan(target, votes, h - 1));
@@ -229,6 +230,93 @@ namespace VerifiedXCore.Tests
             Assert.True(Finality.LastFinal()!.Epoch >= 90);
         }
 
+        /// <summary>
+        /// Three seats are away and the committee carries the votes of six, one fewer than needed. The tenth shows its vote to every seat
+        /// but the committee's, in time or too late for the seats to pass it on. Passed on it is carried and finality goes on; too
+        /// late it is no proof, however long the outage lasts.
+        /// </summary>
+        [Theory]
+        [InlineData(4)]
+        [InlineData(5)]
+        public async Task AVoteShownToAllButTheCommittee_IsNoProofAgainstIt(long shownAfter)
+        {
+            await NetworkWithCommittee();
+            var due = new List<(FinalityVotePool.Received Vote, long At)>();
+            FinalityVoteService.Post = (_, json) =>                                               // the committee carries what is passed on to it
+            {
+                var m = Newtonsoft.Json.JsonConvert.DeserializeObject<FinalityVoteMessage>(json)!;
+                Assert.True(FinalityVote.TryParse(m.Text, out var v, out _));
+                lock (due) if (due.All(d => d.Vote.Vote.Text != v!.Text)) due.Add((new FinalityVotePool.Received(v!, m.Signature), Globals.LastBlock.Height + 2));
+                return Task.FromResult<string?>("held");
+            };
+            var hiding = _seats[9].Address;
+            await RunCommittee(Opens(95), _ => _seats.Take(6).Append(_seats[9]), (_, votes, tip) => votes.Where(v => v.Vote.Voter != hiding).Select(v => (v, tip + 2)), NotBlamed,
+                s => s.Address == hiding ? shownAfter : 0, due: due);
+            Assert.Equal(shownAfter == 4, due.Any(d => d.Vote.Vote.Voter == hiding));
+            Assert.Equal(shownAfter == 4, Finality.LastFinal()!.Epoch >= 90);
+        }
+
+        /// <summary>
+        /// The blocks after each checkpoint come so fast that every vote is heard too late to be passed on. A committee that carries none is
+        /// replaced all the same: so many voters do not hide theirs.
+        /// </summary>
+        [Fact]
+        public async Task VotesAllHeardLate_AndNoneCarried_AreAProof()
+        {
+            await NetworkWithCommittee();
+            await RunCommittee(Opens(75), _ => _seats, (_, votes, _) => votes.Take(0).Select(v => (v, 0L)), tip => Finality.CommitteeCensorsVotes(tip), _ => 5);
+            Assert.StartsWith("no checkpoint justified", Finality.CommitteeCensorsVotes(Globals.LastBlock.Height));
+        }
+
+        /// <summary>
+        /// For each checkpoint whose votes it holds back the committee makes the six blocks up to the opening of voting at once, so this
+        /// node's loop takes no turn in them and sees the tip jump. It is replaced as one that does not.
+        /// </summary>
+        [Fact]
+        public async Task BlocksMadeManyAtOnce_DoNotHideWhatIsHeldBack()
+        {
+            await NetworkWithCommittee();
+            await RunCommittee(Opens(75), _ => _seats, Dishonest(Carrying.EveryOther), noTurn: tip => FinalityVoteService.TargetEpochAt(tip + 6) is var t && t % 2 == 1 && tip > Opens(t) - 6 && tip < Opens(t));
+            var answer = await Probe(Office);
+            Assert.False(answer.Ack);
+            Assert.StartsWith("finality:", answer.Reason);
+        }
+
+        /// <summary>
+        /// Five seats, this node's among them, are cut off from the others at every second checkpoint until voting for the next has begun.
+        /// They hear each other's votes in time, by their own tip, and the committee never gets them. This node had no turn to pass
+        /// them on in, and does not blame the committee.
+        /// </summary>
+        [Fact]
+        public async Task ANodeThatWasCutOff_DoesNotBlameTheCommittee()
+        {
+            await NetworkWithCommittee();
+            var cut = _seats.Skip(5).Select(s => s.Address).ToHashSet();
+            await RunCommittee(Opens(90), _ => _seats, (target, votes, tip) => votes.Where(v => target % 2 == 0 || !cut.Contains(v.Vote.Voter)).Select(v => (v, tip + 2)), NotBlamed,
+                noTurn: tip => FinalityVoteService.TargetEpochAt(tip) is var t && (t % 2 == 1 ? tip > Opens(t) : tip == Opens(t)));
+            Assert.Equal(61, Finality.LastFinal()!.Epoch);
+        }
+
+        /// <summary>
+        /// Seven seats vote from a justified checkpoint older than the newest, and show it to all but the committee. The seats do not pass such
+        /// votes on, so they are no proof.
+        /// </summary>
+        [Fact]
+        public async Task VotesFromAnOlderSource_AreNoProofAgainstTheCommittee()
+        {
+            await NetworkWithCommittee();
+            Assert.Equal(62, Finality.LastJustified()!.Epoch);
+            for (var h = Globals.LastBlock.Height + 1; h <= Opens(80); h++)
+            {
+                await FinalityVoteService.StepAsync();
+                var target = FinalityVoteService.TargetEpochAt(h - 1);
+                if (h - 1 == Opens(target))
+                    foreach (var v in _seats.Skip(3).Select(s => Vote(s, 61, target))) Assert.Null(FinalityVotePool.Receive(v.Vote.Text, v.Signature));
+                await Apply(h);
+                NotBlamed(h);
+            }
+        }
+
         private static FinalityVotePool.Received NoBlockTakes(FinalityVotePool.Received vote, Seat s, char other)
         {
             var v = vote.Vote;
@@ -248,6 +336,38 @@ namespace VerifiedXCore.Tests
             Assert.Equal(good.Vote.Text, carried.Vote.Text);
             await Apply(Globals.LastBlock.Height + 1, VotesTx(new List<FinalityVotePool.Received> { carried }, Globals.LastBlock.Height + 1));
             Assert.True(Finality.VoteCarried(63, _seats[9].Address));
+        }
+
+        /// <summary>
+        /// Three seats fill the committee's room for their votes with ones no block takes and show everyone else the good one, each once.
+        /// That is two votes for a checkpoint: they are slashed for it, and count against the committee no more.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task VotersSlashedSince_AreNoProofAgainstTheCommittee(bool everySecondJustified)
+        {
+            await NetworkWithCommittee();
+            var bad = _seats.Skip(7).ToList();
+            var used = 0;
+            var slash = new List<(string Voter, long At)>();
+            await RunCommittee(Opens(76), t => _seats.Take(6).Concat(t < 67 ? Array.Empty<Seat>() : t % 2 == 1 || everySecondJustified ? bad.Skip(used).Take(1) : Array.Empty<Seat>()), (t, votes, tip) =>
+            {
+                var hidden = t % 2 == 1 ? votes.Skip(6).ToList() : new List<FinalityVotePool.Received>();
+                foreach (var v in hidden) { slash.Add((v.Vote.Voter, Opens(t) + 8)); used++; }
+                return votes.Except(hidden).Select(v => (v, tip + 2));
+            }, h =>
+            {
+                foreach (var (voter, _) in slash.Where(x => x.At == h))
+                {
+                    var bonds = DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection);
+                    var row = bonds.FindById(voter);
+                    row.SlashedAtHeight = h;
+                    bonds.Update(row);
+                }
+                NotBlamed(h);
+            });
+            Assert.Equal(3, used);
         }
 
         /// <summary>

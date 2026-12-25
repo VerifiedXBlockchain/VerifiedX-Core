@@ -405,12 +405,17 @@ namespace VerifiedXCore.Services
                 if (mine == null || block == null) continue;
                 // A held vote counts only while nothing of its voter for this target is carried: a voter whose other vote
                 // is in a block can add nothing, and the votes the link already counted are added from state. One known to have
-                // signed two votes for the target adds nothing either: the committee may hold only the other one.
-                var uncarried = held.Count(r => string.Equals(r.Vote.TargetHash, block.Hash, StringComparison.OrdinalIgnoreCase)
+                // signed two votes for the target adds nothing either, nor one whose bond is gone by now: the committee may hold
+                // only votes no block can carry.
+                var mayCount = held.Where(r => string.Equals(r.Vote.TargetHash, block.Hash, StringComparison.OrdinalIgnoreCase)
                     && string.Equals(r.Vote.TargetCommitment, mine, StringComparison.Ordinal)
                     && FinalityVotePool.Held(r.Vote.Voter, target).Count == 1
                     && Votes(db).FindById($"{target}|{r.Vote.Voter}") == null
-                    && Countable(r.Vote.Voter, voters, targetHeight, db));
+                    && Countable(r.Vote.Voter, voters, targetHeight, db) && BondHoldsNow(r.Vote.Voter, tipHeight, db)).ToList();
+                // Once seats pass votes on to the committee, only those passed on count: one shown to everyone but the committee, too
+                // late for that, is no proof against it. Unless they are more than a third of the voters': so many do not hide theirs.
+                var uncarried = !SeatRollCall.Active(tipHeight + 1) || mayCount.Count * 3 > voters.Count ? mayCount.Count
+                    : mayCount.Count(r => SeatRollCallService.WasPassedOn(r.Vote));
                 var counted = Votes(db).Find(x => x.TargetEpoch == target && x.SourceEpoch == source.Epoch && x.Counted).ToList()
                     .Count(x => Countable(x.Voter, voters, targetHeight, db));
                 if (uncarried == 0 || uncarried + counted < need) { QuorumSeen.TryRemove(target, out _); continue; }
@@ -429,9 +434,10 @@ namespace VerifiedXCore.Services
         /// carried before voting for the next checkpoint began are fewer than needed, and those of <paramref name="heard"/> (votes
         /// that count on this chain) carried later or not at all make up the difference. A voter with another vote carried for the
         /// checkpoint adds nothing: a block takes one of each. Where every vote heard was carried nothing was held back, whatever
-        /// the count needed is by now (<paramref name="atHeight"/>): seats suspended since lower it.
+        /// the count needed is by now (<paramref name="atHeight"/>): seats suspended since lower it. <paramref name="votersBySource"/>
+        /// keeps the voters of each source read, for the next checkpoint asked about.
         /// </summary>
-        internal static bool HeldBack(long target, IEnumerable<FinalityVote> heard, long atHeight, LiteDatabase? db = null)
+        internal static bool HeldBack(long target, IEnumerable<FinalityVote> heard, long atHeight, Dictionary<long, List<string>> votersBySource, LiteDatabase? db = null)
         {
             var targetHeight = FinalityVote.HeightOf(target);
             var rows = Votes(db).Find(x => x.TargetEpoch == target).ToDictionary(x => x.Voter, StringComparer.Ordinal);
@@ -441,13 +447,16 @@ namespace VerifiedXCore.Services
                 var inTime = rows.Values.Where(r => OnLink(r) && r.IncludedAtHeight <= VotingLook.OpensAt(target + 1)).Select(r => r.Voter).ToHashSet(StringComparer.Ordinal);
                 var others = link.Select(v => v.Voter).Where(a => !inTime.Contains(a) && (!rows.TryGetValue(a, out var row) || OnLink(row))).ToHashSet(StringComparer.Ordinal);
                 if (others.Count == 0) continue;                                                  // before any seat is read
-                var voters = VotersFor(link.Key, db, atHeight);
+                if (!votersBySource.TryGetValue(link.Key, out var voters)) votersBySource[link.Key] = voters = VotersFor(link.Key, db, atHeight);
                 var need = Need(voters.Count);
                 var carried = inTime.Count(a => Countable(a, voters, targetHeight, db));
-                if (carried < need && carried + others.Count(a => Countable(a, voters, targetHeight, db)) >= need) return true;
+                if (carried < need && carried + others.Count(a => Countable(a, voters, targetHeight, db) && BondHoldsNow(a, atHeight - 1, db)) >= need) return true;
             }
             return false;
         }
+
+        /// <summary>Whether a voter's bond still holds after the block at <paramref name="tipHeight"/>.</summary>
+        private static bool BondHoldsNow(string voter, long tipHeight, LiteDatabase? db) => ValidatorBond.Holds(ValidatorBond.Row(voter, db), tipHeight + 1, db);
 
         /// <summary>Blocks a quorum this node holds is given to be carried before its absence is taken as censorship: two checkpoints.</summary>
         public static long CensorshipGraceBlocks => 2 * Globals.FinalityEpochBlocks;
