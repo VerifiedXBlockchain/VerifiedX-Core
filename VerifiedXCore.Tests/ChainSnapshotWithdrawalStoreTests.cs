@@ -123,8 +123,8 @@ namespace VerifiedXCore.Tests
             Globals.CustomPath = _nodeA;
             DbContext.Initialize();
             ARequestAndItsCancellation();
-            var prior = StoreCheckpoint.DurableWait;
-            StoreCheckpoint.DurableWait = TimeSpan.FromMilliseconds(300);
+            var prior = StoreCheckpoint.RepairWait;
+            StoreCheckpoint.RepairWait = TimeSpan.FromMilliseconds(300);
             var release = NodeShutdownTests.HoldTheLogWriter(DbContext.DB_VBTCWithdrawalRequests);
             try
             {
@@ -135,8 +135,32 @@ namespace VerifiedXCore.Tests
             }
             finally
             {
-                StoreCheckpoint.DurableWait = prior;
+                StoreCheckpoint.RepairWait = prior;
                 release();
+            }
+        }
+
+        /// <summary>A disk that takes longer over the marker than other writes are waited for does not keep the store from being rebuilt.</summary>
+        [Fact]
+        public async Task ARebuildWhoseStartIsLongInReachingTheDisk_Runs()
+        {
+            Globals.CustomPath = _nodeA;
+            DbContext.Initialize();
+            ARequestAndItsCancellation();
+            var prior = StoreCheckpoint.DurableWait;
+            StoreCheckpoint.DurableWait = TimeSpan.FromMilliseconds(200);
+            var release = NodeShutdownTests.HoldTheLogWriter(DbContext.DB_VBTCWithdrawalRequests);
+            var late = Task.Run(async () => { await Task.Delay(1_500); release(); });
+            try
+            {
+                var result = await VBTCWithdrawalStoreRebuildService.RebuildFromChainAsync("test");
+                Assert.True(result.Success, result.Message);
+                Assert.NotNull(VBTCWithdrawalRequest.GetByTransactionHash("snap-req", Vault));
+            }
+            finally
+            {
+                await late;
+                StoreCheckpoint.DurableWait = prior;
             }
         }
 

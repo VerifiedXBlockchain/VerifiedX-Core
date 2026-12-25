@@ -188,7 +188,7 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 var before = GetMeta();
                 if (!SetUnfinished(true)) return false;
-                if (StoreCheckpoint.OnDisk(DbContext.DB_VBTCWithdrawalRequests) is not { } why) return true;
+                if (StoreCheckpoint.OnDisk(DbContext.DB_VBTCWithdrawalRequests, StoreCheckpoint.RepairWait) is not { } why) return true;
                 ErrorLogUtility.LogError($"Withdrawal-store rebuild: its marker is not known to be on disk: {why}.", "VBTCWithdrawalStoreRebuildService.BeginUnfinished()");
                 if (before == null) GetMetaDb()?.Delete(1);
                 else GetMetaDb()?.Upsert(before);
