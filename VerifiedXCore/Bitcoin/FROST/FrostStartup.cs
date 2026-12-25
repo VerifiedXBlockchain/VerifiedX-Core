@@ -2317,6 +2317,17 @@ namespace VerifiedXCore.Bitcoin.FROST
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "No session of this leader" }));
                             return;
                         }
+                        // Whoever has a refused start signs message after message to give it up, and each verifies, so none is counted: what the
+                        // key that this one carries may give up is given up already, and it is answered without a check.
+                        var dkgAbortInDate = Math.Abs(TimeUtil.GetTime() - request.Timestamp) <= FrostSessionStorage.DKG_START_MAX_AGE_SECONDS;
+                        var claimedSigner = VerifiedXCore.Services.SignatureService.ClaimedSigner(request.LeaderSignature, orOf: request.LeaderAddress);
+                        if (session == null && dkgAbortInDate && claimedSigner != null && FrostSessionStorage.GaveUpDkgStart(request.SessionId, request.LeaderAddress, claimedSigner)
+                            && (keptPlaceSigner == null || !FrostSessionStorage.IsTheLeadersOr(keptPlaceSigner, claimedSigner, request.LeaderAddress)))
+                        {
+                            context.Response.StatusCode = StatusCodes.Status200OK;
+                            await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = true, Aborted = false }));
+                            return;
+                        }
                         // Signed by the leader, or by the coordinator a web wallet's owner delegated the ceremony to (the session's
                         // content signer, that of a start known here, or that of the start that took the place: a copy without the
                         // coordinator's signature may have opened the session since): that coordinator gives up its failed attempts as a leader does.
@@ -2326,7 +2337,6 @@ namespace VerifiedXCore.Bitcoin.FROST
                         // Every check is counted, a completed ceremony's too, and within the leader's count for the session; a copy
                         // of an abort that verified this minute is not checked again.
                         var dkgAbortSource = session != null ? FrostSignatureChecks.OfHeldSession(context, session.StartRemoteIp, session) : FrostSignatureChecks.OfStartOrBackup(context);
-                        var dkgAbortInDate = Math.Abs(TimeUtil.GetTime() - request.Timestamp) <= FrostSessionStorage.DKG_START_MAX_AGE_SECONDS;
                         var dkgAbortVerified = false;
                         string dkgAbortRefusal = "";
                         string? dkgAbortSigner = null;

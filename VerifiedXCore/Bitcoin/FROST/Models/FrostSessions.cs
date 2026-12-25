@@ -766,8 +766,17 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 && (!held.LeaderSigned || IsTheLeadersOr(held.ContentSigner, signedBy, leaderAddress)) ? held : null;
         }
 
+        /// <summary>
+        /// Whether <paramref name="signedBy"/> gave up before what it may give up under this id, where no session and no place is held for it: its
+        /// start, or every start where it is the leader. None of them is taken any more, so a further message of its has nothing left to do.
+        /// </summary>
+        public static bool GaveUpDkgStart(string sessionId, string leaderAddress, string signedBy)
+        {
+            lock (SeenDkgStartsGate) return AskedForFee(sessionId, leaderAddress).Any(s => s.GivenUp && s.Signer == signedBy);
+        }
+
         /// <summary>Whether a message signed by <paramref name="signedBy"/> speaks for what <paramref name="contentSigner"/> (the leader itself where null) signed: that key's, or the leader's.</summary>
-        private static bool IsTheLeadersOr(string? contentSigner, string signedBy, string leaderAddress) =>
+        internal static bool IsTheLeadersOr(string? contentSigner, string signedBy, string leaderAddress) =>
             string.Equals(signedBy, leaderAddress, StringComparison.Ordinal) || string.Equals(signedBy, contentSigner, StringComparison.Ordinal);
 
         /// <summary>

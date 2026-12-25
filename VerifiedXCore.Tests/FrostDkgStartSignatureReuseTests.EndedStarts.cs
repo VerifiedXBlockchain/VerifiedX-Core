@@ -88,5 +88,40 @@ namespace VerifiedXCore.Tests
             foreach (var each in new[] { its, start })
                 Assert.Contains(FrostSessionStorage.DkgStartUsedReason, (await TryStart(server, StartedFrom, each)).Body);
         }
+
+        /// <summary>
+        /// Whoever has a refused start signs one message after another to give it up. The first does; the others have nothing left to do, and are
+        /// answered without a check. Counted, not timed. Another key's message is still checked, and charged to its sender.
+        /// </summary>
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(true, true)]  // the owner's word for its coordinator's start
+        public async Task MessagesThatGiveUpAStartGivenUpBefore_AreNotChecked(bool webWallet, bool ownersWord)
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var owner = Signers[3];
+            using var room = new FewPlaces(owner.Address) { Paid = 0M };
+            EveryPlaceTaken();
+            var (start, sign) = NextStart(webWallet, owner);
+            if (ownersWord) sign = m => SignedBy(owner, m);
+            await RefusedForTheFee(server, start);
+            async Task<int> ChecksOf(int messages, int from) => (await CountingChecks(async () =>
+            {
+                for (var i = 0; i < messages; i++)
+                    Assert.Equal(HttpStatusCode.OK, (await SendFrom(server, ForwardedFrom, "POST", "/frost/dkg/abort", body: EndOf(start, sign, from + i, finished: i % 2 == 1))).Status);
+                return true;
+            })).Checks;
+            Assert.InRange(await ChecksOf(1, 0), 1, 2);
+            Assert.Contains(FrostSessionStorage.DkgStartUsedReason, (await TryStart(server, ForwardedFrom, start)).Body);
+            Assert.Equal(0, await ChecksOf(300, 1));
+
+            var (status, charged) = await CountingChecks(async () => (await SendFrom(server, ForwardedFrom, "POST", "/frost/dkg/abort", body: EndOf(start, m => SignedBy(Holder, m), 0))).Status);
+            Assert.Equal(HttpStatusCode.Forbidden, status);
+            Assert.InRange(charged, 1, 2);
+            Assert.Equal(1, FrostSignatureChecks.FailedForTests("net:" + RemoteIp.Group(IPAddress.Parse(ForwardedFrom))));
+        }
     }
 }
