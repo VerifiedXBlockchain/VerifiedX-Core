@@ -249,9 +249,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// From Globals.CoinsInValueOrderHeight: the fixed withdrawals one block may read to find coins a try may take
         /// (<see cref="ReadHeldCoins"/>), all vaults together, each counted once for every transaction it holds (each raise of its fee
-        /// adds one, and all are read with it), one more for every <see cref="HeldCoinsPerUnit"/> coins those spend, and one for each
+        /// adds one), one more for every <see cref="HeldCoinsPerUnit"/> coins those spend, and one for each
         /// coin read from the store (<see cref="CoinsOfFixed"/>). Counted apart from the rest: they are read once for all of a vault's tries, and one vault's many would otherwise
-        /// leave nothing to fix its own withdrawals with, block after block. A vault's are read whole; once the block has read as
+        /// leave nothing to fix its own withdrawals with, block after block. A vault's are read all at once, by what is said of each in
+        /// short and not with those transactions (<see cref="FixedWithdrawal"/>); every node counts alike, however it reads them. Once the block has read as
         /// many, those of another vault that its free coins cannot pay are held back (<see cref="HeldRowsSpent"/>). The coins a try
         /// then chooses are read from the store, and count as coins read (<see cref="PinCoinReadBudget"/>).
         /// </summary>
@@ -577,14 +578,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 var (held, fresh) = (reads.Held!, ReadHeldCoins(scUID, vfxHeight, db));
                 var readSoFar = held.Read.Keys.Where(o => !held.TakenSince.Contains(o)).ToList();
-                CheckKept(reads, string.Join("\n", held.ByValue.Where(c => !held.TakenSince.Contains(c.Outpoint))) + Text(TakeableAmong(held, readSoFar, vfxHeight, db)),
-                    string.Join<HeldCoin>("\n", fresh.ByValue) + Text(TakeableAmong(fresh, readSoFar, vfxHeight, db)));
+                CheckKept(reads, string.Join("\n", held.ByValue.Where(c => !held.TakenSince.Contains(c.Outpoint))) + Text(TakeableAmong(held, readSoFar, vfxHeight, db), db),
+                    string.Join<HeldCoin>("\n", fresh.ByValue) + Text(TakeableAmong(fresh, readSoFar, vfxHeight, db), db));
             }
             finally { (PinnedSetReads, _pinBudget, _chargedTakeable) = (pinnedSetReads, budget, counted); }
         }
 
-        private static string Text(List<TakeableFact> facts) => Newtonsoft.Json.JsonConvert.SerializeObject(
-            facts.Select(f => new { f.Coin, f.Holders, f.MinListingPays, f.MaxHolderPays, f.KeyScriptHex }));
+        private static string Text(List<TakeableFact> facts, LiteDatabase? db = null) => Newtonsoft.Json.JsonConvert.SerializeObject(
+            facts.Select(f => new { f.Coin, Holders = f.Holders.Select(h => (h, h.Whole(db))), f.MinListingPays, f.MaxHolderPays, f.KeyScriptHex }));
 
         private static void CheckKept(VaultReads reads, string kept, string now)
         {
