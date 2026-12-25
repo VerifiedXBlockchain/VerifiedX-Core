@@ -585,6 +585,47 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The clean-up comes to a ceremony over an hour old at the moment that it finishes, or takes its last step without finishing, and a second start under
+        /// its id is settled then: the start finds it, and is kept only where it did not finish.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ACeremonyThatFinishes_AsTheCleanUpDropsIt_IsNeverLeftBesideALaterStart(bool finishes)
+        {
+            await InAnS3CMovesRekeyRoom((vault, key, pool, client) =>
+            {
+                var now = TimeUtil.GetTime();
+                DKGSession Of(long startedAt) => new()
+                {
+                    SessionId = Guid.NewGuid().ToString(), SmartContractUID = "sc-one", LeaderAddress = "xLeader", LeaderSigned = true, ParticipantAddresses = pool.ToList(), StartTimestamp = startedAt, LastProgressTimestamp = startedAt,
+                };
+                var (old, next, outcome) = (Of(now - 3700), Of(now), FrostSessionStorage.DkgKeep.HeldAlready);
+                Assert.True(FrostSessionStorage.DKGSessions.TryAdd(old.SessionId, old));
+                var cleanUp = new System.Threading.Thread(FrostSessionStorage.CleanupOldSessions) { IsBackground = true };
+                var start = new System.Threading.Thread(() => outcome = FrostSessionStorage.KeepDkgStart(next, _ => true, now, out _)) { IsBackground = true };
+                void RunUntilItWaitsOrEnds(System.Threading.Thread thread)
+                {
+                    thread.Start();
+                    Assert.True(System.Threading.SpinWait.SpinUntil(() => !thread.IsAlive || thread.ThreadState.HasFlag(System.Threading.ThreadState.WaitSleepJoin), TimeSpan.FromSeconds(10)));
+                }
+                lock (old.StageGate)                                                                  // its step lock, as while it takes its last step
+                {
+                    RunUntilItWaitsOrEnds(cleanUp);
+                    RunUntilItWaitsOrEnds(start);
+                    if (finishes) Assert.True(FrostSessionStorage.FinishDkg(old));
+                }
+                Assert.True(cleanUp.Join(TimeSpan.FromSeconds(10)) && start.Join(TimeSpan.FromSeconds(10)));
+                Assert.Equal(finishes ? FrostSessionStorage.DkgKeep.EarlierOneFinishes : FrostSessionStorage.DkgKeep.Kept, outcome);
+                Assert.Equal((finishes, !finishes), (old.IsCompleted, old.IsAborted));
+                Assert.Equal((!finishes, finishes), (FrostSessionStorage.DKGSessions.ContainsKey(next.SessionId), next.IsAborted));
+                FrostSessionStorage.CleanupOldSessions();
+                Assert.False(FrostSessionStorage.DKGSessions.ContainsKey(old.SessionId));
+                return Task.CompletedTask;
+            });
+        }
+
+        /// <summary>
         /// A ceremony finishes at any moment while a second start under its id is settled: the second is never kept beside it, as its key is the one kept for the id.
         /// Many other sessions are held, so that the moment falls between the steps often.
         /// </summary>

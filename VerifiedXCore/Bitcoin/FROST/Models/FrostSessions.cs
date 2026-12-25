@@ -2778,11 +2778,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             var oneHourAgo = currentTime - 3600;
             
             // Cleanup DKG sessions
-            var oldDKG = DKGSessions.Where(kvp => kvp.Value.StartTimestamp < oneHourAgo).Select(kvp => kvp.Key).ToList();
-            foreach (var key in oldDKG)
+            foreach (var old in DKGSessions.Where(kvp => kvp.Value.StartTimestamp < oneHourAgo).ToList())
             {
-                // Ended with it, or it could still finish, and keep a key under its UID beside a later ceremony's there. A finished one is only dropped.
-                if (DKGSessions.TryRemove(key, out var old) && !AbortDkg(old)) old.EndRequests();
+                // Ended before it is out of the table: one gone from there that could still finish would keep a key under its UID beside a later
+                // ceremony's, whose start did not find it. A finished one is only dropped.
+                if (!AbortDkg(old.Value)) old.Value.EndRequests();
+                DKGSessions.TryRemove(old);
             }
             
             // Cleanup signing sessions (a shorter life than a key ceremony's: see SIGNING_SESSION_SECONDS), and sooner
