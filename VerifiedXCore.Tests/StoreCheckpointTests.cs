@@ -275,7 +275,7 @@ namespace VerifiedXCore.Tests
         {
             await Start();
             StateTreiStatusService.SetSynced(Tip);
-            var end = LeaveAWriteOpen(DbContext.DB_Wallet);
+            var end = LeaveAWriteOpen(DbContext.DB_vBTC);
             try
             {
                 TheApplyChangesThreads();
