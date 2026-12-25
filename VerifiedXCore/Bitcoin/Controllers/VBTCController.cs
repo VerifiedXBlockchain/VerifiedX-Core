@@ -5215,6 +5215,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
         /// accounts own or hold ledger balances on. Idempotent. Skip reasons are logged to SCLog
         /// under "VBTC-TRACE [6-Backfill]". Complete is false when it takes longer than a request waits: it goes on
         /// by itself, and the numbers are those so far (StateRecordsScanned: the contracts of this wallet gone over).
+        /// CouldNotBeRead: contracts whose code could not be read, now or within the last minute.
         /// </summary>
         [HttpGet("ResyncVBTCContracts")]
         [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
@@ -5222,13 +5223,16 @@ namespace VerifiedXCore.Bitcoin.Controllers
         {
             try
             {
-                var (complete, result) = await Services.VBTCService.ResyncLocalVBTCContracts();
+                var result = await Services.VBTCService.ResyncLocalVBTCContracts();
+                var (ended, complete, notRead) = (result.Done.IsCompleted, result.Whole, result.NotRead);
                 return JsonConvert.SerializeObject(new
                 {
                     Success = true,
-                    Message = complete ? "Backfill complete. Skip reasons logged under VBTC-TRACE [6-Backfill]."
-                        : "The contracts of this wallet are still being gone over, and that goes on by itself: the numbers are those so far. Skip reasons logged under VBTC-TRACE [6-Backfill].",
+                    Message = (complete ? "Backfill complete." : ended ? "The backfill was ended by a fault of this node (see the error log): ask again."
+                        : "The contracts of this wallet are still being gone over, and that goes on by itself: the numbers are those so far.")
+                        + (notRead > 0 ? $" {notRead} could not be read: ask again in a minute." : "") + " Skip reasons logged under VBTC-TRACE [6-Backfill].",
                     Complete = complete,
+                    CouldNotBeRead = notRead,
                     StateRecordsScanned = result.Scanned,
                     WithLocalInvolvement = result.LocalInvolvement,
                     RecordsCreated = result.Created,

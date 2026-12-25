@@ -192,6 +192,22 @@ namespace VerifiedXCore.Tests
                 now -= 30L * 86_400;                                                              // the machine's clock is set right again
                 Assert.Equal((true, true), await Ran());
 
+                // Who asks for it does not wait for more than a minute.
+                async Task<(bool Failing, int NotRead)> Asked()
+                {
+                    _reads.Clear();
+                    SmartContractMain.ForgetRefusedReads();
+                    var answer = await Resync();
+                    Assert.True((bool)answer["Complete"]!);
+                    Assert.Contains("could not be read", (string)answer["Message"]!);
+                    return (_reads.ContainsKey(BodyOf(failing)), (int)answer["CouldNotBeRead"]!);
+                }
+                now += LocalVaultCheck.FirstWaitSeconds - 1;
+                Assert.Equal((false, 2), await Asked());
+                now += 1;
+                Assert.Equal((true, 2), await Asked());
+                Assert.Equal((false, 2), await Asked());
+
                 lock (_failing) _failing.Clear();                                                  // the fault passed
                 Assert.Equal(1, (await StartUpPass()).Did.Created);
                 Assert.NotNull(VBTCContractV2.GetContract(watched));
@@ -337,6 +353,159 @@ namespace VerifiedXCore.Tests
             Assert.Equal((1, 1, 0, 0), (await pass).Did);
         }
 
+        /// <summary>What it waits for is no work to rest from: a state that takes an hour to put back is not followed by three hours of rest.</summary>
+        [Fact]
+        public async Task TheTimeThePassWaits_IsNoneItRestsFor()
+        {
+            var me = await StartWallet();
+            for (var i = 0; i < 4; i++) StoredNft(me);
+            var (clock, rest, rests) = (VBTCService.BackfillClockMs, VBTCService.BackfillRest, new List<double>());
+            try
+            {
+                VBTCService.BackfillClockMs = () => Interlocked.Read(ref _now);
+                VBTCService.BackfillRest = time => { rests.Add(time.TotalMilliseconds); return Task.CompletedTask; };
+                StateTreiStatusService.SetRebuildStarted();
+                var pass = StartUpPass();
+                await Task.Delay(100);
+                Interlocked.Add(ref _now, 3_600_000);
+                StateTreiStatusService.SetSynced(Tip);
+                Assert.Equal((4, 4, 0, 0), (await pass).Did);
+            }
+            finally { (VBTCService.BackfillClockMs, VBTCService.BackfillRest) = (clock, rest); }
+            Assert.Equal(2, rests.Count);
+            Assert.All(rests, ms => Assert.InRange(ms, 1, 10 * ReadMs));
+        }
+
+        // ── Whose contracts, and which ──────────────────────────────────────────────────────────────────────────
+
+        [Fact]
+        public async Task AReserveAccountsVaults_AreTheWalletsToo()
+        {
+            await StartWallet();
+            var reserve = new ReserveAccount { Address = Casters[2].Address };
+            ReserveAccount.GetReserveAccountsDb()!.InsertSafe(reserve);
+            var (owned, held) = (StoredVault(reserve.Address), StoredVault(Casters[1].Address, reserve.Address));
+            Assert.Equal((2, 2, 2, 0), (await StartUpPass()).Did);
+            Assert.NotNull(VBTCContractV2.GetContract(owned));
+            Assert.NotNull(VBTCContractV2.GetContract(held));
+        }
+
+        /// <summary>The start's end removes the record of a vault the wallet has spent all of, so the pass makes none, and does not run its code to know.</summary>
+        [Fact]
+        public async Task AVaultTheWalletSpentAllOf_IsLeftAlone()
+        {
+            var me = await StartWallet();
+            var spent = StoredVault(Casters[1].Address, me);
+            var contract = SmartContractStateTrei.GetSmartContractState(spent)!;
+            Bitcoin.Attestation.VaultLedgerStore.Append(contract, new SmartContractStateTreiTokenizationTX { FromAddress = me, ToAddress = "-", Amount = -1M });
+            SmartContractStateTrei.UpdateSmartContract(contract);
+            for (var i = 0; i < 2; i++)
+            {
+                Assert.Equal((1, 1, 0, 0), (await StartUpPass()).Did);
+                Assert.Empty(_reads);
+                Assert.Null(VBTCContractV2.GetContract(spent));
+            }
+        }
+
+        /// <summary>Whether the chain watches a contract as a vault, and the rule contracts are read by, are part of what was found of it.</summary>
+        [Fact]
+        public async Task AContractIsLookedAtAgain_WhenTheChainBeginsToWatchIt_OrAnotherRuleHolds()
+        {
+            var me = await StartWallet();
+            var vault = StoredVault(me);
+            async Task Settled()
+            {
+                for (var i = 0; i < 3; i++) await StartUpPass();      // (the second looks once at the record the first wrote)
+                Assert.Empty(_reads);
+            }
+            await Settled();
+            Watched(vault);
+            Assert.True((await StartUpPass()).Reads(new[] { vault }) > 0);
+            await Settled();
+            Globals.PathAuditRulesHeight = Tip + 1_000;
+            Assert.True((await StartUpPass()).Reads(new[] { vault }) > 0);
+            Assert.NotNull(VBTCContractV2.GetContract(vault));
+        }
+
+        /// <summary>Blocks go on beside the pass: a vault held on a ledger that moves meanwhile is still found, and one sent on is its new owner's.</summary>
+        [Fact]
+        public async Task WhatBlocksDoWhileThePassGoesOn_IsSeen()
+        {
+            var me = await StartWallet();
+            AccountData.GetAccounts().InsertSafe(new Account { Address = Casters[2].Address, PublicKey = Casters[2].Pub, PrivateKey = "01", Balance = 0M });
+            StoredNft(me);
+            var held = StoredVault(Casters[1].Address, me);
+            var (sentAway, sentHere) = (StoredVault(me), StoredVault(me));
+            var bodies = new[] { sentAway, sentHere }.ToDictionary(BodyOf);
+            var read = SmartContractMain.DecompileForTests!;
+            var moved = false;
+            SmartContractMain.DecompileForTests = body =>
+            {
+                read(body);
+                if (!moved) { moved = true; MoveLedgers(); }
+                if (!bodies.Remove(body, out var uid)) return;
+                var contract = SmartContractStateTrei.GetSmartContractState(uid)!;
+                contract.OwnerAddress = uid == sentAway ? Casters[1].Address : Casters[2].Address;
+                SmartContractStateTrei.UpdateSmartContract(contract);
+            };
+            var (did, _) = await StartUpPass();
+            Assert.True(moved && bodies.Count == 0);
+            Assert.Equal((4, 4, 2, 0), did);
+            Assert.NotNull(VBTCContractV2.GetContract(held));
+            Assert.Null(VBTCContractV2.GetContract(sentAway));
+            Assert.Equal(Casters[2].Address, VBTCContractV2.GetContract(sentHere)!.OwnerAddress);
+        }
+
+        /// <summary>The records of vaults are put back with the state: one the pass was about to make waits for that, and one made meanwhile does not stop it.</summary>
+        [Fact]
+        public async Task ARestoreOfTheState_IsNotStoppedByARecordThePassMakes()
+        {
+            var me = await StartWallet();
+            var vault = StoredVault(me);
+            await StartUpPass();
+            Assert.Equal(1, VBTCContractV2.GetContract(vault)!.Id);
+            await StateSnapshotService.UpdateCycleAsync(Tip);
+            var slot = StateSnapshotService.GetSlots().First(x => x.Height == Tip);
+
+            var late = StoredVault(me);
+            var read = SmartContractMain.DecompileForTests!;
+            SmartContractMain.DecompileForTests = body =>
+            {
+                read(body);
+                if (body == BodyOf(late)) StateTreiStatusService.SetRestoreDestroyed(true);        // (as a restore marks it before the first row goes)
+            };
+            var pass = StartUpPass();
+            await Until(StateTreiStatusService.IsBeingReplaced, "the restore begins while the pass reads");
+            await Task.Delay(300);
+            Assert.Null(VBTCContractV2.GetContract(late));
+            SmartContractMain.DecompileForTests = read;
+
+            Utilities.BlockRollbackUtility.WipeChainDerivedState();
+            VBTCContractV2.GetDb().Insert(new VBTCContractV2 { Id = 1, SmartContractUID = late, OwnerAddress = me }); // (as the store numbers it when the node was started again after the wipe)
+            Assert.True(StateSnapshotService.RestoreSlotToLive(slot.SlotId));
+            Assert.NotNull(VBTCContractV2.GetContract(vault));
+            StateTreiStatusService.SetRestoreDestroyed(false);
+            StateTreiStatusService.SetSynced(Tip);
+            await pass;
+        }
+
+        [Fact]
+        public async Task AVaultSavedFromSeveralSidesAtOnce_HasOneRecord()
+        {
+            var me = await StartWallet();
+            var vaults = Enumerable.Range(0, 25).Select(_ => StoredVault(me)).Select(uid => VBTCService.ChainVaultForRecord(uid, BodyOf(uid))!).ToList();
+            foreach (var vault in vaults)
+            {
+                using var together = new Barrier(6);
+                await Task.WhenAll(Enumerable.Range(0, 6).Select(_ => Task.Factory.StartNew(() =>
+                {
+                    together.SignalAndWait();
+                    VBTCContractV2.SaveSmartContract(vault, null, me).GetAwaiter().GetResult();
+                }, TaskCreationOptions.LongRunning)));
+            }
+            Assert.All(vaults, vault => Assert.Equal(1, VBTCContractV2.GetDb().Count(x => x.SmartContractUID == vault.SmartContractUID)));
+        }
+
         // ── Asked for by a request (ResyncVBTCContracts) ────────────────────────────────────────────────────────
 
         private static async Task<JObject> Resync()
@@ -374,6 +543,44 @@ namespace VerifiedXCore.Tests
                 Assert.NotNull(VBTCContractV2.GetContract(vault));
             }
             finally { VBTCService.BackfillRequestWaitMs = wait; }
+        }
+
+        /// <summary>Also when the answer did not wait for it: another pass follows the one under way.</summary>
+        [Fact]
+        public async Task ARequestAnsweredBeforeThePassUnderWayEnds_IsFollowedByOneOfItsOwn()
+        {
+            var me = await StartWallet();
+            StoredNft(me);
+            var wait = VBTCService.BackfillRequestWaitMs;
+            try
+            {
+                VBTCService.BackfillRequestWaitMs = 100;
+                using var held = new HeldReads();
+                var first = VBTCService.BackfillLocalVBTCContracts();
+                await Until(() => held.Begun == 1, "the pass runs");
+                var vault = StoredVault(me);
+                for (var i = 0; i < 3; i++) Assert.False((bool)(await Resync())["Complete"]!);
+                held.Release();
+                Assert.Equal((1, 1, 0, 0), await first);
+                await Until(() => VBTCContractV2.GetContract(vault) != null, "another pass follows");
+                Assert.Equal(1, held.MostAtOnce);
+            }
+            finally { VBTCService.BackfillRequestWaitMs = wait; }
+        }
+
+        [Fact]
+        public async Task APassAFaultOfThisNodeEnded_IsNotCalledComplete()
+        {
+            var me = await StartWallet();
+            var vault = StoredVault(me);
+            var row = ChangeOrder.RowReadForTests;
+            ChangeOrder.RowReadForTests = () => throw new System.IO.IOException("the disk");
+            var answer = await Resync();
+            Assert.False((bool)answer["Complete"]!);
+            Assert.Contains("ended by a fault", (string)answer["Message"]!);
+            ChangeOrder.RowReadForTests = row;
+            answer = await Resync();
+            Assert.Equal((true, 1), ((bool)answer["Complete"]!, (int)answer["RecordsCreated"]!));
         }
 
         /// <summary>What came while a pass was under way, which may have been past it, is in the answer of who asked after it came.</summary>

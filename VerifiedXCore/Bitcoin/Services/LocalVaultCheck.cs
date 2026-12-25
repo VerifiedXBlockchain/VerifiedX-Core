@@ -32,9 +32,11 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// How long a failed read is kept: doubled with each one in a row, up to a week. A fault of this node passes, and must not hide a vault
-        /// for long; code that is too much to read fails each time, and costs that each time.
+        /// for long; code that is too much to read fails each time, and costs that each time. Who asks for the pass does not wait for more
+        /// than the first of them.
         /// </summary>
         internal const long FirstWaitSeconds = 60, LongestWaitSeconds = 7 * 86_400;
+        private static long WaitAfter(int failed) => Math.Min(FirstWaitSeconds << (failed - 1), LongestWaitSeconds);
 
         /// <summary>The wall clock the waits go by. (Tests move it.)</summary>
         internal static Func<long> Now = () => TimeUtil.GetTime();
@@ -63,15 +65,21 @@ namespace VerifiedXCore.Bitcoin.Services
             return fields.ToString(Newtonsoft.Json.Formatting.None);
         }
 
-        /// <summary>Whether there is nothing to do now for the contract, looked at as <paramref name="of"/>.</summary>
-        internal static bool Stands(string scUid, string of)
+        /// <summary>
+        /// Whether there is nothing to do now for the contract, looked at as <paramref name="of"/>. <paramref name="failed"/>: because its code
+        /// could not be read, and it is too early to read it again. <paramref name="asked"/>: a request asks.
+        /// </summary>
+        internal static bool Stands(string scUid, string of, bool asked, out bool failed)
         {
+            failed = false;
             try
             {
                 var kept = Rows().FindById(Hash(scUid));
                 if (kept == null || kept.Of != of) return false;
+                if (kept.Failed == 0) return true;
                 // (A wait longer than any there is comes of a clock that was set back.)
-                return kept.Failed == 0 || kept.AgainAt - Now() is > 0 and <= LongestWaitSeconds;
+                var left = kept.AgainAt - Now() - (asked ? WaitAfter(kept.Failed) - FirstWaitSeconds : 0);
+                return failed = left is > 0 and <= LongestWaitSeconds;
             }
             catch (Exception ex) { ErrorLogUtility.LogError($"What was found of contract {scUid} could not be read: {ex.Message}", "LocalVaultCheck.Stands()"); return false; }
         }
@@ -86,7 +94,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 Rows().Upsert(new LocalVaultCheck
                 {
                     Id = id, Of = of, Failed = failed,
-                    AgainAt = failed == 0 ? 0 : Now() + Math.Min(FirstWaitSeconds << (failed - 1), LongestWaitSeconds),
+                    AgainAt = failed == 0 ? 0 : Now() + WaitAfter(failed),
                 });
             }
             catch (Exception ex) { ErrorLogUtility.LogError($"What was found of contract {scUid} was not kept: {ex.Message}", "LocalVaultCheck.Keep()"); } // it is looked at again

@@ -136,6 +136,8 @@ namespace VerifiedXCore.Bitcoin.Models
             }
         }
 
+        private static readonly object _oneRecord = new();
+
         /// <summary>
         /// Save vBTC V2 smart contract to local database (for contract owners)
         /// </summary>
@@ -181,7 +183,9 @@ namespace VerifiedXCore.Bitcoin.Models
                                 IsS3C = tknz.IsS3C,
                                 LinkedContractUID = RecordedLinkedId(tknz.LinkedContractUID)
                             };
-                            contracts.InsertSafe(contract);
+                            // One record for a vault, also when a received transfer, a restore and the backfill save it at once.
+                            lock (_oneRecord)
+                                if (GetContract(contract.SmartContractUID) == null) contracts.InsertSafe(contract);
                         }
                         else
                         {
