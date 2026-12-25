@@ -214,7 +214,9 @@ namespace VerifiedXCore.Tests
             Action? release = null;
             if (how == "throws") StoreCheckpoint.BeforeCheckpointForTests = _ => { Interlocked.Increment(ref tried); throw new IOException("No space left on device"); };
             else release = HoldTheLogWriter(DbContext.DB_AccountStateTrei);
+            Assert.False(StoreCheckpoint.LastStepFailedForTests(DbContext.DB_AccountStateTrei));
             Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, Transfer())), false));
+            Assert.True(StoreCheckpoint.LastStepFailedForTests(DbContext.DB_AccountStateTrei));     // it was tried
             release?.Invoke();
             Assert.Equal(how == "throws", tried > 0);
             Assert.True(StateTreiStatusService.IsSynced());

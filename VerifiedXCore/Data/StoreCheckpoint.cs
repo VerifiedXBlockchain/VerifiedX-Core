@@ -570,6 +570,9 @@ namespace VerifiedXCore.Data
         /// <summary>Tests: as before any step was made.</summary>
         internal static void ResetStepsForTests() => (_firstStore, _patientAgain, _longHoldUpAgain) = (0, default, default);
 
+        /// <summary>Tests: whether the last step of the store was tried and did not get through.</summary>
+        internal static bool LastStepFailedForTests(LiteDatabase db) => Of(db).NotBefore != default;
+
         /// <summary>Every open store, whatever the length of its log (at the start, and after a restore).</summary>
         internal static void All()
         {
