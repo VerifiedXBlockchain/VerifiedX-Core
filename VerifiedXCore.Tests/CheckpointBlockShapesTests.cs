@@ -182,6 +182,29 @@ namespace VerifiedXCore.Tests
             }), lastWritten: work > CheckpointAccumulator.FoldWhereMetWork ? vaults : 0);   // vaults passed in the last block written are its own keys
         }
 
+        /// <summary>
+        /// Twice as many vaults of 25 validators, half of them written again in every other block (each in 24 blocks of the 48):
+        /// a key folded with what the budget leaves and written again waits again, so some are left to the checkpoint, but no
+        /// ledger row is, and the keys left stay under two blocks' worth (at 1/48).
+        /// </summary>
+        [Fact]
+        public async Task VaultsWrittenInEveryOtherBlock_LeaveNoLedgerRows_AndUnderTwoBlocksOfKeys()
+        {
+            var scale = Scale(48);
+            CheckpointAccumulator.FoldBudget /= scale;
+            var (vaults, ledger, payers) = (9_500 / scale, 19_000 / scale, Math.Max(1, 380 / scale));
+            var body = VaultBody(25);
+            var scs = SmartContractStateTrei.GetSCST();
+            At(Seed, () => { for (var v = 0; v < 2 * vaults; v++) scs.InsertSafe(new SmartContractStateTrei { SmartContractUID = Uid($"v{v}"), OwnerAddress = Address("owner"), MinterAddress = Address("owner"), ContractData = body }); });
+            var trei = StateData.GetAccountStateTrei();
+            await AnEpoch(48, (h, i) => At(h, () =>
+            {
+                foreach (var v in Enumerable.Range(i % 2 * vaults, vaults)) { var c = SmartContractStateTrei.GetSmartContractState(Uid($"v{v}"))!; c.OwnerAddress = Address($"owner {h % 3}"); Assert.True(scs.UpdateSafe(c)); }
+                VaultLedgerStore.Entries().InsertBulk(Enumerable.Range(0, ledger).Select(k => Ledger(h, k, $"x{h}")));
+                Assert.Equal(payers, trei.InsertBulkSafe(Enumerable.Range(0, payers).Select(k => new AccountStateTrei { Id = 3_000_000 + i * payers + k, Key = Address($"payer {h} {k}"), Balance = 1M, StateRoot = "root" }).ToList()));
+            }), lastWritten: 2 * vaults);
+        }
+
         private static void SeedTokenAt(string uid, string owner, int topics, long h) =>
             SmartContractStateTrei.GetSCST().InsertSafe(new SmartContractStateTrei
             {
