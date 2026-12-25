@@ -752,6 +752,34 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Of two new seats the validator in turn reaches one, and so do all but one of those that check. They sign the change with that one alone, as
+        /// many as the contract needs, but the last one hands back that the other is there: the change goes with both. When the validators
+        /// do not sign that any more, the one they signed goes.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ANewSeatHandedBackBesideASignedChange_GoesOnWithIt(bool signedAgain)
+        {
+            var (listed, late) = (New(7), New(2));
+            await Start(listed, late);
+            for (var day = 0; day < 2; day++) await NextChangePoint(listed.Concat(late.Take(day + 1)));
+            var sender = SenderOf(listed);
+            var others = listed.Where(v => v != sender).OrderBy(v => v.Base, StringComparer.Ordinal).ToList();    // the order they are asked and answer in
+            Down(others.Skip(5));
+            var asked = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
+            _network.Refuses = (ip, _) =>
+            {
+                if (ip == late[1].Ip) return BaseSignerSetTests.ValidatorNetwork.AskedWhileAnsweringBy != others[0].Vfx;
+                return others.Any(v => v.Ip == ip) && asked.AddOrUpdate(ip, 1, (_, n) => n + 1) > 1 && !signedAgain;
+            };
+            await Loops(new[] { sender }, hours: 0);
+            Assert.Equal(new[] { "proposeValidatorChange" }, _contract.Calls);
+            Assert.Equal(signedAgain ? Bases(late) : new[] { late[0].Base }, _contract.Add);
+            Assert.All(others.Take(5), v => Assert.Equal(2, asked[v.Ip]));
+        }
+
+        /// <summary>
         /// Four validators, and four new seats: two of the others' that signed ahead of time and are away until they are suspended, and two of a
         /// group's that answer nobody until one of the four leaves. Then the two go on, as the floor needs them, and the one that left stays:
         /// a list of five is blocked by the group's two, one of six is not and needs as many signatures.

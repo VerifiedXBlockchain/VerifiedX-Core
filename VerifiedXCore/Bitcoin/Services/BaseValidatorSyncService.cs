@@ -1217,6 +1217,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// that signs for nobody is left out. Then, if the additions still cannot go, the removals alone. From the Base list rule
         /// <paramref name="rule"/> says who goes and who leaves with them, by which of them are there (<see cref="SeatHereDigest"/>) and
         /// which signed ahead of time (<see cref="SeatAhead"/>). What the validators know of that and this node does not, they hand back too.
+        /// When enough have signed a change and others hand back more for it, it is worked out again first; if that is not signed, the signed one goes.
         /// </summary>
         private static async Task SendV6ChangeWithSeatsAsync(long changePoint, BaseBridgeService.SignerView view, List<string> members,
             Dictionary<string, string> ipOf, string myBase, string nonce, BaseSignerSetPolicy.ChangeV6 change, IReadOnlyList<string>? alsoLeaving, string drawSeed,
@@ -1244,12 +1245,13 @@ namespace VerifiedXCore.Bitcoin.Services
             }
             var (adding, removing) = Goes();
             var (thisChange, askedAboutThoseThatWait) = ($"{myBase}|{changePoint}|{nonce}", false);
+            (string[] Add, string[] Remove, object[] Call)? signedChange = null;       // by enough, while more was handed back for it
             for (var pass = 0; pass <= 2 * full.Length; pass++)            // each one ends it or brings a signature: two for each seat
             {
                 var handedBack = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 var shown = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 if (await SendAsync(adding, removing, handedBack, shown)) return;
-                var more = full.Where(a => (!seats.ContainsKey(a) && handedBack.ContainsKey(a)) || (rule != null && !here.ContainsKey(a) && shown.ContainsKey(a))).ToList();
+                var more = More(handedBack, shown);
                 if (more.Count == 0) break;
                 foreach (var a in more)
                 {
@@ -1257,13 +1259,23 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (shown.TryGetValue(a, out var proof)) here[a] = proof;
                 }
                 (adding, removing) = Goes();
+                if (signedChange is { } same && adding.SequenceEqual(same.Add) && removing.SequenceEqual(same.Remove)) break;
                 // It was worth asking about those that had to wait: if the change is not sent now, ask again on the next pass.
                 if (adding.Length + removing.Length > 0) _thoseThatWaitAsked.TryRemove(thisChange, out _);
                 LogUtility.Log($"[BaseValidatorSync] V6 change at {changePoint}: {more.Count} new validator(s) signed for the validators that checked them; the change is worked out again with that.", "BaseValidatorSyncService");
             }
+            if (signedChange is { } signedOne)
+            {
+                await SubmitAsync("proposeValidatorChange", signedOne.Call, BaseBridgeService.CONTRACT_ABI_V6);
+                return;
+            }
             if (adding.Length < full.Length)
                 LogUtility.Log($"[BaseValidatorSync] V6 change at {changePoint}: {seats.Count} of {full.Length} new validators signed their seat{(rule == null ? "" : $" ({here.Count} are there now)")}, {adding.Length} may go; the others wait.", "BaseValidatorSyncService");
             if (rule == null && adding.Length > 0 && adding.Length < full.Length) await SendAsync(Array.Empty<string>(), change.Remove.ToArray(), null, null);
+
+            // The new validators of whom the others handed back a signature this node does not hold.
+            List<string> More(IReadOnlyDictionary<string, string> handedBack, IReadOnlyDictionary<string, string> shown) =>
+                full.Where(a => (!seats.ContainsKey(a) && handedBack.ContainsKey(a)) || (rule != null && !here.ContainsKey(a) && shown.ContainsKey(a))).ToList();
 
             async Task<bool> SendAsync(string[] list, string[] remove, System.Collections.Concurrent.ConcurrentDictionary<string, string>? handedBack,
                 System.Collections.Concurrent.ConcurrentDictionary<string, string>? shown)
@@ -1295,11 +1307,17 @@ namespace VerifiedXCore.Bitcoin.Services
                     LogUtility.Log($"[BaseValidatorSync] V6 change at {changePoint} ({list.Length} added, {remove.Length} removed): {view.Validators.Count(memberSigs.ContainsKey)}/{view.RequiredMintSignatures} validator signatures.", "BaseValidatorSyncService");
                     return false;
                 }
-                await SubmitAsync("proposeValidatorChange", new object[]
+                var call = new object[]
                 {
                     list.ToList(), remove.ToList(), new System.Numerics.BigInteger(changePoint),
                     BaseMintV6.InSignerOrder(memberSigs).Select(HexBytes).ToList(), list.Select(a => HexBytes(seats[a])).ToList(),
-                }, BaseBridgeService.CONTRACT_ABI_V6);
+                };
+                if (handedBack != null && shown != null && More(handedBack, shown).Count > 0)
+                {
+                    signedChange = (list, remove, call);
+                    return false;
+                }
+                await SubmitAsync("proposeValidatorChange", call, BaseBridgeService.CONTRACT_ABI_V6);
                 return true;
             }
         }
