@@ -86,7 +86,7 @@ namespace VerifiedXCore.Models
                 if(settingRec != null )
                 {
                     settingRec.LastShutdown = DateTime.Now;
-                    settingRec.CorrectShutdown = true;
+                    settingRec.CorrectShutdown = Services.StateTreiStatusService.WriteBeforeStop();
 
                     settingsDb.UpdateSafe(settingRec);
 

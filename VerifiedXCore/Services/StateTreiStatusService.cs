@@ -155,6 +155,31 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
+        /// As the node stops: writes a record that is still held in this process alone. False when the storage does not take a mark: the next start
+        /// would read the older record, so the stop is not noted as a good one (<see cref="Settings.InitiateShutdownUpdate"/>), and that start
+        /// does not go by the state, as after a crash.
+        /// </summary>
+        public static bool WriteBeforeStop()
+        {
+            var db = DbContext.DB_AccountStateTrei;
+            if (Held(db) == null) return true;
+            lock (_marking)
+            {
+                if (Held(db) is not { } held) return true;
+                try
+                {
+                    Write(held);
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    ErrorLogUtility.LogError($"The record of the state could not be written before the node stops ({ex.Message}): {held.Status!.LastFailureReason ?? "synced"}", "StateTreiStatusService.WriteBeforeStop");
+                    return held.Status!.IsSynced;
+                }
+            }
+        }
+
+        /// <summary>
         /// The state is being rebuilt or restored, or waits for that after one that failed: what is on chain may not be in it. Marked before
         /// the first row is removed, so ask after what was read.
         /// </summary>

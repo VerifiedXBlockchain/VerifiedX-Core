@@ -392,5 +392,47 @@ namespace VerifiedXCore.Tests
                 StartAgain();
             }
         }
+
+        /// <summary>
+        /// A node that stops writes a mark it still holds. Where its storage does not take it then either, the stop is not noted as a good one: the
+        /// next start reads the older record, and distrusts the state for the stop instead. An end of a repair that is not written needs no such
+        /// thing, as the older record says the repair did not end.
+        /// </summary>
+        [Theory]
+        [InlineData("missing writes", true, true)]
+        [InlineData("missing writes", false, false)]
+        [InlineData("failed", false, false)]
+        [InlineData("the end of a repair", false, true)]
+        [InlineData("nothing", false, true)]
+        public async Task ANodeThatStops_WritesAMarkItHolds_OrDoesNotCountTheStopAsAGoodOne(string held, bool storageIsBack, bool goodStop)
+        {
+            await Start();
+            await TakeBlocks(1);
+            var again = StateTreiStatusService.WriteAgainMs;
+            try
+            {
+                StateTreiStatusService.WriteAgainMs = 300_000;
+                Globals.ValidatorAddress = "";
+                if (held == "the end of a repair") StateTreiStatusService.SetRebuildStarted(); else StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
+                await Settings.InitiateStartupUpdate();
+                Assert.False(Settings.GetSettings()!.CorrectShutdown);
+                StateTreiStatusService.BeforeMarkWriteForTests = _ => throw new IOException("the disk");
+                if (held == "the end of a repair") StateTreiStatusService.SetSynced(Globals.LastBlock.Height); else if (held != "nothing") Mark(held);
+                if (storageIsBack) StateTreiStatusService.BeforeMarkWriteForTests = null;
+
+                await Settings.InitiateShutdownUpdate();
+                Assert.Equal(goodStop, Settings.GetSettings()!.CorrectShutdown);
+                StateTreiStatusService.BeforeMarkWriteForTests = null;
+                StartAgain();
+                Assert.Equal(held != "the end of a repair" && !storageIsBack, StateTreiStatusService.IsSynced());        // what the next start reads
+                Assert.Equal(storageIsBack, StateTreiStatusService.NeedsRepair());
+            }
+            finally
+            {
+                StateTreiStatusService.BeforeMarkWriteForTests = null;
+                StateTreiStatusService.WriteAgainMs = again;
+                StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
+            }
+        }
     }
 }
