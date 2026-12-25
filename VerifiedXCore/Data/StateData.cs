@@ -2300,7 +2300,7 @@ namespace VerifiedXCore.Data
                 {
                     try
                     {
-                        var scList = _scDb.Query().Where(x => x.OwnerAddress == _fromAddress).ToList().OrderBy(x => x.Id).ToList(); // in the scan's order (not indexed: owners are free text, round 34)
+                        var scList = SmartContractStateTrei.OwnedInTheStoresEyes(_fromAddress); // in the scan's order
                         if(scList?.Count > 0 )
                         {
                             foreach(var sc in scList)
@@ -2322,7 +2322,7 @@ namespace VerifiedXCore.Data
                     {
                         if (height >= Globals.PathAuditRulesHeight && _recoveryAddress != null)
                         {
-                            foreach (var token in _scDb.Query().Where(x => x.TokenDetails.ContractOwner == _fromAddress).ToList().Where(x => x.TokenDetails != null).OrderBy(x => x.Id).ToList())
+                            foreach (var token in SmartContractStateTrei.TokensOwnedInTheStoresEyes(_fromAddress))
                             {
                                 token.TokenDetails!.ContractOwner = _recoveryAddress;
                                 await WriteContractStateAsync(_scDb, token);
@@ -2339,14 +2339,9 @@ namespace VerifiedXCore.Data
                     {
                         if (_recoveryAddress != null)
                         {
-                            // FindAll + in-memory filter: a LiteDB BsonExpression over a list property
-                            // is unverified territory, and a throw here is swallowed by the outer catch,
-                            // silently skipping the entire seizure. Recovery is rare; perf is fine.
                             // Re-run idempotence is implicit: the sweep's own debit row drives the
                             // address's net to 0, so a second pass writes nothing.
-                            var vbtcHoldings = _scDb.FindAll()
-                                .Where(x => VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Names(x, _fromAddress))
-                                .ToList();
+                            var vbtcHoldings = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.ContractsHolding(_fromAddress);
 
                             foreach (var sc in vbtcHoldings)
                             {

@@ -136,6 +136,30 @@ namespace VerifiedXCore.Bitcoin.Models
             }
         }
 
+        private static readonly object _oneRecord = new();
+
+        /// <summary>
+        /// The records of a snapshot are back (<paramref name="putBack"/>: their ids): one made while they were, for a vault that has one of
+        /// them, goes. None is made for such a vault from here on (<see cref="SaveSmartContract"/> looks under the same lock).
+        /// </summary>
+        internal static void DropMadeBeside(ICollection<BsonValue> putBack)
+        {
+            lock (_oneRecord)
+            {
+                var records = DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_CONTRACTS);
+                var made = new List<(BsonValue Id, string Uid)>();
+                var vaults = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var row in records.Query().Select("{ _id, SmartContractUID }").ToEnumerable())
+                {
+                    if (!row["SmartContractUID"].IsString) continue;
+                    if (putBack.Contains(row["_id"])) vaults.Add(row["SmartContractUID"].AsString);
+                    else made.Add((row["_id"], row["SmartContractUID"].AsString));
+                }
+                foreach (var (id, uid) in made)
+                    if (vaults.Contains(uid)) records.Delete(id);
+            }
+        }
+
         /// <summary>
         /// Save vBTC V2 smart contract to local database (for contract owners)
         /// </summary>
@@ -181,7 +205,9 @@ namespace VerifiedXCore.Bitcoin.Models
                                 IsS3C = tknz.IsS3C,
                                 LinkedContractUID = RecordedLinkedId(tknz.LinkedContractUID)
                             };
-                            contracts.InsertSafe(contract);
+                            // One record for a vault, also when a received transfer, a restore and the backfill save it at once.
+                            lock (_oneRecord)
+                                if (GetContract(contract.SmartContractUID) == null) contracts.InsertSafe(contract);
                         }
                         else
                         {

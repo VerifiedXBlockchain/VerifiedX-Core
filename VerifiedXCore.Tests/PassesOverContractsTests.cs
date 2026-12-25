@@ -28,7 +28,7 @@ namespace VerifiedXCore.Tests
     /// a key share's key) costs this node no more than a set amount, however many contracts there are and whatever is in them. The
     /// clock is the test's: it goes on by <see cref="ReadMs"/> each time a contract's code is run, and by <see cref="RowMs"/> for each row read.
     /// </summary>
-    public class PassesOverContractsTests : MembershipChainTestBase
+    public partial class PassesOverContractsTests : MembershipChainTestBase
     {
         private const int ReadMs = 200, RowMs = 1;
         private const int OneMore = 2 * ReadMs + ChangeOrder.RowsAQuery * RowMs; // what was begun within a limit: a query, and a contract read twice (is it a vault, and which)
@@ -361,24 +361,24 @@ namespace VerifiedXCore.Tests
             async Task<(bool, string)> Withdrawal() { var p = await VBTCService.BuildWithdrawalAllocationPlan(holder, 1M); return (p.Ok, p.Error); }
         }
 
-        /// <summary>The lookups run on their indexes, and an owner or a holder too long for an index key is written as before.</summary>
+        /// <summary>The lookups run on their indexes, and an owner or a holder that is no address, too long or of other characters, is written as before and found under no one.</summary>
         [Fact]
         public async Task AnOwnerOrHolderOfAnyLength_IsStored_AndTheLookupsUseTheirIndexes()
         {
             await Start();
-            foreach (var text in new[] { new string('\u4e16', 128), new string('\u4e16', 129), new string('x', 5_000), null })
+            foreach (var text in new[] { new string('x', 128), new string('x', 129), new string('x', 5_000), new string('\u4e16', 128), "xOwner\ud800", null })
             {
-                var uid = NewUid();
+                var (uid, indexed) = (NewUid(), text?.Length == 128 && text[0] == 'x');
                 SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = "c", MinterAddress = "m", OwnerAddress = text! });
-                Assert.Equal(text, SmartContractStateTrei.GetSmartContractHeader(uid)!.OwnerAddress);
-                if (text != null) Assert.Equal(text.Length <= 128, SmartContractStateTrei.OwnedByChange(text, "").Any(c => c.Contract?.SmartContractUID == uid));
+                if (text != "xOwner\ud800") Assert.Equal(text, SmartContractStateTrei.GetSmartContractHeader(uid)!.OwnerAddress); // (half a character is stored as another)
+                if (text != null) Assert.Equal(indexed, SmartContractStateTrei.OwnedByChange(text, "").Any(c => c.Contract?.SmartContractUID == uid));
                 var state = SmartContractStateTrei.GetSmartContractState(uid)!;
                 state.OwnerAddress = "xAnotherOwner";
                 SmartContractStateTrei.UpdateSmartContract(state);
                 Assert.Contains(SmartContractStateTrei.OwnedByChange("xAnotherOwner", ""), c => c.Contract?.SmartContractUID == uid);
                 if (text == null) continue;
                 VaultLedgerStore.Entries().Insert(new VaultLedgerEntry { Id = uid, ContractUid = uid, Address = text, Balance = 1M });
-                Assert.Equal(text.Length <= 128, VaultLedgerStore.MovedLedgersNaming(text, "").Any(c => c.ContractUid == uid));
+                Assert.Equal(indexed, VaultLedgerStore.MovedLedgersNaming(text, "").Any(c => c.ContractUid == uid));
             }
             // A contract stored before rows had a height is found like any other.
             var old = DbContext.DB_SmartContractStateTrei.GetCollection(DbContext.RSRV_SCSTATE_TREI);
@@ -409,6 +409,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(all.Select(s => s.Id).OrderBy(id => id), SmartContractStateTrei.HeadersAfter(0).Select(h => h.Id));
             foreach (var owner in owners.Where(o => o != "").Distinct())
             {
+                if (!owner.All(char.IsLetterOrDigit)) { Assert.DoesNotContain(SmartContractStateTrei.OwnedByChange(owner, ""), c => c.Contract != null); continue; } // no address: no one's
                 var expected = all.Where(s => s.OwnerAddress == owner).OrderBy(s => s.LastModifiedHeight).ThenBy(s => s.Id).Select(s => s.Id).ToList();
                 var got = SmartContractStateTrei.OwnedByChange(owner, "").Where(c => c.Contract != null).ToList();
                 Assert.Equal(expected, got.Select(c => c.Contract!.Id));

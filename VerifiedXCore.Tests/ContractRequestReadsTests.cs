@@ -219,7 +219,6 @@ namespace VerifiedXCore.Tests
         [Theory]
         [InlineData("a contract")]
         [InlineData("a vault the chain watches")]
-        [InlineData("a wallet's vault record")]
         [InlineData("a watched vault")]
         [InlineData("a wallet's vaults")]
         [InlineData("a wallet's V1 balances")]
@@ -247,12 +246,6 @@ namespace VerifiedXCore.Tests
                     Stored(vault, uid);
                     Watched(uid);
                     Assert.True(VBTCService.IsKnownVault(uid, Tip + 1));
-                    break;
-                case "a wallet's vault record":
-                    Stored(vault, uid);
-                    AccountData.GetAccounts().InsertSafe(new Account { Address = Casters[0].Address, PublicKey = Casters[0].Pub, PrivateKey = "00", Balance = 0M });
-                    Assert.True(VBTCService.IsVbtcV2Contract(SmartContractStateTrei.GetSmartContractState(uid))); // kept: what is read now is its record
-                    (path, answer) = ("/vbtcapi/VBTC/ResyncVBTCContracts", "\"Success\":true");
                     break;
                 case "a watched vault":
                     Stored(vault, uid);
@@ -315,6 +308,27 @@ namespace VerifiedXCore.Tests
             Assert.Contains(answer, (await asked.WaitAsync(TimeSpan.FromSeconds(30))).Text);
             await held;
             await Until(() => Now == default, "nothing is left behind");
+        }
+
+        /// <summary>
+        /// The pass over the wallet's contracts is this node's own, one contract at a time, also when a request began it: it takes no request's
+        /// place, and waits for none.
+        /// </summary>
+        [Fact]
+        public async Task ThePassOverAWalletsContracts_IsNoReadOfTheRequestThatBeganIt()
+        {
+            await Start();
+            using var api = Host<Startup>();
+            var uid = NewUid();
+            Stored(Vault(uid), uid, holder: Casters[1].Address);                        // (the contracts whose reads are held are another's)
+            AccountData.GetAccounts().InsertSafe(new Account { Address = Casters[1].Address, PublicKey = Casters[1].Pub, PrivateKey = "00", Balance = 0M });
+            var held = await TakeEveryPlace(api);
+            var answer = (await Ask(api, "/vbtcapi/VBTC/ResyncVBTCContracts", null).WaitAsync(TimeSpan.FromSeconds(60))).Text;
+            Assert.Contains("\"Complete\":true", answer);
+            Assert.NotNull(VerifiedXCore.Bitcoin.Models.VBTCContractV2.GetContract(uid));
+            Assert.False(held.IsCompleted);
+            _release.Set();
+            await held;
         }
 
         /// <summary>A route that reads contract code is held back from its first requests on, before it was seen to read.</summary>
