@@ -121,7 +121,7 @@ namespace VerifiedXCore.Services
             if (missing.Count == 0) return;
             AddressLookUp = Task.Run(() =>
             {
-                try { VerifiedXCore.Bitcoin.Services.BaseSignerSetPolicy.FindAddresses(missing); }
+                try { DbBackgroundWork.Run(() => VerifiedXCore.Bitcoin.Services.BaseSignerSetPolicy.FindAddresses(missing)); }
                 catch (Exception ex) { ErrorLogUtility.LogError($"[Finality] addresses not looked up: {ex.Message}", "FinalityVoteService.LookUpAddresses"); }
             });
         }

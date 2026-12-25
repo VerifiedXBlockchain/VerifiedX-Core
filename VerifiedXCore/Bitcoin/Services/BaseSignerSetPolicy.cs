@@ -241,8 +241,11 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static List<string> ToFind(IEnumerable<VerifiedXCore.Services.ValidatorSeatRow> rows) =>
             rows.Where(r => NamedBeforeTheRollCall(r) && !(_earlierContacts.TryGetValue(r.Address, out var e) && e.Below >= Globals.SeatRollCallHeight)).Select(r => r.Address).ToList();
 
-        /// <summary>Looks these addresses' last ones up in the blocks below the roll call's height, each once. It may read far back.</summary>
-        internal static void FindAddresses(IEnumerable<string> addresses) => SearchEarlier(addresses, Globals.SeatRollCallHeight);
+        /// <summary>
+        /// Looks these addresses' last ones up in the blocks below the roll call's height, each once. It may read far back, and stops
+        /// when the stores are to be closed: what was not found by then is looked up again.
+        /// </summary>
+        internal static void FindAddresses(IEnumerable<string> addresses) => SearchEarlier(addresses, Globals.SeatRollCallHeight, () => DbBackgroundWork.CloseRequested);
 
         /// <summary>Each address's own key once found. An address has one key, so what is kept holds on any chain.</summary>
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _ownKeys = new(StringComparer.Ordinal);
@@ -293,9 +296,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Looks for the latest registration or heartbeat of each of <paramref name="addresses"/> below <paramref name="from"/>, down
         /// to the blocks the first seats were read from (every seat has one there or later). A block is searched once for each address:
         /// after the first time only those that have left the window since. A node that runs as one leaves it finds it in the first
-        /// blocks read, one started later reads back to it.
+        /// blocks read, one started later reads back to it. Asked before each ten blocks, <paramref name="stop"/> ends it.
         /// </summary>
-        private static void SearchEarlier(IEnumerable<string> addresses, long from)
+        private static void SearchEarlier(IEnumerable<string> addresses, long from, Func<bool>? stop = null)
         {
             long SearchedBelow(string address) => _earlierContacts.TryGetValue(address, out var k) ? k.Below : 0;
             var asked = addresses.Where(a => SearchedBelow(a) < from).ToList();
@@ -314,7 +317,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         _earlierContacts[address] = (from, since.PublicKey.Length > 0 ? since.PublicKey : before.PublicKey, since.IPAddress.Length > 0 ? since.IPAddress : before.IPAddress);
                         missing.Remove(address);
                     }
-                    if (missing.Count == 0) break;
+                    if (missing.Count == 0 || stop?.Invoke() == true) break;
                     var blocks = BlockchainData.GetBlocks().Query().Where(DbQuery.Between(nameof(VerifiedXCore.Models.Block.Height), Math.Max(oldest, to - 9), to)).OrderBy(b => b.Height).ToList();
                     foreach (var block in Enumerable.Reverse(blocks))
                         foreach (var tx in Enumerable.Reverse(block.Transactions ?? new List<VerifiedXCore.Models.Transaction>()))
