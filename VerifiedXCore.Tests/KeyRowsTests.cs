@@ -383,6 +383,35 @@ namespace VerifiedXCore.Tests
             release();
         }
 
+        /// <summary>
+        /// A key that is saved while its thread has a transaction open, as one whose rollback failed leaves it, is part of that one
+        /// and not committed: it is not answered as saved.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void AKeySavedInsideAnOpenTransaction_IsNotAnswered(bool afterAFailedRollback)
+        {
+            var account = AccountData.CreateNewAccount(skipSave: true)!;
+            var db = DbContext.DB_Wallet;
+            var fails = afterAFailedRollback;
+            WatchedStore.Over(db, (call, _) => { if (fails && call == "Rollback") throw new IOException("made to fail"); });
+            Assert.True(db.BeginTrans());
+            db.GetCollection("other").Insert(new BsonDocument());
+            if (afterAFailedRollback) Assert.Throws<IOException>(() => db.Rollback());
+
+            Assert.Throws<KeyNotSavedException>(() => AccountData.AddToAccount(account));
+            Assert.NotNull(StoreCheckpoint.OnDisk(db));
+            Assert.NotNull(StoreCheckpoint.Secure(db));
+            fails = false;
+            Assert.True(db.Rollback());
+            Assert.Null(AccountData.GetSingleAccount(account.Address));
+
+            AccountData.AddToAccount(account);
+            Restart(NodeShutdownTests.CopyOfTheFiles());
+            Assert.NotNull(AccountData.GetSingleAccount(account.Address));
+        }
+
         /// <summary>One key that is not sealed ends the encryption before anything is written.</summary>
         [Fact]
         public async Task AKeyThatIsNotSealed_EndsTheEncryption()

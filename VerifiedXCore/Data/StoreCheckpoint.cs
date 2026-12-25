@@ -102,6 +102,7 @@ namespace VerifiedXCore.Data
             private readonly System.Collections.IDictionary _pages;
             private readonly object _log;
             private readonly System.Reflection.FieldInfo _number;
+            private readonly Func<object?> _open;
 
             public readonly ReaderWriterLockSlim Lock;
 
@@ -113,6 +114,10 @@ namespace VerifiedXCore.Data
                 _log = engine.GetType().GetField("_walIndex", Any)!.GetValue(engine)!;
                 _number = _log.GetType().GetField("_lastTransactionID", Any)!;
                 _ = (int)_number.GetValue(_log)!;
+                var monitor = engine.GetType().GetField("_monitor", Any)!.GetValue(engine)!;
+                var slot = monitor.GetType().GetField("_slot", Any)!.GetValue(monitor)!;
+                var open = slot.GetType().GetProperty("Value")!;
+                _open = () => open.GetValue(slot);
                 var disk = engine.GetType().GetField("_disk", Any)!.GetValue(engine)!;
                 var writer = disk.GetType().GetProperty("Queue", Any)!.GetValue(disk)!;
                 var type = writer.GetType();
@@ -128,8 +133,11 @@ namespace VerifiedXCore.Data
                 _logBytes = () => (long)size.Invoke(disk, log)!;
                 var cache = disk.GetType().GetProperty("Cache", Any)!.GetValue(disk)!;
                 _pages = (System.Collections.IDictionary)cache.GetType().GetField("_readable", Any)!.GetValue(cache)!;
-                _ = (_task(), _length(), _running(), Read(db));       // not there: found out now, not at the first use
+                _ = (_task(), _length(), _running(), _open(), Read(db));       // not there: found out now, not at the first use
             }
+
+            /// <summary>Whether this thread has a transaction open that writes: what it writes joins that one, and is not committed before its end.</summary>
+            public bool OpenOnThisThread => _open() != null;
 
             /// <summary>The pages that wait to be written, in memory.</summary>
             public int Waiting => _length();
@@ -323,7 +331,7 @@ namespace VerifiedXCore.Data
         /// <summary>
         /// Returns once every commit made to the store so far is on disk, in its log: the next open reads it from there.
         /// It moves nothing and waits for no reader, only for the log writer. Null when they are there, or why that is not
-        /// known. It never throws.
+        /// known; also when this thread has a transaction open, as a write it made last is then not committed. It never throws.
         /// </summary>
         internal static string? OnDisk(LiteDatabase? db, TimeSpan? wait = null)
         {
@@ -332,6 +340,7 @@ namespace VerifiedXCore.Data
             try
             {
                 if (store.Lost) return "its store was closed";
+                if (InsideOf(db, store).OpenOnThisThread) return $"{store.Name} has a transaction open that is not committed";
                 return SeenIdle(InsideOf(db, store), wait ?? DurableWait) ? null : $"{store.Name} has not caught up with its writes";
             }
             catch (AggregateException ex)
