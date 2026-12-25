@@ -1300,8 +1300,42 @@ namespace VerifiedXCore.Data
             // The readers' order, made once a proposal (and again only when the lane found more readers since), in the lane's time.
             List<Transaction>? readersOrder = null;
             var readersOrdered = -1;
+            // One place a proposal before the rest lane's other rows, until the block takes a reader there: the reader that pays the
+            // highest fee (by its price for its reads, one that reads nothing would always hold it), among those whose counted reads
+            // are at most a quarter of the producer's allowance, not marked, whose sender's refused reads have not used a quarter
+            // of what this node reads for it, and with no earlier transaction of its sender waiting. So rows that read no code do
+            // not keep out one that does not fit what they leave of the lane's part. Each row it offers meets the lane's limits as
+            // any other; one given a full check there and not taken is marked, and goes behind its lane's others from then on.
+            List<Transaction>? firstReaders = null;
+            var firstReaderTaken = false;
+            List<Transaction> FirstReaders()
+            {
+                var started = ProposalMilliseconds();
+                var taken = new HashSet<Transaction>(approvedMemPoolList, ReferenceEqualityComparer.Instance);
+                var lowest = new Dictionary<string, long>(StringComparer.Ordinal); // each sender's lowest nonce still waiting
+                foreach (var tx in MempoolSizeUtility.Lanes.SelectMany(cut.Order))
+                    if (!taken.Contains(tx) && SenderOf(tx) is { } sender && (!lowest.TryGetValue(sender, out var nonce) || tx.Nonce < nonce))
+                        lowest[sender] = tx.Nonce;
+                var first = cut.Order(MempoolSizeUtility.Lane.Rest).Where(t => cut.IsOpen(t) && CandidateFacts.Of(t) is { MayReadCode: true, WaitedAt: null }
+                        && SenderOf(t) is { } sender
+                        && VerifiedXCore.Trillium.ContractAdmissionReads.BlockUnitsOf(t.Hash) <= Globals.MaxBlockContractReadWork / 10 * 9 / 4
+                        && VerifiedXCore.Trillium.ContractAdmissionReads.UnitsOf(sender) < VerifiedXCore.Trillium.ContractAdmissionReads.MostUnitsPerSender / 4
+                        && t.Nonce <= lowest.GetValueOrDefault(sender, t.Nonce))
+                    .OrderByDescending(t => t.Fee).ToList();
+                budget.Took(MempoolSizeUtility.Lane.Rest, ProposalMilliseconds() - started);
+                return first;
+            }
             IEnumerable<(Transaction Tx, bool ReadersTurn)> OrderOf(MempoolSizeUtility.Lane lane)
             {
+                if (lane == MempoolSizeUtility.Lane.Rest && !firstReaderTaken)
+                    foreach (var tx in firstReaders ??= FirstReaders())
+                    {
+                        if (!cut.IsOpen(tx)) continue;
+                        var checks = budget.Checks(lane);
+                        yield return (tx, true);
+                        if (firstReaderTaken = Approved(tx)) break;
+                        if (budget.Checks(lane) > checks) CandidateFacts.Of(tx).WaitedAt = CandidateFacts.TipNow(); // checked and not taken: not first again
+                    }
                 // A row marked as one that waited for a reason of its own goes behind its lane's others, and is still reached: one
                 // look in MarkedRowsLookEvery goes to the marked rows, oldest first, so new rows coming in never keep it out.
                 var order = cut.Order(lane);

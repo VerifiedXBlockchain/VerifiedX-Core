@@ -203,6 +203,204 @@ namespace VerifiedXCore.Tests
             finally { RestoreLanes(); }
         }
 
+        /// <summary><paramref name="tx"/> of <paramref name="by"/>, paying <paramref name="times"/> the smallest fee.</summary>
+        private static Transaction SignAtFee(Transaction tx, Key by, decimal times, long? timestamp = null)
+        {
+            tx.Timestamp = timestamp ?? Now;
+            tx.Fee = FeeCalcService.CalculateTXFee(tx) * times;
+            tx.Build();
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, by.Priv, by.Pub);
+            return tx;
+        }
+
+        /// <summary>A vault creation of <paramref name="holders"/> key holders: about 200 KB at 440, read as a contract.</summary>
+        private Transaction AVaultCreation(int holders, decimal times = 1M)
+        {
+            var by = Funded();
+            var uid = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.NewContractUid(by.Address);
+            var rng = new Random();
+            string R(int n) { var b = new byte[n]; rng.NextBytes(b); return Convert.ToBase64String(b); }
+            var members = Enumerable.Range(0, holders).Select(_ => "R" + R(30).Replace("+", "a").Replace("/", "b").Substring(0, 33)).OrderBy(a => a, StringComparer.Ordinal).ToList();
+            var proof = JsonConvert.SerializeObject(new { ProofType = "DKG_ATTESTED_V2", ContractUID = uid, Participants = members, Attestations = members.Select(m => new { ValidatorAddress = m, Signature = R(71) + "." + R(66) }) });
+            var body = VbtcTestContracts.BuildContractData(uid, by.Address, new List<SmartContractFeatures>
+            {
+                new() { FeatureName = FeatureName.TokenizationV2, FeatureFeatures = new VerifiedXCore.Models.SmartContracts.TokenizationV2Feature
+                {
+                    AssetName = "vBTC", AssetTicker = "vBTC", DepositAddress = NewTaprootAddress(), Version = 2, ValidatorAddressesSnapshot = members,
+                    FrostGroupPublicKey = "02" + Convert.ToHexString(new NBitcoin.Key().PubKey.ToBytes()[1..]).ToLowerInvariant(), RequiredThreshold = 51,
+                    DKGProof = proof.ToBase64(), ProofBlockHeight = 1, CeremonyId = uid, ImageBase = "default",
+                } },
+            }, name: "vBTC");
+            return SignAtFee(new Transaction
+            {
+                FromAddress = by.Address, ToAddress = by.Address, Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.VBTC_V2_CONTRACT_CREATE,
+                Data = JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = uid, Data = body, MD5List = "NA" } }),
+            }, by, times, Now - 20);
+        }
+
+        /// <summary>A RESERVE transaction with no Data from an ordinary address: valid, read as no contract code, about 640 bytes.</summary>
+        private static Transaction AReserveRowWithNoData(long at)
+        {
+            var by = Funded(1M);
+            return Sign(new Transaction { FromAddress = by.Address, ToAddress = "Reserve_Base", Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.RESERVE }, by, at);
+        }
+
+        /// <summary>Puts rows that read no code (<paramref name="restKb"/>) and padded payments (<paramref name="paymentsKb"/>) in the pool, older than the honest rows.</summary>
+        private static void Crowd(int restKb, int paymentsKb)
+        {
+            for (long bytes = 0; bytes < restKb * 1024L;)
+            {
+                var t = AReserveRowWithNoData(Now - 200);
+                Pooled(t);
+                MempoolEvictionUtility.NoteInserted(t);
+                bytes += PooledBytes(t);
+            }
+            for (long bytes = 0; bytes < paymentsKb * 1024L;)
+            {
+                var t = Pay(Funded(), 0, Now - 200, size: 27_000);
+                Pooled(t);
+                MempoolEvictionUtility.NoteInserted(t);
+                bytes += PooledBytes(t);
+            }
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+        }
+
+        /// <summary>
+        /// Two vault creations of about 200 KB, beside 100 KB of rest-lane rows that read no code and a full payments lane, all
+        /// filled up again before every proposal: by the lane's order they come after those rows and never fit what they leave
+        /// of the lane's part. One place a proposal goes first to the best paid reader, so both are in within two proposals.
+        /// </summary>
+        [Fact]
+        public async Task LargeVaultCreations_BesideRowsThatReadNoCode_AreProposedWithinTwoBlocks()
+        {
+            var priorSize = Globals.VbtcVaultTxSizeHeight;
+            try
+            {
+                ClockStandsStill();
+                await Start();
+                Globals.VbtcVaultTxSizeHeight = 1; // a vault's creation may be up to 256 KB
+                var vaults = new[] { AVaultCreation(440), AVaultCreation(440) };
+                foreach (var v in vaults) Assert.True(await PeerTakes(v), "a vault creation is taken");
+                Assert.True(PooledBytes(vaults[0]) > 190_000);
+                var waiting = vaults.Select(v => v.Hash).ToHashSet();
+                var proposal = 0;
+                for (var p = 1; p <= 2 && waiting.Count > 0; p++)
+                {
+                    Crowd(100, 1_100);
+                    var chosen = await Proposed();
+                    waiting.ExceptWith(chosen.Select(t => t.Hash));
+                    foreach (var t in chosen) TransactionData.GetPool().DeleteManySafe(x => x.Hash == t.Hash); // a block takes them
+                    proposal = p;
+                }
+                Assert.Empty(waiting);
+                Assert.InRange(proposal, 1, 2);
+            }
+            finally { Globals.VbtcVaultTxSizeHeight = priorSize; RestoreLanes(); }
+        }
+
+        /// <summary>
+        /// A reader that reads nothing (a sale whose function does nothing, valid at the smallest fee) does not hold the first
+        /// place: the place goes by the fee, and a mint at fifty times the smallest fee is proposed first.
+        /// </summary>
+        [Fact]
+        public async Task AReaderThatReadsNothing_DoesNotHoldTheFirstPlace()
+        {
+            try
+            {
+                ClockStandsStill();
+                await Start();
+                var by = Funded();
+                var sale = Sign(new Transaction { FromAddress = by.Address, ToAddress = by.Address, Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.NFT_SALE,
+                    Data = JsonConvert.SerializeObject(new { Function = "Nothing()" }) }, by, Now - 300);
+                Assert.True(await PeerTakes(sale), "an empty sale is taken");
+                Assert.True(CandidateFacts.Of(sale).MayReadCode);
+                var minter = Funded();
+                var uid = NewContractUid();
+                var mint = SignAtFee(new Transaction { FromAddress = minter.Address, ToAddress = minter.Address, Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.NFT_MINT,
+                    Data = JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = uid, Data = VbtcTestContracts.BuildContractData(uid, minter.Address, null, name: "Plain"), MD5List = "NA" } }) }, minter, 50M, Now - 20);
+                Assert.True(await PeerTakes(mint));
+                Crowd(270, 1_100);
+
+                var chosen = (await Proposed()).Select(t => t.Hash).ToList();
+
+                Assert.Contains(mint.Hash, chosen);
+            }
+            finally { RestoreLanes(); }
+        }
+
+        /// <summary>
+        /// A reader at a hundred times the smallest fee that its full check refuses for now (it stays in the pool) takes the first
+        /// place once: given a full check there and not taken, it is marked, and the place moves on to the next best paid reader
+        /// in the same proposal; it is not first again.
+        /// </summary>
+        [Fact]
+        public async Task AReaderRefusedAtTheFirstPlace_IsMarked_AndThePlaceMovesOn()
+        {
+            try
+            {
+                ClockStandsStill();
+                await Start();
+                Transaction MintAt(decimal times)
+                {
+                    var minter = Funded();
+                    var uid = NewContractUid();
+                    return SignAtFee(new Transaction { FromAddress = minter.Address, ToAddress = minter.Address, Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.NFT_MINT,
+                        Data = JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = uid, Data = VbtcTestContracts.BuildContractData(uid, minter.Address, null, name: "Plain"), MD5List = "NA" } }) }, minter, times, Now - 20);
+                }
+                var refused = MintAt(100M);
+                var next = MintAt(10M);
+                foreach (var m in new[] { refused, next }) Assert.True(await PeerTakes(m));
+                TransactionData.FullCheckRefusalForTests = t => t.Hash == refused.Hash ? "refused for now" : null;
+                Crowd(270, 1_100);
+
+                var chosen = (await Proposed()).Select(t => t.Hash).ToList();
+
+                Assert.Contains(next.Hash, chosen);
+                Assert.True(InPool(refused));
+                Assert.NotNull(CandidateFacts.Of(TransactionData.GetPool().FindOne(x => x.Hash == refused.Hash)).WaitedAt);
+            }
+            finally { RestoreLanes(); }
+        }
+
+        /// <summary>
+        /// The first place keeps a sender's order: a mint at fifty times the smallest fee whose sender has an earlier payment
+        /// waiting (refused for now here) is not taken before that payment; another sender's mint at ten times takes the place.
+        /// </summary>
+        [Fact]
+        public async Task TheFirstPlace_KeepsASendersOrder()
+        {
+            try
+            {
+                ClockStandsStill();
+                await Start();
+                var sender = Funded();
+                var early = Pay(sender, 0, Now - 5, size: 20_000);
+                Assert.True(await PeerTakes(early));
+                string uid1 = NewContractUid(), uid2 = NewContractUid();
+                var late = SignAtFee(new Transaction { FromAddress = sender.Address, ToAddress = sender.Address, Amount = 0.0M, Nonce = 1, TransactionType = TransactionType.NFT_MINT,
+                    Data = JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = uid1, Data = VbtcTestContracts.BuildContractData(uid1, sender.Address, null, name: "Plain"), MD5List = "NA" } }) }, sender, 50M, Now - 4);
+                var (ok, why) = await TransactionValidatorService.VerifyTX(late); // judged alone, its reads counted
+                Assert.True(ok, why);
+                Assert.NotNull(ContractAdmissionReads.BlockUnitsOf(late.Hash));
+                Pooled(late);
+                MempoolEvictionUtility.NoteInserted(late);
+                var other = Funded();
+                var others = SignAtFee(new Transaction { FromAddress = other.Address, ToAddress = other.Address, Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.NFT_MINT,
+                    Data = JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = uid2, Data = VbtcTestContracts.BuildContractData(uid2, other.Address, null, name: "Plain"), MD5List = "NA" } }) }, other, 10M, Now - 3);
+                Assert.True(await PeerTakes(others));
+                Crowd(270, 1_100); // more than the rest lane's part: a reader comes in only by the first place
+                TransactionData.FullCheckRefusalForTests = t => t.Hash == early.Hash ? "refused for now" : null; // the payment keeps waiting
+                var lateChecked = CountFullChecks(t => t.Hash == late.Hash);
+
+                var chosen = (await Proposed()).Select(t => t.Hash).ToList();
+
+                Assert.Contains(others.Hash, chosen);
+                Assert.DoesNotContain(late.Hash, chosen);
+                Assert.Equal(0, lateChecked()); // not offered at the first place while its sender's payment waits
+            }
+            finally { RestoreLanes(); }
+        }
+
         /// <summary>
         /// Right after a restart, when this node has counted no row's reads: 12 valid payments carrying heavy contract code,
         /// older than two larger mints, keep them out of no proposal: both are in the first.
