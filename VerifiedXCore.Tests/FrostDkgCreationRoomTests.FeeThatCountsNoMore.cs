@@ -22,16 +22,18 @@ namespace VerifiedXCore.Tests
     {
         /// <summary>
         /// Six of the twenty validators have every place taken, and give one for the fee, as they count it from the blocks; fifteen are needed.
-        /// <paramref name="starts"/> is told of each attempt as it begins, with its number.
+        /// <paramref name="starts"/> is told of each attempt as it begins, with its number. None begins with fewer than are <paramref name="needed"/> then.
         /// </summary>
         private static Task<FrostMPCService.FrostDkgRun> CreationThatNeedsTheFee(V owner, Func<int, Task>? starts = null, IReadOnlyList<Transaction>? signed = null, Func<bool>? stillWanted = null,
-            int? signedAttempts = null, Func<bool>? hasRoom = null, Action? progress = null, decimal? chosen = null)
+            int? signedAttempts = null, Func<bool>? hasRoom = null, Action? progress = null, decimal? chosen = null, Func<int>? needed = null)
         {
             var validators = Enumerable.Range(0, 20).Select(i => new VBTCValidator { ValidatorAddress = $"xV{i:D2}", IPAddress = "127.0.0.1" }).ToList();
             var full = validators.Take(6).Select(v => v.ValidatorAddress).ToHashSet();
             var attempts = 0;
+            needed ??= () => 15;
             FrostMPCService.AttemptRunnerForTests = async (uid, _, participants, _, _) =>
             {
+                Assert.InRange(participants.Count, needed(), 20);
                 if (starts != null) await starts(++attempts);
                 var attempt = new FrostMPCService.DkgAttempt { Error = "places full" };
                 var here = participants.Select(p => p.ValidatorAddress).ToList();
@@ -46,7 +48,7 @@ namespace VerifiedXCore.Tests
             };
             var begunAt = Globals.LastBlock.Height;
             var coordinator = signedAttempts == null ? null : FrostCoordinatorKeys.NewFor(Guid.NewGuid().ToString());
-            return FrostMPCService.CoordinateDKGCeremony("c", owner.Address, validators, 51, participantShortfall: n => n >= 15 ? null : $"Only {n} validator(s) are reachable",
+            return FrostMPCService.CoordinateDKGCeremony("c", owner.Address, validators, 51, participantShortfall: n => n >= needed() ? null : $"Only {n} validator(s) are reachable",
                 progressCallback: progress == null ? null : (_, _) => progress(),
                 preSignedAuths: signedAttempts is { } count ? Enumerable.Range(0, count).Select(i => new PreSignedLeaderAuth { SessionId = "s" + i, StartSignature = "x", StartTimestamp = VerifiedXCore.Utilities.TimeUtil.GetTime(), Coordinator = coordinator }).ToList() : null,
                 payPriorityFee: signed == null ? null : () => DkgPriorityFee.SendAndWaitAsync(signed, begunAt, stillWanted), stillWanted: stillWanted, priorityFee: chosen);
@@ -103,6 +105,41 @@ namespace VerifiedXCore.Tests
                 if (!signedBefore) Assert.Equal(9M, AccountData.GetSingleAccount(owner.Address)!.Balance);
             }
             finally { FrostMPCService.AttemptRunnerForTests = null; }
+        }
+
+        /// <summary>
+        /// One more validator is needed by the time the fee is mined, or mined again as the chain dropped its block. The floor goes by the tip: those that
+        /// take part are chosen again then. A key of too few is refused in the end, with the fee spent.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task WhereMoreAreNeededOnceTheFeeIsMined_TheyComeBackBeforeTheNextStart(bool dropped)
+        {
+            FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
+            var owner = NewKey();
+            Holds(owner.Address, 10M);
+            using var chain = new Miner(owner.Address) { Steadily = true };
+            var (sitOut, hasDropped) = (Enumerable.Range(15, 5).Select(i => $"xV{i}").ToList(), false);
+            foreach (var address in sitOut) FrostMPCService.RecentDkgFailures[address] = (long.MaxValue, "did not finish the key ceremony");
+            try
+            {
+                var run = await chain.Until(CreationThatNeedsTheFee(owner, attempt =>
+                {
+                    if (attempt != 2 || !dropped) return Task.CompletedTask;
+                    while (chain.Mined.Count > 0) chain.Drop(1);
+                    hasDropped = true;
+                    return Task.CompletedTask;
+                }, SignedFee(owner), needed: () => chain.Paid >= 1M && hasDropped == dropped ? 16 : 15));
+                Assert.True(run.Result != null, run.Error);
+                Assert.Equal((1M, dropped ? 3 : 2), (chain.Paid, run.Attempts));
+                Assert.InRange(run.Result!.ParticipantAddresses.Count, 16, 20);
+            }
+            finally
+            {
+                FrostMPCService.AttemptRunnerForTests = null;
+                foreach (var address in sitOut) FrostMPCService.RecentDkgFailures.TryRemove(address, out _);
+            }
         }
 
         /// <summary>

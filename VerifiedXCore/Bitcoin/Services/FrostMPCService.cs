@@ -917,12 +917,6 @@ namespace VerifiedXCore.Bitcoin.Services
                             LogUtility.Log($"[FROST MPC] The priority fee was in a block the chain dropped; " +
                                 (paid ? "it is mined again, running again with it." : "it was not mined again in time."), "FrostMPCService.CoordinateDKGCeremony");
                         }
-                        // The tip moved on here too (above).
-                        if (!paid && ShortfallOf(participants.Count - sittingOut.Count + back.Count) != null)
-                        {
-                            attempt--;                                         // none was run
-                            continue;
-                        }
                     }
                     if (stillWanted?.Invoke() == false) break;
                     foreach (var (address, sits) in back)
@@ -946,6 +940,13 @@ namespace VerifiedXCore.Bitcoin.Services
                         "FrostMPCService.CoordinateDKGCeremony");
                 }
                 var running = participants.Where(v => !sittingOut.ContainsKey(v.ValidatorAddress)).ToList();
+                // The tip moved on while the fee was mined, too, or a place waited for: with too few for the floor now, more come back before a start is
+                // sent. A key of too few is refused (FrostDkgAttestation.CeremonyResultError), with the fee spent.
+                if (ShortfallOf(running.Count) != null)
+                {
+                    attempt--;                                                 // none was run
+                    continue;
+                }
                 // A validator that takes a start while the fee counts keeps the place for the starts after it (KeptDkgPlace); one that sits
                 // out until the floor needs it would come when the fee counts no more, and be refused for want of it.
                 var holdPlaceAt = feePaid ? participants.Where(v => sittingOut.ContainsKey(v.ValidatorAddress)).ToList() : new List<VBTCValidator>();
