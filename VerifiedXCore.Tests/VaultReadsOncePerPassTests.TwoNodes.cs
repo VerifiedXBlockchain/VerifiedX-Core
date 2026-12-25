@@ -42,9 +42,21 @@ namespace VerifiedXCore.Tests
             return tx;
         }
 
-        /// <summary>A cancel and a fee raise of the first waiting rows by ref, judged for the next block.</summary>
+        /// <summary>No kept payment is claimed for two rows: each settled row's payment settled it alone, and names it as its claimer.</summary>
+        private static void NoPaymentClaimedTwice()
+        {
+            var settled = BtcAttestStore.WithdrawalsInState(VaultWithdrawalState.Settled).Where(r => r.SettledTxid != null).ToList();
+            foreach (var twice in settled.GroupBy(r => (r.SmartContractUID, r.SettledTxid)).Where(g => g.Count() > 1))
+                Assert.True(false, $"block {Tip}: payment {twice.Key.SettledTxid} settled {twice.Count()} rows");
+            foreach (var row in settled)
+                if (BtcAttestStore.Payment(row.SettledTxid!, row.SmartContractUID) is { } payment && payment.ClaimedByRef != null && payment.ClaimedByRef != row.Ref)
+                    Assert.True(false, $"block {Tip}: payment {row.SettledTxid} settled {row.Ref} and is claimed by {payment.ClaimedByRef}");
+        }
+
+        /// <summary>A cancel and a fee raise of the first waiting rows by ref, judged for the next block (and no payment claimed twice).</summary>
         private async Task<string> CancelsAndRaisesJudged()
         {
+            NoPaymentClaimedTwice();
             var said = new List<string>();
             var waiting = BtcAttestStore.WithdrawalsInState(VaultWithdrawalState.Waiting).Where(r => !r.IsSweep && !r.IsBridgeExit)
                 .OrderBy(r => r.Ref, StringComparer.Ordinal).Take(4).ToList();

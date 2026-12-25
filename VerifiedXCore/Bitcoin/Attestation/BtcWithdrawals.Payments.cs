@@ -971,7 +971,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 lastPassedOver = null;
                 ShareOfWaiting(row, LeftTheVault(row.SmartContractUID, payment.InputSats, payment.Outputs, db), vfxHeight, db, ref figure);
                 var paid = PaidOutput(row, payment.Outputs, payment.InputSats, vfxHeight, db);
-                if (paid == null) continue;
+                if (paid == null || !ClaimableNow(payment, row, vfxHeight, db)) continue;
                 var report = payment.ReportHash == null ? null : new Transaction { Hash = payment.ReportHash, Timestamp = payment.ReportTimestamp };
                 // The row is settled: what a retry pass kept of its vault is not read again (of other vaults, see SettleInPass).
                 SettleInPass(row, db, () =>
@@ -1233,6 +1233,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     ShareOfWaiting(row, outputs.LeftTheVault(payment.Outputs!, OwnScriptsOf(row.SmartContractUID, db)), vfxHeight, db, ref figure);
                     var paid = outputs.Paid(row, payment.Outputs!, vfxHeight, db, null);
                     if (paid == null) continue;
+                    if (!ClaimableNow(payment, row, vfxHeight, db)) { index.Claimed(payment); continue; }
                     var report = payment.ReportHash == null ? null : new Transaction { Hash = payment.ReportHash, Timestamp = payment.ReportTimestamp };
                     index.Claimed(payment);
                     SettleInPass(row, db, () =>
@@ -1383,6 +1384,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var paid = PaymentOutputs.Of(payment.Outputs, payment.InputSats).Paid(row, payment.Outputs, vfxHeight, db, null);
                 if (paid == null) return null; // never so; gone through one by one if it were
                 if (CheckClaimByAmountForTests) CheckClaimByAmount(row, index, vfxHeight, db, payment, paid);
+                if (!ClaimableNow(payment, row, vfxHeight, db)) { index.Claimed(payment); amounts.TakeOut(at); continue; }
                 var report = payment.ReportHash == null ? null : new Transaction { Hash = payment.ReportHash, Timestamp = payment.ReportTimestamp };
                 index.Claimed(payment);
                 SettleInPass(row, db, () =>
@@ -1404,11 +1406,27 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return false;
             row.ShortfallShareSats = ShareLeftUnpaid(row, vfxHeight, db);
             var paid = PaidOutput(row, payment.Outputs, payment.InputSats, vfxHeight, db);
-            if (paid == null) return false;
+            if (paid == null || !ClaimableNow(payment, row, vfxHeight, db)) return false;
             var report = payment.ReportHash == null ? null : new Transaction { Hash = payment.ReportHash, Timestamp = payment.ReportTimestamp };
             ClaimKept(row, payment, paid, report, vfxHeight, db);
             return true;
         }
+
+        /// <summary>
+        /// From Globals.WithdrawalMatchBudgetHeight, right before a kept payment is claimed for a row: its row read from the store, once, by
+        /// id. One claimed by another row or dropped is not claimed, whatever the copy that offered it says (a view, a part's packing, a
+        /// read kept for a pass): the one failure here that pays Bitcoin twice. Below the height as before.
+        /// </summary>
+        private static bool ClaimableNow(VaultPaymentRow payment, VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db)
+        {
+            ClaimingForTests?.Invoke(payment, row, db);
+            if (vfxHeight < Globals.WithdrawalMatchBudgetHeight || LargeRuleOffForTests == "claimRead") return true;
+            var stored = BtcAttestStore.Payment(payment.Txid, payment.SmartContractUID, db);
+            return stored is { Dropped: false } && (stored.ClaimedByRef == null || string.Equals(stored.ClaimedByRef, row.Ref, StringComparison.Ordinal));
+        }
+
+        /// <summary>Tests only: told of each claim as it is about to be made, before the store is read for it.</summary>
+        internal static Action<VaultPaymentRow, VaultWithdrawalRow, LiteDatabase?>? ClaimingForTests;
 
         /// <summary>
         /// A Bitcoin rewind to <paramref name="bitcoinHeight"/>: a kept payment confirmed above it is no longer on Bitcoin. It is
