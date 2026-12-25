@@ -127,7 +127,8 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// What this node says of the other seats for the change point ahead of <paramref name="height"/>: only seats the change
-        /// point could suspend on what is on chain now, and that this node did not hear from itself; null when it names nobody.
+        /// point could suspend on what is on chain now (from Globals.KeyHoldersBySeatHeight also those it could take off their keys'
+        /// count, sooner), and that this node did not hear from itself; null when it names nobody.
         /// False when it cannot say: outside a window, not a seat, not there to hear the votes for at least
         /// <see cref="Finality.RegularVotesNeeded"/> of the checkpoints judged, or not hearing from more than half of the
         /// reference, as then it is the one that is cut off. A checkpoint whose votes it missed counts for everyone.
@@ -148,7 +149,8 @@ namespace VerifiedXCore.Services
             var heard = set.Members.Where(m => m == self || targets.Any(t => Votes.ContainsKey((m, t)))).ToHashSet(StringComparer.Ordinal);
             if (heard.Count * 2 <= set.Reference) return false;
             var silent = set.Members.Where(m => !heard.Contains(m) && !LifeSeen.ContainsKey(m)
-                && ValidatorSeats.Row(m) is { State: SeatState.Seat } row && ValidatorSeats.QuietAt(row, changePoint)).ToHashSet(StringComparer.Ordinal);
+                && ValidatorSeats.Row(m) is { State: SeatState.Seat } row
+                && (ValidatorSeats.QuietAt(row, changePoint) || ValidatorSeats.QuietForItsKeysAt(row, changePoint))).ToHashSet(StringComparer.Ordinal);
 
             string? notVoting = null;
             var final = Finality.LastFinal();

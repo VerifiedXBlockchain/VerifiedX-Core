@@ -23,6 +23,8 @@ namespace VerifiedXCore.Services
     /// suspended is no nearer to suspending the rest.</item>
     /// <item>Leaving roll calls out of blocks can only keep a seat in P, or keep it named by those that did not hear from it
     /// earlier in the same window: nobody is named whom more than half of the reference did not miss.</item>
+    /// <item><b>For the keys it holds</b> (from <see cref="Globals.KeyHoldersBySeatHeight"/>) a seat named as not heard from at all is gone
+    /// long before it could be suspended, and back at its next sign of life (<see cref="ValidatorSeats.HeardFrom"/>).</item>
     /// </list>
     /// </summary>
     public static class SeatRollCall

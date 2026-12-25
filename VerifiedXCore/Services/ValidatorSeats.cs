@@ -111,6 +111,12 @@ namespace VerifiedXCore.Services
         /// whatever its tip. Null below the height.
         /// </summary>
         public List<string>? MemberAddresses { get; set; }
+        /// <summary>
+        /// From Globals.KeyHoldersBySeatHeight: the <see cref="Members"/> more than half of the reference named in the roll call at
+        /// this change point as not heard from, with no sign of life on chain either (<see cref="ValidatorSeats.QuietForItsKeysAt"/>).
+        /// They are seats all the same; the keys they hold do not count them (<see cref="ValidatorSeats.HeardFrom"/>). Null below the height.
+        /// </summary>
+        public List<string>? SilentMembers { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
@@ -370,6 +376,21 @@ namespace VerifiedXCore.Services
         /// <summary>Whether <paramref name="address"/> is a seat for a block at <paramref name="height"/>.</summary>
         public static bool IsSeatAt(string? address, long height, LiteDatabase? db = null) =>
             !string.IsNullOrEmpty(address) && (SetInForceAt(height, db)?.Members.BinarySearch(address, StringComparer.Ordinal) ?? -1) >= 0;
+
+        /// <summary>
+        /// The seats in force for a block at <paramref name="height"/> that count as online for the public vault keys they hold
+        /// (BtcVaultKeys), whatever heartbeats blocks carried: all but those the roll call at the set's change point found silent
+        /// (<see cref="SeatSetRow.SilentMembers"/>) with no sign of life on chain since. Read as the block before left the seats, so
+        /// validation and apply agree. Null before the first set taken from Globals.KeyHoldersBySeatHeight.
+        /// </summary>
+        public static HashSet<string>? HeardFrom(long height, LiteDatabase? db = null)
+        {
+            var set = SetInForceAt(height, db);
+            if (set?.SilentMembers == null) return null;
+            var heard = new HashSet<string>(set.Members, StringComparer.Ordinal);
+            heard.ExceptWith(set.SilentMembers.Where(a => Row(a, db) is not { } row || !(SignOfLifeBefore(row, height) >= set.ChangePointHeight)));
+            return heard;
+        }
 
         // ── Block application ───────────────────────────────────────────────────────────────────────────────
 
@@ -691,7 +712,10 @@ namespace VerifiedXCore.Services
                 var byAddress = rows.Where(r => r.State == SeatState.Seat).ToDictionary(r => r.Address, r => r.LastIPAddress ?? "", StringComparer.Ordinal);
                 addresses = members.Select(m => byAddress[m]).ToList();
             }
-            Sets(db).Upsert(new SeatSetRow { ChangePointHeight = height, Members = members, Reference = reference, MemberAddresses = addresses, LastModifiedHeight = StateWriteContext.StampHeight });
+            // Named silent, but not (or not yet) suspended: still seats, that the keys they hold do not count until a sign of life.
+            var silent = height >= Globals.KeyHoldersBySeatHeight && named != null
+                ? rows.Where(r => r.State == SeatState.Seat && named.Silent.Contains(r.Address) && QuietForItsKeysAt(r, height)).Select(r => r.Address).ToList() : null;
+            Sets(db).Upsert(new SeatSetRow { ChangePointHeight = height, Members = members, Reference = reference, MemberAddresses = addresses, SilentMembers = silent, LastModifiedHeight = StateWriteContext.StampHeight });
         }
 
         /// <summary>
@@ -885,6 +909,14 @@ namespace VerifiedXCore.Services
 
         /// <summary>Whether blocks carried no sign of life of a seat for so long that the change point at <paramref name="height"/> may suspend it.</summary>
         internal static bool QuietAt(ValidatorSeatRow row, long height) => !HasSignOfLife(row.LastSignOfLifeHeight, height, Globals.SeatSuspendBlocks);
+
+        /// <summary>
+        /// Whether blocks carried no sign of life of a seat for so long before the change point at <paramref name="height"/> that, named
+        /// silent there too, it does not count for the keys it holds: as long as a validator stays in the registry without a
+        /// heartbeat (two of its regular ones). Never below Globals.KeyHoldersBySeatHeight.
+        /// </summary>
+        internal static bool QuietForItsKeysAt(ValidatorSeatRow row, long height) =>
+            height >= Globals.KeyHoldersBySeatHeight && !HasSignOfLife(row.LastSignOfLifeHeight, height, VBTCValidatorRegistry.SCAN_WINDOW);
 
         /// <summary>The block from which a bond's stake is aged for a seat.</summary>
         private static long AgedAt(ValidatorBondRow bond) => bond.FundedSinceHeight + Globals.SeatAgeBlocks;
