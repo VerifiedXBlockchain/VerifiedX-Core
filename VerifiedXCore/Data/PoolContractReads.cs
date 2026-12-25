@@ -40,6 +40,7 @@ namespace VerifiedXCore.Data
         private readonly Dictionary<string, (string Sender, long Units, long Spent)> _read = new(StringComparer.Ordinal);
 
         private readonly HashSet<string> _created = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> _scripts = new(StringComparer.Ordinal); // by transaction judged in this pass: the deposit script of the vault it creates
         private readonly LedgerIntegrityRules.NftStepState _steps = new();
         private readonly HashSet<string> _calls = new(StringComparer.Ordinal);
         private readonly HashSet<string> _moves = new(StringComparer.Ordinal);
@@ -102,15 +103,28 @@ namespace VerifiedXCore.Data
         {
             var text = TextOf(tx);
             if (text.Created is { } created && _created.Contains(created)) return true;
+            if (_scripts.TryGetValue(tx.Hash, out var script) && _created.Contains(script)) return true;
             if (LedgerIntegrityRules.RegisterNftStepInBlock(tx, _steps, _height, register: false, text.Step) != null) return true;
             var (key, moves, call) = text.Sibling;
             return key != null && ((moves && _calls.Contains(key)) || (call && _moves.Contains(key)));
+        }
+
+        /// <summary>
+        /// Whether the vault <paramref name="tx"/> creates has the deposit address of one taken: a block takes one of them, as one of a UID
+        /// (LedgerIntegrityRules.RegisterCreationInBlock). Its code says so, so it is asked once <paramref name="tx"/> was judged, which read it.
+        /// </summary>
+        private bool HasATakenAddress(Transaction tx)
+        {
+            if (_height < Globals.PathAuditRulesHeight || LedgerIntegrityRules.CreatedVaultDepositScript(tx, _height) is not { } script) return false;
+            _scripts[tx.Hash] = "script:" + script;
+            return Conflicts(tx);
         }
 
         private void Register(Transaction tx)
         {
             var text = TextOf(tx);
             var conflicts = text.Created is { } created && !_created.Add(created);
+            conflicts |= _scripts.TryGetValue(tx.Hash, out var script) && !_created.Add(script);
             conflicts |= LedgerIntegrityRules.RegisterNftStepInBlock(tx, _steps, _height, register: true, text.Step) != null;
             var (key, moves, call) = text.Sibling;
             if (key != null)
@@ -128,6 +142,7 @@ namespace VerifiedXCore.Data
         {
             var text = TextOf(tx);
             if (text.Created is { } created) _created.Remove(created);
+            if (_scripts.TryGetValue(tx.Hash, out var script)) _created.Remove(script);
             var steps = new LedgerIntegrityRules.NftStepState();
             LedgerIntegrityRules.RegisterNftStepInBlock(tx, steps, _height, register: true, text.Step);
             _steps.Moves.ExceptWith(steps.Moves);
@@ -180,6 +195,7 @@ namespace VerifiedXCore.Data
             private readonly bool _canChange;
             private bool _refused;
             private bool _grown;
+            private bool _addressTaken;
 
             /// <summary>Whether judging it may read contract code that the pass counts.</summary>
             public bool ReadsCode { get; }
@@ -194,8 +210,8 @@ namespace VerifiedXCore.Data
 
             /// <summary>
             /// After the verdict: false when the transaction waits in the pool for a later block, with its sender's later ones,
-            /// because its reads do not fit what is left, or because they are more than twice what it was given its place in the
-            /// pass for: its next place is by what they are now. One whose reads fit no block (the stored code it reads has grown since
+            /// because its reads do not fit what is left, because they are more than twice what it was given its place in the
+            /// pass for (its next place is by what they are now), or because it creates a vault with the deposit address of one taken. One whose reads fit no block (the stored code it reads has grown since
             /// it was admitted) is refused, as admission refuses it, and leaves the pool.
             /// </summary>
             public bool Fits(ref (bool, string) verdict)
@@ -209,7 +225,8 @@ namespace VerifiedXCore.Data
                 // Known from here on, also to a node that had not counted it: it is not read again where it does not fit.
                 _grown = ContractAdmissionReads.BlockUnitsOf(_tx.Hash) is { } before && units / 2 > before;
                 ContractAdmissionReads.NoteBlockUnits(_tx.Hash, units, LedgerIntegrityRules.ReadsCodeThatCanChange(_tx, _pass._height));
-                if (!_grown && units <= _pass._room - _pass._used) return true;
+                if (!_grown && units <= _pass._room - _pass._used)
+                    if (!(_addressTaken = _pass.HasATakenAddress(_tx))) return true;
                 _pass._left.Add(_tx.FromAddress ?? "");
                 return false;
             }
@@ -230,7 +247,7 @@ namespace VerifiedXCore.Data
                 }
                 if ((_refused || _grown) && _canChange) _pass._spentOnChanged = ContractReadWork.Add(_pass._spentOnChanged, spent);
                 else _pass._spent = ContractReadWork.Add(_pass._spent, spent);
-                if (_grown) ContractAdmissionReads.ChargeRefused(_tx.FromAddress ?? "", spent);
+                if (_grown || _addressTaken) ContractAdmissionReads.ChargeRefused(_tx.FromAddress ?? "", spent); // (as Settle does for one the closing passes leave out)
                 if (!_refused || spent == 0) return;
                 _pass._refused.Add(_tx.FromAddress ?? "");
                 // Refused by code that can change, it was accepted into the pool at no cost: a few of those use the allowance up.

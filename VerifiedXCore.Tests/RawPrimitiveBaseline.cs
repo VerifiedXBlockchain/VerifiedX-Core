@@ -223,7 +223,7 @@ namespace VerifiedXCore.Tests
             ["Services/HeldClaimResolver.cs|json-parse"] = 1,
             ["Services/HistoricalTransactionExceptions.cs|json-parse"] = 1,
             ["Services/KeystoreCrypto.cs|base64"] = 1,
-            ["Services/LedgerIntegrityRules.cs|base64"] = 4,
+            ["Services/LedgerIntegrityRules.cs|base64"] = 3,
             ["Services/LedgerIntegrityRules.cs|contract-state"] = 9,
             ["Services/LedgerIntegrityRules.cs|json-parse"] = 12,
             ["Services/MonitoringService.cs|log-write"] = 1,

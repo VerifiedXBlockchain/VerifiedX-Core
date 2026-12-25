@@ -123,6 +123,44 @@ namespace VerifiedXCore.Tests
             Assert.Equal(At, DueSince("cc"));
         }
 
+        /// <summary>
+        /// From KeyHoldersBySeatHeight the sets say whom the seats did not hear from: a seat blocks carried nothing of past the watch
+        /// is gone only when it is one of them. A heartbeat in the block being judged does not change that block's answer; from
+        /// the next block it is back.
+        /// </summary>
+        [Theory]
+        [InlineData(false, true)]
+        [InlineData(true, true)]
+        [InlineData(true, false)]
+        public void ASeatSilentPastTheWatch_IsGone_OnlyWhenTheSeatsDidNotHearFromItEither(bool setsSay, bool named)
+        {
+            var prior = Globals.SweepAndStepAgreeHeight;
+            try
+            {
+                Globals.SweepAndStepAgreeHeight = 1;
+                var holders = _seats.Take(55).ToList();
+                DbContext.DB_BtcAttest.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection)
+                    .Upsert(new ValidatorSeatRow { Address = holders[0], State = SeatState.Seat, LastSignOfLifeHeight = 100 });
+                var sets = DbContext.DB_BtcAttest.GetCollection<SeatSetRow>(ValidatorSeats.SetsCollection);
+                foreach (var set in sets.FindAll().ToList())
+                {
+                    set.SilentMembers = !setsSay ? null : named ? new List<string> { holders[0] } : new List<string>();
+                    sets.Update(set);
+                }
+                var gone = !setsSay || named;
+                Key("silent:1", "cc", holders, FrostDkgAttestation.PairThreshold(55));
+                BtcVaultKeys.CheckHealth(At);
+                Assert.Equal(gone ? At : 0, DueSince("cc"));
+
+                int Gone(long height) => BtcVaultKeys.SeatRooms.For(height, null, asBeforeBlock: true)!.Gone(holders);
+                Assert.Equal(gone ? 1 : 0, Gone(At + 50));
+                ValidatorSeats.NoteSignOfLife(holders[0], At + 50);
+                Assert.Equal(gone ? 1 : 0, Gone(At + 50));
+                Assert.Equal(0, Gone(At + 51));
+            }
+            finally { Globals.SweepAndStepAgreeHeight = prior; }
+        }
+
         [Fact]
         public void KeysOffThePair_MoveToIt_OneAtATime_LeastRoomFirst()
         {

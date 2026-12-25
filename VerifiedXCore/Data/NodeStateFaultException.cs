@@ -57,6 +57,7 @@ namespace VerifiedXCore.Data
         {
             try
             {
+                if (e.Exception is OutOfMemoryException lack) VerifiedXCore.Trillium.TrilliumRepl.NoteLackOfMemory(lack);
                 if (Watch.Current.Value == null || e.Exception is NodeStateFaultException) return;
                 if (StateData.IsStoreFull(e.Exception))
                 {
@@ -81,11 +82,17 @@ namespace VerifiedXCore.Data
         /// <summary>Starts watching for faults of this node in the calls made from here (async ones included) until disposed.</summary>
         public static Watch Watching()
         {
-            if (System.Threading.Interlocked.Exchange(ref _firstChanceHooked, 1) == 0)
-                AppDomain.CurrentDomain.FirstChanceException += OnFirstChance;
+            Hook();
             var watch = new Watch(Watch.Current.Value);
             Watch.Current.Value = watch;
             return watch;
+        }
+
+        /// <summary>From here on every exception is looked at as it is thrown (<see cref="OnFirstChance"/>).</summary>
+        internal static void Hook()
+        {
+            if (Volatile.Read(ref _firstChanceHooked) == 0 && Interlocked.Exchange(ref _firstChanceHooked, 1) == 0)
+                AppDomain.CurrentDomain.FirstChanceException += OnFirstChance;
         }
 
         /// <summary>

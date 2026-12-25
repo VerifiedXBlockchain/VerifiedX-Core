@@ -872,6 +872,65 @@ function NftMain(q : string) : string {{ if q == ""getroyaltydata"" {{ return ""
             Assert.Equal(Hashes(new[] { usual, grows }), Hashes(await Chosen(later)));
         }
 
+        private static VfxTx Vault(string uid, string address, V by, int ago) => Signed(new VfxTx
+        {
+            ToAddress = by.Address, TransactionType = TransactionType.VBTC_V2_CONTRACT_CREATE,
+            Data = JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = uid, Data = VbtcTestContracts.VaultContractData(uid, by.Address, address), MD5List = "NA" } }),
+        }, by, ago);
+
+        /// <summary>
+        /// A block takes one creation of a contract and one vault of a deposit address. Whichever order the pass meets them in, one that cannot
+        /// go in beside those taken takes no place from another that can.
+        /// </summary>
+        [Theory]
+        [InlineData("BAC")]
+        [InlineData("BCA")]
+        [InlineData("ABC")]
+        [InlineData("ACB")]
+        [InlineData("CAB")]
+        [InlineData("CBA")]
+        public async Task CreationsThatExcludeEachOther_LeaveNoPlaceOfTheBlockEmpty(string order)
+        {
+            await Start();
+            Globals.PathAuditRulesHeight = 1;
+            string one = NewUid(), two = NewUid(), first = NewTaprootAddress(), second = NewTaprootAddress();
+            // B shares its contract id with C, and its deposit address with A.
+            VfxTx Of(char which, int ago) => which switch { 'A' => Vault(one, first, Casters[0], ago), 'B' => Vault(two, first, Casters[1], ago), _ => Vault(two, second, Casters[2], ago) };
+            var made = order.Select((which, i) => (which, Tx: Of(which, 900 - 100 * i))).ToDictionary(x => x.which, x => x.Tx);
+            foreach (var which in order) await Offer(made[which]);
+            var chosen = await Chosen();
+            // B alone fills both, A and C fill one each. All are still there for the next block, but none is taken and then dropped.
+            var expected = chosen.Any(t => t.Hash == made['B'].Hash) ? new[] { made['B'] } : new[] { made['A'], made['C'] };
+            Assert.Equal(Hashes(expected), Hashes(chosen));
+            Assert.All(made.Values, tx => Assert.True(Pooled(tx)));
+            var tip = Tip;
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, chosen.ToArray())), false));
+            Assert.Equal(tip + 1, Tip);
+        }
+
+        /// <summary>A creation that replaces its sender's pooled one, for a higher fee, takes its place with its deposit address too; the replaced one's address is then free for another.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ACreationThatReplacesAPooledOne_TakesItsPlace_AndFreesItsAddress(bool sameAddress)
+        {
+            var prior = Globals.TXHeightRule4;
+            try
+            {
+                await Start();
+                Globals.PathAuditRulesHeight = 1;
+                Globals.TXHeightRule4 = Tip - 1;
+                string one = NewTaprootAddress(), two = NewTaprootAddress();
+                var first = Paying(0.001M, Vault(NewUid(), one, Casters[0], ago: 900), Casters[0]);
+                var second = Paying(0.002M, Vault(NewUid(), sameAddress ? one : two, Casters[0], ago: 500), Casters[0]);
+                var other = Paying(0.001M, Vault(NewUid(), one, Casters[1], ago: 100), Casters[1]);
+                foreach (var tx in new[] { first, second, other }) { tx.TransactionRating = TransactionRating.A; TransactionData.GetPool().InsertSafe(tx); }
+                Assert.Equal(Hashes(sameAddress ? new[] { second } : new[] { second, other }), Hashes(await Chosen()));
+                Assert.True(Pooled(other));
+            }
+            finally { Globals.TXHeightRule4 = prior; }
+        }
+
         /// <summary>A transaction whose reads were done and that the block's last checks then leave out is counted against its sender.</summary>
         [Fact]
         public async Task OneReadAndThenLeftOut_IsCountedAgainstItsSender()
