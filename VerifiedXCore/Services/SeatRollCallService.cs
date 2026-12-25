@@ -38,6 +38,8 @@ namespace VerifiedXCore.Services
         /// <summary>This node's own clock, in seconds: it only goes forward. Test seam.</summary>
         internal static Func<long> Seconds = () => Environment.TickCount64 / 1000;
         private static long _listeningFrom = -1, _highestTip = -1, _prunedAtEpoch = -1, _relayTarget = -1, _mempoolReadAt = -1;
+        /// <summary>Goes up when a second vote of a voter is heard: a proof its first one was part of is judged again.</summary>
+        private static long _secondVotes;
         /// <summary>The votes for <see cref="_relayTarget"/> still to pass on, those begun first; null before they are chosen.</summary>
         private static List<Passing>? _toRelay;
 
@@ -62,8 +64,9 @@ namespace VerifiedXCore.Services
         {
             var tip = Globals.LastBlock?.Height ?? 0;
             if (tip + SeatRollCall.LongestWindowBlocks < Globals.SeatRollCallHeight) return;
-            Votes.AddOrUpdate((vote.Voter, vote.TargetEpoch), _ => new[] { new HeardVote(vote, tip) },
+            var held = Votes.AddOrUpdate((vote.Voter, vote.TargetEpoch), _ => new[] { new HeardVote(vote, tip) },
                 (_, held) => held.Length >= 2 ? held : held.Append(new HeardVote(vote, tip)).ToArray());
+            if (held.Length > 1) Interlocked.Increment(ref _secondVotes);
         }
 
         /// <summary>
@@ -319,8 +322,8 @@ namespace VerifiedXCore.Services
         {
             if (!SeatRollCall.Active(tipHeight + 1) || Finality.LastFinal() is not { } final) return null;
             if (FinalityVote.EpochOf(tipHeight) - final.Epoch < Globals.FinalityCensorshipEpochs) return null;
-            // Every member's probe asks, several times a block: judged once a tip.
-            var at = $"{tipHeight}|{Globals.LastBlock?.Hash}|{final.Epoch}";
+            // Every member's probe asks, several times a block: judged once a tip, and again when a voter's second vote is heard.
+            var at = $"{tipHeight}|{Globals.LastBlock?.Hash}|{final.Epoch}|{Interlocked.Read(ref _secondVotes)}";
             lock (JudgeLock)
             {
                 if (_judged is { } known && known.At == at) return known.Proof;

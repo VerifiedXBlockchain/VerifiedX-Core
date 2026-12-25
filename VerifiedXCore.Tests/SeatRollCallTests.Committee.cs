@@ -302,6 +302,29 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A proof stands on three checkpoints. The tip stands still, and this node hears a second vote of four of the ten voters for one of
+        /// them: the six left are too few, so it holds no proof any more and acknowledges the committee again.
+        /// </summary>
+        [Fact]
+        public async Task ASecondVoteHeardLater_TakesTheProofBack()
+        {
+            await NetworkWithCommittee();
+            await RunCommittee(Opens(70) + 1, _ => _seats, Dishonest(Carrying.EveryOther));
+            var tip = Globals.LastBlock.Height;
+            Assert.EndsWith("epochs 69, 67, 65", Finality.CommitteeCensorsVotes(tip) ?? "");
+            Assert.False((await Probe(Office)).Ack);
+            foreach (var s in _seats.Skip(6))
+            {
+                var second = NoBlockTakes(FinalityVotePool.Held(s.Address, 69).Single(), s, 'd');
+                Assert.Null(FinalityVotePool.Receive(second.Vote.Text, second.Signature));
+            }
+            Assert.Equal(tip, Globals.LastBlock.Height);
+            NotBlamed(tip);
+            var answer = await Probe(Office);
+            Assert.True(answer.Ack, answer.Reason);
+        }
+
+        /// <summary>
         /// This node was behind at three checkpoints and passed their votes on too late. Then its chain is set back by more than a
         /// checkpoint. What it passed on by the tip it had before does not become in time by that.
         /// </summary>
