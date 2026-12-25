@@ -36,6 +36,8 @@ namespace VerifiedXCore.Tests
              Globals.VbtcV1RetirementHeight, Globals.ContractBlockReadBudgetHeight, Globals.ContractReadLimitsHeight, Globals.ContractRunLimitsHeight,
              Globals.RewriteRuleTypesHeight, Globals.RoyaltyRewriteRulesHeight, Globals.ReserveRecoverRulesHeight, Globals.TypeDefinedFieldsHeight,
              Globals.TokenMintRulesHeight, Globals.OneMovePerContractHeight);
+        /// <summary>The three heights TokenEntryRules() sets.</summary>
+        private readonly (long, long, long) _priorTokenEntry = (Globals.CsReportV3RulesHeight, Globals.TokenEntryBoundHeight, Globals.RecoveryTokensNamedHeight);
 
         private sealed record Key(PrivateKey Priv, string Pub, string Address);
         private sealed record Reserve(Key Vault, string Address, Key Recovery);
@@ -54,6 +56,7 @@ namespace VerifiedXCore.Tests
              Globals.VbtcV1RetirementHeight, Globals.ContractBlockReadBudgetHeight, Globals.ContractReadLimitsHeight, Globals.ContractRunLimitsHeight,
              Globals.RewriteRuleTypesHeight, Globals.RoyaltyRewriteRulesHeight, Globals.ReserveRecoverRulesHeight, Globals.TypeDefinedFieldsHeight,
              Globals.TokenMintRulesHeight, Globals.OneMovePerContractHeight) = _prior;
+            (Globals.CsReportV3RulesHeight, Globals.TokenEntryBoundHeight, Globals.RecoveryTokensNamedHeight) = _priorTokenEntry;
             ContractAdmissionReads.Forget();
             LedgerIntegrityRules.ForgetStoredFeatureReads();
             MempoolEvictionUtility.InvalidateAdmissionStats();
@@ -1011,28 +1014,21 @@ namespace VerifiedXCore.Tests
         {
             await Start();
             TokenEntryRules();
-            string Id(int i) => i.ToString("x4") + new string('a', RecoveryTokens.MaxIdLength - 4);
-            var named = new RecoveryTokens(Enumerable.Range(0, RecoveryTokens.MaxNames).Select(Id), Enumerable.Range(RecoveryTokens.MaxNames, RecoveryTokens.MaxNames).Select(Id));
-            Assert.Equal(2 * RecoveryTokens.MaxNames, named.Take.Concat(named.Leave).Distinct().Count());
-            Transaction Of(Reserve r, bool padded)
-            {
-                var now = Now;
-                var sig = SignatureService.CreateSignature(RecoveryTokens.SignedMessage(now, r.Recovery.Address, r.Address, named), r.Recovery.Priv, r.Recovery.Pub);
-                return Sign(new Transaction
-                {
-                    FromAddress = r.Address, ToAddress = "Reserve_Base", Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.RESERVE,
-                    Data = padded
-                        ? JsonConvert.SerializeObject(new { Function = "Recover()", RecoveryAddress = r.Recovery.Address, RecoverySigScript = sig, SignatureTime = now, Tokens = new { named.Take, named.Leave }, Pad = new string('p', 8_000) })
-                        : JsonConvert.SerializeObject(new { Function = "Recover()", RecoveryAddress = r.Recovery.Address, RecoverySigScript = sig, SignatureTime = now, Tokens = new { named.Take, named.Leave } }),
-                }, r.Vault);
-            }
-            var largest = Of(AReserve(), padded: false);
-            var larger = Of(AReserve(), padded: true);
+            Assert.Equal(2 * RecoveryTokens.MaxNames, LargestNamed.Take.Concat(LargestNamed.Leave).Distinct().Count());
+            Transaction Of(Reserve r, int pad) => LargestHonestRecover(r, Now, pad);
+            var largest = Of(AReserve(), pad: 0);
+            // Over the most a Recover() naming 200 ids carries, and within the most any transaction's Data may hold, so that it
+            // is the Recover()'s own cap that refuses it.
+            var most = SameBlockDebitGuard.MostRecoverChars + 2 * RecoveryTokens.MaxNames * (RecoveryTokens.MaxIdLength + 4);
+            var larger = Of(AReserve(), pad: most + 100 - largest.Data.Length - ",\"Pad\":\"\"".Length);
             Assert.True(largest.Data.Length > 25_000);
+            Assert.InRange(larger.Data.Length, most + 1, most + 200);
+            Assert.True(larger.Data.Length < 30_720, $"{larger.Data.Length}: within the general limit");
             Assert.Null(SameBlockDebitGuard.RecoverOverItsSize(largest));
             Assert.NotNull(SameBlockDebitGuard.RecoverOverItsSize(larger));
 
             Assert.True(await PeerTakes(largest));
+            Assert.Contains("A Recover() carries at most", (await TransactionValidatorService.VerifyTX(larger)).Item2);
             Assert.False(await PeerTakes(larger));
             Assert.Contains(await TransactionData.ProcessTxPool(), t => t.Hash == largest.Hash);
         }
@@ -1106,6 +1102,62 @@ namespace VerifiedXCore.Tests
                 Assert.Contains(honest, h => takenIn.ContainsKey(h.Key));
             }
             finally { Globals.LastBlock = tip; }
+        }
+
+        /// <summary>100 distinct token ids to take and 100 to leave, each at its longest (128 characters).</summary>
+        private static readonly RecoveryTokens LargestNamed = new(
+            Enumerable.Range(0, RecoveryTokens.MaxNames).Select(LongestId), Enumerable.Range(RecoveryTokens.MaxNames, RecoveryTokens.MaxNames).Select(LongestId));
+        private static string LongestId(int i) => i.ToString("x4") + new string('a', RecoveryTokens.MaxIdLength - 4);
+
+        /// <summary>The largest Recover() an honest wallet writes (<see cref="LargestNamed"/>), signed at <paramref name="signedAt"/>; with <paramref name="pad"/> an extra field.</summary>
+        private static Transaction LargestHonestRecover(Reserve r, long signedAt, int pad = 0)
+        {
+            var named = LargestNamed;
+            var sig = SignatureService.CreateSignature(RecoveryTokens.SignedMessage(signedAt, r.Recovery.Address, r.Address, named), r.Recovery.Priv, r.Recovery.Pub);
+            return Sign(new Transaction
+            {
+                FromAddress = r.Address, ToAddress = "Reserve_Base", Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.RESERVE,
+                Data = pad > 0
+                    ? JsonConvert.SerializeObject(new { Function = "Recover()", RecoveryAddress = r.Recovery.Address, RecoverySigScript = sig, SignatureTime = signedAt, Tokens = new { named.Take, named.Leave }, Pad = new string('p', pad) })
+                    : JsonConvert.SerializeObject(new { Function = "Recover()", RecoveryAddress = r.Recovery.Address, RecoverySigScript = sig, SignatureTime = signedAt, Tokens = new { named.Take, named.Leave } }),
+            }, r.Vault);
+        }
+
+        /// <summary>
+        /// The whole of it in one block: 40 of the largest honest Recover()s of other reserves, more than the old cut of a block,
+        /// let in through the hub while live, pass their ten minutes waiting; then the owner's live Recover() and five ordinary
+        /// payments come. The block carries the owner's Recover() and the five payments and none of the expired ones, and a peer
+        /// takes and applies it: the owner's reserve is swept, the payments paid, the other reserves hold what they held.
+        /// </summary>
+        [Fact]
+        public async Task LiveRecoversPastTheOldCut_ExpireWhileWaiting_AndTheBlockTakesTheOwnersAndThePayments()
+        {
+            await Start();
+            TokenEntryRules();
+            var expiring = Enumerable.Range(0, 40).Select(_ => AReserve(5M)).ToList();
+            var signedAt = Now - 585; // fifteen seconds left
+            var late = expiring.Select(r => LargestHonestRecover(r, signedAt)).ToList();
+            Assert.True(late.Sum(MempoolSizeUtility.CandidateBytes) > MempoolSizeUtility.PriorityLaneBytes); // more than the old cut held
+            foreach (var tx in late) Assert.True(await PeerTakes(tx));
+            while (Now - 600 <= signedAt) await Task.Delay(250); // their ten minutes pass in the pool
+            var owner = AReserve(7M);
+            var owners = Recover(owner);
+            Assert.True(await PeerTakes(owners));
+            var payments = await Payments();
+            decimal BalanceOf(string address) => StateData.GetSpecificAccountStateTrei(address)?.Balance ?? 0M;
+            var held = expiring.ToDictionary(r => r.Address, r => BalanceOf(r.Address));
+
+            var block = await CraftAndRelay();
+
+            var hashes = block.Transactions.Select(t => t.Hash).ToHashSet();
+            Assert.Contains(owners.Hash, hashes);
+            Assert.All(payments, p => Assert.Contains(p.Hash, hashes));
+            Assert.DoesNotContain(late, t => hashes.Contains(t.Hash));
+            Assert.NotEqual(true, StateTreiStatusService.GetStatus()?.IncompleteApply);
+            Assert.Equal(0M, BalanceOf(owner.Address));
+            Assert.All(expiring, r => Assert.Equal(held[r.Address], BalanceOf(r.Address)));
+            await TransactionData.ProcessTxPool();
+            Assert.All(late, t => Assert.False(InPool(t))); // gone from the pool
         }
     }
 }

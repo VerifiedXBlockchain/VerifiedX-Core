@@ -214,7 +214,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Two transfers of 3 on one vault from a holder of 5, each covered alone: the block builder takes the first in its
-        /// sender's order (the lower nonce) and the other waits (it is not deleted), whichever is older.
+        /// sender's order (the lower nonce) and the other waits (it is not deleted), whichever is older or came first.
         /// </summary>
         [Theory]
         [InlineData(false)]
@@ -233,7 +233,7 @@ namespace VerifiedXCore.Tests
             }
             var now = TimeUtil.GetTime();
             var transfers = new[] { Of(1, reversed ? now - 10 : now - 100), Of(2, reversed ? now - 100 : now - 10) };
-            foreach (var tx in transfers) TransactionData.GetPool().InsertSafe(tx);
+            foreach (var tx in reversed ? transfers.Reverse() : transfers) TransactionData.GetPool().InsertSafe(tx); // reversed: the higher nonce arrives first
 
             var chosen = await TransactionData.ProcessTxPool();
 

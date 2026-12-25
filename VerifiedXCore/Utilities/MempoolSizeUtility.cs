@@ -302,12 +302,15 @@ namespace VerifiedXCore.Utilities
 
         /// <summary>
         /// <paramref name="rows"/> a key at a time (each key's first, then each one's second, and so on), the keys in their places
-        /// (<see cref="PlacesOf"/>); a key's rows in the order this node saw them.
+        /// (<see cref="PlacesOf"/>, each key placed by the first of its rows this node saw); a key's rows in the order this node saw
+        /// them, or, with <paramref name="byNonce"/> (the key is a sender), by nonce first: a sender's later nonce never before its
+        /// earlier one, whichever came first.
         /// </summary>
-        internal static List<Transaction> InPlaces(IEnumerable<Transaction> rows, Func<Transaction, string> keyOf, string? seed)
+        internal static List<Transaction> InPlaces(IEnumerable<Transaction> rows, Func<Transaction, string> keyOf, string? seed, bool byNonce = false)
         {
-            var byKey = rows.GroupBy(keyOf, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.OrderBy(ArrivalKey).ToList(), StringComparer.OrdinalIgnoreCase);
-            var keys = PlacesOf(byKey.Select(k => (k.Key, k.Value[0])), seed);
+            var byKey = rows.GroupBy(keyOf, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key,
+                g => (byNonce ? g.OrderBy(t => t.Nonce).ThenBy(ArrivalKey) : g.OrderBy(ArrivalKey)).ToList(), StringComparer.OrdinalIgnoreCase);
+            var keys = PlacesOf(byKey.Select(k => (k.Key, k.Value.OrderBy(ArrivalKey).First())), seed);
             var ordered = new List<Transaction>();
             var active = keys.Select(k => byKey[k]).ToList();
             for (var n = 0; active.Count > 0; n++)
@@ -322,7 +325,7 @@ namespace VerifiedXCore.Utilities
         /// <paramref name="rows"/> a group at a time (<see cref="GroupsOf"/>) and, in each group, a sender at a time (each sender's
         /// first, then each one's second, and so on), the groups and the senders in their places (<see cref="PlacesOf"/>): the
         /// same rows do not come first in every block, and no group goes behind another. A row of several groups comes at its
-        /// first turn; a sender's rows keep the order this node saw them in.
+        /// first turn; a sender's rows come by nonce, then in the order this node saw them.
         /// </summary>
         internal static List<Transaction> TakeInTurns(List<Transaction> rows, long height, string? seed)
         {
@@ -331,7 +334,7 @@ namespace VerifiedXCore.Utilities
                 foreach (var key in Data.CandidateFacts.Of(tx).Groups)
                     (groups.TryGetValue(key, out var list) ? list : groups[key] = new List<Transaction>()).Add(tx);
             var queues = PlacesOf(groups.Select(g => (g.Key, g.Value.OrderBy(ArrivalKey).First())), seed)
-                .Select(key => InPlaces(groups[key], t => Privacy.PrivateTransactionTypes.CutSender(t) ?? "#" + t.Hash, seed + "|" + key)).ToList();
+                .Select(key => InPlaces(groups[key], t => Privacy.PrivateTransactionTypes.CutSender(t) ?? "#" + t.Hash, seed + "|" + key, byNonce: true)).ToList();
             var result = new List<Transaction>();
             var taken = new HashSet<Transaction>(ReferenceEqualityComparer.Instance);
             var active = queues.Where(q => q.Count > 0).ToList();

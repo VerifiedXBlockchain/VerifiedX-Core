@@ -403,19 +403,25 @@ namespace VerifiedXCore.Tests
         // ── The producer's rules, each with a test that fails without it ───────────────────────────────────────────────
 
         /// <summary>
-        /// A row's text is read once, when the mempool takes it (CandidateFacts): three proposals over the same pool read it no
-        /// more, whatever its Data holds.
+        /// A row's text is read once, when the mempool takes it (CandidateFacts): three proposals over the same pool, payments with
+        /// dense Data and reserves' Recover()s among it, parse no row's text outside their full checks (every read of a row's
+        /// Data is counted, Transaction.TextReadForTests), nor read its facts again.
         /// </summary>
         [Fact]
         public async Task ARowsText_IsReadOnceByTheMempool_NotByEachProposal()
         {
             var now = TimeUtil.GetTime();
             var rows = Enumerable.Range(0, 20).Select(i => Paying(Funded(), now - 100 + i, 20_000)).ToList();
+            rows.AddRange(Enumerable.Range(0, 5).Select(i => Recover(NewReserve(), 0, timestamp: now - 50 + i)));
             var before = CandidateFacts.ReadsForTests;
             foreach (var tx in rows) Assert.True(await PeerTakes(tx));
             var admitted = CandidateFacts.ReadsForTests - before;
             Assert.InRange(admitted, rows.Count, rows.Count); // one read each, at admission
-            for (var i = 0; i < 3; i++) await TransactionData.ProcessTxPool();
+            var outside = 0;
+            Transaction.TextReadForTests = () => { if (TransactionData.ProposingOutsideTheChecks) Interlocked.Increment(ref outside); };
+            try { for (var i = 0; i < 3; i++) await TransactionData.ProcessTxPool(); }
+            finally { Transaction.TextReadForTests = null; }
+            Assert.Equal(0, outside);
             Assert.Equal(before + admitted, CandidateFacts.ReadsForTests);
         }
 
@@ -1855,6 +1861,59 @@ namespace VerifiedXCore.Tests
             var took = TransactionData.ProposalMilliseconds() - start;
             Assert.True(took <= MempoolSizeUtility.MostProposalMs + 400, $"{took} ms");
             Assert.Equal(Globals.BlockTime * 2 / 3, MempoolSizeUtility.MostProposalMs);
+        }
+
+        /// <summary>
+        /// Each attestation kind's most size holds on both sides, one character apart: a re-key, a payment booking, an exit control,
+        /// finality votes and a burn attestation one over its most are refused by a mempool and a proposal for their size, and at
+        /// their most are not (text that does not read is not judged for its form here).
+        /// </summary>
+        [Fact]
+        public void EachAttestationKind_IsRefusedOneCharacterOverItsMostSize()
+        {
+            var height = Globals.LastBlock.Height + 1;
+            foreach (var type in new[] { TransactionType.VBTC_V2_VAULT_REKEY, TransactionType.VBTC_V2_PAYMENT_BOOKED, TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL,
+                         TransactionType.FINALITY_VOTES, TransactionType.VBTC_V2_BURN_ATTESTATION })
+            {
+                var most = VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.MostDataChars(new Transaction { TransactionType = type, Data = "x" })!.Value;
+                string? At(int n) => VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.FormRefusal(new Transaction { TransactionType = type, Data = new string('x', n) }, height);
+                Assert.Null(At(most));
+                Assert.Contains("at most", At(most + 1));
+            }
+        }
+
+        /// <summary>
+        /// A restart: the stores are closed and opened again over the same files, the facts are gone with the process, and the
+        /// start-up runs as a node's does (StartupService.ClearStaleMempool, then the start-up read of the pool's facts). A row
+        /// past its hour is cleaned, the others keep their places, their facts are read again before the first proposal, and
+        /// that proposal takes the payments and reads no row's text outside its checks.
+        /// </summary>
+        [Fact]
+        public async Task AfterARestartOverTheSameStores_TheStartUpCleansAndReadsThePool_BeforeTheFirstProposal()
+        {
+            var now = TimeUtil.GetTime();
+            var payments = Enumerable.Range(0, 5).Select(i => OtherSend(i)).ToList();
+            foreach (var p in payments) Assert.True(await PeerTakes(p));
+            var old = Paying(Funded(), now - Globals.MaxTxAgeSeconds - 900);
+            Pooled(old);
+
+            DbContext.CloseDB();
+            CandidateFacts.ForgetAllForTests(); // the process's memory goes with it
+            DbContext.Initialize();
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            await StartupService.ClearStaleMempool();
+            Assert.False(InPool(old));
+            Assert.All(payments, p => Assert.True(InPool(p)));
+            while (MempoolCleanupService.ReadPoolFacts() is var left && left > 0) { }
+            Assert.All(payments, p => Assert.True(CandidateFacts.Holds(p.Hash)));
+
+            var outside = 0;
+            Transaction.TextReadForTests = () => { if (TransactionData.ProposingOutsideTheChecks) Interlocked.Increment(ref outside); };
+            List<Transaction> chosen;
+            try { chosen = await TransactionData.ProcessTxPool(); }
+            finally { Transaction.TextReadForTests = null; }
+            Assert.All(payments, p => Assert.Contains(chosen, c => c.Hash == p.Hash));
+            Assert.Equal(0, outside);
         }
     }
 }
