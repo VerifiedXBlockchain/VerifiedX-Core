@@ -100,8 +100,8 @@ namespace VerifiedXCore.Tests
             for (var i = 0; i < FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER; i++) Place("xFull", $"10.{i}.0.0/24"); // signed, at its cap
             var copy = UnsignedCopy("xFull", "10.50.0.0/24");
 
-            Assert.False(FrostSessionStorage.ReplaceWithSignedStart(SignedFor(copy, "10.51.0.0/24"), "signed", _ => true, now, out var overLeader));
-            Assert.True(overLeader);
+            Assert.False(FrostSessionStorage.ReplaceWithSignedStart(SignedFor(copy, "10.51.0.0/24"), "signed", _ => true, now, out var outcome));
+            Assert.Equal(FrostSessionStorage.DkgKeep.LeaderPlacesFull, outcome);
             Assert.Same(copy, FrostSessionStorage.DKGSessions[copy.SessionId]);                 // the copy keeps its place
             Assert.False(copy.IsAborted);
             Assert.Equal(FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER,
@@ -117,8 +117,8 @@ namespace VerifiedXCore.Tests
             var copy = UnsignedCopy("xRoom", "10.60.0.0/24");
             var signed = SignedFor(copy, "10.61.0.0/24");
 
-            Assert.True(FrostSessionStorage.ReplaceWithSignedStart(signed, "signed", _ => true, now, out var overLeader));
-            Assert.False(overLeader);
+            Assert.True(FrostSessionStorage.ReplaceWithSignedStart(signed, "signed", _ => true, now, out var outcome));
+            Assert.Equal(FrostSessionStorage.DkgKeep.Kept, outcome);
             Assert.Same(signed, FrostSessionStorage.DKGSessions[copy.SessionId]);
             Assert.True(copy.IsAborted);
         }

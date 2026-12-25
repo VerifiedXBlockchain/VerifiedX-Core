@@ -28,6 +28,39 @@ namespace VerifiedXCore.Tests
             StateData.GetAccountStateTrei().UpdateSafe(row);
         }
 
+        /// <summary>
+        /// How many validators may take part in a key ceremony is what the places here are sized by. It is counted again once the state of the block at
+        /// the tip is applied, and for another block at the same height, and once for each otherwise.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void WhoMayTakePart_IsCountedAgain_OnceTheBlocksStateIsApplied_AndForAnotherBlockAtItsHeight(bool anotherBlock)
+        {
+            using var gate = Gate(atTheHeight: true);
+            var (tip, applied, one) = (Globals.LastBlock, StateData.StateAppliedThrough, Signers.First(s => s.Address != Globals.ValidatorAddress).Address);
+            try
+            {
+                StateData.NoteStateAppliedThrough(anotherBlock ? tip.Height : tip.Height - 1);
+                Globals.LastBlock = new VerifiedXCore.Models.Block { Height = tip.Height, Hash = "one-" + Guid.NewGuid() };
+                var count = FrostSessionStorage.CeremonyValidatorsNow();
+                Assert.Equal(FrostDkgAttestation.EligibleAtTip().Count, count);
+                Assert.True(count > 1);
+
+                Holds(one, 0M);
+                Assert.Equal(count, FrostSessionStorage.CeremonyValidatorsNow());           // counted once for this block
+                if (anotherBlock) Globals.LastBlock = new VerifiedXCore.Models.Block { Height = tip.Height, Hash = "another-" + Guid.NewGuid() };
+                else StateData.NoteStateAppliedThrough(tip.Height);
+                Assert.Equal(count - 1, FrostSessionStorage.CeremonyValidatorsNow());
+            }
+            finally
+            {
+                Globals.LastBlock = tip;
+                StateData.NoteStateAppliedThrough(applied);
+                Holds(one, 5_000M);
+            }
+        }
+
         /// <summary>This node's own FROST server answers the start, and the coordinator reads why it refused it.</summary>
         [Theory]
         [InlineData("holds too little", true)]

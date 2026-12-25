@@ -1190,7 +1190,7 @@ namespace VerifiedXCore.Models.SmartContracts
             using var place = VerifiedXCore.Trillium.ContractRequestReads.Place(); // for a request: a few are read at a time
             DecompileForTests?.Invoke(scText);
             // (A fault of this node while it unpacks or parses the code is no answer about it: LedgerIntegrityRules.ReadText.)
-            var textFromByte = VerifiedXCore.Services.LedgerIntegrityRules.ReadText(scText, packed: true, () => Encoding.Unicode.GetString(SmartContractUtility.Decompress(scText.FromBase64ToByteArray())));
+            var textFromByte = VerifiedXCore.Services.LedgerIntegrityRules.ReadText(scText, packed: true, () => VerifiedXCore.Services.LedgerIntegrityRules.UnpackedText(scText));
             // The runner treats a one-line text that starts with '#' as a console command, and one of those reads and
             // runs a file from this node's own disk (#load). A contract body is code, never a command.
             if (textFromByte.TrimStart().StartsWith("#", StringComparison.Ordinal))

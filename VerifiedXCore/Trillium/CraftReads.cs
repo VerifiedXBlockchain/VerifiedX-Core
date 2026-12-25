@@ -27,6 +27,8 @@ namespace VerifiedXCore.Trillium
         private readonly ConcurrentDictionary<string, long> _allowed = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, ContractReadWork.CarriedRead> _carried = new(StringComparer.Ordinal);
 
+        private readonly ConcurrentDictionary<string, string> _faultyPacked = new(StringComparer.Ordinal);
+
         private volatile bool _disposed;
 
         private CraftReads() { }
@@ -56,6 +58,12 @@ namespace VerifiedXCore.Trillium
         internal static ContractReadWork.CarriedRead? Carried(string digest) => Live is { } reads && reads._carried.TryGetValue(digest, out var read) ? read : null;
 
         internal static void KeepCarried(string digest, ContractReadWork.CarriedRead read) { if (Live is { } reads) reads._carried[digest] = read; }
+
+        /// <summary>As <see cref="ContractReadWork.FaultOfPacked"/>, from an earlier pass.</summary>
+        internal static string? FaultOfPacked(string body) =>
+            Live is { _faultyPacked.IsEmpty: false } reads && reads._faultyPacked.TryGetValue(LedgerIntegrityRules.BodyDigest(body), out var fault) ? fault : null;
+
+        internal static void KeepFaultyPacked(string body, string fault) { if (Live is { } reads) reads._faultyPacked[LedgerIntegrityRules.BodyDigest(body)] = fault; }
 
         public void Dispose()
         {
