@@ -1139,8 +1139,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // A copy with other content, unsigned and under this leader, that got here first: the signed start,
                             // every check passed, takes its place.
                             if (outcome == FrostSessionStorage.DkgKeep.HeldAlready && leaderSignedStart
-                                && FrostSessionStorage.ReplaceWithSignedStart(session, startBodyHash, Settles, dkgNow, out var overLeaderPlaces) is { } replaced)
-                                outcome = replaced ? FrostSessionStorage.DkgKeep.Kept : overLeaderPlaces ? FrostSessionStorage.DkgKeep.LeaderPlacesFull : FrostSessionStorage.DkgKeep.RoomFull;
+                                && FrostSessionStorage.ReplaceWithSignedStart(session, startBodyHash, Settles, dkgNow, out var replaced) != null)
+                                outcome = replaced;
                             if (outcome != FrostSessionStorage.DkgKeep.Kept)
                             {
                                 // The same start, a copy of which got here a moment earlier: answered as accepted.
@@ -1154,6 +1154,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                         // Its place went to another start meanwhile. Not where the places are there and the memory is not: no fee wins that.
                                         : leaderSignedStart && FrostSessionStorage.DkgStartRefusal(DkgSessionsBesideHeld(), dkgNow, request.SessionId, request.Timestamp, null, null) == FrostSessionStorage.DkgRoomFullReason
                                             ? FullRoomRefusal() : FrostSessionStorage.DkgRoomFullReason),
+                                    FrostSessionStorage.DkgKeep.EarlierOneFinishes => (StatusCodes.Status409Conflict, "This leader's earlier ceremony for this UID has all its shares here: a new one needs a UID of its own."),
                                     FrostSessionStorage.DkgKeep.LeaderSignedOneRuns => (StatusCodes.Status409Conflict, "This leader runs a ceremony for this UID that it signed in full; a start for it without that signature is not the leader's."),
                                     _ => (StatusCodes.Status409Conflict, "Session already exists"),
                                 };
@@ -2157,11 +2158,11 @@ namespace VerifiedXCore.Bitcoin.FROST
 
                                         // Generate DKG proof with real data
                                         session.DKGProof = GenerateDKGProof(session.SessionId, groupPubkey, pubkeyPackage);
-                                        session.IsCompleted = true;
+                                        var finishes = FrostSessionStorage.FinishDkg(session);
 
                                         // Persist key package for future signing, including sorted participant order
                                         var myAddr = Globals.ValidatorAddress;
-                                        if (!string.IsNullOrEmpty(myAddr))
+                                        if (finishes && !string.IsNullOrEmpty(myAddr))
                                         {
                                             var sortedR3Order = session.ParticipantAddresses.OrderBy(a => a, StringComparer.Ordinal).ToList();
                                             var dkgKeySaved = FrostValidatorKeyStore.SaveKeyPackage(new FrostValidatorKeyStore
@@ -2183,7 +2184,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                             }
                                         }
 
-                                        LogUtility.Log($"[FROST] DKG ceremony completed with real crypto! Address: {session.TaprootAddress}", "FrostStartup.DKGRound3");
+                                        if (finishes) LogUtility.Log($"[FROST] DKG ceremony completed with real crypto! Address: {session.TaprootAddress}", "FrostStartup.DKGRound3");
                                     }
                                     else
                                     {
@@ -5055,7 +5056,7 @@ namespace VerifiedXCore.Bitcoin.FROST
 
                 // Generate DKG proof with real data
                 session.DKGProof = GenerateDKGProof(session.SessionId, groupPubkey, pubkeyPackage);
-                session.IsCompleted = true;
+                if (!FrostSessionStorage.FinishDkg(session)) return false;
 
                 // Auto-add this validator's verification
                 var myAddr = Globals.ValidatorAddress;
