@@ -256,12 +256,14 @@ namespace VerifiedXCore.Controllers
         public async Task<string> GetEncryptedPassword(string password)
         {
             var output = "False"; // this will only display if command not recognized.
+            using var held = VerifiedXCore.Services.WalletEncryptionService.HoldPassword();
             //use Id to get specific commands
             try
             {
 
                 if (!string.IsNullOrEmpty(password))
                 {
+                    if (held == null) return JsonConvert.SerializeObject(new { Result = "Fail", Message = VerifiedXCore.Services.WalletEncryptionService.BeingEncrypted });
                     if (VerifiedXCore.Services.WalletEncryptionService.RefusesUnlock(password))
                         return JsonConvert.SerializeObject(new { Result = "Fail", Message = "Password was incorrect. Please attempt again" });
                     Globals.EncryptPassword = password.ToSecureString();
@@ -436,6 +438,9 @@ namespace VerifiedXCore.Controllers
         {
             var output = "Fail";
 
+            using var held = VerifiedXCore.Services.WalletEncryptionService.HoldPassword();
+            if (held == null) return JsonConvert.SerializeObject(new { Result = "Fail", Message = VerifiedXCore.Services.WalletEncryptionService.BeingEncrypted });
+
             if (string.IsNullOrEmpty(Globals.ValidatorAddress) && Globals.AdjudicateAccount == null)
             {
                 Globals.EncryptPassword.Dispose();
@@ -459,10 +464,12 @@ namespace VerifiedXCore.Controllers
         {
             var output = "";
 
+            using var held = VerifiedXCore.Services.WalletEncryptionService.HoldPassword();
             try
             {
                 if (!string.IsNullOrEmpty(password))
                 {
+                    if (held == null) return JsonConvert.SerializeObject(new { Result = "Fail", Message = VerifiedXCore.Services.WalletEncryptionService.BeingEncrypted });
                     if (VerifiedXCore.Services.WalletEncryptionService.RefusesUnlock(password))
                     {
                         password = "";

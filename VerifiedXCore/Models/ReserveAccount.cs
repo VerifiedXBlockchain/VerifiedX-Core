@@ -618,7 +618,7 @@ namespace VerifiedXCore.Models
                 }
                 if (Globals.IsWalletEncrypted == true)
                 {
-                    await WalletEncryptionService.EncryptWallet(account, true);
+                    await WalletEncryptionService.EncryptWallet(account, Globals.EncryptPassword.ToUnsecureString(), true);
                 }
                 
             }
@@ -728,7 +728,7 @@ namespace VerifiedXCore.Models
                     }
                     if (Globals.IsWalletEncrypted == true)
                     {
-                        await WalletEncryptionService.EncryptWallet(account, true);
+                        await WalletEncryptionService.EncryptWallet(account, Globals.EncryptPassword.ToUnsecureString(), true);
                     }
                 }
             }

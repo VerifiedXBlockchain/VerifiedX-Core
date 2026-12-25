@@ -8,6 +8,7 @@ using VerifiedXCore.Bitcoin.Controllers;
 using VerifiedXCore.Bitcoin.FROST.Models;
 using VerifiedXCore.Controllers;
 using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Models.Privacy;
 using VerifiedXCore.Privacy;
@@ -234,7 +235,10 @@ namespace VerifiedXCore.Tests
             var key = account.GetKey;
             StoreCheckpoint.DurableWait = TimeSpan.FromMilliseconds(300);
             var release = NodeShutdownTests.HoldTheLogWriter(DbContext.DB_Keystore);
-            Assert.Equal("Fail", (string)JObject.Parse(await new V1Controller().GetEncryptWallet("pw"))["Result"]!);
+            var answer = JObject.Parse(await new V1Controller().GetEncryptWallet("pw"));
+            Assert.Equal("Fail", (string)answer["Result"]!);
+            Assert.Contains("The wallet is not encrypted", (string)answer["Message"]!);
+            Assert.Contains("You can try again", (string)answer["Message"]!);
             Assert.False(Globals.IsWalletEncrypted);
             Assert.Equal(key, AccountData.GetSingleAccount(account.Address)!.PrivateKey);
             Assert.Same(password, Globals.EncryptPassword);
@@ -263,6 +267,61 @@ namespace VerifiedXCore.Tests
             Assert.All(Keystore.GetKeystore()!.FindAll().Take(20), x => Assert.True(PasswordKeyWrap.TryUnwrap(x.Key, "another", out _, out _)));
             var next = await Keystore.GetNextKeystore()!;
             Assert.True(WalletEncryptionService.IsPlainKey(next!.GetKey));
+        }
+
+        /// <summary>
+        /// The keys are sealed under the password the encryption was asked with, whatever happens to the one in memory
+        /// meanwhile, and that one is in memory afterwards. An unlock, a lock or a second encryption is refused until then.
+        /// </summary>
+        [Fact]
+        public async Task AnotherPasswordDuringAnEncryption_ChangesNothing()
+        {
+            var accounts = Enumerable.Range(0, 5).Select(_ => AccountData.CreateNewAccount()!).Select(x => (x.Address, Key: x.GetKey)).ToList();
+            var api = new V1Controller();
+            using (WalletEncryptionService.HoldPassword())
+                Assert.Contains("try again", (string)JObject.Parse(await api.GetEncryptWallet("right"))["Message"]!);
+            Assert.False(Globals.IsWalletEncrypted);
+
+            var encryption = Task.Run(() => api.GetEncryptWallet("right"));
+            bool Runs() { using var held = WalletEncryptionService.HoldPassword(); return held == null; }
+            Assert.True(System.Threading.SpinWait.SpinUntil(Runs, 60_000));
+            foreach (var other in new Func<Task<string>>[] { () => api.GetDecryptWallet("other"), () => api.GetEncryptedPassword("other"), () => api.GetEncryptLock(), () => api.GetEncryptWallet("other") })
+            {
+                var answer = JObject.Parse(await other());
+                Assert.Equal(("Fail", WalletEncryptionService.BeingEncrypted), ((string)answer["Result"]!, (string)answer["Message"]!));
+            }
+            Globals.EncryptPassword = "other".ToSecureString();      // as by a caller that does not ask
+            await Task.Delay(100);
+            Globals.EncryptPassword = new System.Security.SecureString();
+            Assert.False(encryption.IsCompleted, "the encryption was over before the other calls were");
+
+            Assert.Equal("Success", (string)JObject.Parse(await encryption)["Result"]!);
+            Assert.Equal("right", Globals.EncryptPassword.ToUnsecureString());
+            var records = Keystore.GetKeystore()!.FindAll().ToList();
+            Assert.Equal(1005, records.Count);
+            Assert.All(records.Where(x => x.IsUsed).Concat(records.Take(20)).Concat(records.TakeLast(20)), x => Assert.True(PasswordKeyWrap.TryUnwrap(x.Key, "right", out _, out _)));
+            Assert.All(accounts, x =>
+            {
+                Assert.NotEqual(x.Key, AccountData.GetSingleAccount(x.Address)!.PrivateKey);
+                Assert.Equal(x.Key, AccountData.GetSingleAccount(x.Address)!.GetKey);
+            });
+            Assert.Equal("Success", (string)JObject.Parse(await api.GetEncryptLock())["Result"]!);
+            Assert.Equal("Success", (string)JObject.Parse(await api.GetDecryptWallet("right"))["Result"]!);
+        }
+
+        /// <summary>One key that is not sealed ends the encryption before anything is written.</summary>
+        [Fact]
+        public async Task AKeyThatIsNotSealed_EndsTheEncryption()
+        {
+            var account = AccountData.CreateNewAccount()!;
+            var key = account.GetKey;
+            await Assert.ThrowsAsync<KeyNotSavedException>(() => Keystore.GenerateKeystoreAddresses(""));
+            var (done, message) = await WalletEncryptionService.EncryptAll(new System.Security.SecureString());
+            Assert.False(done);
+            Assert.Contains("The wallet is not encrypted", message);
+            Assert.False(Globals.IsWalletEncrypted);
+            Assert.Equal(0, Keystore.GetKeystore()!.Count());
+            Assert.Equal(key, AccountData.GetSingleAccount(account.Address)!.PrivateKey);
         }
 
         /// <summary>A stop that is asked for between the two waits until the accounts are sealed as well.</summary>

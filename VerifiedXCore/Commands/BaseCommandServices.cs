@@ -320,6 +320,12 @@ namespace VerifiedXCore.Commands
                             if (account == null)
                                 break;
 
+                            using var held = WalletEncryptionService.HoldPassword();
+                            if (held == null)
+                            {
+                                Console.WriteLine(WalletEncryptionService.BeingEncrypted);
+                                break;
+                            }
                             if (WalletEncryptionService.RefusesUnlock(pwd.ToUnsecureString()))
                             {
                                 Console.WriteLine("Failed to decrypt wallet. Password was incorrect!");
@@ -1687,7 +1693,7 @@ namespace VerifiedXCore.Commands
                                 Globals.EncryptPassword = password.ToSecureString();
                                 VerifiedXCore.Bitcoin.FROST.Models.FrostValidatorKeyStore.SealPlaintextSharesIfUnlocked(); // FROST key shares follow the wallet too
                                 Console.WriteLine("Creating new addresses. Please wait...");
-                                await Keystore.GenerateKeystoreAddresses(false);
+                                await Keystore.GenerateKeystoreAddresses(password, false);
                                 var account = await Keystore.GetNextKeystore();
                                 if (account != null)
                                 {
@@ -1708,7 +1714,7 @@ namespace VerifiedXCore.Commands
                         else
                         {
                             Console.WriteLine("Creating new addresses. Please wait...");
-                            await Keystore.GenerateKeystoreAddresses(false);
+                            await Keystore.GenerateKeystoreAddresses(Globals.EncryptPassword.ToUnsecureString(), false);
                             var account = await Keystore.GetNextKeystore();
                             if (account != null)
                             {

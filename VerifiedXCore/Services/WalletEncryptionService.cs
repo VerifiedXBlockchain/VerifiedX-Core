@@ -7,16 +7,17 @@ namespace VerifiedXCore.Services
 {
     public class WalletEncryptionService
     {
-        public static async Task<Keystore?> EncryptWallet(Account account, bool updateAccount = false)
+        /// <summary>
+        /// Seals an account's key under this password. The caller hands it on: the one in memory can be another by now, or none.
+        /// Null without a password.
+        /// </summary>
+        public static async Task<Keystore?> EncryptWallet(Account account, string password, bool updateAccount = false)
         {
 			var accounts = AccountData.GetAccounts();
-			if(Globals.EncryptPassword.Length == 0)
+			if(string.IsNullOrEmpty(password))
             {
 				return null;	
             }
-
-			//Pulling password from secure string.
-			var password = Globals.EncryptPassword.ToUnsecureString();
 
 			//Generating a random key to encrypt private key with
 			var key = new byte[32]; 
@@ -52,11 +53,36 @@ namespace VerifiedXCore.Services
 			return keystore;
 		}
 
-		private static readonly SemaphoreSlim Encrypting = new(1, 1);
+		private static readonly object PasswordGate = new();
+		private static bool _encrypting;
+		private static int _passwordHolders;
 
 		/// <summary>
-		/// Encrypts the wallet for good: every account's key is sealed under the password, which stays in memory. Refused, with
-		/// nothing changed, when a stored key is sealed already. True when that is done and on disk.
+		/// For a call that sets or clears the password in memory, until it is disposed: no encryption begins meanwhile. Null
+		/// while the wallet is being encrypted: the password in memory is then the encryption's to set, once the keys are sealed.
+		/// </summary>
+		internal static IDisposable? HoldPassword()
+		{
+			lock (PasswordGate)
+			{
+				if (_encrypting) return null;
+				_passwordHolders++;
+				return new PasswordHold();
+			}
+		}
+
+		private sealed class PasswordHold : IDisposable
+		{
+			private bool _gone;
+			public void Dispose() { lock (PasswordGate) { if (!_gone) _passwordHolders--; _gone = true; } }
+		}
+
+		public const string BeingEncrypted = "The wallet is being encrypted.";
+
+		/// <summary>
+		/// Encrypts the wallet for good: every account's key is sealed under the password, which is the one in memory from then
+		/// on. Refused, with nothing changed, when a stored key is sealed already. True when that is done and on disk; when no
+		/// account was sealed the message says that it can be tried again.
 		///
 		/// The accounts may be sealed and not be known to be on disk. The wallet then counts as encrypted, as the next start
 		/// may find it, and the answer says that the password is needed.
@@ -64,20 +90,27 @@ namespace VerifiedXCore.Services
 		public static async Task<(bool Done, string Message)> EncryptAll(System.Security.SecureString password)
 		{
 			const string already = "Wallet is already encrypted.";
-			if (!await Encrypting.WaitAsync(0)) return (false, "The wallet is being encrypted.");
+			lock (PasswordGate)
+			{
+				if (_encrypting) return (false, BeingEncrypted);
+				if (_passwordHolders > 0) return (false, "The wallet is being unlocked or locked by another call. It is not encrypted; try again.");
+				_encrypting = true;
+			}
 			try
 			{
 				if (Globals.IsWalletEncrypted || Keystore.AnyAccountSealed()) return (false, already);
-				var before = Globals.EncryptPassword;
-				Globals.EncryptPassword = password;
 				string? notOnDisk = null;
-				try { await Keystore.GenerateKeystoreAddresses(); }
+				try { await Keystore.GenerateKeystoreAddresses(password.ToUnsecureString()); }
 				catch (Exception ex) when (MayBeSealed())
 				{
 					notOnDisk = ex.Message;
 					Utilities.ErrorLogUtility.LogError($"The wallet was encrypted, and that is not known to be on disk: {ex.Message}", "WalletEncryptionService.EncryptAll()");
 				}
-				catch { Globals.EncryptPassword = before; throw; }      // no account is sealed: this password opens nothing
+				catch (Exception ex)      // no account is sealed: this password opens nothing
+				{
+					return (false, $"The wallet is not encrypted, and no key was changed. You can try again. Keep this password until a try succeeds: should the node end before that, its next start may ask for it. {ApiErrorText.For(ex)}");
+				}
+				Globals.EncryptPassword = password;
 				Globals.IsWalletEncrypted = true;
 				Bitcoin.Services.BitcoinKeystore.SealPlaintextAccountsIfUnlocked(); // VX-13: Bitcoin keys follow the wallet
 				Bitcoin.FROST.Models.FrostValidatorKeyStore.SealPlaintextSharesIfUnlocked(); // FROST key shares follow the wallet too
@@ -85,7 +118,7 @@ namespace VerifiedXCore.Services
 				return notOnDisk == null ? (true, "Wallet Encrypted.")
 					: (false, $"The wallet is encrypted with this password, which you need from now on. It is not known to be on disk yet: {notOnDisk} Check the disk, and do not encrypt it again.");
 			}
-			finally { Encrypting.Release(); }
+			finally { lock (PasswordGate) _encrypting = false; }
 		}
 
 		private static bool MayBeSealed()
@@ -178,7 +211,8 @@ namespace VerifiedXCore.Services
 		{
 			if (Globals.EncryptPassword == null || Globals.EncryptPassword.Length == 0)
 				return false;
-			if (!IsWalletPassword(Globals.EncryptPassword.ToUnsecureString()))
+			var password = Globals.EncryptPassword.ToUnsecureString();
+			if (!IsWalletPassword(password))
 				return false;
 			// NEW-01 (follow-up): SaveKeystore keeps an existing record for the address and drops the new one, which
 			// would leave the account holding ciphertext that no record opens. Reuse an existing record only when it
@@ -199,7 +233,7 @@ namespace VerifiedXCore.Services
 				Utilities.ErrorLogUtility.LogError($"Keystore record for {account.Address} exists and does not open to this key; not storing it.", "WalletEncryptionService.EncryptImportedAccount()");
 				return false;
 			}
-			var ks = await EncryptWallet(account, false);
+			var ks = await EncryptWallet(account, password);
 			if (ks == null)
 				return false;
 			ks.IsUsed = true;

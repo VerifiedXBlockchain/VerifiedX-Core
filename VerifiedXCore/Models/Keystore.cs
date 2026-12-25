@@ -133,13 +133,17 @@ namespace VerifiedXCore.Models
             || Bitcoin.Models.BitcoinAccount.GetBitcoin()?.FindAll().Any(x => x.IsEncrypted) == true;
 
         /// <summary>
-        /// Makes 1,000 new keys, sealed under the password in memory, and with <paramref name="convertCurrentAddr"/> seals the
-        /// accounts' own (WalletEncryptionService.EncryptAll, which has seen that none is sealed yet). Throws when the records or
+        /// Makes 1,000 new keys, sealed under this password, and with <paramref name="convertCurrentAddr"/> seals the
+        /// accounts' own (WalletEncryptionService.EncryptAll, which has seen that none is sealed yet). Throws, with nothing written,
+        /// when one of the keys was not sealed. Throws when the records or
         /// the sealed accounts are not known to be on disk; the accounts may be sealed all the same then. When it is the records,
         /// none is: this try's records go again, or the next start would take the wallet for an encrypted one.
         /// </summary>
-        public static async Task GenerateKeystoreAddresses(bool convertCurrentAddr = true)
+        public static async Task GenerateKeystoreAddresses(string password, bool convertCurrentAddr = true)
         {
+            async Task<Keystore> Seal(Account account) => await WalletEncryptionService.EncryptWallet(account, password)
+                ?? throw new KeyNotSavedException($"the key of {account.Address} was not sealed.");
+
             List<Keystore> keystoreList = new List<Keystore>();
             var converted = new List<(Account Account, string Sealed)>();
 
@@ -160,13 +164,9 @@ namespace VerifiedXCore.Models
                         {
                             //generating addresses, then encrypt private key and save to account db
                             var account = AccountData.CreateNewAccount(true);
-                            var keystore = await WalletEncryptionService.EncryptWallet(account);
-                            if (keystore != null)
-                            {
-                                keystoreList.Add(keystore);
-                                progress += 0.1M;
-                                task1.Increment(0.1);
-                            }
+                            keystoreList.Add(await Seal(account));
+                            progress += 0.1M;
+                            task1.Increment(0.1);
                         }
                         task1.Increment(100);
 
@@ -177,14 +177,11 @@ namespace VerifiedXCore.Models
                             //Update current accounts to have private keys encrypted.
                             foreach (var account in accountList)
                             {
-                                var keystore = await WalletEncryptionService.EncryptWallet(account);
-                                if (keystore != null)
-                                {
-                                    keystore.IsUsed = true;
-                                    keystoreList.Add(keystore);
-                                    converted.Add((account, keystore.PrivateKey));
-                                    task2.Increment(incr);
-                                }
+                                var keystore = await Seal(account);
+                                keystore.IsUsed = true;
+                                keystoreList.Add(keystore);
+                                converted.Add((account, keystore.PrivateKey));
+                                task2.Increment(incr);
                             }
                             task2.Increment(100);
                         }
