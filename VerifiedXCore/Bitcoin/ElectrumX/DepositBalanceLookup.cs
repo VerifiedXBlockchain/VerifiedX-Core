@@ -240,6 +240,40 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         }
 
         /// <summary>
+        /// How long a server's balance of a vault must have been the same, up to its history, for the two to go together. A server can be some seconds
+        /// behind with its histories: some give one again that they gave before a block. (Tests lower it.)
+        /// </summary>
+        internal static TimeSpan SteadyFor = TimeSpan.FromMinutes(1);
+        /// <summary>A balance that was not seen for so long begins anew.</summary>
+        private static readonly TimeSpan SteadyTtl = TimeSpan.FromMinutes(10);
+        private const int MostSteady = 1_000;
+        private static readonly Dictionary<(string Address, string Server), (decimal Btc, DateTime SinceUtc, DateTime LastUtc)> _steady = new();
+
+        /// <summary>
+        /// Whether what <paramref name="history"/> has in no block was in none either when the same server gave <paramref name="balance"/> after it. A block can
+        /// come between the two, but it changes the balance: one that is the same since well before the history is from before such a
+        /// block. Each call remembers the balance for the next.
+        /// </summary>
+        internal static bool IsSteady(string address, DepositBalanceAnswer balance, DepositHistory history)
+        {
+            var now = DateTime.UtcNow;
+            lock (_histories)
+            {
+                foreach (var old in _steady.Where(s => now - s.Value.LastUtc >= SteadyTtl).Select(s => s.Key).ToList())
+                    _steady.Remove(old);
+                var key = (address, balance.Server ?? string.Empty);
+                var since = _steady.TryGetValue(key, out var last) && last.Btc == balance.ConfirmedBtc ? last.SinceUtc : now;
+                if (_steady.Count >= MostSteady && !_steady.ContainsKey(key))
+                    _steady.Clear();
+                _steady[key] = (balance.ConfirmedBtc, since, now);
+                return since <= history.AtUtc - SteadyFor;
+            }
+        }
+
+        internal static void ForgetSteadyForTests() { lock (_histories) _steady.Clear(); }
+        internal static int SteadyForTests { get { lock (_histories) return _steady.Count; } }
+
+        /// <summary>
         /// Remembers an answer for a Bitcoin address on this network only. A deposit address comes from a contract's code,
         /// which can give any text; one that is not an address holds nothing and is answered at once without a server, so
         /// it is never remembered. Writes are one per server answer, so they are taken one at a time: the count, the

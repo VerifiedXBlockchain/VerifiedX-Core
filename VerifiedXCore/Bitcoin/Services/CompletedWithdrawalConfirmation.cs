@@ -67,8 +67,8 @@ namespace VerifiedXCore.Bitcoin.Services
             /// </summary>
             public ulong[] NotRead { get; set; } = Array.Empty<ulong>();
             /// <summary>
-            /// It counts as unconfirmed, but may be in a block, and its coin gone from the vault: no history says whether the balance is
-            /// without the coin, or what is known of it is from before this check.
+            /// It counts as unconfirmed, but its coin may be gone from the vault by the time the balance is given, which is asked for later
+            /// (<see cref="DepositBalanceLookup.IsSteady"/> says when it is not).
             /// </summary>
             public bool MayHaveLeft { get; set; }
 
@@ -566,17 +566,15 @@ namespace VerifiedXCore.Bitcoin.Services
             if (history != null)
             {
                 if (!history.Heights.TryGetValue(txid, out var height) || height < 1)
-                    return new BtcTxFacts { MayHaveLeft = check.History.Remembered };
+                    return new BtcTxFacts { MayHaveLeft = true };
                 confirmations = Math.Max(1, (history.TipHeight ?? 0) - height + 1);
                 if (_onlyPay.TryGetValue(onlyPays, out var spent) && !spent.Any(history.Lists))
                     return new BtcTxFacts { Confirmations = confirmations, NotRead = spent };
             }
             else
             {
-                var remembered = true;
                 if (_seen.Find(txid) is not { } seen || (seen.Item1 < CacheAfterConfirmations && DateTime.UtcNow - seen.Item2 >= SeenTtl))
                 {
-                    remembered = false;
                     var lookup = await BitcoinTransactionService.GetTransactionConfirmationsResilient(txid, check.Allowance, CacheAfterConfirmations).ConfigureAwait(false);
                     if (lookup.Confirmations == null)
                         return null;
@@ -585,7 +583,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
                 confirmations = seen.Item1;
                 if (confirmations < CacheAfterConfirmations)
-                    return new BtcTxFacts { MayHaveLeft = confirmations > 0 || remembered };
+                    return new BtcTxFacts { MayHaveLeft = true };
             }
 
             var network = Globals.BTCNetwork ?? FrostDkgAttestation.ConsensusNetwork;

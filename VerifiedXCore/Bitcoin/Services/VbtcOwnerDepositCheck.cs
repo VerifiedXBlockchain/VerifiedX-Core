@@ -87,7 +87,6 @@ namespace VerifiedXCore.Bitcoin.Services
         private readonly string? _address;
         private readonly bool _bypassCache;
         private readonly string[] _exclude;
-        private readonly DateTime _from = DateTime.UtcNow;
         private Task<DepositHistory?>? _asked;
         private (DepositHistory? After, Task<DepositBalanceAnswer> Asked)? _balance;
 
@@ -111,9 +110,6 @@ namespace VerifiedXCore.Bitcoin.Services
             _balance = (after, asked);
             return asked;
         }
-
-        /// <summary>It was given for an earlier look: the balance can be from after a block that is not in it.</summary>
-        public bool Remembered => Used?.AtUtc < _from;
 
         /// <summary>The completed withdrawals counted as still in the vault that may have left it (<see cref="CompletedWithdrawalConfirmation.BtcTxFacts.MayHaveLeft"/>), in BTC.</summary>
         public decimal MayHaveLeft { get; set; }
@@ -146,7 +142,7 @@ namespace VerifiedXCore.Bitcoin.Services
     /// </summary>
     public static class VbtcOwnerDeposit
     {
-        public const string UnverifiableReason = "Could not verify the vBTC deposit balance: no Bitcoin (Electrum) server answered. Please retry.";
+        public const string UnverifiableReason = "Could not verify the vBTC deposit balance: no Bitcoin (Electrum) server answered, or a withdrawal from the vault may just have confirmed. Please retry in a minute.";
 
         public static bool IsUnverifiable(string? reason) => reason != null && reason.StartsWith(UnverifiableReason, StringComparison.Ordinal);
 
@@ -202,8 +198,8 @@ namespace VerifiedXCore.Bitcoin.Services
             if (!second.Balance.Answered && !second.Balance.NoOtherServer)
                 return NoAnswer(mode);
             var there = second.Balance.Answered ? Math.Max(first.Btc, second.Btc) : first.Btc;
-            // Whether a withdrawal has left the vault, a second server's new history says.
-            var most = second.ByHistory ? second.MostBtc : Math.Max(first.MostBtc, second.MostBtc);
+            // Too little, but enough if a withdrawal that counts as still in the vault has left it: that is no shortfall yet.
+            var most = Math.Max(first.MostBtc, second.MostBtc);
             return there < neededFromDeposit && most >= neededFromDeposit
                 ? NoAnswer(mode)
                 : new OwnerDepositCheck(OwnerDepositStatus.Checked, there);
@@ -243,6 +239,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 var counts = first != null || mayHaveLeft > 0M;
                 var asked = history.BalanceAsync(first, counts ? LookupAllowance.OfACheck(pass, depositAddress) : null);
                 var balance = await (share?.NotCounting(asked) ?? asked);
+                if (mayHaveLeft > 0M && balance.Answered && history.Used is { } used && DepositBalanceLookup.IsSteady(depositAddress, balance, used))
+                    mayHaveLeft = 0M;
                 if (balance.Answered || history.Used == null || tries == MostTries)
                     return new DepositReading(balance, notCounted.Value, history.Used != null, mayHaveLeft);
                 not.Add(history.Used.Server); // it gives a history and no balance: another is asked for both

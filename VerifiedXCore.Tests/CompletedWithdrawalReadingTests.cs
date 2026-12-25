@@ -45,7 +45,7 @@ namespace VerifiedXCore.Tests
         private readonly Network? _priorNetwork = Globals.BTCNetwork;
         private readonly List<ClientSettings>? _priorServers = Globals.ClientSettings;
         private readonly Func<string, string?> _priorResolve = ResolveDepositAddress;
-        private readonly (long, long, long, int, TimeSpan, int) _priorLimits = (LookupAllowance.MostOfACheck, LookupAllowance.LeastOfARequest, LookupAllowance.MostMsOfAFill, MostRowsKept, SeenTtl, DepositBalanceLookup.MostHistoryRows);
+        private readonly (long, long, long, int, TimeSpan, int, TimeSpan) _priorLimits = (LookupAllowance.MostOfACheck, LookupAllowance.LeastOfARequest, LookupAllowance.MostMsOfAFill, MostRowsKept, SeenTtl, DepositBalanceLookup.MostHistoryRows, DepositBalanceLookup.SteadyFor);
         private readonly BitcoinServer _server = new();
         private readonly string _vault = "vault:" + Guid.NewGuid().ToString("N");
         private long _clock = 1_700_000_000;
@@ -59,16 +59,18 @@ namespace VerifiedXCore.Tests
             ResolveDepositAddress = _ => Vault.ToString();
             ResetForTests();
             DepositBalanceLookup.ClearCache();
+            DepositBalanceLookup.ForgetSteadyForTests();
             DbContext.Initialize();
         }
 
         public void Dispose()
         {
             _server.Dispose();
-            (LookupAllowance.MostOfACheck, LookupAllowance.LeastOfARequest, LookupAllowance.MostMsOfAFill, MostRowsKept, SeenTtl, DepositBalanceLookup.MostHistoryRows) = _priorLimits;
+            (LookupAllowance.MostOfACheck, LookupAllowance.LeastOfARequest, LookupAllowance.MostMsOfAFill, MostRowsKept, SeenTtl, DepositBalanceLookup.MostHistoryRows, DepositBalanceLookup.SteadyFor) = _priorLimits;
             ResolveDepositAddress = _priorResolve;
             ResetForTests();
             DepositBalanceLookup.ClearCache();
+            DepositBalanceLookup.ForgetSteadyForTests();
             Globals.ClientSettings = _priorServers;
             Globals.BTCNetwork = _priorNetwork;
             try { DbContext.CloseDB(); } catch { }
@@ -481,8 +483,8 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// The histories count too. A pass that has used up its allowance asks for none, however many vaults are left; these have no answer in
-        /// it, and the next pass gets on to them for as long as it remembers the histories asked for before.
+        /// The histories count too, and with a withdrawal that is in no block the balances. A pass that has used up its allowance asks for none, however many
+        /// vaults are left; these have no answer in it, and the next pass gets on to them for as long as it remembers what was asked for before.
         /// </summary>
         [Fact]
         public async Task APassAsksForNoMoreHistories_ThanItsAllowanceIsFor()
@@ -502,7 +504,7 @@ namespace VerifiedXCore.Tests
                         if (check == new OwnerDepositCheck(OwnerDepositStatus.Checked, 0.99M)) vaults.Remove(vault);
                         else Assert.Equal(OwnerDepositStatus.Unverifiable, check.Status);
                     }
-                Assert.Equal((Math.Max(0, 20 - 8 * pass), Math.Min(8, 20 - 8 * (pass - 1))), (vaults.Count, _server.Histories - before));
+                Assert.Equal((20 - 4 * pass, 4), (vaults.Count, _server.Histories - before));
             }
         }
 
@@ -713,17 +715,146 @@ namespace VerifiedXCore.Tests
                 Globals.ClientSettings = new List<ClientSettings> { _server.Settings };
             }
 
-            // Without a history: what was known of it minutes ago is no more than that either. Asked now, it is.
+            // Without a history nothing says whether the balance is with it, whatever its confirmations are.
             var next = Withdrawal(10, 0);
             Completed(next);
             _server.NoHistory = true;
             DepositBalanceLookup.ClearCache();
-            var there = new OwnerDepositCheck(OwnerDepositStatus.Checked, 0.7M);  // 0.1 has 1 confirmation, 0.1 has none
-            Assert.Equal(there, await OwnerNeeds(0.85M, _vault));
+            Assert.Equal(NotVerified, await OwnerNeeds(0.85M, _vault));
+            Assert.Equal(new OwnerDepositCheck(OwnerDepositStatus.Checked, 0.7M), await OwnerNeeds(0.95M, _vault)); // more than there can be
             _server.Confirm(next.Txid, 1);
             _server.Balance = 80_000_000;
             DepositBalanceLookup.ClearCache();
             Assert.Equal(NotVerified, await OwnerNeeds(0.8M, _vault));
+        }
+
+        /// <summary>
+        /// A Bitcoin block comes while a vault is looked at: a server's history, or what it says of the withdrawal's confirmations, is from before it, and
+        /// its balance from after it, without the withdrawal that counts as still in the vault. The owner's transaction over all that is
+        /// left stays in the pool, and is in the next block, whether the vault had been looked at before or not.
+        /// </summary>
+        [Theory]
+        [InlineData("one server", false)]
+        [InlineData("one server", true)]
+        [InlineData("two servers, both at that moment", false)]
+        [InlineData("two servers, both at that moment", true)]
+        [InlineData("two servers, with a deposit, and the second is behind", false)]
+        [InlineData("two servers, with a deposit, and the second is behind", true)]
+        [InlineData("two servers without a history", false)]
+        public async Task ABlockThatComesDuringTheLook_DropsNoTransaction(string servers, bool watched)
+        {
+            await InAPool(async () =>
+            {
+                _server.Balance = 100_000_000;
+                var withdrawal = Withdrawal(10, 0);
+                var (deposit, behind, none) = (servers.Contains("deposit"), servers.Contains("behind"), servers.Contains("without"));
+                var amount = deposit ? 0.95M : 0.9M;
+                var (uid, tx) = Pending(1, amount, address: Vault, withdrawn: withdrawal);
+                using var second = new BitcoinServer(_server) { NoHistory = none };
+                _server.NoHistory = none;
+                if (servers != "one server") Globals.ClientSettings = new List<ClientSettings> { _server.Settings, second.Settings };
+                if (watched)
+                {
+                    DepositBalanceLookup.SteadyFor = TimeSpan.Zero;
+                    Assert.Equal(NotVerified, await OwnerNeeds(0.95M, uid));
+                    DepositBalanceLookup.ClearCache();
+                    Assert.Equal(new OwnerDepositCheck(OwnerDepositStatus.Checked, 0.9M), await OwnerNeeds(0.95M, uid));
+                    DepositBalanceLookup.ClearCache();
+                }
+                (_server.Settings.LastLatencyMs, second.Settings.LastLatencyMs) = (0, 1_000); // the first is asked first
+                void Mined(BitcoinServer at)
+                {
+                    at.Confirm(withdrawal.Txid, 1);
+                    at.Balance = deposit ? 95_000_000 : 90_000_000;
+                }
+                foreach (var one in new[] { _server, second })
+                    one.AfterAnswer = method =>
+                    {
+                        if (none && method == "blockchain.transaction.get" && _server.Asked.Count + second.Asked.Count == 2) { Mined(_server); Mined(second); }
+                        if (!none && method == "blockchain.scripthash.get_history" && !(behind && one == second)) Mined(one);
+                    };
+
+                Assert.Empty(await TransactionData.ProcessTxPool());
+                Assert.NotNull(TransactionData.GetPool().FindOne(t => t.Hash == tx.Hash));
+
+                (_server.NoHistory, second.NoHistory) = (false, false);
+                Mined(second);
+                DepositBalanceLookup.ClearCache();                 // a while later
+                Assert.Equal(tx.Hash, Assert.Single(await TransactionData.ProcessTxPool()).Hash);
+            });
+        }
+
+        /// <summary>
+        /// A server gives the history it gave before a block for some seconds after it, and the balance at once without the withdrawal in it. However often it is
+        /// asked in that time, the transaction stays in the pool.
+        /// </summary>
+        [Fact]
+        public async Task AHistoryThatIsBehindItsServersBalance_DropsNoTransaction()
+        {
+            await InAPool(async () =>
+            {
+                _server.Balance = 90_000_000;
+                var withdrawal = Withdrawal(10, 0);
+                var (_, tx) = Pending(1, 0.9M, address: Vault, withdrawn: withdrawal);
+                for (var i = 0; i < 3; i++)
+                {
+                    Assert.Empty(await TransactionData.ProcessTxPool());
+                    Assert.NotNull(TransactionData.GetPool().FindOne(t => t.Hash == tx.Hash));
+                    DepositBalanceLookup.ClearCache();
+                }
+                _server.Confirm(withdrawal.Txid, 1);
+                Assert.Equal(tx.Hash, Assert.Single(await TransactionData.ProcessTxPool()).Hash);
+            });
+        }
+
+        /// <summary>
+        /// With no block in between, too little is too little: once the balance has been the same for a minute the transaction leaves the pool. Nothing more is
+        /// asked for that: a history and a balance of each server a look. When even without the withdrawal there would be too little, it
+        /// leaves at once.
+        /// </summary>
+        [Theory]
+        [InlineData(1, 0.95, true)]
+        [InlineData(2, 0.95, true)]
+        [InlineData(1, 1.05, false)]
+        [InlineData(2, 1.05, false)]
+        public async Task TooLittleWithAWithdrawalThatWaits_IsRefusedAfterAMinute(int servers, decimal amount, bool waits)
+        {
+            await InAPool(async () =>
+            {
+                _server.Balance = 100_000_000;
+                var withdrawal = Withdrawal(10, 0);
+                var (uid, tx) = Pending(1, amount, address: Vault, withdrawn: withdrawal);
+                using var second = new BitcoinServer(_server);
+                if (servers == 2) Globals.ClientSettings = new List<ClientSettings> { _server.Settings, second.Settings };
+                bool InThePool() => TransactionData.GetPool().FindOne(t => t.Hash == tx.Hash) != null;
+
+                Assert.Empty(await TransactionData.ProcessTxPool());
+                Assert.Equal((waits, servers, servers), (InThePool(), _server.Histories + second.Histories, _server.Balances + second.Balances));
+                DepositBalanceLookup.SteadyFor = TimeSpan.Zero;    // a minute later
+                DepositBalanceLookup.ClearCache();
+                Assert.Empty(await TransactionData.ProcessTxPool());
+                Assert.False(InThePool());
+                var looks = waits ? 2 : 1;
+                Assert.Equal((looks * servers, looks * servers), (_server.Histories + second.Histories, _server.Balances + second.Balances));
+
+                // From then on it is refused when it is sent, until the balance changes.
+                DepositBalanceLookup.ClearCache();
+                Assert.Equal(new OwnerDepositCheck(OwnerDepositStatus.Checked, 0.9M), await OwnerNeeds(amount, uid));
+                (_server.Balance, second.Balance) = (100_000_001, 100_000_001);
+                DepositBalanceLookup.ClearCache();
+                Assert.Equal(waits ? NotVerified : new OwnerDepositCheck(OwnerDepositStatus.Checked, 0.90000001M), await OwnerNeeds(amount, uid));
+            });
+        }
+
+        [Fact]
+        public void SteadyBalances_HaveAnEnd()
+        {
+            var history = new DepositHistory("server", DateTime.UtcNow, null, new Dictionary<string, int>());
+            for (var i = 0; i < 2_500; i++)
+            {
+                Assert.False(DepositBalanceLookup.IsSteady("address" + i, new DepositBalanceAnswer(true, 1M, "server", false), history));
+                Assert.InRange(DepositBalanceLookup.SteadyForTests, 1, 1_000);
+            }
         }
 
         /// <summary>
@@ -1042,6 +1173,8 @@ namespace VerifiedXCore.Tests
             public bool HangsUpOnHistory { get; set; }
             /// <summary>The next question of this kind is answered with an error.</summary>
             public string? FailsOnce { get; set; }
+            /// <summary>Told of each question once its answer is made, before it is sent.</summary>
+            public Action<string?>? AfterAnswer { get; set; }
             /// <summary>Left out of the histories.</summary>
             public string? Hidden { get; set; }
             /// <summary>What was just mined is listed as waiting too, before its block (true) or after it.</summary>
@@ -1097,6 +1230,7 @@ namespace VerifiedXCore.Tests
                         var reply = new JObject { ["jsonrpc"] = "2.0", ["id"] = request["id"] };
                         if (Answer((string?)request["method"], (JArray)request["params"]!) is { } result) reply["result"] = result;
                         else reply["error"] = new JObject { ["code"] = 2, ["message"] = "not found" };
+                        AfterAnswer?.Invoke((string?)request["method"]);
                         if (HangsUpOnHistory && (string?)request["method"] == "blockchain.scripthash.get_history") return;
                         if (DelayMs > 0) await Task.Delay(DelayMs);
                         if (HistoryDelayMs > 0 && (string?)request["method"] == "blockchain.scripthash.get_history") await Task.Delay(HistoryDelayMs);
