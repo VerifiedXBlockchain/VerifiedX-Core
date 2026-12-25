@@ -412,17 +412,19 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A copy without the coordinator's signature opened the ceremony, and its record was forgotten at the limit. The coordinator's start, which names a later
-        /// time, takes the copy's place and is ended: it is not taken again.
+        /// time, takes the copy's place and is ended: it is not taken again. Also where its leader has as many starts kept as it may by then.
         /// </summary>
-        [Fact]
-        public async Task AStartThatReplacedACopy_WhoseRecordWasForgotten_IsNotTakenTwice()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AStartThatReplacedACopy_WhoseRecordWasForgotten_IsNotTakenTwice(bool itsLeaderHasAsManyAsItMay)
         {
             using var server = await ParticipantServer();
             using var gate = Gate(atTheHeight: false);
             using var checks = new CountedChecks();
             var owner = Signers[3];
             using var room = new FewPlaces(owner.Address);
-            var prior = FrostSessionStorage.MaxSeenDkgStarts;
+            var (prior, priorOfOne) = (FrostSessionStorage.MaxSeenDkgStarts, FrostSessionStorage.MaxSeenDkgStartsPerLeader);
             FrostSessionStorage.ForgetDkgStarts();
             FrostSessionStorage.MaxSeenDkgStarts = 5;
             try
@@ -435,15 +437,17 @@ namespace VerifiedXCore.Tests
                 Assert.True(FrostSessionStorage.NoteDkgStart("the-owners-next", TimeUtil.GetTime() + 60, owner.Address));
                 for (var i = 0; i < 4; i++) Assert.True(FrostSessionStorage.NoteDkgStart("others" + i, TimeUtil.GetTime(), "xOther" + i));
                 Assert.False(FrostSessionStorage.DkgStartWasSeen(start.SessionId));
+                if (itsLeaderHasAsManyAsItMay) FrostSessionStorage.MaxSeenDkgStartsPerLeader = 1;
 
                 await Taken(server, start);
+                FrostSessionStorage.MaxSeenDkgStartsPerLeader = priorOfOne;
                 Assert.Equal(HttpStatusCode.OK, (await Abort(server, EndOf(start, coordinator.Sign, 0))).Status);
                 Assert.False(FrostSessionStorage.DKGSessions.ContainsKey(start.SessionId));
                 Assert.Equal(HttpStatusCode.TooManyRequests, (await TryStart(server, ForwardedFrom, start)).Status);
             }
             finally
             {
-                FrostSessionStorage.MaxSeenDkgStarts = prior;
+                (FrostSessionStorage.MaxSeenDkgStarts, FrostSessionStorage.MaxSeenDkgStartsPerLeader) = (prior, priorOfOne);
                 FrostSessionStorage.ForgetDkgStarts();
             }
         }

@@ -658,7 +658,10 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             }
         }
 
-        /// <summary>A signed start took the place of a copy of it: it is kept as from the time that it names, where that is later, and anew where the copy's record was forgotten since.</summary>
+        /// <summary>
+        /// A signed start took the place of a copy of it: it is kept as from the time that it names, where that is later, and anew where the copy's record was
+        /// forgotten since. Its session is held by now, so it is kept whatever room its leader has left: without a record it could be taken again once it is ended.
+        /// </summary>
         private static void KeepReplacingDkgStart(DKGSession kept, long nowSeconds)
         {
             lock (SeenDkgStartsGate)
@@ -670,8 +673,22 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                     SeenDkgStarts.Add(kept.SessionId, (at, Math.Max(copys.NamesTime, kept.StartNamesTime), copys.Leader));
                     SeenDkgStartsInOrder.Add((at, kept.SessionId));
                 }
-                else NoteDkgStart(kept.SessionId, nowSeconds, kept.LeaderAddress, out _, kept.StartNamesTime);
+                else
+                {
+                    DropExpiredDkgStarts(nowSeconds);
+                    AddDkgStart(kept.SessionId, nowSeconds, kept.LeaderAddress ?? "", kept.StartNamesTime);
+                }
             }
+        }
+
+        /// <summary>Keeps a start of which no record is kept, once there is room among those of all. Called with <see cref="SeenDkgStartsGate"/> held.</summary>
+        private static void AddDkgStart(string sessionId, long nowSeconds, string leader, long namesTime)
+        {
+            if (SeenDkgStarts.Count >= MaxSeenDkgStarts) ForgetStartsForRoom();
+            var at = Math.Max(nowSeconds, namesTime);
+            SeenDkgStarts.Add(sessionId, (at, namesTime, leader));
+            SeenDkgStartsInOrder.Add((at, sessionId));
+            SeenDkgStartsByLeader[leader] = SeenDkgStartsByLeader.GetValueOrDefault(leader) + 1;
         }
 
         /// <summary>Records an accepted start. False when this session id was accepted before, or its leader has no room left.</summary>
@@ -692,11 +709,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 var leader = leaderAddress ?? "";
                 if (SeenDkgStarts.ContainsKey(sessionId)) return false;
                 if ((refusal = DkgStartRecordRefusal(leader, nowSeconds, namesTime)) != null) return false;
-                if (SeenDkgStarts.Count >= MaxSeenDkgStarts) ForgetStartsForRoom();
-                var at = Math.Max(nowSeconds, namesTime ?? 0);
-                SeenDkgStarts.Add(sessionId, (at, namesTime ?? nowSeconds, leader));
-                SeenDkgStartsInOrder.Add((at, sessionId));
-                SeenDkgStartsByLeader[leader] = SeenDkgStartsByLeader.GetValueOrDefault(leader) + 1;
+                AddDkgStart(sessionId, nowSeconds, leader, namesTime ?? nowSeconds);
                 return true;
             }
         }
