@@ -2033,6 +2033,89 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Contracts whose element names are 1,000, 1,001 and 1,030 bytes long ("scstate", the separator, the quoted UID): the first
+        /// is kept as it is, the others as a digest, and all three go into the set hash's store; the checkpoint is the one built
+        /// whole.
+        /// </summary>
+        [Fact]
+        public void ElementNamesOverAThousandBytes_AreKeptAsDigests_AndAllGoIntoTheStore()
+        {
+            var uids = new[] { 990, 991, 1_020 }.Select(n => new string('u', n - 2) + ":1").ToArray();
+            At(Gate - 40, () => { foreach (var uid in uids) SmartContractStateTrei.GetSCST().InsertSafe(new SmartContractStateTrei { SmartContractUID = uid, OwnerAddress = "xA001", MinterAddress = "xA001" }); });
+            Checkpoint(Gate);
+            At(Gate + 1, () => { foreach (var uid in uids) { var c = SmartContractStateTrei.GetSCST().FindOne(x => x.SmartContractUID == uid); c.OwnerAddress = "xA002"; SmartContractStateTrei.GetSCST().UpdateSafe(c); } });
+            for (var b = 2; b <= 10; b++) Start(Gate + b);
+            Checkpoint(Gate + 10);
+            var names = uids.Select(uid => "scstate\u0001" + CheckpointCommitment.Canonical(uid)).ToArray();
+            Assert.Equal(new[] { 1_000, 1_001, 1_030 }, names.Select(n => System.Text.Encoding.UTF8.GetByteCount(n)).ToArray());
+            var elements = DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.ElementsCollection);
+            Assert.NotNull(elements.FindById(names[0]));                                          // as it is
+            foreach (var uid in uids.Skip(1))
+            {
+                var id = CheckpointAccumulator.ElementId("scstate", uid);
+                Assert.Contains("\u0001#", id);
+                Assert.NotNull(elements.FindById(id));
+            }
+        }
+
+        /// <summary>
+        /// Two accounts written twice in an epoch, one whose rows cost seven units and one eight: written again, the first is
+        /// folded where it is met (FoldWhereMetWork), the second passed by its mark, with an entry.
+        /// </summary>
+        [Fact]
+        public void AKeyOfSevenUnits_IsFoldedWhereMet_AndOneOfEight_IsPassedByItsMark()
+        {
+            int TokensFor(long units)
+            {
+                for (var n = 0; ; n++)
+                    if (CheckpointAccumulator.WorkOf(BsonMapper.Global.ToDocument(new AccountStateTrei { Key = "xW", Balance = 1M, TokenAccounts = Tokens(n) })) == units) return n;
+            }
+            System.Collections.Generic.List<TokenAccount> Tokens(int n) => Enumerable.Range(0, n).Select(t => TokenAccount.CreateTokenAccount($"uid-{t}", $"T{t}", $"T{t}", 1M, 0, Gate - 40)).ToList();
+            var (seven, eight) = (TokensFor(7), TokensFor(8));
+            At(Gate - 40, () =>
+            {
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = "xSeven", Balance = 1M, TokenAccounts = Tokens(seven) });
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = "xEight", Balance = 1M, TokenAccounts = Tokens(eight) });
+            });
+            Assert.Equal(7, CheckpointAccumulator.WorkOf(StateData.GetAccountStateTrei().Query().Where(x => x.Key == "xSeven").ToList().Select(a => BsonMapper.Global.ToDocument(a)).Single()));
+            Checkpoint(Gate);
+            void Pay(long h) => At(h, () => { foreach (var k in new[] { "xSeven", "xEight" }) { var a = Account(k); a.Balance += 1M; StateData.GetAccountStateTrei().UpdateSafe(a); } });
+            Pay(Gate + 1);
+            Start(Gate + 2);                                                                     // both folded, marked with their work
+            Pay(Gate + 2);
+            var passed = CheckpointAccumulator.RowsPassedForTests;
+            Start(Gate + 3);
+            Assert.Equal(1, CheckpointAccumulator.RowsPassedForTests - passed);
+            Assert.Equal(new[] { "xEight" }, DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.LaterCollection).FindAll().Select(e => e["Key"].AsString).ToArray());
+            for (var b = 4; b <= 10; b++) Start(Gate + b);
+            Checkpoint(Gate + 10);
+        }
+
+        /// <summary>
+        /// A large account passed and then folded with budget to spare, not written again: the checkpoint keeps its entry, Idle
+        /// (its row was large when folded and has not changed since), so the next epoch passes it without reading it whole.
+        /// </summary>
+        [Fact]
+        public void AFoldedEntryWhoseRowIsUnchanged_IsKeptByTheCheckpoint()
+        {
+            CheckpointAccumulator.LargeRowWork = 1;
+            At(Gate - 40, () => StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei
+            {
+                Key = "xStays", Balance = 1M,
+                TokenAccounts = Enumerable.Range(0, 10).Select(t => TokenAccount.CreateTokenAccount($"uid-{t}", $"T{t}", $"T{t}", 1M, 0, Gate - 40)).ToList(),
+            }));
+            Checkpoint(Gate);
+            At(Gate + 1, () => { var a = Account("xStays"); a.Balance += 1M; StateData.GetAccountStateTrei().UpdateSafe(a); });
+            Start(Gate + 2);                                                                     // passed: Pending
+            Start(Gate + 3);                                                                     // folded with budget to spare: Folded
+            var later = DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.LaterCollection);
+            Assert.Equal(2, later.FindAll().Single()["State"].AsInt32);
+            for (var b = 4; b <= 10; b++) Start(Gate + b);
+            Checkpoint(Gate + 10);
+            Assert.Equal(0, later.FindAll().Single()["State"].AsInt32);                          // kept, Idle
+        }
+
+        /// <summary>
         /// A large contract passed, its entry left Idle by the checkpoint, then the contract burnt in the next epoch with no
         /// fold meeting a row of it: the checkpoint drops the entry with the removal note, so no entry outlives its row. Every
         /// checkpoint is the one built whole.
