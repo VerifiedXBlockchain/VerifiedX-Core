@@ -1515,11 +1515,37 @@ namespace VerifiedXCore.Services
         {
             digest ??= BodyDigest(body);
             var facts = FactsOrFault(body, digest);
-            if (facts.Fault == null || VerifiedXCore.Trillium.ContractReadScope.ReadsForItself) return facts;
+            if (facts.Fault is not { } first || !VerifiedXCore.Trillium.ContractReadScope.ReadsForTheChain || !TextFaultIsThisNodes(first, body)) return facts;
             for (var more = 2; more > 0 && facts.Fault != null; more--) facts = FactsOrFault(body, digest);
-            return facts.Fault is not { } fault ? facts
-                : throw new VerifiedXCore.Data.NodeStateFaultException($"This node could not read a contract's code: {fault.Message}", fault);
+            return facts.Fault is { } fault ? throw CodeNotRead(fault) : facts;
         }
+
+        /// <summary>
+        /// Unpacks or parses contract code (<paramref name="code"/>: a body, or its text when not <paramref name="packed"/>) for whoever runs
+        /// it or looks into it, by the rule of <see cref="FactsOf"/>: with a fault of this node it is done again, three times in all, and one
+        /// that lasts is thrown as NodeStateFaultException where a transaction is judged or a block applied. That stands however the caller
+        /// answers for the throw: judgement and apply notice it (NodeStateFaultException.Watch). Anything else is thrown as it is.
+        /// </summary>
+        internal static T ReadText<T>(string code, bool packed, Func<T> read)
+        {
+            for (var tries = 1; ; tries++)
+                try
+                {
+                    ReadTextForTests?.Invoke(code);
+                    return read();
+                }
+                catch (Exception ex) when (ex is not VerifiedXCore.Data.NodeStateFaultException && VerifiedXCore.Trillium.ContractReadScope.ReadsForTheChain
+                    && TextFaultIsThisNodes(ex, code, packed))
+                {
+                    if (tries >= 3) throw CodeNotRead(ex);
+                }
+        }
+
+        /// <summary>Tests only: runs as <see cref="ReadText"/> is about to read a contract's code, with the code.</summary>
+        internal static Action<string>? ReadTextForTests;
+
+        private static VerifiedXCore.Data.NodeStateFaultException CodeNotRead(Exception fault) =>
+            new($"This node could not read a contract's code: {fault.Message}", fault);
 
         /// <summary><see cref="FactsOf"/> after one read of the text, for a caller that looks for the fault itself.</summary>
         private static BodyFacts FactsOrFault(string body, string? digest = null)
@@ -1578,12 +1604,38 @@ namespace VerifiedXCore.Services
             }
             catch (Exception ex)
             {
-                return All(CannotBeRead) with { Fault = TextFaultIsThisNodes(ex) ? ex : null };
+                return All(CannotBeRead) with { Fault = ex is not System.IO.EndOfStreamException && VerifiedXCore.Data.StateData.IsNodeLocalFault(ex) ? ex : null };
             }
         }
 
-        /// <summary>Whether reading a body's text (unpacking and parsing it) failed for a reason of this node, its disk or its memory, not of the text.</summary>
-        private static bool TextFaultIsThisNodes(Exception ex) => ex is not System.IO.EndOfStreamException && VerifiedXCore.Data.StateData.IsNodeLocalFault(ex);
+        /// <summary>
+        /// Whether reading a body's text (unpacking and parsing it) failed for a reason of this node, its disk or its memory, not of the text.
+        /// A lack of memory is one only for a text within the limits of a body: a longer one, which a block below them can carry, takes more
+        /// than a node need have, and a node that stopped at it would never get past that block.
+        /// </summary>
+        internal static bool TextFaultIsThisNodes(Exception ex, string code, bool packed = true)
+        {
+            if (ex is System.IO.EndOfStreamException || !VerifiedXCore.Data.StateData.IsNodeLocalFault(ex)) return false;
+            if (ex is VerifiedXCore.Data.NodeStateFaultException) return true;
+            for (var e = ex; e != null; e = e.InnerException)
+                if (e is OutOfMemoryException) return WithinTextLimits(code, packed);
+            return true;
+        }
+
+        /// <summary>Whether contract code is no longer than a body may be, in characters and in tokens. Unpacks it no further than that.</summary>
+        private static bool WithinTextLimits(string code, bool packed)
+        {
+            try
+            {
+                if (packed)
+                {
+                    if (SmartContractUtility.DecompressAtMost(Convert.FromBase64String(code), 2 * MaxContractBodyChars) is not { } unpacked) return false;
+                    code = System.Text.Encoding.Unicode.GetString(unpacked);
+                }
+                return code.Length <= MaxContractBodyChars && global::Trillium.Syntax.SyntaxTree.CountTokens(code, MaxContractBodyTokens) <= MaxContractBodyTokens;
+            }
+            catch { return true; } // the little this takes is not there either
+        }
 
         /// <summary>
         /// Whether a decompiled contract is a vault as every node will read it at every time: it carries the
@@ -1746,7 +1798,7 @@ namespace VerifiedXCore.Services
                     packed = Convert.FromBase64String(body);
                     unpacked = limits ? SmartContractUtility.DecompressAtMost(packed, 2 * MaxContractBodyChars) : SmartContractUtility.Decompress(packed);
                 }
-                catch (Exception ex) when (!TextFaultIsThisNodes(ex)) // not a contract body: nothing ever runs it, but every reader unpacks it as far as this did
+                catch (Exception ex) when (!TextFaultIsThisNodes(ex, body)) // not a contract body: nothing ever runs it, but every reader unpacks it as far as this did
                 {
                     counted.AddText(VerifiedXCore.Trillium.ContractReadWork.UnpackUnits(packed, 2 * MaxContractBodyChars));
                     if (OverRoom() is { } unpackedOverRoom) return unpackedOverRoom;
@@ -1860,7 +1912,7 @@ namespace VerifiedXCore.Services
                         return badIcon;
                     if (OverRoom() is { } readOverRoom) return readOverRoom;
                 }
-                catch (Exception ex) when (!TextFaultIsThisNodes(ex))
+                catch (Exception ex) when (!TextFaultIsThisNodes(ex, body))
                 {
                     if (!parsed) counted.AddText(FaultedParseUnits(text));
                     ErrorLogUtility.LogError($"Contract body of {tx?.Hash} could not be read: {ex.Message}", "LedgerIntegrityRules.ContractBodyAllowed()");
@@ -3285,7 +3337,7 @@ namespace VerifiedXCore.Services
                         units = work.Units;
                     }
                     // What it costs is not known here now: left for a later block, as with stored code that cannot be read (StoredReadUnitsAsJudged).
-                    catch (Exception ex) when (TextFaultIsThisNodes(ex)) { units = long.MaxValue; }
+                    catch (Exception ex) when (VerifiedXCore.Data.StateData.IsNodeLocalFault(ex)) { units = long.MaxValue; }
                 }
                 // The stored bodies its judgment reads count too (StoredBodyReadCountHeight).
                 if (height >= Globals.StoredBodyReadCountHeight && tx.Data != null && !VerifiedXCore.Privacy.PrivateTransactionTypes.IsPrivateTransaction(tx.TransactionType))

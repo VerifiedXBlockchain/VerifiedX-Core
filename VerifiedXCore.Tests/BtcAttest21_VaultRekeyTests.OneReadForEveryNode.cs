@@ -524,6 +524,32 @@ function getProperties(p : string) : any
             finally { SmartContractMain.DecompileForTests = null; LedgerIntegrityRules.ParseFactsForTests = null; Globals.S3CVaultMoveHeight = prior; }
         }
 
+        /// <summary>A producer that cannot read the code of a vault to be moved, once it has judged the move, leaves the move for a later block and makes this one.</summary>
+        [Fact]
+        public async Task AMoveWhoseVaultCannotBeReadNow_WaitsForALaterBlock()
+        {
+            var prior = Globals.S3CVaultMoveHeight;
+            using var heights = new ReadHeights();
+            try
+            {
+                var vault = await S3CVaultAndANewPool();
+                Globals.S3CVaultMoveHeight = Globals.ContractTextReadCountHeight = Tip + 1;
+                Restart();
+                ForgetTexts();
+                var code = SmartContractStateTrei.GetSmartContractState(vault)!.ContractData;
+                var move = MoveBy(Minter, vault);
+                var other = new VfxTx { TransactionType = TransactionType.TX, FromAddress = Signers[1].Address, ToAddress = Minter.Address, Hash = Guid.NewGuid().ToString("N") };
+                List<string> Kept() => BtcAttestBlockRules.KeepOnePerBlock(new List<VfxTx> { move, other }).Select(t => t.Hash).ToList();
+                var faults = 0;
+                LedgerIntegrityRules.ReadTextForTests = read => { if (read == code) { faults++; throw new OutOfMemoryException(); } };
+                Assert.Equal(new[] { other.Hash }, Kept());
+                Assert.True(faults > 0);
+                LedgerIntegrityRules.ReadTextForTests = null;
+                Assert.Equal(new[] { move.Hash, other.Hash }, Kept());
+            }
+            finally { LedgerIntegrityRules.ReadTextForTests = null; Globals.S3CVaultMoveHeight = prior; }
+        }
+
         /// <summary>
         /// A fault of this node while it reads the code's text for a block is no answer about the vault: the block stores what every other
         /// node stores, and the text is read again by the next that asks. From the height a lock is judged as there too.

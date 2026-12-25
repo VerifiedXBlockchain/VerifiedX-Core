@@ -184,6 +184,184 @@ namespace VerifiedXCore.Tests
             finally { LedgerIntegrityRules.ParseContractBody = parse; }
         }
 
+        private static readonly string[] JudgedByTheirText =
+        {
+            "vault mint without its ceremony", "ordinary mint", "mint of V1", "mint naming another contract", "mint of code that reads the clock", "burn of V1",
+            "rewrite into a vault", "royalty taken out", "transfer of a vault", "transfer of a watched vault",
+        };
+        public static IEnumerable<object[]> JudgedByTheirTextAtBothCounts() => JudgedByTheirText.SelectMany(what => new[] { new object[] { what, true }, new object[] { what, false } })
+            .Where(row => !((bool)row[1] && (string)row[0] == "transfer of a watched vault")); // reads no code from the height
+
+        /// <summary>A transaction of the kind <paramref name="what"/> about a contract no node has read yet, and the code that decides it.</summary>
+        private (VfxTx Tx, string Code) JudgedByItsText(string what)
+        {
+            var (uid, by) = (NewUid(), Casters[0]);
+            string Royal() => VbtcTestContracts.BuildContractData(uid, by.Address, new List<SmartContractFeatures>
+            {
+                new() { FeatureName = FeatureName.Royalty, FeatureFeatures = JObject.FromObject(new RoyaltyFeature { RoyaltyType = RoyaltyType.Percent, RoyaltyAmount = 0.05M, RoyaltyPayToAddress = by.Address }) },
+            });
+            VfxTx Burn(string code) => Call("Burn()", TransactionType.NFT_BURN, Stored(uid, code, by), null, by, by.Address);
+            VfxTx Update(string from, string to) => Call("Update()", TransactionType.NFT_TX, Stored(uid, from, by), to, by, by.Address);
+            string code;
+            switch (what)
+            {
+                case "vault mint without its ceremony": return (Mint(uid, code = VaultBody(uid, by), by), code);
+                case "ordinary mint": return (Mint(uid, code = Plain(uid, by), by), code);
+                case "mint of V1": return (Mint(uid, code = V1Body(uid, by), by), code);
+                case "mint naming another contract": return (Mint(uid, code = Pack($"let SmartContractUID = \"{NewUid()}\"\nlet broken = = (\n"), by), code);
+                case "burn of V1": return (Burn(code = V1Body(uid, by)), code);
+                case "mint of code that reads the clock": return (Mint(uid, code = NEW29_ContractCodeTests.WithCode(Plain(uid, by), "var passed = dateProc(\"5\")"), by), code);
+                case "rewrite into a vault": return (Update(Plain(uid, by), code = VaultBody(uid, by)), code);
+                case "royalty taken out": return (Update(code = Royal(), Plain(uid, by)), code);
+                default:
+                    var vault = Watched(by, what.Contains("watched"));
+                    return (TransferFrom(by, Casters[1], vault), SmartContractStateTrei.GetSmartContractState(vault)!.ContractData!);
+            }
+        }
+
+        /// <summary>
+        /// The text of a contract's code is read several times in one judgement: for what it is, for what it costs, and each time the code runs.
+        /// Whichever of those reads meets a fault of this node, no rule answers for it: the transaction is judged, and counted, as on every other
+        /// node, or it is not judged. With one that lasts it is not judged.
+        /// </summary>
+        [Theory]
+        [MemberData(nameof(JudgedByTheirTextAtBothCounts))]
+        public async Task WhicheverReadOfTheTextFails_NoRuleAnswersForIt(string what, bool textCounts)
+        {
+            await Start();
+            var prior = (Globals.VbtcV2DkgAttestationHeight, Globals.VaultRewriteRulesHeight);
+            var parse = LedgerIntegrityRules.ParseContractBody;
+            try
+            {
+                (Globals.VbtcV2DkgAttestationHeight, Globals.VaultRewriteRulesHeight) = (1, 1);
+                if (what.Contains("watched")) Globals.BitcoinAttestationHeight = 1;
+                Globals.ContractTextReadCountHeight = textCounts ? Tip + 1 : Tip + 5;
+                var now = TimeUtil.GetTime();
+
+                // The reads of the code's text, and what the judgement says when those from <first> to <last> fail.
+                async Task<(string Said, long Units, int Reads, int Failed)> Judged(int first, int last)
+                {
+                    var (tx, code) = JudgedByItsText(what);
+                    var text = NEW29_ContractCodeTests.Source(code);
+                    var (reads, failed) = (0, 0);
+                    void Reading(string of)
+                    {
+                        if (of != code && !of.EndsWith(text, StringComparison.Ordinal)) return; // (a block writes its clock in front)
+                        if (++reads < first || reads > last) return;
+                        failed++;
+                        throw failed % 2 == 1 ? new OutOfMemoryException() : new System.IO.IOException("the disk");
+                    }
+                    LedgerIntegrityRules.ForgetStoredFeatureReads();
+                    LedgerIntegrityRules.ReadTextForTests = LedgerIntegrityRules.ParseFactsForTests = Reading;
+                    LedgerIntegrityRules.ParseContractBody = of => { Reading(of); return parse(of); };
+                    using var block = ContractReadWork.BeginBlock();
+                    try
+                    {
+                        var (ok, why) = await TransactionValidatorService.VerifyTX(tx, blockVerify: true, blockHeight: Tip + 1, blockTimestamp: now);
+                        return ($"{ok} {System.Text.RegularExpressions.Regex.Replace(why, "[0-9a-f]{32}:[0-9]+", "uid")}", block.Units, reads, failed);
+                    }
+                    catch (NodeStateFaultException) { return ("no verdict", 0, reads, failed); }
+                    finally { LedgerIntegrityRules.ReadTextForTests = LedgerIntegrityRules.ParseFactsForTests = null; LedgerIntegrityRules.ParseContractBody = parse; }
+                }
+
+                var clean = await Judged(int.MaxValue, 0);
+                Assert.StartsWith(what.StartsWith("ordinary") || what.StartsWith("transfer") || what.EndsWith("clock") ? "True" : "False", clean.Said);
+                Assert.True(clean.Reads >= 2, $"{clean.Reads}");
+                var judged = 0;
+                for (var at = 1; at <= clean.Reads; at++)
+                {
+                    var lasting = await Judged(at, int.MaxValue);
+                    Assert.True(lasting.Failed > 0);
+                    Assert.True(lasting.Said == "no verdict", $"from read {at} of {clean.Reads} on: {lasting.Said}");
+                    var passing = await Judged(at, at);
+                    Assert.Equal(1, passing.Failed);
+                    if (passing.Said == "no verdict") continue;                                                         // judged again
+                    judged++;
+                    Assert.True((passing.Said, passing.Units) == (clean.Said, clean.Units), $"at read {at} of {clean.Reads}: {passing.Said}, {passing.Units} units, not {clean.Said}, {clean.Units}");
+                }
+                Assert.True(judged > 0);
+            }
+            finally { (Globals.VbtcV2DkgAttestationHeight, Globals.VaultRewriteRulesHeight) = prior; }
+        }
+
+        /// <summary>The same for a whole block where only the runs of the code fail to read it, once its text was found to be a vault's.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AMintOfAVaultWithoutItsKeyCeremony_IsNotTaken_WhileItsRunsCannotReadIt(bool textCounts)
+        {
+            await Start();
+            var prior = Globals.VbtcV2DkgAttestationHeight;
+            try
+            {
+                Globals.VbtcV2DkgAttestationHeight = 1;
+                Globals.ContractTextReadCountHeight = textCounts ? Tip + 1 : Tip + 5;
+                var (tip, uid) = (Tip, NewUid());
+                var body = VaultBody(uid, Casters[0]);
+                var mint = Mint(uid, body, Casters[0]);
+                foreach (var fault in NodeFaults)
+                {
+                    var block = NextBlock(null, null, mint);
+                    LedgerIntegrityRules.ReadTextForTests = code => { if (code == body) throw fault(); };
+                    try
+                    {
+                        Assert.False(await BlockValidatorService.ValidateBlock(Relayed(block), false));
+                        // Nor does a producer take a sum for it that lacks the run.
+                        Assert.Empty(LedgerIntegrityRules.WithinContractReadBudget(new List<VfxTx> { mint }, block.Height, block.Timestamp));
+                    }
+                    finally { LedgerIntegrityRules.ReadTextForTests = null; }
+                    Assert.Equal((tip, false), (Tip, BlockValidatorService.WasRefusedForItsContents(block.Height, block.Hash)));
+                }
+                var judged = NextBlock(null, null, mint);
+                Assert.False(await BlockValidatorService.ValidateBlock(Relayed(judged), false));
+                Assert.True(BlockValidatorService.WasRefusedForItsContents(judged.Height, judged.Hash));
+            }
+            finally { Globals.VbtcV2DkgAttestationHeight = prior; }
+        }
+
+        /// <summary>
+        /// Below the limits of a body a block can carry a text no node need have the memory for. A node that has not is not stopped at that block
+        /// for good: it answers as it always did, and keeps nothing of it.
+        /// </summary>
+        [Theory]
+        [InlineData("characters")]
+        [InlineData("tokens")]
+        public async Task ATextPastTheLimitsOfABody_DoesNotStopANodeWithoutTheMemoryForIt(string past)
+        {
+            await Start();
+            var prior = Globals.VbtcV2DkgAttestationHeight;
+            try
+            {
+                Globals.VbtcV2DkgAttestationHeight = 1;
+                Globals.ContractTextReadCountHeight = Globals.ContractBodyKeySpellingHeight = Globals.ContractBodyLimitsHeight = Globals.ContractReadLimitsHeight = Globals.ContractRunLimitsHeight = long.MaxValue;
+                Globals.StoredReadBudgetHeight = Globals.StoredBodyReadCountHeight = Globals.StoredReadOncePerBlockHeight = Globals.ContractBlockReadBudgetHeight = long.MaxValue;
+                VfxTx Hidden(string uid, string body)
+                {
+                    var mint = Mint(uid, body, Casters[0]);
+                    mint.Data = mint.Data!.Replace("\"Data\"", "\"D\\u0061ta\"");                                     // a key the size rules do not see there
+                    return Signed(mint, Casters[0]);
+                }
+                var (large, small) = (Pack(past == "tokens" ? string.Concat(Enumerable.Repeat("1 ", LedgerIntegrityRules.MaxContractBodyTokens + 1)) : new string('\n', LedgerIntegrityRules.MaxContractBodyChars + 1)),
+                    Pack(past == "tokens" ? string.Concat(Enumerable.Repeat("1 ", 1_000)) : new string('\n', 1_000)));
+                foreach (var (body, taken) in new[] { (small, false), (large, true) })
+                {
+                    var (tip, uid) = (Tip, NewUid());
+                    var block = NextBlock(null, null, Hidden(uid, body));
+                    LedgerIntegrityRules.ReadTextForTests = LedgerIntegrityRules.ParseFactsForTests = code => { if (code == body) throw new OutOfMemoryException(); };
+                    try
+                    {
+                        Assert.Equal(taken, await BlockValidatorService.ValidateBlock(Relayed(block), false));
+                        Assert.Equal(taken ? tip + 1 : tip, Tip);
+                    }
+                    finally { LedgerIntegrityRules.ReadTextForTests = LedgerIntegrityRules.ParseFactsForTests = null; }
+                    var parses = LedgerIntegrityRules.TimelessParses;
+                    LedgerIntegrityRules.ContractCodeIsTimeless(body);
+                    Assert.Equal(parses + 1, LedgerIntegrityRules.TimelessParses);                                      // not what was made of the fault
+                }
+            }
+            finally { Globals.VbtcV2DkgAttestationHeight = prior; }
+        }
+
         /// <summary>What a read of code counts is what it read: the text is not read once more for it, where a fault would have it cost another sum than on every other node.</summary>
         [Fact]
         public async Task WhatAReadCounts_DoesNotDependOnReadingTheTextAgain()

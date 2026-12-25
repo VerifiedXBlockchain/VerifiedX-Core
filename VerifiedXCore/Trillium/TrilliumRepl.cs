@@ -244,7 +244,7 @@ namespace VerifiedXCore.Trillium
 			// refuses while/for loops and call-graph cycles at parse time, so such a body never runs; to every reader it
 			// is an undecompilable body. No mainnet or testnet contract body uses a loop or recursion.
 			// Not covered by the ban: do-while (refused in new bodies by LedgerIntegrityRules.ContractBodyAllowed).
-			var syntaxTree = SyntaxTree.Parse(text, preventLoopsAndRecursion: true);
+			var syntaxTree = VerifiedXCore.Services.LedgerIntegrityRules.ReadText(text, packed: false, () => SyntaxTree.Parse(text, preventLoopsAndRecursion: true));
 			var compilation = Compilation.CreateScript(_previous, syntaxTree);
 
 			if (_showTree)
