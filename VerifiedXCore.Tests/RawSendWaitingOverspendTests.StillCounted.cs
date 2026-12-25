@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.SignalR;
+using Moq;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using VerifiedXCore.Bitcoin.Controllers;
@@ -13,6 +15,7 @@ using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Models.Privacy;
 using VerifiedXCore.Models.SmartContracts;
+using VerifiedXCore.P2P;
 using VerifiedXCore.Privacy;
 using VerifiedXCore.Services;
 using VerifiedXCore.Utilities;
@@ -457,16 +460,63 @@ namespace VerifiedXCore.Tests
             Assert.True((bool)again["Success"]!, again.ToString(Formatting.None));
         }
 
-        /// <summary>A raw transfer of a reserve account held by this node is recorded by the reserve's sender, which put it in the pool itself: it now waits there already.</summary>
+        /// <summary>A reserve account with 10 VFX and 1 vBTC, and its transfer of 0.5 built by the raw route and signed.</summary>
+        private async Task<(string Address, RawVBTCTxSubmission Build)> BuiltVbtcOfAReserve(VBTCController api)
+        {
+            var (key, pub, _) = NewKey();
+            while (!ReserveAccount.GetHumanAddress(pub).StartsWith("xRBX")) (key, pub, _) = NewKey();
+            var reserve = ReserveAccount.GetHumanAddress(pub);
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = reserve, Balance = 10M, Nonce = 0 });
+            var vault = SmartContractStateTrei.GetSmartContractState(Vault)!;
+            vault.SCStateTreiTokenizationTXes!.Add(new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = reserve, Amount = 1M });
+            SmartContractStateTrei.UpdateSmartContract(vault);
+            var built = JObject.Parse(await api.GetRawTransferVBTCData(new VBTCTransferPayload { FromAddress = reserve, ToAddress = _other.Address, SmartContractUID = Vault, Amount = 0.5M }));
+            Assert.True((bool?)built["Success"] == true, built.ToString(Formatting.None));
+            var hash = (string)built["Hash"]!;
+            return (reserve, new RawVBTCTxSubmission { Hash = hash, Signature = SignatureService.CreateSignature(hash, key, pub), PublicKey = pub });
+        }
+
+        /// <summary>Runs <paramref name="submit"/> and waits until this node has sent the transaction <paramref name="hash"/> to those connected to it.</summary>
+        private static async Task<JObject> IsSentOut(string hash, Func<Task<string>> submit)
+        {
+            var sent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var all = new Mock<IClientProxy>();
+            all.Setup(x => x.SendCoreAsync("GetMessage", It.IsAny<object?[]>(), It.IsAny<CancellationToken>()))
+                .Callback((string _, object?[] args, CancellationToken _) => { if (args.OfType<Transaction>().Any(x => x.Hash == hash)) sent.TrySetResult(); })
+                .Returns(Task.CompletedTask);
+            var hub = new Mock<IHubContext<P2PAdjServer>>();
+            hub.Setup(x => x.Clients.All).Returns(all.Object);
+            var prior = ClientCallService.HubContext;
+            ClientCallService.HubContext = hub.Object;
+            try
+            {
+                var answer = JObject.Parse(await submit());
+                await Task.WhenAny(sent.Task, Task.Delay(TimeSpan.FromSeconds(5)));
+                Assert.True(sent.Task.IsCompleted, $"not sent out: {answer.ToString(Formatting.None)}");
+                return answer;
+            }
+            finally { ClientCallService.HubContext = prior; }
+        }
+
+        /// <summary>The raw transfer of a reserve account: one this node holds pays the fee from its balance in the wallet, once; one held elsewhere has none here.</summary>
         [Theory]
         [InlineData(true)]
         [InlineData(false)]
-        public async Task AReserveTransactionThatWaitsAlready_IsNotPutInThePoolTwice(bool pooled)
+        public async Task ARawTransferOfAReserve_IsSent_AndTakesItsFeeFromTheBalanceOfOneHeldHere(bool heldHere)
         {
-            var tx = SendVbtc(0.1M, 0);
-            if (pooled) Assert.True(await TransactionData.AddToPool(tx));
-            await WalletService.SendReserveTransaction(tx, new ReserveAccount { Address = _sender.Address }, noLockUp: true, pooled: pooled);
-            Assert.Equal(tx.Hash, Assert.Single(Pooled()));
+            var api = new VBTCController();
+            var (reserve, build) = await BuiltVbtcOfAReserve(api);
+            await ReserveAccount.SaveReserveAccount(new ReserveAccount { Address = heldHere ? reserve : "xRBXanotherReserveOfThisWallet000000", PublicKey = build.PublicKey, AvailableBalance = 10M });
+
+            var answer = await IsSentOut(build.Hash, () => api.SendRawTransferVBTCTx(build));
+
+            Assert.True((bool)answer["Success"]!, answer.ToString(Formatting.None));
+            Assert.Equal(build.Hash, Assert.Single(Pooled()));
+            Assert.Equal(build.Hash, TransactionData.GetTxByHash(build.Hash)?.Hash);
+            var fee = TransactionData.GetPool().FindOne(x => x.Hash == build.Hash).Fee;
+            Assert.True(fee > 0M);
+            var account = Assert.Single(ReserveAccount.GetReserveAccounts()!);
+            Assert.Equal((heldHere ? 10M - fee : 10M, 0M), (account.AvailableBalance, account.LockedBalance));
         }
 
         [Fact]
@@ -636,36 +686,27 @@ namespace VerifiedXCore.Tests
             var build = await BuiltVbtc(api, 0.7M);
             TransactionData.BeforeSubmittedAdmittedForTests = () => DbContext.DB_Wallet.Dispose();
             JObject answer;
-            try { answer = JObject.Parse(await api.SendRawTransferVBTCTx(build)); }
+            try { answer = await IsSentOut(build.Hash, () => api.SendRawTransferVBTCTx(build)); }
             finally { TransactionData.BeforeSubmittedAdmittedForTests = null; }
 
             Assert.True((bool)answer["Success"]!, answer.ToString(Formatting.None));
             Assert.Equal(build.Hash, Assert.Single(Pooled()));
         }
 
-        /// <summary>The same of a reserve's transfer, which looks its account up in the wallet first.</summary>
+        /// <summary>The same of a reserve's transfer, whose account is looked up in the wallet: it is sent out at once all the same.</summary>
         [Fact]
         public async Task ASubmittedReserveTransferThatWaits_IsAnsweredAsSent_WhenThisNodesWalletCanNotBeRead()
         {
             var api = new VBTCController();
-            var (key, pub, _) = NewKey();
-            while (!ReserveAccount.GetHumanAddress(pub).StartsWith("xRBX")) (key, pub, _) = NewKey();
-            var reserve = ReserveAccount.GetHumanAddress(pub);
-            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = reserve, Balance = 10M, Nonce = 0 });
-            var vault = SmartContractStateTrei.GetSmartContractState(Vault)!;
-            vault.SCStateTreiTokenizationTXes!.Add(new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = reserve, Amount = 1M });
-            SmartContractStateTrei.UpdateSmartContract(vault);
-            var built = JObject.Parse(await api.GetRawTransferVBTCData(new VBTCTransferPayload { FromAddress = reserve, ToAddress = _other.Address, SmartContractUID = Vault, Amount = 0.5M }));
-            Assert.True((bool?)built["Success"] == true, built.ToString(Formatting.None));
-            var hash = (string)built["Hash"]!;
+            var (_, build) = await BuiltVbtcOfAReserve(api);
 
             TransactionData.BeforeSubmittedAdmittedForTests = () => DbContext.DB_Wallet.Dispose();
             JObject answer;
-            try { answer = JObject.Parse(await api.SendRawTransferVBTCTx(new RawVBTCTxSubmission { Hash = hash, Signature = SignatureService.CreateSignature(hash, key, pub), PublicKey = pub })); }
+            try { answer = await IsSentOut(build.Hash, () => api.SendRawTransferVBTCTx(build)); }
             finally { TransactionData.BeforeSubmittedAdmittedForTests = null; }
 
             Assert.True((bool)answer["Success"]!, answer.ToString(Formatting.None));
-            Assert.Equal(hash, Assert.Single(Pooled()));
+            Assert.Equal(build.Hash, Assert.Single(Pooled()));
         }
 
         /// <summary>All shielded transactions name one sender: another person's, coming in while one is judged, is no reason to judge it again.</summary>

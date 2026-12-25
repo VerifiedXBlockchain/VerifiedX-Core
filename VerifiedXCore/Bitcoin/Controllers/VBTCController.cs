@@ -2868,12 +2868,14 @@ namespace VerifiedXCore.Bitcoin.Controllers
             JsonConvert.SerializeObject(new { Success = false, Message = TransactionData.WasSubmitted(hash) ? AlreadySubmitted(hash) : otherwise });
 
         /// <summary>Records a raw vBTC transaction that waits in this node's mempool in its wallet, and sends it.</summary>
-        private static Task SendRawVbtc(Transaction tx) => TransactionData.SendSubmitted(tx, async () =>
+        private static Task SendRawVbtc(Transaction tx, bool keepsReserveBalance = false) => TransactionData.SendSubmitted(tx, async () =>
         {
             await TransactionData.AddTxToWallet(tx, true);
             // Externally-keyed xRBX senders have neither an Account nor a local ReserveAccount row: no local balance to keep.
             if (!tx.FromAddress.StartsWith("xRBX"))
                 await AccountData.UpdateLocalBalance(tx.FromAddress, tx.Fee + tx.Amount);
+            else if (keepsReserveBalance && ReserveAccount.GetReserveAccountSingle(tx.FromAddress) != null)
+                ReserveAccount.UpdateOnlyBalance(tx.FromAddress, tx.Fee + tx.Amount);
         });
 
         /// <summary>
@@ -3222,18 +3224,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 if (await AdmitRawVbtc(pendingTx) is { } refused)
                     return JsonConvert.SerializeObject(new { Success = false, Message = refused });
 
-                // Reserve (xRBX) senders have no AccountData row — dispatch through the reserve
-                // path so local fee bookkeeping hits the ReserveAccount balance instead.
-                await TransactionData.SendSubmitted(pendingTx, send: async () =>
-                {
-                    var rawReserveAccount = pendingTx.FromAddress.StartsWith("xRBX")
-                        ? ReserveAccount.GetReserveAccountSingle(pendingTx.FromAddress)
-                        : null;
-                    if (rawReserveAccount != null)
-                        await WalletService.SendReserveTransaction(pendingTx, rawReserveAccount, true, pooled: true);
-                    else
-                        await SendRawVbtc(pendingTx);
-                });
+                // Reserve (xRBX) senders have no AccountData row: the fee comes off the ReserveAccount balance instead.
+                await SendRawVbtc(pendingTx, keepsReserveBalance: true);
 
                 return JsonConvert.SerializeObject(new { Success = true, Hash = pendingTx.Hash, Message = "vBTC transfer transaction broadcast successfully." });
             }
