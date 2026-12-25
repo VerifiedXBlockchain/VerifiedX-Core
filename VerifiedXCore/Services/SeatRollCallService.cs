@@ -22,6 +22,11 @@ namespace VerifiedXCore.Services
         internal const int StalledEpochs = 4;
         /// <summary>A tip that moved more than this many blocks between two looks (seconds apart) was behind: votes sent meanwhile were not heard.</summary>
         internal const int CaughtUpBlocks = 5;
+        /// <summary>
+        /// Blocks after a seat's last sign of life by which its next regular heartbeat is mined or waits in the mempools: the interval,
+        /// and time for sending it.
+        /// </summary>
+        internal const long HeartbeatOverdueBlocks = VBTCValidatorHeartbeatService.HEARTBEAT_TX_INTERVAL + 100;
 
         private sealed record HeardVote(FinalityVote Vote, long AtTip);
         private static readonly ConcurrentDictionary<(string Voter, long Target), HeardVote[]> Votes = new();
@@ -172,6 +177,10 @@ namespace VerifiedXCore.Services
         /// From Globals.KeyHoldersBySeatHeight, when blocks show no more than half of the reference alive either
         /// (ValidatorSeats.FewShowLife), it need not be cut off: it names those it did not hear from that the change point could
         /// take off their keys' count but not suspend. Whom it could suspend is still named only by a node that hears more than half.
+        /// One that hears no more than a third is cut off, or one of too few to have anybody found silent: a committee that leaves
+        /// messages out carries what each node said that was cut off at some time in the window, and together they were enough.
+        /// For its keys a seat is named only once its next regular heartbeat is overdue (<see cref="HeartbeatOverdueBlocks"/>): one
+        /// that cannot vote yet is heard by its heartbeats alone, and the last may have been mined just before the window.
         /// </summary>
         private static bool TryJudge(long height, out SeatRollCall.Statement? statement)
         {
@@ -188,11 +197,12 @@ namespace VerifiedXCore.Services
 
             var heard = set.Members.Where(m => m == self || targets.Any(t => Votes.ContainsKey((m, t)))).ToHashSet(StringComparer.Ordinal);
             var hearsMost = heard.Count * 2 > set.Reference;
-            if (!hearsMost && (changePoint < Globals.KeyHoldersBySeatHeight
+            if (!hearsMost && (heard.Count * 3 <= set.Reference || changePoint < Globals.KeyHoldersBySeatHeight
                 || !ValidatorSeats.FewShowLife(set, set.Members.Select(m => ValidatorSeats.Row(m)).OfType<ValidatorSeatRow>().Where(r => r.State == SeatState.Seat), height))) return false;
             var silent = set.Members.Where(m => !heard.Contains(m) && !LifeSeen.ContainsKey(m)
                 && ValidatorSeats.Row(m) is { State: SeatState.Seat } row
-                && (ValidatorSeats.QuietAt(row, changePoint) ? hearsMost : ValidatorSeats.QuietForItsKeysAt(row, changePoint))).ToHashSet(StringComparer.Ordinal);
+                && (ValidatorSeats.QuietAt(row, changePoint) ? hearsMost
+                    : ValidatorSeats.QuietForItsKeysAt(row, changePoint) && height - row.LastSignOfLifeHeight > HeartbeatOverdueBlocks)).ToHashSet(StringComparer.Ordinal);
 
             string? notVoting = null;
             var final = Finality.LastFinal();
