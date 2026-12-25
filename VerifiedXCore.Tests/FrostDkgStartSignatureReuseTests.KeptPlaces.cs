@@ -443,7 +443,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// What is forgotten at the limit of all leaders' starts is written down no more either: no more rows than starts that are known. The
-        /// others are known after a restart as before it, with the times they name.
+        /// others are known after a restart as before it, with the times they name, and nothing that their leader signed up to the forgotten ones is
+        /// taken after it either. That is of no use, and gone too, once no start of that time is in date.
         /// </summary>
         [Fact]
         public void StartsForgottenAtTheLimitOfAll_AreWrittenDownNoMore()
@@ -460,6 +461,9 @@ namespace VerifiedXCore.Tests
                     Assert.Equal(known, UsedDkgStartStore.Load().Select(s => s.SessionId).OrderBy(id => id));
                     Assert.All(known, id => Assert.True(FrostSessionStorage.DkgStartWasSeen(id)));
                     Assert.Equal((6, now - 53), (FrostSessionStorage.SeenDkgStartCount, UsedDkgStartStore.Load().Single(s => s.SessionId == "often-7").NamesTime));
+                    Assert.Equal(FrostSessionStorage.DkgStartsOfLeaderFullReason, FrostSessionStorage.DkgStartRecordRefusal("xOften", now, now - 57));
+                    Assert.Null(FrostSessionStorage.DkgStartRecordRefusal("xOften", now, now - 56));
+                    Assert.All(Enumerable.Range(0, 9), i => Assert.Null(FrostSessionStorage.DkgStartRecordRefusal($"xOther{i}", now, now - 60)));
                     Restart(0);
                 }
                 // At the limit after the restart too: what goes by then goes by the times that were written down.
@@ -468,6 +472,57 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(FrostSessionStorage.DkgStartsOfLeaderFullReason, FrostSessionStorage.DkgStartRecordRefusal("xOften", now, now - 55));
                 Assert.Null(FrostSessionStorage.DkgStartRecordRefusal("xOften", now, now - 54));
                 Assert.Equal(FrostSessionStorage.SeenDkgStartCount, UsedDkgStartStore.Load().Count);
+                Assert.Equal(now - 55, Assert.Single(UsedDkgStartStore.LoadForgotten(0)).UpTo);
+                Restart((int)(2 * StartMaxAge) - 60);
+                Assert.NotNull(FrostSessionStorage.DkgStartRecordRefusal("xOften", now, now - 55));
+                Restart((int)(2 * StartMaxAge) + 60);
+                Assert.Empty(UsedDkgStartStore.LoadForgotten(0));
+                Assert.Null(FrostSessionStorage.DkgStartRecordRefusal("xOften", now, now - 55));
+            }
+            finally { FrostSessionStorage.MaxSeenDkgStarts = prior; }
+        }
+
+        /// <summary>
+        /// The start that took a paid place is forgotten at the limit of all leaders' starts, and the validator restarts, twice. A copy of it, in date
+        /// still and sent on by a participant, does not take the place that is kept: its leader's next start does.
+        /// </summary>
+        [Fact]
+        public async Task AStartForgottenAtTheLimitOfAll_DoesNotTakeTheKeptPlace_AfterARestart()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var owner = Signers[3];
+            using var room = new FewPlaces(owner.Address);
+            var prior = FrostSessionStorage.MaxSeenDkgStarts;
+            FrostSessionStorage.MaxSeenDkgStarts = 5;
+            try
+            {
+                FrostDKGStartRequest At(int secondsAgo)
+                {
+                    var start = UnsignedStart(FrostDkgLeaderAuth.NewSessionId(owner.Address), FrostDkgAttestation.NewContractUid(owner.Address), owner, timestamp: TimeUtil.GetTime() - secondsAgo);
+                    start.Network = VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName;
+                    start.BodySignature = SignedBy(owner, FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(start)));
+                    return start;
+                }
+                OthersTakeEveryFreePlace();
+                var took = At(60);
+                await Taken(server, took);
+                room.Paid = 0M;                                                     // it counts no more
+                for (var i = 0; i < 5; i++) Assert.True(FrostSessionStorage.NoteDkgStart("others" + i, TimeUtil.GetTime() + 1, "xOther" + i));
+                Assert.False(FrostSessionStorage.DkgStartWasSeen(took.SessionId, owner.Address));
+                for (var again = 0; again < 2; again++)
+                {
+                    Restart(0);
+                    OthersTakeEveryFreePlace();
+                    checks.Now += 60_000;
+                    var (status, body) = await TryStart(server, ForwardedFrom, took);
+                    Assert.Equal(HttpStatusCode.TooManyRequests, status);
+                    Assert.Contains(FrostSessionStorage.DkgStartsOfLeaderFullReason, body);
+                    Assert.Equal(took.SessionId, Assert.Single(KeptPlaces()).TakenBy);
+                }
+                checks.Now += 60_000;
+                await Taken(server, At(0));
             }
             finally { FrostSessionStorage.MaxSeenDkgStarts = prior; }
         }

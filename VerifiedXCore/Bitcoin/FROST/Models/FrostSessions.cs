@@ -611,11 +611,13 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         private static readonly Dictionary<string, int> SeenDkgStartsByLeader = new(StringComparer.Ordinal);
         /// <summary>
         /// The latest time that a start forgotten before its time names, of the leaders that share an entry (<see cref="ForgottenEntryOf"/>): of those leaders, a
-        /// start that names no later one is refused, as it may be the one forgotten. Made when the first is forgotten (2 MB).
+        /// start that names no later one is refused, as it may be the one forgotten. Made when the first is forgotten (2 MB), and written down for a restart
+        /// (<see cref="UsedDkgStartStore.SaveForgotten"/>).
         /// </summary>
         private static long[]? _forgottenUpTo;
-        /// <summary>By a hash that differs with each run of the node, so nobody can choose an account that shares another's entry.</summary>
-        private static int ForgottenEntryOf(string leader) => (int)((uint)leader.GetHashCode() % FORGOTTEN_ENTRIES);
+        /// <summary>By a hash with a key that this node alone has, so nobody can choose an account that shares another's entry, and the entries written down are the same leaders' after a restart.</summary>
+        private static int ForgottenEntryOf(string leader) => (int)(BitConverter.ToUInt32(System.Security.Cryptography.HMACSHA256.HashData(_forgottenKey ??= UsedDkgStartStore.ForgottenKey(), System.Text.Encoding.UTF8.GetBytes(leader))) % FORGOTTEN_ENTRIES);
+        private static byte[]? _forgottenKey;
         private const int FORGOTTEN_ENTRIES = 1 << 18;
         private static readonly object SeenDkgStartsGate = new();
 
@@ -657,12 +659,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         {
             var (leader, kept) = SeenDkgStartsByLeader.MaxBy(l => l.Value);
             if (kept == 1) leader = SeenDkgStarts[SeenDkgStartsInOrder.Min.SessionId].Leader;
-            ref var upTo = ref (_forgottenUpTo ??= new long[FORGOTTEN_ENTRIES])[ForgottenEntryOf(leader)];
-            foreach (var start in SeenDkgStartsInOrder.Where(s => SeenDkgStarts[s.SessionId].Leader == leader).Take(Math.Max(1, kept / 2)).ToList())
-            {
-                upTo = Math.Max(upTo, SeenDkgStarts[start.SessionId].NamesTime);
-                ForgetDkgStart(start);
-            }
+            var forgotten = SeenDkgStartsInOrder.Where(s => SeenDkgStarts[s.SessionId].Leader == leader).Take(Math.Max(1, kept / 2)).ToList();
+            var entry = ForgottenEntryOf(leader);
+            ref var upTo = ref (_forgottenUpTo ??= new long[FORGOTTEN_ENTRIES])[entry];
+            upTo = Math.Max(upTo, forgotten.Max(start => SeenDkgStarts[start.SessionId].NamesTime));
+            UsedDkgStartStore.SaveForgotten(entry, upTo);                       // before their rows go: whenever this validator stops, they are known by one or the other
+            forgotten.ForEach(ForgetDkgStart);
         }
 
         /// <summary>
@@ -729,11 +731,16 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>
         /// What this validator knew of the starts before it stopped: those it took and those it refused, for as long as it would have known them.
-        /// The refused ones are used from now on, for their own leader alone as before. Called before the first request is served.
+        /// The refused ones are used from now on, for their own leader alone as before. Of those that were forgotten at the limit of all, the times up
+        /// to which their leaders' are refused. Called before the first request is served.
         /// </summary>
         internal static void RestoreDkgStarts(long nowSeconds)
         {
             lock (SeenDkgStartsGate)
+            {
+                foreach (var (entry, upTo) in UsedDkgStartStore.LoadForgotten(nowSeconds - 2 * DKG_START_MAX_AGE_SECONDS))
+                    if (entry is >= 0 and < FORGOTTEN_ENTRIES)
+                        (_forgottenUpTo ??= new long[FORGOTTEN_ENTRIES])[entry] = Math.Max(_forgottenUpTo[entry], Math.Min(upTo, nowSeconds + DKG_START_MAX_AGE_SECONDS));
                 foreach (var start in UsedDkgStartStore.Load())
                 {
                     // No further ahead than a start may name, where this computer's clock was set right since: it would be kept for that much longer.
@@ -743,6 +750,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                     else if (AskedForFee(start.SessionId, leader).All(s => s.Signer != start.RefusedSigner))
                         AddDkgStartAskedForFee(new StartAskedForFee(start.SessionId, leader, at, start.RefusedSigner) { GivenUp = true, Unknown = start.Unknown, Row = start.Id }, start.Holds, nowSeconds);
                 }
+            }
         }
 
         /// <summary>
@@ -1263,7 +1271,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <summary>Tests only.</summary>
         internal static void ForgetDkgStarts()
         {
-            lock (SeenDkgStartsGate) { SeenDkgStarts.Clear(); SeenDkgStartsInOrder.Clear(); SeenDkgStartsByLeader.Clear(); _forgottenUpTo = null; DkgStartsAskedForFee.Clear(); _dkgStartsAskedForFee = 0; }
+            lock (SeenDkgStartsGate) { SeenDkgStarts.Clear(); SeenDkgStartsInOrder.Clear(); SeenDkgStartsByLeader.Clear(); (_forgottenUpTo, _forgottenKey) = (null, null); DkgStartsAskedForFee.Clear(); _dkgStartsAskedForFee = 0; }
             lock (DkgPlaceGate) KeptDkgPlaces = Array.Empty<KeptDkgPlace>();
         }
 

@@ -66,6 +66,61 @@ namespace VerifiedXCore.Bitcoin.FROST
             catch (Exception ex) { ErrorLogUtility.LogError($"A key ceremony start could not be deleted: {ex.Message}", "UsedDkgStartStore.Delete"); }
         }
 
+        internal const string ForgottenCollection = "rsrv_frost_forgotten_dkg_starts";
+
+        /// <summary>
+        /// Up to which time the starts of the leaders that share an entry are refused, since some of them were forgotten at the limit of all
+        /// (<see cref="Models.FrostSessionStorage.MaxSeenDkgStarts"/>): one row for an entry, so never more than there are entries, and one for the key they go by.
+        /// </summary>
+        public sealed class Forgotten
+        {
+            /// <summary>The entry, counted from one (the database numbers a row 0 itself), or <see cref="KeyRow"/>.</summary>
+            [BsonId] public int Id { get; set; }
+            public long UpTo { get; set; }
+            public byte[]? Key { get; set; }
+        }
+        private const int KeyRow = -1;
+
+        private static ILiteCollection<Forgotten>? ForgottenRows() => DbContext.DB_vBTC?.GetCollection<Forgotten>(ForgottenCollection);
+
+        /// <summary>The key that says which entry a leader has, the same after a restart. Where it cannot be read or written, one for as long as this validator runs.</summary>
+        internal static byte[] ForgottenKey()
+        {
+            try
+            {
+                if (ForgottenRows()?.FindById(KeyRow)?.Key is { Length: > 0 } known) return known;
+                var made = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+                ForgottenRows()?.UpsertSafe(new Forgotten { Id = KeyRow, UpTo = long.MaxValue, Key = made });
+                return made;
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"The key of the forgotten key ceremony starts could not be kept: {ex.Message}", "UsedDkgStartStore.ForgottenKey");
+                return System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+            }
+        }
+
+        internal static void SaveForgotten(int entry, long upTo)
+        {
+            try { ForgottenRows()?.UpsertSafe(new Forgotten { Id = entry + 1, UpTo = upTo }); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"The time of forgotten key ceremony starts could not be saved: {ex.Message}", "UsedDkgStartStore.SaveForgotten"); }
+        }
+
+        /// <summary>The entries that are written down. Those of a time before <paramref name="since"/>, when no start is taken any more, are deleted. None where they cannot be read.</summary>
+        internal static List<(int Entry, long UpTo)> LoadForgotten(long since)
+        {
+            try
+            {
+                ForgottenRows()?.DeleteManySafe(DbQuery.LT("UpTo", since));
+                return ForgottenRows()?.FindAll().Where(row => row.Id != KeyRow).Select(row => (row.Id - 1, row.UpTo)).ToList() ?? new();
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"The times of forgotten key ceremony starts could not be read: {ex.Message}", "UsedDkgStartStore.LoadForgotten");
+                return new();
+            }
+        }
+
         /// <summary>The starts that are written down, oldest first. None where they cannot be read: the validator serves without them.</summary>
         internal static List<Start> Load()
         {
