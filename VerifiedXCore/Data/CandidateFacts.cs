@@ -56,6 +56,8 @@ namespace VerifiedXCore.Data
         public long Bytes { get; private set; }
         /// <summary>The contract ids its Data and debits name (LedgerIntegrityRules.ReferencedContractUids), as the full check's id rule reads them.</summary>
         public string[] NamedUids { get; }
+        /// <summary>The Bitcoin address a BTC name create or transfer gives its name to, as the producer's pass reads it (TransactionData.NameCallOf); null for any other.</summary>
+        public string? BtcNameAddress { get; }
         /// <summary>What a registration claims, as the producer keys it (TransactionData.ClaimOf), empty for any other.</summary>
         public string NameClaim { get; }
         /// <summary>The reserve call the pool's passes tell apart (MempoolSizeUtility.ReserveCallOf), empty for any other.</summary>
@@ -105,6 +107,7 @@ namespace VerifiedXCore.Data
             Bytes = MempoolSizeUtility.CandidateBytes(tx);
             NamedUids = Safe(() => LedgerIntegrityRules.ReferencedContractUids(tx).ToArray(), Array.Empty<string>());
             NameClaim = Safe(() => TransactionData.ClaimOf(tx), "");
+            BtcNameAddress = tx.TransactionType == TransactionType.ADNR ? Safe(() => TransactionData.NameCallOf(tx)?.BtcAddress, null) : null;
             ReserveCall = Safe(() => MempoolSizeUtility.ReserveCallOf(tx), "");
             Evidence = tx.TransactionType == TransactionType.VALIDATOR_EVIDENCE ? Safe(() => SlashingEvidence.PendingOf(tx), null) : null;
             StalledReport = tx.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT

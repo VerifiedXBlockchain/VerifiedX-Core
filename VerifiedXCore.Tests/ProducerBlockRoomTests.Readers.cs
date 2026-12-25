@@ -215,6 +215,9 @@ namespace VerifiedXCore.Tests
             ("a name call", "{\"Function\":\"AdnrCreate()\",\"Name\":\"alice\"}", false, true),
             ("a BTC name call", "{\"Function\":\"BTCAdnrCreate()\",\"Name\":\"alice\",\"BTCAddress\":\"bc1q\",\"Message\":\"m\",\"Signature\":\"s\"}", false, true),
             ("a function that is no text", "{\"Function\":{\"a\":1},\"ContractUID\":\"abc:1\"}", false, false),
+            ("a create whose name is no text", "{\"Function\":\"AdnrCreate()\",\"Name\":{}}", false, false),
+            ("a delete whose name is no text", "{\"Function\":\"AdnrDelete()\",\"Name\":{}}", false, false),
+            ("a transfer whose name is no text", "{\"Function\":\"AdnrTransfer()\",\"Name\":{}}", false, false),
         };
 
         /// <summary>
@@ -291,6 +294,55 @@ namespace VerifiedXCore.Tests
                 Assert.All(mints, m => Assert.Contains(m.Hash, chosen));
                 Assert.Equal(0, checkedInFull());
                 Assert.Equal(bad.Count - MempoolSizeUtility.MaxRemovalsPerBlock, bad.Count(InPool)); // removed up to a block's removals; the rest by the next
+            }
+            finally { RestoreLanes(); }
+        }
+
+        /// <summary>A BTC name create of a funded sender of its own, for <paramref name="name"/> at the Bitcoin address of <paramref name="btc"/>, signed by that key.</summary>
+        private static Transaction ABtcNameCreate(NBitcoin.Key btc, string name, long at)
+        {
+            var from = Funded();
+            var message = Now.ToString();
+            var signature = VerifiedXCore.Bitcoin.Services.SignatureService.CreateSignature(btc.ToHex(), message);
+            return Sign(new Transaction
+            {
+                FromAddress = from.Address, ToAddress = "Adnr_Base", Amount = Globals.ADNRRequiredRBX, Nonce = 0, TransactionType = TransactionType.ADNR,
+                Data = JsonConvert.SerializeObject(new { Function = "BTCAdnrCreate()", Name = name, BTCAddress = btc.PubKey.GetAddress(NBitcoin.ScriptPubKeyType.Segwit, Globals.BTCNetwork).ToString(), Message = message, Signature = signature }),
+            }, from, at);
+        }
+
+        /// <summary>
+        /// 2,100 senders' BTC name creates of different names for one Bitcoin address, older than 20 token transfers: a block takes
+        /// one name for an address, so the others wait for a later block, unchecked, and the transfers are in the first block.
+        /// </summary>
+        [Fact]
+        public async Task BtcNamesForOneAddress_WaitUnchecked_AndTheOthersGoIn()
+        {
+            try
+            {
+                ClockStandsStill();
+                await Start();
+                var btc = new NBitcoin.Key();
+                var names = new List<Transaction>();
+                for (var i = 0; i < 2_100; i++)
+                {
+                    var tx = ABtcNameCreate(btc, $"n{i}", Now - 300 + i % 200);
+                    if (i == 0) { var (ok, why) = await TransactionValidatorService.VerifyTX(tx); Assert.True(ok, why); }
+                    Assert.True(await PeerTakes(tx), "each is valid alone");
+                    names.Add(tx);
+                }
+                var token = TokenUid(5);
+                Token(token);
+                var transfers = new List<Transaction>();
+                for (var i = 0; i < 20; i++) { var t = Transfer(Holder(token), token, AKey().Address, Now - 10 + i % 5); Assert.True(await PeerTakes(t)); transfers.Add(t); }
+                var nameHashes = names.Select(t => t.Hash).ToHashSet();
+                var namesChecked = CountFullChecks(t => nameHashes.Contains(t.Hash));
+
+                var chosen = (await Proposed()).Select(t => t.Hash).ToHashSet();
+
+                Assert.Equal(1, names.Count(t => chosen.Contains(t.Hash))); // one name for the address
+                Assert.All(transfers, t => Assert.Contains(t.Hash, chosen));
+                Assert.Equal(1, namesChecked());
             }
             finally { RestoreLanes(); }
         }

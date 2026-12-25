@@ -860,7 +860,6 @@ namespace VerifiedXCore.Data
             return null;
         }
 
-        /// <summary>The Bitcoin address a BTC name create or transfer gives a name to; null for any other call.</summary>
         /// <summary>
         /// Why no producer takes <paramref name="tx"/>, for its own text whatever the state, or null: the producer's pass over its
         /// pool (ProcessTxPool) rejects a transaction of a type that must call a contract (<see cref="TakesAContractCall"/>) whose
@@ -912,6 +911,7 @@ namespace VerifiedXCore.Data
             }
         }
 
+        /// <summary>The Bitcoin address a BTC name create or transfer gives a name to; null for any other call.</summary>
         internal static string? BtcNameTargetAddress(string? function, JObject call) =>
             function == "BTCAdnrCreate()" ? (string?)call["BTCAddress"]
             : function == "BTCAdnrTransfer()" ? (string?)call["BTCToAddress"] : null;
@@ -1236,6 +1236,12 @@ namespace VerifiedXCore.Data
                 {
                     Interlocked.Increment(ref _leftForReadsForTests);
                     return ProposalPrecheck.Verdict.Waits; // the block's contract read allowance is spent for it
+                }
+                // A BTC name for a Bitcoin address another name the block took already gives a name to: the pass would reject it.
+                if (facts.BtcNameAddress is { } btcAddress && btcNameAddressList.Contains(btcAddress))
+                {
+                    waitsForItsOwnReason = true;
+                    return ProposalPrecheck.Verdict.Waits;
                 }
                 // (Not one that replaces an approved transaction at its sender and nonce: the replacement is judged in full.)
                 if (facts.CreatedAt(tx, proposedHeight) is { } uid)
