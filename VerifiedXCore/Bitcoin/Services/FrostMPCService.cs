@@ -812,8 +812,8 @@ namespace VerifiedXCore.Bitcoin.Services
             // Once the fee is paid, a wait for places ends two blocks before validators stop counting it, with the starts that are left still to be sent:
             // made after that, they are refused one after another by every validator without a free place.
             bool WinsAPlaceStill() => WinsAPlace(VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.LeaderTicketAhead(ownerAddress, 2));
-            // What the owner paid before is taken off a fee that it chose, and the rest may be less than a place's price. Waits go on while that counts, when the
-            // earlier one does no more: where its network has as many as it may a place comes free without a fee, and the others keep theirs for it.
+            // A priority fee that the owner paid before is taken off this one, and the rest may be less than a place's price. Waits go on while that counts, when
+            // the earlier one does no more: where its network has as many as it may a place comes free without a fee, and the others keep theirs for it.
             bool FeeCountsOn() => WinsAPlaceStill() || (paidTheRest && VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.PriorityFeesAhead(ownerAddress, 2)[0] > 0M);
             // Not past the time its owner's signatures are good for either: no validator takes a start then.
             var startsGoodUntil = StartsGoodUntil(preSignedAuths);
@@ -1044,7 +1044,8 @@ namespace VerifiedXCore.Bitcoin.Services
                         // Nor where its owner's signatures may lapse before it is mined: no validator would take the start it was paid for.
                         var before = Globals.LastBlock?.Height ?? 0;
                         paid = !StartsNearlyOver() && await payPriorityFee!();
-                        paidTheRest = paid && ownerChoseMore && !WinsAPlace(VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.FeesPaid(ownerAddress, before + 1, Globals.LastBlock?.Height ?? 0, onlyPriorityFees: true));
+                        var sent = VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.FeesPaid(ownerAddress, before + 1, Globals.LastBlock?.Height ?? 0, onlyPriorityFees: true);
+                        paidTheRest = paid && !WinsAPlace(sent) && (sent > 0M || ownerChoseMore);
                         feeNotPaid = !paid;
                         LogUtility.Log($"[FROST MPC] {asking} validator(s) asked for the priority fee; " +
                             (paid ? "sent and mined, running again with them." : "it could not be paid."), "FrostMPCService.CoordinateDKGCeremony");

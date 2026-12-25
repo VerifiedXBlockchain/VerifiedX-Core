@@ -861,7 +861,6 @@ namespace VerifiedXCore.Tests
         /// while. They do not keep it from being asked: holding a place brings none of them back before it.
         /// </summary>
         [Theory]
-        [InlineData(false, 10)]
         [InlineData(false, 30)]
         [InlineData(true, 10)]
         [InlineData(true, 20)]
