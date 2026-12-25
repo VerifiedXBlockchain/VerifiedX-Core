@@ -814,10 +814,11 @@ namespace VerifiedXCore.Tests
                 attempt.Failed[participants[0].ValidatorAddress] = "did not finish the key ceremony";
                 return Task.FromResult(attempt);
             };
-            var run = await FrostMPCService.CoordinateDKGCeremony("c", "ROwner", Validators(FrostMPCService.MaxDkgAttempts + 20), 51);
+            // More than any ceremony takes, and no floor of its own: the attempts end it.
+            var most = FrostMPCService.MaxDkgAttempts(FrostDkgAttestation.MaxParticipants);
+            var run = await FrostMPCService.CoordinateDKGCeremony("c", "ROwner", Validators(most + 20), 51);
             Assert.Null(run.Result);
-            Assert.Equal(FrostMPCService.MaxDkgAttempts, attempts);
-            Assert.Equal(FrostMPCService.MaxDkgAttempts, run.Excluded.Count);
+            Assert.Equal((most, most), (attempts, run.Excluded.Count));
         }
 
         [Fact]
