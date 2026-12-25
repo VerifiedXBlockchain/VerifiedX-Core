@@ -41,8 +41,8 @@ namespace VerifiedXCore.Tests
         private readonly Block _priorLastBlock;
         private readonly (long Recover, long TypeDefined) _priorHeights;
         private readonly Func<long> _priorClock = TransactionData.ProposalMilliseconds;
-        private readonly (Action<Transaction>? Precheck, Func<Transaction, string?>? Refusal, Action? Removed) _priorSeams =
-            (TransactionData.PrecheckingForTests, TransactionData.FullCheckRefusalForTests, MempoolEvictionUtility.NoteRemovedForTests);
+        private readonly (Action<Transaction>? Precheck, Func<Transaction, string?>? Refusal, Action? Removed, Action<Transaction>? Checking) _priorSeams =
+            (TransactionData.PrecheckingForTests, TransactionData.FullCheckRefusalForTests, MempoolEvictionUtility.NoteRemovedForTests, TransactionData.FullCheckingForTests);
 
         public ProposalGeneratorTests()
         {
@@ -63,7 +63,7 @@ namespace VerifiedXCore.Tests
             Globals.LastBlock = _priorLastBlock;
             (Globals.ReserveRecoverRulesHeight, Globals.TypeDefinedFieldsHeight) = _priorHeights;
             TransactionData.ProposalMilliseconds = _priorClock;
-            (TransactionData.PrecheckingForTests, TransactionData.FullCheckRefusalForTests, MempoolEvictionUtility.NoteRemovedForTests) = _priorSeams;
+            (TransactionData.PrecheckingForTests, TransactionData.FullCheckRefusalForTests, MempoolEvictionUtility.NoteRemovedForTests, TransactionData.FullCheckingForTests) = _priorSeams;
             Globals.CustomPath = _priorCustomPath;
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
         }
@@ -146,7 +146,12 @@ namespace VerifiedXCore.Tests
             }, r.Vault);
         }
 
-        private static void Pooled(Transaction tx) => Assert.NotNull(TransactionData.GetPool().InsertSafe(tx));
+        /// <summary>Put in the pool and counted as the mempool counts what it takes (its size, so that its removal costs time; its facts).</summary>
+        private static void Pooled(Transaction tx)
+        {
+            Assert.NotNull(TransactionData.GetPool().InsertSafe(tx));
+            MempoolEvictionUtility.NoteInserted(tx);
+        }
 
         private static bool InPool(Transaction tx) => TransactionData.GetPool().Exists(x => x.Hash == tx.Hash);
 
@@ -183,11 +188,8 @@ namespace VerifiedXCore.Tests
             MempoolEvictionUtility.NoteRemovedForTests = () => Interlocked.Add(ref clock, Cost(0.5));
             // Rows the full check refuses for a reason no precheck knows (a rule of the test); they stay in the pool.
             var refused = new HashSet<string>();
-            TransactionData.FullCheckRefusalForTests = tx =>
-            {
-                Interlocked.Add(ref clock, Cost(6));
-                return refused.Contains(tx.Hash) ? "refused by a rule of the test" : null;
-            };
+            TransactionData.FullCheckingForTests = _ => Interlocked.Add(ref clock, Cost(6)); // every full check, whatever it finds
+            TransactionData.FullCheckRefusalForTests = tx => refused.Contains(tx.Hash) ? "refused by a rule of the test" : null;
             var refusedToken = "0123456789abcdef0123456789ab" + pool.ToString("x4") + ":1";
             var waitingCall = "0123456789abcdef0123456789ac" + pool.ToString("x4") + ":1";
             var honestToken = "0123456789abcdef0123456789ad" + pool.ToString("x4") + ":1";

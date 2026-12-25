@@ -1857,8 +1857,9 @@ namespace VerifiedXCore.Tests
             MempoolEvictionUtility.InvalidateAdmissionStats();
             using var slow = SlowRemovalsAndChecks(precheckMs: 5, fullCheckMs: 400, removalMs: 25, factsMs: 50);
             var start = TransactionData.ProposalMilliseconds();
-            await TransactionData.ProcessTxPool();
+            var chosen = await TransactionData.ProcessTxPool();
             var took = TransactionData.ProposalMilliseconds() - start;
+            Assert.NotEmpty(chosen); // within the bound, something is still proposed
             Assert.True(took <= MempoolSizeUtility.MostProposalMs + 400, $"{took} ms");
             Assert.Equal(Globals.BlockTime * 2 / 3, MempoolSizeUtility.MostProposalMs);
         }
@@ -1914,6 +1915,105 @@ namespace VerifiedXCore.Tests
             finally { Transaction.TextReadForTests = null; }
             Assert.All(payments, p => Assert.Contains(chosen, c => c.Hash == p.Hash));
             Assert.Equal(0, outside);
+        }
+
+        /// <summary>
+        /// This node's own Recover() runs past its ten minutes and a proposal finds it dead and removes it: the fee goes back to the
+        /// reserve's wallet balance there too, once, while a newer payment of the same reserve, still waiting, keeps what it took
+        /// and what it locks. Worked out again, the figures stay the same.
+        /// </summary>
+        [Fact]
+        public async Task AProposalRemovingThisNodesExpiredRecover_GivesItsFeeBack_AndANewerWaitingOneKeepsWhatItTook()
+        {
+            await ReserveAccount.SaveReserveAccount(new ReserveAccount { Address = _owner.Address, PublicKey = _owner.Vault.Pub, RecoveryAddress = _owner.RecoveryAddress, AvailableBalance = 1000M });
+            var recover = Recover(_owner, 0, signedAt: TimeUtil.GetTime() - 597);
+            recover.TransactionRating = TransactionRating.A;
+            recover.TransactionStatus = TransactionStatus.Pending;
+            await TransactionData.SubmitOwnRecover(recover);
+            // A newer payment of the reserve's, sent by its wallet (as WalletService.SendReserveTransaction takes it off).
+            var payment = Sign(new Transaction
+            {
+                FromAddress = _owner.Address, ToAddress = AccountData.GetHumanAddress(NewKey().Pub), Amount = (2M).ToNormalizeDecimal(), Nonce = 1,
+                TransactionType = TransactionType.TX, UnlockTime = TimeUtil.GetReserveTime(),
+            }, _owner.Vault);
+            payment.TransactionRating = TransactionRating.A;
+            payment.TransactionStatus = TransactionStatus.Pending;
+            Pooled(payment);
+            await TransactionData.AddTxToWallet(payment, true);
+            ReserveAccount.UpdateLocalBalance(_owner.Address, payment.Fee + payment.Amount, payment.Amount);
+            while (TimeUtil.GetTime() - 600 <= SameBlockDebitGuard.RecoverSignatureTime(recover)) await Task.Delay(200);
+
+            await TransactionData.ProcessTxPool();
+
+            Assert.False(InPool(recover));
+            var state = StateData.GetSpecificAccountStateTrei(_owner.Address)!;
+            var reserve = ReserveAccount.GetReserveAccountSingle(_owner.Address)!;
+            if (InPool(payment))
+            {
+                Assert.Equal(state.Balance - payment.Amount - payment.Fee, reserve.AvailableBalance);
+                Assert.Equal(state.LockedBalance + payment.Amount, reserve.LockedBalance);
+            }
+            else Assert.Equal(state.Balance, reserve.AvailableBalance);
+            var (available, locked) = (reserve.AvailableBalance, reserve.LockedBalance);
+            await TransactionData.ReconcileReserveWallet(_owner.Address);
+            reserve = ReserveAccount.GetReserveAccountSingle(_owner.Address)!;
+            Assert.Equal((available, locked), (reserve.AvailableBalance, reserve.LockedBalance)); // once
+        }
+
+        /// <summary>
+        /// After a restart an earlier registration of a name is not read yet while a later one for the same name is: the later one
+        /// waits (it is not even checked) while the earlier is unread; once the earlier is read, it is the one proposed and the
+        /// later still waits (first come, EarliestRegistrationPerName).
+        /// </summary>
+        [Fact]
+        public async Task AnUnreadEarlierRegistration_HoldsLaterOnesBack_UntilItIsRead()
+        {
+            Transaction Registration(long at)
+            {
+                var from = Funded(100M);
+                var tx = new Transaction { Timestamp = at, FromAddress = from.Address, ToAddress = "Adnr_Base", Amount = Globals.ADNRRequiredRBX, Nonce = 0, TransactionType = TransactionType.ADNR,
+                    Data = JsonConvert.SerializeObject(new { Function = "AdnrCreate()", Name = "firstcome" }) };
+                tx.Fee = FeeCalcService.CalculateTXFee(tx);
+                tx.Build();
+                tx.Signature = SignatureService.CreateSignature(tx.Hash, from.Key, from.Pub);
+                return tx;
+            }
+            var now = TimeUtil.GetTime();
+            var older = Enumerable.Range(0, 3).Select(i => Paying(Funded(), now - 300 + i)).ToList(); // unread too, and older: read first
+            var earlier = Registration(now - 200);
+            var later = Registration(now - 100);
+            foreach (var tx in older.Append(earlier).Append(later)) { Pooled(tx); CandidateFacts.Note(tx); }
+            foreach (var tx in older.Append(earlier)) CandidateFacts.Forget(tx.Hash); // kept over a restart, not read yet
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            using var slow = SlowRemovalsAndChecks(precheckMs: 1, fullCheckMs: 1, removalMs: 1, factsMs: MempoolSizeUtility.FactsReadMsPerProposal); // one read a proposal
+            var checkedRows = new List<string>();
+            var seam = TransactionData.FullCheckingForTests;
+            TransactionData.FullCheckingForTests = t => { seam?.Invoke(t); checkedRows.Add(t.Hash); };
+            try
+            {
+                for (var p = 0; p < older.Count; p++)
+                {
+                    var chosen = await TransactionData.ProcessTxPool();
+                    Assert.DoesNotContain(later.Hash, checkedRows); // the earlier is unread: the later waits
+                    Assert.DoesNotContain(chosen, t => t.Hash == later.Hash);
+                }
+                Assert.False(CandidateFacts.Holds(earlier.Hash));
+                var last = await TransactionData.ProcessTxPool(); // the earlier is read now
+                Assert.True(CandidateFacts.Holds(earlier.Hash));
+                Assert.Contains(last, t => t.Hash == earlier.Hash);
+                Assert.DoesNotContain(last, t => t.Hash == later.Hash);
+            }
+            finally { TransactionData.FullCheckingForTests = seam; }
+        }
+
+        /// <summary>This node's own way into the pool (TransactionData.AddToPool) keeps the row's facts, as the peers' way in does.</summary>
+        [Fact]
+        public async Task ThisNodesOwnWayIntoThePool_KeepsTheRowsFacts()
+        {
+            var tx = Paying(Funded(), TimeUtil.GetTime() - 10);
+            tx.TransactionRating = TransactionRating.A;
+            Assert.True(await TransactionData.AddToPool(tx));
+            Assert.True(CandidateFacts.Holds(tx.Hash));
         }
     }
 }
