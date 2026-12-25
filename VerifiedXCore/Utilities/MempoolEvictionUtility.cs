@@ -320,6 +320,7 @@ namespace VerifiedXCore.Utilities
                     continue;
                 }
                 pool.DeleteManySafe(x => x.Hash == w.Hash);
+                Data.CandidateFacts.Forget(w.Hash);
                 LogUtility.Log($"Evidence {w.Hash} from {w.FromAddress} is stale (nonce {w.Nonce} is below its sender's): dropped from the pool.", "MempoolEvictionUtility.DropStaleEvidence()");
             }
             return live;
@@ -367,6 +368,7 @@ namespace VerifiedXCore.Utilities
                     continue;
                 }
                 pool.DeleteManySafe(x => x.Hash == w.Hash);
+                Data.CandidateFacts.Forget(w.Hash);
                 LogUtility.Log($"Validator exit {w.Hash} from {w.FromAddress} is stale (nonce {w.Nonce} is below its sender's): dropped from the pool.", "MempoolEvictionUtility.ValidatorLifecyclePending()");
             }
             return pending;
@@ -383,6 +385,8 @@ namespace VerifiedXCore.Utilities
         /// <param name="reason">Why the transaction was not admitted; empty when it was.</param>
         public static bool TryAdmitAndInsert(Transaction tx, LiteDB.ILiteCollection<Transaction> mempool, out string reason)
         {
+            // What the producer reads of its text, read before the lock: a dense row holds up no other admission meanwhile.
+            var facts = Data.CandidateFacts.Holds(tx?.Hash) ? null : Data.CandidateFacts.ReadAhead(tx!);
             lock (AdmitLock)
             {
                 // Two deliveries of one transaction can both pass a caller's "not pooled" check before either inserts. The
@@ -434,7 +438,7 @@ namespace VerifiedXCore.Utilities
                     reason = "The mempool insert failed.";
                     return false;
                 }
-                NoteInserted(tx);
+                NoteInserted(tx, facts);
                 VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(tx);
                 VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.DropCopiesReplacedBy(tx);
                 Evict(plan.victims);
@@ -458,6 +462,7 @@ namespace VerifiedXCore.Utilities
                 reason = "Only plain transfers of one sender are admitted together.";
                 return false;
             }
+            var factsOf = transfers.Where(t => !Data.CandidateFacts.Holds(t.Hash)).ToDictionary(t => t, t => Data.CandidateFacts.ReadAhead(t), ReferenceEqualityComparer.Instance);
             lock (AdmitLock)
             {
                 var entering = new List<Transaction>();
@@ -490,7 +495,7 @@ namespace VerifiedXCore.Utilities
                 }
                 foreach (var tx in entering)
                 {
-                    NoteInserted(tx);
+                    NoteInserted(tx, factsOf.GetValueOrDefault(tx));
                     VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(tx);
                 }
                 Evict(plan.victims);
@@ -643,12 +648,15 @@ namespace VerifiedXCore.Utilities
         internal static Action? NoteRemovedForTests;
 
         /// <summary>Counts a transaction just inserted into the mempool toward the byte total and records when it arrived.</summary>
-        public static void NoteInserted(Transaction tx)
+        public static void NoteInserted(Transaction tx) => NoteInserted(tx, null);
+
+        /// <summary>As <see cref="NoteInserted(Transaction)"/>, keeping the facts admission read before it took its lock (null: read them now).</summary>
+        internal static void NoteInserted(Transaction tx, Data.CandidateFacts? readAhead)
         {
             lock (AdmissionStatsLock) _cachedSizeBytes += SizeOf(tx);
             if (!string.IsNullOrEmpty(tx.Hash))
                 ArrivedAtUtc[tx.Hash] = DateTime.UtcNow;
-            Data.CandidateFacts.Note(tx); // what the producer reads of its text, read once
+            Data.CandidateFacts.Keep(tx, readAhead); // what the producer reads of its text, read once
         }
 
         private static readonly object AdmissionStatsLock = new();
@@ -880,6 +888,7 @@ namespace VerifiedXCore.Utilities
                 {
                     if (mempool.DeleteManySafe(x => x.Hash == tx.Hash) == 0)
                         continue; // not removed: neither counted nor reported as evicted
+                    Data.CandidateFacts.Forget(tx.Hash); // its facts and its waiting mark go with it
                     TransactionData.ReleasePrivateMempoolNullifiersForTx(tx.Hash);
                     evictedHashes.Add(tx.Hash);
                     evictedSize += SizeOf(tx);
@@ -947,6 +956,7 @@ namespace VerifiedXCore.Utilities
                         try
                         {
                             mempool.DeleteManySafe(x => x.Hash == tx.Hash);
+                            Data.CandidateFacts.Forget(tx.Hash);
                             TransactionData.ReleasePrivateMempoolNullifiersForTx(tx.Hash);
                             removedCount++;
                         }

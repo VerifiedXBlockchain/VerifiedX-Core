@@ -167,6 +167,12 @@ namespace VerifiedXCore.Utilities
         /// </summary>
         public const long FactsReadMsPerProposal = 500;
 
+        /// <summary>
+        /// The least room the votes, burn attestations and exit controls have ahead of the Recover()s: the largest honest burn
+        /// attestation (512 seats, 131,711 bytes) and the largest finality votes (about 33 KB), with room to spare.
+        /// </summary>
+        public const long AheadOfRecoversLeastBytes = 168 * 1024;
+
         /// <summary>The most characters of Data a payment has to go before those with more in its half of the payments lane.</summary>
         public const int ShortDataChars = 1_000;
 
@@ -351,7 +357,13 @@ namespace VerifiedXCore.Utilities
             /// </summary>
             public bool HasRoom(Lane lane, long size, bool ownPart, bool beforeTheParts = false, bool aheadOfRecovers = false) =>
                 FitsTheCut(_totalBytes, size) && (!ownPart || beforeTheParts || (_bytes[(int)lane] + size <= PartOf(PriorityLaneBytes - _beforeTheParts, lane)
-                    && (!aheadOfRecovers || _aheadOfRecovers + size <= PartOf(PriorityLaneBytes - _beforeTheParts, Lane.Priority) / 2)));
+                    && (!aheadOfRecovers || _aheadOfRecovers + size <= AheadOfRecoversBytes(PartOf(PriorityLaneBytes - _beforeTheParts, Lane.Priority)))));
+
+            /// <summary>
+            /// The room finality votes, burn attestations and exit controls take ahead of the Recover()s in the priority lane's part:
+            /// half of it, and never less than the largest honest burn attestation and the largest votes together (AheadOfRecoversLeastBytes).
+            /// </summary>
+            private static long AheadOfRecoversBytes(long part) => Math.Min(part, Math.Max(part / 2, AheadOfRecoversLeastBytes));
 
             /// <summary>Whether not even the smallest transaction fits (<see cref="HasRoom"/>): the lane need look no further.</summary>
             public bool IsFull(Lane lane, bool ownPart) => !HasRoom(lane, SmallestRowBytes, ownPart);

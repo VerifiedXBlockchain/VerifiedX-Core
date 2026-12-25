@@ -1641,5 +1641,114 @@ namespace VerifiedXCore.Tests
             Assert.All(honest, h => Assert.Contains(chosen, c => c.Hash == h.Hash));
             Assert.Contains(chosen, c => dense.Any(d => d.Hash == c.Hash));
         }
+
+        /// <summary>The mempool reads a row's facts before it takes its admission lock, so a dense row holds up no other admission.</summary>
+        [Fact]
+        public async Task AdmissionReadsARowsFacts_OutsideItsLock()
+        {
+            var underLock = new List<bool>();
+            var prior = CandidateFacts.ReadingForTests;
+            CandidateFacts.ReadingForTests = _ => { lock (underLock) underLock.Add(System.Threading.Monitor.IsEntered(MempoolEvictionUtility.AdmitLock)); };
+            try { Assert.True(await PeerTakes(Paying(Funded(), TimeUtil.GetTime() - 10, 20_000))); }
+            finally { CandidateFacts.ReadingForTests = prior; }
+            Assert.NotEmpty(underLock);
+            Assert.DoesNotContain(true, underLock);
+        }
+
+        /// <summary>A row the upkeep removes from the pool takes its facts, its waiting mark among them, with it.</summary>
+        [Fact]
+        public void ARowTheUpkeepRemoves_TakesItsFactsAndItsMarkWithIt()
+        {
+            var old = Paying(Funded(), TimeUtil.GetTime() - Globals.MaxTxAgeSeconds - 600);
+            Pooled(old);
+            CandidateFacts.Of(old).WaitedAt = CandidateFacts.TipNow();
+            MempoolEvictionUtility.CleanupMempool();
+            Assert.False(InPool(old));
+            Assert.False(CandidateFacts.Holds(old.Hash));
+        }
+
+        /// <summary>
+        /// The largest honest burn attestation (131,711 bytes, 512 seats) has room ahead of the Recover()s, beside 60 Recover()s of
+        /// 4 KB and the other lanes full to the corners (room only).
+        /// </summary>
+        [Fact]
+        public void TheLargestBurnAttestation_HasRoomBesideManyRecovers()
+        {
+            var now = TimeUtil.GetTime();
+            Transaction Raw(TransactionType type, string from, string data)
+            {
+                var t = new Transaction { FromAddress = from, ToAddress = "RTo", Amount = 0M, Fee = 0M, Nonce = 0, Timestamp = now - 20, TransactionType = type, TransactionRating = TransactionRating.A, Signature = new string('s', 200), Data = data, Id = LiteDB.ObjectId.NewObjectId() };
+                t.Build();
+                return t;
+            }
+            var burn = Raw(TransactionType.VBTC_V2_BURN_ATTESTATION, "Attest", "");
+            burn.Data = new string('b', 131_711 - (int)MempoolSizeUtility.CandidateBytes(burn));
+            burn.Build();
+            Assert.InRange(MempoolSizeUtility.CandidateBytes(burn), 131_600, 131_800);
+            var rows = new List<Transaction> { burn };
+            for (var i = 0; i < 60; i++) rows.Add(Raw(TransactionType.RESERVE, "xRBX" + i, JsonConvert.SerializeObject(new { Function = "Recover()", Pad = new string('p', 4000) })));
+            for (var i = 0; i < 60; i++)
+            {
+                rows.Add(Raw(TransactionType.TX, "RP" + i, new string('p', 20000)));
+                rows.Add(Raw(TransactionType.FTKN_TX, "RR" + i, JsonConvert.SerializeObject(new { Function = "TokenTransfer()", ContractUID = "u" + i, Pad = new string('p', 20000) })));
+            }
+            Assert.Contains(new MempoolSizeUtility.BlockCut(rows, "seed").First(), t => t.Hash == burn.Hash);
+        }
+
+        /// <summary>
+        /// Votes, burn attestations and exit controls come ahead of the Recover()s, within their share of the priority lane's part
+        /// (MempoolSizeUtility.AheadOfRecoversLeastBytes or half the part): two burn attestations that together fill the part do not take the room
+        /// of a Recover() waiting behind them, with the other lanes full (room only).
+        /// </summary>
+        [Fact]
+        public void BurnAttestationsAhead_KeepWithinTheirShare_AndLeaveTheRecoversRoom()
+        {
+            var now = TimeUtil.GetTime();
+            Transaction Raw(TransactionType type, string from, string data)
+            {
+                var t = new Transaction { FromAddress = from, ToAddress = "RTo", Amount = 0M, Fee = 0M, Nonce = 0, Timestamp = now - 20, TransactionType = type, TransactionRating = TransactionRating.A, Signature = new string('s', 200), Data = data, Id = LiteDB.ObjectId.NewObjectId() };
+                t.Build();
+                return t;
+            }
+            var rows = Enumerable.Range(0, 2).Select(i => Raw(TransactionType.VBTC_V2_BURN_ATTESTATION, "Attest", new string((char)('a' + i), 130_440))).ToList();
+            Assert.True(rows.Sum(MempoolSizeUtility.CandidateBytes) > MempoolSizeUtility.PartOf(MempoolSizeUtility.PriorityLaneBytes, MempoolSizeUtility.Lane.Priority) - 2_000);
+            var recover = Raw(TransactionType.RESERVE, "xRBXowner", JsonConvert.SerializeObject(new { Function = "Recover()", Pad = new string('p', 8_000) })); // more than the cut's rounding leaves
+            rows.Add(recover);
+            for (var i = 0; i < 700; i++) // the other lanes full to the corners, in small rows: no room left over for the priority lane
+            {
+                rows.Add(Raw(TransactionType.TX, "RP" + i, new string('p', 1_200)));
+                rows.Add(Raw(TransactionType.FTKN_TX, "RR" + i, JsonConvert.SerializeObject(new { Function = "TokenTransfer()", ContractUID = "u" + i, Pad = new string('p', 1_200) })));
+            }
+            var first = new MempoolSizeUtility.BlockCut(rows, "seed").First();
+            Assert.Contains(first, t => t.Hash == recover.Hash);
+        }
+
+        /// <summary>A row its full check refuses leaves the pool, and its facts with it.</summary>
+        [Fact]
+        public async Task ARowThatLeavesThePool_LeavesItsFactsToo()
+        {
+            var sender = Funded(10M);
+            var tx = Paying(sender, TimeUtil.GetTime() - 10);
+            Assert.True(await PeerTakes(tx));
+            Assert.True(CandidateFacts.Holds(tx.Hash));
+            var row = StateData.GetSpecificAccountStateTrei(sender.Address)!;
+            row.Balance = 0M; // it can no longer be paid
+            StateData.GetAccountStateTrei().UpdateSafe(row);
+            await TransactionData.ProcessTxPool();
+            Assert.False(InPool(tx));
+            Assert.False(CandidateFacts.Holds(tx.Hash));
+        }
+
+        /// <summary>The facts of a row gone from the pool by any route are dropped when the next proposal starts.</summary>
+        [Fact]
+        public async Task TheFactsOfARowGoneByAnyRoute_AreDroppedByTheNextProposal()
+        {
+            var tx = Paying(Funded(), TimeUtil.GetTime() - 10);
+            Assert.True(await PeerTakes(tx));
+            TransactionData.GetPool().DeleteManySafe(x => x.Hash == tx.Hash); // not through the mempool's own removal
+            Assert.True(CandidateFacts.Holds(tx.Hash));
+            await TransactionData.ProcessTxPool();
+            Assert.False(CandidateFacts.Holds(tx.Hash));
+        }
     }
 }

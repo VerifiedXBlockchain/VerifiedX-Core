@@ -48,8 +48,8 @@ namespace VerifiedXCore.Data
         public string? StoredBody { get; }
         /// <summary>How many characters its Data has.</summary>
         public int DataChars { get; }
-        /// <summary>The bytes a block counts for it (MempoolSizeUtility.CandidateBytes).</summary>
-        public long Bytes { get; }
+        /// <summary>The bytes a block counts for it (MempoolSizeUtility.CandidateBytes), as the pool holds it (with its row id).</summary>
+        public long Bytes { get; private set; }
         /// <summary>The name or shop address a registration claims (TransactionData.NameClaimOf), null for any other.</summary>
         public string? NameClaim { get; }
         /// <summary>The offence a piece of evidence records (SlashingEvidence.PendingOf), null for any other.</summary>
@@ -204,6 +204,22 @@ namespace VerifiedXCore.Data
                 read++;
             }
             return left;
+        }
+
+        /// <summary>The facts of <paramref name="tx"/> read now, not kept: for admission to read them before it takes its lock (<see cref="Keep"/>).</summary>
+        public static CandidateFacts? ReadAhead(Transaction tx)
+        {
+            if (string.IsNullOrEmpty(tx?.Hash)) return null;
+            try { return new CandidateFacts(tx, (Globals.LastBlock?.Height ?? 0) + 1); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Reading the facts of {tx.Hash} failed: {ex.Message}", "CandidateFacts.ReadAhead()"); return null; }
+        }
+
+        /// <summary>Keeps facts read ahead (<see cref="ReadAhead"/>) for the row just taken; reads them now when there are none.</summary>
+        public static void Keep(Transaction tx, CandidateFacts? read)
+        {
+            if (read == null || string.IsNullOrEmpty(tx?.Hash)) { Note(tx!); return; }
+            read.Bytes = MempoolSizeUtility.CandidateBytes(tx); // with the id the insert gave it
+            ByHash.TryAdd(tx.Hash, read);
         }
 
         /// <summary>Reads the facts of a transaction the mempool has just taken.</summary>
