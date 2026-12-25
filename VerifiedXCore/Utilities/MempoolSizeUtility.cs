@@ -14,7 +14,7 @@ namespace VerifiedXCore.Utilities
         /// <summary>
         /// The transactions whose timing matters to the chain and its funds, in the order the lane takes them: the Bitcoin
         /// report or rewind (the chain's view of Bitcoin waits for it), vault re-keys (a vault whose holders fall below its
-        /// threshold first is lost), validator heartbeats and registrations (a validator leaves the active set without
+        /// threshold first is lost), finality votes, validator heartbeats and registrations (a validator leaves the active set without
         /// one), reserve Recover() (refused ten minutes after it is signed) and the casters' bridge transactions (an exit
         /// waits on them, and the votes most carry age out within the hour); last a stalled Bitcoin report, which a block
         /// takes only when no report or rewind waits (one report a block: a stalled one taken first, backdated by its sender,
@@ -24,7 +24,9 @@ namespace VerifiedXCore.Utilities
         {
             TransactionType.VBTC_V2_BTC_REPORT or TransactionType.VBTC_V2_BTC_REORG => 0,
             TransactionType.VBTC_V2_BTC_STALLED_REPORT => 5,
-            TransactionType.VBTC_V2_VAULT_REKEY or TransactionType.VBTC_V2_PAYMENT_BOOKED => 1,
+            // Votes carried too late make no checkpoint final, and a committee is replaced for them. A voter's vote for a checkpoint
+            // waits once and is carried once, so they are a third of a block at most every checkpoint.
+            TransactionType.VBTC_V2_VAULT_REKEY or TransactionType.VBTC_V2_PAYMENT_BOOKED or TransactionType.FINALITY_VOTES => 1,
             TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT or TransactionType.VBTC_V2_VALIDATOR_REGISTER => 2,
             TransactionType.RESERVE when IsRecover(tx) => 3,
             // The casters' bridge transactions: fee-free, sent only by the committee's submitter and bounded by the burns on
