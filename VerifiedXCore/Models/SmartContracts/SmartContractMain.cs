@@ -663,6 +663,7 @@ namespace VerifiedXCore.Models.SmartContracts
             {
                 try
                 {
+                    using var place = VerifiedXCore.Trillium.ContractRequestReads.Place(); // for a request: a few are read at a time
                     // The body may come from a block's transaction this node was sent: it is unpacked and read within the
                     // size and nesting limits of a new body before anything runs it.
                     if (VerifiedXCore.Services.LedgerIntegrityRules.ContractBodyReadRefusal(scText, alreadyDecoded, out var textFromByte) is { } refusal)
@@ -1132,7 +1133,7 @@ namespace VerifiedXCore.Models.SmartContracts
         internal static SmartContractMain ReadStored(string? scUID, string contractData)
         {
             using var asApplied = VerifiedXCore.Bitcoin.Services.VBTCService.IsKnownVault(scUID, VerifiedXCore.Bitcoin.Services.VBTCService.RuleHeight)
-                ? VerifiedXCore.Trillium.ContractReadScope.Suspend() : null;
+                ? VerifiedXCore.Trillium.ContractReadScope.Suspend(VerifiedXCore.Trillium.ContractReadScope.ForItself) : null;
             return GenerateSmartContractInMemory(contractData);
         }
 
@@ -1186,6 +1187,7 @@ namespace VerifiedXCore.Models.SmartContracts
 
         private static SmartContractMain ReadInMemory(string scText, VerifiedXCore.Trillium.ContractReadBudget? budget)
         {
+            using var place = VerifiedXCore.Trillium.ContractRequestReads.Place(); // for a request: a few are read at a time
             DecompileForTests?.Invoke(scText);
             // (A fault of this node while it unpacks or parses the code is no answer about it: LedgerIntegrityRules.ReadText.)
             var textFromByte = VerifiedXCore.Services.LedgerIntegrityRules.ReadText(scText, packed: true, () => Encoding.Unicode.GetString(SmartContractUtility.Decompress(scText.FromBase64ToByteArray())));

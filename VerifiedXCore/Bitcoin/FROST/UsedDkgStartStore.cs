@@ -23,10 +23,14 @@ namespace VerifiedXCore.Bitcoin.FROST
             /// <summary>Its leader, null where the start named none.</summary>
             public string? Leader { get; set; }
             public long At { get; set; }
+            /// <summary>The time that one taken names.</summary>
+            public long NamesTime { get; set; }
             /// <summary>The key that signed it in full, of one refused for want of the fee or of a place. Null for one taken.</summary>
             public string? RefusedSigner { get; set; }
             /// <summary>What the leader of a refused one held on chain then.</summary>
             public decimal Holds { get; set; }
+            /// <summary>Nothing was known here of a refused one when it was given up.</summary>
+            public bool Unknown { get; set; }
         }
 
         private static ILiteCollection<Start>? Rows() => DbContext.DB_vBTC?.GetCollection<Start>(Collection);
@@ -40,6 +44,19 @@ namespace VerifiedXCore.Bitcoin.FROST
                 ErrorLogUtility.LogError($"A key ceremony start could not be saved: {ex.Message}", "UsedDkgStartStore.Add");
                 return 0;
             }
+        }
+
+        /// <summary>Writes a start down in place of what its row holds, and gives the row it is in.</summary>
+        internal static int Replace(int row, Start start)
+        {
+            try
+            {
+                start.Id = row;
+                if (row != 0 && Rows()?.UpdateSafe(start) == true) return row;
+            }
+            catch (Exception ex) { ErrorLogUtility.LogError($"A key ceremony start could not be changed: {ex.Message}", "UsedDkgStartStore.Replace"); return row; }
+            start.Id = 0;
+            return Add(start);
         }
 
         internal static void Delete(int row)

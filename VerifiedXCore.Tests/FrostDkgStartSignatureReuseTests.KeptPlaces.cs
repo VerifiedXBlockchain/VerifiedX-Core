@@ -433,12 +433,105 @@ namespace VerifiedXCore.Tests
             Assert.Empty(UsedDkgStartStore.Load());
             Assert.False(FrostSessionStorage.DkgStartWasSeen("third", "xLeader", now));
 
-            // Noted by a clock that was a thousand seconds ahead: known for as long as one noted at the restart, not for that much longer.
+            // Noted by a clock that was five thousand seconds ahead: known for as long as one that names the latest time a start may at the restart, not for that much longer.
             Assert.True(FrostSessionStorage.NoteDkgStart("ahead", now, "xLeader"));
-            Restart(-1000);
+            Restart(-5000);
             Assert.True(FrostSessionStorage.DkgStartWasSeen("ahead", "xLeader", now));
-            Assert.True(FrostSessionStorage.NoteDkgStart("fourth", now - 1000 + kept + 10, "xLeader"));
+            Assert.True(FrostSessionStorage.NoteDkgStart("fourth", now - 5000 + StartMaxAge + kept + 10, "xLeader"));
             Assert.False(FrostSessionStorage.DkgStartWasSeen("ahead", "xLeader", now));
+        }
+
+        /// <summary>
+        /// What is forgotten at the limit of all leaders' starts is written down no more either: no more rows than starts that are known. The
+        /// others are known after a restart as before it, with the times they name.
+        /// </summary>
+        [Fact]
+        public void StartsForgottenAtTheLimitOfAll_AreWrittenDownNoMore()
+        {
+            var (now, prior) = (TimeUtil.GetTime(), FrostSessionStorage.MaxSeenDkgStarts);
+            FrostSessionStorage.MaxSeenDkgStarts = 9;
+            try
+            {
+                for (var i = 0; i < 8; i++) Assert.True(FrostSessionStorage.NoteDkgStart($"often-{i}", now, "xOften", out _, now - 60 + i));
+                for (var i = 0; i < 2; i++) Assert.True(FrostSessionStorage.NoteDkgStart($"other-{i}", now, $"xOther{i}", out _, now - 30));
+                var known = new[] { "often-4", "often-5", "often-6", "often-7", "other-0", "other-1" };                  // the older half of the one with the most is not
+                for (var again = 0; again < 2; again++)
+                {
+                    Assert.Equal(known, UsedDkgStartStore.Load().Select(s => s.SessionId).OrderBy(id => id));
+                    Assert.All(known, id => Assert.True(FrostSessionStorage.DkgStartWasSeen(id)));
+                    Assert.Equal((6, now - 53), (FrostSessionStorage.SeenDkgStartCount, UsedDkgStartStore.Load().Single(s => s.SessionId == "often-7").NamesTime));
+                    Restart(0);
+                }
+                // At the limit after the restart too: what goes by then goes by the times that were written down.
+                for (var i = 2; i < 6; i++) Assert.True(FrostSessionStorage.NoteDkgStart($"other-{i}", now, $"xOther{i}", out _, now));
+                Assert.False(FrostSessionStorage.DkgStartWasSeen("often-5"));
+                Assert.Equal(FrostSessionStorage.DkgStartsOfLeaderFullReason, FrostSessionStorage.DkgStartRecordRefusal("xOften", now, now - 55));
+                Assert.Null(FrostSessionStorage.DkgStartRecordRefusal("xOften", now, now - 54));
+                Assert.Equal(FrostSessionStorage.SeenDkgStartCount, UsedDkgStartStore.Load().Count);
+            }
+            finally { FrostSessionStorage.MaxSeenDkgStarts = prior; }
+        }
+
+        /// <summary>
+        /// A start that names a time ahead of this validator's clock is in date for longer, and is known for as long: also after a restart, and
+        /// where a copy of it that named an earlier time was taken first. It is in one row all along.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AStartThatNamesALaterTime_IsUsedForAsLong_AfterARestart(bool aCopyCameFirst)
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: false);
+            using var checks = new CountedChecks();
+            var owner = Signers[3];
+            using var room = new FewPlaces(owner.Address);
+            var (start, coordinator) = PlainIdStart(owner);
+            var (now, signedAt) = (TimeUtil.GetTime(), start.Timestamp - 40);
+            (start.Timestamp, start.OwnerTimestamp, start.LeaderSignature) = (now + 200, signedAt, SignedBy(owner, $"{start.SessionId}.{owner.Address}.{signedAt}"));
+            start.BodySignature = coordinator.Sign(FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(start)));
+            if (aCopyCameFirst) await Taken(server, UnsignedStart(start.SessionId, FrostDkgAttestation.NewContractUid(owner.Address), owner, start.LeaderSignature, signedAt));
+            await Taken(server, start);
+            Assert.Equal((start.SessionId, now + 200, now + 200), UsedDkgStartStore.Load().Select(s => (s.SessionId, s.At, s.NamesTime)).Single());
+            Restart(0);
+            Assert.False(FrostSessionStorage.NoteDkgStart(start.SessionId, now + 200 + 2 * StartMaxAge, owner.Address));
+            Assert.True(FrostSessionStorage.NoteDkgStart(start.SessionId, now + 201 + 2 * StartMaxAge, owner.Address));
+        }
+
+        /// <summary>
+        /// The starts of two coordinators refused under one id, and one that was ended before it was known here: all are used after a restart, for
+        /// their leader alone, and what makes room first is still the one that was not known here. No start is ended under an id the database does not keep.
+        /// </summary>
+        [Fact]
+        public async Task RefusedAndEndedStarts_AreKnownAsBefore_AfterARestart()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var owner = Signers[3];
+            using var room = new FewPlaces(owner.Address);
+            var now = TimeUtil.GetTime();
+            FrostSessionStorage.NoteDkgStartAskedForFee("refused", now - 1, owner.Address, "xFormer", 1M);
+            FrostSessionStorage.NoteDkgStartAskedForFee("refused", now - 1, owner.Address, "xCoordinator", 1M);
+            var (ended, sign) = NextStart(false, owner);
+            Assert.Equal(HttpStatusCode.OK, (await Abort(server, EndOf(ended, sign, 0))).Status);
+            var spaced = NextStart(false, owner).Start;
+            spaced.SessionId = "abc ";
+            checks.Now += 60_000;
+            Assert.Equal(HttpStatusCode.NotFound, (await Abort(server, EndOf(spaced, sign, 0))).Status);
+            Assert.Equal(3, UsedDkgStartStore.Load().Count);
+
+            Restart(0);
+            Assert.Equal(new[] { "xCoordinator", "xFormer" }, FrostSessionStorage.SignersOfDkgStartAskedForFee("refused", owner.Address).OrderBy(s => s));
+            Assert.All(new[] { "refused", ended.SessionId }, id => Assert.True(FrostSessionStorage.DkgStartWasSeen(id, owner.Address)));
+            Assert.False(FrostSessionStorage.DkgStartWasSeen("refused", "xOther"));
+            checks.Now += 60_000;
+            Assert.Contains(FrostSessionStorage.DkgStartUsedReason, (await TryStart(server, ForwardedFrom, ended)).Body);
+            for (var i = 3; i < FrostSessionStorage.MaxDkgStartsAskedForFeePerLeader + 1; i++)
+                FrostSessionStorage.NoteDkgStartAskedForFee($"later-{i}", TimeUtil.GetTime(), owner.Address, "xCoordinator", 1M);
+            Assert.False(FrostSessionStorage.DkgStartWasSeen(ended.SessionId, owner.Address));
+            Assert.Equal(2, FrostSessionStorage.SignersOfDkgStartAskedForFee("refused", owner.Address).Count);
+            Assert.Equal(FrostSessionStorage.MaxDkgStartsAskedForFeePerLeader, UsedDkgStartStore.Load().Count);
         }
 
         /// <summary>

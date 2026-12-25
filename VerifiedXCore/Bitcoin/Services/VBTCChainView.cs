@@ -104,20 +104,23 @@ namespace VerifiedXCore.Bitcoin.Services
             var forABlock = VerifiedXCore.Services.ContractClock.BlockHeight != null; // (ContractReadScope.InBlock is so at admission too, below Globals.StoredReadBudgetHeight)
             // By who asks: a block takes no failure of this node's own reads, nor of those for a transaction offered to it.
             var failureKey = VBTCService.FailureKey(forABlock || VerifiedXCore.Trillium.ContractReadScope.ReadsForItself ? "view" : "view offered", state.SmartContractUID, digest);
+            var forItself = VerifiedXCore.Trillium.ContractReadScope.ForItself;
             using var asMade = AsMade(made);
             var key = (state.SmartContractUID, VBTCService.ReadIsRunLimited);
             if (!_cache.TryGetValue(key, out var entry) || entry.Digest != digest)
             {
+                // For a request: a few are read at a time. Waited for before the contract's lock, which a block can wait for.
+                using var place = VerifiedXCore.Trillium.ContractRequestReads.Place(forItself);
                 if (key.ReadIsRunLimited)
                 {
-                    if (!ReadCode(state, key, digest, failureKey, out entry, out failed)) return null;
+                    if ((!_cache.TryGetValue(key, out entry) || entry.Digest != digest) && !ReadCode(state, key, digest, failureKey, forItself, out entry, out failed)) return null;
                 }
                 else
                 {
                     var reading = _readingWithoutLimits.GetOrAdd(state.SmartContractUID, _ => new object());
                     lock (forABlock ? reading : _ownReadWithoutLimits)
                     lock (reading)
-                        if ((!_cache.TryGetValue(key, out entry) || entry.Digest != digest) && !ReadCode(state, key, digest, failureKey, out entry, out failed)) return null;
+                        if ((!_cache.TryGetValue(key, out entry) || entry.Digest != digest) && !ReadCode(state, key, digest, failureKey, forItself, out entry, out failed)) return null;
                 }
             }
 
@@ -137,7 +140,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// is never taken for the code's failure, nor remembered; a fault of the disk that lasts is passed on. <paramref name="failed"/>: the
         /// answer is a failure, which a later read may not have.
         /// </summary>
-        private static bool ReadCode(SmartContractStateTrei state, (string Uid, bool RunLimited) key, string digest, string failureKey, out (string Digest, TokenizationV2Feature? Feature, string Name, string Description) entry, out bool failed)
+        private static bool ReadCode(SmartContractStateTrei state, (string Uid, bool RunLimited) key, string digest, string failureKey, bool forItself, out (string Digest, TokenizationV2Feature? Feature, string Name, string Description) entry, out bool failed)
         {
             entry = (digest, null, "", "");
             failed = true;
@@ -155,7 +158,7 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 try
                 {
-                    using var asApplied = VerifiedXCore.Trillium.ContractReadScope.InBlock ? VerifiedXCore.Trillium.ContractReadScope.Suspend() : null;
+                    using var asApplied = VerifiedXCore.Trillium.ContractReadScope.InBlock ? VerifiedXCore.Trillium.ContractReadScope.Suspend(forItself) : null;
                     var sc = SmartContractMain.GenerateSmartContractInMemory(state.ContractData);
                     var raw = plain && !VerifiedXCore.Services.LedgerIntegrityRules.VaultCodeIsPlain(sc) ? null
                         : sc?.Features?.FirstOrDefault(f => f != null && f.FeatureName == FeatureName.TokenizationV2)?.FeatureFeatures;
@@ -195,8 +198,11 @@ namespace VerifiedXCore.Bitcoin.Services
             /// <summary>This process's clock for it. It decides only how far an answer gets. (Tests move it.)</summary>
             internal static Func<long> ClockMs = () => Environment.TickCount64;
 
+            /// <summary><see cref="ClockMs"/>, but it stands still while a read of the request waits for its turn (ContractRequestReads).</summary>
+            private static long NowMs() => ClockMs() - VerifiedXCore.Trillium.ContractRequestReads.WaitedMs;
+
             private readonly int _mostMs;
-            private long _from = ClockMs();
+            private long _from = NowMs();
             private long _chars;
             private bool _begun;
 
@@ -209,9 +215,9 @@ namespace VerifiedXCore.Bitcoin.Services
             /// <summary>Waits for a Bitcoin server's answer, which costs this node nothing and does not count: an owner of many vaults waits for many.</summary>
             public async Task<T> NotCounting<T>(Task<T> answer)
             {
-                var from = ClockMs();
+                var from = NowMs();
                 try { return await answer; }
-                finally { _from += ClockMs() - from; }
+                finally { _from += NowMs() - from; }
             }
 
             /// <summary>Counts the text of a vault the answer gives.</summary>
@@ -221,7 +227,7 @@ namespace VerifiedXCore.Bitcoin.Services
             /// <summary>Whether the answer goes on to another contract. The first always is: an answer that found nothing used up would never get further.</summary>
             public bool Another()
             {
-                var more = !_begun || (ClockMs() - _from < _mostMs && _chars < MostChars);
+                var more = !_begun || (NowMs() - _from < _mostMs && _chars < MostChars);
                 _begun = true;
                 return more;
             }

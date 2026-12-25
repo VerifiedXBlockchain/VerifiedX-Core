@@ -1415,8 +1415,11 @@ namespace VerifiedXCore.Bitcoin.Services
                     attempt.Error = $"{attempt.Failed.Count} of {validators.Count} validators did not join the key ceremony.";
                     // Those that asked for the priority fee or had no room too: they may be asked again under a new start, and by
                     // then no copy of this one is taken there.
-                    await AbortDkgAttempt(sessionId, leaderAddress, validators.Where(v => !attempt.Failed.TryGetValue(v.ValidatorAddress, out var why) || why == PriorityFeeNeededFailure
-                        || attempt.Busy.Contains(v.ValidatorAddress)), preSignedAuth);
+                    bool MayBeAskedAgain(VBTCValidator v) => !attempt.Failed.TryGetValue(v.ValidatorAddress, out var why) || why == PriorityFeeNeededFailure || attempt.Busy.Contains(v.ValidatorAddress);
+                    // The others too, though no attempt waits for them: one whose answer was lost may have taken the start, and holds a place for it;
+                    // one that refused it, or never had it, takes no copy of it later.
+                    _ = AbortDkgAttempt(sessionId, leaderAddress, validators.Where(v => !MayBeAskedAgain(v)).ToList(), preSignedAuth);
+                    await AbortDkgAttempt(sessionId, leaderAddress, validators.Where(MayBeAskedAgain), preSignedAuth);
                     return attempt;
                 }
                 attempt.Began = true;
@@ -1492,6 +1495,7 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 ErrorLogUtility.LogError($"DKG attempt error: {ex.Message}", "FrostMPCService.RunDkgAttempt");
                 attempt.Error = "The key ceremony failed unexpectedly.";
+                if (attempt.Result == null) await AbortDkgAttempt(sessionId, leaderAddress, validators, preSignedAuth); // as any attempt that fails
                 return attempt;
             }
             finally
@@ -1523,7 +1527,11 @@ namespace VerifiedXCore.Bitcoin.Services
                     var signature = preSignedAuth?.Coordinator != null ? preSignedAuth.Coordinator.Sign(message)
                         : VerifiedXCore.Services.SignatureService.AddressSignature(leaderAddress, message);
                     return string.IsNullOrEmpty(signature) || signature == "F" ? null
-                        : new FrostDKGAbortRequest { SessionId = sessionId, LeaderAddress = leaderAddress, Timestamp = timestamp, LeaderSignature = signature, Finished = finishedAt != null };
+                        : new FrostDKGAbortRequest
+                        {
+                            SessionId = sessionId, LeaderAddress = leaderAddress, Timestamp = timestamp, LeaderSignature = signature, Finished = finishedAt != null,
+                            OwnerSignature = preSignedAuth?.StartSignature, OwnerTimestamp = preSignedAuth?.StartTimestamp,
+                        };
                 }
                 var givesUp = finished ? null : Signed(null);
                 if (!finished && givesUp == null) return;
