@@ -15,8 +15,9 @@ using VfxTx = VerifiedXCore.Models.Transaction;
 namespace VerifiedXCore.Tests
 {
     /// <summary>
-    /// A block that refunds the unpaid parts of a paying exit on many vaults (BtcWithdrawals.RefundUnpaidExitParts) reads the exit
-    /// once, not again for each part, and leaves the chain exactly as it did when it read it for each. Driven through UpdateTreis.
+    /// A block that refunds the unpaid parts of a paying exit on many vaults (BtcWithdrawals.RefundUnpaidExitParts), tries a waiting
+    /// one again or pays the shares of a paid one back reads the exit once, not again for each part, and leaves the chain exactly
+    /// as it did when it read it for each. Driven through UpdateTreis.
     /// </summary>
     public partial class BtcAttest12_BridgeExitTests
     {
@@ -69,6 +70,45 @@ namespace VerifiedXCore.Tests
             return burn;
         }
 
+        /// <summary>The heights of the block's budget: none; as counted in coins read; as counted in all the work of a try.</summary>
+        private static Heights BudgetOf(Heights heights, string budget) => budget switch
+        {
+            "none" => heights.At(long.MaxValue, nameof(Globals.VaultPinBudgetHeight), nameof(Globals.CoinsInValueOrderHeight), nameof(Globals.DepthAtCreditHeight)),
+            "coins" => heights.At(1, nameof(Globals.VaultPinBudgetHeight), nameof(Globals.DepthAtCreditHeight)).At(long.MaxValue, nameof(Globals.CoinsInValueOrderHeight)),
+            _ => heights.At(1, nameof(Globals.VaultPinBudgetHeight), nameof(Globals.DepthAtCreditHeight), nameof(Globals.CoinsInValueOrderHeight)),
+        };
+
+        /// <summary>The validators' report of a Bitcoin block, for the next block.</summary>
+        private VfxTx ReportOf(long bitcoinHeight)
+        {
+            _btc.MineEmpty(BtcAttestRules.Depth);
+            var headers = _btc.HeaderHexes(BtcAttestStore.GetMeta()!.TipHeight + 1, bitcoinHeight + BtcAttestRules.Depth);
+            return Signed(Assert.Single(BtcBlockScanner.BuildForward(_btc.Block(bitcoinHeight), bitcoinHeight, headers, BtcAttestRules.EpochOf(Tip + 1))));
+        }
+
+        /// <summary>
+        /// The reads of an exit on 40 vaults next to those of one on 10: about four times as many (39 parts with something to do
+        /// instead of 9), not sixteen, of every collection.
+        /// </summary>
+        private static void AssertFourTimesNotSixteen(List<BridgeStoreReads.Read> few, List<BridgeStoreReads.Read> many)
+        {
+            var told = string.Join(Environment.NewLine, new[] { few, many }.Select(reads => string.Join(", ",
+                reads.GroupBy(r => r.Collection).OrderByDescending(g => g.Sum(r => r.Records)).Select(g => $"{g.Key} {g.Sum(r => r.Records)} in {g.Count()}"))));
+            Assert.True(few.Count >= 20, told); // they are counted
+            foreach (var of in many.GroupBy(r => r.Collection))
+            {
+                var before = few.Where(r => r.Collection == of.Key).ToList();
+                Assert.True(of.Count() <= 5 * before.Count + 8 && of.Sum(r => r.Records) <= 5 * before.Sum(r => r.Records) + 8, $"{of.Key}:{Environment.NewLine}{told}");
+            }
+        }
+
+        private static async Task<List<BridgeStoreReads.Read>> ReadsOf(BridgeStoreReads bridge, BridgeStoreReads attested, Func<Task> block)
+        {
+            List<BridgeStoreReads.Read> ofBridge = new(), ofAttested = new();
+            ofBridge = await bridge.DuringAsync(async () => ofAttested = await attested.DuringAsync(block));
+            return ofBridge.Concat(ofAttested).ToList();
+        }
+
         private static void Paid(VaultWithdrawalRow part)
         {
             (part.State, part.SettledTxid) = (VaultWithdrawalState.Settled, Hash64());
@@ -76,17 +116,17 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// One part of an exit is paid and its other vaults hold nothing: all their parts are refunded in one block. An exit on
-        /// four times the vaults takes about four times the reads (39 parts refunded instead of 9), not sixteen: its parts, its
-        /// locks and its vaults' scripts, and what trying it once more reads. Under the rules with no budget for exits, and with one.
+        /// One part of an exit is paid and its other vaults hold nothing: all their parts are refunded in one block, which also
+        /// tried them again before it. Its parts, its locks and its vaults' scripts, and what trying it reads, are read once for
+        /// the exit, under each kind of budget.
         /// </summary>
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task ABlockThatRefundsManyPartsOfAnExit_ReadsTheExitOnce_NotAgainForEachPart(bool budgeted)
+        [InlineData("none")]
+        [InlineData("coins")]
+        [InlineData("work")]
+        public async Task ABlockThatRefundsManyPartsOfAnExit_ReadsTheExitOnce_NotAgainForEachPart(string budget)
         {
-            using var heights = new Heights().At(1, RefundRules);
-            if (budgeted) heights.At(1, nameof(Globals.CoinsInValueOrderHeight), nameof(Globals.VaultPinBudgetHeight), nameof(Globals.DepthAtCreditHeight));
+            using var heights = BudgetOf(new Heights().At(1, RefundRules), budget);
             await Start();
             GiveBackLocksOracle.Stop(); // it reads the stores itself
             var bridge = BridgeStoreReads.Open();
@@ -100,8 +140,7 @@ namespace VerifiedXCore.Tests
                 await AdvanceTo(Tip + VBTCWithdrawalRequest.EXPIRY_BLOCKS);
                 await AdvanceTo(Looks(Tip + 1) - 1);
                 Assert.Equal(0, vaults.Count(v => Part(burn, v.Vault).ExitRefundedAtVfxHeight > 0));
-                List<BridgeStoreReads.Read> ofBridge = new(), ofAttested = new();
-                ofBridge = await bridge.DuringAsync(async () => ofAttested = await attested.DuringAsync(() => Apply(Tip + 1)));
+                var reads = await ReadsOf(bridge, attested, () => Apply(Tip + 1));
                 Assert.All(vaults.Skip(1), v =>
                 {
                     Assert.Equal((VaultWithdrawalState.Void, Tip), (Part(burn, v.Vault).State, Part(burn, v.Vault).ExitRefundedAtVfxHeight));
@@ -109,19 +148,151 @@ namespace VerifiedXCore.Tests
                     Assert.Equal(30_000, VBTCBridgeRefundState.Get(VBTCBridgeRefundState.PartRefundId(burn, v.Vault))!.AmountSats);
                 });
                 Assert.Equal((true, Part(burn, vaults[0].Vault).SettledTxid), (Record(burn).IsComplete, Record(burn).BtcTxHash));
-                return ofBridge.Concat(ofAttested).ToList();
+                return reads;
             }
 
             await Refunding(10); // what a chain does once
-            var (few, many) = (await Refunding(10), await Refunding(40));
-            var told = string.Join(Environment.NewLine, new[] { few, many }.Select(reads => string.Join(", ",
-                reads.GroupBy(r => r.Collection).OrderByDescending(g => g.Sum(r => r.Records)).Select(g => $"{g.Key} {g.Sum(r => r.Records)} in {g.Count()}"))));
-            Assert.True(few.Count >= 20, told); // they are counted
-            foreach (var of in many.GroupBy(r => r.Collection))
+            AssertFourTimesNotSixteen(await Refunding(10), await Refunding(40));
+        }
+
+        /// <summary>
+        /// A Bitcoin transaction sends every vault of a waiting exit a coin that cannot pay its part: each of them is tried again,
+        /// and so the exit, once for all of them. The exit then waits as it did, with nothing fixed.
+        /// </summary>
+        [Theory]
+        [InlineData("none")]
+        [InlineData("coins")]
+        [InlineData("work")]
+        public async Task CoinsForEveryVaultOfAWaitingExit_HaveItTriedOnce_NotAgainForEachVault(string budget)
+        {
+            using var heights = BudgetOf(new Heights().At(1, RefundRules), budget);
+            await Start();
+            GiveBackLocksOracle.Stop(); // it reads the stores itself
+            var bridge = BridgeStoreReads.Open();
+            var attested = BridgeStoreReads.OpenAttestation();
+
+            async Task<List<BridgeStoreReads.Read>> Trying(int count)
             {
-                var before = few.Where(r => r.Collection == of.Key).ToList();
-                Assert.True(of.Count() <= 5 * before.Count + 8 && of.Sum(r => r.Records) <= 5 * before.Sum(r => r.Records) + 8, $"{of.Key}:{Environment.NewLine}{told}");
+                var vaults = Enumerable.Range(0, count).Select(_ => WatchedVaultWithALock()).ToList();
+                var burn = await AnExitOn(vaults);
+                var report = ReportOf(_btc.Mine(Pay(null, vaults.Select(v => (NBitcoin.Script.FromHex(BtcAttestStore.ScriptRowForVault(v.Vault)!.ScriptHex), 1_000L)).ToArray())));
+                if ((Tip + 1) % BtcAttestRules.TakeRetryBlocks == 0) await Apply(Tip + 1); // not in a block that tries every exit
+                var reads = await ReadsOf(bridge, attested, () => Apply(Tip + 1, report));
+                Assert.All(vaults, v =>
+                {
+                    Assert.Equal((VaultWithdrawalState.Waiting, 0), (Part(burn, v.Vault).State, Part(burn, v.Vault).Pins.Count));
+                    Assert.Equal(1_000, Assert.Single(BtcAttestStore.CoinsOf(v.Vault)).ValueSats);
+                });
+                return reads;
             }
+
+            await Trying(10); // what a chain does once
+            AssertFourTimesNotSixteen(await Trying(10), await Trying(40));
+        }
+
+        /// <summary>
+        /// An exit waits on two vaults, and only the first has a coin that can pay its part. Between the exit's turn at the first
+        /// vault and its turn at the second, a withdrawal behind it takes that coin: the exit is tried again at the second, so its
+        /// first part waits for a coin of its own vault now, not for the other vault, and the block counts the coins it then read.
+        /// </summary>
+        [Theory]
+        [InlineData("none")]
+        [InlineData("coins")]
+        public async Task AnExitTriedInVain_IsTriedAgain_OnceAWithdrawalHasTakenACoinItCountedOn(string budget)
+        {
+            using var heights = BudgetOf(new Heights().At(1, RefundRules), budget);
+            await Start();
+            var vaults = new[] { WatchedVaultWithALock(), WatchedVaultWithALock() }.OrderBy(v => v.Vault, StringComparer.Ordinal).ToList(); // the order a report has them in
+            var burn = await AnExitOn(vaults);
+            NBitcoin.Script Of(int i) => NBitcoin.Script.FromHex(BtcAttestStore.ScriptRowForVault(vaults[i].Vault)!.ScriptHex);
+            BtcAttestStore.SaveCoin(new VaultCoinRow { Outpoint = Hash64() + ":0", SmartContractUID = vaults[0].Vault, FreeOf = vaults[0].Vault, ValueSats = 60_000, Status = VaultCoinStatus.Unspent, ScriptHex = Of(0).ToHex(), CreatedInHeight = 1, CreditedAtVfxHeight = 1 }, null);
+            var behind = new VaultWithdrawalRow
+            {
+                Ref = BtcWithdrawals.RefOf(Hash64(), vaults[0].Vault), SmartContractUID = vaults[0].Vault, RequestHash = Hash64(), Requester = _holder.Address, AmountSats = 40_000, FeeRate = 5,
+                RequestVfxHeight = Tip, State = VaultWithdrawalState.Waiting, DestinationScriptHex = Elsewhere().ToHex(),
+            };
+            BtcAttestStore.SaveWithdrawal(behind);
+            var report = ReportOf(_btc.Mine(Pay(null, (Of(0), 1_000), (Of(1), 1_000))));
+            Assert.NotEqual(0, (Tip + 1) % BtcAttestRules.TakeRetryBlocks);
+
+            async Task<List<string>> TheBlock(bool forEachPart)
+            {
+                BtcWithdrawals.ReadExitForEachPartForTests = forEachPart;
+                try { await ApplyUnrecorded(Tip + 1, report); }
+                finally { BtcWithdrawals.ReadExitForEachPartForTests = false; }
+                Assert.Equal(VaultWithdrawalState.Pinned, BtcAttestStore.Withdrawal(behind.Ref)!.State);
+                Assert.All(vaults, v => Assert.Equal(VaultWithdrawalState.Waiting, Part(burn, v.Vault).State));
+                Assert.DoesNotContain("other vaults", Part(burn, vaults[0].Vault).WaitingReason);
+                return AllRowsOfState().Prepend($"counted {BtcWithdrawals.PinBudgetUsedForTests}").ToList();
+            }
+            Assert.Equal(await OnACopy(() => TheBlock(true)), await OnACopy(() => TheBlock(false)));
+        }
+
+        /// <summary>
+        /// Every vault of a paid exit holds more than it owes and pays the exit's share back in the same block: each lock the exit
+        /// drew is looked up a fixed number of times, not again for each part, and what is paid back is the same as when it was.
+        /// </summary>
+        [Fact]
+        public async Task SharesOfAnExitPaidBackOnManyVaults_LookEachOfItsLocksUp_NotAgainForEachPart()
+        {
+            using var heights = BudgetOf(new Heights().At(1, RefundRules).At(1, nameof(Globals.VaultShortfallSharedFromStartHeight), nameof(Globals.ExitShareGivenBackHeight)), "coins");
+            await Start();
+            GiveBackLocksOracle.Stop(); // it reads the stores itself
+
+            async Task<(string Burn, List<(string Vault, string LockId)> Vaults)> ShareOwedOn(int count)
+            {
+                var contracts = new List<(string Uid, string Address, NBitcoin.Script Script)>();
+                for (var i = 0; i < count; i++) contracts.Add(await CreateVault(Tip + 1));
+                await Report(_btc.Mine(Pay(null, contracts.Select(c => (c.Script, 1_000_000L)).ToArray())));
+                var vaults = contracts.Select(c => (Vault: c.Uid, LockId: Guid.NewGuid().ToString("N"))).ToList();
+                foreach (var (vault, id) in vaults) Assert.True(VBTCBridgeLockState.TryInsertFromLockTx(new VfxTx { FromAddress = "xHolder", Hash = Hash64() }, vault, id, 0.0006M, 60_000, "0xa"));
+                var burn = await AnExitOn(vaults);
+                foreach (var (vault, _) in vaults)
+                {
+                    var part = Part(burn, vault);
+                    (part.State, part.SettledTxid) = (VaultWithdrawalState.Settled, Hash64());
+                    (part.ShareReturnSats, part.ShareReturnDueBitcoinHeight) = (10_000, 1);
+                    BtcAttestStore.SaveWithdrawal(part);
+                    BtcAttestStore.AddShareOwed(vault, 10_000);
+                }
+                await AdvanceTo(Looks(Tip + 1) - 1);
+                return (burn, vaults);
+            }
+            void PaidBack((string Burn, List<(string Vault, string LockId)> Vaults) exit) => Assert.All(exit.Vaults, v =>
+            {
+                Assert.Equal((Tip, 10_000), (Part(exit.Burn, v.Vault).ShareReturnedAtVfxHeight, BtcWithdrawals.ShareGivenBackSats(Part(exit.Burn, v.Vault))));
+                Assert.Equal(20_000, VBTCBridgeLockState.GetByLockId(v.LockId)!.UnlockedAmountSats);
+                Assert.Equal(10_000, VBTCBridgeRefundState.Get(BtcWithdrawals.ShareRefundId(exit.Burn, v.Vault))!.AmountSats);
+            });
+
+            var small = await ShareOwedOn(8);
+            async Task<List<string>> TheBlock(bool forEachPart)
+            {
+                BtcWithdrawals.ReadExitForEachPartForTests = forEachPart;
+                try { await ApplyUnrecorded(Tip + 1); }
+                finally { BtcWithdrawals.ReadExitForEachPartForTests = false; }
+                PaidBack(small);
+                return AllRowsOfState();
+            }
+            Assert.Equal(await OnACopy(() => TheBlock(true)), await OnACopy(() => TheBlock(false)));
+
+            var bridge = BridgeStoreReads.Open();
+            async Task<int> LockLookUps((string Burn, List<(string Vault, string LockId)> Vaults) exit)
+            {
+                var read = await bridge.DuringAsync(() => Apply(Tip + 1));
+                PaidBack(exit);
+                return read.Count(r => r.Collection == VBTCBridgeLockState.CollectionName);
+            }
+            var (few, many) = (await LockLookUps(small), await LockLookUps(await ShareOwedOn(32)));
+            Assert.True(few >= 8 && many <= 4 * few + 8, $"8 vaults: {few}, 32 vaults: {many}");
+        }
+
+        /// <summary>A block applied without the list of applied blocks knowing it: on a copy of the stores.</summary>
+        private static async Task ApplyUnrecorded(long height, params VfxTx[] txs)
+        {
+            var block = new VfxBlock { Height = height, Hash = $"b{height}", StateRoot = "root" + height, Timestamp = 1_800_000_000 + height, Transactions = txs.ToList() };
+            Assert.True(await StateData.UpdateTreis(block));
+            Globals.LastBlock = block;
         }
 
         /// <summary>
@@ -206,25 +377,28 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// The same blocks applied twice to the same chain, once reading and trying the exit again for each part it refunds and
-        /// once reading it once: every row of the state and what the block's budget counted are the same after each block. Exits
-        /// that share vaults, with parts paid, fixed, never payable, voided and waiting again, or never fixed; vaults with coins
-        /// that can pay, a payment nobody had claimed, or a shortfall; a budget that runs out among the refunds; and requests in
-        /// the same block that have what the refunds left of it.
+        /// The same blocks applied twice to the same chain, once reading and trying an exit again for each of its parts and once
+        /// reading it once: every row of the state and what the block's budget counted are the same after each block. Exits that
+        /// share vaults, with parts paid, fixed, never payable, voided and waiting again, or never fixed; vaults with coins that
+        /// can pay, a payment nobody had claimed, or a shortfall; withdrawals waiting on the same vaults, before and behind the
+        /// parts; a budget that runs out among the refunds; and in the first of the blocks a Bitcoin report that gives many of the
+        /// vaults coins and voids fixed parts, and requests that have what is left of the budget.
         /// </summary>
         [Theory]
-        [InlineData(1, false, null)]
-        [InlineData(2, false, null)]
-        [InlineData(3, true, null)]
-        [InlineData(4, true, 700)]
-        [InlineData(5, true, 260)]
-        [InlineData(6, true, 90)]
-        public async Task PartsRefundedByReadingTheirExitOnce_LeaveTheStateThatReadingItForEachDid(int seed, bool budgeted, int? budget)
+        [InlineData(1, "none", null)]
+        [InlineData(2, "none", null)]
+        [InlineData(3, "work", null)]
+        [InlineData(4, "work", 700)]
+        [InlineData(5, "work", 260)]
+        [InlineData(6, "work", 90)]
+        [InlineData(7, "coins", null)]
+        [InlineData(8, "coins", 60)]
+        [InlineData(9, "coins", 15)]
+        public async Task PartsRefundedByReadingTheirExitOnce_LeaveTheStateThatReadingItForEachDid(int seed, string kind, int? budget)
         {
             var random = new Random(seed);
             var priorBudget = BtcWithdrawals.PinCoinReadBudgetForTests;
-            using var heights = new Heights().At(1, RefundRules).At(1, nameof(Globals.VreeActivationHeight), nameof(Globals.WithdrawalOwnScriptAttributionHeight), nameof(Globals.VaultShortfallSharedFromStartHeight));
-            if (budgeted) heights.At(1, nameof(Globals.CoinsInValueOrderHeight), nameof(Globals.VaultPinBudgetHeight));
+            using var heights = BudgetOf(new Heights().At(1, RefundRules).At(1, nameof(Globals.VreeActivationHeight), nameof(Globals.WithdrawalOwnScriptAttributionHeight), nameof(Globals.VaultShortfallSharedFromStartHeight)), kind);
             if (seed == 2) heights.At(long.MaxValue, nameof(Globals.BridgeVoidKeepsLocksHeight), nameof(Globals.BridgeGiveBackMinimumHeight));
             try
             {
@@ -257,6 +431,7 @@ namespace VerifiedXCore.Tests
                 }
                 Assert.True(BtcCanonicalWithdrawal.TryDestinationScript(BtcDest, out var destination));
                 var through = BtcAttestStore.GetMeta()!.EventsThroughHeight;
+                var held = new List<string>();
                 foreach (var (burn, vaults) in exits)
                 {
                     if (burn != exits[^1].Burn) Paid(Part(burn, vaults[0])); // the last exit is not paying
@@ -268,7 +443,12 @@ namespace VerifiedXCore.Tests
                         switch (random.Next(10))
                         {
                             case 0: Paid(part); break;
-                            case 1: part.State = VaultWithdrawalState.Pinned; part.Pins.Add(Transaction(dead: false)); break;
+                            case 1:
+                                part.State = VaultWithdrawalState.Pinned;
+                                part.Pins.Add(Transaction(dead: false));
+                                held.Add(part.Pins[^1].Inputs[0]);
+                                BtcAttestStore.SaveCoin(new VaultCoinRow { Outpoint = held[^1], SmartContractUID = vault, ValueSats = 30_000, Status = VaultCoinStatus.Pinned, PinnedToRef = part.Ref, ScriptHex = own, CreatedInHeight = 1, CreditedAtVfxHeight = 1 }, null);
+                                break;
                             case 2: (part.State, part.DestinationScriptHex, part.ClosedAtVfxHeight) = (VaultWithdrawalState.Void, own, Tip); break;
                             case 3: part.DestinationScriptHex = own; break;                                                // waits, and can never be fixed
                             case 4: case 5: part.Pins.Add(Transaction(dead: true)); part.ReopenedAtBitcoinHeight = through - 5; break;
@@ -287,7 +467,21 @@ namespace VerifiedXCore.Tests
                         Txid = Hash64(), SmartContractUID = vault, TxHex = "00", Inputs = new List<string> { Hash64() + ":0" }, InputSats = 30_000,
                         Outputs = new List<BtcTxOutput> { new() { ScriptHex = destination, Sats = 28_460 } }, BitcoinHeight = through, SeenAtVfxHeight = Tip,
                     });
+                // Withdrawals that wait on the exits' vaults, tried before or after the parts there by their fee rate.
+                foreach (var (vault, _) in pool.Where(_ => random.Next(3) > 0))
+                {
+                    var (hash, sats) = (Hash64(), 20_000 + 1_000 * random.Next(10));
+                    BtcAttestStore.SaveWithdrawal(new VaultWithdrawalRow
+                    {
+                        Ref = BtcWithdrawals.RefOf(hash, vault), SmartContractUID = vault, RequestHash = hash, Requester = _holder.Address, AmountSats = sats, FeeRate = new[] { 5, 10, 20 }[random.Next(3)],
+                        RequestVfxHeight = Tip - random.Next(3), State = VaultWithdrawalState.Waiting, DestinationScriptHex = destination, WaitingReason = "no coins",
+                    });
+                }
                 var requests = Enumerable.Range(0, 3).Select(_ => Request(contracts[2].Uid, 0.0005M)).ToArray();
+                // A Bitcoin block: coins for many of the vaults, few of which can pay a part, and half of the held coins spent elsewhere.
+                var spends = held.Where((_, n) => n % 2 == 0).Select(o => new NBitcoin.OutPoint(new NBitcoin.uint256(o.Split(':')[0]), 0)).ToArray();
+                var paidTo = pool.Where(_ => random.Next(3) > 0).Select(v => (NBitcoin.Script.FromHex(BtcAttestStore.ScriptRowForVault(v.Vault)!.ScriptHex), random.Next(4) == 0 ? 40_000L : 2_000L)).ToArray();
+                var report = ReportOf(_btc.Mine(spends.Select(o => Pay(new[] { o }, (Elsewhere(), 29_000))).Append(Pay(null, paidTo)).ToArray()));
                 BtcWithdrawals.PinCoinReadBudgetForTests = budget;
 
                 async Task<List<List<string>>> ThreeLooks(bool forEachPart)
@@ -296,9 +490,7 @@ namespace VerifiedXCore.Tests
                     var after = new List<List<string>>();
                     foreach (var height in new[] { look, look + BtcAttestRules.TakeRetryBlocks, look + 2 * BtcAttestRules.TakeRetryBlocks })
                     {
-                        var block = new VfxBlock { Height = height, Hash = $"b{height}", StateRoot = "root" + height, Timestamp = 1_800_000_000 + height, Transactions = height == look ? requests.ToList() : new List<VfxTx>() };
-                        Assert.True(await StateData.UpdateTreis(block));
-                        Globals.LastBlock = block;
+                        await ApplyUnrecorded(height, height == look ? requests.Append(report).ToArray() : Array.Empty<VfxTx>());
                         after.Add(AllRowsOfState().Prepend($"counted {BtcWithdrawals.PinBudgetUsedForTests}, {BtcWithdrawals.HeldRowsUsedForTests}").ToList());
                     }
                     return after;
