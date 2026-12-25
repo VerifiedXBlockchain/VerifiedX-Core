@@ -303,11 +303,13 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// The work a row costs a fold, in the units the budget counts (<see cref="FoldBudget"/>), from the row alone and in
-        /// integers, the same on every node: a small row's (<see cref="RowUnit"/>), and one more unit for every 4 values it holds
+        /// integers, the same on every node: a small row's (<see cref="RowUnit"/>), and one more unit for every 7 values it holds
         /// beyond 8 (its fields and the items of its arrays, at every depth), every 1,024 characters of its text and binary, and
-        /// every 64 characters of its key beyond 64. Measured (CPU, Release, a row folded where it is met against a ledger row's
-        /// 0.32 ms): a value costs about 0.002 to 0.0026 ms, a kilobyte of text about 0.003 to 0.005 ms, and a long key about
-        /// half a small row more for every thousand characters, so that no row costs less here than its time in small rows.
+        /// every 64 characters of its key beyond 64. Measured (CPU, Release, a row folded where it is met, against a ledger row's
+        /// 0.32 ms): a value costs about 0.0026 ms, a kilobyte of text little beside it, a contract's row about a small row and a
+        /// fifth at its least, and a long key about half a small row more for every thousand characters; so no measured row costs
+        /// less here than its time in small rows (accounts of 40 to 1,000 tokens 0.28 ms a small row's work, a vault of three
+        /// validators 0.31, contracts 0.14 to 0.32).
         /// </summary>
         internal static long WorkOf(BsonDocument row)
         {
@@ -326,7 +328,7 @@ namespace VerifiedXCore.Services
             var key = row.TryGetValue("Key", out var k) && k.IsString ? k.AsString.Length
                 : row.TryGetValue("SmartContractUID", out var uid) && uid.IsString ? uid.AsString.Length
                 : row["_id"].IsString ? row["_id"].AsString.Length : 0;
-            return RowUnit + Math.Max(0, values - 8) / 4 + text / 1_024 + Math.Max(0, key - 64) / 64;
+            return RowUnit + Math.Max(0, values - 8) / 7 + text / 1_024 + Math.Max(0, key - 64) / 64;
         }
 
         /// <summary>The keys of a collection with a row written above block <paramref name="height"/>, the key as a parameter.</summary>
