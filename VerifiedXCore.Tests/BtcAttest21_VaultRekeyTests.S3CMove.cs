@@ -475,10 +475,14 @@ namespace VerifiedXCore.Tests
                 Assert.True(BtcVaultKeys.HeldForItsMove(parsed!));
                 Assert.False(BtcVaultKeys.HeldForItsMove(BtcRekey.TryParse(RekeyTx(vault, S3C(vault, _pool, threshold, Minter.Address).Proof).Data, out var lastSet, out _) ? lastSet! : parsed!));
 
-                Globals.ValidatorAddress = Signers[0].Address;
                 SignedRequestCarry.AtNetworkHeight = () => true;
                 SignedRequestCarry.Broadcast = _ => Task.CompletedTask;
-                Assert.Equal(1, SignedRequestCarry.Hold(new[] { new VfxBlock { Height = Tip, Hash = "removed", Transactions = new List<VfxTx> { earlier } } }));
+                int Hold() => SignedRequestCarry.Hold(new[] { new VfxBlock { Height = Tip, Hash = "removed", Transactions = new List<VfxTx> { earlier } } });
+                Globals.ValidatorAddress = "";
+                Assert.Equal(0, Hold());                                                                     // no validator's node
+                AccountData.GetAccounts().InsertSafe(new Account { Address = Signers[0].Address, IsValidating = true });
+                Assert.Equal(1, Hold());                                                                     // a validator's that starts: its address is not set yet
+                Globals.ValidatorAddress = Signers[0].Address;
                 var carried = DbContext.DB_vBTC.GetCollection<SignedRequestCarry.Carried>(SignedRequestCarry.CollectionName);
                 var row = carried.FindAll().Single();
                 row.HeldAt -= SignedRequestCarry.GiveUpSeconds + 60;                                         // held longer than the usual hold
@@ -498,6 +502,9 @@ namespace VerifiedXCore.Tests
                 else StoreCheckpoint.MostWaiting = 0;
                 Assert.Empty(await SignedRequestCarry.ResubmitDueAsync());
                 Assert.Equal(2, Assert.Single(SignedRequestCarry.Held()).Attempts);
+                Assert.True(Assert.Single(SignedRequestCarry.Held()).Told);                                  // the operator, though it is kept
+                Assert.Empty(await SignedRequestCarry.ResubmitDueAsync());
+                Assert.Equal(1, TestStores.TimesInTheErrorLog($"Vault re-key {earlier.Hash} (removed with block", 1));    // once
                 StoreCheckpoint.MostWaiting = priorWaiting;
                 TransactionData.GetPool().DeleteMany(x => x.Hash.StartsWith("waiting-"));
                 MempoolEvictionUtility.InvalidateAdmissionStats();

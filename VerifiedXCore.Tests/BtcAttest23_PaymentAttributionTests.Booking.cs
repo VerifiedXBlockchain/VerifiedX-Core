@@ -467,12 +467,16 @@ namespace VerifiedXCore.Tests
                     {
                         StoreCheckpoint.MostWaiting = 0;
                         Assert.Empty(await VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.ResubmitDueAsync());
+                        Assert.Empty(await VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.ResubmitDueAsync());
                     }
                     finally { StoreCheckpoint.MostWaiting = priorWaiting; }
                     row = Assert.Single(rows.FindAll().ToList(), x => x.TxHash == request.Hash);
                     if (!heldTooLong) Assert.StartsWith("The mempool takes nothing for now", row.LastRefusal);
                     if (!heldTooLong) Assert.Equal(asked, holders.Asked);                    // no holder is asked for its word on a booking
                     Assert.Empty(sent);
+                    // Past its time the operator is told of it, once, though it is kept.
+                    var told = TestStores.TimesInTheErrorLog($"Withdrawal request {request.Hash} (removed with block", heldTooLong ? 1 : 0);
+                    Assert.Equal((heldTooLong, heldTooLong ? 1 : 0), (row.Told, told));
                     row.HeldAt = heldAt;
                     rows.Update(row);
                 }

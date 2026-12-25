@@ -99,6 +99,12 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void NoLoopAwaitsInsideAReadOfAStore()
         {
+            var found = Found(Trees());
+            Assert.True(found.Count == 0, "A loop awaits while its read of a store is open: " + string.Join(", ", found));
+        }
+
+        private static List<SyntaxTree> Trees()
+        {
             var source = Source();
             bool Generated(string rel) => rel.StartsWith("bin/", StringComparison.Ordinal) || rel.StartsWith("obj/", StringComparison.Ordinal);
             var trees = Directory.EnumerateFiles(source, "*.cs", SearchOption.AllDirectories)
@@ -108,8 +114,78 @@ namespace VerifiedXCore.Tests
                 "Microsoft.AspNetCore.Builder", "Microsoft.AspNetCore.Hosting", "Microsoft.AspNetCore.Http", "Microsoft.AspNetCore.Routing", "Microsoft.Extensions.Configuration",
                 "Microsoft.Extensions.DependencyInjection", "Microsoft.Extensions.Hosting", "Microsoft.Extensions.Logging", "System.Net.Http.Json" }.Select(n => $"global using global::{n};\n"))));
             Assert.True(trees.Count > 500);
-            var found = Found(trees);
-            Assert.True(found.Count == 0, "A loop awaits while its read of a store is open: " + string.Join(", ", found));
+            return trees;
+        }
+
+        /// <summary>
+        /// A block's apply, and the settlement after it, look for a write left open right before they wait for a collection
+        /// (DbExtensions.CommandAsync) and at their end. A wait of any other kind could move them to another thread unseen.
+        /// </summary>
+        [Fact]
+        public void TheApplyOfABlock_WaitsForNothingButAStoresCollection()
+        {
+            var all = Compile(Trees());
+            var state = all.GetTypeByMetadataName("VerifiedXCore.Data.StateData")!;
+            var (others, seen) = OtherWaits(all, new[] { "UpdateTreisCore", "UpdateTreiFromReserve" }.SelectMany(name => state.GetMembers(name)).OfType<IMethodSymbol>().ToArray());
+            Assert.True(seen > 20, $"only {seen} methods were followed");
+            Assert.True(others.Count == 0, "The apply of a block waits for something else than a store's collection: " + string.Join(", ", others));
+        }
+
+        /// <summary>What the methods and those they call wait for, or start, other than DbExtensions' own waits; and how many methods were followed.</summary>
+        private static (List<string> Others, int Seen) OtherWaits(CSharpCompilation all, params IMethodSymbol[] from)
+        {
+            static bool IsTask(ITypeSymbol? type) => type?.Name is "Task" or "ValueTask" or "ConfiguredTaskAwaitable" or "YieldAwaitable" or "ConfiguredValueTaskAwaitable";
+            var (others, seen, next) = (new List<string>(), new HashSet<ISymbol>(SymbolEqualityComparer.Default), new Queue<ISymbol>(from));
+            while (next.TryDequeue(out var method))
+            {
+                if (!seen.Add(method.OriginalDefinition)) continue;
+                var parts = method.OriginalDefinition.DeclaringSyntaxReferences.Select(r => r.GetSyntax());
+                // A replaceable step: what it is made with, and whatever else it is given anywhere.
+                if (method is IFieldSymbol or IPropertySymbol)
+                    parts = parts.Concat(all.SyntaxTrees.SelectMany(t => t.GetRoot().DescendantNodes().OfType<AssignmentExpressionSyntax>())
+                        .Where(a => a.Left.ToString().Split('.')[^1] == method.Name && SymbolEqualityComparer.Default.Equals(all.GetSemanticModel(a.SyntaxTree).GetSymbolInfo(a.Left).Symbol, method)));
+                foreach (var part in parts)
+                {
+                    var model = all.GetSemanticModel(part.SyntaxTree);
+                    void Other(SyntaxNode at) => others.Add($"{part.SyntaxTree.FilePath}:{at.GetLocation().GetLineSpan().StartLinePosition.Line + 1} {at.ToString().Split('\n')[0].Trim()}");
+                    foreach (var node in part.DescendantNodes())
+                    {
+                        if (node is InvocationExpressionSyntax call && model.GetSymbolInfo(call).Symbol is IMethodSymbol called && IsTask(called.ReturnType) && called.Name != "ConfigureAwait")
+                        {
+                            called = called.ReducedFrom ?? called;
+                            if (called.ContainingType.Name == "DbExtensions") continue;
+                            if (called.DeclaringSyntaxReferences.Length > 0) next.Enqueue(called);
+                            else if (called.MethodKind == MethodKind.DelegateInvoke && model.GetSymbolInfo(call.Expression).Symbol is IFieldSymbol or IPropertySymbol) next.Enqueue(model.GetSymbolInfo(call.Expression).Symbol!);
+                            else Other(call);
+                        }
+                        // A task that is waited for is one of those calls, or one the method was handed: made by its caller, and seen there.
+                        else if (node is AwaitExpressionSyntax wait && wait.Expression is not InvocationExpressionSyntax && model.GetSymbolInfo(wait.Expression).Symbol is not IParameterSymbol) Other(wait);
+                        else if (node is ForEachStatementSyntax { AwaitKeyword.RawKind: not 0 } or UsingStatementSyntax { AwaitKeyword.RawKind: not 0 } or LocalDeclarationStatementSyntax { AwaitKeyword.RawKind: not 0 }) Other(node);
+                    }
+                }
+            }
+            return (others, seen.Count);
+        }
+
+        [Theory]
+        [InlineData("await DbExtensions.CommandAsync();", 0)]
+        [InlineData("await Inner(DbExtensions.CommandAsync());", 0)]
+        [InlineData("await Inner(Task.Delay(1));", 1)]
+        [InlineData("await Deeper().ConfigureAwait(false);", 1)]
+        [InlineData("await Task.Yield();", 1)]
+        [InlineData("var t = DbExtensions.CommandAsync(); await t;", 1)]
+        [InlineData("await Good();", 0)]
+        [InlineData("await Bad();", 1)]
+        [InlineData("await Changed();", 1)]
+        public void TheCheckOfWaits_TellsThemApart(string body, int others)
+        {
+            var code = "using System; using System.Threading.Tasks; static class DbExtensions { public static async Task CommandAsync() { await Task.Delay(1); } } class A {" +
+                "static async Task Inner(Task given) { await given; } static async Task Deeper() { await Task.Run(() => { }); }" +
+                "static Func<Task> Good = () => DbExtensions.CommandAsync(); static Func<Task> Bad = () => Task.Delay(1); static Func<Task> Changed = () => DbExtensions.CommandAsync();" +
+                "static void Change() { A.Changed = async () => { await Task.Yield(); }; }" +
+                "static async Task M() {" + body + "} }";
+            var all = Compile(new[] { CSharpSyntaxTree.ParseText(code, path: "a.cs") });
+            Assert.Equal(others, OtherWaits(all, all.GetTypeByMetadataName("A")!.GetMembers("M").OfType<IMethodSymbol>().ToArray()).Others.Count);
         }
 
         [Theory]

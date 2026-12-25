@@ -32,6 +32,8 @@ namespace VerifiedXCore.Bitcoin.FROST
             public long HeldAt { get; set; }
             public int Attempts { get; set; }
             public string LastRefusal { get; set; } = string.Empty;
+            /// <summary>The operator was told that it is held past <see cref="GiveUpSeconds"/>.</summary>
+            public bool Told { get; set; }
         }
 
         public const string CollectionName = "rsrv_frost_signed_requests_carried";
@@ -108,11 +110,12 @@ namespace VerifiedXCore.Bitcoin.FROST
         {
             var held = 0;
             var c = Coll() ?? throw new System.IO.IOException("the vBTC store is not open");
+            var validates = !string.IsNullOrEmpty(Globals.ValidatorAddress) || AccountData.GetLocalValidator() != null;    // the address is not set yet when a start reverts
             foreach (var block in removed)
             {
                 foreach (var tx in block.Transactions ?? new List<Transaction>())
                 {
-                    if (tx?.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY && !string.IsNullOrEmpty(tx.Hash) && !string.IsNullOrEmpty(Globals.ValidatorAddress))
+                    if (tx?.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY && !string.IsNullOrEmpty(tx.Hash) && validates)
                     {
                         var kept = c.FindOne(x => x.TxHash == tx.Hash) ?? new Carried { TxHash = tx.Hash, HeldAt = TimeUtil.GetTime() };
                         kept.TxJson = JsonConvert.SerializeObject(tx);
@@ -276,10 +279,21 @@ namespace VerifiedXCore.Bitcoin.FROST
                 ConsoleWriterService.Output(line);
                 return;
             }
+            if (heldTooLong) TellOnce(row, $"Withdrawal request {tx.Hash}", why);
             row.Attempts++;
             row.LastRefusal = why ?? string.Empty;
             c.Update(row);
             LogUtility.Log($"Withdrawal request {tx.Hash} not put back yet ({why}); attempt {row.Attempts}.", "SignedRequestCarry.ResubmitDueAsync()");
+        }
+
+        /// <summary>One held past its time that only the mempool's want of room keeps here is kept, and the operator told of it once.</summary>
+        private static void TellOnce(Carried row, string what, string? why)
+        {
+            if (row.Told) return;
+            row.Told = true;
+            var line = $"{what} (removed with block {row.RemovedAtHeight}) is not back on this chain after {GiveUpSeconds / 3600} hours, and this node's mempool takes nothing for it now ({why}). It is still held and tried again. Operator attention required.";
+            ErrorLogUtility.LogError(line, "SignedRequestCarry.ResubmitDueAsync()");
+            ConsoleWriterService.Output(line);
         }
 
         /// <summary>
@@ -330,6 +344,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
             if (!ok)
             {
+                if (givingUp) TellOnce(row, $"Vault re-key {held.Hash}", why);
                 row.Attempts++;
                 row.LastRefusal = why ?? string.Empty;
                 c.Update(row);

@@ -240,6 +240,49 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The state's record is kept in the accounts' store. When the write left open is in that one, the record of it does not join it: it is
+        /// on disk when the process ends, with the write still open. The same after an apply that threw.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AWriteLeftOpenAmongTheAccounts_DoesNotTakeTheRecordOfItAway(bool throws)
+        {
+            await Start();
+            StateTreiStatusService.SetSynced(Tip);
+            Globals.IsWardenMonitoring = true;
+            StateData.ApplyStepForTests = _ =>
+            {
+                DbContext.DB_AccountStateTrei.BeginTrans();
+                StateData.GetAccountStateTrei().Insert(new AccountStateTrei { Key = "left-open", Balance = 1M });
+                Assert.True(StateTreiStatusService.IsSynced());                         // read before, on this thread
+                if (throws) throw new IOException("the apply stops here");
+            };
+            var block = Relayed(NextBlock(null, null, Transfer()));
+            using var ended = new ManualResetEventSlim();
+            var syncedHere = true;
+            var thread = new Thread(() =>
+            {
+                BlockValidatorService.ValidateBlock(block, false).GetAwaiter().GetResult();
+                syncedHere = StateTreiStatusService.IsSynced();
+                ended.Wait(100_000);
+                try { DbContext.DB_AccountStateTrei.Rollback(); } catch (Exception) { }
+            });
+            thread.Start();
+            try
+            {
+                Assert.Equal(1, await Ended());                                         // a warden may start it again
+                Assert.False(MarkedCleanAtTheEnd());
+                using var reopened = new LiteDatabase(Path.Combine(_filesAtTheEnd, DbContext.RSRV_DB_ASTATE_TREI));
+                Assert.Null(reopened.GetCollection<AccountStateTrei>(DbContext.RSRV_ASTATE_TREI).FindOne(x => x.Key == "left-open"));
+                var record = reopened.GetCollection<StateTreiStatus>("state_trei_status").FindAll().Single();
+                Assert.Equal((false, true), (record.IsSynced, record.IncompleteApply == true));
+            }
+            finally { ended.Set(); Assert.True(thread.Join(60_000)); }
+            Assert.False(syncedHere);
+        }
+
+        /// <summary>
         /// The same where the apply went on on another thread after it, and where it came back to the first one: a write left open on the
         /// thread between is on neither the first nor the last, and the thread is looked at before the apply leaves it.
         /// </summary>
@@ -1290,6 +1333,24 @@ namespace VerifiedXCore.Tests
             release();
             Assert.True(StateTreiStatusService.SetSynced(7));
             Assert.True(StateTreiStatusService.IsSynced());
+        }
+
+        /// <summary>The peers, say, may write all the time: a state that is whole is not taken for destroyed because of it.</summary>
+        [Fact]
+        public void TheState_IsMarkedSynced_WhileAStoreWithNothingOfItOwesAWrite()
+        {
+            StoreCheckpoint.DurableWait = TimeSpan.FromMilliseconds(200);
+            StateTreiStatusService.SetFailed("test");
+            Commits(DbContext.DB_Peers, 1);
+            var release = HoldTheLogWriter(DbContext.DB_Peers);
+            Commits(DbContext.DB_Peers, 1);
+            try { Assert.True(StateTreiStatusService.SetSynced(7)); }
+            finally { release(); }
+            // Every collection a block's apply counts its lost writes in is in one of the stores that are waited for.
+            var waitedFor = StateSnapshotService.StateStores.Append(DbContext.DB).ToHashSet();
+            var elsewhere = DbContext.Stores().Where(x => !waitedFor.Contains(x.Db)).ToList();
+            _output.WriteLine(string.Join(", ", elsewhere.Select(x => x.Name)));
+            Assert.Empty(elsewhere.SelectMany(x => x.Db.GetCollectionNames().Intersect(StateData.StateCollections()).Select(name => $"{x.Name}.{name}")));
         }
 
         /// <summary>A streak of clean blocks marks nothing while a store owes a write; the next block asks again.</summary>

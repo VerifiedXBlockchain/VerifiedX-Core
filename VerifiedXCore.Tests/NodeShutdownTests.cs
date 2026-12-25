@@ -295,6 +295,26 @@ namespace VerifiedXCore.Tests
             Assert.True(_markAtTheEnd);
         }
 
+        /// <summary>A disk that takes far longer than a store is given for a write that does not get on, and gets on: the exit waits for it.</summary>
+        [Fact]
+        public async Task AStoreWhoseWriterIsSlowAndGetsOn_IsWaitedFor_AndTheShutdownIsClean()
+        {
+            var priorWait = StoreCheckpoint.DurableWait;
+            var end = StoreCheckpointTests.SlowDisk.Under(DbContext.DB_AccountStateTrei, TimeSpan.Zero, TimeSpan.FromMilliseconds(40));
+            try
+            {
+                StoreCheckpoint.DurableWait = TimeSpan.FromMilliseconds(500);
+                for (var i = 0; i < 60; i++) StateData.GetAccountStateTrei().Insert(new AccountStateTrei { Key = $"x{i}", Balance = 1M });
+                Pay(7M);
+                Assert.True(StoreCheckpointTests.WaitingPages(DbContext.DB_AccountStateTrei) > 50);
+                await NodeShutdown.ExitAsync(0, "test");
+                await Ended();
+                Assert.Equal(7M, ReceivedIn(_filesAtTheEnd));
+                Assert.True(_markAtTheEnd);
+            }
+            finally { StoreCheckpoint.DurableWait = priorWait; end(); }
+        }
+
         [Fact]
         public async Task AStoreHeldByAnOpenTransaction_LeavesTheMarkUnset()
         {

@@ -143,8 +143,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(500, _deletes.Count(count => count == 1));                     // the second group alone
             Assert.Equal(new[] { 500, 500, 200 }, _deletes.Where(count => count > 1));
             Assert.All(mined.Skip(698).Take(4), tx => Assert.False(Claimed(tx)));
-            var log = string.Concat(Directory.EnumerateFiles(Globals.CustomPath!, "errorlog.txt", SearchOption.AllDirectories).Select(File.ReadAllText));
-            Assert.Contains($"1 transaction(s) of a block could not be taken out of the mempool: {bad}", log);
+            Assert.Equal(1, TestStores.TimesInTheErrorLog($"1 transaction(s) of a block could not be taken out of the mempool: {bad}", 1));
         }
 
         /// <summary>The rows of a group are found by the index on their hashes, not by reading the mempool.</summary>

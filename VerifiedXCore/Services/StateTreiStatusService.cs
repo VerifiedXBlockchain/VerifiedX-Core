@@ -28,14 +28,30 @@ namespace VerifiedXCore.Services
                 var db = DbContext.DB_AccountStateTrei;
                 if (db == null) return null;
 
-                var col = db.GetCollection<StateTreiStatus>(COLLECTION_NAME);
-                return col.FindOne(x => true);
+                return Record(db);
             }
             catch (Exception ex)
             {
                 LogUtility.Log($"[StateTreiStatusService] Error reading status: {ex.Message}", "StateTreiStatusService.GetStatus");
                 return null;
             }
+        }
+
+        private static StateTreiStatus? Record(LiteDB.LiteDatabase db) => Beside(db, () => db.GetCollection<StateTreiStatus>(COLLECTION_NAME).FindOne(x => true));
+
+        /// <summary>How long a write or a read of the record on a thread of its own is waited for.</summary>
+        private static readonly TimeSpan BesideWait = TimeSpan.FromSeconds(20);
+
+        /// <summary>
+        /// Does this on a thread of its own when this thread has a write to the store open: one that a block's apply left would take the
+        /// record in and be lost with it at the end of the process. It holds the collections it wrote to, not the record's.
+        /// </summary>
+        private static T Beside<T>(LiteDB.LiteDatabase db, Func<T> work)
+        {
+            if (!StoreCheckpoint.HasWriteOpenHere(db)) return work();
+            var beside = Task.Factory.StartNew(work, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            if (Task.WaitAny(new Task[] { beside }, BesideWait) < 0) throw new TimeoutException("the state's record could not be reached in time");
+            return beside.GetAwaiter().GetResult();
         }
 
         /// <summary>
@@ -58,8 +74,9 @@ namespace VerifiedXCore.Services
         /// Marks the state trie as fully synced after a successful rebuild.
         /// Called at the END of ResetTreis() after all blocks have been replayed.
         ///
-        /// Only once what every store was given is on disk: the record is kept in one of them, and a node that ended while
-        /// another still owed writes would come back with a state marked whole that lacks them. False when that is not known
+        /// Only once what the state's stores were given is on disk: the record is kept in one of them, and a node that ended while
+        /// another still owed writes would come back with a state marked whole that lacks them. A store with nothing of the state in
+        /// it (the peers, say) may go on writing. False when that is not known
         /// after <paramref name="wait"/>, or when the record could not be written: the state stays marked as it was.
         /// </summary>
         public static bool SetSynced(long height, TimeSpan? wait = null)
@@ -68,7 +85,7 @@ namespace VerifiedXCore.Services
             {
                 var db = DbContext.DB_AccountStateTrei;
                 if (db == null) return false;
-                if (StoreCheckpoint.AllOnDisk(wait ?? StoreCheckpoint.DurableWait) is { } why)
+                if (StoreCheckpoint.AllOnDisk(wait ?? StoreCheckpoint.DurableWait, StateSnapshotService.StateStores.Append(DbContext.DB)) is { } why)
                 {
                     ErrorLogUtility.LogError($"The state at height {height} is not marked synced: {why}.", "StateTreiStatusService.SetSynced");
                     return false;
@@ -85,7 +102,7 @@ namespace VerifiedXCore.Services
                     LastFailureReason = null
                 };
 
-                try { ReplaceRecord(db, col, status, wait); }
+                try { ReplaceRecord(db, status, wait); }
                 catch
                 {
                     // What this process reads, and what a failure recorded after this copies its stops from, is the earlier
@@ -170,8 +187,7 @@ namespace VerifiedXCore.Services
                 var db = DbContext.DB_AccountStateTrei;
                 if (db == null) return;
 
-                var col = db.GetCollection<StateTreiStatus>(COLLECTION_NAME);
-                ReplaceRecord(db, col, FailedRecord(col.FindOne(x => true), reason));
+                ReplaceRecord(db, FailedRecord(Record(db), reason));
 
                 LogUtility.Log(
                     $"[StateTreiStatusService] State trie marked as FAILED: {reason}",
@@ -208,12 +224,14 @@ namespace VerifiedXCore.Services
         /// One write replaces the record, made durable before it returns: a delete then an insert left no record (and no
         /// restore stop) if interrupted between them.
         /// </summary>
-        private static void ReplaceRecord(LiteDB.LiteDatabase db, LiteDB.ILiteCollection<StateTreiStatus> col, StateTreiStatus status, TimeSpan? wait = null)
+        private static void ReplaceRecord(LiteDB.LiteDatabase db, StateTreiStatus status, TimeSpan? wait = null) => Beside(db, () =>
         {
+            var col = db.GetCollection<StateTreiStatus>(COLLECTION_NAME);
             col.Upsert(status);
             col.DeleteMany(x => x.Id != 1);
             StoreCheckpoint.Require(db, wait);
-        }
+            return true;
+        });
 
         /// <summary>
         /// Whether the state waits for a rebuild or a restore before it may count as applied through any newer block: it is
@@ -248,12 +266,11 @@ namespace VerifiedXCore.Services
             {
                 var db = DbContext.DB_AccountStateTrei;
                 if (db == null) return false;
-                var col = db.GetCollection<StateTreiStatus>(COLLECTION_NAME);
                 // One write: a failure recorded without the missing writes would be cleared by clean blocks.
-                var status = FailedRecord(col.FindOne(x => true), reason);
+                var status = FailedRecord(Record(db), reason);
                 status.IncompleteApply = true;
                 if (burnCutOff) status.BurnCutOff = true;
-                ReplaceRecord(db, col, status);
+                ReplaceRecord(db, status);
                 LogUtility.Log($"[StateTreiStatusService] State trie marked as FAILED: {reason}", "StateTreiStatusService.SetIncompleteApply");
                 ErrorLogUtility.LogError($"{reason} Blocks that apply cleanly afterwards do not restore the writes it omitted: run rebuildstate, or restore a snapshot, to repair the state.",
                     "StateTreiStatusService.SetIncompleteApply");
@@ -287,12 +304,11 @@ namespace VerifiedXCore.Services
             try
             {
                 var db = DbContext.DB_AccountStateTrei ?? throw new InvalidOperationException("the state database is not open");
-                var col = db.GetCollection<StateTreiStatus>(COLLECTION_NAME);
-                var status = FailedRecord(col.FindOne(x => true), reason);
+                var status = FailedRecord(Record(db), reason);
                 status.SlashDigestOutvoted = reason;
                 status.SlashDigestOutvotedAt = height;
                 BeforeOutvotedWriteForTests?.Invoke(status);
-                ReplaceRecord(db, col, status);
+                ReplaceRecord(db, status);
                 Volatile.Write(ref _outvotedInProcess, null); // durable now: the record holds the mark
                 LogUtility.Log($"[StateTreiStatusService] State trie marked as FAILED: {reason}", "StateTreiStatusService.SetSlashDigestOutvoted");
                 ErrorLogUtility.LogError($"{reason} Until the state is rebuilt ('rebuildstate') or restored from a snapshot, this node judges no block, signs nothing and its caster sits out; nothing is rolled back.",

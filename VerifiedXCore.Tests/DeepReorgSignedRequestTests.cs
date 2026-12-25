@@ -231,9 +231,11 @@ namespace VerifiedXCore.Tests
                 Assert.False(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
                 Assert.True(StateTreiStatusService.IsSynced());
                 Assert.NotNull(BlockchainData.GetBlockByHeight(requestHeight));
+                Assert.Contains("not known to be on disk", SnapshotRestoreUtility.NotHeldAbove(slotHeight));   // what a start that reverts asks, with a slot or without
             }
             finally { StoreCheckpoint.RepairWait = priorWait; release(); }
 
+            Assert.Null(SnapshotRestoreUtility.NotHeldAbove(slotHeight));
             Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(slotHeight));
             Assert.Null(BlockchainData.GetBlockByHeight(requestHeight));
             Assert.Equal(request.Hash, Assert.Single(SignedRequestCarry.Held()).TxHash);

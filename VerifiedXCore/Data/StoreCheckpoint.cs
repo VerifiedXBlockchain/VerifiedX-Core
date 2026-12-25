@@ -379,6 +379,29 @@ namespace VerifiedXCore.Data
             catch (Exception ex) { return ex.Message; }
         }
 
+        /// <summary>Whether this thread has a write to the store open: what it writes there joins that one.</summary>
+        internal static bool HasWriteOpenHere(LiteDatabase db) => InsideOf(db, Of(db)).OpenOnThisThread;
+
+        /// <summary>
+        /// Waits for the store's log writer for as long as it gets on, up to <paramref name="limit"/>: a slow disk has the time it needs,
+        /// one that has written nothing for <see cref="DurableWait"/> has not. It never throws.
+        /// </summary>
+        internal static void WaitWhileItWrites(LiteDatabase db, TimeSpan limit)
+        {
+            try
+            {
+                var (store, inside, clock) = (Of(db), InsideOf(db, Of(db)), System.Diagnostics.Stopwatch.StartNew());
+                var (seen, at) = ((store.LogFileBytes, inside.Waiting), clock.Elapsed);
+                while (clock.Elapsed < limit && !SeenIdle(inside, TimeSpan.FromMilliseconds(20)))
+                {
+                    var now = (store.LogFileBytes, inside.Waiting);
+                    if (now != seen) (seen, at) = (now, clock.Elapsed);
+                    else if (clock.Elapsed - at >= DurableWait) return;
+                }
+            }
+            catch (Exception) { }                                        // what ended the writer is met by the try that follows
+        }
+
         /// <summary>
         /// One piece of work on the state, a block's apply or a settlement: whether it left a write open on any thread it went over. What
         /// LiteDB could neither commit nor undo stays open: whatever its thread writes to that store from then on joins it, returns as if
@@ -433,14 +456,14 @@ namespace VerifiedXCore.Data
         internal static TimeSpan RepairWait = TimeSpan.FromSeconds(60);
 
         /// <summary>
-        /// Returns once every commit made so far to any store is on disk, as <see cref="OnDisk"/>, within <paramref name="wait"/>
-        /// for all of them together. Null when they are there, or the first store for which that is not known.
+        /// Returns once every commit made so far to any store, or to <paramref name="these"/>, is on disk, as <see cref="OnDisk"/>, within
+        /// <paramref name="wait"/> for all of them together. Null when they are there, or the first store for which that is not known.
         /// </summary>
-        internal static string? AllOnDisk(TimeSpan wait)
+        internal static string? AllOnDisk(TimeSpan wait, IEnumerable<LiteDatabase>? these = null)
         {
             var clock = System.Diagnostics.Stopwatch.StartNew();
-            foreach (var store in DbContext.Stores())
-                if (OnDisk(store.Db, wait > clock.Elapsed ? wait - clock.Elapsed : TimeSpan.Zero) is { } why) return why;
+            foreach (var db in these ?? DbContext.Stores().Select(x => x.Db))
+                if (OnDisk(db, wait > clock.Elapsed ? wait - clock.Elapsed : TimeSpan.Zero) is { } why) return why;
             return null;
         }
 

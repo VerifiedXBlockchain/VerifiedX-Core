@@ -409,9 +409,14 @@ namespace VerifiedXCore.Services
             if (inside > 0) return $"{inside} unit(s) of background work did not end";
 
             string? failed = null;                                     // one that fails does not keep the others from the disk
+            var clock = Stopwatch.StartNew();
+            TimeSpan Left() => wait > clock.Elapsed ? wait - clock.Elapsed : TimeSpan.Zero;
             var stores = DbContext.Stores().Where(x => !ReferenceEquals(x.Db, DbContext.DB_Settings)).ToList();
             foreach (var store in stores)
+            {
+                StoreCheckpoint.WaitWhileItWrites(store.Db, Left());    // a slow disk has what is left of the exit's time for all of them
                 if (StoreCheckpoint.Try(store.Db) is { } why) failed ??= $"{store.Name}: {why}";
+            }
             BeforeTheMarkForTests?.Invoke();
             foreach (var store in stores)                              // and what was committed to one while the others had their turn
                 if (failed == null && StoreCheckpoint.OnDisk(store.Db) is { } why) failed = $"{store.Name}: {why}";

@@ -429,15 +429,18 @@ namespace VerifiedXCore.Data
                         Bitcoin.Services.VBTCWithdrawalStoreRebuildService.MarkNeedsStateRebuild(why);
                         try { VerifiedXCore.Services.StateTreiStatusService.SetFailed($"Withdrawal store: {why}."); } catch { }
                     }
+                    // A write that is still open is not saved, nor is what came after it on its thread, though each returned as if it
+                    // were. Also after an apply that threw. The mark is on disk before the exit is asked for: without a snapshot it is
+                    // what tells the next start that writes are missing.
+                    if (work.LeftOpen is { } leftOpen)
+                    {
+                        var why = $"A write to {leftOpen} was neither finished nor undone when block {block.Height} was applied, so not all of the block's state is saved.";
+                        NoteApplyStepFailed(block.Height, new System.IO.IOException(why));
+                        VerifiedXCore.Services.StateTreiStatusService.SetIncompleteApply(why);
+                        VerifiedXCore.Services.NodeShutdown.EndStateUnsure($"{why} Start the node again: it restores the state from a snapshot.", restartHelps: true);
+                    }
                 }
-                // A write that is still open is not saved, nor is what came after it on its thread, though each returned as if it were.
-                if (work.LeftOpen is { } leftOpen)
-                {
-                    var why = $"A write to {leftOpen} was neither finished nor undone when block {block.Height} was applied, so not all of the block's state is saved.";
-                    NoteApplyStepFailed(block.Height, new System.IO.IOException(why));
-                    VerifiedXCore.Services.NodeShutdown.EndStateUnsure($"{why} Start the node again: it restores the state from a snapshot.", restartHelps: true);
-                    return false;
-                }
+                if (work.LeftOpen != null) return false;
                 if (storeWrites.Count > 0)
                 {
                     NoteApplyStepFailed(block.Height, new System.IO.IOException($"{storeWrites.Count} write(s) to the withdrawal store failed while block {block.Height} was applied."));

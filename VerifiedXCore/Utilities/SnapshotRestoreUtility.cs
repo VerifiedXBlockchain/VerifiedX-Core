@@ -74,6 +74,20 @@ namespace VerifiedXCore.Utilities
         }
 
         /// <summary>
+        /// Holds what this validator signed for in the blocks above <paramref name="targetHeight"/> (SignedRequestCarry), on disk. Null when
+        /// that is done, or why not: the blocks must not be deleted then.
+        /// </summary>
+        internal static string? NotHeldAbove(long targetHeight)
+        {
+            try { VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.Hold(Block.GetBlocks().Query().Where(x => x.Height > targetHeight).ToEnumerable()); return null; }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"[SnapshotRestore] The signed-for withdrawal requests in the blocks above {targetHeight} could not be held ({ex.Message}); the blocks stay.", "SnapshotRestoreUtility");
+                return ex.Message;
+            }
+        }
+
+        /// <summary>
         /// Attempts a snapshot restore so that state matches the chain at <paramref name="targetHeight"/>.
         /// Blocks above the target are deleted (fork case — callers re-download the correct tip via
         /// BlockDownloadService.GetAllBlocks). For crash recovery pass the current tip height.
@@ -103,12 +117,7 @@ namespace VerifiedXCore.Utilities
             // The withdrawal requests this validator signed for go with the blocks above the target. They are held first
             // (SignedRequestCarry), before anything is wiped or deleted. A restore that cannot hold them, or cannot read
             // whether it signed for them, does not start: the chain stays as it is and the caller tries again.
-            try { VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.Hold(Block.GetBlocks().Query().Where(x => x.Height > targetHeight).ToEnumerable()); }
-            catch (Exception ex)
-            {
-                ErrorLogUtility.LogError($"[SnapshotRestore] The signed-for withdrawal requests in the blocks above {targetHeight} could not be held ({ex.Message}); the restore is not started.", "SnapshotRestoreUtility");
-                return false;
-            }
+            if (NotHeldAbove(targetHeight) != null) return false;
 
             _isRestoreRunning = true;
             await VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.WaitUntilStoppedAsync();

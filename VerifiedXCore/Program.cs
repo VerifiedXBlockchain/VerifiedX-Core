@@ -470,8 +470,15 @@ namespace VerifiedXCore
                 Console.WriteLine($"[REVERT] Reverting chain to height {revertToHeight.Value}...");
                 try
                 {
-                    var reverted = await SnapshotRestoreUtility.TryRestoreAsync(revertToHeight.Value);
-                    if (reverted)
+                    // Both ways delete the blocks above: what this validator signed for in them is held first, or nothing is done.
+                    var notHeld = rebuildStateRequested || SnapshotRestoreUtility.SlotFor(revertToHeight.Value) != null ? SnapshotRestoreUtility.NotHeldAbove(revertToHeight.Value) : null;
+                    var reverted = notHeld == null && await SnapshotRestoreUtility.TryRestoreAsync(revertToHeight.Value);
+                    if (notHeld != null)
+                    {
+                        Console.WriteLine($"[REVERT] REFUSED: the withdrawal requests and vault re-keys in the blocks above {revertToHeight.Value} that this validator signed for could not be saved ({notHeld}).");
+                        Console.WriteLine($"[REVERT] Nothing was deleted. Check that the disk is healthy and not full, then restart with the same arguments.");
+                    }
+                    else if (reverted)
                     {
                         // Trim blockchain headers to match the reverted block store.
                         var revertBlockchain = Blockchain.GetBlockchain();

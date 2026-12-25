@@ -13,6 +13,19 @@ namespace VerifiedXCore.Tests
     /// </summary>
     internal static class TestStores
     {
+        /// <summary>How often the text stands in the error log. It is written behind its caller: waited for until it is there as often as expected, and a moment more.</summary>
+        internal static int TimesInTheErrorLog(string text, int expected)
+        {
+            int Times() => System.IO.Directory.EnumerateFiles(Globals.CustomPath!, "errorlog.txt", System.IO.SearchOption.AllDirectories).Sum(file =>
+            {
+                using var from = new System.IO.StreamReader(new System.IO.FileStream(file, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.ReadWrite));
+                return from.ReadToEnd().Split(text).Length - 1;
+            });
+            System.Threading.SpinWait.SpinUntil(() => Times() >= expected, 10_000);
+            System.Threading.Thread.Sleep(300);
+            return Times();
+        }
+
         internal static TimeSpan Patience = TimeSpan.FromSeconds(60);
 
         /// <summary>For a test that fills the pool by itself: the node takes nothing more into it while so much waits for the disk.</summary>
