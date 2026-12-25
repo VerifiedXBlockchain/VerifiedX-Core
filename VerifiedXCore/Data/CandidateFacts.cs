@@ -68,6 +68,8 @@ namespace VerifiedXCore.Data
         private CandidateFacts(Transaction tx, long height)
         {
             System.Threading.Interlocked.Increment(ref _readsForTests);
+            ReadingForTests?.Invoke(tx);
+            using var once = TextReads.Holding(tx.Data); // each way the facts read the text, read once
             ReadAt = height;
             Clock = Safe(() => ClockRules.ReadClockFacts(tx), new ClockRules.ClockFacts(null, null, null, null, null, null, false));
             Groups = MempoolSizeUtility.GroupsOf(tx, height);
@@ -175,6 +177,32 @@ namespace VerifiedXCore.Data
             return i < heights.Length && heights[i] <= high;
         }
 
+        /// <summary>Whether this node holds the facts of the row with <paramref name="hash"/>.</summary>
+        public static bool Holds(string? hash) => !string.IsNullOrEmpty(hash) && ByHash.ContainsKey(hash);
+
+        /// <summary>
+        /// Reads the facts of those of <paramref name="rows"/> it holds none of (rows the pool kept over a restart): finality votes,
+        /// the Bitcoin attestation's transactions and exit controls first, then the oldest by arrival (MempoolSizeUtility.ArrivalKey),
+        /// until <paramref name="mostMs"/> of <paramref name="clock"/> are used (always one). Returns the hashes left unread.
+        /// </summary>
+        internal static HashSet<string> ReadMissing(IReadOnlyList<Transaction> rows, long mostMs, Func<long> clock)
+        {
+            var missing = rows.Where(t => !string.IsNullOrEmpty(t.Hash) && !ByHash.ContainsKey(t.Hash)).ToList();
+            var left = new HashSet<string>(StringComparer.Ordinal);
+            if (missing.Count == 0) return left;
+            var started = clock();
+            var read = 0;
+            foreach (var tx in missing
+                .OrderBy(t => MempoolSizeUtility.AheadOfRecovers(t) || VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(t.TransactionType) ? 0 : 1)
+                .ThenBy(MempoolSizeUtility.ArrivalKey))
+            {
+                if (read > 0 && clock() - started >= mostMs) { left.Add(tx.Hash); continue; }
+                Note(tx);
+                read++;
+            }
+            return left;
+        }
+
         /// <summary>Reads the facts of a transaction the mempool has just taken.</summary>
         public static void Note(Transaction tx)
         {
@@ -196,6 +224,8 @@ namespace VerifiedXCore.Data
         }
 
         internal static int CountForTests => ByHash.Count;
+        /// <summary>Test seam: runs as a row's facts are read.</summary>
+        internal static Action<Transaction>? ReadingForTests;
         /// <summary>How many times a row's text was read (tests).</summary>
         internal static long ReadsForTests => System.Threading.Interlocked.Read(ref _readsForTests);
         private static long _readsForTests;

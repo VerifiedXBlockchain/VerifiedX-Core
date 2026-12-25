@@ -793,7 +793,7 @@ namespace VerifiedXCore.Services
         {
             if (tx?.TransactionType != TransactionType.RESERVE || string.IsNullOrEmpty(tx.Data))
                 return false;
-            try { return JObject.Parse(tx.Data)["Function"]?.ToObject<string?>() == "Recover()"; }
+            try { return TextReads.ObjectParse(tx.Data)["Function"]?.ToObject<string?>() == "Recover()"; }
             catch { return false; }
         }
 

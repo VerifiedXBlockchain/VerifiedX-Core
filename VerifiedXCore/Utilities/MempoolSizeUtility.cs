@@ -162,6 +162,12 @@ namespace VerifiedXCore.Utilities
         public static long PartOf(long whole, Lane lane) => whole * LaneEighths[(int)lane] / 8;
 
         /// <summary>
+        /// The most of a proposal's time that goes to reading the facts of rows it holds none of yet (after a restart, before the
+        /// background read reached them, CandidateFacts.ReadMissing): those it does not reach wait for the next proposal.
+        /// </summary>
+        public const long FactsReadMsPerProposal = 500;
+
+        /// <summary>
         /// Bitcoin reports and rewinds (a report, a rewind, a stalled report), and vault re-keys: signed by the validators, one a
         /// block (a re-key one a vault), up to BtcAttestRules.MaxReportTxBytes, and what the chain's view of Bitcoin, and a vault
         /// whose key holders leave, wait on; a re-key of 512 participants (about 390 KB) fits no lane's part. They are the priority lane's first and

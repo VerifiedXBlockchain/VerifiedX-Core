@@ -140,7 +140,7 @@ namespace VerifiedXCore.Services
             var read = false;
             try
             {
-                var first = Newtonsoft.Json.JsonConvert.DeserializeObject<JArray>(txData)![0];
+                var first = TextReads.DeserializeArray(txData)![0];
                 function = (string?)first["Function"];
                 uid = (string?)first["ContractUID"];
                 read = true;
@@ -150,7 +150,7 @@ namespace VerifiedXCore.Services
             {
                 if (!read)
                 {
-                    var obj = JObject.Parse(txData);
+                    var obj = TextReads.ObjectParse(txData);
                     uid = obj["ContractUID"]?.ToObject<string?>();
                     function = obj["Function"]?.ToObject<string?>();
                 }
@@ -2451,7 +2451,7 @@ namespace VerifiedXCore.Services
         {
             if (string.IsNullOrEmpty(txData) || !txData.Contains("\"Data\"")) yield break;
             JToken root;
-            try { root = JToken.Parse(txData); } catch { yield break; }
+            try { root = TextReads.TokenParse(txData); } catch { yield break; }
             var items = root is JArray arr ? arr.ToList() : new List<JToken> { root };
             foreach (var item in items)
                 if (item is JObject obj && obj["Data"] is JValue v && v.Type == JTokenType.String && !string.IsNullOrEmpty((string?)v))

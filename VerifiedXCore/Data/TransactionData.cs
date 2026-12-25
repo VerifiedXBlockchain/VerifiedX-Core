@@ -939,9 +939,12 @@ namespace VerifiedXCore.Data
 
             // Earliest registration per name first, over the whole pool: a backdated registration could otherwise be taken while
             // the earlier one for its name waits. The rest lane's turns start from the previous block's hash.
+            // Rows whose facts this node has not read yet (kept over a restart) do not compete: some are read now, for a bounded
+            // share of the proposal's time, and the rest wait for the next proposal or the background read.
             var cutStarted = ProposalMilliseconds();
-            var cut = new MempoolSizeUtility.BlockCut(EarliestRegistrationPerName(memPoolTxList), Globals.LastBlock?.Hash);
-            var cutMs = ProposalMilliseconds() - cutStarted; // the lanes' orders: counted in the lanes' time below
+            var unread = CandidateFacts.ReadMissing(memPoolTxList, MempoolSizeUtility.FactsReadMsPerProposal, ProposalMilliseconds);
+            var cut = new MempoolSizeUtility.BlockCut(EarliestRegistrationPerName(unread.Count == 0 ? memPoolTxList : memPoolTxList.Where(t => !unread.Contains(t.Hash)).ToList()), Globals.LastBlock?.Hash);
+            var cutMs = ProposalMilliseconds() - cutStarted; // the facts read and the lanes' orders: counted in the lanes' time below
 
             var approvedMemPoolList = new List<Transaction>();
             // Bridge conflicts within the batch we are about to propose: the block-level guard

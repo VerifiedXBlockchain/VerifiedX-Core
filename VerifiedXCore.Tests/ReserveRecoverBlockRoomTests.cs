@@ -1543,5 +1543,81 @@ namespace VerifiedXCore.Tests
 
             Assert.True(where.Count == 0, $"{where.Count} reads: " + string.Join(" | ", where.GroupBy(w => w).OrderByDescending(g => g.Count()).Select(g => $"{g.Count()} x {g.Key}")));
         }
+
+        /// <summary>
+        /// After a restart the pool holds rows whose facts are not read yet. A proposal reads some of them, for at most
+        /// MempoolSizeUtility.FactsReadMsPerProposal of its clock, finality votes, attestations and exit controls first and then
+        /// the oldest; the rest do not compete and wait for the next proposal, which reads more. A row read is not read again.
+        /// </summary>
+        [Fact]
+        public async Task AfterARestart_AProposalReadsSomeRowsFactsAndTheRestWait()
+        {
+            var clock = 0L;
+            var (priorClock, priorRead) = (TransactionData.ProposalMilliseconds, CandidateFacts.ReadingForTests);
+            try
+            {
+                var now = TimeUtil.GetTime();
+                var rows = Enumerable.Range(0, 60).Select(i => Paying(Funded(), now - 600 + i)).ToList();
+                foreach (var tx in rows) Pooled(tx);
+                CandidateFacts.ForgetAllForTests(); // as after a restart
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+                TransactionData.ProposalMilliseconds = () => Interlocked.Read(ref clock);
+                CandidateFacts.ReadingForTests = _ => Interlocked.Add(ref clock, MempoolSizeUtility.FactsReadMsPerProposal / 20); // 20 a proposal
+                var before = CandidateFacts.ReadsForTests;
+
+                var first = await TransactionData.ProcessTxPool();
+
+                var readFirst = CandidateFacts.ReadsForTests - before;
+                Assert.InRange(readFirst, 20, 21);
+                Assert.All(first, t => Assert.Contains(t.Hash, rows.Take((int)readFirst).Select(r => r.Hash))); // the oldest, read
+                Assert.All(rows.Skip((int)readFirst), r => Assert.True(InPool(r))); // waiting, not dropped
+                foreach (var t in first) TransactionData.GetPool().DeleteManySafe(x => x.Hash == t.Hash);
+                var second = await TransactionData.ProcessTxPool();
+                Assert.InRange(CandidateFacts.ReadsForTests - before, 40, 42);
+                Assert.NotEmpty(second);
+            }
+            finally { (TransactionData.ProposalMilliseconds, CandidateFacts.ReadingForTests) = (priorClock, priorRead); }
+        }
+
+        /// <summary>
+        /// The start-up read of the pool's facts (MempoolCleanupService.ReadPoolFacts) reads, a pass at a time inside
+        /// DbBackgroundWork, the facts of every row the pool kept, until none is left.
+        /// </summary>
+        [Fact]
+        public void TheStartUpRead_ReadsEveryRowsFacts()
+        {
+            var now = TimeUtil.GetTime();
+            var rows = Enumerable.Range(0, 30).Select(i => Paying(Funded(), now - 600 + i)).ToList();
+            foreach (var tx in rows) Pooled(tx);
+            CandidateFacts.ForgetAllForTests();
+            Assert.DoesNotContain(rows, r => CandidateFacts.Holds(r.Hash));
+            var passes = 0;
+            while (MempoolCleanupService.ReadPoolFacts() is var left && left != 0) { Assert.True(left > 0); Assert.True(++passes < 30); }
+            Assert.All(rows, r => Assert.True(CandidateFacts.Holds(r.Hash)));
+        }
+
+        /// <summary>
+        /// A row's facts read its text once for each way it is read (an array, an object, a token), however many facts ask for it:
+        /// a dense row of any kind is parsed at most three times (TextReads), where each fact parsed it again before.
+        /// </summary>
+        [Fact]
+        public void ARowsFacts_ReadItsTextOnceForEachWayItIsRead()
+        {
+            var pad = Enumerable.Repeat(0, 14_000);
+            foreach (var (type, data) in new[]
+            {
+                (TransactionType.TX, JsonConvert.SerializeObject(new { Pad = pad })),
+                (TransactionType.FTKN_TX, JsonConvert.SerializeObject(new { Function = "TokenTransfer()", ContractUID = "abc:1", Amount = 1M, Pad = pad })),
+                (TransactionType.RESERVE, JsonConvert.SerializeObject(new { Function = "Recover()", RecoveryAddress = "xA", Pad = pad })),
+                (TransactionType.NFT_TX, JsonConvert.SerializeObject(new[] { new { Function = "Transfer()", ContractUID = "abc:1", Pad = pad } })),
+            })
+            {
+                var tx = new Transaction { Hash = Guid.NewGuid().ToString("N"), FromAddress = "xA", ToAddress = "xB", TransactionType = type, Data = data, Timestamp = 1 };
+                var (parsed, asked) = (TextReads.ParsesForTests, TextReads.AskedForTests);
+                CandidateFacts.Of(tx);
+                Assert.True(TextReads.AskedForTests - asked > 3, $"{type}: asked {TextReads.AskedForTests - asked}");
+                Assert.InRange(TextReads.ParsesForTests - parsed, 1, 3);
+            }
+        }
     }
 }
