@@ -270,6 +270,7 @@ namespace VerifiedXCore.Data
             DB_VBTCWithdrawalRequests = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_VBTC_WITHDRAWAL_REQUESTS, Connection = ConnectionType.Direct, ReadOnly = false });
             DB_vBTC = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_VBTC, Connection = ConnectionType.Direct, ReadOnly = false });
             VerifiedXCore.Bitcoin.Models.VBTCWithdrawalCancellation.EnsureIndexes(DB_vBTC);
+            VerifiedXCore.Bitcoin.Models.BridgeLockRecord.EnsureIndexes(DB_vBTC);
             DB_Shares = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_SHARES, Connection = ConnectionType.Direct, ReadOnly = false });
             DB_Privacy = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_PRIVACY, Connection = ConnectionType.Direct, ReadOnly = false }, mapper);
             DB_BtcAttest = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_BTC_ATTEST, Connection = ConnectionType.Direct, ReadOnly = false }, mapper);
@@ -343,6 +344,7 @@ namespace VerifiedXCore.Data
                 scTrei.EnsureIndex(SmartContractStateTrei.LedgerIndexName, SmartContractStateTrei.LedgerIndexExpression);
                 scTrei.EnsureIndex(SmartContractStateTrei.NamedIndexName, SmartContractStateTrei.NamedIndexExpression);
                 vaultLedger.EnsureIndex(VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.HolderIndexName, VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.HolderIndexExpression);
+                scTrei.EnsureIndex(SmartContractStateTrei.MinterIndexName, SmartContractStateTrei.MinterIndexExpression); // for a wallet's restore
             }
             catch (Exception ex) { ErrorLogUtility.LogError($"Contract owner and ledger holder indexes: {ex.Message}", "DbContext.Initialize()"); }
             // The holder count's claims (Globals.VaultFiguresHeight): by height for the snapshot's diff copy and the rollback's check.
@@ -673,6 +675,7 @@ namespace VerifiedXCore.Data
             EnsureWithdrawalRequestIndexes("DbContext.MigrateDbNewChainRef()");
             DB_vBTC = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_VBTC, Connection = ConnectionType.Direct, ReadOnly = false });
             VerifiedXCore.Bitcoin.Models.VBTCWithdrawalCancellation.EnsureIndexes(DB_vBTC);
+            VerifiedXCore.Bitcoin.Models.BridgeLockRecord.EnsureIndexes(DB_vBTC);
             DB_Shares = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_SHARES, Connection = ConnectionType.Direct, ReadOnly = false });
             DB_Privacy = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_PRIVACY, Connection = ConnectionType.Direct, ReadOnly = false }, mapper);
             DB_BtcAttest = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_BTC_ATTEST, Connection = ConnectionType.Direct, ReadOnly = false }, mapper);

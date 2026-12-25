@@ -71,8 +71,15 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             }
         }
 
+        /// <summary>
+        /// Set, for its own calls, by who asks a server several things at once just after it answered. One that fails then can be one more
+        /// than the server takes from an address, so it is not counted: whether the server is up, the next call by itself tells.
+        /// </summary>
+        internal static readonly AsyncLocal<bool> FailuresTellNothing = new();
+
         public static void ReportFailure(ClientSettings server, string? reason)
         {
+            if (FailuresTellNothing.Value) return;
             TimeSpan cooldown;
             ulong failures;
             lock (_lock)
@@ -123,6 +130,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             }
             catch (Exception ex)
             {
+                client.Dispose(); // a call given up here would hold its connection until its own timeout, and servers count those
                 ReportFailure(server, ex.Message);
                 return (false, default!);
             }

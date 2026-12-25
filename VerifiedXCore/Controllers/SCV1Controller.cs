@@ -128,10 +128,6 @@ namespace VerifiedXCore.Controllers
                 List<SmartContractStateTrei> scStateMainList = new List<SmartContractStateTrei>();
                 ConcurrentBag<SmartContractStateTrei> scStateMainBag = new ConcurrentBag<SmartContractStateTrei>();
 
-                var maxIndex = pageNumber * 9;
-                var startIndex = ((maxIndex - 9));
-                var range = 9;
-
                 if (search != "" && search != "~")
                 {
                     if (search != null)
@@ -175,10 +171,7 @@ namespace VerifiedXCore.Controllers
 
                 var scStateCount = scStateMainList.Count();
 
-                if (maxIndex > scStateCount)
-                    range = (range - (maxIndex - scStateCount));
-
-                scStateMainList = scStateMainList.GetRange(startIndex, range);
+                scStateMainList = PageOf(scStateMainList, pageNumber);
 
                 if (scStateMainList.Count > 0)
                 {
@@ -264,10 +257,6 @@ namespace VerifiedXCore.Controllers
                 List<SmartContractStateTrei> scStateMainList = new List<SmartContractStateTrei>();
                 ConcurrentBag<SmartContractStateTrei> scStateMainBag = new ConcurrentBag<SmartContractStateTrei>();
 
-                var maxIndex = pageNumber * 9;
-                var startIndex = ((maxIndex - 9));
-                var range = 9;
-
                 if (search != "" && search != "~")
                 {
                     if (search != null)
@@ -294,6 +283,7 @@ namespace VerifiedXCore.Controllers
 
                 foreach (var sc in scs)
                 {
+                    if (VerifiedXCore.Trillium.ContractRequestReads.CallerGone) throw new OperationCanceledException(); // as in ReadForList
                     var scState = scStateTrei.FindOne(x => x.SmartContractUID == sc.SmartContractUID);
                     if (scState != null)
                     {
@@ -336,10 +326,7 @@ namespace VerifiedXCore.Controllers
 
                 var scStateCount = scStateMainList.Count();
 
-                if (maxIndex > scStateCount)
-                    range = (range - (maxIndex - scStateCount));
-
-                scStateMainList = scStateMainList.GetRange(startIndex, range);
+                scStateMainList = PageOf(scStateMainList, pageNumber);
 
                 if (scStateMainList.Count > 0)
                 {
@@ -410,10 +397,6 @@ namespace VerifiedXCore.Controllers
                 }
 
 
-                var maxIndex = pageNumber * 9;
-                var startIndex = ((maxIndex - 9));
-                var range = 9;
-
                 foreach (var sc in scs)
                 {
                     var scStateTrei = SmartContractStateTrei.GetSmartContractState(sc.SmartContractUID);
@@ -434,10 +417,7 @@ namespace VerifiedXCore.Controllers
 
                 var scscMainListCount = scMainList.Count();
 
-                if (maxIndex > scscMainListCount)
-                    range = (range - (maxIndex - scscMainListCount));
-
-                scMainList = scMainList.GetRange(startIndex, range);
+                scMainList = PageOf(scMainList, pageNumber);
 
                 if (scMainList.Count() > 0)
                 {
@@ -461,6 +441,10 @@ namespace VerifiedXCore.Controllers
             return output;
         }
 
+        /// <summary>The nine of a list's entries that are its page <paramref name="pageNumber"/>, none when it has no such page.</summary>
+        private static List<T> PageOf<T>(List<T> entries, int pageNumber) =>
+            pageNumber < 1 ? new List<T>() : entries.Skip((int)Math.Min((pageNumber - 1L) * 9, entries.Count)).Take(9).ToList();
+
         /// <summary>
         /// A contract in state as the wallet's lists show it. One whose code cannot be read is listed by its id, with a note, and
         /// does not cost the list the others. Its entry has every field a readable one has: a wallet that misses one can drop the
@@ -472,6 +456,7 @@ namespace VerifiedXCore.Controllers
         private static SmartContractMain ReadForList(SmartContractStateTrei scState, out bool isDynamic)
         {
             isDynamic = false;
+            if (VerifiedXCore.Trillium.ContractRequestReads.CallerGone) throw new OperationCanceledException(); // ends the list: nobody waits for it
             try
             {
                 var scMain = SmartContractMain.ReadStored(scState);
