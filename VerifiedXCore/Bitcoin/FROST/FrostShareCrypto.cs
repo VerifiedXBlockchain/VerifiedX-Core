@@ -151,7 +151,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// </summary>
         public static string? VerifiedPublicKey(string address)
         {
-            var pub = Services.VBTCValidatorRegistry.GetValidator(address)?.FrostPublicKey;
+            var pub = UnlistedSeats.Find(address)?.FrostPublicKey;
             return IsOwnKey(pub, address) ? pub : null;
         }
 

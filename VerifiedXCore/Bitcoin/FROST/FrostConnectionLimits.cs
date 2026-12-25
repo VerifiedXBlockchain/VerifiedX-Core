@@ -187,6 +187,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                     if (!listed.Contains(holder) && (signed || !unlisted.ContainsKey(holder))) unlisted[holder] = at;
             }
             catch (Exception ex) { ErrorLogUtility.LogError($"The holders' kept addresses could not be read: {ex.Message}", "FrostConnectionLimits.FundedValidatorAddresses"); }
+            // And a seat that no block of the window carries a heartbeat of, which still takes part in key ceremonies, at the one its seat keeps.
+            foreach (var seat in UnlistedSeats.At(height).Values)
+                if (!listed.Contains(seat.ValidatorAddress)) unlisted.TryAdd(seat.ValidatorAddress, seat.IPAddress);
             foreach (var (validator, at) in unlisted)
                 if (HoldsLockedBond(validator) && IPAddress.TryParse(at, out var ip))
                     addresses.Add(RemoteIp.Text(ip)!);

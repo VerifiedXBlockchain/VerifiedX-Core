@@ -2247,7 +2247,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             if (string.IsNullOrEmpty(leaderAddress)) return "A re-key's ceremony needs a leader.";
             var eligible = mayHoldAShare ?? (a =>
             {
-                var v = VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetValidator(a);
+                var v = UnlistedSeats.Find(a);
                 return v?.IsActive == true && VerifiedXCore.Services.ValidatorBond.CeremonyEligible(new[] { v }, (Globals.LastBlock?.Height ?? 0) + 1).Count > 0;
             });
             return eligible(leaderAddress) ? null : "A re-key's ceremony is led by an active vBTC validator whose stake has been bonded for the minimum age.";

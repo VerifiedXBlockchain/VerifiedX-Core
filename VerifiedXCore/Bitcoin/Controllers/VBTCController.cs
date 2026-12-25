@@ -280,7 +280,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
                 // Get candidate validators — these are all known active validators.
                 // Some may be offline. We probe reachability to filter to only online ones.
-                var allValidators = VerifiedXCore.Services.ValidatorBond.CeremonyEligible(Services.VBTCValidatorRegistry.GetPublicValidators(), (Globals.LastBlock?.Height ?? 0) + 1);   // S3C §7.1: exclusion-only (public mints never use S3C validators); NEW-26 (follow-up): funded only
+                var allValidators = FrostDkgAttestation.PublicAtTip();   // S3C §7.1: exclusion-only (public mints never use S3C validators); NEW-26 (follow-up): funded only
 
                 if (allValidators == null || !allValidators.Any())
                 {
@@ -951,7 +951,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
             {
                 allValidators = ceremony.IsS3C
                     ? Services.S3CService.GetValidatorsForCeremony()
-                    : VerifiedXCore.Services.ValidatorBond.CeremonyEligible(Services.VBTCValidatorRegistry.GetPublicValidators(), (Globals.LastBlock?.Height ?? 0) + 1); // NEW-26 (follow-up): funded only
+                    : FrostDkgAttestation.PublicAtTip(); // NEW-26 (follow-up): funded only
             }
             catch (Exception s3cEx)
             {
@@ -4249,7 +4249,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     return JsonConvert.SerializeObject(new { Success = false, Message = CoordinatorKeysFull });
 
                 // Probe validators
-                var allValidators = VerifiedXCore.Services.ValidatorBond.CeremonyEligible(Services.VBTCValidatorRegistry.GetPublicValidators(), (Globals.LastBlock?.Height ?? 0) + 1);   // S3C §7.1: exclusion-only (public mints never use S3C validators); NEW-26 (follow-up): funded only
+                var allValidators = FrostDkgAttestation.PublicAtTip();   // S3C §7.1: exclusion-only (public mints never use S3C validators); NEW-26 (follow-up): funded only
                 if (allValidators == null || !allValidators.Any())
                     return JsonConvert.SerializeObject(new { Success = false, Message = "No active validators available" });
 
@@ -4484,7 +4484,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                         ceremony.Status = CeremonyStatus.ValidatingValidators;
                         ceremony.ProgressPercentage = 5;
 
-                        var allValidators = VerifiedXCore.Services.ValidatorBond.CeremonyEligible(Services.VBTCValidatorRegistry.GetPublicValidators(), (Globals.LastBlock?.Height ?? 0) + 1);   // S3C §7.1: exclusion-only (public mints never use S3C validators); NEW-26 (follow-up): funded only
+                        var allValidators = FrostDkgAttestation.PublicAtTip();   // S3C §7.1: exclusion-only (public mints never use S3C validators); NEW-26 (follow-up): funded only
                         if (allValidators == null || !allValidators.Any())
                         {
                             ceremony.Status = CeremonyStatus.Failed;
