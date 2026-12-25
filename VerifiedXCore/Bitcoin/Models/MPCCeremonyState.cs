@@ -142,6 +142,9 @@ namespace VerifiedXCore.Bitcoin.Models
         /// </summary>
         public bool IsS3C { get; set; }
 
+        /// <summary>It waits its turn beside the other creations this node runs (FrostMPCService.TurnToCreate), and has asked no validator yet.</summary>
+        public bool WaitsItsTurn { get; set; }
+
         public MPCCeremonyState()
         {
             ValidatorSnapshot = new List<string>();
