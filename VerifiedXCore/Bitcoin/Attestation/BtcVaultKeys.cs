@@ -1211,11 +1211,25 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// another block on another branch, and a re-key made there must still name this key (<see cref="SiblingTarget"/>).
         /// A re-key of the current key is still held to its ceremony having run after the key fell due here.
         /// </summary>
-        public static string NextKeyHex(VaultDepositScriptRow key) =>
+        public static string NextKeyHex(VaultDepositScriptRow key) => NextKeyHex(key, key.RekeyDueSinceVfxHeight);
+
+        private static string NextKeyHex(VaultDepositScriptRow key, long dueSince) =>
             Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
-                key.RekeyDueSinceVfxHeight >= Globals.ReplacedKeyCoinsHeight
+                dueSince >= Globals.ReplacedKeyCoinsHeight
                     ? $"VFX-VAULT-REKEY|{key.SmartContractUID}|{key.Generation + 1}"
-                    : $"VFX-VAULT-REKEY|{key.SmartContractUID}|{key.Generation + 1}|{key.RekeyDueSinceVfxHeight}")))[..32].ToLowerInvariant();
+                    : $"VFX-VAULT-REKEY|{key.SmartContractUID}|{key.Generation + 1}|{dueSince}")))[..32].ToLowerInvariant();
+
+        /// <summary>
+        /// The first parts a UID of a recorded key's successor can have for the chain to take it, now or later: the one fixed
+        /// when the key fell due here, and the one of a key that falls due from <see cref="Globals.ReplacedKeyCoinsHeight"/>.
+        /// A re-key has no latest time: one made for a key due now can be recorded in a month, and one made for a key replaced
+        /// since is recorded beside its successor (<see cref="SiblingTarget"/>).
+        /// </summary>
+        internal static IEnumerable<string> SuccessorHexes(VaultDepositScriptRow key)
+        {
+            if (key.RekeyDueSinceVfxHeight > 0) yield return NextKeyHex(key);
+            if (key.RekeyDueSinceVfxHeight < Globals.ReplacedKeyCoinsHeight) yield return NextKeyHex(key, long.MaxValue);
+        }
 
         private static long _lastKeyUidTime;
 
@@ -1264,6 +1278,26 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (uid.IndexOf(':') != 32 || !long.TryParse(KeyUidTime(uid), out var time) || string.IsNullOrEmpty(leaderAddress)) return "the re-key's UID does not read as one";
             return uid.EndsWith(LeaderDigits(leaderAddress, time), StringComparison.Ordinal) && uid.Length == 33 + time.ToString().Length + 6
                 ? null : "the re-key's UID was made by another leader";
+        }
+
+        /// <summary>
+        /// The ceremonies one leader has finished here for one due key, at most. The share of each is kept, as the chain can
+        /// record any of them (<see cref="SuccessorHexes"/>), so what a leader can have kept by never sending its re-keys
+        /// needs an end. A validator leads a few an hour at most, and one that is recorded is the last: it would take months
+        /// of ceremonies that all finish and are all refused by the chain to get here.
+        /// </summary>
+        internal static int MaxFinishedPerLeader = 5_000;
+
+        /// <summary>
+        /// Why a validator does not join another re-key ceremony of <paramref name="leaderAddress"/> for this vault's due key:
+        /// it keeps the shares of <see cref="MaxFinishedPerLeader"/> that this leader finished for it. Null when it may.
+        /// </summary>
+        public static string? FinishedCeremoniesRefusal(string? vaultUid, string? leaderAddress)
+        {
+            if (BtcAttestStore.ScriptRowForVault(vaultUid) is not { } key) return null;
+            var finished = VerifiedXCore.Bitcoin.FROST.Models.FrostValidatorKeyStore.IdsStartingWith(NextKeyHex(key) + ":");
+            return finished.Count >= MaxFinishedPerLeader && finished.Count(uid => KeyUidLeaderRefusal(uid, leaderAddress) == null) >= MaxFinishedPerLeader
+                ? $"this leader has finished {MaxFinishedPerLeader} key ceremonies for vault {vaultUid}'s next key here and none is recorded" : null;
         }
 
         /// <summary>The vault whose due key's successor a UID would be (its first part is that key's <see cref="NextKeyHex"/>); null when none.</summary>

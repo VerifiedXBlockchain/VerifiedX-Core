@@ -1033,7 +1033,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // only at the share every re-key uses: a leader chooses neither the vault nor the threshold.
                             if (!string.IsNullOrEmpty(request.RekeyOf))
                             {
-                                var rekeyRefusal = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.RekeyCeremonyRefusal(request.RekeyOf, request.RequiredThreshold, request.ParticipantAddresses);
+                                var rekeyRefusal = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.RekeyCeremonyRefusal(request.RekeyOf, request.RequiredThreshold, request.ParticipantAddresses)
+                                    ?? VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.FinishedCeremoniesRefusal(request.RekeyOf, request.LeaderAddress);
                                 if (rekeyRefusal != null)
                                 {
                                     context.Response.StatusCode = StatusCodes.Status409Conflict;

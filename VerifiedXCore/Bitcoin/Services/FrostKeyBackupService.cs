@@ -1351,7 +1351,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// no kept vault contract row's, and named in the text of no contract on chain (<see cref="VerifiedXCore.Bitcoin.FROST.KeysNamedOnChain"/>):
         /// a vault whose code cannot be run now says its key there only. When in doubt the share is kept: a deleted share cannot be had back.
         /// A ceremony's vault is minted soon after it or never, so these are the shares of ceremonies led and abandoned; a share of any key
-        /// the chain records is never deleted. Only on a node synced with the chain, whose vault keys can be read. The contracts' text is
+        /// the chain records is never deleted. Nor is one of a key the chain may yet record: a re-key's ceremony, whose id begins as the chain
+        /// fixed it for the successor of a vault's key (<see cref="VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.SuccessorHexes"/>), or a key
+        /// recorded in a block a rewind removed (<see cref="VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.HeldKeys"/>). Only on a node synced with the chain, whose vault keys can be read. The contracts' text is
         /// read only when there is a share to delete, a step at a time with a rest after each. While the vaults' keys are still being read
         /// (contracts made since they were last asked for) it asks again every <paramref name="askAgainMs"/>. Returns how many ids' shares were deleted.
         /// </summary>
@@ -1423,18 +1425,31 @@ namespace VerifiedXCore.Bitcoin.Services
             // on chain, and the vault contract rows kept before keys were recorded. A key in any of them is kept, also one
             // several contracts carry (left for an operator to bind). Any of them that cannot be read: nothing is deleted.
             var recordedKeys = new HashSet<string>(StringComparer.Ordinal);
+            var successors = new HashSet<string>(StringComparer.Ordinal); // how the id of a re-key's ceremony begins, for each recorded key
             vaults = VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.OnChainVaultKeys();
             recordedKeys.UnionWith(vaults.All()); // the keys themselves: a state wiped meanwhile for a restore takes none out
             foreach (var key in attest.GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow>(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts).FindAll())
+            {
                 recordedKeys.Add(VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.NormalizeKey(VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.GroupKey(key)));
+                successors.UnionWith(VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.SuccessorHexes(key));
+            }
             foreach (var contract in DbContext.DB_vBTC.GetCollection<VBTCContractV2>(DbContext.RSRV_VBTC_V2_CONTRACTS).FindAll())
                 recordedKeys.Add(VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.NormalizeKey(contract.FrostGroupPublicKey));
+            // Read after the recorded keys and before each id is looked up on chain: a rewind holds its re-keys before it takes
+            // their keys off the chain, and one is let go only once its key is recorded, so a key that moves meanwhile is in one.
+            var heldIds = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var (heldId, groupKey) in VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.HeldKeys())
+            {
+                heldIds.Add(heldId);
+                recordedKeys.Add(VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.NormalizeKey(groupKey));
+            }
             recordedKeys.Remove("");
             bool Recorded(string groupKey) => recordedKeys.Contains(VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.NormalizeKey(groupKey));
             foreach (var records in candidates.GroupBy(r => r.Uid, StringComparer.Ordinal))
             {
                 if (DbBackgroundWork.CloseRequested) break;
                 var uid = records.Key;
+                if (heldIds.Contains(uid) || (uid.IndexOf(':') == 32 && successors.Contains(uid[..32]))) continue;
                 // Every record under the id old enough, each with a group key no recorded vault key has.
                 if (records.Any(r => string.IsNullOrWhiteSpace(r.GroupKey) || Recorded(r.GroupKey))) continue;
                 if (FrostValidatorKeyStore.FiledUnder(uid).Count() != records.Count()) continue;
