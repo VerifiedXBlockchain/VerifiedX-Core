@@ -243,5 +243,81 @@ namespace VerifiedXCore.Tests
             Assert.InRange(charged, 1, 2);
             Assert.Equal(1, FrostSignatureChecks.FailedForTests("net:" + RemoteIp.Group(IPAddress.Parse(ForwardedFrom))));
         }
+
+        /// <summary>
+        /// The coordinator's own loop, and this validator's routes in the place of one validator: it takes the start, and its answer is lost on the
+        /// way; or it refuses the start for a reason that passes. The attempt fails, and the start is ended here all the same, without the next
+        /// attempt waiting for it. So is every start of an attempt that fails unexpectedly.
+        /// </summary>
+        [Theory]
+        [InlineData("its answer is lost")]
+        [InlineData("it refuses it")]
+        [InlineData("the attempt fails unexpectedly")]
+        public async Task AnAttemptThatFails_IsEndedWhereverItsStartWasSent(string why)
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var owner = Signers[3];
+            using var room = new FewPlaces(owner.Address);
+            var (key, first) = StartOfANamedCoordinator(owner) is var made ? (made.Coordinator, made.Start) : default;
+            var signed = Enumerable.Range(0, 3).Select(i =>
+            {
+                var from = i == 0 ? first : DelegatedStart(FrostDkgAttestation.NewContractUid(owner.Address), owner, key, sessionId: FrostDkgLeaderAuth.NewSessionId(owner.Address, key.Address));
+                return new PreSignedLeaderAuth { Coordinator = key, SessionId = from.SessionId, ContractUid = from.SmartContractUID, StartTimestamp = from.Timestamp, StartSignature = from.LeaderSignature, DelegationSignature = from.DelegationSignature };
+            }).ToList();
+            var (prior, priorLibrary) = (FrostMPCService.SigningHttpForTests, Globals.FrostFFIAvailable);
+            var way = new OneAnswerIsLost(server, Signers.Single(s => s.Address == Globals.ValidatorAddress), why);
+            try
+            {
+                Globals.FrostFFIAvailable = true;
+                FrostMPCService.RecentDkgFailures.Clear();
+                FrostMPCService.UnshownDkgFailures.Clear();
+                FrostMPCService.SigningHttpForTests = new HttpClient(way) { Timeout = TimeSpan.FromSeconds(10) };
+                var validators = Signers.Select((s, i) => new VBTCValidator { ValidatorAddress = s.Address, IPAddress = s.Address == Globals.ValidatorAddress ? "45.33.0.7" : $"45.33.1.{i + 1}", IsActive = true }).ToList();
+                var run = await FrostMPCService.CoordinateDKGCeremony(signed[0].ContractUid!, owner.Address, validators, 51, preSignedAuths: signed, participantShortfall: k => k >= Signers.Count ? null : $"Only {k}",
+                    progressCallback: (round, percent) => { if (why == "the attempt fails unexpectedly" && percent == 10) throw new InvalidOperationException("the wallet's page is gone"); });
+                Assert.Null(run.Result);
+                Assert.True(SpinWait.SpinUntil(() => way.Ends >= way.Starts, TimeSpan.FromSeconds(8)), $"{way.Starts} starts here, {way.Ends} ends");
+                Assert.DoesNotContain(FrostSessionStorage.DKGSessions.Values, s => s.LeaderAddress == owner.Address);
+                foreach (var start in way.Sent)
+                    Assert.Contains(FrostSessionStorage.DkgStartUsedReason, (await TryStart(server, ForwardedFrom, start)).Body);
+            }
+            finally
+            {
+                (FrostMPCService.SigningHttpForTests, Globals.FrostFFIAvailable) = (prior, priorLibrary);
+                FrostMPCService.RecentDkgFailures.Clear();
+                FrostMPCService.UnshownDkgFailures.Clear();
+            }
+        }
+
+        /// <summary>The network of <see cref="AnAttemptThatFails_IsEndedWhereverItsStartWasSent"/>: this validator is at 45.33.0.7, and the others take every start.</summary>
+        private sealed class OneAnswerIsLost : HttpMessageHandler
+        {
+            private readonly HttpMessageInvoker _here;
+            private readonly V _me;
+            private readonly string _why;
+            public readonly System.Collections.Concurrent.ConcurrentQueue<FrostDKGStartRequest> Sent = new();
+            public int Starts, Ends;
+            public OneAnswerIsLost(Microsoft.AspNetCore.TestHost.TestServer server, V me, string why) => (_here, _me, _why) = (new HttpMessageInvoker(server.CreateHandler()), me, why);
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel)
+            {
+                var (here, step) = (request.RequestUri!.Host == "45.33.0.7", request.RequestUri.AbsolutePath.Split('/')[3]);
+                HttpResponseMessage Says(HttpStatusCode status) => new(status) { Content = new StringContent(JsonConvert.SerializeObject(new { Success = status == HttpStatusCode.OK })) };
+                if (!here || step is not ("start" or "abort")) return Says(HttpStatusCode.OK);
+                if (step == "abort")
+                {
+                    var ended = await _here.SendAsync(request, cancel);
+                    Interlocked.Increment(ref Ends);
+                    return ended;
+                }
+                var start = JsonConvert.DeserializeObject<FrostDKGStartRequest>(await request.Content!.ReadAsStringAsync(cancel))!;
+                if (Sent.All(s => s.SessionId != start.SessionId)) { Sent.Enqueue(start); Interlocked.Increment(ref Starts); }
+                if (_why == "it refuses it") return Says(HttpStatusCode.Forbidden);
+                var answer = await _here.SendAsync(request, cancel);
+                Assert.Equal(HttpStatusCode.OK, answer.StatusCode);
+                return _why == "its answer is lost" ? throw new System.IO.IOException("lost on the way") : answer;
+            }
+        }
     }
 }
