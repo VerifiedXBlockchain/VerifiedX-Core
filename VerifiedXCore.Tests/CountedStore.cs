@@ -19,6 +19,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>The documents of a collection gone over since the last <see cref="Clear"/>.</summary>
         public int Read(string collection) { lock (_read) return _read.GetValueOrDefault(collection); }
+        /// <summary>Of the rows its queries gave since then, those that were given whole: with a contract's code.</summary>
+        public int WithCode(string collection) => Read(collection + " with code");
         /// <summary>How each query found its rows, for a failing test.</summary>
         public List<string> Plans { get; } = new();
         public void Clear() { lock (_read) { _read.Clear(); Plans.Clear(); } }
@@ -44,7 +46,11 @@ namespace VerifiedXCore.Tests
             var mode = plan["index"]["mode"].AsString;
             var byIndex = !mode.StartsWith("FULL", StringComparison.Ordinal) && !(plan["filters"] is BsonArray { Count: > 0 });
             Note(collection, byIndex ? 0 : _inner.Query(collection, new Query()).ToEnumerable().Count(), $"{collection}: {mode} {plan["filters"]}");
-            return new Rows(_inner.Query(collection, query), () => { if (byIndex) Note(collection, 1, null); });
+            return new Rows(_inner.Query(collection, query), row =>
+            {
+                if (byIndex) Note(collection, 1, null);
+                if (row is BsonDocument whole && whole.ContainsKey("ContractData")) Note(collection + " with code", 1, null);
+            });
         }
 
         private void Note(string collection, int documents, string? plan)
@@ -59,13 +65,13 @@ namespace VerifiedXCore.Tests
         private sealed class Rows : IBsonDataReader
         {
             private readonly IBsonDataReader _of;
-            private readonly Action _given;
-            public Rows(IBsonDataReader of, Action given) => (_of, _given) = (of, given);
+            private readonly Action<BsonValue> _given;
+            public Rows(IBsonDataReader of, Action<BsonValue> given) => (_of, _given) = (of, given);
             public BsonValue this[string field] => _of[field];
             public string Collection => _of.Collection;
             public BsonValue Current => _of.Current;
             public bool HasValues => _of.HasValues;
-            public bool Read() { var more = _of.Read(); if (more) _given(); return more; }
+            public bool Read() { var more = _of.Read(); if (more) _given(_of.Current); return more; }
             public void Dispose() => _of.Dispose();
         }
     }

@@ -989,11 +989,23 @@ function renderNFTs(nfts){
 }
 
 /* ---- vBTC ---- */
+/* All vBTC contracts of an address: an answer that has not all of them says where the next one goes on. */
+function fetchVBTC(addr,after,got){
+  return fetch('/wallet/api/vbtc/'+encodeURIComponent(addr)+(after?'?after='+after:'')).then(function(r){
+    var next=r.headers.get('X-Next');
+    return r.json().then(function(part){
+      if(!Array.isArray(part))throw new Error(part&&part.error||'no list');
+      got=(got||[]).concat(part);
+      return next?fetchVBTC(addr,next,got):got;
+    });
+  });
+}
 function loadVBTC(){
   if(!selAddr)return;
+  var addr=selAddr;
   el('vbtc-content').innerHTML='<div class=""ld""><span class=""spin""></span>Loading vBTC...</div>';
-  fetch('/wallet/api/vbtc/'+encodeURIComponent(selAddr)).then(function(r){return r.json();}).then(renderVBTC)
-    .catch(function(){el('vbtc-content').innerHTML='<div class=""empty""><div class=""empty-icon"">&#9888;</div><div>Failed to load vBTC</div></div>';});
+  fetchVBTC(addr).then(function(contracts){if(addr===selAddr)renderVBTC(contracts);})
+    .catch(function(){if(addr===selAddr)el('vbtc-content').innerHTML='<div class=""empty""><div class=""empty-icon"">&#9888;</div><div>Failed to load vBTC</div></div>';});
 }
 
 function renderVBTC(contracts){
@@ -1897,8 +1909,10 @@ var vbtcPrivContracts=[];var selVbtcPrivSc=null;
 
 function loadVbtcPrivacy(){
   if(!selAddr||!selZfx)return;
-  fetch('/wallet/api/vbtc/'+encodeURIComponent(selAddr)).then(function(r){return r.json();}).then(function(contracts){
-    vbtcPrivContracts=contracts||[];
+  var addr=selAddr;
+  fetchVBTC(addr).then(function(contracts){
+    if(addr!==selAddr)return;
+    vbtcPrivContracts=contracts;
     var sel=el('vbtc-priv-sc-sel');
     sel.innerHTML='';
     if(!vbtcPrivContracts.length){
@@ -1921,6 +1935,7 @@ function loadVbtcPrivacy(){
     loadVbtcPrivBalance(selZfx,selVbtcPrivSc);
     loadVbtcPoolState(selVbtcPrivSc);
   }).catch(function(){
+    if(addr!==selAddr)return;
     el('vbtc-priv-bal-num').innerHTML='-- <span>vBTC</span>';
     el('vbtc-priv-notes').textContent='Failed to load vBTC contracts';
   });

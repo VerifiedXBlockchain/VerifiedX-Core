@@ -4997,7 +4997,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 // holds only this node's wallet's contracts, so any other address saw missing balances.
                 var contracts = Services.VBTCChainView.VaultsFor(address, out var complete)
                     .Where(uid => string.CompareOrdinal(uid, after) > 0).OrderBy(uid => uid, StringComparer.Ordinal).ToList();
-                var (share, codeReads) = (Services.VBTCChainView.PassShare.OfItsVaults(), new Services.VBTCChainView.PassShare());
+                var (share, codeReads) = (Services.VBTCChainView.PassShare.OfItsVaults(inParts: true), new Services.VBTCChainView.PassShare());
+                var deposits = new Services.DepositsAhead(address, contracts, share);
                 string? last = null, next = null;
                 //SCLogUtility.Log($"VBTC-TRACE [5-BalanceQuery]: GetAllVBTCBalances({address}) — local VBTCContractV2 records: {contracts?.Count ?? 0}",
                 //    "VBTCController.GetAllVBTCBalances()");
@@ -5007,6 +5008,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     {
                         if (!share.Another()) { next = last; break; }
                         last = scUID;
+                        await deposits.BeforeAsync(scUID);
 
                         // Get contract state from State Trei to calculate current balance
                         var scState = SmartContractStateTrei.GetSmartContractState(scUID);
@@ -5533,10 +5535,14 @@ namespace VerifiedXCore.Bitcoin.Controllers
             }
         }
 
+        /// <summary>How many of a contract's completed withdrawals the list of the contracts gives.</summary>
+        internal const int LatestWithdrawalsListed = 20;
+
         /// <summary>
         /// Get list of all vBTC V2 contracts, in the order they were made (an owner's: in the order they were last changed). One answer goes
         /// over as many as it can in a set time: when more are left it says Complete = false, and the same call with after = its Next goes on
-        /// from there. (An owner's vault that changes between two answers can be in both.)
+        /// from there. (An owner's vault that changes between two answers can be in both.) Of a contract's completed withdrawals the latest
+        /// few are given, and how many there are; GetWithdrawalHistory gives all of them.
         /// </summary>
         /// <param name="address">Optional: Filter by owner address</param>
         /// <param name="after">Optional: the Next of the answer before</param>
@@ -5554,7 +5560,9 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 var next = Services.VBTCChainView.ForEachVault(string.IsNullOrEmpty(address) ? null : address, after, v =>
                 {
                     var c = VBTCContractV2.GetContract(v.SmartContractUID);
-                    var active = Services.VBTCChainView.ActiveWithdrawal(v.SmartContractUID);
+                    var withdrawals = Services.VBTCChainView.MinedWithdrawals(v.SmartContractUID); // read once: there can be tens of thousands
+                    var completed = Services.VBTCChainView.Completed(withdrawals);
+                    var active = Services.VBTCChainView.ActiveWithdrawal(v.SmartContractUID, withdrawals);
                     var kind = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.KindOf(v.SmartContractUID);
                     enriched.Add(new
                     {
@@ -5578,14 +5586,15 @@ namespace VerifiedXCore.Bitcoin.Controllers
                         LastValidatorActivityBlock = c?.LastValidatorActivityBlock ?? 0,
                         TotalRegisteredValidators = c?.TotalRegisteredValidators ?? VBTCContractV2.RecordedValidators(v.Feature.ValidatorAddressesSnapshot).Count,
                         OriginalThreshold = c?.OriginalThreshold ?? v.Feature.RequiredThreshold,
-                        WithdrawalStatus = Services.VBTCChainView.WithdrawalStatus(v.SmartContractUID),
+                        WithdrawalStatus = Services.VBTCChainView.WithdrawalStatus(v.SmartContractUID, withdrawals),
                         ActiveWithdrawalBTCDestination = active?.BTCDestination,
                         ActiveWithdrawalAmount = active?.Amount,
                         ActiveWithdrawalRequestHash = active?.TransactionHash,
                         WithdrawalRequestBlock = active?.RequestBlockHeight,
                         ActiveWithdrawalFeeRate = active?.FeeRate ?? 0,
                         ActiveWithdrawalRequestTime = active?.Timestamp ?? 0,
-                        WithdrawalHistory = Services.VBTCChainView.WithdrawalHistory(v.SmartContractUID, c),
+                        WithdrawalHistory = Services.VBTCChainView.HistoryOf(completed.TakeLast(LatestWithdrawalsListed), c),
+                        WithdrawalHistoryCount = completed.Count,
                         v.Name,
                         v.Description,
                     });
