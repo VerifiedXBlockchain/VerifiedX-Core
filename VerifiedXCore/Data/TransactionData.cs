@@ -928,7 +928,9 @@ namespace VerifiedXCore.Data
                 if (!MempoolSizeUtility.InPriorityLane(tx) && CandidateFacts.Of(tx).MayReadCode)
                 {
                     const double unknown = 1e15, last = 1e18; // more than any units for any fee
-                    price = VerifiedXCore.Trillium.ContractAdmissionReads.BlockUnitsOf(tx.Hash) is { } units ? Math.Min(units / (double)Math.Max(tx.Fee, 0.000001M), unknown) : unknown;
+                    // One whose units this node has not counted (it restarted) by its text's length for the fee, best paid first.
+                    price = VerifiedXCore.Trillium.ContractAdmissionReads.BlockUnitsOf(tx.Hash) is { } units ? Math.Min(units / (double)Math.Max(tx.Fee, 0.000001M), unknown)
+                        : unknown + Math.Min(CandidateFacts.Of(tx).DataChars / (double)Math.Max(tx.Fee, 0.000001M), unknown);
                     if (VerifiedXCore.Trillium.ContractAdmissionReads.UnitsOf(sender) >= VerifiedXCore.Trillium.ContractAdmissionReads.MostUnitsPerSender / 4) price += last;
                 }
                 price = Math.Max(price, senders.GetValueOrDefault(sender));
@@ -1280,8 +1282,8 @@ namespace VerifiedXCore.Data
             var overspendWaits = new HashSet<string>(StringComparer.Ordinal);
 
             // From Globals.ContractBlockReadBudgetHeight the rest lane's candidates that may read contract code (the block's read
-            // allowance, PoolContractReads) come after its others, the best paid first (BestPaidReadsFirst): whether one may read
-            // is read when its turn comes, in the lane's time.
+            // allowance, PoolContractReads; payments that may read are among them, MempoolSizeUtility.BlockCut) come after its
+            // others, the best paid first (BestPaidReadsFirst): whether one may read is read when its turn comes, in the lane's time.
             var readBudget = proposedHeight >= Globals.ContractBlockReadBudgetHeight;
             var mayRead = new Dictionary<Transaction, bool>(ReferenceEqualityComparer.Instance);
             var readers = new List<Transaction>();

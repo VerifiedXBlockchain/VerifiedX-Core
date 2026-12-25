@@ -451,21 +451,22 @@ function NftMain(q : string) : string {{ if q == ""getroyaltydata"" {{ return ""
         /// Payments carrying heavy contract code, dated first and paying the least per read, take their turn with the rest lane's
         /// readers, the best paid per read first, not the payments lane's: two honest mints are proposed in the first proposal
         /// beside them, whether their full check passes them or refuses them (reserves' sends with no unlock time, kept in the
-        /// pool from before), and a plain payment is
+        /// pool from before), also right after a restart, when no row's reads are counted yet; and a plain payment is
         /// proposed as before.
         /// </summary>
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task HonestMints_AreProposedFirst_BesidePaymentsCarryingHeavyCode(bool refused)
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        public async Task HonestMints_AreProposedFirst_BesidePaymentsCarryingHeavyCode(bool refused, bool restarted)
         {
             await Start();
             Globals.MaxBlockContractReadWork = 60_000_000;
             var heavy = new List<VfxTx>();
-            for (var i = 0; i < 3; i++)
+            for (var i = 0; i < (restarted ? 12 : 3); i++)
             {
                 var uid = NewUid();
-                var by = refused ? AReserveKey() : Casters[i]; // a reserve's send with no unlock time: its full check refuses it
+                var by = refused ? AReserveKey() : restarted ? AFundedKey() : Casters[i]; // a reserve's send with no unlock time: its full check refuses it
                 heavy.Add(Signed(new VfxTx { ToAddress = Casters[4].Address, Amount = 0.1M, TransactionType = TransactionType.TX,
                     Data = JsonConvert.SerializeObject(new { Data = Padded(Plain(uid, by, $"{i}"), 1_000_000) }) }, by, ago: 1_000 - i));
             }
@@ -486,6 +487,11 @@ function NftMain(q : string) : string {{ if q == ""getroyaltydata"" {{ return ""
             StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = payer.Address, Balance = 10M, Nonce = 0 });
             var plain = Signed(new VfxTx { ToAddress = Casters[1].Address, Amount = 0.1M, TransactionType = TransactionType.TX }, payer);
             await Offer(plain);
+            if (restarted)
+            {
+                ContractAdmissionReads.Forget(); // a node just restarted has counted none of their reads: by fee per length
+                Assert.Null(ContractAdmissionReads.BlockUnitsOf(heavy[0].Hash));
+            }
             var chosen = await Chosen();
             Assert.All(mints, m => Assert.Contains(chosen, t => t.Hash == m.Hash));
             Assert.Contains(chosen, t => t.Hash == plain.Hash);
@@ -497,6 +503,14 @@ function NftMain(q : string) : string {{ if q == ""getroyaltydata"" {{ return ""
                 chosen = await Chosen();
             }
             Assert.All(heavy, h => Assert.False(Pooled(h)));
+        }
+
+        /// <summary>A funded key.</summary>
+        private static V AFundedKey()
+        {
+            var key = NewKey();
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = key.Address, Balance = 10M, Nonce = 0 });
+            return key;
         }
 
         /// <summary>A funded reserve's key.</summary>
