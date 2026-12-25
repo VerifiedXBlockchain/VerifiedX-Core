@@ -10,13 +10,16 @@ using System.Threading.Tasks;
 using LiteDB;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Moq;
 using VerifiedXCore.Data;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
+using VerifiedXCore.P2P;
 using VerifiedXCore.Services;
 using Xunit;
 using VfxBlock = VerifiedXCore.Models.Block;
@@ -152,9 +155,12 @@ namespace VerifiedXCore.Tests
             finally { ThreadPool.SetMinThreads(workers, io); }
         }
 
-        /// <summary>Who finds no room for a moment waits for it and is answered: a full store refused three in four of these.</summary>
+        /// <summary>
+        /// Requests that wait for a room each come to it and are answered, as long as they may wait: the wait is a long one here. In the short
+        /// one they have, those come to it whom the ones before leave in time; the rest is refused, as a full store refused three in four of these.
+        /// </summary>
         [Fact]
-        public async Task FourHundredRequestsAtOnce_AreAllAnswered()
+        public async Task FourHundredRequestsThatMayWait_AreAllAnswered()
         {
             await Start();
             Startup.APIEnabled = true;
@@ -181,30 +187,34 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void WhoNeedsALock_IsNotHeldUp_ByRequestsThatWaitForRoomWithIt()
         {
-            var (_, rows, room) = Fresh();
+            var (_, rows, _) = Fresh();
             StoreRoom.MostOfRequests = StoreRoom.MostOfRequestsInAll = 1;
             using var a = new Asked("a", rows);
             Assert.Null(a.Outcome());
             var needed = new object();
-            var refused = 0;
+            var (refused, waited) = (0, 0);
+            using var all = new Barrier(40);
             var holders = Enumerable.Range(0, 40).Select(i => new Thread(() =>
             {
                 using var request = StoreRoom.ForARequest("h" + i);
-                lock (needed) { try { rows.Count(); } catch (LiteException) { Interlocked.Increment(ref refused); } }
+                all.SignalAndWait();
+                lock (needed)
+                {
+                    var took = Stopwatch.StartNew();
+                    try { rows.Count(); } catch (LiteException) { refused++; }
+                    if (took.ElapsedMilliseconds > 100) waited++;
+                }
             }) { IsBackground = true }).ToList();
-            var took = Stopwatch.StartNew();
             holders.ForEach(h => h.Start());
-            Until(() => room.NowForTests.Waiting == 1, "one holds the lock and waits");
-            lock (needed) { }
             holders.ForEach(h => h.Join());
-            Assert.InRange(took.ElapsedMilliseconds, 150, 3_000); // (8 seconds, did each wait for itself)
             Assert.Equal(40, refused);
+            Assert.InRange(waited, 1, 20); // the first, and whom a busy machine held up (all 40, did each wait for itself)
 
-            Thread.Sleep(1_100);
-            using var b = new Asked("b", rows);
-            Until(() => room.NowForTests.Waiting == 1, "they wait again");
-            a.Dispose();
-            Assert.Null(b.Outcome());
+            Thread.Sleep(1_100); // nobody without room meanwhile: they wait again
+            var again = new Stopwatch();
+            using var b = new Asked("b", rows, before: again.Start);
+            Assert.True(StateData.IsStoreFull(b.Outcome()));
+            Assert.True(again.ElapsedMilliseconds >= 150, $"{again.ElapsedMilliseconds} ms");
         }
 
         /// <summary>The lock a validator signs under is held by requests for its health as they read its signing record.</summary>
@@ -214,6 +224,7 @@ namespace VerifiedXCore.Tests
             await Start();
             StateTreiStatusService.SetSynced(Tip);
             SigningRecord.UseMemoryForTests(false);
+            StoreRoom.RequestWaitMs = 2_000; // long enough to be seen
             Hold(Signed(Record(0, 1, "GENESIS", Casters.Take(4), "Genesis"), Casters.Take(3)));
             CasterMembershipStore.GetCurrent();
             using var host = new TestServer(new WebHostBuilder().ConfigureServices(s => s.AddSingleton<IStartupFilter>(new FromHeader())).UseStartup<StartupP2PCaster>());
@@ -232,7 +243,7 @@ namespace VerifiedXCore.Tests
                     Until(() => room.NowForTests.Waiting > 0, "one asks for room with the lock");
                     var took = Stopwatch.StartNew();
                     Assert.Null(await Task.Run(() => SigningRecord.Refusal(Tip + 1)));
-                    Assert.InRange(took.ElapsedMilliseconds, 0, 3_000);
+                    Assert.InRange(took.ElapsedMilliseconds, 0, 10_000); // (up to 40 seconds, did each wait for itself)
                 }
                 finally
                 {
@@ -252,7 +263,7 @@ namespace VerifiedXCore.Tests
         public void WhoHoldsRoomAlready_AndWhoWrites_FindRoomBeyondTheShare()
         {
             var (store, rows, room) = Fresh();
-            (StoreRoom.MostOfRequests, StoreRoom.MostOfRequestsInAll) = (2, 4);
+            (StoreRoom.MostOfRequests, StoreRoom.MostOfRequestsInAll, StoreRoom.RequestWaitMs) = (2, 4, 60_000);
             using var go = new ManualResetEventSlim();
             using var a = new Asked("a", rows, inside: () => { go.Wait(); Assert.Equal(3, rows.Count()); });
             using var b = new Asked("b", rows);
@@ -304,7 +315,7 @@ namespace VerifiedXCore.Tests
         public void TheCallerWithTheFewestRooms_IsNext_AndNoneFillsTheLine()
         {
             var (store, rows, room) = Fresh();
-            (StoreRoom.MostOfRequests, StoreRoom.MostWaiting) = (3, 8);
+            (StoreRoom.MostOfRequests, StoreRoom.MostWaiting, StoreRoom.RequestWaitMs) = (3, 8, 60_000);
             var many = Enumerable.Range(0, 3).Select(_ => new Asked("many", rows)).ToList();
             many.ForEach(m => Assert.Null(m.Outcome()));
             for (var i = 1; i <= 4; i++)
@@ -383,7 +394,16 @@ namespace VerifiedXCore.Tests
             {
                 Assert.ThrowsAny<LiteException>(() => rows.Insert(new BsonDocument { ["_id"] = 10 }));
                 left = Task.Run(() => { ended.Wait(); return rows.Count(); });
-                using (StoreRoom.ForABlock()) Assert.Equal(3, rows.Count()); // a block a request brought is judged as any other
+                Task<int> ofItsBlock;
+                using var judged = new ManualResetEventSlim();
+                using (StoreRoom.ForABlock())
+                {
+                    Assert.Equal(3, rows.Count()); // a block a request brought is judged as any other
+                    ofItsBlock = Task.Run(() => { judged.Wait(); return rows.Count(); });
+                }
+                judged.Set();
+                Assert.Equal(3, await ofItsBlock); // and what it left running is not the request's, which goes on
+                Assert.ThrowsAny<LiteException>(() => rows.Count());
             }
             ended.Set();
             Assert.Equal(3, await left);
@@ -496,6 +516,87 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// A block a peer brings is the block's work from its arrival: with no room left for requests in any store it is taken as ever, on each
+        /// way in, nothing looked up for it is refused, and the peer is not banned for a header this node could not check.
+        /// </summary>
+        [Theory]
+        [InlineData("the peers' hub")]
+        [InlineData("the validators' hub")]
+        [InlineData("the casters' hub")]
+        [InlineData("the casters' hub, by what the casters signed")]
+        [InlineData("pushed to a caster")]
+        public async Task ABlockAPeerBrings_IsTaken_WhenRequestsHaveNoRoom(string way)
+        {
+            const string ip = "198.51.100.7";
+            await Start();
+            StateTreiStatusService.SetSynced(Tip);
+            var (banned, validators, largest) = (Globals.BannedIPs, Globals.NetworkValidators.ToArray(), Globals.MaxBlockSizeBytes);
+            Globals.MaxBlockSizeBytes = 10_485_760; // (other tests leave it at 0)
+            Globals.BannedIPs ??= new();
+            if (BlockchainData.GetBlockByHeight(Tip) == null) BlockchainData.GetBlocks().InsertSafe(Globals.LastBlock); // a hub looks it up
+            var block = Relayed(NextBlock(null, null));
+            block.Size = BlockStaging.LocalSize(block);
+            if (way == "the validators' hub") Globals.NetworkValidators[Producer.Address] = new NetworkValidator { Address = Producer.Address, IPAddress = ip };
+            if (way == "pushed to a caster") Globals.BlockCasters = new() { new Peers { PeerIP = ip, ValidatorAddress = Producer.Address } };
+            if (way.EndsWith("signed"))
+            {
+                Hold(Signed(Record(0, 1, "GENESIS", Casters.Take(4), "Genesis"), Casters.Take(3)));
+                Certify(block, Casters.Take(3));
+                foreach (var a in block.ConsensusCertificate!.Attestations) ConsensusAttestationStore.TryAdd(block.Height, a.CasterAddress, block.Hash, a, out _);
+                Globals.IsBlockCaster = true;
+            }
+            var refused = new ConcurrentQueue<string>();
+            void Note(object? _, System.Runtime.ExceptionServices.FirstChanceExceptionEventArgs e) { if (e.Exception is StoreRoom.NoRoom) refused.Enqueue(Environment.StackTrace); }
+            StoreRoom.MostOfRequests = StoreRoom.MostOfRequestsInAll = 0;
+            AppDomain.CurrentDomain.FirstChanceException += Note;
+            try
+            {
+                using (StoreRoom.ForARequest(ip))
+                    await Task.Run(async () =>
+                    {
+                        if (way == "the peers' hub") await new P2PServer { Context = Caller(ip), Clients = Nobody() }.ReceiveBlock(block);
+                        else if (way == "the validators' hub") await new P2PValidatorServer { Context = Caller(ip), Clients = Nobody() }.ReceiveBlockVal(block);
+                        else if (way.StartsWith("the casters' hub")) await new P2PBlockcasterServer { Context = Caller(ip), Clients = Nobody() }.ReceiveBlockVal(block);
+                        else
+                        {
+                            var http = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+                            http.Connection.RemoteIpAddress = IPAddress.Parse(ip);
+                            await new VerifiedXCore.Controllers.ValidatorController { ControllerContext = new() { HttpContext = http } }.ReceiveCatchUpBlock(block);
+                        }
+                    });
+                Assert.Empty(refused);
+                Assert.Equal(block.Hash, Globals.LastBlock.Hash);
+                Assert.True(StateTreiStatusService.IsSynced());
+                Assert.False(Globals.BannedIPs.ContainsKey(ip));
+            }
+            finally
+            {
+                AppDomain.CurrentDomain.FirstChanceException -= Note;
+                (Globals.BannedIPs, Globals.MaxBlockSizeBytes) = (banned, largest);
+                Globals.NetworkValidators.Clear();
+                foreach (var (address, validator) in validators) Globals.NetworkValidators[address] = validator;
+            }
+        }
+
+        private static HubCallerContext Caller(string ip)
+        {
+            var (context, features, connection) = (new Mock<HubCallerContext>(), new Microsoft.AspNetCore.Http.Features.FeatureCollection(), new Mock<Microsoft.AspNetCore.Http.Features.IHttpConnectionFeature>());
+            connection.Setup(c => c.RemoteIpAddress).Returns(IPAddress.Parse(ip));
+            features.Set(connection.Object);
+            context.Setup(c => c.Features).Returns(features);
+            context.Setup(c => c.ConnectionId).Returns(Guid.NewGuid().ToString());
+            return context.Object;
+        }
+
+        private static IHubCallerClients Nobody()
+        {
+            var (clients, proxy) = (new Mock<IHubCallerClients>(), new Mock<IClientProxy>());
+            proxy.Setup(p => p.SendCoreAsync(It.IsAny<string>(), It.IsAny<object[]>(), It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
+            clients.Setup(c => c.All).Returns(proxy.Object);
+            return clients.Object;
+        }
+
         /// <summary>A store that stays full is waited for once, not again by each step, and is asked as before once it has room.</summary>
         [Fact]
         public void AStoreThatStaysFull_IsWaitedForOnce()
@@ -512,6 +613,25 @@ namespace VerifiedXCore.Tests
                 FullFor(store, 100);
                 Assert.Equal(3, rows.Count()); // and is waited for again when it next is full
             }
+        }
+
+        /// <summary>A look-up inside a transaction takes no room: that it is answered does not say the store has any, and nothing is waited for once more.</summary>
+        [Fact]
+        public void ALookUpInsideATransaction_SaysNothingOfTheRoomThereIs()
+        {
+            var (store, rows, _) = Fresh();
+            StoreRoom.PatienceMs = 400;
+            new Full(store, 1).Dispose(); // (its rows are there before the transaction)
+            using (StoreRoom.ForARequest("a")) Assert.True(store.BeginTrans());
+            using var full = new Full(store, 99);
+            var took = Stopwatch.StartNew();
+            for (var i = 0; i < 10; i++)
+            {
+                Assert.True(StateData.IsStoreFull(Task.Run(() => { using (StoreRoom.ForABlock()) return Xunit.Record.Exception(() => rows.Count()); }).Result));
+                using (StoreRoom.ForARequest("a")) Assert.Equal(3, rows.Count());
+            }
+            Assert.InRange(took.ElapsedMilliseconds, 350, 2_500); // (4 seconds, did each wait)
+            store.Rollback();
         }
 
         /// <summary>A refusal a block's work waited out is no fault of this node to those who watch for them; one it gave up on is, whoever caught it.</summary>

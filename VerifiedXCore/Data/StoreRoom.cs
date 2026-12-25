@@ -75,14 +75,17 @@ namespace VerifiedXCore.Data
                 Flow.Value = this;
             }
 
-            /// <summary>The one a flow does now. Work that goes on after what began it ended, on a copy of its flow, is no longer that one's.</summary>
+            /// <summary>
+            /// The one a flow does now. Work that goes on after what began it ended, on a copy of its flow, is no longer that one's; and what
+            /// a block's work left running is this node's own, not a request's of the peer that brought the block and is still connected.
+            /// </summary>
             public static Work? Live
             {
                 get
                 {
-                    var work = Flow.Value;
-                    while (work != null && Volatile.Read(ref work._ended) == 1) work = work._outer;
-                    return work;
+                    var (work, ofABlock) = (Flow.Value, false);
+                    while (work != null && Volatile.Read(ref work._ended) == 1) (work, ofABlock) = (work._outer, ofABlock || work.Caller == null);
+                    return ofABlock && work?.Caller != null ? null : work;
                 }
             }
 
@@ -316,7 +319,7 @@ namespace VerifiedXCore.Data
         {
             if (Work.Live is not { } work) return Found(_store.Query(collection, query));
             if (work.Caller is not { } caller) return AskForABlock(() => _store.Query(collection, query));
-            if (_transaction.Value != null) return Found(_store.Query(collection, query)); // it joins that one, and takes no room in the store
+            if (_transaction.Value != null) return _store.Query(collection, query); // it joins that one: it takes no room, and says nothing of any
             var room = Enter(caller, write: false);
             try
             {
@@ -335,7 +338,7 @@ namespace VerifiedXCore.Data
         {
             if (Work.Live is not { } work) return Found(write());
             if (work.Caller is not { } caller) return AskForABlock(write);
-            if (_transaction.Value != null) return Found(write());
+            if (_transaction.Value != null) return write();
             using var room = Enter(caller, write: true);
             _transaction.Value = room;
             try { return Found(write()); }

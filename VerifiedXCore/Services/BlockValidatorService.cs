@@ -809,6 +809,7 @@ namespace VerifiedXCore.Services
             // Judged with no read budget of an API request this work may have been started from (each transaction's judgment
             // opens its own): every node judges a block's reads alike.
             using var noRequestBudget = VerifiedXCore.Trillium.ContractReadScope.Suspend();
+            using var room = StoreRoom.ForABlock(); // from its first look-up on: a store that is full for a moment is waited for
             var refusal = new CommitteeRefusal();
             var result = await ValidateBlockOnce(block, ignoreAdjSignatures, blockDownloads, validateOnly, updateCLI, skipCasterCheck, source, refusal);
             if (result || !refusal.Noted || validateOnly)
@@ -890,7 +891,6 @@ namespace VerifiedXCore.Services
             }
 
             await ValidateBlockSemaphore.WaitAsync();
-            using var room = StoreRoom.ForABlock(); // one block's at a time: a store that is full for a moment is waited for
             using var judging = MembershipChain.Judging(block); // committee reads in this validation: the chain's and this block's own
             // Its certificate's entries carry only what a rule at its height reads, before anything judges or stores it.
             ConsensusCertificateVerifier.KeepReadFields(block);
