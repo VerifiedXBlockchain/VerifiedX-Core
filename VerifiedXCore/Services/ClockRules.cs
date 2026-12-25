@@ -103,14 +103,17 @@ namespace VerifiedXCore.Services
         /// <summary>What <see cref="ProducerRefusal(Transaction, ClockFacts)"/> reads of a transaction's Data, read once from its text.</summary>
         internal sealed record ClockFacts(string? Function, string? BtcMessage, string? BtcToMessage, string? TopicUid, string? CallBackHash, long? RecoverSignedAt, bool IsRecover);
 
-        /// <summary>The fields of <paramref name="tx"/>'s Data the clock rules read, each read as VerifyTX reads it.</summary>
-        internal static ClockFacts ReadClockFacts(Transaction tx)
+        /// <summary>
+        /// The fields of <paramref name="tx"/>'s Data the clock rules read, each read as VerifyTX reads it; for a proposal for the
+        /// block at <paramref name="height"/>, by default the next.
+        /// </summary>
+        internal static ClockFacts ReadClockFacts(Transaction tx, long? height = null)
         {
             var function = FunctionOf(tx, out var data);
             string? Text(string name) => data?[name]?.Type == JTokenType.String ? (string?)data[name] : null;
             var topic = tx.TransactionType == TransactionType.VOTE && function == "TopicVote()" && data != null ? ReadVote(data)?.TopicUID : null;
             var callBack = tx.TransactionType == TransactionType.RESERVE && function == "CallBack()" ? Text("Hash") : null;
-            var isRecover = SameBlockDebitGuard.IsReserveRecover(tx);
+            var isRecover = height is { } at ? SameBlockDebitGuard.IsReserveRecoverInAProposalAt(tx, at) : SameBlockDebitGuard.IsReserveRecover(tx);
             return new ClockFacts(function, tx.TransactionType == TransactionType.ADNR ? Text("Message") : null, tx.TransactionType == TransactionType.ADNR ? Text("BTCToMessage") : null,
                 topic, callBack, isRecover ? SameBlockDebitGuard.RecoverSignatureTime(tx) : null, isRecover);
         }

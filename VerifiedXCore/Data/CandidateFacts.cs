@@ -79,7 +79,7 @@ namespace VerifiedXCore.Data
             ReadingForTests?.Invoke(tx);
             using var once = TextReads.Holding(tx.Data); // each way the facts read the text, read once
             ReadAt = height;
-            Clock = Safe(() => ClockRules.ReadClockFacts(tx), new ClockRules.ClockFacts(null, null, null, null, null, null, false));
+            Clock = Safe(() => ClockRules.ReadClockFacts(tx, height), new ClockRules.ClockFacts(null, null, null, null, null, null, false));
             Groups = MempoolSizeUtility.GroupsOf(tx, height);
             CreationInText = Safe(() => LedgerIntegrityRules.CreationNamedInText(tx), null);
             Dispatched = Safe(() => LedgerIntegrityRules.DispatchedCall(tx.Data, height), (null, null));

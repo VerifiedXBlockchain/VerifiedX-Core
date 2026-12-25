@@ -781,14 +781,21 @@ namespace VerifiedXCore.Services
         /// not read. In a block below <see cref="Globals.SameBlockReadsHeight"/> read with date-shaped text turned into dates,
         /// otherwise (at admission and proposal, <paramref name="blockHeight"/> null, always) as its own rules read it.
         /// </summary>
-        private static bool ReadReserveFunction(Transaction? tx, long? blockHeight, out string? function)
+        private static bool ReadReserveFunction(Transaction? tx, long? blockHeight, out string? function) =>
+            ReadReserveFunction(tx, blockHeight, proposal: false, out function);
+
+        /// <summary>Whether <paramref name="tx"/> is a reserve's Recover(), read as a proposal for the block at <paramref name="height"/> reads it.</summary>
+        internal static bool IsReserveRecoverInAProposalAt(Transaction tx, long height) =>
+            ReadReserveFunction(tx, height, proposal: true, out var function) && function == "Recover()";
+
+        private static bool ReadReserveFunction(Transaction? tx, long? blockHeight, bool proposal, out string? function)
         {
             function = null;
             if (tx?.TransactionType != TransactionType.RESERVE || string.IsNullOrEmpty(tx.Data))
                 return true;
             try
             {
-                var data = ReadsAsJudged(blockHeight)
+                var data = proposal || ReadsAsJudged(blockHeight)
                     ? ConsensusData.ParseObjectNoDates(tx.Data, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)) : JObject.Parse(tx.Data);
                 function = data["Function"]?.ToObject<string?>();
                 return true;
