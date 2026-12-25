@@ -56,6 +56,8 @@ namespace VerifiedXCore.Data
         public long Bytes { get; private set; }
         /// <summary>The contract ids its Data and debits name (LedgerIntegrityRules.ReferencedContractUids), as the full check's id rule reads them.</summary>
         public string[] NamedUids { get; }
+        /// <summary>Whether it names more contracts than its kind takes, counted as TransactionValidatorService.ContractsNamedRefusal counts them (every value).</summary>
+        public bool OverContractsNamed { get; }
         /// <summary>The Bitcoin address a BTC name create or transfer gives its name to, as the producer's pass reads it (TransactionData.NameCallOf); null for any other.</summary>
         public string? BtcNameAddress { get; }
         /// <summary>What a registration claims, as the producer keys it (TransactionData.ClaimOf), empty for any other.</summary>
@@ -106,6 +108,9 @@ namespace VerifiedXCore.Data
             WithdrawalCount = Safe(() => BlockWithdrawalCap.CountOf(tx), 0);
             Bytes = MempoolSizeUtility.CandidateBytes(tx);
             NamedUids = Safe(() => LedgerIntegrityRules.ReferencedContractUids(tx).ToArray(), Array.Empty<string>());
+            var mostNamed = TransactionValidatorService.ContractsNamedLimit(tx.TransactionType);
+            OverContractsNamed = NamedUids.Length > mostNamed
+                || NamedUids.Length > 0 && Safe(() => LedgerIntegrityRules.ReferencedContractUids(tx, anyValue: true).Count > mostNamed, false);
             NameClaim = Safe(() => TransactionData.ClaimOf(tx), "");
             BtcNameAddress = tx.TransactionType == TransactionType.ADNR ? Safe(() => TransactionData.NameCallOf(tx)?.BtcAddress, null) : null;
             ReserveCall = Safe(() => MempoolSizeUtility.ReserveCallOf(tx), "");

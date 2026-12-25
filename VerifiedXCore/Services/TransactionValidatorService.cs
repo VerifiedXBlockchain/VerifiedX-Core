@@ -5372,6 +5372,14 @@ namespace VerifiedXCore.Services
         /// </summary>
         internal const string ContractsNamedPrefix = "Too many contracts named: ";
 
+        /// <summary>The most contracts a transaction of <paramref name="type"/> names when a wallet or caster makes it (<see cref="ContractsNamedRefusal"/>).</summary>
+        internal static int ContractsNamedLimit(TransactionType type) => type switch
+        {
+            TransactionType.VBTC_V2_TRANSFER => Bitcoin.Services.VBTCService.MaxMultiTransferInputs,
+            TransactionType.VBTC_V2_WITHDRAWAL_REQUEST => Bitcoin.Services.VBTCService.MaxMultiWithdrawalInputs,
+            _ => PrivateTransactionValidatorService.MaxContractsNamed,
+        };
+
         /// <summary>
         /// Why a transaction that is neither private nor an attestation names more contracts than its kind does when a wallet
         /// or caster makes it, or null. Contracts are counted as LedgerIntegrityRules.ReferencedContractUids counts them with
@@ -5387,12 +5395,7 @@ namespace VerifiedXCore.Services
         {
             if (string.IsNullOrEmpty(txRequest.Data))
                 return null;
-            var limit = txRequest.TransactionType switch
-            {
-                TransactionType.VBTC_V2_TRANSFER => Bitcoin.Services.VBTCService.MaxMultiTransferInputs,
-                TransactionType.VBTC_V2_WITHDRAWAL_REQUEST => Bitcoin.Services.VBTCService.MaxMultiWithdrawalInputs,
-                _ => PrivateTransactionValidatorService.MaxContractsNamed,
-            };
+            var limit = ContractsNamedLimit(txRequest.TransactionType);
             var named = LedgerIntegrityRules.ReferencedContractUids(txRequest, anyValue: true);
             if (named.Count <= limit)
                 return null;

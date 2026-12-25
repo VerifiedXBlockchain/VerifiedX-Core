@@ -53,18 +53,25 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static int? MostDataChars(Transaction tx)
         {
-            switch (tx.TransactionType)
+            var next = (Globals.LastBlock?.Height ?? 0) + 1;
+            return tx.TransactionType switch
             {
-                case TransactionType.FINALITY_VOTES:
-                    var votes = VerifiedXCore.Services.Finality.Parse(tx.Data, (Globals.LastBlock?.Height ?? 0) + 1)?.Count ?? 1;
-                    return Math.Min(Globals.FinalityTxMaxChars, 16 + votes * MostCharsPerVote);
-                case TransactionType.VBTC_V2_BURN_ATTESTATION:
-                    var signatures = VerifiedXCore.Bitcoin.Services.BurnAttestations.Parse(tx.Data, (Globals.LastBlock?.Height ?? 0) + 1)?.Signatures.Count ?? 0;
-                    return MostCharsOfABurnClaim + signatures * MostCharsPerSeatSignature;
-                default:
-                    return MostDataChars(tx.TransactionType);
-            }
+                TransactionType.FINALITY_VOTES => MostDataCharsCarrying(tx.TransactionType, VerifiedXCore.Services.Finality.Parse(tx.Data, next)?.Count),
+                TransactionType.VBTC_V2_BURN_ATTESTATION => MostDataCharsCarrying(tx.TransactionType, VerifiedXCore.Bitcoin.Services.BurnAttestations.Parse(tx.Data, next)?.Signatures.Count),
+                _ => MostDataChars(tx.TransactionType),
+            };
         }
+
+        /// <summary>
+        /// <see cref="MostDataChars(Transaction)"/> of a transaction of <paramref name="type"/> that carries <paramref name="carried"/>
+        /// votes or seats' signatures as its Data reads (null: it does not read), for a caller that has read them already.
+        /// </summary>
+        private static int? MostDataCharsCarrying(TransactionType type, int? carried) => type switch
+        {
+            TransactionType.FINALITY_VOTES => Math.Min(Globals.FinalityTxMaxChars, 16 + (carried ?? 1) * MostCharsPerVote),
+            TransactionType.VBTC_V2_BURN_ATTESTATION => MostCharsOfABurnClaim + (carried ?? 0) * MostCharsPerSeatSignature,
+            _ => MostDataChars(type),
+        };
 
         /// <summary>The most characters of Data for a kind whose most size does not depend on what it carries; see <see cref="MostDataChars(Transaction)"/>.</summary>
         public static int? MostDataChars(TransactionType type) => type switch
@@ -100,18 +107,26 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// Why a mempool or a proposal does not take an attestation transaction in the form it has, or null: its Data is not
-        /// exactly the text the kind's own writer gives for what it reads to, a signature it carries is not in its one spelling
-        /// (SignatureSpelling.IsCanonical), or it is over its kind's size (<see cref="MostDataChars(Transaction)"/>). The writers:
+        /// exactly the text the kind's own writer gives for what it reads to, a signature it carries reads as one but is not in its one
+        /// spelling (SignatureSpelling.IsMisspelt), or it is over its kind's size (<see cref="MostDataChars(Transaction)"/>). The writers:
         /// BurnAttestations.ToData, Finality.ToData, BtcWithdrawals.ExitControlData, BtcPaymentBooking.ToCanonicalJson with its
         /// request as BtcPaymentBooking.RequestText writes it, and a re-key's proof as FrostDkgAttestation.Encode writes it
         /// (FrostDkgAttestation.RekeyProofSpellingRefusal). Each is held here whatever the height; blocks hold some of them only
         /// from Globals.CanonicalReadsHeight or Globals.CanonicalSignatureHeight, and a block is judged as before.
         /// </summary>
-        public static string? FormRefusal(Transaction tx, long height)
+        public static string? FormRefusal(Transaction tx, long height) =>
+            FormRefusal(tx, height, tx?.Data != null && tx.TransactionType == TransactionType.FINALITY_VOTES ? VerifiedXCore.Services.Finality.Parse(tx.Data, height) : null);
+
+        /// <summary>
+        /// <see cref="FormRefusal(Transaction, long)"/>, with the votes of a votes transaction as Finality.Parse reads them at
+        /// <paramref name="height"/> (null for any other kind), so that their one parse serves the form, the size and the kind's own rules.
+        /// </summary>
+        internal static string? FormRefusal(Transaction tx, long height, List<VerifiedXCore.Services.Finality.Carried>? votes)
         {
             if (tx?.Data == null || !BtcAttestTx.IsAttestationType(tx.TransactionType)) return null;
-            static bool Spelled(string? signature) =>
-                signature?.Split('.', 2) is { Length: 2 } halves && VerifiedXCore.Services.SignatureSpelling.IsCanonical(halves[0], halves[1]);
+            // A signature that does not read as one is not in another spelling: its kind's own rules refuse it as not its signer's.
+            static bool Misspelt(string? signature) => VerifiedXCore.Services.SignatureSpelling.IsMisspelt(signature);
+            int? carried = null;
             string? NotCanonical() => $"A {tx.TransactionType} transaction is taken only in the text its writer gives.";
             string? Unspelled() => $"A {tx.TransactionType} transaction is taken only with each signature in its one spelling.";
             switch (tx.TransactionType)
@@ -120,18 +135,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     if (VerifiedXCore.Bitcoin.Services.BurnAttestations.Parse(tx.Data, height) is { } a)
                     {
                         if (!string.Equals(VerifiedXCore.Bitcoin.Services.BurnAttestations.ToData(a.Claim, a.Epoch, a.Signatures), tx.Data, StringComparison.Ordinal)) return NotCanonical();
-                        if (a.Signatures.Any(x => !Spelled(x.Signature))) return Unspelled();
+                        if (a.Signatures.Any(x => Misspelt(x.Signature))) return Unspelled();
+                        carried = a.Signatures.Count;
                     }
                     break;
                 case TransactionType.FINALITY_VOTES:
-                    if (VerifiedXCore.Services.Finality.Parse(tx.Data, height) is { } votes)
+                    carried = votes?.Count;
+                    // One carrying a signature too long to be one is refused by its kind's own rule, as a vote posted alone is.
+                    if (votes?.Any(v => v.Signature.Length > VerifiedXCore.Services.BlockStaging.MaxAttestationSignatureChars) == true) return null;
+                    if (votes != null)
                     {
                         var written = Newtonsoft.Json.JsonConvert.SerializeObject(new
                         {
                             Votes = votes.OrderBy(v => v.Vote.TargetEpoch).ThenBy(v => v.Vote.Voter, StringComparer.Ordinal).Select(v => new { v.Vote.Text, v.Signature }).ToList(),
                         });
                         if (!string.Equals(written, tx.Data, StringComparison.Ordinal)) return NotCanonical();
-                        if (votes.Any(v => !Spelled(v.Signature))) return Unspelled();
+                        if (votes.Any(v => Misspelt(v.Signature))) return Unspelled();
                     }
                     break;
                 case TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL:
@@ -149,7 +168,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                             if (request != null && !string.Equals(BtcPaymentBooking.RequestText(request), booking.Request, StringComparison.Ordinal))
                                 return "Payment booking refused: the booked request is not in its canonical form"; // as a block says it from Globals.CanonicalReadsHeight
                         }
-                        if (booking.Attestations.Any(x => !Spelled(x.Signature))) return Unspelled();
+                        if (booking.Attestations.Any(x => Misspelt(x.Signature))) return Unspelled();
                     }
                     break;
                 case TransactionType.VBTC_V2_VAULT_REKEY:
@@ -160,7 +179,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     break;
             }
             // One that does not read at all is refused by its kind's own rules.
-            if (MostDataChars(tx) is int most && tx.Data.Length > most)
+            if (MostDataCharsCarrying(tx.TransactionType, carried) is int most && tx.Data.Length > most)
                 return $"A {tx.TransactionType} transaction carries at most {most} characters of data.";
             return null;
         }
@@ -196,8 +215,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return (false, $"This transaction is too large. Max size allowed is {BtcAttestRules.MaxReportTxBytes / 1024} kb.");
             if (!string.Equals(tx.Hash, tx.GetHash(), StringComparison.Ordinal))
                 return (false, "This transaction's hash is not the hash of its content.");
+            // The votes a votes transaction carries, parsed once for its form, its size and its own rules below.
+            var carriedVotes = tx.TransactionType == TransactionType.FINALITY_VOTES ? VerifiedXCore.Services.Finality.Parse(tx.Data, height) : null;
             // Into a mempool or a proposal only in its kind's canonical form and size; a block is judged as before.
-            if (admission && FormRefusal(tx, height) is { } form)
+            if (admission && FormRefusal(tx, height, carriedVotes) is { } form)
                 return (false, form);
 
             var blockTime = admission ? null : LedgerIntegrityRules.BlockTime(height, blockTimestamp);
@@ -305,7 +326,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
                 case TransactionType.FINALITY_VOTES:
                 {
-                    var votes = VerifiedXCore.Services.Finality.Parse(tx.Data, height);
+                    var votes = carriedVotes;
                     // As a vote posted alone (FinalityVotePool.Receive): no signature is this long, and checking one takes longer the longer it is.
                     if (admission && votes?.Any(v => v.Signature.Length > VerifiedXCore.Services.BlockStaging.MaxAttestationSignatureChars) == true)
                         return (false, "Finality votes refused: a vote's signature is too long.");
