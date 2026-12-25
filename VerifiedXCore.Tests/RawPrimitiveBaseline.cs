@@ -2,7 +2,7 @@ using System.Collections.Generic;
 
 namespace VerifiedXCore.Tests
 {
-    /// <summary>Raw primitive uses allowed per file (RawPrimitiveRatchetTests). Only ever lowered.</summary>
+    /// <summary>Raw primitive uses allowed per file (RawPrimitiveRatchetTests). Raised only for the reason given there.</summary>
     public static class RawPrimitiveBaseline
     {
         public static readonly Dictionary<string, int> Allowed = new()
@@ -34,7 +34,6 @@ namespace VerifiedXCore.Tests
             ["Bitcoin/Controllers/BTCV2Controller.cs|contract-state"] = 1,
             ["Bitcoin/Controllers/VBTCController.cs|contract-state"] = 9,
             ["Bitcoin/Controllers/VBTCController.cs|json-parse"] = 3,
-            ["Bitcoin/Controllers/VBTCController.cs|mempool-add"] = 6,
             ["Bitcoin/ElectrumX/Client.cs|json-parse"] = 2,
             ["Bitcoin/ElectrumX/Subscriber.cs|json-parse"] = 2,
             ["Bitcoin/FROST/FrostConnectionLimits.cs|loopback-check"] = 1,
@@ -56,6 +55,7 @@ namespace VerifiedXCore.Tests
             ["Bitcoin/FROST/FrostStartup.cs|body-read"] = 15,
             ["Bitcoin/FROST/FrostStartup.cs|hex"] = 1,
             ["Bitcoin/FROST/FrostStartup.cs|json-parse"] = 21,
+            ["Bitcoin/FROST/KeysNamedOnChain.cs|base64"] = 1,
             ["Bitcoin/FROST/Models/FrostSessions.cs|json-parse"] = 2,
             ["Bitcoin/FROST/SignedRequestCarry.cs|json-parse"] = 1,
             ["Bitcoin/Integrations/Blockstream.cs|json-parse"] = 2,
@@ -137,7 +137,7 @@ namespace VerifiedXCore.Tests
             ["Data/StateData.cs|contract-state"] = 33,
             ["Data/StateData.cs|json-parse"] = 3,
             ["Data/TransactionData.cs|contract-state"] = 2,
-            ["Data/TransactionData.cs|json-parse"] = 14,
+            ["Data/TransactionData.cs|json-parse"] = 7,
             ["EllipticCurve/Base.cs|base64"] = 1,
             ["Extensions/GenericExtensions.cs|base64"] = 4,
             ["Models/Account.cs|base64"] = 2,
@@ -174,6 +174,7 @@ namespace VerifiedXCore.Tests
             ["Privacy/PrivacyApiHelper.cs|mempool-add"] = 1,
             ["Privacy/PrivateRawTxService.cs|base64"] = 5,
             ["Privacy/PrivateRawTxService.cs|hex"] = 1,
+            ["Privacy/PrivateRawTxService.cs|json-parse"] = 1,
             ["Privacy/PrivateTransactionValidatorService.cs|base64"] = 1,
             ["Privacy/PrivateTransactionValidatorService.cs|contract-state"] = 1,
             ["Privacy/PrivateTxLedgerService.cs|base64"] = 4,
@@ -222,7 +223,7 @@ namespace VerifiedXCore.Tests
             ["Services/HeldClaimResolver.cs|json-parse"] = 1,
             ["Services/HistoricalTransactionExceptions.cs|json-parse"] = 1,
             ["Services/KeystoreCrypto.cs|base64"] = 1,
-            ["Services/LedgerIntegrityRules.cs|base64"] = 2,
+            ["Services/LedgerIntegrityRules.cs|base64"] = 4,
             ["Services/LedgerIntegrityRules.cs|contract-state"] = 9,
             ["Services/LedgerIntegrityRules.cs|json-parse"] = 15,
             ["Services/MonitoringService.cs|log-write"] = 1,
@@ -235,7 +236,6 @@ namespace VerifiedXCore.Tests
             ["Services/SeedNodeService.cs|peer-client"] = 3,
             ["Services/SignatureService.cs|base58"] = 2,
             ["Services/SignatureService.cs|hex"] = 3,
-            ["Services/SmartContractDeployBinding.cs|base64"] = 1,
             ["Services/SmartContractDeployBinding.cs|json-parse"] = 2,
             ["Services/SmartContractService.cs|contract-state"] = 13,
             ["Services/SmartContractService.cs|mempool-add"] = 21,

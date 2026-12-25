@@ -33,9 +33,11 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Where the search ends: what is read to judge or apply takes no place, a node's start is no route's work, and leaving validation
-        /// (any route that sends can come to it) asks for the bond only.
+        /// (any route that sends can come to it) asks for the bond only. Nor does it go past which of a sender's waiting transactions still
+        /// count (StillCovered): any route that sends can come to that too, and it is asked only where they come to a limit or take more
+        /// than the sender has. Its reads take their places, and a route seen to come to one is held back from then on.
         /// </summary>
-        private static readonly string[] Ends = { "VerifyTX", "ValidateBlock", "ProcessTxPool", "UpdateTreis", "Main", "StopValidating", "StopValidatingAsync" };
+        private static readonly string[] Ends = { "VerifyTX", "ValidateBlock", "ProcessTxPool", "UpdateTreis", "Main", "StopValidating", "StopValidatingAsync", "StillCovered" };
 
         /// <summary>A route that can come to read contract code is on the list, or among those above. A new one fails here.</summary>
         [Fact]
@@ -43,8 +45,8 @@ namespace VerifiedXCore.Tests
         {
             var routes = RoutesThatReach(typeof(ContractRequestReads).GetMethod(nameof(ContractRequestReads.Place), Own)!);
             var listed = ContractReadingRoutes.Names.Where(n => !n.StartsWith('/')).Concat(OnlyAtTimes);
-            Assert.Empty(routes.Except(listed));
-            Assert.Empty(listed.Except(routes));
+            None("These can come to read contract code and are not listed", routes.Except(listed));
+            None("These are listed and can no longer come to read contract code", listed.Except(routes));
         }
 
         /// <summary>A route that can come to go over the contracts of the state is held back too, whether it reads their code or not.</summary>
@@ -55,8 +57,15 @@ namespace VerifiedXCore.Tests
             var routes = RoutesThatReach(contracts.GetMethods(Own).Where(m => m.Name is nameof(SmartContractStateTrei.GetSmartContractsOwnedByAddress)
                 or nameof(SmartContractStateTrei.GetvBTCSmartContracts) or nameof(SmartContractStateTrei.WithLedgerNaming) or nameof(SmartContractStateTrei.All)).ToArray());
             var listed = ContractReadingRoutes.Names.Concat(ContractReadingRoutes.Listings).Concat(OnlyAtTimes);
-            Assert.Empty(routes.Except(listed));
-            Assert.Empty(ContractReadingRoutes.Listings.Except(routes));
+            None("These can come to go over the contracts and are not listed", routes.Except(listed));
+            None("These are listed and can no longer come to go over the contracts", ContractReadingRoutes.Listings.Except(routes));
+        }
+
+        /// <summary>Names every route (Assert.Empty shows the first five).</summary>
+        private static void None(string what, IEnumerable<string> routes)
+        {
+            var all = routes.OrderBy(r => r, StringComparer.Ordinal).ToList();
+            Assert.True(all.Count == 0, $"{what}: {string.Join(", ", all)}");
         }
 
         /// <summary>The routes from which one of these methods can be reached, by the compiled code.</summary>
