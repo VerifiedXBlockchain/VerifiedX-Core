@@ -44,7 +44,7 @@ namespace VerifiedXCore.Tests
         private readonly (int, bool) _settings = (Globals.NFTTimeout, Globals.OpenAPI);
         private readonly Account? _signer = Globals.ArbiterSigningAddress;
         private readonly (long, long) _heights = (Globals.PathAuditRulesHeight, Globals.StoredReadBudgetHeight);
-        private readonly (int, int, int, int, int, int) _limits = (ContractRequestReads.Places, ContractRequestReads.MostInside, ContractRequestReads.MostAtDoor, ContractRequestReads.DoorWaitMs, ContractRequestReads.GivesWayMs, ContractRequestReads.QuietMs);
+        private readonly (int, int, int, int, int) _limits = (ContractRequestReads.Places, ContractRequestReads.MostInside, ContractRequestReads.MostAtDoor, ContractRequestReads.DoorWaitMs, ContractRequestReads.GivesWayMs);
         private readonly Func<long> _passClock = VBTCChainView.PassShare.ClockMs;
         private readonly ThreadPoolFloor _floor = ThreadPoolFloor.Now;
 
@@ -76,7 +76,7 @@ namespace VerifiedXCore.Tests
             _release.Set();
             SpinWait.SpinUntil(() => ContractRequestReads.NowForTests == default, 10_000);
             SmartContractMain.DecompileForTests = null;
-            (ContractRequestReads.Places, ContractRequestReads.MostInside, ContractRequestReads.MostAtDoor, ContractRequestReads.DoorWaitMs, ContractRequestReads.GivesWayMs, ContractRequestReads.QuietMs) = _limits;
+            (ContractRequestReads.Places, ContractRequestReads.MostInside, ContractRequestReads.MostAtDoor, ContractRequestReads.DoorWaitMs, ContractRequestReads.GivesWayMs) = _limits;
             VBTCChainView.PassShare.ClockMs = _passClock;
             (Globals.PathAuditRulesHeight, Globals.StoredReadBudgetHeight) = _heights;
             Globals.ArbiterSigningAddress = _signer;
@@ -131,7 +131,7 @@ namespace VerifiedXCore.Tests
         private static TestServer Host<T>() where T : class => new(new WebHostBuilder().ConfigureServices(s => s.AddSingleton<IStartupFilter>(new FromHeader())).UseStartup<T>());
 
         /// <summary>A host with the door and one route.</summary>
-        private static TestServer HostOf(RequestDelegate route) => new(new WebHostBuilder().ConfigureServices(s => s.AddRouting()).Configure(app =>
+        private static TestServer HostOf(RequestDelegate route) => new(new WebHostBuilder().ConfigureServices(s => s.AddRouting().AddSingleton<IStartupFilter>(new FromHeader())).Configure(app =>
         {
             app.UseRouting();
             app.UseContractRequestReads();
@@ -534,30 +534,30 @@ namespace VerifiedXCore.Tests
             await Until(() => Now == default, "nothing is left behind");
         }
 
-        /// <summary>A request that reads nothing for a while, one that waits for a key ceremony say, leaves its room to others until it reads again.</summary>
+        /// <summary>
+        /// A request that waits for something else, a key ceremony say, keeps its room: with others let in meanwhile, all of them could go on to
+        /// read together, more than the store takes at once.
+        /// </summary>
         [Fact]
-        public async Task ARequestThatWaitsForSomethingElse_LeavesItsRoom()
+        public async Task ARequestKeepsItsRoom_UntilItIsAnswered()
         {
             await Start();
-            var (goesOn, uid) = (new TaskCompletionSource(), Stored());
+            var (goesOn, uid) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), Stored());
             using var host = HostOf(async context =>
             {
+                if (context.Request.Query.ContainsKey("long")) await goesOn.Task;
                 SmartContractMain.ReadStored(SmartContractStateTrei.GetSmartContractState(uid)!);
-                if (context.Request.Query.ContainsKey("long"))
-                {
-                    await goesOn.Task;
-                    SmartContractMain.ReadStored(SmartContractStateTrei.GetSmartContractState(uid)!);
-                }
                 await context.Response.WriteAsync("done");
             });
             await Ask(host, "/"); // the route was seen to read
-            (ContractRequestReads.MostInside, ContractRequestReads.QuietMs) = (1, 300);
-            var waits = Ask(host, "/?long=1");
-            await Until(() => Now.Inside == 1 && Now.Reading == 0, "the first waits for something else");
-            Assert.Equal("done", (await Ask(host, "/", from: "10.2.0.1").WaitAsync(TimeSpan.FromSeconds(8))).Text);
-            Assert.False(waits.IsCompleted);
+            (ContractRequestReads.MostInside, ContractRequestReads.DoorWaitMs) = (4, 4_000);
+            var asked = Enumerable.Range(0, 12).Select(i => Ask(host, "/?long=1", from: $"10.{2 + i}.0.1")).ToList();
+            await Until(() => Now.Inside == 4 && Now.AtDoor == 8, "four wait for something else, the others for room");
+            await Until(() => Now.AtDoor == 0, "no room came free");
+            Assert.Equal(4, Now.Inside);
             goesOn.SetResult();
-            Assert.Equal("done", (await waits.WaitAsync(TimeSpan.FromSeconds(8))).Text);
+            var answers = await Task.WhenAll(asked);
+            Assert.Equal((4, 8), (answers.Count(a => a.Text == "done"), answers.Count(a => a.Status == HttpStatusCode.ServiceUnavailable)));
             await Until(() => Now == default, "nothing is left behind");
         }
 

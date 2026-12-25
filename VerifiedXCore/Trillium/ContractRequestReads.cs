@@ -34,17 +34,15 @@ namespace VerifiedXCore.Trillium
         /// <summary>How many reads run at once for requests. (Tests lower it.)</summary>
         internal static int Places = Math.Clamp(Environment.ProcessorCount / 4, 1, 4);
 
-        /// <summary>The most requests worked on at once on the routes that read contract code. (Tests lower it.)</summary>
+        /// <summary>
+        /// The most requests worked on at once on the routes that read contract code. One keeps its room until it is answered, also while it
+        /// waits for a key ceremony or a Bitcoin server: any number of those could go on to read together, and the store of the contracts
+        /// takes no more than 100 queries at a time, a block's among them. (Tests lower it.)
+        /// </summary>
         internal static int MostInside = 64;
 
         /// <summary>The requests of this machine that find room however many there are of others.</summary>
         internal const int OwnRoom = 8;
-
-        /// <summary>
-        /// A request that has read no code for this long is not counted among those worked on until it reads again: it waits for a key
-        /// ceremony or a Bitcoin server, which can take minutes. (Tests lower it.)
-        /// </summary>
-        internal static int QuietMs = 2_000;
 
         /// <summary>The most requests waiting at the door; past that one is told at once that the node is busy. (Tests lower it.)</summary>
         internal static int MostAtDoor = 512;
@@ -74,8 +72,6 @@ namespace VerifiedXCore.Trillium
             public bool Own;
             public Endpoint? Route;
             public bool Ended;
-            public int Reads;           // those that run or wait for a place
-            public long LastReadAt;     // when the last one ended, or it came in
             public long GaveWayMs, WaitedMs;
             public readonly TaskCompletionSource<bool> LetIn = new(TaskCreationOptions.RunContinuationsAsynchronously);
         }
@@ -91,8 +87,6 @@ namespace VerifiedXCore.Trillium
 
         private static readonly AsyncLocal<Request?> Current = new();
         private static readonly AsyncLocal<bool> HoldsPlace = new();
-
-        private static readonly Timer Quiet = new(_ => { lock (Gate) if (Door.Count > 0) LetIn(); }, null, 500, 500); // no one tells when a request turns quiet
 
         /// <summary>The requests worked on, those at the door, the reads that run and those that wait for a place, now (tests).</summary>
         internal static (int Inside, int AtDoor, int Reading, int Waiting) NowForTests { get { lock (Gate) return (Inside.Count, Door.Count, _reading, Line.Count); } }
@@ -116,7 +110,6 @@ namespace VerifiedXCore.Trillium
                 if (request.Ended) return null; // work a request began and left running: a validator's block loop, say
                 if (request.Route != null) Routes.Add(request.Route);
                 CountInside(request);
-                request.Reads++;
                 var caller = Of(request.Caller);
                 if (caller.Reading == 0 && caller.Waiting == 0) caller.Served = _turn;
                 if (_reading < Places) Give(caller);
@@ -172,8 +165,6 @@ namespace VerifiedXCore.Trillium
                 {
                     _reading--;
                     Of(_request.Caller).Reading--;
-                    _request.Reads--;
-                    _request.LastReadAt = Environment.TickCount64;
                     if (Line.Count > 0)
                     {
                         var next = Line.MinBy(w => (Of(w.Of.Caller).Reading, !w.Of.Own, Of(w.Of.Caller).Served));
@@ -194,7 +185,6 @@ namespace VerifiedXCore.Trillium
             lock (Gate)
             {
                 if (request.Route == null || !Routes.Contains(request.Route)) return true;
-                LeaveOutQuiet();
                 var caller = Of(request.Caller);
                 if (HasRoom(request, caller.Inside, Inside.Count, MostInside)) { CountInside(request); return true; }
                 if (!HasRoom(request, caller.AtDoor, Door.Count, MostAtDoor)) { Forget(request.Caller); return false; }
@@ -219,22 +209,7 @@ namespace VerifiedXCore.Trillium
 
         private static void CountInside(Request request)
         {
-            if (!Inside.Add(request)) return;
-            request.LastReadAt = Environment.TickCount64;
-            Of(request.Caller).Inside++;
-        }
-
-        private static void LeaveOut(Request request)
-        {
-            if (!Inside.Remove(request)) return;
-            Of(request.Caller).Inside--;
-            Forget(request.Caller);
-        }
-
-        private static void LeaveOutQuiet()
-        {
-            var before = Environment.TickCount64 - QuietMs;
-            foreach (var request in Inside.Where(r => r.Reads == 0 && r.LastReadAt < before).ToList()) LeaveOut(request);
+            if (Inside.Add(request)) Of(request.Caller).Inside++;
         }
 
         private static void End(Request request)
@@ -242,14 +217,14 @@ namespace VerifiedXCore.Trillium
             lock (Gate)
             {
                 request.Ended = true;
-                LeaveOut(request);
+                if (Inside.Remove(request)) Of(request.Caller).Inside--;
+                Forget(request.Caller);
                 if (Door.Count > 0) LetIn();
             }
         }
 
         private static void LetIn()
         {
-            LeaveOutQuiet();
             while (Door.Where(r => HasRoom(r, Of(r.Caller).Inside, Inside.Count, MostInside)).MinBy(r => (!r.Own, Of(r.Caller).Inside)) is { } next)
             {
                 Door.Remove(next);
