@@ -136,7 +136,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 {
                     // Has local keys: make sure peers have copies of them. Shares it lacks are still asked for below.
                     Console.WriteLine($"[FROST Backup] Auto-check: {localKeys.Count} local key package(s) found. Starting retroactive backup broadcast.");
-                    var validators = VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidators();
+                    var validators = UnlistedSeats.WithListed();
                     if (validators != null && validators.Count > 1)
                     {
                         await VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.BroadcastAllExistingBackups(
@@ -148,7 +148,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 var roundsWithoutNews = 0;
                 while (Globals.IsFrostValidator && !string.IsNullOrEmpty(me = FrostHolderIdentity.Current))
                 {
-                    var activeValidators = VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidators();
+                    var activeValidators = UnlistedSeats.WithListed();
                     if (activeValidators == null || (!activeValidators.Any(v => v.ValidatorAddress == me) && !FrostHolderIdentity.HoldsLiveKey(me)))
                     {
                         // Not active yet: peers would refuse. Checked again soon, without asking anyone.

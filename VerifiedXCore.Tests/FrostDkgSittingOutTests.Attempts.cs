@@ -86,13 +86,24 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Validators give the creation's place to a leader that paid, one in each attempt and two minutes after its start. The owner of a web
-        /// wallet signed the fee beforehand and it is good for an hour: it is asked for within that, however many attempts there are.
+        /// Validators give the creation's place to a leader that paid, one in each attempt and some minutes after its start. The owner of a web
+        /// wallet signed the fee beforehand and it is good for an hour: it is sent within that, with some minutes to be mined in, however many
+        /// attempts there are and however long each of them takes.
         /// </summary>
         [Theory]
-        [InlineData(350)]
-        [InlineData(512)]
-        public async Task AFeeSignedBeforehand_IsAskedForWhileItIsGood_WherePlacesAreGivenAwayOneByOne(int n)
+        [InlineData(20, 120)]
+        [InlineData(20, 360)]
+        [InlineData(40, 120)]
+        [InlineData(100, 30)]
+        [InlineData(100, 120)]
+        [InlineData(100, 360)]
+        [InlineData(162, 120)]
+        [InlineData(162, 360)]
+        [InlineData(350, 120)]
+        [InlineData(350, 360)]
+        [InlineData(512, 120)]
+        [InlineData(512, 360)]
+        public async Task AFeeSignedBeforehand_IsAskedForWhileItIsGood_WherePlacesAreGivenAwayOneByOne(int n, int attemptTakes)
         {
             for (var seed = 1; seed <= 12; seed++)
             {
@@ -103,7 +114,7 @@ namespace VerifiedXCore.Tests
                     var attempt = new FrostMPCService.DkgAttempt { Error = "failed", Began = true };
                     var here = participants.Select(p => p.ValidatorAddress).ToList();
                     attempt.KeepPlaces.UnionWith(here);
-                    seconds += 120;
+                    seconds += attemptTakes;
                     if (paid) attempt.Result = new FrostDKGResult { TaprootAddress = "tb1q" + uid, ParticipantAddresses = here };
                     else
                     {
@@ -115,8 +126,82 @@ namespace VerifiedXCore.Tests
                     return Task.FromResult(attempt);
                 };
                 var run = await FrostMPCService.CoordinateDKGCeremony("c", "xOwner", Validators(n), 51, preSignedAuths: Delegated(FrostMPCService.PreSignedAttemptsFor(true, n)),
-                    participantShortfall: k => k >= Needed(n) ? null : $"Only {k} of the {Needed(n)} needed", payPriorityFee: () => Task.FromResult(paid = (askedAt = seconds) <= Globals.MaxTxAgeSeconds));
+                    participantShortfall: k => k >= Needed(n) ? null : $"Only {k} of the {Needed(n)} needed", payPriorityFee: () => Task.FromResult(paid = (askedAt = seconds) <= Globals.MaxTxAgeSeconds),
+                    feeGoodFor: () => Globals.MaxTxAgeSeconds - seconds);
                 Assert.True(run.Result != null && paid, $"seed {seed}: {run.Error} after {run.Attempts} attempts, the fee asked for after {askedAt} s");
+                Assert.InRange(askedAt, 0, Globals.MaxTxAgeSeconds - 300);
+            }
+        }
+
+        /// <summary>
+        /// A fee signed beforehand has little time left, or none, as the creation begins. It is not paid for that alone: some validators ask for it, and the others
+        /// are enough. It is once an attempt without those has failed too; and one that has lapsed is asked for when the attempts run low, as ever.
+        /// </summary>
+        [Theory]
+        [InlineData(600, 0, false)]
+        [InlineData(600, 1, true)]
+        [InlineData(3_000, 1, false)]
+        [InlineData(-10, 1, false)]
+        public async Task AFeeAboutToLapse_IsPaidOnlyOnceAnAttemptWithoutItHasFailed(int goodFor, int failWithoutIt, bool isPaid)
+        {
+            const int n = 40;
+            var (all, ran, paid) = (Validators(n), 0, false);
+            FrostMPCService.AttemptRunnerForTests = (uid, _, participants, _, _) =>
+            {
+                ran++;
+                var attempt = new FrostMPCService.DkgAttempt { Error = "failed" };
+                var here = participants.Select(p => p.ValidatorAddress).ToList();
+                if (!paid) foreach (var full in here.Take(2).Where(a => a is "xS000" or "xS001")) { attempt.Failed[full] = FrostMPCService.PriorityFeeNeededFailure; attempt.Busy.Add(full); }
+                if (attempt.Failed.Count == 0 && ran - 2 < failWithoutIt) (attempt.Began, attempt.Failed[here[^1]]) = (true, "did not finish the key ceremony");
+                if (attempt.Failed.Count == 0) attempt.Result = new FrostDKGResult { TaprootAddress = "tb1q" + uid, ParticipantAddresses = here };
+                return Task.FromResult(attempt);
+            };
+            var run = await FrostMPCService.CoordinateDKGCeremony("c", "xOwner", all, 51, preSignedAuths: Delegated(FrostMPCService.PreSignedAttemptsFor(true, n)),
+                participantShortfall: k => k >= Needed(n) ? null : $"Only {k} of the {Needed(n)} needed", payPriorityFee: () => Task.FromResult(paid = true), feeGoodFor: () => goodFor);
+            Assert.True(run.Result != null, run.Error);
+            Assert.Equal((isPaid, 2 + failWithoutIt), (paid, run.Attempts));
+        }
+
+        /// <summary>
+        /// Each of the validators that the floor can spare refuses two starts for want of a place, in turn with the others of them, and then fails one that began; each of
+        /// the others has no room for a moment in one start of a thousand. The creation has attempts for all of that.
+        /// </summary>
+        [Theory]
+        [InlineData(162, false)]
+        [InlineData(350, true)]
+        [InlineData(512, false)]
+        [InlineData(512, true)]
+        public async Task ACreation_HasAttemptsForAsManyAsTheFloorCanSpare_EachRefusingTwiceAndThenFailing(int n, bool webWallet)
+        {
+            for (var seed = 1; seed <= 12; seed++)
+            {
+                ForgetFailures();
+                var (all, random, did, paid) = (Validators(n), new Random(seed), new Dictionary<string, int>(), false);
+                var failing = all.TakeLast(n - Needed(n)).Select(v => v.ValidatorAddress).ToHashSet(StringComparer.Ordinal);
+                FrostSessionStorage.TicketFeesForTests = _ => paid ? FrostSessionStorage.DkgPriorityFeePerPlace : 0M;
+                FrostMPCService.AttemptRunnerForTests = (uid, _, participants, _, _) =>
+                {
+                    var attempt = new FrostMPCService.DkgAttempt { Error = "failed" };
+                    var here = participants.Select(p => p.ValidatorAddress).ToList();
+                    attempt.KeepPlaces.UnionWith(here);
+                    void Refuses(string address, string reason) { attempt.Failed[address] = reason; attempt.Busy.Add(address); }
+                    if (!paid) here.ForEach(a => Refuses(a, FrostMPCService.PriorityFeeNeededFailure));
+                    else foreach (var honest in here.Where(a => !failing.Contains(a) && random.Next(1_000) == 0)) Refuses(honest, "refused the DKG start (HTTP 429)");
+                    var next = paid ? here.Where(failing.Contains).OrderBy(a => did.GetValueOrDefault(a)).FirstOrDefault() : null;
+                    if (next != null && did.GetValueOrDefault(next) < 2) { did[next] = did.GetValueOrDefault(next) + 1; Refuses(next, "refused the DKG start (HTTP 429)"); }
+                    if (attempt.Failed.Count > 0) return Task.FromResult(attempt);
+                    attempt.Began = true;
+                    if (next != null) attempt.Failed[next] = "did not finish the key ceremony";
+                    else attempt.Result = new FrostDKGResult { TaprootAddress = "tb1q" + uid, ParticipantAddresses = here };
+                    return Task.FromResult(attempt);
+                };
+                try
+                {
+                    var run = await FrostMPCService.CoordinateDKGCeremony("c", "xOwner", all, 51, preSignedAuths: webWallet ? Delegated(FrostMPCService.PreSignedAttemptsFor(true, n)) : null,
+                        participantShortfall: k => k >= Needed(n) ? null : $"Only {k} of the {Needed(n)} needed", payPriorityFee: () => Task.FromResult(paid = true));
+                    Assert.True(run.Result != null, $"seed {seed}: {run.Error} after {run.Attempts} attempts");
+                }
+                finally { FrostSessionStorage.TicketFeesForTests = null; }
             }
         }
 
@@ -453,10 +538,11 @@ namespace VerifiedXCore.Tests
                     var spare = n - FrostDkgAttestation.RequiredParticipants(n, share);
                     Assert.True(FrostMPCService.MaxDkgAttempts(spare) >= Math.Max(64, 2 * spare + 12), $"{n} at {share}");
                 }
-            Assert.Equal((64, 64, 165), (FrostMPCService.MaxCreationAttempts(4), FrostMPCService.MaxCreationAttempts(170), FrostMPCService.MaxCreationAttempts(512)));
+            Assert.Equal((64, 76, 216), (FrostMPCService.MaxCreationAttempts(4), FrostMPCService.MaxCreationAttempts(162), FrostMPCService.MaxCreationAttempts(512)));
             Assert.Equal(FrostMPCService.MaxCreationAttempts(512), FrostMPCService.MaxDelegatedDkgAttempts);
-            Assert.Equal(516, FrostMPCService.MaxDkgAttempts(int.MaxValue));
-            Assert.Equal((64, 165, FrostMPCService.MaxPreSignedDkgAttempts), (FrostMPCService.PreSignedAttemptsFor(true, 100), FrostMPCService.PreSignedAttemptsFor(true), FrostMPCService.PreSignedAttemptsFor(false, 512)));
+            Assert.Equal((684, 852), (FrostMPCService.MaxDkgAttempts(int.MaxValue), FrostMPCService.MostAttemptsWithoutAFee(int.MaxValue)));
+            Assert.True(FrostMPCService.MostAttemptsWithoutAFee(int.MaxValue) <= FrostSessionStorage.MaxSeenDkgStartsPerLeader, "a validator refuses a leader its last starts");
+            Assert.Equal((64, 216, FrostMPCService.MaxPreSignedDkgAttempts), (FrostMPCService.PreSignedAttemptsFor(true, 100), FrostMPCService.PreSignedAttemptsFor(true), FrostMPCService.PreSignedAttemptsFor(false, 512)));
         }
     }
 }

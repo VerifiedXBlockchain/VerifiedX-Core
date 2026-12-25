@@ -646,11 +646,11 @@ namespace VerifiedXCore.Bitcoin.FROST
                             }
                             // The contract id is kept with the session for an hour, long after it stops counting toward the
                             // caps: unbounded, a few starts could hold gigabytes here (#208, D27). A contract's or a re-key's
-                            // id is under 60 characters.
-                            if (request.SmartContractUID != null && request.SmartContractUID.Length > FrostSessionStorage.MAX_SESSION_ID_LENGTH)
+                            // id is under 60 characters. The key made is filed under it, where another spelling of an id is the same one.
+                            if (!FrostSessionStorage.IsDkgContractUid(request.SmartContractUID))
                             {
                                 context.Response.StatusCode = StatusCodes.Status400BadRequest;
-                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = $"Invalid SmartContractUID (max {FrostSessionStorage.MAX_SESSION_ID_LENGTH} characters)" }));
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = $"Invalid SmartContractUID (max {FrostSessionStorage.MAX_SESSION_ID_LENGTH} characters, without spaces or capital letters)" }));
                                 return;
                             }
 
@@ -702,9 +702,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 dkgRoomRefusal = null;
                             // Every re-key's place taken: judged again once the signature is checked, for a start whose leader
                             // holds its vault's turn (read from committed state here), since it may take the place of one that
-                            // does not, or has an earlier attempt here, whose place it takes.
+                            // does not, or has a place kept or an earlier attempt here, whose place it takes.
                             if (dkgRoomRefusal == FrostSessionStorage.RekeyRoomFullReason && !string.IsNullOrEmpty(request.BodySignature)
-                                && (FrostSessionStorage.EarlierRekeyAttempt(request.RekeyOf, request.LeaderAddress, leaderSigned: true, FrostDkgLeaderAuth.LeaderSignedTime(request), request.Timestamp, request.SessionId, dkgNow) != null
+                                && (FrostSessionStorage.KeptPlaceFor(request.LeaderAddress, leaderSigned: true, request.RekeyOf, dkgNow) != null
+                                    || FrostSessionStorage.EarlierRekeyAttempt(request.RekeyOf, request.LeaderAddress, leaderSigned: true, FrostDkgLeaderAuth.LeaderSignedTime(request), request.Timestamp, request.SessionId, dkgNow) != null
                                     || VerifiedXCore.Bitcoin.Attestation.BtcVaultKeyService.HoldsTurn(request.RekeyOf, request.LeaderAddress, Globals.LastBlock?.Height ?? 0)))
                                 dkgRoomRefusal = null;
                             if (dkgRoomRefusal != null)
@@ -741,18 +742,18 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
-                            // Verify all participants are registered active validators
+                            // Verify all participants are registered active validators, or seats that take part without a recent heartbeat on chain (UnlistedSeats)
                             var participantKeys = new Dictionary<string, string>(StringComparer.Ordinal);
                             foreach (var participantAddr in request.ParticipantAddresses)
                             {
-                                var participantValidator = Services.VBTCValidatorRegistry.GetValidator(participantAddr);
+                                var participantValidator = UnlistedSeats.Find(participantAddr);
                                 if (participantValidator == null || !participantValidator.IsActive)
                                 {
                                     context.Response.StatusCode = StatusCodes.Status403Forbidden;
                                     await context.Response.WriteAsync(JsonConvert.SerializeObject(new
                                     {
                                         Success = false,
-                                        Message = $"Participant {participantAddr} is not a registered active vBTC validator"
+                                        Message = $"Participant {participantAddr} {FrostDkgAttestation.NotActiveRefusal}"
                                     }));
                                     return;
                                 }
@@ -926,7 +927,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new
                                 {
                                     Success = false,
-                                    Message = $"Participant {notEligible} is not a vBTC validator that counts for a key ceremony (active, funded and bonded for the minimum age)"
+                                    Message = $"Participant {notEligible} {FrostDkgAttestation.NotCountedRefusal} (active, funded and bonded for the minimum age)"
                                 }));
                                 return;
                             }
@@ -966,7 +967,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 : VerifiedXCore.Bitcoin.Services.VBTCChainView.GetVault(request.RekeyOf)?.Feature.IsS3C == true
                                     ? VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MoveLeaderRefusal(request.RekeyOf, request.LeaderAddress, leaderSignedStart)
                                     : FrostSessionStorage.RekeyLeaderRefusal(request.LeaderAddress);
-                            // A place its leader's last start took here with a paid fee is this start's: it needs no other, and no fee,
+                            // A place its leader's last start took here with a paid fee, or a re-key's in its turn, is this start's: it needs no other, and no fee,
                             // also in a room that has fewer places by now (FrostSessionStorage.DkgPlaces). So is, for a re-key that finds no other, that of its
                             // leader's earlier attempt at the same vault.
                             var dkgOwnPlace = FrostSessionStorage.KeptPlaceFor(request.LeaderAddress, leaderSignedStart, request.RekeyOf, dkgNow)
@@ -1095,6 +1096,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
+                            var turn = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeyService.TurnHeldSince(request.RekeyOf, request.LeaderAddress, Globals.LastBlock?.Height ?? 0);
                             // Create DKG session in memory with FROST state
                             var session = new DKGSession
                             {
@@ -1107,6 +1109,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 LastProgressTimestamp = TimeUtil.GetTime(),
                                 SourceIp = dkgSource,
                                 RekeyOf = string.IsNullOrEmpty(request.RekeyOf) ? null : request.RekeyOf,
+                                TurnSince = turn?.Since, RekeyFloor = turn?.Floor ?? FrostDkgAttestation.RekeyParticipationShare,
                                 LeaderSigned = leaderSignedStart,
                                 ContentSigner = contentSigner,
                                 StartRemoteIp = FrostSigningAuthorization.NormalizeRemoteIp(context.Connection.RemoteIpAddress),
@@ -1148,8 +1151,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // A copy with other content, unsigned and under this leader, that got here first: the signed start,
                             // every check passed, takes its place.
                             if (outcome == FrostSessionStorage.DkgKeep.HeldAlready && leaderSignedStart
-                                && FrostSessionStorage.ReplaceWithSignedStart(session, startBodyHash, Settles, dkgNow, out var overLeaderPlaces) is { } replaced)
-                                outcome = replaced ? FrostSessionStorage.DkgKeep.Kept : overLeaderPlaces ? FrostSessionStorage.DkgKeep.LeaderPlacesFull : FrostSessionStorage.DkgKeep.RoomFull;
+                                && FrostSessionStorage.ReplaceWithSignedStart(session, startBodyHash, Settles, dkgNow, out var replaced) != null)
+                                outcome = replaced;
                             if (outcome != FrostSessionStorage.DkgKeep.Kept)
                             {
                                 // The same start, a copy of which got here a moment earlier: answered as accepted.
@@ -1163,6 +1166,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                         // Its place went to another start meanwhile. Not where the places are there and the memory is not: no fee wins that.
                                         : leaderSignedStart && FrostSessionStorage.DkgStartRefusal(DkgSessionsBesideHeld(), dkgNow, request.SessionId, request.Timestamp, null, null) == FrostSessionStorage.DkgRoomFullReason
                                             ? FullRoomRefusal() : FrostSessionStorage.DkgRoomFullReason),
+                                    FrostSessionStorage.DkgKeep.EarlierOneFinishes => (StatusCodes.Status409Conflict, "This leader's earlier ceremony for this UID has all its shares here: a new one needs a UID of its own."),
                                     FrostSessionStorage.DkgKeep.LeaderSignedOneRuns => (StatusCodes.Status409Conflict, "This leader runs a ceremony for this UID that it signed in full; a start for it without that signature is not the leader's."),
                                     _ => (StatusCodes.Status409Conflict, "Session already exists"),
                                 };
@@ -2167,11 +2171,11 @@ namespace VerifiedXCore.Bitcoin.FROST
 
                                         // Generate DKG proof with real data
                                         session.DKGProof = GenerateDKGProof(session.SessionId, groupPubkey, pubkeyPackage);
-                                        session.IsCompleted = true;
+                                        var finishes = FrostSessionStorage.FinishDkg(session);
 
                                         // Persist key package for future signing, including sorted participant order
                                         var myAddr = Globals.ValidatorAddress;
-                                        if (!string.IsNullOrEmpty(myAddr))
+                                        if (finishes && !string.IsNullOrEmpty(myAddr))
                                         {
                                             var sortedR3Order = session.ParticipantAddresses.OrderBy(a => a, StringComparer.Ordinal).ToList();
                                             var dkgKeySaved = FrostValidatorKeyStore.SaveKeyPackage(new FrostValidatorKeyStore
@@ -2193,7 +2197,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                             }
                                         }
 
-                                        LogUtility.Log($"[FROST] DKG ceremony completed with real crypto! Address: {session.TaprootAddress}", "FrostStartup.DKGRound3");
+                                        if (finishes) LogUtility.Log($"[FROST] DKG ceremony completed with real crypto! Address: {session.TaprootAddress}", "FrostStartup.DKGRound3");
                                     }
                                     else
                                     {
@@ -2305,7 +2309,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 /// from now on and its secrets are dropped (a later attempt runs under a new session and contract UID).
                 /// Signed by the leader over "ABORT.{sessionId}.{leader}.{timestamp}", so no participant can end another's
                 /// ceremony; a finished ceremony is not touched. Or, over "FINISHED." in its place and naming this validator, that the
-                /// creation has its key: the place kept for its next attempt is free as well, also where the attempt was given up before.
+                /// creation, or re-key, has its key: the place kept for its next attempt is free as well, also where the attempt was given up before.
                 /// </summary>
                 endpoints.MapPost("/frost/dkg/abort", async context =>
                 {
@@ -2319,6 +2323,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "SessionId, LeaderAddress and LeaderSignature are required" }));
                             return;
                         }
+                        if (request.Finished) context.Response.Headers[KeptDkgPlace.FreedHeader] = "0";
                         // A start this validator refused for want of the priority fee holds nothing here, and is given up all the same:
                         // its coordinator comes back with a new one once the fee is paid, and no copy of this one is taken after that. So is
                         // one it still works on: looked for before the session, which is held by the time that ends.
@@ -2333,7 +2338,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                         // the owner's signature over that id (anybody can make an id that names a key of its own).
                         var startUnknown = session == null && startSigners.Count == 0 && keptPlaceSigner == null;
                         var ownersWord = !string.Equals(claimedSigner, request.LeaderAddress, StringComparison.Ordinal);
-                        if (startUnknown && (!dkgAbortInDate || claimedSigner == null || !FrostSessionStorage.MayGiveUpUnknownDkgStart(request.SessionId, request.LeaderAddress, claimedSigner)
+                        if (startUnknown && (!dkgAbortInDate || claimedSigner == null || !FrostSessionStorage.MayGiveUpUnknownDkgStart(request.SessionId, request.LeaderAddress, claimedSigner, request.RekeyOf)
                             || (ownersWord && (string.IsNullOrEmpty(request.OwnerSignature) || request.OwnerTimestamp is not { } ownerSignedAt || FrostSessionStorage.DelegatedOwnerTimeRefusal(ownerSignedAt, TimeUtil.GetTime()) != null))))
                         {
                             context.Response.StatusCode = StatusCodes.Status404NotFound;
@@ -2395,8 +2400,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                         // meanwhile. A copy of a message acted on before has nothing left to do.
                         var givenUp = dkgAbortSigner == null ? null : FrostSessionStorage.GiveUpDkgStartAskedForFee(request.SessionId, request.LeaderAddress, dkgAbortSigner, startUnknown);
                         var aborted = givenUp != null && FrostSessionStorage.AbortDkg(givenUp);
-                        if (request.Finished && dkgAbortSigner != null) FrostSessionStorage.GiveBackDkgPlace(request.SessionId, request.LeaderAddress, dkgAbortSigner);
+                        var freed = request.Finished && dkgAbortSigner != null && FrostSessionStorage.GiveBackDkgPlace(request.SessionId, request.LeaderAddress, dkgAbortSigner);
                         UsedDkgStartStore.WaitUntilOnDisk();
+                        if (freed) context.Response.Headers[KeptDkgPlace.FreedHeader] = "1";
                         if (aborted) LogUtility.Log($"[FROST] DKG session {request.SessionId} given up by its leader {request.LeaderAddress}.", "FrostStartup.DKGAbort");
                         context.Response.StatusCode = StatusCodes.Status200OK;
                         await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = true, Aborted = aborted }));
@@ -3837,9 +3843,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
-                            // Verify owner is a registered active validator, or holds a share of a recorded key that still
+                            // Verify owner is a registered active validator, or such a seat (UnlistedSeats), or holds a share of a recorded key that still
                             // holds coins (a holder that has stopped validating must still keep its share backed up).
-                            var ownerValidator = Services.VBTCValidatorRegistry.GetValidator(ownerAddress);
+                            var ownerValidator = UnlistedSeats.Find(ownerAddress);
                             if ((ownerValidator == null || !ownerValidator.IsActive) && !FrostHolderIdentity.HoldsLiveKey(ownerAddress))
                             {
                                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
@@ -4022,9 +4028,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
-                            // Verify requester is a registered active validator, or a holder of a recorded key that still
+                            // Verify requester is a registered active validator, or such a seat (UnlistedSeats), or a holder of a recorded key that still
                             // holds coins (it must be able to get its share back after it has stopped validating).
-                            var requesterValidator = Services.VBTCValidatorRegistry.GetValidator(requesterAddress);
+                            var requesterValidator = UnlistedSeats.Find(requesterAddress);
                             if ((requesterValidator == null || !requesterValidator.IsActive) && !FrostHolderIdentity.HoldsLiveKey(requesterAddress))
                             {
                                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
@@ -5075,7 +5081,7 @@ namespace VerifiedXCore.Bitcoin.FROST
 
                 // Generate DKG proof with real data
                 session.DKGProof = GenerateDKGProof(session.SessionId, groupPubkey, pubkeyPackage);
-                session.IsCompleted = true;
+                if (!FrostSessionStorage.FinishDkg(session)) return false;
 
                 // Auto-add this validator's verification
                 var myAddr = Globals.ValidatorAddress;

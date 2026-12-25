@@ -25,10 +25,17 @@ namespace VerifiedXCore.Data
             /// <summary>The first fault seen, or null.</summary>
             public NodeStateFaultException? Seen { get; private set; }
 
+            /// <summary>
+            /// Whether a store had no room for a query (<see cref="StateData.IsStoreFull"/>). It passes by itself, so what a catch made
+            /// of it is not kept either way: a check that passed by it may be one the other nodes refuse.
+            /// </summary>
+            public bool StoreWasFull { get; private set; }
+
             internal void Note(NodeStateFaultException fault)
             {
                 if (_disposed) return;
                 Seen ??= fault;
+                StoreWasFull |= StateData.IsStoreFull(fault.InnerException);
                 _outer?.Note(fault);
             }
 
@@ -43,13 +50,20 @@ namespace VerifiedXCore.Data
         /// A stored row that no longer decodes throws, from LiteDB's mapper, what a transaction's own data throws (format, cast,
         /// overflow), and a rule's catch may answer for it before any classifier sees it. Every exception is announced on its
         /// thread before a catch runs: inside a watch, one thrown while the mapper decodes a stored document is noted as a
-        /// fault of this node there, so the verdict reached through it is known to be none.
+        /// fault of this node there, so the verdict reached through it is known to be none. So is a query the store had no room for
+        /// (<see cref="StateData.IsStoreFull"/>), which says nothing about what was asked.
         /// </summary>
         private static void OnFirstChance(object? sender, System.Runtime.ExceptionServices.FirstChanceExceptionEventArgs e)
         {
             try
             {
+                if (e.Exception is OutOfMemoryException lack) VerifiedXCore.Trillium.TrilliumRepl.NoteLackOfMemory(lack);
                 if (Watch.Current.Value == null || e.Exception is NodeStateFaultException) return;
+                if (StateData.IsStoreFull(e.Exception))
+                {
+                    _ = new NodeStateFaultException($"this node's store had no room for a query: {e.Exception.Message}", e.Exception);
+                    return;
+                }
                 // What the mapper throws for a row it cannot build: a value that does not convert, or a shape that does not fit
                 // the class (a member missing, a projection's constructor not found).
                 if (e.Exception is not (FormatException or InvalidCastException or OverflowException or ArgumentException
@@ -68,11 +82,17 @@ namespace VerifiedXCore.Data
         /// <summary>Starts watching for faults of this node in the calls made from here (async ones included) until disposed.</summary>
         public static Watch Watching()
         {
-            if (System.Threading.Interlocked.Exchange(ref _firstChanceHooked, 1) == 0)
-                AppDomain.CurrentDomain.FirstChanceException += OnFirstChance;
+            Hook();
             var watch = new Watch(Watch.Current.Value);
             Watch.Current.Value = watch;
             return watch;
+        }
+
+        /// <summary>From here on every exception is looked at as it is thrown (<see cref="OnFirstChance"/>).</summary>
+        internal static void Hook()
+        {
+            if (Volatile.Read(ref _firstChanceHooked) == 0 && Interlocked.Exchange(ref _firstChanceHooked, 1) == 0)
+                AppDomain.CurrentDomain.FirstChanceException += OnFirstChance;
         }
 
         /// <summary>

@@ -95,6 +95,8 @@ namespace VerifiedXCore.Bitcoin.Services
             public bool Empty => Add.Count == 0 && Remove.Count == 0;
             /// <summary>Every validator due to leave, in the order they go when not all of them may (<see cref="BySignaturesV6"/>).</summary>
             public IReadOnlyList<string> Leavers { get; init; } = Array.Empty<string>();
+            /// <summary>Those that have their seat and are not in the number of seats now, on the contract or not (<see cref="UncountedAt"/>).</summary>
+            public IReadOnlyList<string> Uncounted { get; init; } = Array.Empty<string>();
         }
 
         /// <summary>
@@ -245,6 +247,16 @@ namespace VerifiedXCore.Bitcoin.Services
             }
         }
 
+        /// <summary>The own key of each of <paramref name="rows"/> whose last sign of life gives one (<see cref="FindOwnKeys"/>: one block for each, read once).</summary>
+        internal static Dictionary<string, string> OwnKeysOf(IReadOnlyCollection<VerifiedXCore.Services.ValidatorSeatRow> rows)
+        {
+            FindOwnKeys(rows);
+            var keys = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var row in rows)
+                if (_ownKeys.TryGetValue(row.Address, out var key)) keys[row.Address] = key;
+            return keys;
+        }
+
         /// <summary>The key <paramref name="signature"/> was made with, as it names it, when <paramref name="address"/> is that key's; else null.</summary>
         private static string? OwnKeyOf(string? signature, string address)
         {
@@ -318,9 +330,10 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// The most addresses one V6 change names, additions and removals together: a change is carried out in one Base
-        /// transaction, and one far larger would not fit a block's gas. A starting value, well inside it.
+        /// transaction, and Base takes none with more than 16,777,216 gas. Carrying out a change that adds this many needs 12.7 million
+        /// (measured; about 97,000 each), and it is sent with a fifth more (BaseValidatorSyncService.SubmitAsync).
         /// </summary>
-        public const int MaxChangeV6 = 100;
+        public const int MaxChangeV6 = 130;
 
         /// <summary>
         /// The change that brings <paramref name="contract"/>'s list towards <paramref name="target"/>: additions and removals,
@@ -337,7 +350,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// suspended seat can come back at any time, in the contract's delay or after it, and then needs two thirds of the
         /// shorter list to be put back: with it and another off, a group under a third of the seats could refuse that, and every
         /// mint and refund. On the list it is back as soon as it signs again. Silent for good, it has lost its seat by
-        /// <see cref="Globals.SeatSuspendedExitBlocks"/> at the latest, and goes then.
+        /// <see cref="Globals.SeatSuspendedExitBlocks"/> at the latest, and goes then. One that is not in the number of seats meanwhile
+        /// (<see cref="UncountedAt"/>) does not come on until it is again, and <see cref="BySignaturesV6"/> says when it makes room.
         /// </para>
         /// </summary>
         public static ChangeV6 ChangeTo(long changePoint, IEnumerable<string> target, IEnumerable<string> contract, string drawSeed,
@@ -345,13 +359,14 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             var want = new HashSet<string>(target.Select(a => a.ToLowerInvariant()), StringComparer.Ordinal);
             var have = new HashSet<string>(contract.Select(a => a.ToLowerInvariant()), StringComparer.Ordinal);
-            var adds = want.Except(have).OrderBy(a => a, StringComparer.Ordinal).ToList();
+            var floor = FloorV6(changePoint);
+            var uncounted = floor == null ? new List<string>() : UncountedAt(changePoint, contacts);
+            var adds = want.Except(have).Except(uncounted).OrderBy(a => a, StringComparer.Ordinal).ToList();
             var removes = have.Except(want).OrderBy(a => a, StringComparer.Ordinal).ToList();
             var alsoLeaving = (pendingRemoval ?? Enumerable.Empty<string>()).Select(a => (a ?? "").Trim().ToLowerInvariant()).Where(have.Contains).Distinct().ToList();
             // From the Base list rule a change keeps at least FloorV6 of the validators already on the contract, a pending
             // removal counted as gone and additions not counted (not all may sign: BySignaturesV6 counts those that go); when that
             // bites, the removals made are drawn by the seed, not taken in address order (addresses can be ground).
-            var floor = FloorV6(changePoint);
             if (floor != null && removes.Count > 0) removes.RemoveAll(CountedV6(contacts ?? SeatContactsV6(Globals.LastBlock?.Height ?? -1)).Contains);
             if (floor != null && have.Count - removes.Count - alsoLeaving.Count(a => !removes.Contains(a, StringComparer.Ordinal)) < floor)
                 removes = removes.OrderBy(a => RankOf(drawSeed, a), StringComparer.Ordinal).ThenBy(a => a, StringComparer.Ordinal).ToList();
@@ -363,7 +378,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var room = AddsBeside(r);
             var drawn = adds.Count <= room ? adds
                 : adds.OrderBy(a => RankOf(drawSeed, a), StringComparer.Ordinal).ThenBy(a => a, StringComparer.Ordinal).Take(room).OrderBy(a => a, StringComparer.Ordinal).ToList();
-            return new ChangeV6(changePoint, drawn, removes.Take(r).OrderBy(a => a, StringComparer.Ordinal).ToList()) { Leavers = removes };
+            return new ChangeV6(changePoint, drawn, removes.Take(r).OrderBy(a => a, StringComparer.Ordinal).ToList()) { Leavers = removes, Uncounted = uncounted };
         }
 
         /// <summary>
@@ -372,81 +387,214 @@ namespace VerifiedXCore.Bitcoin.Services
         /// (listed + missing - 1) / 3, may have all its seats on it, and more than listed / 3 of them refuse. One seat missing
         /// never tips it.
         /// </summary>
-        public static bool HoldsWithout(int listed, int missing) => (listed + missing - 1) / 3 <= listed / 3;
+        public static bool HoldsWithout(int listed, int missing) => listed >= LeastThatHolds(listed + missing);
+
+        /// <summary>The fewest of <paramref name="seats"/> seats that have to be on a list for it to hold without the others (<see cref="HoldsWithout"/>).</summary>
+        private static int LeastThatHolds(int seats) => (seats - 1) / 3 * 3;
 
         /// <summary>
         /// From <see cref="Globals.BaseListReferenceRuleHeight"/>, on a contract that takes seat signatures: what goes of a V6
-        /// change, by which of its additions sign their seat. What needs 2/3 of the list must not hang on a group with under a third
-        /// of the seats, so the seats that do not sign, and stay off the list, count too.
+        /// change, by which of its additions sign their seat, and which of those show that they are there now
+        /// (BaseValidatorSyncService.SeatHereDigest). The others signed ahead of time (BaseValidatorSyncService.SeatAhead) and are away
+        /// as far as anybody can tell. What needs 2/3 of the list must not hang on a group with under a third of the seats, so the
+        /// seats that stay off the list count too.
         /// <list type="bullet">
         /// <item>The change adds and removes in one transaction, so the floor (<see cref="FloorV6"/>) counts the additions that go. A
         /// validator that has left is not held on the list beside new ones that make up for it.</item>
-        /// <item>All that sign go if the list holds without the seats that do not (<see cref="HoldsWithout"/>).</item>
-        /// <item>If not, as many go as leave the smallest remainder by three, drawn by the change point's seed. A list of 9 is blocked
-        /// by four, and so is one of 11, which needs two more signatures: the two in between make nothing safer, and may be the
-        /// group's. So at most two of those that sign wait, whatever the seats that do not sign do: until enough of them sign,
-        /// or another seat comes or goes.</item>
-        /// <item>If a validator is due to leave and so neither it nor anybody else would go, all that sign go: they are what the
+        /// <item>All that are there go, and of those away as many as it takes for the list to hold without the seats still off it
+        /// (<see cref="HoldsWithout"/>): none where it holds anyway, for away as they are they cannot sign for the list yet. With many
+        /// away at once the list can stand still until enough are back, as it would with every seat on it; without them a group could
+        /// keep it still for good.</item>
+        /// <item>If it does not hold with all of them, because seats that never signed are missing, as many go as leave the smallest
+        /// remainder by three. A list of 9 is blocked by four, and so is one of 11, which needs two more signatures: the two in
+        /// between make nothing safer, and may be the group's. So at most two of those that signed wait, the ones away before the
+        /// ones there, whatever the seats that never sign do: until enough of them sign, or another seat comes or goes.</item>
+        /// <item>Then one that is due to leave stays where the list needs no more signatures with it and is harder to block: a list of 9 for one
+        /// of 8. That costs nothing, even if it signs nothing.</item>
+        /// <item>If a validator is due to leave and so neither it nor anybody else would go, all that signed go: they are what the
         /// floor waits for.</item>
+        /// <item>If more is due than one change has room for (<see cref="MaxChangeV6"/>), nobody waits but those away that the list does not
+        /// need: every change point draws anew who has room, and a group could wait for a draw that suits it.</item>
+        /// <item>One on the list that has its seat but is not in the number of seats (<see cref="UncountedAt"/>) stays while nothing else is due: it
+        /// is back in the number as soon as it has its turn to come back. But a new seat can have its place there meanwhile, and with both on the
+        /// list a group with under a third of the seats has more of the list than that. So such ones make room for whatever else goes, down to the
+        /// floor: all of them, or all but one where the list is no easier to block with that one.</item>
+        /// <item>A change that takes validators off can leave a list that a group with under a third of all that have a seat could block once those are
+        /// back. Where that is so, nothing goes while all that would, and all that are due to leave, are due for less than
+        /// <see cref="WaitsForSeatsAway"/> change points: that gives them the time to be back. No longer, or a few seats that take turns to be away
+        /// would hold everybody's changes for good. And one that left ends it also where another goes before it: else each that
+        /// leaves would start it anew.</item>
         /// </list>
-        /// All of it follows from the chain, the contract and who signs. So the validators agree on it, and the one that sends the
-        /// change chooses nothing. What goes of more signatures also goes of any part of them that has all it needs, so a new seat that
-        /// signs for the sender and not for another makes no difference.
+        /// Those that go first are drawn by the change point's seed. All of it follows from the chain, the contract, who signed and who
+        /// showed that it is there. So the validators agree on it, and the one that sends the change chooses nothing. What goes of more
+        /// signatures also goes of any part of them that has all it needs, so a new seat that signs for the sender and not for another makes no difference.
+        /// Only while a change waits can fewer signatures make one go; the validators that know of more hand it back, and it waits.
         /// </summary>
         public sealed class BySignaturesV6
         {
             private readonly string _drawSeed;
-            private readonly int _floor;
-            private readonly HashSet<string> _have, _alsoLeaving;
+            private readonly int _floor, _mayLeave;
+            private readonly bool _noRoomForAll;
+            private readonly HashSet<string> _have, _alsoLeaving, _notAhead;
             private readonly IReadOnlyList<string> _leavers;
             /// <summary>The seats that are not on the list, or that a pending removal takes off it, by Base address (empty while no key of one is known).</summary>
             private readonly List<string> _off;
+            /// <summary>Those not in the number of seats: the ones on the list, in the order in which they make room, and how many are not on it.</summary>
+            private readonly List<string> _uncounted;
+            private readonly int _uncountedOff;
+            /// <summary>Those due to come on or to leave since less than <see cref="WaitsForSeatsAway"/> change points.</summary>
+            private readonly IReadOnlySet<string> _dueOfLate;
+
+            /// <summary>How many change points (one a day on mainnet) a change waits for seats that are away and not in the number of seats, at the most.</summary>
+            internal const int WaitsForSeatsAway = 7;
 
             private static string Norm(string? a) => (a ?? "").Trim().ToLowerInvariant();
 
-            /// <summary><paramref name="seats"/>: those the reference counts and those due to come on, by Base address.</summary>
-            internal BySignaturesV6(int floor, string drawSeed, IEnumerable<string> contract, IReadOnlyList<string> leavers, IEnumerable<string>? pendingRemoval, IEnumerable<string> seats)
+            /// <summary>
+            /// <paramref name="seats"/>: those the reference counts and those due to come on, by Base address. <paramref name="notAhead"/>: of
+            /// those, the ones whose signatures from ahead of time no longer count. <paramref name="mayLeave"/>: how many of
+            /// <paramref name="leavers"/> the change has room for when it has none for all that is due; null when it has.
+            /// <paramref name="uncounted"/>: those that have their seat and are not in <paramref name="seats"/>. <paramref name="dueOfLate"/>: those due
+            /// to come on or to leave since less than <see cref="WaitsForSeatsAway"/> change points.
+            /// </summary>
+            internal BySignaturesV6(int floor, string drawSeed, IEnumerable<string> contract, IReadOnlyList<string> leavers, IEnumerable<string>? pendingRemoval,
+                IEnumerable<string> seats, IEnumerable<string>? notAhead = null, int? mayLeave = null, IReadOnlyCollection<string>? uncounted = null,
+                IReadOnlySet<string>? dueOfLate = null)
             {
                 (_floor, _drawSeed, _leavers) = (floor, drawSeed, leavers);
+                (_noRoomForAll, _mayLeave) = (mayLeave != null, mayLeave ?? leavers.Count);
                 _have = contract.Select(Norm).ToHashSet(StringComparer.Ordinal);
                 _alsoLeaving = (pendingRemoval ?? Enumerable.Empty<string>()).Select(Norm).Where(_have.Contains).ToHashSet(StringComparer.Ordinal);
+                _notAhead = (notAhead ?? Enumerable.Empty<string>()).Select(Norm).ToHashSet(StringComparer.Ordinal);
                 var stay = _have.Except(_leavers).Except(_alsoLeaving).ToHashSet(StringComparer.Ordinal);
                 _off = seats.Where(s => !stay.Contains(s)).ToList();
+                _uncounted = Drawn((uncounted ?? Array.Empty<string>()).Where(stay.Contains)).ToList();
+                _uncountedOff = (uncounted?.Count ?? 0) - _uncounted.Count;
+                _dueOfLate = dueOfLate ?? new HashSet<string>();
             }
+
+            private IEnumerable<string> Drawn(IEnumerable<string> of) => of.OrderBy(a => RankOf(_drawSeed, a), StringComparer.Ordinal).ThenBy(a => a, StringComparer.Ordinal);
 
             /// <summary>
             /// The rule for <paramref name="change"/> (<see cref="ChangeTo"/> of the same target, contract, seed, pending removal and
-            /// contacts). Null below the height, and when more is due than one change has room for (<see cref="MaxChangeV6"/>): the
-            /// seats without room would be missing whatever is done. Then all that sign go.
+            /// contacts). Null below the height.
             /// </summary>
             public static BySignaturesV6? Of(ChangeV6 change, IEnumerable<string> target, IReadOnlyCollection<string> contract, string drawSeed,
                 IEnumerable<string>? pendingRemoval, IReadOnlyDictionary<string, (string PublicKey, string IPAddress)> contacts)
             {
-                if (FloorV6(change.ChangePoint) is not { } floor || target.Select(Norm).Except(contract.Select(Norm)).Count() + change.Leavers.Count > MaxChangeV6) return null;
-                var seats = VerifiedXCore.Services.ValidatorSeats.AllRows()
-                    .Where(r => VerifiedXCore.Services.ValidatorSeats.CountsInReference(r, change.ChangePoint))
-                    .Select(r => contacts.TryGetValue(r.Address, out var c) ? Norm(BaseAddressOf(c.PublicKey)) : "").ToList();
-                // One that is due to come on and is not counted (an outage suspended it, past its exit clock) is missing too while it does
-                // not sign: else its signature, given to one validator alone, changed what goes for that one.
-                return new BySignaturesV6(floor, drawSeed, contract, change.Leavers, pendingRemoval, seats.Concat(change.Add.Except(seats)));
+                if (FloorV6(change.ChangePoint) is not { } floor) return null;
+                var noRoomForAll = target.Select(Norm).Except(contract.Select(Norm)).Except(change.Uncounted).Count() + change.Leavers.Count > MaxChangeV6;
+                var seats = SeatsAt(change.ChangePoint, contacts);
+                // What one signed ahead of time counts neither once it has asked to leave nor once evidence has ejected it.
+                var notAhead = VerifiedXCore.Services.ValidatorSeats.AllRows().Where(r => r.LeaveRequestedAtHeight > 0).Select(r => BaseOf(r.Address, contacts))
+                    .Concat(EjectionsAt(Globals.LastBlock?.Height ?? -1).Keys);
+                // Due since the change point at which it came into the set, or left by request. Nothing waits for one that lost its seat otherwise.
+                var dueOfLate = VerifiedXCore.Services.ValidatorSeats.AllRows().Where(r => change.ChangePoint
+                        - (VerifiedXCore.Services.ValidatorSeats.InReference(r) ? r.EnteredAtHeight : r.ExitPointHeight) < WaitsForSeatsAway * Globals.SeatChangePointBlocks)
+                    .Select(r => BaseOf(r.Address, contacts)).ToHashSet(StringComparer.Ordinal);
+                // Whoever is due to come on is missing while it does not sign, whether its row counts now or not: else its signature, given to one
+                // validator alone, changed what goes for that one.
+                return new BySignaturesV6(floor, drawSeed, contract, change.Leavers, pendingRemoval, seats.Concat(change.Add.Except(seats)), notAhead,
+                    noRoomForAll ? change.Remove.Count : null, change.Uncounted, dueOfLate);
             }
 
-            /// <summary>What goes when <paramref name="signed"/> of the change's additions sign: the additions and the removals, each ascending.</summary>
-            public (string[] Add, string[] Remove) Goes(IReadOnlyCollection<string> signed)
+            /// <summary>
+            /// What goes when <paramref name="here"/> of the change's additions sign and show that they are there, and
+            /// <paramref name="ahead"/> have signed without showing it: the additions and the removals, each ascending.
+            /// </summary>
+            public (string[] Add, string[] Remove) Goes(IReadOnlyCollection<string> here, IEnumerable<string>? ahead = null)
             {
-                int Stay(int removed) => _have.Count - _alsoLeaving.Union(_leavers.Take(removed)).Count();
-                var (go, leave) = (signed.Count, _leavers.Count);
-                while (leave > 0 && Stay(leave) + go < _floor) leave--;
-                var stay = Stay(leave);
-                if (!HoldsWithout(stay + go, _off.Count(s => !signed.Contains(s))))
-                {
-                    var least = leave > 0 ? Math.Max(0, _floor - stay) : 0;
-                    go = Enumerable.Range(least, signed.Count - least + 1).OrderBy(n => (stay + n) % 3).ThenByDescending(n => n).First();
-                    if (_leavers.Count > 0 && leave + go == 0) go = signed.Count;
-                }
-                return (signed.OrderBy(a => RankOf(_drawSeed, a), StringComparer.Ordinal).ThenBy(a => a, StringComparer.Ordinal).Take(go).OrderBy(a => a, StringComparer.Ordinal).ToArray(),
-                    _leavers.Take(leave).OrderBy(a => a, StringComparer.Ordinal).ToArray());
+                static int Most(int seats) => (seats - 1) / 3;                       // the most seats a group with under a third of them has
+                var signed = Drawn(here).Concat(Drawn((ahead ?? Enumerable.Empty<string>()).Except(here).Where(a => !_notAhead.Contains(a)))).ToList();
+                var counted = _have.Count - _alsoLeaving.Union(_leavers).Count() - _uncounted.Count + _off.Count;
+                var stays = Math.Min(1, _uncounted.Count);
+                var (go, leave, left) = With(stays, here.Count, signed.Count);
+                if (stays > 0 && Most(counted) + stays > left / 3) (go, leave, left) = With(stays = 0, here.Count, signed.Count);
+                var mayMakeRoom = _uncounted.Count - stays;
+                var makeRoom = go + leave == 0 ? 0 : Math.Clamp(Math.Min(left + mayMakeRoom - _floor, MaxChangeV6 - go - leave), 0, mayMakeRoom);
+                var (add, remove) = (signed.Take(go).ToList(), _leavers.Take(leave).ToList());
+                var uncounted = _uncounted.Count + _uncountedOff;
+                if (uncounted > 0 && leave + makeRoom > 0 && Most(counted + uncounted) > (left + mayMakeRoom - makeRoom) / 3 && add.Concat(_leavers).All(_dueOfLate.Contains))
+                    return (Array.Empty<string>(), Array.Empty<string>());
+                return (add.OrderBy(a => a, StringComparer.Ordinal).ToArray(), remove.Concat(_uncounted.Take(makeRoom)).OrderBy(a => a, StringComparer.Ordinal).ToArray());
             }
+
+            /// <summary>
+            /// How many of those that signed go, how many leave, and how many are on the list then, when <paramref name="uncounted"/> of those not in
+            /// the number of seats stay on it and the others make room. Of the <paramref name="signed"/>, <paramref name="here"/> are there.
+            /// </summary>
+            private (int Go, int Leave, int Left) With(int uncounted, int here, int signed)
+            {
+                var makeRoom = _uncounted.Count - uncounted;
+                var floor = _floor - makeRoom;                                       // they stay as far as the floor needs them
+                int Stay(int removed) => _have.Count - makeRoom - _alsoLeaving.Union(_leavers.Take(removed)).Count();
+                var (go, leave) = (signed, _mayLeave);
+                while (leave > 0 && Stay(leave) + go < floor) leave--;
+                var stay = Stay(leave);
+                var least = leave > 0 ? Math.Max(0, floor - stay) : 0;
+                var holdsWith = LeastThatHolds(stay + _off.Count) - stay;
+                if (signed >= holdsWith) go = Math.Max(here, Math.Max(holdsWith, least));
+                else if (!_noRoomForAll)
+                {
+                    go = Enumerable.Range(least, signed - least + 1).OrderBy(n => (stay + n) % 3).ThenByDescending(n => n).First();
+                    if (_leavers.Count > 0 && leave + go == 0) go = signed;
+                    if (leave > 0 && (stay + go) % 3 == 2) leave--;
+                }
+                // Nobody makes room alone. So where nothing would go, one that left does: the list is not as short as counted here.
+                if (go + leave == 0 && makeRoom > 0 && _mayLeave > 0 && Stay(1) >= floor) leave = 1;
+                return (go, leave, Stay(leave) + go);
+            }
+        }
+
+        /// <summary>
+        /// Whether <paramref name="changePoint"/> lies before the first one after <see cref="Globals.BaseBridgeV6Height"/>. Until that one the list
+        /// is not changed: new validators can sign ahead of time only from the height on, and in the middle of a day the change point is one of
+        /// before it, which has no reference yet (<see cref="FloorV6"/>). The first change brings a short list to the seats, so
+        /// with two of them silent it could give a group with just under a third the block at once.
+        /// </summary>
+        public static bool BeforeTheFirstChangeV6(long changePoint) => changePoint <= Globals.BaseBridgeV6Height;
+
+        /// <summary>A seat's Base address by the key <paramref name="contacts"/> give, lower-cased; "" while none is known.</summary>
+        private static string BaseOf(string address, IReadOnlyDictionary<string, (string PublicKey, string IPAddress)> contacts) =>
+            contacts.TryGetValue(address, out var c) ? BaseAddressOf(c.PublicKey).ToLowerInvariant() : "";
+
+        /// <summary>The seats the reference counts at the change point <paramref name="changePoint"/>, by Base address ("" for one whose key is not known).</summary>
+        private static List<string> SeatsAt(long changePoint, IReadOnlyDictionary<string, (string PublicKey, string IPAddress)> contacts) =>
+            VerifiedXCore.Services.ValidatorSeats.AllRows().Where(r => VerifiedXCore.Services.ValidatorSeats.CountsInReference(r, changePoint)).Select(r => BaseOf(r.Address, contacts)).ToList();
+
+        /// <summary>
+        /// Those that have their seat and are not in the number of seats at the change point <paramref name="changePoint"/>, by Base address ("" for one
+        /// whose key is not known): past their exit clock, and away or waiting for their turn to come back
+        /// (<see cref="VerifiedXCore.Services.ValidatorSeats.CountsInReference"/>). None before <see cref="Globals.ExitClockTimeAwayHeight"/>.
+        /// </summary>
+        private static List<string> UncountedAt(long changePoint, IReadOnlyDictionary<string, (string PublicKey, string IPAddress)>? contacts)
+        {
+            var rows = VerifiedXCore.Services.ValidatorSeats.AllRows()
+                .Where(r => VerifiedXCore.Services.ValidatorSeats.InReference(r) && !VerifiedXCore.Services.ValidatorSeats.CountsInReference(r, changePoint)).ToList();
+            if (rows.Count == 0) return new List<string>();
+            contacts ??= SeatContactsV6(Globals.LastBlock?.Height ?? -1);
+            return rows.Select(r => BaseOf(r.Address, contacts)).ToList();
+        }
+
+        /// <summary>
+        /// From <see cref="Globals.BaseListReferenceRuleHeight"/>: whether a removal by hand of <paramref name="removes"/> lets fewer refuse
+        /// what needs 2/3 of the list, on one that then does not hold without the other seats that are not on it (<see cref="HoldsWithout"/>).
+        /// By itself, or once the standing validator change that removes <paramref name="changeRemoves"/> and seats
+        /// <paramref name="changeAdds"/> has run. The loops' own change takes such a validator off with the new ones that make up for it.
+        /// Those it names do not count as missing: they are gone for good, by whoever signs for it.
+        /// </summary>
+        public static bool WeakensTheList(long tip, IReadOnlyCollection<string> contract, IReadOnlyCollection<string> removes, IEnumerable<string>? changeRemoves, IEnumerable<string>? changeAdds)
+        {
+            var changePoint = VerifiedXCore.Services.ValidatorSeats.ChangePointAtOrBelow(tip);
+            if (FloorV6(changePoint) == null) return false;
+            static HashSet<string> Set(IEnumerable<string>? of) => (of ?? Enumerable.Empty<string>()).Select(a => (a ?? "").Trim().ToLowerInvariant()).ToHashSet(StringComparer.Ordinal);
+            var (now, off) = (Set(contract), Set(removes));
+            var seats = SeatsAt(changePoint, SeatContactsV6(tip));
+            return new[] { now, now.Except(Set(changeRemoves)).Union(Set(changeAdds)).ToHashSet(StringComparer.Ordinal) }.Any(list =>
+            {
+                var left = list.Except(off).ToHashSet(StringComparer.Ordinal);
+                return left.Count / 3 < list.Count / 3 && !HoldsWithout(left.Count, seats.Count(s => !left.Contains(s) && !off.Contains(s)));
+            });
         }
 
         /// <summary>

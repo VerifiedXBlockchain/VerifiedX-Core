@@ -226,7 +226,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 {
                     try
                     {
-                        var validators = VBTCValidatorRegistry.GetActiveValidators();
+                        var validators = UnlistedSeats.WithListed();
                         if (validators != null && validators.Count > 0)
                         {
                             await FrostKeyBackupService.BroadcastBackupToValidators(
@@ -369,7 +369,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                     {
                         try
                         {
-                            var validators = VBTCValidatorRegistry.GetActiveValidators();
+                            var validators = UnlistedSeats.WithListed();
                             if (validators != null && validators.Count > 0)
                             {
                                 await FrostKeyBackupService.BroadcastBackupToValidators(

@@ -139,7 +139,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // Pinned before this block: what the block's validation saw. A withdrawal pinned earlier in the same block (a report
             // bringing the coins it waited for) is pinned as it would be a block after the move, so the move admitted against the
             // state before the block still opens at its apply.
-            if (BtcAttestStore.WithdrawalsOf(uid, VaultWithdrawalState.Pinned, db).Any(w => PinnedBefore(w, vfxHeight)))
+            if (FixedWithdrawal.OfVault(uid, db).Any(w => PinnedBefore(w, vfxHeight)))
                 return "A vault with a pinned withdrawal is not moved: its Bitcoin transaction is fixed under the current key. Move it once that settles.";
             // The new pool: enough S3C validators, each one that could take part in a key ceremony now.
             if (to.Count < FrostDkgAttestation.MinParticipants || to.Count > FrostDkgAttestation.MaxParticipants)
@@ -162,8 +162,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 : null;
 
         /// <summary>Whether a pinned withdrawal was pinned below <paramref name="vfxHeight"/> (one with no pin kept counts as pinned before).</summary>
-        private static bool PinnedBefore(VaultWithdrawalRow row, long vfxHeight) =>
-            row.Pins is not { Count: > 0 } pins || pins.Min(p => p.PinnedAtVfxHeight) < vfxHeight;
+        private static bool PinnedBefore(FixedWithdrawal pinned, long vfxHeight) => pinned.Says.FirstAt is not { } first || first < vfxHeight;
 
         /// <summary>
         /// Applies a move request (judged again against the state it lands on): the vault's key is due from this block, with

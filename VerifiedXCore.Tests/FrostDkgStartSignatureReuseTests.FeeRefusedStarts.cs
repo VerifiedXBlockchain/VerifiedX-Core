@@ -297,8 +297,9 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A validator (this node's own FROST server) refuses the start for a reason no fee answers: the ceremonies one network may have
-        /// there or one leader may, the age of the owner's signature, a full room for a start its owner signed alone. The coordinator asks once more, or for as
-        /// long as it waits for a place of its network's (here no time at all), and pays nothing.
+        /// there or one leader may, the age of the owner's signature, a full room for a start its owner signed alone. The coordinator asks again for two
+        /// minutes, or as often as the owner signed, or for as long as it waits for a place of its network's (here no time at all), and pays nothing.
+        /// Once the owner's signature is too old for any validator, it asks once more only.
         /// </summary>
         [Theory]
         [InlineData("its network's ceremonies")]
@@ -357,7 +358,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(0, paid);
             Assert.All(answers, a => Assert.True(a.Status == (hasAKey ? HttpStatusCode.Conflict : HttpStatusCode.TooManyRequests) && !a.Body.Contains(DkgPriorityFee.Marker), a.Body));
             if (why.StartsWith("its network")) Assert.True(attempts > 2 && waits.Seconds >= FrostMPCService.WaitForPlacesSeconds - 1, $"{attempts} attempts in {waits.Seconds} s");
-            else Assert.Equal((hasAKey ? 1 : 2, 0), (attempts, waits.Seconds));
+            else Assert.Equal(hasAKey ? (1, 0) : why.StartsWith("an old") ? (2, 0) : auths != null ? (6, 40) : (8, 120), (attempts, waits.Seconds));
         }
 
         /// <summary>

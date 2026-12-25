@@ -12,6 +12,7 @@ namespace VerifiedXCore.Tests
     /// below the height, for node-local choices (whom to contact, connection limits, displays), or as the seats' own source.
     /// A new file that reads it fails here until it is shown to be one of those and added with the reason.
     /// </summary>
+    [Trait("Category", "CodeRules")]
     public class HeartbeatRegistryReadersRatchetTests
     {
         private static readonly string[] Allowed =
@@ -19,7 +20,6 @@ namespace VerifiedXCore.Tests
             "Bitcoin/Attestation/BtcAttestApply.cs",            // report signers below SeatRolesHeight; vault registration
             "Bitcoin/Attestation/BtcPaymentBookingAttest.cs",
             "Bitcoin/Attestation/BtcReportService.cs",          // whom to ask for report signatures (node-local)
-            "Bitcoin/Attestation/BtcVaultKeyService.cs",        // a re-key leader's turn and participant pick (checked against the seats)
             "Bitcoin/Attestation/BtcVaultKeys.cs",              // healthy-holder rule; ceremony check below SeatRolesHeight
             "Bitcoin/Attestation/BtcVaultKeys.S3CMove.cs",      // an S3C vault's new holders: S3C validators, who are not seats
             "Bitcoin/Attestation/BtcWithdrawalSigner.cs",
@@ -30,13 +30,10 @@ namespace VerifiedXCore.Tests
                                                                 // room's leaders below it and S3C holders from it (node-local)
             "Bitcoin/FROST/FrostHolderEndpoints.cs",
             "Bitcoin/FROST/FrostKeyShareBinding.cs",
-            "Bitcoin/FROST/FrostRound2Delivery.cs",             // where an origin is reached to pull its commitment (node-local)
-            "Bitcoin/FROST/FrostServer.cs",
-            "Bitcoin/FROST/FrostStartup.cs",                    // a participant's own checks of a start
-            "Bitcoin/FROST/Models/FrostValidatorKeyStore.cs",
+            "Bitcoin/FROST/FrostStartup.cs",                    // names it in a comment
+            "Bitcoin/FROST/UnlistedSeats.cs",                   // which seats it does not list (whom a ceremony's leader asks, node-local)
             "Bitcoin/Services/BaseSignerSetPolicy.cs",          // the Base list until the Base contract's list is the seats
             "Bitcoin/Services/BaseValidatorSyncService.cs",
-            "Bitcoin/Services/FrostKeyBackupService.cs",
             "Bitcoin/Services/SecurityFigures.Operators.cs",    // operator shares before the seats are kept (a display)
             "Bitcoin/Services/UserBridgeMintService.cs",
             "Bitcoin/Services/VBTCCancellationVoting.cs",       // S3C vaults' voters, and every vault below SeatRolesHeight

@@ -429,6 +429,7 @@ namespace VerifiedXCore.Tests
         /// without it an aged request is refused in every block (fail closed), and the rule would never apply.
         /// </summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void BlockValidation_HandsTheBlocksProducer_ToEveryTransactionItJudges()
         {
             string? source = null;

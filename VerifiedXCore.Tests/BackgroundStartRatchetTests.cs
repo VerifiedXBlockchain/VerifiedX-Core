@@ -25,6 +25,7 @@ namespace VerifiedXCore.Tests
     /// DbBackgroundWork) and the entry raised. A file with fewer must lower its entry.
     /// Regenerate: set VFX_WRITE_BACKGROUND_BASELINE=1 and run this test.
     /// </summary>
+    [Trait("Category", "CodeRules")]
     public class BackgroundStartRatchetTests
     {
         private static string Root([System.Runtime.CompilerServices.CallerFilePath] string thisFile = "") =>

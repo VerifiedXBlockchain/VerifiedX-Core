@@ -13,11 +13,17 @@ namespace VerifiedXCore.Tests
     /// <summary>
     /// The raw primitives that have let a peer's or a caller's input cost a node more than it should, or bypass a rule, have
     /// one bounded version each, in one file. Their raw use in the node is held to <see cref="RawPrimitiveBaseline"/>, a
-    /// list that can only shrink: a file that uses one more time than it does today, or a file that starts using one, fails
+    /// list that is there to shrink: a file that uses one more time than it does today, or a file that starts using one, fails
     /// here with the bounded version to use instead. A file that uses one less must lower its entry, so a removed use
     /// cannot quietly come back.
+    /// An entry is raised only for a use that the bounded version does not fit. There are two kinds:
+    /// - A text this node has just written itself, as to copy an object (PrivateRawTxService.TryGetPending).
+    /// - A contract's packed text (KeysNamedOnChain, LedgerIntegrityRules): the transaction that carries it bounds it, decoding
+    ///   it takes less than the text itself does, and it is unpacked no further than a limit. Refused for its length, a vault's
+    ///   key would count as named by no contract, and a node's own lack of memory as a fault of the text.
     /// Regenerate the list after removing uses: set VFX_WRITE_RAW_BASELINE=1 and run this test.
     /// </summary>
+    [Trait("Category", "CodeRules")]
     public class RawPrimitiveRatchetTests
     {
         /// <summary>
@@ -189,7 +195,7 @@ namespace VerifiedXCore.Tests
                 sb.AppendLine();
                 sb.AppendLine("namespace VerifiedXCore.Tests");
                 sb.AppendLine("{");
-                sb.AppendLine("    /// <summary>Raw primitive uses allowed per file (RawPrimitiveRatchetTests). Only ever lowered.</summary>");
+                sb.AppendLine("    /// <summary>Raw primitive uses allowed per file (RawPrimitiveRatchetTests). Raised only for the reason given there.</summary>");
                 sb.AppendLine("    public static class RawPrimitiveBaseline");
                 sb.AppendLine("    {");
                 sb.AppendLine("        public static readonly Dictionary<string, int> Allowed = new()");

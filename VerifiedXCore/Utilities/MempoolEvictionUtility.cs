@@ -225,14 +225,18 @@ namespace VerifiedXCore.Utilities
         /// </summary>
         internal const int MaxPendingVbtcTransfersPerSender = 50;
 
-        /// <summary>The vBTC transfers from <paramref name="tx"/>'s sender already waiting in the mempool (not counting <paramref name="tx"/>).</summary>
+        /// <summary>
+        /// The vBTC transfers from <paramref name="tx"/>'s sender already waiting in the mempool (not counting <paramref name="tx"/>).
+        /// At the limit, those it no longer holds enough for are not counted.
+        /// </summary>
         internal static int VbtcTransfersAhead(Transaction tx)
         {
             if (tx.TransactionType != TransactionType.VBTC_V2_TRANSFER || string.IsNullOrEmpty(tx.FromAddress)) return 0;
             var pool = TransactionData.GetPool();
             if (pool == null) return 0;
-            return TransactionData.WaitingRows(pool, x => x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.VBTC_V2_TRANSFER)
-                .Count(x => x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.VBTC_V2_TRANSFER && x.Hash != tx.Hash);
+            var ahead = TransactionData.WaitingRows(pool, x => x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.VBTC_V2_TRANSFER)
+                .Where(x => x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.VBTC_V2_TRANSFER && x.Hash != tx.Hash).ToList();
+            return ahead.Count < MaxPendingVbtcTransfersPerSender ? ahead.Count : VerifiedXCore.Services.SameBlockDebitGuard.StillCovered(ahead, pool).Count;
         }
 
         /// <summary>

@@ -699,7 +699,7 @@ namespace VerifiedXCore.Services
                 NoteEvidence(probe.Height, probe.Hash);
             else
             {
-                var ours = probe.Height == tip.Height ? tip.Hash : VreeElection.BlockAt(probe.Height)?.Hash;
+                var ours = probe.Height == tip.Height ? tip.Hash : BlockchainData.GetBlockHashByHeight(probe.Height);
                 if (!string.Equals(ours, probe.Hash, StringComparison.OrdinalIgnoreCase))
                 {
                     if (probe.Height == tip.Height) NoteEvidence(probe.Height, probe.Hash);

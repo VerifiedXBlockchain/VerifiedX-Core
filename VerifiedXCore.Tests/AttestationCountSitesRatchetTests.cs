@@ -26,6 +26,7 @@ namespace VerifiedXCore.Tests
     /// counts on every one.
     /// </summary>
     [Collection("DbContextSequential")]
+    [Trait("Category", "CodeRules")]
     public class AttestationCountSitesRatchetTests : MembershipChainTestBase
     {
         private static readonly (string File, string Call, int Count, string Why)[] Allowed =

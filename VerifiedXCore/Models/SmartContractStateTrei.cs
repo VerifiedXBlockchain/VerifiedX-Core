@@ -121,13 +121,28 @@ namespace VerifiedXCore.Models
 
         /// <summary>
         /// The indexes (name and expression) contracts are read by in the order they were last changed (<see cref="ChangeOrder"/>): an
-        /// owner's, and those that keep a ledger in their document.
+        /// owner's, a token owner's, a minter's, and those that keep a ledger in their document.
         /// </summary>
-        internal const string OwnerIndexName = "OwnerByChange";
-        internal const string OwnerIndexExpression = "IIF(LENGTH($.OwnerAddress) <= 128, $.OwnerAddress + '|' + " + ChangeOrder.HeightExpression + " + '|' + FORMAT($._id, 'D19'), '')";
+        internal const string OwnerIndexName = "OwnedByChange";
+        internal static readonly string OwnerIndexExpression = ChangeOrder.IndexBy("$.OwnerAddress", "FORMAT($._id, 'D19')");
+        internal const string TokenOwnerIndexName = "TokenOwnedByChange";
+        internal static readonly string TokenOwnerIndexExpression = ChangeOrder.IndexBy("$.TokenDetails.ContractOwner", "FORMAT($._id, 'D19')");
+        internal const string MinterIndexName = "MintedByChange";
+        internal static readonly string MinterIndexExpression = ChangeOrder.IndexBy("$.MinterAddress", "FORMAT($._id, 'D19')");
         internal const string LedgerIndexName = "LedgerByChange";
         internal const string LedgerIndexExpression = "IIF($.SCStateTreiTokenizationTXes = null, '', '" + WithLedger + "|' + " + ChangeOrder.HeightExpression + " + '|' + FORMAT($._id, 'D19'))";
         internal const string WithLedger = "L";
+
+        /// <summary>
+        /// The index (name and expression) of the contracts that keep a ledger in their document by the addresses its rows name. One with
+        /// more rows than <see cref="MostRowsNamed"/> has the key <see cref="ManyRows"/> instead, which is no address: a write compares each
+        /// of a contract's keys with every other. A text that is no address has no key, as in <see cref="ChangeOrder.IndexBy"/>.
+        /// </summary>
+        internal const string NamedIndexName = "NamedInLedger";
+        internal static readonly string NamedIndexExpression = $"ITEMS(IIF(COUNT($.SCStateTreiTokenizationTXes[*]) > {MostRowsNamed}, ['{ManyRows}'], ARRAY(FILTER("
+            + "CONCAT($.SCStateTreiTokenizationTXes[*].FromAddress, $.SCStateTreiTokenizationTXes[*].ToAddress) => IS_MATCH(@, '[^0-9A-Za-z]') = false AND LENGTH(@) > 0 AND LENGTH(@) <= 128))))";
+        internal const string ManyRows = "+";
+        internal const int MostRowsNamed = 16;
 
         /// <summary>The id of the contract made last, 0 when there is none.</summary>
         internal static long LastId() => GetSCST()?.Query().OrderByDescending(x => x.Id).Select(x => new { x.Id }).FirstOrDefault()?.Id ?? 0;
@@ -158,6 +173,44 @@ namespace VerifiedXCore.Models
                     h => ChangeOrder.Key(h.OwnerAddress, h.LastModifiedHeight, ChangeOrder.Number(h.Id)))
                 .Select(r => (r.Place, r.Row.OwnerAddress == owner
                     ? new SmartContractHeader(r.Row.Id, r.Row.SmartContractUID, r.Row.ContractData, r.Row.MinterAddress, r.Row.OwnerAddress, r.Row.NextOwner, r.Row.IsLocked) : null));
+
+        /// <summary>
+        /// The contracts, whole and in the order they were made, that a query of the store for <c>OwnerAddress == owner</c> gives, for an
+        /// address, read without the others. The store takes texts for equal that differ in letter case or in characters that are not seen,
+        /// and what a block does to state goes by its answer, so they are compared here as it compares them, also those the index has no
+        /// order for (<see cref="ChangeOrder.OfNoAddress"/>).
+        /// </summary>
+        internal static List<SmartContractStateTrei> OwnedInTheStoresEyes(string owner) => InTheStoresEyes(OwnerIndexExpression, owner, s => s.OwnerAddress);
+
+        /// <summary>As <see cref="OwnedInTheStoresEyes"/>, for <c>TokenDetails.ContractOwner == owner</c>.</summary>
+        internal static List<SmartContractStateTrei> TokensOwnedInTheStoresEyes(string owner) => InTheStoresEyes(TokenOwnerIndexExpression, owner, s => s.TokenDetails?.ContractOwner);
+
+        /// <summary>
+        /// The contracts a wallet restores for an address, whole and in the order they were made: as <see cref="OwnedInTheStoresEyes"/>, for
+        /// <c>OwnerAddress == address || (MinterAddress == address &amp;&amp; MinterManaged == true)</c>.
+        /// </summary>
+        internal static List<SmartContractStateTrei> OwnedOrManagedInTheStoresEyes(string address) =>
+            OwnedInTheStoresEyes(address).Concat(InTheStoresEyes(MinterIndexExpression, address, s => s.MinterAddress).Where(s => s.MinterManaged == true))
+                .DistinctBy(s => s.Id).OrderBy(s => s.Id).ToList();
+
+        /// <summary>
+        /// Whether <see cref="OwnedOrManagedInTheStoresEyes"/> gives any: read up to the first, without code or ledger, for who asks it of one address
+        /// after another.
+        /// </summary>
+        internal static bool OwnsOrManagesInTheStoresEyes(string address)
+        {
+            bool Same(string? text) => text != null && ChangeOrder.Compare(text, address) == 0;
+            return Any(OwnerIndexExpression, c => Same(c.OwnerAddress)) || Any(MinterIndexExpression, c => c.MinterManaged == true && Same(c.MinterAddress));
+
+            bool Any(string index, Func<(string? OwnerAddress, string? MinterAddress, bool? MinterManaged), bool> its) =>
+                new[] { VerifiedXCore.Data.DbQuery.Between(index, ChangeOrder.Start(address), ChangeOrder.End(address)), VerifiedXCore.Data.DbQuery.EQ(index, "") }
+                    .Any(which => GetSCST().Query().Where(which).Select(x => new { x.OwnerAddress, x.MinterAddress, x.MinterManaged }).ToEnumerable()
+                        .Any(x => its((x.OwnerAddress, x.MinterAddress, x.MinterManaged))));
+        }
+
+        private static List<SmartContractStateTrei> InTheStoresEyes(string index, string owner, Func<SmartContractStateTrei, string?> ownerOf) =>
+            ChangeOrder.All(GetSCST(), index, owner).Concat(ChangeOrder.OfNoAddress(GetSCST(), index))
+                .Where(s => ownerOf(s) is { } text && ChangeOrder.Compare(text, owner) == 0).OrderBy(s => s.Id).ToList();
 
         /// <summary>The contracts that keep a ledger in their document, with it, by <see cref="ChangeOrder.After"/>.</summary>
         internal static IEnumerable<(string Place, SmartContractStateTrei Contract)> WithLedgerByChange(string place) =>
@@ -195,41 +248,51 @@ namespace VerifiedXCore.Models
                 .Select(x => new { x.TokenDetails }).FirstOrDefault()?.TokenDetails;
         }
 
+        /// <summary>The address's contracts in the order they were made, null when it has none: found by its index, and read by <see cref="OneByOne"/>.</summary>
         public static IEnumerable<SmartContractStateTrei>? GetSmartContractsOwnedByAddress(string address)
         {
-            var scs = GetSCST();
-            if (scs != null)
-            {
-                var scList = scs.Query().Where(x => x.OwnerAddress == address).ToEnumerable();
-                if (scList.Count() > 0)
-                {
-                    return scList;
-                }
-            }
-
-            return null;
+            var owned = OwnedBy(address);
+            return owned.Count > 0 ? OneByOne(owned).Where(contract => contract.OwnerAddress == address) : null; // not one that has changed hands since
         }
 
-        public static IEnumerable<SmartContractStateTrei>? GetvBTCSmartContracts(string address)
-        {
-            var scs = GetSCST();
-            if (scs == null)
-                return null;
+        /// <summary>
+        /// The address's contracts and those whose ledger names it, in the order they were made: an answer that ends before the last goes on
+        /// in a later one, with the id of the contract it got to as <paramref name="after"/>. Only the ids are found ahead. Each contract is read
+        /// when it is asked for, and those up to <paramref name="after"/> not again. Null for one that turns out to be neither, so that the
+        /// caller can end its answer there too.
+        /// </summary>
+        public static IEnumerable<(long Id, SmartContractStateTrei? Contract)> GetvBTCSmartContracts(string address, long after = 0) =>
+            OwnedBy(address).Concat(MayNameInDocument(address)).Concat(MovedNaming(address)).Distinct().Where(id => id > after).OrderBy(id => id).ToList()
+                .Select(id => (id, GetSCST()?.FindById(id) is { } c && (c.OwnerAddress == address || VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Names(c, address)) ? c : null));
 
-            // First, get contracts where user is direct owner - this part works fine with LiteDB
-            var ownerContracts = scs.Query()
-                .Where(contract => contract.OwnerAddress == address)
-                .ToEnumerable();
+        /// <summary>The ids of the contracts <paramref name="address"/> owns.</summary>
+        private static List<long> OwnedBy(string address) =>
+            ChangeOrder.After(GetSCST, OwnerIndexExpression, address, "", q => q.Select(x => new { x.Id, x.OwnerAddress, x.LastModifiedHeight }),
+                    c => ChangeOrder.Key(c.OwnerAddress, c.LastModifiedHeight, ChangeOrder.Number(c.Id)))
+                .Where(c => c.Row.OwnerAddress == address).Select(c => c.Row.Id).Distinct().OrderBy(id => id).ToList();
 
-            // Then, load all contracts and filter in memory for transaction matches
-            // This is less efficient but works around LiteDB limitations
-            var allContracts = scs.Query().ToEnumerable();
-            var txContracts = allContracts.Where(contract => VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Names(contract, address));
+        /// <summary>
+        /// The ids of the contracts whose ledger names <paramref name="address"/>, found by the index of the holders, and, until all ledgers have
+        /// moved to the holders' entries, by that of the addresses in the ledgers kept in documents (<see cref="NamedIndexExpression"/>: of
+        /// those, the ones with many rows are gone over). Those move one after another: the documents are read first, so one that moves
+        /// meanwhile is found in the entries. No query is open while another is asked: each request had two then, and the store has a limited
+        /// number.
+        /// </summary>
+        internal static List<long> WithLedgerNaming(string address) =>
+            OneByOne(MayNameInDocument(address)).Where(c => VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Names(c, address)).Select(c => c.Id)
+                .Concat(MovedNaming(address)).Distinct().OrderBy(id => id).ToList();
 
-            // Combine and return results
-            var result = ownerContracts.Concat(txContracts).Select(contract => contract.Id).Distinct().ToList();
-            return result.Count > 0 ? OneByOne(result) : null;
-        }
+        /// <summary>The ids of the contracts that may name <paramref name="address"/> in the ledger of their document: by the index, and those with many rows.</summary>
+        private static List<long> MayNameInDocument(string address) =>
+            VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.MovedInThisState() ? new() : new[] { address, ManyRows }
+                .SelectMany(key => GetSCST()?.Query().Where(VerifiedXCore.Data.DbQuery.AnyEQ(NamedIndexExpression, key)).Select(x => new { x.Id }).ToList() ?? new())
+                .Select(x => x.Id).Distinct().ToList();
+
+        /// <summary>The ids of the contracts whose moved ledger names <paramref name="address"/>: of a UID's documents the oldest, as <see cref="GetSmartContractHeader"/>.</summary>
+        private static IEnumerable<long> MovedNaming(string address) =>
+            VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.MovedLedgersNaming(address, "").Where(c => c.ContractUid != null)
+                .Select(c => GetSCST()?.Query().Where(x => x.SmartContractUID == c.ContractUid).OrderBy(x => x.Id).Select(x => new { x.Id }).FirstOrDefault()?.Id ?? 0)
+                .Where(id => id > 0);
 
         /// <summary>
         /// The contracts with these ids, each read as it is asked for. For who reads their code, or waits, between them: a query of the

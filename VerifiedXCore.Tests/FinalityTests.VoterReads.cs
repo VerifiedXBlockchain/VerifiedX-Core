@@ -206,6 +206,166 @@ namespace VerifiedXCore.Tests
             finally { SignatureService.BeforeVerifyForTests = prior; }
         }
 
+        /// <summary>
+        /// A stored block whose hash is damaged on this node says nothing of a vote for it: the votes are neither taken nor refused, and are
+        /// judged as on every other node once the row is right.
+        /// </summary>
+        [Theory]
+        [InlineData("number")]
+        [InlineData("list")]
+        [InlineData("document")]
+        [InlineData("true or false")]
+        [InlineData("missing")]
+        [InlineData("empty")]
+        public async Task VotesForABlockWhoseStoredHashIsDamaged_GetNoVerdict(string damage)
+        {
+            await ApplyThrough(621);
+            Globals.BitcoinAttestationRecordHeight = 1;
+            var votes = BtcAttestTxValidator.Create(TransactionType.FINALITY_VOTES, Finality.ToData(_seats.Take(3).Select(s => Vote(s, 60, 61)).ToArray()));
+            var blocks = DbContext.DB.GetCollection(DbContext.RSRV_BLOCKS);
+            var row = blocks.FindOne(Query.EQ("Height", 610));
+            var hash = row["Hash"];
+            Task<(bool, string)> InItsBlock() => TransactionValidatorService.VerifyTX(votes, blockVerify: true, blockHeight: 622, blockTimestamp: TimeUtil.GetTime());
+            row["Hash"] = damage switch
+            {
+                "number" => new BsonValue(610), "list" => new BsonArray { hash }, "document" => new BsonDocument(), "true or false" => new BsonValue(true), "missing" => BsonValue.Null, _ => new BsonValue(""),
+            };
+            Assert.True(blocks.Update(row));
+            await Assert.ThrowsAsync<NodeStateFaultException>(InItsBlock);
+            Assert.Throws<NodeStateFaultException>(() => BlockchainData.GetBlockHashByHeight(610));
+            row["Hash"] = hash;
+            Assert.True(blocks.Update(row));
+            var (ok, why) = await InItsBlock();
+            Assert.True(ok, why);
+            Assert.Null(BlockchainData.GetBlockHashByHeight(9_999));                                                    // no such block: an answer
+        }
+
+        /// <summary>
+        /// Nor does a node that does not hold the block a vote is for, or holds the justified checkpoint it goes out from without its hash. A
+        /// checkpoint that is not justified, or that is another chain's, is an answer as before.
+        /// </summary>
+        [Theory]
+        [InlineData("the block a vote is for is not held", null)]
+        [InlineData("the source's hash is missing", null)]
+        [InlineData("the source's hash is empty", null)]
+        [InlineData("the source is not justified", "not a justified checkpoint")]
+        [InlineData("the source has another hash", "not a justified checkpoint")]
+        [InlineData("the target has another hash", "not this chain's checkpoint")]
+        public async Task VotesJudgedByRowsThisNodeLacks_GetNoVerdict(string damage, string? refusedFor)
+        {
+            await ApplyThrough(621);
+            Globals.BitcoinAttestationRecordHeight = 1;
+            var votes = BtcAttestTxValidator.Create(TransactionType.FINALITY_VOTES, Finality.ToData(_seats.Take(3).Select(s => Vote(s, 60, 61)).ToArray()));
+            Task<(bool, string)> InItsBlock() => TransactionValidatorService.VerifyTX(votes, blockVerify: true, blockHeight: 622, blockTimestamp: TimeUtil.GetTime());
+            var blocks = DbContext.DB.GetCollection(DbContext.RSRV_BLOCKS);
+            var checkpoints = DbContext.DB_BtcAttest.GetCollection(Finality.CheckpointsCollection);
+            var (block, source) = (blocks.FindOne(Query.EQ("Height", 610)), checkpoints.FindById(60L));
+            var (hash, sourceHash) = (block["Hash"], source["Hash"]);
+            switch (damage)
+            {
+                case "the block a vote is for is not held": Assert.True(blocks.Delete(block["_id"])); break;
+                case "the source's hash is missing": source["Hash"] = BsonValue.Null; break;
+                case "the source's hash is empty": source["Hash"] = ""; break;
+                case "the source is not justified": source["Justified"] = false; source["Hash"] = ""; break;
+                case "the source has another hash": source["Hash"] = Hex(7); break;
+                default: block["Hash"] = Hex(7); Assert.True(blocks.Update(block)); break;
+            }
+            Assert.True(checkpoints.Update(source));
+            if (refusedFor == null) await Assert.ThrowsAsync<NodeStateFaultException>(InItsBlock);
+            else
+            {
+                var (taken, reason) = await InItsBlock();
+                Assert.False(taken);
+                Assert.Contains(refusedFor, reason);
+            }
+            (block["Hash"], source["Hash"], source["Justified"]) = (hash, sourceHash, true);
+            blocks.Upsert(block);
+            Assert.True(checkpoints.Update(source));
+            var (ok, why) = await InItsBlock();
+            Assert.True(ok, why);
+        }
+
+        /// <summary>
+        /// The sender of a vote chooses its epochs. One no node can hold the block of, also one whose height is past what a number holds, is refused
+        /// by every node: only a block below the one judged can be missing on this node alone.
+        /// </summary>
+        [Theory]
+        [InlineData(62, "too near")]
+        [InlineData(63, "too near")]
+        [InlineData(1_000_000, "too near")]
+        [InlineData(922_337_203_685_477_580, "not this chain's checkpoint")]                                             // the last whose height is a number, and
+        [InlineData(922_337_203_685_477_581, "not this chain's checkpoint")]                                             // the first whose height is not
+        [InlineData(999_999_999_999_999_999, "not this chain's checkpoint")]
+        public async Task AVoteForAnEpochNoNodeHolds_IsRefused(long target, string refusedFor)
+        {
+            await ApplyThrough(621);
+            Globals.BitcoinAttestationRecordHeight = 1;
+            foreach (var source in new[] { 60, target - 1 })
+            {
+                var votes = BtcAttestTxValidator.Create(TransactionType.FINALITY_VOTES, Finality.ToData(new[] { Vote(_seats[0], source, target, Hex(8), Hex(9)) }));
+                var (taken, why) = await TransactionValidatorService.VerifyTX(votes, blockVerify: true, blockHeight: 622, blockTimestamp: TimeUtil.GetTime());
+                Assert.False(taken);
+                Assert.Contains(refusedFor, why);
+            }
+        }
+
+        /// <summary>
+        /// The length of a vote's signature is looked at where a transaction is let in, not where a block is judged: every node, of this release
+        /// or an earlier one, refuses such a vote there for the same reason, that the signature is not the voter's.
+        /// </summary>
+        [Fact]
+        public async Task ASignatureTooLongToBeOne_IsRefusedInABlock_AsTheVotersIsNot()
+        {
+            await ApplyThrough(621);
+            Globals.BitcoinAttestationRecordHeight = 1;
+            var votes = BtcAttestTxValidator.Create(TransactionType.FINALITY_VOTES, Finality.ToData(new[] { new FinalityVotePool.Received(Vote(_seats[0], 60, 61).Vote, TooLong) }));
+            var (ok, why) = await TransactionValidatorService.VerifyTX(votes, blockVerify: true, blockHeight: 622, blockTimestamp: TimeUtil.GetTime());
+            Assert.False(ok);
+            Assert.Contains("the signature is not the voter's", why);
+            Assert.DoesNotContain("too long", why);
+            (ok, why) = await TransactionValidatorService.VerifyTX(votes);
+            Assert.False(ok);
+            Assert.Contains("too long", why);
+        }
+
+        /// <summary>
+        /// Whether the committee keeps votes out of blocks, asked by every probe of the tip. With no vote held for a newer checkpoint not
+        /// one seat is read; with a vote held the voters are read once for the tip; asked again nothing is.
+        /// </summary>
+        [Theory]
+        [InlineData(4, false)]
+        [InlineData(512, false)]
+        [InlineData(4, true)]
+        [InlineData(512, true)]
+        public async Task WhetherTheCommitteeCensors_IsReadOnceForATip_HoweverManySeats(int seats, bool voteHeld)
+        {
+            var prior = Globals.FinalityEnforceHeight;
+            try
+            {
+                Globals.FinalityEnforceHeight = 600;
+                Finality.ResetCensorshipForTests();
+                await ApplyThrough(661);
+                Grown(seats, 1);
+                CheckpointRows.Update(new FinalityCheckpointRow { Epoch = 60, Hash = Hex(600), Justified = true, JustifiedBySource = 60, Final = true });
+                Assert.Equal(seats, Finality.VotersFor(60).Count);
+                if (voteHeld) Hold(Vote(_seats[0], 60, 65));
+                var (reads, blocks) = (BridgeStoreReads.OpenAttestation(), BridgeStoreReads.OpenBlocks());
+                List<BridgeStoreReads.Read> ofBlocks = null!;
+                List<BridgeStoreReads.Read> Asked() => reads.During(() => ofBlocks = blocks.During(() => Assert.Null(Finality.CommitteeCensorsVotes(661))));
+                var first = Asked();
+                if (voteHeld) Assert.InRange(first.Count(r => r.Collection == ValidatorSeats.Collection), seats, seats + 1);
+                else Assert.DoesNotContain(first, r => r.Collection == ValidatorSeats.Collection);
+                Assert.Equal(voteHeld ? 1 : 0, ofBlocks.Count);
+                Assert.All(ofBlocks, b => Assert.Equal("Hash,Height", b.Fields));
+                for (var again = 0; again < 3; again++)
+                {
+                    Assert.Empty(Asked());
+                    Assert.Empty(ofBlocks);
+                }
+            }
+            finally { Globals.FinalityEnforceHeight = prior; }
+        }
+
         [Fact]
         public void TheNewestCheckpoints_AreOneRowEach_HoweverManyThereAre()
         {

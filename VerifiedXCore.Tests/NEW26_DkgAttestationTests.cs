@@ -479,6 +479,7 @@ namespace VerifiedXCore.Tests
                     },
                 },
             });
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = bad.Address, Balance = 5_000M, Nonce = 0 });
             Globals.IsChainSynced = true;
             VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.InvalidateCache();
             var validators = VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidators();
@@ -554,6 +555,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void NEW26_FollowUp_CeremonySelectionTakesFundedValidatorsOnly()
         {
             var sybils = Enumerable.Range(0, 2).Select(_ => NewKey()).ToList();
@@ -567,9 +569,11 @@ namespace VerifiedXCore.Tests
             var root = Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!;
             var controller = File.ReadAllText(Path.Combine(root, "VerifiedXCore", "Bitcoin", "Controllers", "VBTCController.cs"));
             // The coordinator takes its list from the bond's eligible list: funded only, and from the bond height aged too.
-            Assert.Equal(4, CountOf(controller, "ValidatorBond.CeremonyEligible(Services.VBTCValidatorRegistry.GetPublicValidators(), "));
-            Assert.Equal(4, CountOf(controller, "Services.VBTCValidatorRegistry.GetPublicValidators()"));
-            Assert.Equal(0, CountOf(controller, "= Services.VBTCValidatorRegistry.GetPublicValidators()"));
+            Assert.Equal(4, CountOf(controller, "FrostDkgAttestation.PublicAtTip()"));
+            Assert.Equal(0, CountOf(controller, "Services.VBTCValidatorRegistry.GetPublicValidators()"));
+            var attestation = File.ReadAllText(Path.Combine(root, "VerifiedXCore", "Bitcoin", "FROST", "FrostDkgAttestation.cs"));
+            Assert.Equal(1, CountOf(attestation, "ValidatorBond.CeremonyEligible(Services.VBTCValidatorRegistry.GetPublicValidators(), "));
+            Assert.Equal(1, CountOf(attestation, "VBTCValidatorRegistry.GetPublicValidators()"));
             var s3c = File.ReadAllText(Path.Combine(root, "VerifiedXCore", "Bitcoin", "Services", "S3CService.cs"));
             Assert.Contains("VBTCValidatorRegistry.HoldsValidatorBalance(v.ValidatorAddress)", s3c);
             Assert.Contains("ValidatorBond.IsAged(v.ValidatorAddress", s3c);
@@ -626,6 +630,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void NEW26_FollowUp_WalletChecksAreWiredIntoEveryCeremonyPath()
         {
             var root = Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!;
@@ -673,6 +678,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void NEW26_CeremonyIdIsTheContractUid_AndTheCoordinatorBuildsTheAttestedProof()
         {
             Assert.Null(LedgerIntegrityRules.ContractUids(new Transaction

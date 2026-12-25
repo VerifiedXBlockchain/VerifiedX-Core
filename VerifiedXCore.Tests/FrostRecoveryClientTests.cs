@@ -336,6 +336,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public async Task A_recovery_with_a_peer_read_only_in_part_reports_it_and_asks_again()
         {
             var calls = 0;
@@ -348,6 +349,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void Every_peer_is_asked_with_a_request_signed_for_it_alone()
         {
             var source = File.ReadAllText(Path.Combine(RepoRoot(), "VerifiedXCore", "Bitcoin", "Services", "FrostKeyBackupService.cs"));

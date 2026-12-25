@@ -127,8 +127,9 @@ namespace VerifiedXCore.Bitcoin.Services
                         var kept = BaseSignerSetPolicy.KeptForRemovalV6At(signingTip);
                         if (unnamed.FirstOrDefault(t => kept.Contains(t.ToLowerInvariant())) is { } seat)
                             return Fail($"{seat} is kept on the V6 list (a seat, a seat an outage suspended, or a suspended seat on its way back); name it in NotSigningOnBase if it no longer signs on Base");
-                        // From the Base list rule a removal may not leave fewer than the floor on the contract (what the members'
-                        // veto cancels), unless the operator names the validators it removes as no longer signing.
+                        // From the Base list rule a removal may not leave fewer than the floor on the contract, or a list that fewer can
+                        // block without the seats missing from it (what the members' veto cancels), unless the operator names the
+                        // validators it removes as no longer signing.
                         // A validator change pending on the contract can run beside it, before or after.
                         var ejectedNow = BaseSignerSetPolicy.EjectionsAt(signingTip).Keys.ToHashSet(StringComparer.Ordinal);
                         if (unnamed.Any(t => !ejectedNow.Contains(t.ToLowerInvariant()))
@@ -139,6 +140,8 @@ namespace VerifiedXCore.Bitcoin.Services
                             var onList = targets.Where(t => view.Validators.Contains(t, StringComparer.OrdinalIgnoreCase)).ToList();
                             if (BaseSignerSetPolicy.LeastLeftBy(view.Validators, onList, standing.Remove, standing.Add.Count) < floor)
                                 return Fail($"The removal would leave fewer than {floor} validators on the V6 list (two thirds of the seats' reference), counting the pending validator change; name them in NotSigningOnBase if they no longer sign on Base");
+                            if (BaseSignerSetPolicy.WeakensTheList(signingTip, view.Validators, onList, standing.Remove, standing.Add))
+                                return Fail("The removal would leave a V6 list that a group with less than a third of the seats could block, because seats are missing from it; the validators' own change takes them off with new ones in their place. Name them in NotSigningOnBase if they no longer sign on Base");
                         }
                     }
                     else if (stillLive.LiveValidator(unnamed) is { } live)

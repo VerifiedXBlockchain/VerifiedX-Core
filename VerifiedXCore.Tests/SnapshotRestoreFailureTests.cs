@@ -192,43 +192,45 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// The state's stops go only with a synced record that is on disk. When that is not known, this process and the next
-        /// start still find them, also after another failure was recorded.
+        /// A synced record that is not on disk yet, with a state that is, counts in this process: its stops are lifted. A process that
+        /// ends before the record is there leaves them to the next start, which repairs the state once more.
         /// </summary>
         [Fact]
-        public void ASyncedRecordThatIsNotOnDisk_KeepsTheStopsOfTheOneBefore()
+        public void ASyncedRecordThatIsNotOnDisk_Counts_AndTheNextStartFindsTheStopsOfTheOneBefore()
         {
-            StateTreiStatusService.SetRestoreDestroyed(true);
             StateTreiStatusService.SetRebuildStarted();
+            StateTreiStatusService.SetRestoreDestroyed(true);
             StateTreiStatusService.SetIncompleteApply("test");
-            var priorDurable = StoreCheckpoint.DurableWait;
+            var (priorDurable, files) = (StoreCheckpoint.DurableWait, "");
             StoreCheckpoint.DurableWait = TimeSpan.FromMilliseconds(200);
             Action? release = null;
             WatchedStore.Over(DbContext.DB_AccountStateTrei, (call, collection) =>
             {
                 if (collection == "state_trei_status" && call is "Upsert" or "Insert") release ??= NodeShutdownTests.HoldTheLogWriter(DbContext.DB_AccountStateTrei);
             });
-            void StopsAreThere()
-            {
-                var status = StateTreiStatusService.GetStatus()!;
-                Assert.Equal((false, true, true, true), (status.IsSynced, status.RestoreDestroyed, status.RebuildInProgress, status.IncompleteApply));
-            }
+            static (bool, bool, bool, bool) Says(StateTreiStatus x) => (x.IsSynced, x.RestoreDestroyed == true, x.RebuildInProgress == true, x.IncompleteApply == true);
             try
             {
-                Assert.False(StateTreiStatusService.SetSynced(7));
+                Assert.True(StateTreiStatusService.SetSynced(7));
                 Assert.NotNull(release);
-                StopsAreThere();
+                Assert.Equal((true, false, false, false), Says(StateTreiStatusService.GetStatus()!));
+                files = NodeShutdownTests.CopyOfTheFiles();              // a process that ends here
+                Assert.Equal((false, true, true, true), NodeShutdownTests.FromFiles(files, DbContext.RSRV_DB_ASTATE_TREI,
+                    db => Says(db.GetCollection<StateTreiStatus>("state_trei_status").FindOne(x => true))));
                 StateTreiStatusService.SetFailed("another failure");
-                StopsAreThere();
+                Assert.Equal((false, false, false, false), Says(StateTreiStatusService.GetStatus()!));
             }
-            finally { StoreCheckpoint.DurableWait = priorDurable; release?.Invoke(); }
+            finally
+            {
+                StoreCheckpoint.DurableWait = priorDurable;
+                release?.Invoke();
+                if (files != "") System.IO.Directory.Delete(files, true);
+            }
             Assert.Null(StoreCheckpoint.OnDisk(DbContext.DB_AccountStateTrei));
             DbContext.CloseDB();
             DbContext.Initialize();
-            StopsAreThere();
+            Assert.Equal((false, false, false, false), Says(StateTreiStatusService.GetStatus()!));
             Assert.Equal("another failure", StateTreiStatusService.GetStatus()!.LastFailureReason);
-            Assert.True(StateTreiStatusService.SetSynced(7));
-            Assert.True(StateTreiStatusService.IsSynced());
         }
 
         /// <summary>

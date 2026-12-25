@@ -137,8 +137,10 @@ namespace VerifiedXCore.Bitcoin.Services
         /// vault let a watched one's code be replaced. Code that reads the clock then says nothing that can be kept: it is no vault's. Nor is
         /// code that fails each time, or whose text can never be read. That is told from a failure of this node (its memory, a race) by trying
         /// again, three times in all, and is held for a while only (VBTCService.DecompileFailureHoldMs), for reads of its kind. A lack of memory
-        /// is never taken for the code's failure, nor remembered; a fault of the disk that lasts is passed on. <paramref name="failed"/>: the
-        /// answer is a failure, which a later read may not have.
+        /// is never taken for the code's failure, nor remembered; one that lasts is passed on, as a fault of the disk is, and answers nothing
+        /// (SmartContractMain.GenerateSmartContractInMemory). It is "not now" only to a read of this node's own, and for a vault made before
+        /// Globals.ContractRunLimitsHeight: its code runs without limits, and code put in its place could take more than any node has.
+        /// <paramref name="failed"/>: the answer is a failure, which a later read may not have.
         /// </summary>
         private static bool ReadCode(SmartContractStateTrei state, (string Uid, bool RunLimited) key, string digest, string failureKey, bool forItself, out (string Digest, TokenizationV2Feature? Feature, string Name, string Description) entry, out bool failed)
         {
@@ -169,7 +171,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     failed = false;
                     return true;
                 }
-                catch (Exception ex) when (tries < 3 || !VBTCService.DecompileFaultIsNodeLocal(ex))
+                catch (NodeStateFaultException ex) when (forItself && VerifiedXCore.Services.LedgerIntegrityRules.IsLackOfMemory(ex)) { return false; } // (read three times by then)
+                catch (Exception ex) when (ex is not NodeStateFaultException && (tries < 3 || !VBTCService.DecompileFaultIsNodeLocal(ex)))
                 {
                     // (A limit of this node's own reads is no failure of the code: a block's apply reads without it.)
                     if (ex is VerifiedXCore.Trillium.ContractReadLimitException) { failed = false; return false; }
@@ -194,6 +197,11 @@ namespace VerifiedXCore.Bitcoin.Services
             internal const int MostMs = 1_000;
             /// <summary>The text of the vaults an answer gives: a key ceremony's proof and its holders can be a few hundred thousand characters. (Tests lower it.)</summary>
             internal static long MostChars = 8_000_000;
+            /// <summary>
+            /// How long, in all, the reads of one request may have waited for their turn: that is no time of its share, but its caller waits
+            /// for it too. What was read by then is kept, and asking again gets further. (Tests lower it.)
+            /// </summary>
+            internal static int MostWaitedMs = 15_000;
 
             /// <summary>This process's clock for it. It decides only how far an answer gets. (Tests move it.)</summary>
             internal static Func<long> ClockMs = () => Environment.TickCount64;
@@ -201,15 +209,24 @@ namespace VerifiedXCore.Bitcoin.Services
             /// <summary><see cref="ClockMs"/>, but it stands still while a read of the request waits for its turn (ContractRequestReads).</summary>
             private static long NowMs() => ClockMs() - VerifiedXCore.Trillium.ContractRequestReads.WaitedMs;
 
+            /// <summary>How long, in all, an answer that is given in parts waits for Bitcoin servers: its caller waits for it too.</summary>
+            internal const int MostServerMs = 40_000;
+
             private readonly int _mostMs;
+            private readonly bool _inParts;
+            private long _serverMs;
             private long _from = NowMs();
             private long _chars;
             private bool _begun;
 
-            public PassShare(int mostMs = MostMs) => _mostMs = mostMs;
+            public PassShare(int mostMs = MostMs, bool inParts = false) => (_mostMs, _inParts) = (mostMs, inParts);
 
-            /// <summary>The share for what an answer does with each vault an address has: anyone can name an address on their vault.</summary>
-            public static PassShare OfItsVaults() => new(MostMsItsVaults);
+            /// <summary>
+            /// The share for what an answer does with each vault an address has: anyone can name an address on their vault.
+            /// <paramref name="inParts"/>: the next answer goes on where this one ends. (A plan starts over: one that ended for its waits for
+            /// Bitcoin servers would never be made for an owner of many vaults.)
+            /// </summary>
+            public static PassShare OfItsVaults(bool inParts) => new(MostMsItsVaults, inParts);
             internal const int MostMsItsVaults = 5_000;
 
             /// <summary>Waits for a Bitcoin server's answer, which costs this node nothing and does not count: an owner of many vaults waits for many.</summary>
@@ -217,17 +234,28 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 var from = NowMs();
                 try { return await answer; }
-                finally { _from += NowMs() - from; }
+                finally
+                {
+                    var waited = NowMs() - from;
+                    _from += waited;
+                    _serverMs += waited;
+                }
             }
 
             /// <summary>Counts the text of a vault the answer gives.</summary>
             public void Give(Vault vault) => _chars += 1_000 + vault.Name.Length + vault.Description.Length
                 + (vault.Feature.DKGProof?.Length ?? 0) + (vault.Feature.ValidatorAddressesSnapshot?.Sum(a => (a?.Length ?? 0) + 3L) ?? 0);
 
+            /// <summary>Whether the pass was ended by what asking again gets past, not by how much there is to go over: its reads waited too long for others', or its caller went away.</summary>
+            public bool CutShort { get; private set; }
+
             /// <summary>Whether the answer goes on to another contract. The first always is: an answer that found nothing used up would never get further.</summary>
             public bool Another()
             {
-                var more = !_begun || (NowMs() - _from < _mostMs && _chars < MostChars);
+                var gone = VerifiedXCore.Trillium.ContractRequestReads.CallerGone;
+                CutShort = gone || (_begun && VerifiedXCore.Trillium.ContractRequestReads.WaitedMs >= MostWaitedMs);
+                if (gone) return false; // nobody is there to ask again
+                var more = !_begun || (!CutShort && NowMs() - _from < _mostMs && _chars < MostChars && (!_inParts || _serverMs < MostServerMs));
                 _begun = true;
                 return more;
             }
@@ -369,7 +397,7 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static bool AnswerKept(string scUID) => SmartContractStateTrei.GetSmartContractHeader(scUID) is not { } header || AnswerKept(header);
 
         /// <summary>Whether <see cref="FromState(SmartContractStateTrei?)"/> answers for the contract without running its code.</summary>
-        private static bool AnswerKept(SmartContractHeader contract)
+        internal static bool AnswerKept(SmartContractHeader contract)
         {
             if (string.IsNullOrEmpty(contract.ContractData)) return true;
             if (!VBTCService.VaultAnswerKept(contract)) return false;
@@ -387,16 +415,19 @@ namespace VerifiedXCore.Bitcoin.Services
                 .OrderBy(x => x.RequestBlockHeight).ThenBy(x => x.Timestamp).ToList();
 
         /// <summary>The contract's withdrawal that is still open (not completed, not expired), if any.</summary>
-        public static VBTCWithdrawalRequest? ActiveWithdrawal(string scUID)
+        public static VBTCWithdrawalRequest? ActiveWithdrawal(string scUID) => ActiveWithdrawal(scUID, MinedWithdrawals(scUID));
+
+        /// <summary>As above, of the contract's <see cref="MinedWithdrawals"/> that the caller has read.</summary>
+        internal static VBTCWithdrawalRequest? ActiveWithdrawal(string scUID, List<VBTCWithdrawalRequest> mined)
         {
             // A vault the chain watches: a request is open until consensus closes it (paid, void, expired unpinned,
             // cancelled). A pinned one does not age out: it is still going to be paid.
             if (Attestation.BtcAttestBalance.IsAttestedVault(scUID))
-                return MinedWithdrawals(scUID).LastOrDefault(r => !r.IsCompleted);
+                return mined.LastOrDefault(r => !r.IsCompleted);
 
             var height = Globals.LastBlock?.Height ?? 0;
             var now = TimeUtil.GetTime();
-            return MinedWithdrawals(scUID).LastOrDefault(r => VBTCWithdrawalRequest.IsStillBlocking(r, height, now));
+            return mined.LastOrDefault(r => VBTCWithdrawalRequest.IsStillBlocking(r, height, now));
         }
 
         public static bool HasActiveWithdrawal(string scUID) => ActiveWithdrawal(scUID) != null;
@@ -405,14 +436,17 @@ namespace VerifiedXCore.Bitcoin.Services
         /// The contract's withdrawal status as the local record tracks it (Requested while open, Cancellation_Requested while a
         /// cancellation vote is pending, Completed after the last one completed, None otherwise), derived from chain data.
         /// </summary>
-        public static VBTCWithdrawalStatus WithdrawalStatus(string scUID)
+        public static VBTCWithdrawalStatus WithdrawalStatus(string scUID) => WithdrawalStatus(scUID, MinedWithdrawals(scUID));
+
+        /// <summary>As above, of the contract's <see cref="MinedWithdrawals"/> that the caller has read.</summary>
+        internal static VBTCWithdrawalStatus WithdrawalStatus(string scUID, List<VBTCWithdrawalRequest> mined)
         {
-            var active = ActiveWithdrawal(scUID);
+            var active = ActiveWithdrawal(scUID, mined);
             if (active != null)
                 return VBTCWithdrawalCancellation.HasPendingCancellation(active.TransactionHash, TimeUtil.GetTime(), scUID)
                     ? VBTCWithdrawalStatus.Cancellation_Requested
                     : active.Status == VBTCWithdrawalStatus.None ? VBTCWithdrawalStatus.Requested : active.Status;
-            var last = MinedWithdrawals(scUID).LastOrDefault();
+            var last = mined.LastOrDefault();
             return last != null && last.Status == VBTCWithdrawalStatus.Completed ? VBTCWithdrawalStatus.Completed : VBTCWithdrawalStatus.None;
         }
 
@@ -420,8 +454,14 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Completed withdrawals of a contract. The completing transaction and its time are recorded on the row from this
         /// release on; for older rows they come from this node's local record when it has one, else they are empty.
         /// </summary>
-        public static List<VBTCWithdrawalHistory> WithdrawalHistory(string scUID, VBTCContractV2? local = null) =>
-            MinedWithdrawals(scUID).Where(r => r.Status == VBTCWithdrawalStatus.Completed).Select(r =>
+        public static List<VBTCWithdrawalHistory> WithdrawalHistory(string scUID, VBTCContractV2? local = null) => HistoryOf(Completed(MinedWithdrawals(scUID)), local);
+
+        /// <summary>Those of a contract's <see cref="MinedWithdrawals"/> that were completed.</summary>
+        internal static List<VBTCWithdrawalRequest> Completed(List<VBTCWithdrawalRequest> mined) => mined.Where(r => r.Status == VBTCWithdrawalStatus.Completed).ToList();
+
+        /// <summary><see cref="WithdrawalHistory"/> for completed withdrawals that the caller has read.</summary>
+        internal static List<VBTCWithdrawalHistory> HistoryOf(IEnumerable<VBTCWithdrawalRequest> completed, VBTCContractV2? local) =>
+            completed.Select(r =>
             {
                 var known = local?.WithdrawalHistory?.FirstOrDefault(h => h.RequestHash == r.TransactionHash);
                 return new VBTCWithdrawalHistory

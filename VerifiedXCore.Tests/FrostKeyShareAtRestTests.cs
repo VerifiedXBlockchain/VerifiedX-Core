@@ -209,6 +209,7 @@ namespace VerifiedXCore.Tests
         /// console paths read the keyboard, so this reads the source.
         /// </summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void EveryPlaceThatTakesTheWalletPassword_SealsTheShares()
         {
             var dir = new DirectoryInfo(AppContext.BaseDirectory);

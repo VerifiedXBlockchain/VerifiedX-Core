@@ -139,6 +139,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void CompanionRecordsAreNeverDeleted_AndEveryCreationPathRecordsItsTransaction()
         {
             var root = Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!;
@@ -150,6 +151,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void TheWithdrawalWaitsForTheConfirmedCompanion()
         {
             var root = Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!;

@@ -50,7 +50,28 @@ namespace VerifiedXCore.Tests
                     var tip = due + window * BtcVaultKeyService.TurnBlocks + 7;
                     var holders = order.Where(a => BtcVaultKeyService.HoldsTurn(vault, a, tip)).ToList();
                     Assert.Equal(new[] { order[window % order.Count] }, holders);
+                    // The turn it holds, and in a turn's first and last block also the one next to it: the leader's tip may be one block apart from this node's.
+                    var (first, before, after) = (tip - 7, order[(window + order.Count - 1) % order.Count], order[(window + 1) % order.Count]);
+                    void Holds(long tipOfIt, string? alsoThis, long since) => Assert.All(order, a =>
+                        Assert.Equal(a == holders[0] ? first : a == alsoThis ? since : null, BtcVaultKeyService.TurnHeldSince(vault, a, tipOfIt)?.Since));
+                    Holds(first, window == 0 ? null : before, first - BtcVaultKeyService.TurnBlocks);
+                    foreach (var tipOfIt in new[] { first + 1, tip, first + 28 }) Holds(tipOfIt, null, 0);
+                    Holds(first + 29, after, first + BtcVaultKeyService.TurnBlocks);
                 }
+                Assert.Equal(due, BtcVaultKeyService.TurnHeldSince(vault, order[0], due - 1)?.Since);
+                Assert.Null(BtcVaultKeyService.TurnHeldSince(vault, order[0], due - 2));
+                Assert.Null(BtcVaultKeyService.TurnHeldSince(vault, Signers[3].Address, due));
+                Assert.Null(BtcVaultKeyService.TurnHeldSince("no-such-vault", order[0], due));
+                // With the floor its re-key is held to: lower once the key has been due for three days.
+                var priorStep = Globals.RekeyFloorStepHeight;
+                Globals.RekeyFloorStepHeight = due;
+                try
+                {
+                    double FloorAt(long tip) => BtcVaultKeyService.TurnHeldSince(vault, order.Single(a => BtcVaultKeyService.HoldsTurn(vault, a, tip)), tip)!.Value.Floor;
+                    Assert.Equal(FrostDkgAttestation.RekeyParticipation(due + 1), FloorAt(due));
+                    Assert.Equal(0.80, FloorAt(due + FrostDkgAttestation.RekeyStepAfterBlocks));
+                }
+                finally { Globals.RekeyFloorStepHeight = priorStep; }
                 Assert.False(BtcVaultKeyService.HoldsTurn(vault, order[0], due - 1));
                 Assert.False(BtcVaultKeyService.HoldsTurn(vault, Signers[3].Address, due)); // left: not eligible
                 Assert.False(BtcVaultKeyService.HoldsTurn("no-such-vault", order[0], due));
@@ -114,6 +135,83 @@ namespace VerifiedXCore.Tests
                 BtcVaultKeyService.Eligible = priorEligible;
                 Globals.IsChainSynced = priorSynced;
                 Globals.ValidatorAddress = priorValidator;
+                FrostSessionStorage.DKGSessions.Clear();
+                FrostSessionStorage.ForgetDkgStarts();
+                VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.InvalidateCache();
+            }
+        }
+
+        /// <summary>
+        /// A re-key that its leader began in the vault's turn comes back to its place in a full room, once the turn has passed on, and the new turn
+        /// holder's start takes another's. One begun out of turn does not come back. Told that the re-key has its key, this validator keeps the place no more.
+        /// </summary>
+        [Fact]
+        public async Task AReKeyBegunInTurn_ComesBackToItsPlace_OnceTheTurnHasPassedOn()
+        {
+            var (priorEligible, priorSynced, priorValidator, priorTip) = (BtcVaultKeyService.Eligible, Globals.IsChainSynced, Globals.ValidatorAddress, Globals.LastBlock);
+            try
+            {
+                var (vault, key, order) = await DueVaultWithTurns();
+                string Turn(int ahead) => order.Single(a => BtcVaultKeyService.HoldsTurn(vault, a, Globals.LastBlock.Height + ahead * BtcVaultKeyService.TurnBlocks));
+                var (first, next, last) = (Turn(0), Turn(1), Turn(2));
+                Globals.IsChainSynced = true;
+                Globals.ValidatorAddress = last;
+                VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.InvalidateCache();
+                FrostSessionStorage.CeremonyValidatorsForTests = () => 512;
+                FrostSessionStorage.ForgetDkgStarts();
+                FrostSessionStorage.DKGSessions.Clear();
+                var places = FrostSessionStorage.DkgPlaces(rekey: true);
+                Assert.Equal(7, places);
+                var opened = new List<string>();
+                var client = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>()).CreateClient();
+                async Task Takes(string leader, bool taken)
+                {
+                    var (status, body) = await PostRekeyStart(client, key, vault, Signer(leader), order, opened);
+                    Assert.True(status == (taken ? HttpStatusCode.OK : HttpStatusCode.TooManyRequests), $"{status}: {body}");
+                    if (!taken) Assert.Contains(FrostSessionStorage.RekeyRoomFullReason, body);
+                    Assert.InRange(FrostSessionStorage.DkgPlaceHolders().Count(s => FrostSessionStorage.DkgIsUnderWay(s, TimeUtil.GetTime())), 1, places);
+                }
+                void GiveUpTheLast() => Assert.True(FrostSessionStorage.AbortDkg(FrostSessionStorage.DKGSessions[opened.Last()]));
+                void OthersTakeEveryFreePlace()
+                {
+                    while (FrostSessionStorage.DkgPlaceHolders().Count(s => FrostSessionStorage.DkgIsUnderWay(s, TimeUtil.GetTime())) < places)
+                    {
+                        var (id, now) = (Guid.NewGuid().ToString(), TimeUtil.GetTime());
+                        FrostSessionStorage.DKGSessions[id] = new DKGSession { SessionId = id, RekeyOf = vault, LeaderAddress = "x" + id, LeaderSigned = true, ParticipantAddresses = order, Stage = 1, StartTimestamp = now, LastProgressTimestamp = now };
+                    }
+                }
+
+                await Takes(last, taken: true);                                      // out of its turn, there being room
+                GiveUpTheLast();
+                await Takes(first, taken: true);
+                GiveUpTheLast();
+                OthersTakeEveryFreePlace();
+                await Takes(last, taken: false);
+
+                for (var turn = 1; turn < order.Count; turn++)
+                {
+                    Globals.LastBlock = new VerifiedXCore.Models.Block { Height = Globals.LastBlock.Height + BtcVaultKeyService.TurnBlocks, Hash = "later" + turn };
+                    Assert.False(BtcVaultKeyService.HoldsTurn(vault, first, Globals.LastBlock.Height));
+                    if (turn == 1) await Takes(next, taken: true);
+                    await Takes(first, taken: true);
+                    if (turn == 1) await Takes(last, taken: false);
+                    Assert.True(FrostSessionStorage.AbortDkg(FrostSessionStorage.DKGSessions.Values.Single(s => s.LeaderAddress == first)));
+                    OthersTakeEveryFreePlace();
+                }
+
+                Assert.NotNull(FrostSessionStorage.KeptPlaceFor(first, true, vault, TimeUtil.GetTime()));
+                var given = FrostSessionStorage.DkgPlaceHolders().OfType<KeptDkgPlace>().Single(p => p.KeptFor == first);
+                var word = new FrostDKGAbortRequest { SessionId = given.TakenBy, LeaderAddress = first, Timestamp = TimeUtil.GetTime(), Finished = true };
+                word.LeaderSignature = VerifiedXCore.Services.SignatureService.CreateSignature(FrostDKGAbortRequest.Message(word.SessionId, first, word.Timestamp, last), Signer(first).Key, Signer(first).Pub);
+                var told = await client.PostAsync("/frost/dkg/abort", new StringContent(JsonConvert.SerializeObject(word), Encoding.UTF8, "application/json"));
+                Assert.Equal(HttpStatusCode.OK, told.StatusCode);
+                OthersTakeEveryFreePlace();
+                await Takes(first, taken: false);
+            }
+            finally
+            {
+                (BtcVaultKeyService.Eligible, Globals.IsChainSynced, Globals.ValidatorAddress, Globals.LastBlock) = (priorEligible, priorSynced, priorValidator, priorTip);
+                FrostSessionStorage.CeremonyValidatorsForTests = null;
                 FrostSessionStorage.DKGSessions.Clear();
                 FrostSessionStorage.ForgetDkgStarts();
                 VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.InvalidateCache();
@@ -246,7 +344,7 @@ namespace VerifiedXCore.Tests
         [InlineData(1, 0L, 1, true, true)]
         public async Task AnS3CVaultsMove_TakesAPlaceInAFullReKeyRoom(int placesEach, long theirSats, int finishing, bool taken, bool finishingOutOfTurn)
         {
-            var (priorMove, priorSynced, priorValidator) = (Globals.S3CVaultMoveHeight, Globals.IsChainSynced, Globals.ValidatorAddress);
+            var (priorMove, priorSynced, priorValidator, priorEligible) = (Globals.S3CVaultMoveHeight, Globals.IsChainSynced, Globals.ValidatorAddress, BtcVaultKeyService.Eligible);
             try
             {
                 var vault = await S3CVaultAndANewPool();
@@ -296,6 +394,11 @@ namespace VerifiedXCore.Tests
                 Assert.True(status == (taken ? HttpStatusCode.OK : HttpStatusCode.TooManyRequests), $"{status}: {body}");
                 Assert.Equal(taken ? 1 : 0, fillers.Count(f => f.IsAborted));
                 Assert.DoesNotContain(fillers.Take(finishing), f => f.IsAborted);
+                // Its turn is its owner's for as long as the move is open: nothing passes on, and no place is kept by it, also of an owner that is a public validator.
+                BtcVaultKeyService.Eligible = _ => new List<string> { Minter.Address };
+                Assert.True(BtcVaultKeyService.HoldsTurn(vault, Minter.Address, Tip));
+                Assert.Null(BtcVaultKeyService.TurnHeldSince(vault, Minter.Address, Tip));
+                Assert.Empty(FrostSessionStorage.DkgPlaceHolders().OfType<KeptDkgPlace>());
                 Assert.Equal(places, FrostSessionStorage.DKGSessions.Values.Count(s => FrostSessionStorage.DkgIsUnderWay(s, TimeUtil.GetTime()) && !string.IsNullOrEmpty(s.RekeyOf)));
 
                 // The owner whose place was taken does not take it back.
@@ -323,7 +426,7 @@ namespace VerifiedXCore.Tests
             }
             finally
             {
-                (Globals.S3CVaultMoveHeight, Globals.IsChainSynced, Globals.ValidatorAddress) = (priorMove, priorSynced, priorValidator);
+                (Globals.S3CVaultMoveHeight, Globals.IsChainSynced, Globals.ValidatorAddress, BtcVaultKeyService.Eligible) = (priorMove, priorSynced, priorValidator, priorEligible);
                 FrostSessionStorage.CeremonyValidatorsForTests = null;
                 FrostSessionStorage.DKGSessions.Clear();
                 FrostSessionStorage.ForgetDkgStarts();

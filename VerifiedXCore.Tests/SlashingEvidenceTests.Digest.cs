@@ -458,8 +458,8 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// The outvoted mark is written in one write with the failure it brings (IsSynced=false, the reason, the mark and
         /// its height): no stop can leave the failure without the mark, which a restart would restore on its own. A write
-        /// that fails changes nothing on disk, yet this process holds the mark: it judges no block, signs nothing and rolls
-        /// nothing back. Written later, the mark holds across a restart, and the state stays held below the tip.
+        /// that fails changes nothing on disk, yet this process holds the mark, and the failure with it: it judges no block, signs
+        /// nothing and rolls nothing back. Written later, the mark holds across a restart, and the state stays held below the tip.
         /// </summary>
         [Fact]
         public async Task AnOutvotedMark_IsOneWrite_AndOneThatCannotBeWritten_StillStopsThisProcess()
@@ -477,15 +477,16 @@ namespace VerifiedXCore.Tests
             try
             {
                 // The write fails: nothing on disk changed (no failure written apart from the mark), and the process holds it.
-                StateTreiStatusService.BeforeOutvotedWriteForTests = s => { writes.Add(s); throw new IOException("disk gone"); };
+                StateTreiStatusService.BeforeMarkWriteForTests = s => { writes.Add(s); throw new IOException("disk gone"); };
                 var tip = Tip;
                 Assert.False(await Take(block));
                 var written = Assert.Single(writes);
                 var mark = StateTreiStatusService.SlashDigestOutvoted();
                 Assert.NotNull(mark);
                 Assert.Contains($"outvoted at block {block.Height}", mark);
-                Assert.True(StateTreiStatusService.GetStatus()!.IsSynced);
-                Assert.Null(StateTreiStatusService.GetStatus()!.SlashDigestOutvoted);
+                var stored = DbContext.DB_AccountStateTrei.GetCollection<StateTreiStatus>("state_trei_status").FindOne(x => true);
+                Assert.Equal((true, (string?)null), (stored.IsSynced, stored.SlashDigestOutvoted));
+                Assert.Equal((false, mark), (StateTreiStatusService.GetStatus()!.IsSynced, StateTreiStatusService.GetStatus()!.SlashDigestOutvoted));
                 StateData.NoteStateAppliedThrough(Tip + 1);
                 Assert.Equal(Tip, StateData.StateAppliedThrough); // held: nothing raises it
 
@@ -507,7 +508,7 @@ namespace VerifiedXCore.Tests
                 // Written once the storage is back: the record holds the mark, and a restart keeps it, takes no restore
                 // (startup's first check is the mark) and holds the state below the tip.
                 writes.Clear();
-                StateTreiStatusService.BeforeOutvotedWriteForTests = s => writes.Add(s);
+                StateTreiStatusService.BeforeMarkWriteForTests = s => writes.Add(s);
                 Assert.True(StateTreiStatusService.SetSlashDigestOutvoted(block.Height, mark!));
                 Assert.Single(writes);
                 var status = StateTreiStatusService.GetStatus()!;
@@ -523,7 +524,7 @@ namespace VerifiedXCore.Tests
             }
             finally
             {
-                StateTreiStatusService.BeforeOutvotedWriteForTests = null;
+                StateTreiStatusService.BeforeMarkWriteForTests = null;
                 StateTreiStatusService.SetSynced(Tip);
                 AttestationGuard.ResetForTests();
                 ForkRecoveryUtility.ResetTracking();

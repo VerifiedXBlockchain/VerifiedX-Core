@@ -226,6 +226,7 @@ namespace VerifiedXCore.Data
         public const string RSRV_SHARES = "rsrv_shares";
         public const string RSRV_VBTC_V2_VALIDATORS = "rsrv_vbtc_v2_validators";
         public const string RSRV_VBTC_V2_CONTRACTS = "rsrv_vbtc_v2_contracts";
+        public const string RSRV_VBTC_V2_LOCAL_CHECKS = "rsrv_vbtc_v2_local_checks"; // this node's own (Bitcoin.Services.LocalVaultCheck)
         public const string RSRV_VBTC_V2_CANCELLATIONS = "rsrv_vbtc_v2_cancellations";
         public const string RSRV_SNAPSHOT_MANIFEST = "snapshot_manifest";
         public const string RSRV_STATE_TOMBSTONES = "state_tombstones";
@@ -285,6 +286,7 @@ namespace VerifiedXCore.Data
             DB_VBTCWithdrawalRequests = StoreCheckpoint.Open(path + RSRV_DB_VBTC_WITHDRAWAL_REQUESTS);
             DB_vBTC = StoreCheckpoint.Open(path + RSRV_DB_VBTC);
             VerifiedXCore.Bitcoin.Models.VBTCWithdrawalCancellation.EnsureIndexes(DB_vBTC);
+            VerifiedXCore.Bitcoin.Models.BridgeLockRecord.EnsureIndexes(DB_vBTC);
             DB_Shares = StoreCheckpoint.Open(path + RSRV_DB_SHARES);
             DB_Privacy = StoreCheckpoint.Open(path + RSRV_DB_PRIVACY, mapper);
             DB_BtcAttest = StoreCheckpoint.Open(path + RSRV_DB_BTC_ATTEST, mapper);
@@ -292,6 +294,7 @@ namespace VerifiedXCore.Data
 
             PrivacyDbContext.EnsurePrivacyIndexes(DB_Privacy);
             VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.EnsureIndexes(DB_BtcAttest);
+            VerifiedXCore.Bitcoin.Attestation.FixedFigures.WorkOutAll(DB_BtcAttest); // whatever release wrote the rows last
 
             var blocks = DB.GetCollection<Block>(RSRV_BLOCKS);
             blocks.EnsureIndexSafe(x => x.Height);
@@ -349,15 +352,21 @@ namespace VerifiedXCore.Data
             // What an address owns or holds is asked by anyone, for any address: read without every other contract and holder.
             try
             {
+                // (Under these names an earlier build ordered texts of any characters: ChangeOrder.)
+                scTrei.DropIndex("OwnerByChange");
+                vaultLedger.DropIndex("HolderByChange");
                 scTrei.EnsureIndex(SmartContractStateTrei.OwnerIndexName, SmartContractStateTrei.OwnerIndexExpression);
+                scTrei.EnsureIndex(SmartContractStateTrei.TokenOwnerIndexName, SmartContractStateTrei.TokenOwnerIndexExpression);
                 scTrei.EnsureIndex(SmartContractStateTrei.LedgerIndexName, SmartContractStateTrei.LedgerIndexExpression);
+                scTrei.EnsureIndex(SmartContractStateTrei.NamedIndexName, SmartContractStateTrei.NamedIndexExpression);
                 vaultLedger.EnsureIndex(VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.HolderIndexName, VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.HolderIndexExpression);
+                scTrei.EnsureIndex(SmartContractStateTrei.MinterIndexName, SmartContractStateTrei.MinterIndexExpression); // for a wallet's restore
             }
             catch (Exception ex) { ErrorLogUtility.LogError($"Contract owner and ledger holder indexes: {ex.Message}", "DbContext.Initialize()"); }
             // The holder count's claims (Globals.VaultFiguresHeight): by height for the snapshot's diff copy and the rollback's check.
             DB_SmartContractStateTrei.GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultClaims.ClaimRow>(VerifiedXCore.Bitcoin.Attestation.VaultClaims.CollectionName)
                 .EnsureIndexSafe(x => x.LastModifiedHeight, false);
-            // Not indexed by the owner or token owner as it is (OwnerByChange above bounds its key): an owner change writes the text a transaction names (TokenContractOwnerChange
+            // Not indexed by the owner or token owner as it is (ChangeOrder.IndexBy above bounds its keys): an owner change writes the text a transaction names (TokenContractOwnerChange
             // takes any string), LiteDB refuses an index key over 1,023 bytes and the write was lost on a node with the
             // index and kept on one without it (round 33 added them, round 34 drops them where a node built them).
             DropIndexOn(DbContext.DB_SmartContractStateTrei, RSRV_SCSTATE_TREI, "$.OwnerAddress");
@@ -683,6 +692,7 @@ namespace VerifiedXCore.Data
             EnsureWithdrawalRequestIndexes("DbContext.MigrateDbNewChainRef()");
             DB_vBTC = StoreCheckpoint.Open(path + RSRV_DB_VBTC);
             VerifiedXCore.Bitcoin.Models.VBTCWithdrawalCancellation.EnsureIndexes(DB_vBTC);
+            VerifiedXCore.Bitcoin.Models.BridgeLockRecord.EnsureIndexes(DB_vBTC);
             DB_Shares = StoreCheckpoint.Open(path + RSRV_DB_SHARES);
             DB_Privacy = StoreCheckpoint.Open(path + RSRV_DB_PRIVACY, mapper);
             DB_BtcAttest = StoreCheckpoint.Open(path + RSRV_DB_BTC_ATTEST, mapper);
@@ -690,6 +700,7 @@ namespace VerifiedXCore.Data
 
             PrivacyDbContext.EnsurePrivacyIndexes(DB_Privacy);
             VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.EnsureIndexes(DB_BtcAttest);
+            VerifiedXCore.Bitcoin.Attestation.FixedFigures.WorkOutAll(DB_BtcAttest); // whatever release wrote the rows last
 
             // The preserved secret-bearing files still contain OLD-chain consensus state — clear
             // only those collections (secrets stay): vBTC V2 contracts/cancellations/validators
@@ -756,6 +767,7 @@ namespace VerifiedXCore.Data
         {
             Services.StateSnapshotService.StopRebuild(); // no background snapshot copy may read a store being closed
             using var closing = DbBackgroundWork.BeginClose(); // nor any other background work (DbBackgroundWork) while the stores are disposed
+            Services.StateTreiStatusService.NoteClosing(DB_AccountStateTrei);
             var failed = new List<string>();
             foreach (var store in Stores())                      // one that does not close does not keep the others open
                 if (StoreCheckpoint.Close(store.Name, store.Db) is { } why) failed.Add(why);

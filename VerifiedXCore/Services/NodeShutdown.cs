@@ -408,7 +408,8 @@ namespace VerifiedXCore.Services
             DbBackgroundWork.BeginClose(wait, out var inside);        // not ended: no unit of background work enters again
             if (inside > 0) return $"{inside} unit(s) of background work did not end";
 
-            string? failed = null;                                     // one that fails does not keep the others from the disk
+            // A mark of the state held in this process alone goes with it: written first. One that fails does not keep the others from the disk.
+            string? failed = StateTreiStatusService.WriteBeforeStop() ? null : "the record of the state could not be written";
             var clock = Stopwatch.StartNew();
             TimeSpan Left() => wait > clock.Elapsed ? wait - clock.Elapsed : TimeSpan.Zero;
             var stores = DbContext.Stores().Where(x => !ReferenceEquals(x.Db, DbContext.DB_Settings)).ToList();

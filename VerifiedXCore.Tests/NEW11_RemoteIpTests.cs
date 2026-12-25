@@ -26,6 +26,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal("1.2.3.4", IPAddress.Parse("2001:db8:1234:5678::102:304").MapToIPv4().ToString());
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void NEW11_NoUnconditionalMapToIPv4LeftInTheNode()
         {
             var repo = Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!;

@@ -104,7 +104,7 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         /// <summary>
         /// Where to ask each of <paramref name="holders"/> that is not in <paramref name="active"/>: the address the
-        /// in-memory validator list still has for it, otherwise the one last noted here.
+        /// in-memory validator list still has for it, otherwise the one last noted here, or for a seat the one it keeps on chain.
         /// </summary>
         public static List<VBTCValidator> OfInactive(IEnumerable<string> holders, IReadOnlyCollection<VBTCValidator> active)
         {
@@ -118,7 +118,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 var ip = row is { AnnouncedAt: > 0 } ? row.IPAddress
                     : Globals.NetworkValidators.TryGetValue(holder, out var known) && !string.IsNullOrEmpty(known.IPAddress)
                     ? known.IPAddress
-                    : row?.IPAddress;
+                    : row?.IPAddress ?? VerifiedXCore.Services.ValidatorSeats.Row(holder)?.LastIPAddress;
                 if (!string.IsNullOrEmpty(ip))
                     found.Add(new VBTCValidator { ValidatorAddress = holder, IPAddress = ip, IsActive = true });
             }
@@ -286,7 +286,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (DateTime.UtcNow - _keptFoundAt < AnnounceEvery) return;
             try
             {
-                var peers = VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidators()
+                var peers = UnlistedSeats.WithListed()
                     .Where(v => v.ValidatorAddress != me && !string.IsNullOrEmpty(v.IPAddress)).ToList();
                 if (peers.Count == 0) return;   // not synced, or alone: asked again on the next pass
                 _keptFoundAt = DateTime.UtcNow;

@@ -34,6 +34,7 @@ namespace VerifiedXCore.Tests
         private readonly string _priorValidator = Globals.ValidatorAddress;
         private readonly List<string> _opened = new();
         private readonly decimal _priorFeeFloor = FrostSessionStorage.DkgPriorityFeePerPlace;
+        private readonly Func<TimeSpan, Task> _priorWaitBetweenAttempts = VerifiedXCore.Bitcoin.Services.FrostMPCService.WaitBetweenAttempts;
 
         public FrostDkgCreationRoomTests() : base(realMainnetRules: false)
         {
@@ -41,6 +42,7 @@ namespace VerifiedXCore.Tests
             FrostSessionStorage.ForgetLeaderBalances();
             // The ranking above the priority fee's floor, as it was before the floor: the floor's own tests set it (PriorityFee).
             FrostSessionStorage.DkgPriorityFeePerPlace = 0M;
+            VerifiedXCore.Bitcoin.Services.FrostMPCService.WaitBetweenAttempts = _ => Task.CompletedTask;
         }
 
         public override void Dispose()
@@ -49,6 +51,7 @@ namespace VerifiedXCore.Tests
             FrostSessionStorage.ForgetDkgStarts();
             FrostSessionStorage.ForgetLeaderBalances();
             FrostSessionStorage.DkgPriorityFeePerPlace = _priorFeeFloor;
+            VerifiedXCore.Bitcoin.Services.FrostMPCService.WaitBetweenAttempts = _priorWaitBetweenAttempts;
             Globals.IsChainSynced = _priorSynced;
             Globals.ValidatorAddress = _priorValidator;
             VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.InvalidateCache();

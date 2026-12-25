@@ -390,7 +390,7 @@ namespace VerifiedXCore
             if (Globals.VBTCDefaultAssetOnly)
                 _ = NFTAssetFileUtility.AssociateDefaultVBTCLogosForExistingContracts(); //associates default logo with existing vBTC V2 contracts (no beacons)
 
-            _ = Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts(); //creates missing local vBTC V2 records for contracts local accounts own or hold balances on
+            _ = Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts(); //creates missing local vBTC V2 records for contracts local accounts own or hold balances on (in the background, a step at a time)
 
             _ = Task.Run(Bitcoin.Attestation.BtcLegacyFreeze.KeepReadAheadAsync); // the code that tells whether a vault is frozen, read before a block asks
 

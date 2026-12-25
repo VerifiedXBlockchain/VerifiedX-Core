@@ -210,6 +210,7 @@ namespace VerifiedXCore.Tests
         /// whole, and reads it whole only for a kind whose judging reads its data (<see cref="SameBlockDebitGuard.JudgingReadsData"/>).
         /// </summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void ForEveryKind_TheGuardOverARowWithoutItsData_GivesTheVerdictOfTheRowReadWhole()
         {
             var samples = new[]
