@@ -317,6 +317,31 @@ namespace VerifiedXCore.Tests
             await Until(() => Now == default, "nothing is left behind");
         }
 
+        /// <summary>A read that is not done when its request gives up keeps its place until it is.</summary>
+        [Fact]
+        public async Task AReadThatOutlastsItsRequest_KeepsItsPlace()
+        {
+            await Start();
+            using var api = Host<Startup>();
+            (ContractRequestReads.Places, Globals.NFTTimeout) = (1, 1);
+            var uid = Stored();
+            AccountData.GetAccounts().InsertSafe(new Account { Address = Casters[0].Address, PublicKey = Casters[0].Pub, PrivateKey = "00", Balance = 0M });
+            _held[BodyOf(uid)] = true;
+            var text = Encoding.Unicode.GetString(SmartContractUtility.Decompress(Convert.FromBase64String(BodyOf(uid))));
+            SmartContractMain.SmartContractData.CreateForTests = read => { if (read == text) _release.Wait(TimeSpan.FromSeconds(60)); };
+            try
+            {
+                Assert.Contains("NFT was not created.", (await Ask(api, "/scapi/SCV1/AddNFTDataFromNetwork/" + uid)).Text);
+                Assert.Equal((0, 0, 1, 0), Now);
+                var next = AskFor(api, Stored());
+                await Until(() => Now.Waiting == 1, "the next one waits for its place");
+                _release.Set();
+                Assert.Equal(HttpStatusCode.OK, (await next).Status);
+                await Until(() => Now == default, "nothing is left behind");
+            }
+            finally { SmartContractMain.SmartContractData.CreateForTests = null; }
+        }
+
         // ── Blocks and transactions ─────────────────────────────────────────────────────────────────────────────
 
         /// <summary>A block and a transaction, also one sent through the API, are judged while requests hold every place and fill the node's room for them.</summary>
