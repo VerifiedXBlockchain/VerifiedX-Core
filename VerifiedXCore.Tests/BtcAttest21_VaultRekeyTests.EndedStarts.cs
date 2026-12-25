@@ -229,6 +229,30 @@ namespace VerifiedXCore.Tests
             });
         }
 
+        /// <summary>As many leaders as this validator keeps a record of have started a creation here: a re-key by the one whose turn it is, and an S3C owner's move, are taken all the same.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ARekeysStart_IsTaken_HoweverManyLeadersStartedCreations(bool s3c)
+        {
+            var prior = FrostSessionStorage.MaxSeenDkgStarts;
+            async Task IsTaken(string vault, VaultDepositScriptRow key, List<string> participants, V leader, HttpClient client)
+            {
+                FrostSessionStorage.MaxSeenDkgStarts = 6;
+                for (var i = 0; i < 6; i++) Assert.True(FrostSessionStorage.NoteDkgStart("creation" + i, TimeUtil.GetTime(), "xCreator" + i));
+                var start = RekeyStartOf(key, vault, leader, participants);
+                var (status, body) = await Send(client, "start", start);
+                Assert.True(status == HttpStatusCode.OK, body);
+                Assert.Equal((6, true), (FrostSessionStorage.SeenDkgStartCount, FrostSessionStorage.DkgStartWasSeen(start.SessionId)));
+            }
+            try
+            {
+                if (s3c) await InAnS3CMovesRekeyRoom((vault, key, pool, client) => IsTaken(vault, key, pool, Minter, client));
+                else await InAPublicVaultsRekeyRoom((vault, key, order, client) => IsTaken(vault, key, order, Signer(order[0]), client));
+            }
+            finally { FrostSessionStorage.MaxSeenDkgStarts = prior; }
+        }
+
         private async Task InAnS3CMovesRekeyRoom(Func<string, VaultDepositScriptRow, List<string>, HttpClient, Task> run)
         {
             var (priorMove, priorSynced, priorValidator) = (Globals.S3CVaultMoveHeight, Globals.IsChainSynced, Globals.ValidatorAddress);

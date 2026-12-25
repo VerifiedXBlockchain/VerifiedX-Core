@@ -345,23 +345,74 @@ namespace VerifiedXCore.Tests
             }
         }
 
-        /// <summary>As many leaders as the limit, with one start each: there is nothing to forget, and one more is refused until some are past their time.</summary>
+        /// <summary>
+        /// As many leaders as the limit have one start each here, all ended: every other leader's start is taken all the same, and so is each of theirs, once.
+        /// One party with many accounts would keep everybody out otherwise.
+        /// </summary>
         [Fact]
-        public void WhereEveryLeaderHasOneStart_TheLimitHoldsAllTheSame()
+        public async Task WhereEveryLeaderHasOneStart_TheNextLeadersIsTaken_AndNoneTwice()
         {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var owner = Signers[3];
+            using var room = new FewPlaces(owner.Address);
             var prior = FrostSessionStorage.MaxSeenDkgStarts;
             FrostSessionStorage.ForgetDkgStarts();
-            FrostSessionStorage.MaxSeenDkgStarts = 50;
+            FrostSessionStorage.MaxSeenDkgStarts = 5;
             try
             {
-                const long t0 = 1_000_000;
-                for (var i = 0; i < 50; i++) Assert.True(FrostSessionStorage.NoteDkgStart("s" + i, t0 + i, "leader" + i));
-                Assert.Equal(FrostSessionStorage.DkgStartsFullReason, FrostSessionStorage.DkgStartRefusal(Array.Empty<DKGSession>(), t0 + 60, "one-more", t0 + 60, "another", "203.0.113.0/24"));
-                Assert.False(FrostSessionStorage.NoteDkgStart("one-more", t0 + 60, "another", out var refusal));
-                Assert.Equal((FrostSessionStorage.DkgStartsFullReason, 50), (refusal, FrostSessionStorage.SeenDkgStartCount));
-                Assert.All(Enumerable.Range(0, 50), i => Assert.True(FrostSessionStorage.DkgStartWasSeen("s" + i)));
-                Assert.True(FrostSessionStorage.NoteDkgStart("one-more", t0 + 2 * FrostSessionStorage.DKG_START_MAX_AGE_SECONDS + 1, "another"));
-                Assert.Equal(50, FrostSessionStorage.SeenDkgStartCount);
+                var starts = new List<FrostDKGStartRequest>();
+                async Task OneMore(V leader)
+                {
+                    starts.Add(NetworkStart(FrostDkgAttestation.NewContractUid(leader.Address), leader));
+                    await Taken(server, starts[^1]);
+                    Assert.Equal(HttpStatusCode.OK, (await Abort(server, EndOf(starts[^1], m => SignedBy(leader, m), 0))).Status);
+                    Assert.InRange(FrostSessionStorage.SeenDkgStartCount, 1, 5);
+                }
+                for (var i = 0; i < 5; i++) await OneMore(FundedKey(1M));
+                await OneMore(owner);
+                for (var i = 0; i < 4; i++) await OneMore(FundedKey(1M));
+                Assert.Equal(5, FrostSessionStorage.SeenDkgStartCount);
+                foreach (var start in starts) Assert.Equal(HttpStatusCode.TooManyRequests, (await TryStart(server, ForwardedFrom, start)).Status);
+            }
+            finally
+            {
+                FrostSessionStorage.MaxSeenDkgStarts = prior;
+                FrostSessionStorage.ForgetDkgStarts();
+            }
+        }
+
+        /// <summary>
+        /// A copy without the coordinator's signature opened the ceremony, and its record was forgotten at the limit. The coordinator's start, which names a later
+        /// time, takes the copy's place and is ended: it is not taken again.
+        /// </summary>
+        [Fact]
+        public async Task AStartThatReplacedACopy_WhoseRecordWasForgotten_IsNotTakenTwice()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: false);
+            using var checks = new CountedChecks();
+            var owner = Signers[3];
+            using var room = new FewPlaces(owner.Address);
+            var prior = FrostSessionStorage.MaxSeenDkgStarts;
+            FrostSessionStorage.ForgetDkgStarts();
+            FrostSessionStorage.MaxSeenDkgStarts = 5;
+            try
+            {
+                var (start, coordinator) = PlainIdStart(owner);
+                var signedAt = start.Timestamp - 40;
+                (start.OwnerTimestamp, start.LeaderSignature) = (signedAt, SignedBy(owner, $"{start.SessionId}.{owner.Address}.{signedAt}"));
+                start.BodySignature = coordinator.Sign(FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(start)));
+                await Taken(server, UnsignedStart(start.SessionId, FrostDkgAttestation.NewContractUid(owner.Address), owner, start.LeaderSignature, signedAt));
+                Assert.True(FrostSessionStorage.NoteDkgStart("the-owners-next", TimeUtil.GetTime() + 60, owner.Address));
+                for (var i = 0; i < 4; i++) Assert.True(FrostSessionStorage.NoteDkgStart("others" + i, TimeUtil.GetTime(), "xOther" + i));
+                Assert.False(FrostSessionStorage.DkgStartWasSeen(start.SessionId));
+
+                await Taken(server, start);
+                Assert.Equal(HttpStatusCode.OK, (await Abort(server, EndOf(start, coordinator.Sign, 0))).Status);
+                Assert.False(FrostSessionStorage.DKGSessions.ContainsKey(start.SessionId));
+                Assert.Equal(HttpStatusCode.TooManyRequests, (await TryStart(server, ForwardedFrom, start)).Status);
             }
             finally
             {

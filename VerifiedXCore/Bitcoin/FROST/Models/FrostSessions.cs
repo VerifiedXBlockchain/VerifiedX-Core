@@ -583,17 +583,20 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// would open the ceremony anew. A start refused for want of the priority fee is kept apart from these
         /// (<see cref="NoteDkgStartAskedForFee"/>). A start that names a time ahead of this validator's clock is kept as from that time.
         /// </summary>
-        private static readonly Dictionary<string, (long At, string Leader)> SeenDkgStarts = new(StringComparer.Ordinal);
+        private static readonly Dictionary<string, (long At, long NamesTime, string Leader)> SeenDkgStarts = new(StringComparer.Ordinal);
         /// <summary>The same starts, oldest first: the ones past their time are dropped from the oldest end, never by reading them all.</summary>
         private static readonly SortedSet<(long At, string SessionId)> SeenDkgStartsInOrder = new(Comparer<(long At, string SessionId)>.Create(
             (a, b) => a.At != b.At ? a.At.CompareTo(b.At) : string.CompareOrdinal(a.SessionId, b.SessionId)));
-        /// <summary>How many of the kept starts each leader made, and up to when those that it signed are refused, some of them being forgotten (<see cref="MaxSeenDkgStarts"/>).</summary>
-        private sealed class LeadersStarts
-        {
-            public int Kept;
-            public long ForgottenUpTo = long.MinValue;
-        }
-        private static readonly Dictionary<string, LeadersStarts> SeenDkgStartsByLeader = new(StringComparer.Ordinal);
+        /// <summary>How many of the kept starts each leader made.</summary>
+        private static readonly Dictionary<string, int> SeenDkgStartsByLeader = new(StringComparer.Ordinal);
+        /// <summary>
+        /// The latest time that a start forgotten before its time names, of the leaders that share an entry (<see cref="ForgottenEntryOf"/>): of those leaders, a
+        /// start that names no later one is refused, as it may be the one forgotten. Made when the first is forgotten (2 MB).
+        /// </summary>
+        private static long[]? _forgottenUpTo;
+        /// <summary>By a hash that differs with each run of the node, so nobody can choose an account that shares another's entry.</summary>
+        private static int ForgottenEntryOf(string leader) => (int)((uint)leader.GetHashCode() % FORGOTTEN_ENTRIES);
+        private const int FORGOTTEN_ENTRIES = 1 << 18;
         private static readonly object SeenDkgStartsGate = new();
 
         /// <summary>
@@ -605,14 +608,13 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>
         /// Most kept starts of all leaders together: an account that may lead costs next to nothing, and each could have its own thousand kept. At the
-        /// limit the leader with the most of them has the older half of its own forgotten, and none that it signed up to the latest of those is taken any
-        /// more, so that none is used twice for it. Others lose nothing, and that leader's next start is signed later. Where every leader has one alone, a new
-        /// start is refused until some are past their time. Settable for tests only.
+        /// limit the leader with the most of them has the older half of its own forgotten, or, where each has one alone, the leader of the oldest that one. None that
+        /// it signed up to the latest of those is taken any more, so none is used twice for it, and its next start is signed later. No start is
+        /// refused for the starts of others: that would let one party with many accounts keep everybody's creations and re-keys out. Settable for tests only.
         /// </summary>
         internal static int MaxSeenDkgStarts = 100_000;
 
         public const string DkgStartsOfLeaderFullReason = "This leader has started as many ceremonies here as it may for now. Try again later.";
-        public const string DkgStartsFullReason = "As many leaders have started ceremonies here as this validator keeps a record of. Try again later.";
 
         /// <summary>Drops the starts past their time, oldest first. Called with <see cref="SeenDkgStartsGate"/> held.</summary>
         private static void DropExpiredDkgStarts(long nowSeconds)
@@ -624,29 +626,35 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         {
             SeenDkgStartsInOrder.Remove(start);
             SeenDkgStarts.Remove(start.SessionId, out var seen);
-            if (--SeenDkgStartsByLeader[seen.Leader].Kept == 0) SeenDkgStartsByLeader.Remove(seen.Leader);
+            if (--SeenDkgStartsByLeader[seen.Leader] == 0) SeenDkgStartsByLeader.Remove(seen.Leader);
         }
 
-        /// <summary>Makes room at the limit of all (<see cref="MaxSeenDkgStarts"/>). What is left of that leader's is kept longer than any it signed before. Called with <see cref="SeenDkgStartsGate"/> held.</summary>
-        private static void ForgetStartsOfTheLeaderWithMost()
+        /// <summary>Makes room at the limit of all (<see cref="MaxSeenDkgStarts"/>). Called with <see cref="SeenDkgStartsGate"/> held.</summary>
+        private static void ForgetStartsForRoom()
         {
-            var (leader, its) = SeenDkgStartsByLeader.MaxBy(l => l.Value.Kept);
-            foreach (var start in SeenDkgStartsInOrder.Where(s => SeenDkgStarts[s.SessionId].Leader == leader).Take(its.Kept / 2).ToList())
+            var (leader, kept) = SeenDkgStartsByLeader.MaxBy(l => l.Value);
+            if (kept == 1) leader = SeenDkgStarts[SeenDkgStartsInOrder.Min.SessionId].Leader;
+            ref var upTo = ref (_forgottenUpTo ??= new long[FORGOTTEN_ENTRIES])[ForgottenEntryOf(leader)];
+            foreach (var start in SeenDkgStartsInOrder.Where(s => SeenDkgStarts[s.SessionId].Leader == leader).Take(Math.Max(1, kept / 2)).ToList())
             {
-                its.ForgottenUpTo = start.At;
+                upTo = Math.Max(upTo, SeenDkgStarts[start.SessionId].NamesTime);
                 ForgetDkgStart(start);
             }
         }
 
-        /// <summary>A start that takes the place of a copy of it is kept as from the time that it names, where that is later.</summary>
-        private static void KeepDkgStartFrom(string sessionId, long at)
+        /// <summary>A signed start took the place of a copy of it: it is kept as from the time that it names, where that is later, and anew where the copy's record was forgotten since.</summary>
+        private static void KeepReplacingDkgStart(DKGSession kept, long nowSeconds)
         {
             lock (SeenDkgStartsGate)
             {
-                if (!SeenDkgStarts.TryGetValue(sessionId, out var seen) || seen.At >= at) return;
-                SeenDkgStartsInOrder.Remove((seen.At, sessionId));
-                SeenDkgStartsInOrder.Add((at, sessionId));
-                SeenDkgStarts[sessionId] = (at, seen.Leader);
+                if (SeenDkgStarts.Remove(kept.SessionId, out var copys))
+                {
+                    SeenDkgStartsInOrder.Remove((copys.At, kept.SessionId));
+                    var at = Math.Max(copys.At, kept.StartNamesTime);
+                    SeenDkgStarts.Add(kept.SessionId, (at, Math.Max(copys.NamesTime, kept.StartNamesTime), copys.Leader));
+                    SeenDkgStartsInOrder.Add((at, kept.SessionId));
+                }
+                else NoteDkgStart(kept.SessionId, nowSeconds, kept.LeaderAddress, out _, kept.StartNamesTime);
             }
         }
 
@@ -668,12 +676,11 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 var leader = leaderAddress ?? "";
                 if (SeenDkgStarts.ContainsKey(sessionId)) return false;
                 if ((refusal = DkgStartRecordRefusal(leader, nowSeconds, namesTime)) != null) return false;
-                if (SeenDkgStarts.Count >= MaxSeenDkgStarts) ForgetStartsOfTheLeaderWithMost();
+                if (SeenDkgStarts.Count >= MaxSeenDkgStarts) ForgetStartsForRoom();
                 var at = Math.Max(nowSeconds, namesTime ?? 0);
-                SeenDkgStarts.Add(sessionId, (at, leader));
+                SeenDkgStarts.Add(sessionId, (at, namesTime ?? nowSeconds, leader));
                 SeenDkgStartsInOrder.Add((at, sessionId));
-                if (!SeenDkgStartsByLeader.TryGetValue(leader, out var its)) SeenDkgStartsByLeader[leader] = its = new LeadersStarts();
-                its.Kept++;
+                SeenDkgStartsByLeader[leader] = SeenDkgStartsByLeader.GetValueOrDefault(leader) + 1;
                 return true;
             }
         }
@@ -858,15 +865,16 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>
         /// Why a new start of <paramref name="leaderAddress"/>, which names <paramref name="namesTime"/> (now unless given), cannot be recorded now, or null: its leader has as many as it may
-        /// (<see cref="MaxSeenDkgStartsPerLeader"/>), or had starts signed as late as that forgotten; or all leaders together do (<see cref="MaxSeenDkgStarts"/>).
+        /// (<see cref="MaxSeenDkgStartsPerLeader"/>), or had one that names as late a time forgotten (<see cref="MaxSeenDkgStarts"/>).
         /// </summary>
         public static string? DkgStartRecordRefusal(string? leaderAddress, long nowSeconds, long? namesTime = null)
         {
             lock (SeenDkgStartsGate)
             {
                 DropExpiredDkgStarts(nowSeconds);
-                if (SeenDkgStartsByLeader.TryGetValue(leaderAddress ?? "", out var its) && (its.Kept >= MaxSeenDkgStartsPerLeader || (namesTime ?? nowSeconds) <= its.ForgottenUpTo)) return DkgStartsOfLeaderFullReason;
-                return SeenDkgStarts.Count >= MaxSeenDkgStarts && SeenDkgStartsByLeader.Values.All(l => l.Kept < 2) ? DkgStartsFullReason : null;
+                var leader = leaderAddress ?? "";
+                return SeenDkgStartsByLeader.GetValueOrDefault(leader) >= MaxSeenDkgStartsPerLeader
+                    || (_forgottenUpTo != null && (namesTime ?? nowSeconds) <= _forgottenUpTo[ForgottenEntryOf(leader)]) ? DkgStartsOfLeaderFullReason : null;
             }
         }
 
@@ -940,7 +948,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                         // the place it had.
                         if (outcome == DkgKeep.Kept || !DKGSessions.TryAdd(held.SessionId, held)) AbortDkg(held);
                     }
-                    if (outcome == DkgKeep.Kept) KeepDkgStartFrom(kept.SessionId, kept.StartNamesTime);
+                    if (outcome == DkgKeep.Kept) KeepReplacingDkgStart(kept, nowSeconds);
                     overLeaderPlaces = outcome == DkgKeep.LeaderPlacesFull;
                     return outcome == DkgKeep.Kept;
                 }
@@ -1136,7 +1144,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <summary>Tests only.</summary>
         internal static void ForgetDkgStarts()
         {
-            lock (SeenDkgStartsGate) { SeenDkgStarts.Clear(); SeenDkgStartsInOrder.Clear(); SeenDkgStartsByLeader.Clear(); DkgStartsAskedForFee.Clear(); _dkgStartsAskedForFee = 0; }
+            lock (SeenDkgStartsGate) { SeenDkgStarts.Clear(); SeenDkgStartsInOrder.Clear(); SeenDkgStartsByLeader.Clear(); _forgottenUpTo = null; DkgStartsAskedForFee.Clear(); _dkgStartsAskedForFee = 0; }
             lock (DkgPlaceGate) KeptDkgPlaces = Array.Empty<KeptDkgPlace>();
         }
 
