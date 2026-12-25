@@ -1,0 +1,396 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using LiteDB;
+using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
+using VerifiedXCore.Models;
+using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
+using Xunit;
+using VfxBlock = VerifiedXCore.Models.Block;
+using VfxTx = VerifiedXCore.Models.Transaction;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// One chain, reached by a node that applied its blocks as they came, by one that rebuilt its state from the first block
+    /// (BlockRollbackUtility.ResetTreis, at startup, before its last block is loaded), and by one that restored a snapshot slot
+    /// and replayed the blocks above it (SnapshotRestoreUtility.TryRestoreAsync): the same rows of the committed collections,
+    /// with the same write heights where every block was replayed, and the same commitment at every checkpoint, there and in the
+    /// blocks that follow. The chain has a delayed reserve payment that falls due between two checkpoints. Checkpoints every
+    /// 5 blocks, the set hash and its folds from 105, with a budget so small that folds stop inside heights.
+    /// </summary>
+    [Collection("DbContextSequential")]
+    public class CheckpointRebuildRouteTests : MembershipChainTestBase
+    {
+        private const long FirstGate = 102, Fold = 105, SentAt = 107, DueAt = 112;
+        private const long Hour = 3_600, Day = 24 * Hour;
+
+        private readonly (long Vote, long Epoch, long Defaults, long Format, long Acc, long Fold) _prior =
+            (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height,
+             Globals.CommitmentAccumulatorHeight, Globals.CheckpointFoldHeight);
+        private readonly int _priorBudget = CheckpointAccumulator.FoldBudget;
+        private readonly long _began = TimeUtil.GetTime() - 3 * Day;
+        private readonly V _reserve = NewReserveKey();
+        private readonly V _receiver = NewKey();
+        private readonly Dictionary<string, long> _nonces = new();
+        /// <summary>Accounts written by hand beside the fixture's, as the chain started from them.</summary>
+        private readonly List<AccountStateTrei> _more = new();
+
+        public override void Dispose()
+        {
+            StateData.ApplyStepForTests = null;
+            BlockRollbackUtility.StateWipedForTests = null;
+            StateWriteContext.UnstampedWriteForTests = null;
+            (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height,
+             Globals.CommitmentAccumulatorHeight, Globals.CheckpointFoldHeight) = _prior;
+            CheckpointAccumulator.FoldBudget = _priorBudget;
+            base.Dispose();
+        }
+
+        private static V NewReserveKey()
+        {
+            while (true)
+            {
+                var key = NewKey();
+                var address = ReserveAccount.GetHumanAddress(key.Pub);
+                if (address.StartsWith("xRBX", StringComparison.Ordinal)) return key with { Address = address };
+            }
+        }
+
+        // ── The chain ─────────────────────────────────────────────────────────────────────────────
+
+        /// <summary>Ten seconds a block, and a day more from the block at which the reserve payment is due.</summary>
+        private long TimeOf(long height) => _began + 10 * (height - H1) + (height >= DueAt ? Day + Hour : 0);
+
+        private VfxTx Signed(V from, string to, decimal amount, long at, long? unlock = null)
+        {
+            var nonce = _nonces[from.Address] = _nonces.TryGetValue(from.Address, out var last) ? last + 1 : 0;
+            var tx = new VfxTx
+            {
+                Timestamp = TimeOf(at), FromAddress = from.Address, ToAddress = to, Amount = amount, Fee = 0, Nonce = nonce,
+                TransactionType = TransactionType.TX, UnlockTime = unlock,
+            };
+            tx.Fee = FeeCalcService.CalculateTXFee(tx);
+            tx.Build();
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, from.Key, from.Pub);
+            return tx;
+        }
+
+        private VfxBlock Made(params VfxTx[] txs)
+        {
+            var block = NextBlock(null, null, txs);
+            block.Timestamp = TimeOf(block.Height);
+            block.Hash = block.GetBlockHash();
+            block.ValidatorSignature = SignatureService.CreateSignature(block.Hash, Producer.Key, Producer.Pub);
+            return block;
+        }
+
+        /// <summary>The rows this fixture writes by hand, written again after a wipe with the write height they had.</summary>
+        private void SeedAgain()
+        {
+            using var stamping = StateWriteContext.WritingAt(H1 - 1);
+            SeedAccounts();
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = Vault, ContractData = VbtcTestContracts.VbtcV2ContractData, MinterAddress = Minter.Address, OwnerAddress = Minter.Address });
+            foreach (var caster in Casters)
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = caster.Address, Balance = 10M, Nonce = 0 });
+            SeedMore();
+        }
+
+        private void SeedMore()
+        {
+            foreach (var row in _more)
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = row.Key, Balance = row.Balance, Nonce = row.Nonce, RecoveryAccount = row.RecoveryAccount });
+        }
+
+        /// <summary>The chain up to block 101, every block of it stored and applied, then the gates.</summary>
+        private async Task StartTheChain(params AccountStateTrei[] more)
+        {
+            _more.Add(new AccountStateTrei { Key = _reserve.Address, Balance = 1_000M, RecoveryAccount = Casters[4].Address });
+            _more.AddRange(more);
+            using (StateWriteContext.WritingAt(H1 - 1)) SeedMore();
+            // The blocks the fixture stored without applying them: a rebuild applies every stored block.
+            foreach (var stored in BlockchainData.GetBlocks().FindAll().OrderBy(b => b.Height).ToList())
+                Assert.True(await StateData.UpdateTreis(stored));
+            await Start();
+            Globals.LastBlock.Timestamp = TimeOf(H1);
+            foreach (var b in AppliedBlocks)
+                if (BlockchainData.GetBlockByHeight(b.Height) == null) BlockchainData.GetBlocks().InsertSafe(b);
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(Made()), false), Refusals(DateTime.UtcNow.AddMinutes(-1)));
+            (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height,
+             Globals.CommitmentAccumulatorHeight, Globals.CheckpointFoldHeight) = (FirstGate, 5, 103, 104, Fold, Fold);
+            CheckpointAccumulator.FoldBudget = 2 * CheckpointAccumulator.RowUnit;
+            StateTreiStatusService.SetSynced(Tip);
+        }
+
+        /// <summary>Blocks through <paramref name="height"/>, each made, relayed and validated as a node takes it: payments to new accounts, and the reserve payment.</summary>
+        private async Task<List<VfxBlock>> BlocksThrough(long height)
+        {
+            var made = new List<VfxBlock>();
+            while (Tip < height)
+            {
+                var h = Tip + 1;
+                var txs = Enumerable.Range(0, 3).Select(i => Signed(Casters[(int)((h + i) % 4)], NewKey().Address, 0.1M, h)).ToList();
+                if (h == SentAt) txs.Add(Signed(_reserve, _receiver.Address, 50.0M, h, unlock: TimeOf(h) + Day));
+                made.Add(Made(txs.ToArray()));
+                await Take(made[^1]);
+            }
+            return made;
+        }
+
+        private static string Refusals(DateTime since) =>
+            string.Join("; ", BlockDiagnostics.RollbackSnapshot().Where(r => r.TimeUtc >= since).Select(r => $"{r.Location} {r.Message}"));
+
+        private static async Task Take(VfxBlock block)
+        {
+            var since = DateTime.UtcNow.AddSeconds(-1);
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(block), false), $"block {block.Height}: {Refusals(since)}");
+        }
+
+        // ── What a node holds ────────────────────────────────────────────────────────────────────
+
+        /// <summary>Every row of the kept collections: its collection and key, what the commitment hashes of it, and its write height.</summary>
+        private static List<(string Row, string Content, long Stamp)> Rows() => CheckpointAccumulator.KeptSources.SelectMany(s =>
+        {
+            var natural = CheckpointCommitment.NaturalKeyOf(s.Tag);
+            var db = s.Db()!;
+            var defaults = CheckpointCommitment.DefaultFields(s.Tag, db);
+            return db.GetCollection(s.Coll).FindAll().Select(doc => ($"{s.Tag} {CheckpointCommitment.Canonical(doc[natural ?? "_id"])}",
+                CheckpointCommitment.CanonicalRow(doc, natural != null, defaults, CheckpointCommitment.PathFieldsOf(s.Tag)), doc["LastModifiedHeight"].AsInt64));
+        }).OrderBy(r => r.Item1, StringComparer.Ordinal).ThenBy(r => r.Item2, StringComparer.Ordinal).ToList();
+
+        private static List<(string Row, string Content)> Contents(IEnumerable<(string Row, string Content, long Stamp)> rows) => rows.Select(r => (r.Row, r.Content)).ToList();
+
+        private static void AssertSame<T>(IReadOnlyCollection<T> expected, IReadOnlyCollection<T> actual)
+        {
+            var differ = expected.Except(actual).Select(r => $"live only: {r}").Concat(actual.Except(expected).Select(r => $"here only: {r}")).ToList();
+            Assert.True(differ.Count == 0, string.Join("\n", differ));
+            Assert.Equal(expected.Count, actual.Count);
+        }
+
+        /// <summary>Every commitment stored for a checkpoint below <paramref name="tip"/>.</summary>
+        private static List<string> Commitments(long tip) => BtcAttestStore.Db!.GetCollection<CheckpointCommitmentRow>(CheckpointCommitment.Collection).FindAll()
+            .Where(c => c.Height < tip).OrderBy(c => c.Height).Select(c => $"{c.Height} {c.Commitment} {c.Previous} {c.Rows}").ToList();
+
+        /// <summary>The blocks above <paramref name="height"/> go from the store: a node that has the chain only that far.</summary>
+        private static void KeepBlocksThrough(long height) => BlockchainData.GetBlocks().DeleteManySafe(b => b.Height > height);
+
+        /// <summary>
+        /// A rebuild as an operator asks for it at startup, before the last block is loaded, and the startup steps after it that
+        /// load the last block and build the kept value.
+        /// </summary>
+        private async Task RebuildAtStartup()
+        {
+            Globals.LastBlock = new VfxBlock { Height = -1 };
+            Globals.MemBlocks.Clear();                                                              // a process just started
+            BlockRollbackUtility.StateWipedForTests = SeedAgain;
+            try { Assert.True(await BlockRollbackUtility.ResetTreis()); }
+            finally { BlockRollbackUtility.StateWipedForTests = null; }
+            StartupService.SetBlockHeight();
+            StartupService.SetLastBlock();
+            CheckpointAccumulator.BuildAtStart();
+        }
+
+        // ── Tests ────────────────────────────────────────────────────────────────────────────────
+
+        [Fact]
+        public async Task ARebuildAtStartup_StampsEveryRowAsTheLiveNodeDid_AndGivesEveryCommitment()
+        {
+            await StartTheChain();
+            var unstamped = StateWriteContext.UnstampedWrites;
+            await BlocksThrough(122);
+            Assert.Equal(50M, StateData.GetSpecificAccountStateTrei(_receiver.Address)!.Balance);      // settled after block 112
+            var (rows, commitments) = (Rows(), Commitments(Tip));
+            Assert.Equal(DueAt + 1, rows.Single(r => r.Row == $"astate \"{_receiver.Address}\"").Stamp);  // the block after, as a live node stamps it
+            Assert.Equal(new[] { "105", "110", "115", "120" }, commitments.Select(c => c.Split(' ')[0]));
+            var later = await BlocksThrough(127);
+            var (rowsLater, commitmentsLater) = (Rows(), Commitments(Tip));
+            Assert.Equal(unstamped, StateWriteContext.UnstampedWrites);
+
+            KeepBlocksThrough(122);
+            await RebuildAtStartup();
+
+            Assert.Equal(122, Tip);
+            AssertSame(rows, Rows());
+            Assert.Equal(commitments, Commitments(Tip));
+            foreach (var block in later) await Take(block);
+            AssertSame(rowsLater, Rows());
+            Assert.Equal(commitmentsLater, Commitments(Tip));
+            Assert.Equal(unstamped, StateWriteContext.UnstampedWrites);
+        }
+
+        [Fact]
+        public async Task ARestoreFromASlotBelowTheSettlement_StampsEveryRowAsTheLiveNodeDid_AndGivesEveryCommitment()
+        {
+            await StartTheChain();
+            var unstamped = StateWriteContext.UnstampedWrites;
+            await BlocksThrough(109);
+            await StateSnapshotService.UpdateCycleAsync(Tip, Globals.LastBlock.Hash);
+            await BlocksThrough(122);
+            Assert.Equal(50M, StateData.GetSpecificAccountStateTrei(_receiver.Address)!.Balance);
+            var (rows, commitments) = (Rows(), Commitments(Tip));
+            var later = await BlocksThrough(127);
+            var (rowsLater, commitmentsLater) = (Rows(), Commitments(Tip));
+
+            StateSnapshotService.InvalidateAbove(109);
+            Globals.LastBlock = new VfxBlock { Height = -1 };                                        // at startup
+            Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(122));
+
+            Assert.Equal(122, Tip);
+            AssertSame(rows, Rows());
+            Assert.Equal(commitments, Commitments(Tip));
+            foreach (var block in later) await Take(block);
+            AssertSame(rowsLater, Rows());
+            Assert.Equal(commitmentsLater, Commitments(Tip));
+            Assert.Equal(unstamped, StateWriteContext.UnstampedWrites);
+        }
+
+        /// <summary>
+        /// Each block replayed, with the payments that fall due after it, writes its rows with its own height or the one above
+        /// it: no lower one, which the checkpoints would read as an older block's.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task NoWriteOfAReplayedBlock_IsStampedBelowIt(bool restore)
+        {
+            await StartTheChain();
+            await BlocksThrough(109);
+            await StateSnapshotService.UpdateCycleAsync(Tip, Globals.LastBlock.Hash);
+            await BlocksThrough(120);
+            StateSnapshotService.InvalidateAbove(109);
+
+            var below = new List<string>();
+            var replayed = new List<long>();
+            List<(string Row, string Content, long Stamp)>? before = null;
+            long of = 0;
+            void Look(long next)
+            {
+                var now = Rows();
+                if (before != null)
+                {
+                    replayed.Add(of);
+                    below.AddRange(now.Except(before).Where(r => r.Stamp < of).Select(r => $"block {of}: {r}"));
+                }
+                (before, of) = (now, next);
+            }
+            StateData.ApplyStepForTests = Look;
+            try
+            {
+                if (restore)
+                {
+                    Globals.LastBlock = new VfxBlock { Height = -1 };
+                    Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(120));
+                }
+                else await RebuildAtStartup();
+                Look(0);                                                                             // the last block's
+            }
+            finally { StateData.ApplyStepForTests = null; }
+
+            Assert.Contains(DueAt, replayed);
+            Assert.Equal(120, replayed[^1]);
+            Assert.True(below.Count == 0, string.Join("\n", below));
+            Assert.Equal(50M, StateData.GetSpecificAccountStateTrei(_receiver.Address)!.Balance);
+        }
+
+        // ── Keys that differ only in case ───────────────────────────────────────────────────────
+
+        /// <summary>A block as it is applied, stored first, whose payments are not judged: the addresses here are of no key.</summary>
+        private static async Task ApplyStored(VfxBlock block)
+        {
+            BlockchainData.GetBlocks().InsertSafe(block);
+            Assert.True(await StateData.UpdateTreis(block), $"block {block.Height}");
+            Globals.LastBlock = block;
+        }
+
+        private VfxBlock Paying(long height, params (string To, decimal Amount)[] payments) => new()
+        {
+            Height = height, Hash = $"paying{height}", PrevHash = Globals.LastBlock.Hash, Timestamp = TimeOf(height),
+            Transactions = payments.Select(p => Signed(Casters[0], p.To, p.Amount, height)).ToList(),
+        };
+
+        private const string Spelt = "xSpeltOneWay", SpeltAgain = "xspeltoneway", SpeltThird = "XSPELTONEWAY";
+
+        /// <summary>
+        /// The same blocks on a node that applied them, one that restored a slot below them and one that rebuilt its state from
+        /// the first block: the same rows and commitments, at the tip and at the checkpoint after it.
+        /// </summary>
+        private async Task EveryRouteGivesOneCommitment(Func<long, VfxBlock> blockAt, Action atTip)
+        {
+            await StateSnapshotService.UpdateCycleAsync(Tip, Globals.LastBlock.Hash);
+            var slot = Tip;
+            var folds = CheckpointAccumulator.FoldsForTests;
+            while (Tip < 121) await ApplyStored(blockAt(Tip + 1));
+            Assert.True(CheckpointAccumulator.FoldsForTests > folds);                                // the live node folded
+            atTip();
+            var (rows, commitments) = (Contents(Rows()), Commitments(Tip));
+            Assert.Equal(new[] { "105", "110", "115", "120" }, commitments.Select(c => c.Split(' ')[0]));
+            var last = new List<VfxBlock>();
+            while (Tip < 126) { last.Add(blockAt(Tip + 1)); await ApplyStored(last[^1]); }
+            var commitmentsLater = Commitments(Tip);
+
+            StateSnapshotService.InvalidateAbove(slot);
+            Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(121));
+            AssertSame(rows, Contents(Rows()));
+            Assert.Equal(commitments, Commitments(Tip));
+            foreach (var block in last) await ApplyStored(block);
+            Assert.Equal(commitmentsLater, Commitments(Tip));
+
+            KeepBlocksThrough(121);
+            await RebuildAtStartup();
+            AssertSame(rows, Contents(Rows()));
+            Assert.Equal(commitments, Commitments(Tip));
+            foreach (var block in last) await ApplyStored(block);
+            Assert.Equal(commitmentsLater, Commitments(Tip));
+        }
+
+        /// <summary>
+        /// Payments to spellings of one address that differ only in case credit one row, the one the first of them made, before a
+        /// checkpoint and after it; and every route to the state gives one commitment.
+        /// </summary>
+        [Fact]
+        public async Task PaymentsToSpellingsOfOneAddress_CreditOneRow_AndEveryRouteGivesOneCommitment()
+        {
+            await StartTheChain();
+            await EveryRouteGivesOneCommitment(h => h switch
+            {
+                107 => Paying(h, (Spelt, 0.5M)),
+                108 => Paying(h, (SpeltAgain, 0.25M), (NewKey().Address, 0.1M)),
+                112 => Paying(h, (SpeltThird, 0.125M)),
+                113 or 123 => Paying(h, (SpeltAgain, 0.0625M), (Spelt, 0.0625M)),
+                _ => Paying(h, (NewKey().Address, 0.01M)),
+            }, () =>
+            {
+                var row = Assert.Single(StateData.GetAccountStateTrei().FindAll().Where(a => a.Key.Equals(Spelt, StringComparison.OrdinalIgnoreCase)));
+                Assert.Equal((Spelt, 1M), (row.Key, row.Balance));
+            });
+        }
+
+        /// <summary>
+        /// Rows under spellings that differ only in case, already in a state (no block makes a second one): one element of the
+        /// set hash on every route from the fold height. A state built whole by the rule below that height, which takes each
+        /// spelling as an element, cannot be kept: two of its elements have one id.
+        /// </summary>
+        [Fact]
+        public async Task RowsUnderTwoSpellings_AlreadyInTheState_AreOneElement_OnEveryRoute()
+        {
+            await StartTheChain(new AccountStateTrei { Key = Spelt, Balance = 3M }, new AccountStateTrei { Key = SpeltAgain, Balance = 4M });
+            var fold = Globals.CheckpointFoldHeight;
+            Globals.CheckpointFoldHeight = long.MaxValue;
+            var why = Assert.Throws<LiteException>(() => CheckpointAccumulator.BringTo(Fold));
+            Assert.Contains("duplicate key", why.Message);
+            Globals.CheckpointFoldHeight = fold;
+
+            await EveryRouteGivesOneCommitment(h => Paying(h, (NewKey().Address, 0.01M)), () =>
+            {
+                Assert.Equal(2, StateData.GetAccountStateTrei().FindAll().Count(a => a.Key.Equals(Spelt, StringComparison.OrdinalIgnoreCase)));
+                var tag = CheckpointAccumulator.KeptSources.Single(s => s.Tag == "astate");
+                Assert.Equal(1, BtcAttestStore.Db!.GetCollection(CheckpointAccumulator.ElementsCollection).FindAll()
+                    .Count(e => e["Tag"].AsString == tag.Tag && e["Key"].AsString.Equals(Spelt, StringComparison.OrdinalIgnoreCase)));
+            });
+        }
+    }
+}

@@ -74,6 +74,7 @@ namespace VerifiedXCore.Tests
             StateData.TxApplyForTests = null;
             RestoreFinalityGlobals();
             RestoreCapGlobals();
+            RestoreSetHashGlobals();
             base.Dispose();
         }
 
