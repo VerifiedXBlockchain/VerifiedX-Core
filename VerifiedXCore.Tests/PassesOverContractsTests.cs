@@ -95,10 +95,10 @@ namespace VerifiedXCore.Tests
             return uid;
         }
 
-        private static string StoredVault(string owner, string? holder = null, string? groupKey = null)
+        private static string StoredVault(string owner, string? holder = null, string? groupKey = null, string? deposit = null)
         {
             var uid = NewUid();
-            return Stored(VbtcTestContracts.VaultContractData(uid, owner, "bc1q" + uid[..32].PadLeft(38, '4'), groupKey ?? "02" + uid[..32] + uid[..32]), uid, owner, holder);
+            return Stored(VbtcTestContracts.VaultContractData(uid, owner, deposit ?? "bc1q" + uid[..32].PadLeft(38, '4'), groupKey ?? "02" + uid[..32] + uid[..32]), uid, owner, holder);
         }
 
         /// <summary>Contracts that read as no vault without being run, last changed at <paramref name="height"/>.</summary>
@@ -604,6 +604,83 @@ namespace VerifiedXCore.Tests
             Assert.Equal((15, 15M), (Listed(balances).Count, (decimal)balances["TotalBalance"]!));
             Assert.Equal(15, (await VBTCService.BuildTransferAllocationPlan(owner, 15M)).Allocations.Count);
             Assert.True((await VBTCService.BuildWithdrawalAllocationPlan(owner, 15M)).Ok);
+        }
+
+        /// <summary>
+        /// The balances of an owner's vaults that the chain does not watch are asked of the Bitcoin servers several at once, for the answer
+        /// and for a plan over them, each once and with an end to how many.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task TheBalancesOfManyVaults_AreAskedForSeveralAtOnce(bool plan)
+        {
+            await Start();
+            var (owner, holder) = (Casters[2].Address, Casters[3].Address);
+            for (var i = 0; i < 40; i++) StoredVault(owner, i < 3 ? holder : null, deposit: NewTaprootAddress());
+            for (var (complete, asks) = (false, 0); !complete; Assert.True(++asks < 40)) VBTCChainView.VaultsFor(owner, out complete);
+            using var server = new FakeElectrum(("a", true, 1M));
+            var (answer, open, most) = (DepositBalanceLookup.QueryServer, 0, 0);
+            DepositBalanceLookup.QueryServer = async (s, address) =>
+            {
+                lock (server) most = Math.Max(most, ++open);
+                await Task.Delay(30);
+                lock (server) open--;
+                return await answer(s, address);
+            };
+            if (plan) Assert.True((await VBTCService.BuildWithdrawalAllocationPlan(owner, 40M)).Ok);
+            else Assert.Equal(40M, (decimal)(await Balances(owner))["TotalBalance"]!);
+            Assert.InRange(most, 2, DepositBalanceLookup.AtOnce);
+            Assert.Equal(40, server.Asked.Count);
+
+            server.Asked.Clear();
+            await Balances(holder); // holds some on them, and owns none
+            Assert.Empty(server.Asked);
+        }
+
+        /// <summary>However many answers ask at once, each asks for one balance at a time at least, and all of them together for a few more. A server that is away is waited for once.</summary>
+        [Fact]
+        public async Task ManyAnswersThatAskForBalances_ShareHowManyMoreAreAskedForAtOnce()
+        {
+            await Start(); // Bitcoin's main network, as the addresses
+            using var server = new FakeElectrum(("a", true, 1M));
+            var (answer, open, most) = (DepositBalanceLookup.QueryServer, 0, 0);
+            DepositBalanceLookup.QueryServer = async (s, address) =>
+            {
+                lock (server) most = Math.Max(most, ++open);
+                await Task.Delay(20);
+                lock (server) open--;
+                return await answer(s, address);
+            };
+            await Task.WhenAll(Enumerable.Range(0, 20).Select(i => DepositBalanceLookup.AskAheadAsync(Enumerable.Range(0, 10).Select(_ => NewTaprootAddress()).ToList())));
+            Assert.Equal(200, server.Asked.Count);
+            Assert.InRange(most, 21, 20 + DepositBalanceLookup.MoreAtOnce);
+
+            server.Set("a", false, 0M);
+            server.Asked.Clear();
+            Assert.False(await DepositBalanceLookup.AskAheadAsync(Enumerable.Range(0, 10).Select(_ => NewTaprootAddress()).ToList()));
+            Assert.Single(server.Asked);
+        }
+
+        /// <summary>An answer that is given in parts ends once it has waited long for Bitcoin servers, as its caller has. A plan does not: it starts over.</summary>
+        [Fact]
+        public async Task AnAnswerThatWaitedLongForBitcoinServers_IsGivenInParts()
+        {
+            await Start();
+            var owner = Casters[2].Address;
+            var vaults = Enumerable.Range(0, 30).Select(_ => StoredVault(owner, deposit: NewTaprootAddress())).ToList();
+            for (var (complete, asks) = (false, 0); !complete; Assert.True(++asks < 40)) VBTCChainView.VaultsFor(owner, out complete);
+            using var server = new FakeElectrum(("a", true, 1M));
+            var answer = DepositBalanceLookup.QueryServer;
+            DepositBalanceLookup.QueryServer = async (s, address) => { await Task.Delay(5); Interlocked.Add(ref _now, 2_000); return await answer(s, address); };
+            Assert.Equal(30, (await VBTCService.BuildTransferAllocationPlan(owner, 30M)).Allocations.Count);
+
+            DepositBalanceLookup.ClearCache();
+            var first = await Balances(owner);
+            Assert.False((bool)first["Complete"]!);
+            var rest = await Balances(owner, (string)first["Next"]!);
+            Assert.True((bool)rest["Complete"]!, (string?)rest["Message"]);
+            Assert.Equal(vaults.OrderBy(u => u, StringComparer.Ordinal), Listed(first).Concat(Listed(rest)));
         }
 
         /// <summary>Of a vault's balance only the wait for a Bitcoin server is left out: that this node then writes it to its own record of the vault counts.</summary>

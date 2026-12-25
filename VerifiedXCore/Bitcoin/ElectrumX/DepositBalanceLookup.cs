@@ -41,7 +41,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             if (string.IsNullOrEmpty(address))
                 return DepositBalanceAnswer.NoAnswer();
 
-            if (!bypassCache && _cache.TryGetValue(address, out var hit) && DateTime.UtcNow - hit.AtUtc < CacheTtl)
+            if (!bypassCache && _cache.TryGetValue(address, out var hit) && IsRecent(hit.AtUtc))
                 return new DepositBalanceAnswer(true, hit.Btc, hit.Server, false);
 
             var candidates = ElectrumServerPool.GetCandidates().Where(s => s.Label != excludeServer).ToList();
@@ -59,6 +59,52 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             var (server, btc) = found.Value;
             Remember(address, (btc, server.Label, DateTime.UtcNow));
             return new DepositBalanceAnswer(true, btc, server.Label, false);
+        }
+
+        private static bool IsRecent(DateTime atUtc) => DateTime.UtcNow - atUtc < CacheTtl;
+
+        /// <summary>How many addresses <see cref="AskAheadAsync"/> asks for at once, and how many of its calls beside the first are open on this node together: each has a connection of its own.</summary>
+        internal const int AtOnce = 6;
+        internal const int MoreAtOnce = 12;
+        private static int _moreOpen;
+
+        /// <summary>
+        /// Asks for the balances of several addresses, some at once, for who then looks them up one after the other: the answers are
+        /// remembered by then. One is asked first, and none after one that got no answer, so that servers that are away are waited for once.
+        /// However many callers there are, each has one call open at least.
+        /// </summary>
+        public static async Task<bool> AskAheadAsync(IEnumerable<string> addresses)
+        {
+            var left = new ConcurrentQueue<string>(addresses.Distinct().Where(a => !(_cache.TryGetValue(a, out var hit) && IsRecent(hit.AtUtc)) && IsBitcoinAddress(a)));
+            if (left.Count < 2 || !await AskNext()) return false;
+            var asking = new List<Task> { AskOn() };
+            while (asking.Count < Math.Min(AtOnce, left.Count + 1) && MayOpenOneMore()) asking.Add(AskOnAsOneMore());
+            await Task.WhenAll(asking);
+            return true;
+
+            async Task<bool> AskNext()
+            {
+                if (!left.TryDequeue(out var address)) return false;
+                try { if ((await GetConfirmedBalanceAsync(address)).Answered) return true; }
+                catch (Exception) { } // whoever looks it up is told
+                left.Clear();
+                return false;
+            }
+
+            async Task AskOn() { while (await AskNext()) { } }
+
+            async Task AskOnAsOneMore()
+            {
+                try { await AskOn(); }
+                finally { Interlocked.Decrement(ref _moreOpen); }
+            }
+
+            static bool MayOpenOneMore()
+            {
+                if (Interlocked.Increment(ref _moreOpen) <= MoreAtOnce) return true;
+                Interlocked.Decrement(ref _moreOpen);
+                return false;
+            }
         }
 
         /// <summary>

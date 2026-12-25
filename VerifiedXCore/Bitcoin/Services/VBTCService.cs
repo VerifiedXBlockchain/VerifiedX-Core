@@ -1618,7 +1618,9 @@ namespace VerifiedXCore.Bitcoin.Services
         private static async Task<(bool AllRead, string NotGoneOver)> ForEachVaultThatCanPay(string address, Func<string, Func<Task<(bool success, decimal availableBalance, string? error)>>, Task> take)
         {
             var vaults = VBTCChainView.VaultsFor(address, out var allRead);
-            var (share, codeReads) = (VBTCChainView.PassShare.OfItsVaults(), new VBTCChainView.PassShare());
+            var (share, codeReads) = (VBTCChainView.PassShare.OfItsVaults(inParts: false), new VBTCChainView.PassShare());
+            // (From the enforcement height on a vault whose balance a Bitcoin server knows is frozen.)
+            var deposits = Attestation.BtcLegacyFreeze.Active(NextBlockHeight) ? null : new DepositsAhead(address, vaults, share);
             var over = 0;
             foreach (var scUid in vaults)
             {
@@ -1635,6 +1637,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (!codeReads.Another()) { allRead = false; continue; }
                     frozen = Attestation.BtcLegacyFreeze.IsFrozen(scUid, NextBlockHeight);
                 }
+                if (deposits != null) await deposits.BeforeAsync(scUid);
                 if (!frozen) await take(scUid, () => TryGetAvailableTransparentVbtcBalance(scUid, address, null, share));
             }
             return (allRead, NotAllRead(allRead));
