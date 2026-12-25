@@ -39,7 +39,7 @@ namespace VerifiedXCore.Models.SmartContracts
         /// <summary>
         /// The copy's texts are not whole: it keeps the contract's id, minter and a short name only (SmartContractData.Stub), or it is
         /// a vault's with its texts cut. What it lacks is read from the chain, and a transfer from this wallet carries the chain's
-        /// own code.
+        /// own code. Also set on an entry of a wallet's list whose texts are cut (ContractListEntry), which is never stored.
         /// </summary>
         public bool TextsOnChain { get; set; }
 
