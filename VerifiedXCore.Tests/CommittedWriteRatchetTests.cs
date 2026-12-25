@@ -18,6 +18,9 @@ namespace VerifiedXCore.Tests
     /// calls of each file that handles a committed row's class are held to <see cref="CommittedWriteBaseline"/>: a file with one
     /// more, or a new such file, fails here until the new write is checked to stamp and the entry raised. A file with fewer must
     /// lower its entry. Regenerate: set VFX_WRITE_COMMITTED_BASELINE=1 and run this test.
+    /// A deleted row carries no write height at all, so the calls that delete rows, in those files and in the ones that open a
+    /// committed row's store, are held the same way to a list of their own (<see cref="CommittedDeleteBaseline"/>, checked 25 Dec
+    /// 2026): a new one fails here until it is checked how the set hash and the snapshots learn of it.
     /// </summary>
     [Trait("Category", "CodeRules")]
     public class CommittedWriteRatchetTests
@@ -48,9 +51,32 @@ namespace VerifiedXCore.Tests
             .Count(call => call.Expression is MemberAccessExpressionSyntax m && WriteCalls.Contains(m.Name.Identifier.Text)
                 && !InMemory.Contains((file, call.ToString())));
 
-        private static SortedDictionary<string, int> Count()
+        /// <summary>The calls that delete rows of a collection, or a collection.</summary>
+        private static readonly HashSet<string> DeleteCalls = new(StringComparer.Ordinal)
         {
-            var rowTypes = CheckpointCommitment.RowTypes.Values.Select(t => t.Name).ToHashSet(StringComparer.Ordinal);
+            "Delete", "DeleteMany", "DeleteAll", "DeleteSafe", "DeleteManySafe", "DeleteAllSafe",
+            "DeleteSafeAsync", "DeleteManySafeAsync", "DeleteAllSafeAsync", "DropCollection",
+        };
+
+        /// <summary>The calls of <paramref name="root"/> named as a delete from a collection, those on files and folders left out.</summary>
+        private static int Deletes(string file, SyntaxNode root) => root.DescendantNodes().OfType<InvocationExpressionSyntax>()
+            .Count(call => DeleteCalls.Contains(call.Expression switch
+            {
+                MemberAccessExpressionSyntax m when m.Expression.ToString() is not ("File" or "Directory" or "System.IO.File" or "System.IO.Directory") => m.Name.Identifier.Text,
+                MemberBindingExpressionSyntax b => b.Name.Identifier.Text,                          // rows?.Delete(id)
+                _ => "",
+            }));
+
+        /// <summary>The ways to a committed collection that name no row's class: a delete needs none, as the wipe of the state shows.</summary>
+        private static readonly string[] Stores =
+        {
+            "GetAccountStateTrei", "GetSCST", "DB_AccountStateTrei", "DB_SmartContractStateTrei", "DB_BtcAttest", "BtcAttestStore",
+        };
+
+        /// <summary>What <paramref name="calls"/> counts, in each file that names a committed row's class or one of <paramref name="also"/>.</summary>
+        private static SortedDictionary<string, int> Count(Func<string, SyntaxNode, int> calls, params string[] also)
+        {
+            var rowTypes = CheckpointCommitment.RowTypes.Values.Select(t => t.Name).Concat(also).ToHashSet(StringComparer.Ordinal);
             var source = Path.Combine(Root(), "VerifiedXCore");
             var counts = new SortedDictionary<string, int>(StringComparer.Ordinal);
             foreach (var path in Directory.EnumerateFiles(source, "*.cs", SearchOption.AllDirectories))
@@ -59,8 +85,8 @@ namespace VerifiedXCore.Tests
                 if (rel.StartsWith("bin/") || rel.StartsWith("obj/")) continue;
                 var root = CSharpSyntaxTree.ParseText(File.ReadAllText(path)).GetRoot();
                 if (!root.DescendantNodes().OfType<IdentifierNameSyntax>().Any(n => rowTypes.Contains(n.Identifier.Text))) continue;
-                var writes = Writes(rel, root);
-                if (writes > 0) counts[rel] = writes;
+                var found = calls(rel, root);
+                if (found > 0) counts[rel] = found;
             }
             return counts;
         }
@@ -102,26 +128,8 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void No_file_handling_committed_rows_writes_more_than_the_list_allows()
         {
-            var now = Count();
-            if (Environment.GetEnvironmentVariable("VFX_WRITE_COMMITTED_BASELINE") == "1")
-            {
-                var sb = new StringBuilder();
-                sb.AppendLine("using System.Collections.Generic;");
-                sb.AppendLine();
-                sb.AppendLine("namespace VerifiedXCore.Tests");
-                sb.AppendLine("{");
-                sb.AppendLine("    /// <summary>Write calls allowed per file that handles a committed row's class (CommittedWriteRatchetTests). Each checked to stamp.</summary>");
-                sb.AppendLine("    public static class CommittedWriteBaseline");
-                sb.AppendLine("    {");
-                sb.AppendLine("        public static readonly Dictionary<string, int> Allowed = new()");
-                sb.AppendLine("        {");
-                foreach (var (k, v) in now) sb.AppendLine($"            [\"{k}\"] = {v},");
-                sb.AppendLine("        };");
-                sb.AppendLine("    }");
-                sb.AppendLine("}");
-                File.WriteAllText(Path.Combine(Root(), "VerifiedXCore.Tests", "CommittedWriteBaseline.cs"), sb.ToString());
-                return;
-            }
+            var now = Count(Writes);
+            if (Regenerated("CommittedWriteBaseline", "Write calls allowed per file that handles a committed row's class (CommittedWriteRatchetTests). Each checked to stamp.", now)) return;
             var problems = new List<string>();
             foreach (var (file, n) in now)
             {
@@ -134,6 +142,61 @@ namespace VerifiedXCore.Tests
             foreach (var file in CommittedWriteBaseline.Allowed.Keys.Where(f => !now.ContainsKey(f)))
                 problems.Add($"{file}: no writes now, the list still allows {CommittedWriteBaseline.Allowed[file]}. Remove the entry (VFX_WRITE_COMMITTED_BASELINE=1).");
             Assert.True(problems.Count == 0, string.Join(Environment.NewLine, problems));
+        }
+
+        /// <summary>With VFX_WRITE_COMMITTED_BASELINE=1, writes the list <paramref name="name"/> from what was counted, and says so.</summary>
+        private static bool Regenerated(string name, string summary, SortedDictionary<string, int> now)
+        {
+            if (Environment.GetEnvironmentVariable("VFX_WRITE_COMMITTED_BASELINE") != "1") return false;
+            var sb = new StringBuilder();
+            sb.AppendLine("using System.Collections.Generic;");
+            sb.AppendLine();
+            sb.AppendLine("namespace VerifiedXCore.Tests");
+            sb.AppendLine("{");
+            sb.AppendLine($"    /// <summary>{summary}</summary>");
+            sb.AppendLine($"    public static class {name}");
+            sb.AppendLine("    {");
+            sb.AppendLine("        public static readonly Dictionary<string, int> Allowed = new()");
+            sb.AppendLine("        {");
+            foreach (var (k, v) in now) sb.AppendLine($"            [\"{k}\"] = {v},");
+            sb.AppendLine("        };");
+            sb.AppendLine("    }");
+            sb.AppendLine("}");
+            File.WriteAllText(Path.Combine(Root(), "VerifiedXCore.Tests", name + ".cs"), sb.ToString());
+            return true;
+        }
+
+        private static List<string> BeyondTheDeletesAllowed(IDictionary<string, int> now, IReadOnlyDictionary<string, int> allowed) =>
+            now.Keys.Union(allowed.Keys).OrderBy(f => f, StringComparer.Ordinal)
+                .Select(file => (file, n: now.TryGetValue(file, out var n) ? n : 0, a: allowed.TryGetValue(file, out var a) ? a : 0))
+                .Where(x => x.n != x.a)
+                .Select(x => x.n > x.a
+                    ? $"{x.file}: {x.n} deletes, the list allows {x.a}. A deleted row has no write height: check that a new delete of a committed row is told to the checkpoint set hash (CheckpointAccumulator.NoteRemoved, or a state taken back or wiped) and to the snapshots (StateTombstone), then raise the entry (VFX_WRITE_COMMITTED_BASELINE=1)."
+                    : $"{x.file}: {x.n} deletes, the list still allows {x.a}. Lower the entry (VFX_WRITE_COMMITTED_BASELINE=1).")
+                .ToList();
+
+        [Fact]
+        public void No_file_handling_committed_rows_deletes_more_than_the_list_allows()
+        {
+            var now = Count(Deletes, Stores);
+            if (Regenerated("CommittedDeleteBaseline", "Delete calls allowed per file that handles a committed row's class or its store (CommittedWriteRatchetTests). Each checked for how the set hash and the snapshots learn of it.", now)) return;
+            var problems = BeyondTheDeletesAllowed(now, CommittedDeleteBaseline.Allowed);
+            Assert.True(problems.Count == 0, string.Join(Environment.NewLine, problems));
+        }
+
+        [Fact]
+        public void A_new_delete_in_such_a_file_is_found()
+        {
+            static int Of(string calls) => Deletes("Any.cs", CSharpSyntaxTree.ParseText($"class C {{ void A() {{ {calls} }} }}").GetRoot());
+            var before = Of("rows.Delete(row.Id); rows.DeleteManySafe(x => x.Height > h); File.Delete(path); System.IO.Directory.Delete(folder, true); DeleteBackup(row);");
+            Assert.Equal(2, before);
+            var after = Of("rows.Delete(row.Id); rows.DeleteManySafe(x => x.Height > h); rows?.DeleteAllSafe();");
+            Assert.Equal(3, after);
+
+            var allowed = new Dictionary<string, int> { ["Any.cs"] = before };
+            Assert.Empty(BeyondTheDeletesAllowed(new Dictionary<string, int> { ["Any.cs"] = before }, allowed));
+            Assert.Contains("Any.cs: 3 deletes, the list allows 2", Assert.Single(BeyondTheDeletesAllowed(new Dictionary<string, int> { ["Any.cs"] = after }, allowed)));
+            Assert.Contains("New.cs: 1 deletes, the list allows 0", Assert.Single(BeyondTheDeletesAllowed(new Dictionary<string, int> { ["Any.cs"] = before, ["New.cs"] = 1 }, allowed)));
         }
 
         [Fact]
