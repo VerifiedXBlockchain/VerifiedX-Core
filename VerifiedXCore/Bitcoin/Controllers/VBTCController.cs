@@ -280,7 +280,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
                 // Get candidate validators — these are all known active validators.
                 // Some may be offline. We probe reachability to filter to only online ones.
-                var allValidators = VerifiedXCore.Services.ValidatorBond.CeremonyEligible(Services.VBTCValidatorRegistry.GetPublicValidators(), (Globals.LastBlock?.Height ?? 0) + 1);   // S3C §7.1: exclusion-only (public mints never use S3C validators); NEW-26 (follow-up): funded only
+                var allValidators = FrostDkgAttestation.PublicAtTip();   // S3C §7.1: exclusion-only (public mints never use S3C validators); NEW-26 (follow-up): funded only
 
                 if (allValidators == null || !allValidators.Any())
                 {
@@ -595,11 +595,11 @@ namespace VerifiedXCore.Bitcoin.Controllers
         /// them, the owner's address pays the priority fee they ask for (1 VFX), once.
         /// When owners that paid or hold more keep those places, GetCeremonyStatus names the fee that would win one
         /// (PriorityFeeThatWins): all its fees over the last 50 blocks. It is paid only if the owner begins again with it as
-        /// <paramref name="priorityFee"/>, less what it paid already.
+        /// <paramref name="priorityFee"/>, less the priority fees it paid already.
         /// </summary>
         /// <param name="ownerAddress">Address requesting the ceremony</param>
         /// <param name="forcePublic"></param>
-        /// <param name="priorityFee">Optional: the priority fee in VFX the owner agrees to pay if it is needed, 1 at least and 20 at most, with what it paid in fees over the last blocks; 1 when not given</param>
+        /// <param name="priorityFee">Optional: the priority fee in VFX the owner agrees to pay if it is needed, 1 at least and 20 at most, with the priority fees it paid over the last blocks; 1 when not given</param>
         /// <returns>Ceremony ID for tracking progress</returns>
         [HttpPost("InitiateMPCCeremony/{ownerAddress}")]
         [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
@@ -951,7 +951,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
             {
                 allValidators = ceremony.IsS3C
                     ? Services.S3CService.GetValidatorsForCeremony()
-                    : VerifiedXCore.Services.ValidatorBond.CeremonyEligible(Services.VBTCValidatorRegistry.GetPublicValidators(), (Globals.LastBlock?.Height ?? 0) + 1); // NEW-26 (follow-up): funded only
+                    : FrostDkgAttestation.PublicAtTip(); // NEW-26 (follow-up): funded only
             }
             catch (Exception s3cEx)
             {
@@ -4239,7 +4239,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     return JsonConvert.SerializeObject(new { Success = false, Message = CoordinatorKeysFull });
 
                 // Probe validators
-                var allValidators = VerifiedXCore.Services.ValidatorBond.CeremonyEligible(Services.VBTCValidatorRegistry.GetPublicValidators(), (Globals.LastBlock?.Height ?? 0) + 1);   // S3C §7.1: exclusion-only (public mints never use S3C validators); NEW-26 (follow-up): funded only
+                var allValidators = FrostDkgAttestation.PublicAtTip();   // S3C §7.1: exclusion-only (public mints never use S3C validators); NEW-26 (follow-up): funded only
                 if (allValidators == null || !allValidators.Any())
                     return JsonConvert.SerializeObject(new { Success = false, Message = "No active validators available" });
 
@@ -4474,7 +4474,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                         ceremony.Status = CeremonyStatus.ValidatingValidators;
                         ceremony.ProgressPercentage = 5;
 
-                        var allValidators = VerifiedXCore.Services.ValidatorBond.CeremonyEligible(Services.VBTCValidatorRegistry.GetPublicValidators(), (Globals.LastBlock?.Height ?? 0) + 1);   // S3C §7.1: exclusion-only (public mints never use S3C validators); NEW-26 (follow-up): funded only
+                        var allValidators = FrostDkgAttestation.PublicAtTip();   // S3C §7.1: exclusion-only (public mints never use S3C validators); NEW-26 (follow-up): funded only
                         if (allValidators == null || !allValidators.Any())
                         {
                             ceremony.Status = CeremonyStatus.Failed;
@@ -4526,7 +4526,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
                             payPriorityFee: signedFee == null ? null
                                 : () => VerifiedXCore.Bitcoin.FROST.DkgPriorityFee.SendAndWaitAsync(signedFee, begunAt, () => StillHeld(payload.CeremonyId, ceremony)),
                             stillWanted: () => StillHeld(payload.CeremonyId, ceremony),
-                            priorityFee: signedFee?.Sum(tx => tx.Fee));
+                            priorityFee: signedFee?.Sum(tx => tx.Fee),
+                            feeGoodFor: signedFee == null ? null : () => signedFee.Min(tx => tx.Timestamp) + Globals.MaxTxAgeSeconds - TimeUtil.GetTime());
                         ceremony.ExcludedValidators = dkgRun.Excluded.Count > 0 ? dkgRun.Excluded : null;
                         ceremony.PriorityFeeThatWins = dkgRun.PriorityFeeThatWins;
 
@@ -6777,7 +6778,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
         /// <summary>
         /// Optional: the priority fee in VFX the owner chooses to sign, 1 at least and 20 at most, for example the one GetCeremonyStatus named
         /// (PriorityFeeThatWins) after its last creation was outbid. Of a fee above 1 only the first transactions are sent, for what the owner
-        /// did not pay in the last blocks. 1 when not given.
+        /// did not pay in priority fees in the last blocks. 1 when not given.
         /// </summary>
         public decimal? PriorityFee { get; set; }
     }

@@ -71,7 +71,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (height < 0) return new List<VBTCValidator>();
             // One cached scan per (height, block hash at that height): admission checks many transactions against the same
             // tip, and a rollback that replaces the block changes the key.
-            var tipHash = BlockchainData.GetBlockHashByHeight(height); // the hash alone: the whole block is not read for it
+            var tipHash = BlockchainData.StoredBlockHashAt(height); // the hash alone, as the block gives it: the whole block is not read for it
             if (string.IsNullOrEmpty(tipHash)) return ScanBlocks(height, consensus: true); // no committed block to key on: never cached
             var cached = _atHeightCache; // a reference: read and replaced atomically
             if (cached != null && cached.Height == height && cached.Hash == tipHash)

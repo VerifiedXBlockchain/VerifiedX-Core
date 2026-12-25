@@ -628,8 +628,31 @@ namespace VerifiedXCore.Data
         /// <summary>Tests only: how many whole blocks were read by height (<see cref="GetBlockByHeight"/>).</summary>
         internal static long WholeBlockReadsForTests => System.Threading.Interlocked.Read(ref _wholeBlockReads);
 
-        /// <summary>The hash of this node's block at <paramref name="height"/>, or null when it holds none: read without the block's transactions, so it costs the same for a full block as for an empty one.</summary>
-        public static string? GetBlockHashByHeight(long height) => GetBlocks().Query().Where(x => x.Height == height).Select(x => x.Hash).FirstOrDefault();
+        /// <summary>
+        /// The hash of this node's block at <paramref name="height"/>, or null when it holds none: read without the block's transactions, so it costs the same for a full block as for an empty one.
+        /// One that cannot be read (a stored block whose hash is no text, or is missing) is a fault of this node, thrown as one: no answer about what a transaction says of that block.
+        /// </summary>
+        public static string? GetBlockHashByHeight(long height) => NodeStateFaultException.OnRead($"The hash of block {height}", () =>
+        {
+            var held = GetBlocks().Query().Where(x => x.Height == height).Select(x => x.Hash).Limit(1).ToList();
+            if (held.Count == 0) return null;
+            return string.IsNullOrEmpty(held[0]) ? throw new InvalidDataException("the stored block has none") : held[0];
+        });
+
+        /// <summary>
+        /// The hash of this node's block at <paramref name="height"/> as its stored row gives it, empty or missing as it is, or null when it
+        /// holds none: what <c>GetBlockByHeight(height)?.Hash</c> gives, read without the block's transactions when the stored hash is text
+        /// or missing. A stored hash of any other kind is read with the whole block, what that throws included. For a look-up that keys a
+        /// cache on the hash and, when there is none, reads the blocks itself.
+        /// </summary>
+        internal static string? StoredBlockHashAt(long height)
+        {
+            var held = DbContext.DB.GetCollection(DbContext.RSRV_BLOCKS).Query().Where(LiteDB.Query.EQ("Height", height)).Select("{ h: $.Hash }").Limit(1).ToList();
+            if (held.Count == 0) return null;
+            var hash = held[0]["h"];
+            if (hash.IsNull) return null;
+            return hash.IsString ? hash.AsString : GetBlockByHeight(height)?.Hash;
+        }
 
         public static Block? GetBlockByHeight(long height)
         {

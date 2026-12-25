@@ -152,6 +152,32 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A node's own proof against a committee looks back on the last checkpoints, final ones among them: their votes stay on the
+        /// node as long as it does. No rule reads them, so they enter no commitment, and older ones go.
+        /// </summary>
+        [Fact]
+        public void VotesOnlyTheNodesOwnProofReads_AreKept_AndNotCommitted()
+        {
+            var checkpoint = Gate + 100;                                   // epoch 74
+            var epoch = FinalityVote.EpochOf(checkpoint);
+            DbContext.DB_BtcAttest.GetCollection<FinalityCheckpointRow>(Finality.CheckpointsCollection)
+                .Insert(new FinalityCheckpointRow { Epoch = epoch - 1, Final = true, Justified = true });
+            Vote(epoch - 1);
+            var live = CheckpointCommitment.Compute(checkpoint, "p").Commitment;
+            // The oldest checkpoint the proof reads until the votes are pruned again.
+            var oldest = Enumerable.Range(1, (int)Globals.FinalityEpochBlocks).SelectMany(i => new Finality.VotingLook(Finality.NewestDueTarget(checkpoint + i)).Targets).Min();
+            Assert.True(oldest < Finality.LiveVoteFloor(checkpoint));
+            Vote(oldest);
+            Vote(epoch - Finality.RegularVoteTargets - 4);
+            Assert.Equal(live, CheckpointCommitment.Compute(checkpoint, "p").Commitment);
+
+            CheckpointCommitment.OnBlockStart(new Block { Height = checkpoint + 1 });
+            Assert.NotNull(Votes().FindById($"{oldest}|xV"));
+            Assert.Null(Votes().FindById($"{epoch - Finality.RegularVoteTargets - 4}|xV"));
+            Assert.Equal(live, CheckpointCommitment.Compute(checkpoint, "p").Commitment);
+        }
+
+        /// <summary>
         /// A vote pruned on the node goes from its snapshot slots as each is next updated: a slot no longer keeps every vote ever
         /// carried, and a restore does not bring them back.
         /// </summary>

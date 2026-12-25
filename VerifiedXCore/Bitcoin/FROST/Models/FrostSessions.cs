@@ -1612,7 +1612,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             return TicketsNow().TryGetValue(leader, out var paid) ? paid : 0M;
         }
 
-        /// <summary>What of it still counts <paramref name="ahead"/> blocks from now: what an owner about to pay a fee need not pay again.</summary>
+        /// <summary>What of it still counts <paramref name="ahead"/> blocks from now.</summary>
         public static decimal LeaderTicketAhead(string leader, int ahead)
         {
             if (TicketFeesForTests != null) return TicketFeesForTests(leader);
@@ -1620,14 +1620,18 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             return FeesPaid(leader, tip - DkgTicketBlocks + 1 + ahead, tip);
         }
 
-        /// <summary>The same, and what still counts after each later block in which some of it stops counting: less each time, and nothing at the last.</summary>
-        public static List<decimal> LeaderTicketsAhead(string leader, int ahead)
+        /// <summary>
+        /// What of the priority fees it paid still counts <paramref name="ahead"/> blocks from now, and after each later block in which some of it
+        /// stops counting: less each time, and nothing at the last. The first is what an owner about to pay a priority fee need not pay again. Not the fees of its
+        /// other transactions, which validators count as well: taken off a fee, they left it less than a place's price once they counted no more.
+        /// </summary>
+        public static List<decimal> PriorityFeesAhead(string leader, int ahead)
         {
             if (TicketFeesForTests != null) return new() { TicketFeesForTests(leader), 0M };
             var tip = Globals.LastBlock?.Height ?? 0;
             var counts = new List<decimal> { 0M };
             for (var h = tip; h > tip - DkgTicketBlocks + ahead; h--)
-                if (FeesPaid(leader, h, h) is > 0M and var paid) counts.Insert(0, counts[0] + paid);
+                if (FeesPaid(leader, h, h, onlyPriorityFees: true) is > 0M and var paid) counts.Insert(0, counts[0] + paid);
             return counts;
         }
 
@@ -1644,17 +1648,20 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             return -1;
         }
 
-        /// <summary>The fees <paramref name="address"/> paid in the blocks from <paramref name="from"/> to <paramref name="to"/> that this node holds.</summary>
-        internal static decimal FeesPaid(string address, long from, long to) => FeesPaid(from, to).TryGetValue(address, out var paid) ? paid : 0M;
+        /// <summary>
+        /// The fees <paramref name="address"/> paid in the blocks from <paramref name="from"/> to <paramref name="to"/> that this node holds: all of
+        /// them, as validators count them, or only those of transactions that do nothing else (<see cref="DkgPriorityFee.OnlyPaysAFee"/>).
+        /// </summary>
+        internal static decimal FeesPaid(string address, long from, long to, bool onlyPriorityFees = false) => FeesPaid(from, to, onlyPriorityFees).TryGetValue(address, out var paid) ? paid : 0M;
 
-        private static Dictionary<string, decimal> FeesPaid(long from, long to)
+        private static Dictionary<string, decimal> FeesPaid(long from, long to, bool onlyPriorityFees = false)
         {
             var fees = new Dictionary<string, decimal>(StringComparer.Ordinal);
             try
             {
                 for (var h = Math.Max(0, from); h <= to; h++)
                     foreach (var tx in VerifiedXCore.Data.BlockchainData.GetBlockByHeight(h)?.Transactions ?? new List<VerifiedXCore.Models.Transaction>())
-                        if (!string.IsNullOrEmpty(tx.FromAddress) && tx.Fee > 0)
+                        if (!string.IsNullOrEmpty(tx.FromAddress) && tx.Fee > 0 && (!onlyPriorityFees || DkgPriorityFee.OnlyPaysAFee(tx, tx.FromAddress)))
                             fees[tx.FromAddress] = (fees.TryGetValue(tx.FromAddress, out var sum) ? sum : 0M) + tx.Fee;
             }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"The fees of recent blocks could not be read: {ex.Message}", "FrostSessionStorage.LeaderTicketNow"); }
@@ -2240,7 +2247,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             if (string.IsNullOrEmpty(leaderAddress)) return "A re-key's ceremony needs a leader.";
             var eligible = mayHoldAShare ?? (a =>
             {
-                var v = VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetValidator(a);
+                var v = UnlistedSeats.Find(a);
                 return v?.IsActive == true && VerifiedXCore.Services.ValidatorBond.CeremonyEligible(new[] { v }, (Globals.LastBlock?.Height ?? 0) + 1).Count > 0;
             });
             return eligible(leaderAddress) ? null : "A re-key's ceremony is led by an active vBTC validator whose stake has been bonded for the minimum age.";

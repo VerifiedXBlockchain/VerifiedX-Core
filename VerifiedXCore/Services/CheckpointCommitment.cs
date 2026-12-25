@@ -84,10 +84,10 @@ namespace VerifiedXCore.Services
                 Height = checkpoint, Commitment = commitment, Previous = previous, Rows = rows,
                 LastModifiedHeight = StateWriteContext.StampHeight,
             });
-            // From the format that hashes live votes only, the others are read by nothing: they go, so the votes kept stay
-            // bounded by the seats and the epochs a rule reads, not by every vote ever carried.
+            // From the format that hashes live votes only, those nothing reads any more go, so the votes kept stay
+            // bounded by the seats and the epochs read, not by every vote ever carried.
             if (checkpoint >= Globals.CommitmentFormatV3Height)
-                Finality.PruneVotesBelow(Finality.LiveVoteFloor(checkpoint, db), db);
+                Finality.PruneVotesBelow(Finality.KeptVoteFloor(checkpoint, db), db);
         }
 
         /// <summary>The heights from which the commitment's format changed: a checkpoint chains only to one of its own format.</summary>

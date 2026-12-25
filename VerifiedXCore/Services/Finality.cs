@@ -199,7 +199,7 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// The oldest target epoch of a vote some rule can still read after checkpoint <paramref name="checkpoint"/>: one in
         /// the epochs kept for counting, or one after the last final checkpoint (the outage readers, VotedSince and
-        /// SomeVoteCountedSince, read those however old). Below it a vote is read by nothing. Both bounds only rise.
+        /// SomeVoteCountedSince, read those however old). Below it no rule reads a vote. Both bounds only rise.
         /// </summary>
         public static long LiveVoteFloor(long checkpoint, LiteDatabase? db = null)
         {
@@ -209,7 +209,16 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// Deletes the votes no rule reads any more (<see cref="LiveVoteFloor"/>). Not a rule: from CommitmentFormatV3Height the
+        /// The oldest target epoch of a vote this node keeps after checkpoint <paramref name="checkpoint"/>: those some rule can
+        /// still read, and those of the checkpoints its own proof against a committee looks back on
+        /// (SeatRollCallService.CommitteeHoldsBackVotes), also at or below the last final one. To that proof a vote deleted is a
+        /// vote no block carried, and an honest committee would be blamed for it.
+        /// </summary>
+        public static long KeptVoteFloor(long checkpoint, LiteDatabase? db = null) =>
+            Math.Min(LiveVoteFloor(checkpoint, db), FinalityVote.EpochOf(checkpoint) - RegularVoteTargets - 3);
+
+        /// <summary>
+        /// Deletes the votes nothing reads any more (<see cref="KeptVoteFloor"/>). Not a rule: from CommitmentFormatV3Height the
         /// commitment hashes live votes only, so whether a node still holds the others changes nothing another node sees.
         /// </summary>
         internal static void PruneVotesBelow(long floor, LiteDatabase? db = null) => Votes(db).DeleteMany(x => x.TargetEpoch < floor);
@@ -226,7 +235,8 @@ namespace VerifiedXCore.Services
         /// The checkpoints a seat's voting is judged over in an outage from Globals.SeatRollCallHeight, the last ones whose votes
         /// were due, and how many of them it must have voted for in time: two thirds. One vote now and then does not keep a
         /// seat: finality needs two thirds of the voters at two checkpoints in a row, so voters who each miss no more than a
-        /// third cannot hold it up unless they are half of all voters.
+        /// third cannot hold it up by that alone unless they are half of all voters. If the committee is theirs too, a little over a
+        /// third is enough: votes blocks leave out for a checkpoint or two are no proof (SeatRollCallService.HeldBackNeeded).
         /// </summary>
         public const int RegularVoteTargets = Globals.FinalityOutageEpochs / 2;
         public const int RegularVotesNeeded = RegularVoteTargets * 2 / 3;
@@ -638,8 +648,14 @@ namespace VerifiedXCore.Services
             if (targetHeight + Globals.FinalityVoteDelayBlocks > height) return "the target is too near this block";
             if (v.TargetEpoch < FinalityVote.EpochOf(height) - Globals.FinalityVoteKeepEpochs) return "the target is older than the epochs kept";
             if (!string.Equals(v.ChainId, ConsensusMessageFormatter.ChainIdAt(targetHeight), StringComparison.Ordinal)) return "the vote names another chain";
-            if (BlockchainData.GetBlockHashByHeight(targetHeight) is not { } targetHash || !string.Equals(targetHash, v.TargetHash, StringComparison.OrdinalIgnoreCase)) return "the target is not this chain's checkpoint";
+            // The target is well below this block, so whoever holds the chain up to here holds it: a node that does not, or that holds a justified
+            // checkpoint without its hash, has a fault of its own and says nothing of the vote. An epoch above this block's own got here only because
+            // its height is past what a number holds: no node has a block there, and the vote is refused.
+            var targetHash = BlockchainData.GetBlockHashByHeight(targetHeight);
+            if (targetHash == null && v.TargetEpoch <= FinalityVote.EpochOf(height)) throw new NodeStateFaultException($"Block {targetHeight}, which a vote is for, is not held on this node.");
+            if (!string.Equals(targetHash, v.TargetHash, StringComparison.OrdinalIgnoreCase)) return "the target is not this chain's checkpoint";
             var source = Checkpoints(db).FindById(v.SourceEpoch);
+            if (source is { Justified: true } && string.IsNullOrEmpty(source.Hash)) throw new NodeStateFaultException($"The justified checkpoint of epoch {v.SourceEpoch} is held without its hash on this node.");
             if (source == null || !source.Justified || !string.Equals(source.Hash, v.SourceHash, StringComparison.OrdinalIgnoreCase)) return "the source is not a justified checkpoint of this chain";
             // The voter's own row, not every voter's: the signature is not checked yet. The seat before the bond: whether the bond
             // of a seat that left long ago still holds can take a walk through every vault key.

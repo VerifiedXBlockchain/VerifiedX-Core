@@ -1,6 +1,8 @@
+using System;
 using System.Linq;
 using System.Threading.Tasks;
 using VerifiedXCore.Bitcoin.Services;
+using LiteDB;
 using VerifiedXCore.Data;
 using Xunit;
 
@@ -30,6 +32,44 @@ namespace VerifiedXCore.Tests
                 var before = BlockchainData.WholeBlockReadsForTests;
                 for (var i = 0; i < 5; i++) VBTCValidatorRegistry.GetActiveValidatorsAt(height);
                 Assert.Equal(before, BlockchainData.WholeBlockReadsForTests);
+            }
+            finally { BlockchainData.GetBlocks().DeleteMany(b => b.Height == height); }
+        }
+
+        /// <summary>
+        /// A stored block whose hash is damaged is read for the active validators as its whole block gives the hash: one empty or missing is
+        /// no hash to keep the answer by, so the blocks are scanned and nothing is kept, and no fault of this node is seen. Whatever else the
+        /// row holds gives the same answer or the same throw as a read of the whole block.
+        /// </summary>
+        [Theory]
+        [InlineData("number")]
+        [InlineData("list")]
+        [InlineData("document")]
+        [InlineData("true or false")]
+        [InlineData("missing")]
+        [InlineData("empty")]
+        public async Task TheActiveValidatorsAtABlockWhoseStoredHashIsDamaged_AreReadAsTheWholeBlockGivesIt(string damage)
+        {
+            await Start();
+            var height = Tip + 1_000;
+            BlockchainData.GetBlocks().Insert(new VerifiedXCore.Models.Block { Height = height, Hash = "a-block-" + height, Validator = "v", ChainRefId = "c", Transactions = new System.Collections.Generic.List<VerifiedXCore.Models.Transaction>() });
+            try
+            {
+                var asked = VBTCValidatorRegistry.GetActiveValidatorsAt(height).Select(v => v.ValidatorAddress).OrderBy(a => a, StringComparer.Ordinal).ToList();
+                var blocks = DbContext.DB.GetCollection(DbContext.RSRV_BLOCKS);
+                var row = blocks.FindOne(Query.EQ("Height", height));
+                row["Hash"] = damage switch
+                {
+                    "number" => new BsonValue(610), "list" => new BsonArray { row["Hash"] }, "document" => new BsonDocument(), "true or false" => new BsonValue(true), "missing" => BsonValue.Null, _ => new BsonValue(""),
+                };
+                Assert.True(blocks.Update(row));
+                static string Outcome(Func<string?> read) { try { return "gives " + (read() ?? "null"); } catch (Exception ex) { return "throws " + ex.GetType().Name; } }
+                Assert.Equal(Outcome(() => BlockchainData.GetBlockByHeight(height)?.Hash), Outcome(() => BlockchainData.StoredBlockHashAt(height)));
+                if (damage is not ("missing" or "empty")) return;
+                using var watch = NodeStateFaultException.Watching();
+                var again = VBTCValidatorRegistry.GetActiveValidatorsAt(height).Select(v => v.ValidatorAddress).OrderBy(a => a, StringComparer.Ordinal).ToList();
+                Assert.Equal(asked, again);
+                Assert.Null(watch.Seen);
             }
             finally { BlockchainData.GetBlocks().DeleteMany(b => b.Height == height); }
         }

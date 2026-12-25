@@ -300,13 +300,14 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// A decompile that failed for a reason of this node, not of the code: its disk, or what was told as such a fault already
-        /// (NodeStateFaultException: the code's text could not be read). (A runner that is reset creates and
+        /// (NodeStateFaultException: the code's text could not be read, or the memory to run it was not there). (A runner that is reset creates and
         /// deletes its submissions folder, and two at once race on it: access denied, wrapped by the meta-command's reflection
         /// call. A read makes a new one instead.) Passed on rather than answered "not a vault", which left a vault created
         /// in a block unwatched on this node alone, silently: in a block's apply the step fails and the block is flagged
         /// (StateData.NoteApplyStepFailed); in validation the block is not taken now and is asked again. Code that fails on
-        /// every node (bad encoding, an interpreter error, running out of memory) is still answered "not a vault": flagging
-        /// it let one cheap transaction mark every node's state failed (round 32).
+        /// every node (bad encoding, an interpreter error, running out of memory where no limit bounds what it takes:
+        /// LedgerIntegrityRules.RunFaultIsThisNodes) is still answered "not a vault": flagging it let one cheap transaction
+        /// mark every node's state failed (round 32).
         /// </summary>
         internal static bool DecompileFaultIsNodeLocal(Exception? ex)
         {
@@ -3790,6 +3791,7 @@ namespace VerifiedXCore.Bitcoin.Services
             // Chain state first: block validation asks this (the bridge-lock refusal), and a record in this node's
             // own wallet tables (which anyone could have a public node write, before the contract existed) must not
             // decide what a block is. The local record answers only for a contract that is not on chain yet.
+            var judging = VerifiedXCore.Trillium.ContractReadScope.ReadsForTheChain;
             try
             {
                 if (scState != null && !string.IsNullOrEmpty(scState.ContractData))
@@ -3804,7 +3806,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
                 if (scState != null) return false;
             }
-            catch
+            // A fault of this node where a transaction is judged or a block applied is no answer, and is passed on. What this node asks for itself is answered.
+            catch (Exception ex) when (!(judging && ex is NodeStateFaultException))
             {
                 // A contract that is on chain and cannot be read is not answered for from this node's own records.
                 if (scState != null) return false;
@@ -3823,6 +3826,7 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             // Chain state first: who may vote on a cancellation, and the share that decides it, are read from here by
             // block validation, and a record in this node's own wallet tables must not decide what a block is.
+            var judging = VerifiedXCore.Trillium.ContractReadScope.ReadsForTheChain;
             try
             {
                 var scState = SmartContractStateTrei.GetSmartContractState(scUID);
@@ -3848,7 +3852,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (key != null && key.Generation > 0) return Attestation.BtcVaultKeys.Holders(key);
                 if (scState != null) return new List<string>();
             }
-            catch
+            catch (Exception ex) when (!(judging && ex is NodeStateFaultException)) // (as in ResolveContractIsS3C)
             {
                 // A contract that is on chain and cannot be read is not answered for from this node's own records.
                 if (SmartContractStateTrei.GetSmartContractState(scUID) != null) return new List<string>();

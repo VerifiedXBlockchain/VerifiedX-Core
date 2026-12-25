@@ -150,13 +150,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// its bond still holds the stake: the chain never replaces an S3C key, its holders keep their shares and are still
         /// asked to sign after an exit, and an exited validator sends no heartbeat. Counted out, a pool's own exits froze the
         /// vault's withdrawals for everyone holding its vBTC.
+        /// From Globals.KeyHoldersBySeatHeight a public key's holder is active too while the seats hear from it
+        /// (<paramref name="heard"/>, ValidatorSeats.HeardFrom): the block committee chooses which heartbeats blocks carry, and
+        /// leaving the other seats' out for a registry window had every public vault read as unable to sign.
         /// </summary>
-        private static bool IsHealthy(string address, HashSet<string> active, long height, LiteDatabase? db, bool s3c = false)
+        private static bool IsHealthy(string address, HashSet<string> active, HashSet<string>? heard, long height, LiteDatabase? db, bool s3c = false)
         {
             if (s3c && height >= Globals.CeremonyLivenessHeight && VerifiedXCore.Services.ValidatorBond.Active(height)
                 && VerifiedXCore.Services.ValidatorBond.Row(address, db) is { ExitHeight: not 0 } exited)
                 return VerifiedXCore.Services.ValidatorBond.Holds(exited, height, db);
-            if (!active.Contains(address)) return false;
+            if (!active.Contains(address) && (s3c || heard?.Contains(address) != true)) return false;
             if (!VerifiedXCore.Services.ValidatorBond.Active(height)) return true;
             var bond = VerifiedXCore.Services.ValidatorBond.Row(address, db);
             return bond != null && bond.ExitHeight == 0 && VerifiedXCore.Services.ValidatorBond.Holds(bond, height, db);
@@ -172,6 +175,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private readonly long _height;
             private readonly LiteDatabase? _db;
             private readonly HashSet<string> _active;
+            /// <summary>The seats that are online by the seats' own word, whatever blocks carried; null below Globals.KeyHoldersBySeatHeight.</summary>
+            private readonly HashSet<string>? _heard;
             // Each validator is looked at once per count, however many keys it holds a share of: the same validators
             // hold most keys, and a lookup per key and holder grew with vaults times validators (fourth review, round 2).
             // Nothing changes the bonds while the count runs.
@@ -191,12 +196,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 Leaving = VerifiedXCore.Services.ValidatorSeats.Leaving(vfxHeight, db);
                 _active = new HashSet<string>(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1)
                     .Where(v => v != null && v.IsActive && !string.IsNullOrEmpty(v.ValidatorAddress)).Select(v => v.ValidatorAddress), StringComparer.Ordinal);
+                _heard = VerifiedXCore.Services.ValidatorSeats.HeardFrom(vfxHeight, db);
             }
 
             private bool Counts(string address, bool s3c)
             {
                 if (!_healthyByAddress.TryGetValue((address, s3c), out var counts))
-                    _healthyByAddress[(address, s3c)] = counts = IsHealthy(address, _active, _height, _db, s3c);
+                    _healthyByAddress[(address, s3c)] = counts = IsHealthy(address, _active, _heard, _height, _db, s3c);
                 return counts;
             }
 
@@ -365,7 +371,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// against the seats, by how much more it can lose.
         /// <list type="bullet">
         /// <item><b>Gone:</b> holders that are not seats in force (past their exit point, suspended or ejected), seats among
-        /// them with no sign of life for <see cref="Globals.SeatWatchBlocks"/>, and from Globals.SlashBurnHeight seats slashed by
+        /// them with no sign of life for <see cref="Globals.SeatWatchBlocks"/> (from Globals.KeyHoldersBySeatHeight only those the seats
+        /// did not hear from either, ValidatorSeats.HeardFrom), and from Globals.SlashBurnHeight seats slashed by
         /// a block below the height (gone from the block after the slash, before the change point that ejects them).</item>
         /// <item><b>Theft room:</b> the threshold, less one, less gone, less the dishonest bound b of P (the largest whole number
         /// below N/3) or the holders not gone if fewer. <b>Signing room:</b> the holders not gone, less N/3 rounded down, less the
@@ -421,6 +428,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         ? VerifiedXCore.Services.ValidatorSeats.SignOfLifeBefore(r, height) is { } signed && height - signed > Globals.SeatWatchBlocks
                         : height - r.LastSignOfLifeHeight > Globals.SeatWatchBlocks))
                     .Select(r => r.Address), StringComparer.Ordinal);
+                // From Globals.KeyHoldersBySeatHeight only one the seats did not hear from either: what blocks carry is the committee's choice.
+                if (goneSeats.Count > 0 && VerifiedXCore.Services.ValidatorSeats.HeardFrom(height, db) is { } heard) goneSeats.ExceptWith(heard);
                 // From Globals.SlashBurnHeight a seat slashed by a block below the height is gone too, before the change point
                 // that ejects it: its share no longer counts. N, b, f and the spare stay those of the set in force until then.
                 goneSeats.UnionWith(VerifiedXCore.Services.ValidatorBond.SlashedAmong(seats, height, db));
