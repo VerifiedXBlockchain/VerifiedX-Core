@@ -153,7 +153,7 @@ namespace VerifiedXCore.Services
             if (coming.Count == 0 || (held.Count + coming.Count <= LedgerIntegrityRules.MaxTokenAccounts
                 && LedgerIntegrityRules.TokenAccountsText(held) + LedgerIntegrityRules.TokenAccountsText(coming) < LedgerIntegrityRules.MaxTokenAccountTextChars)) return null;
 
-            bool Stuck(TokenAccount t) => SmartContractStateTrei.GetSmartContractState(t.SmartContractUID)?.TokenDetails is { } token
+            bool Stuck(TokenAccount t) => SmartContractStateTrei.GetTokenDetails(t.SmartContractUID) is { } token
                 && (token.IsPaused || token.AddressBlackList?.Contains(recovery.Key) == true);
             List<string> First(IEnumerable<string> ids) => ids.Where(Nameable).Distinct(StringComparer.Ordinal).Take(MaxNames).ToList();
             var comes = First(take ?? coming.Select(t => t.SmartContractUID));
