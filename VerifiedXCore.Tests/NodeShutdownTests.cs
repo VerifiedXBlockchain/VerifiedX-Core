@@ -623,6 +623,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void TheNextProcess_WaitsForTheOneThatStartedIt()
         {
+            if (System.OperatingSystem.IsWindows()) return;          // it has no "sleep"
             using var other = System.Diagnostics.Process.Start("sleep", "3")!;
             Assert.True(NodeShutdown.WaitForTheOneBefore(other.Id, TimeSpan.FromSeconds(1)));             // another program has that id now
             Assert.False(other.HasExited);
