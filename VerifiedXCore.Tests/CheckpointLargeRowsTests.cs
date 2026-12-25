@@ -252,5 +252,42 @@ namespace VerifiedXCore.Tests
             for (h = Gate + Epoch + 2; h <= Gate + 2 * Epoch; h++) await Apply(h);
             await ApplyCheckpoint(Gate + 2 * Epoch);
         }
+
+        /// <summary>
+        /// A block of small accounts, the budget's worth, beside 66 contracts of 28 vote topics folded where they are met, all at
+        /// one height: once what the folds hold ahead reaches the allowance, each part lists only what the allowance can still
+        /// take, so the fold lists about the places of the rows it takes, not a part of 512 for each of its last rows. At a scale
+        /// of 16.
+        /// </summary>
+        [Fact]
+        public async Task SmallAccountsBesideMidSizeContracts_TheFoldListsAboutThePlacesItTakes()
+        {
+            var scale = Scale(16);
+            CheckpointAccumulator.FoldBudget /= scale;
+            var accounts = CheckpointAccumulator.FoldBudget / CheckpointAccumulator.RowUnit;
+            var uids = Enumerable.Range(0, 66).Select(t => Uid($"token{t}")).ToList();
+            foreach (var uid in uids) SeedToken(uid, Address("token owner"), 28);
+            Assert.InRange(WorkOfContract(uids[0]), CheckpointAccumulator.RowUnit + 1, CheckpointAccumulator.FoldWhereMetWork);
+            await Apply(Gate + 1);
+            await Apply(Gate + 2);
+            At(Gate + 2, () =>
+            {
+                StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, accounts).Select(i => new AccountStateTrei { Key = Address($"a{i}"), Balance = 0.01M, StateRoot = "root" }).ToList());
+                foreach (var uid in uids)
+                {
+                    var contract = SmartContractStateTrei.GetSmartContractState(uid)!;
+                    contract.TokenDetails.IsPaused = !contract.TokenDetails.IsPaused;
+                    SmartContractStateTrei.UpdateSmartContract(contract);
+                }
+            });
+            var (listed, chosen) = (CheckpointAccumulator.PlacesListedForTests, CheckpointAccumulator.RowsChosenFromForTests);
+            var start = await Apply(Gate + 3);
+            (listed, chosen) = (CheckpointAccumulator.PlacesListedForTests - listed, CheckpointAccumulator.RowsChosenFromForTests - chosen);
+            Out.WriteLine($"{accounts:N0} accounts beside {uids.Count} contracts of {WorkOfContract(uids[0]):N0} units: {start.Folded:N0} keys folded, {chosen:N0} rows read to choose them, {listed:N0} places listed");
+            Assert.True(start.Folded < accounts + uids.Count, "the budget was not reached");
+            Assert.InRange(listed, chosen, 2 * chosen + 1_024);
+            for (var h = Gate + 4; h <= Gate + Epoch; h++) await Apply(h);
+            await ApplyCheckpoint(Gate + Epoch);
+        }
     }
 }

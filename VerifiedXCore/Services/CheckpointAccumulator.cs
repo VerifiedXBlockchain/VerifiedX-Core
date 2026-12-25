@@ -113,6 +113,8 @@ namespace VerifiedXCore.Services
         /// <summary>Test seams: the rows a fold read to choose its keys; the rows a checkpoint's update read to list its keys.</summary>
         internal static long RowsChosenFromForTests;
         internal static long RowsListedForTests;
+        /// <summary>Test seam: the places folds listed to choose their keys.</summary>
+        internal static long PlacesListedForTests;
         /// <summary>Test seam: the rows folds read whole to fold their keys.</summary>
         internal static long RowsFoldReadForTests;
         internal static Action? FoldStepForTests;
@@ -1273,12 +1275,20 @@ namespace VerifiedXCore.Services
                     // next, so no two reads of one store are open at once. A part stops after the row that brings what is taken and
                     // held to the allowance, or a collection's held rows to PartWork: what is read beyond what is taken is the
                     // allowance's worth at most, and the next row of each collection (whose height orders it among the others).
+                    // A part lists only the places the allowance can still take: every row held costs a small row's work at least
+                    // (a pass costs one), so the part stops by then, the place read on after one more. A part whose rows are all
+                    // gone reads on to the next, so a collection is left only when no row is.
                     void Fill(int s)
                     {
-                        if (done[s] || buffers[s].Count > 0) return;
+                        while (!done[s] && buffers[s].Count == 0) FillPart(s);
+                    }
+                    void FillPart(int s)
+                    {
                         var (from, after) = places[s] is { } place ? (place, true) : StartPlaceOf(s, region.Partial, region.To);
                         const int part = 512;
-                        var listed = colls[s].Query().Where(Within(OrderOf(sources[s].Tag), from, upTo + 1)).Select(placeOnly[s]).Limit(part).ToList();
+                        var limit = (int)Math.Clamp((allowance - work - ahead) / RowUnit + 2, 2, part);
+                        var listed = colls[s].Query().Where(Within(OrderOf(sources[s].Tag), from, upTo + 1)).Select(placeOnly[s]).Limit(limit).ToList();
+                        PlacesListedForTests += listed.Count;
                         long held = 0;
                         var stopped = false;
                         for (var i = 0; i < listed.Count; i++)
@@ -1321,7 +1331,7 @@ namespace VerifiedXCore.Services
                             ahead += rowWork;
                             if (held >= PartWork || work + ahead >= allowance) { stopped = true; break; }
                         }
-                        if (!stopped && listed.Count < part) done[s] = true;  // fewer rows than asked for: none left
+                        if (!stopped && listed.Count < limit) done[s] = true;  // fewer rows than asked for: none left
                     }
                     (long Height, int Source, string Place)? lastTaken = null;
                     while (work < allowance)
