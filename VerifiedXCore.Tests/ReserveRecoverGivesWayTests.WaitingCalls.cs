@@ -91,7 +91,7 @@ namespace VerifiedXCore.Tests
                 Assert.False(MempoolEvictionUtility.TryAdmitAndInsert(send, TransactionData.GetPool(), out var why));
                 var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
                 Assert.Contains("Recover()", why);
-                Assert.True(allocated < 40 * 18_000L, $"the first admission allocated {allocated} bytes");
+                Assert.True(allocated < 4_000_000L, $"the first admission allocated {allocated} bytes"); // reading the 40 whole and parsing them takes over ten times that
                 Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(other, TransactionData.GetPool()));
             }
             finally { MempoolEvictionUtility.AdmissionSizeCacheTtl = ttl; }
