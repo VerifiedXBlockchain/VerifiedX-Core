@@ -138,6 +138,51 @@ namespace VerifiedXCore.Tests
             Assert.True(GiveBackLocksOracle.Compared > 15);
         }
 
+        /// <summary>An exit's record deleted and made again while its part is open, and a coin that no longer names the part it paid.</summary>
+        [Fact]
+        public void AnExitsRecordAlone_AndTheCoinThatPaidIt_AreSeenByTheNextGiveBack()
+        {
+            foreach (var id in new[] { "a", "b", "c" }) Lock(id);
+            var (exit, part) = Exit(Vault, "b");
+            VBTCBridgeBtcExitState.MarkComplete(exit.BaseBurnTxHash, VBTCBridgeBtcExitState.FailedMarkerPrefix + "expired@9");
+            Assert.Equal("a,c", Free());
+            Assert.True(VBTCBridgeBtcExitState.DeleteFailedRecord(exit.BaseBurnTxHash));
+            Assert.Equal("a,b,c", Free());
+            Assert.True(VBTCBridgeBtcExitState.TryInsert(new VBTCBridgeBtcExitState { BaseBurnTxHash = exit.BaseBurnTxHash, ExitTxHash = exit.ExitTxHash, ExitVfxHeight = 5, AllocationsJson = Drew("c") }));
+            Assert.Equal("a,b", Free());
+
+            var coin = Paid(part, BitcoinTip);
+            Assert.Equal("a,b", Free());
+            var renamed = JsonConvert.DeserializeObject<VaultCoinRow>(JsonConvert.SerializeObject(coin))!;
+            renamed.PinnedToRef = "a withdrawal's";
+            BtcAttestStore.SaveCoin(renamed, coin);
+            Assert.Equal("a,b,c", Free());
+        }
+
+        /// <summary>A coin of the vault that names another vault's part: an open one counts for its own vault alone, a paid one as the coin says.</summary>
+        [Fact]
+        public void AnotherVaultsPart_OnTheVaultsCoin_CountsOnlyAsAPayment()
+        {
+            Lock("a");
+            Lock("b", vault: "other:1");
+            var (_, part) = Exit("other:1", "a", "b");
+            var coin = new VaultCoinRow { Outpoint = Hash64() + ":0", SmartContractUID = Vault, ValueSats = 1, CreatedInHeight = 1, Status = VaultCoinStatus.Spent, SpentByTxid = Hash64(), SpentInHeight = BitcoinTip, PinnedToRef = part.Ref };
+            BtcAttestStore.SaveCoin(coin, null);
+            Assert.Equal("a", Free());                                           // read whole
+            Assert.Equal("", Free("other:1"));
+            BtcAttestStore.SaveCoin(coin, coin);
+            BtcAttestStore.SaveWithdrawal(part);
+            BtcAttestStore.SaveCoin(coin, coin);
+            Assert.Equal("a", Free());                                           // read again
+            Assert.Equal("", Free("other:1"));
+            part.State = VaultWithdrawalState.Settled;
+            part.SettledTxid = coin.SpentByTxid;
+            BtcAttestStore.SaveWithdrawal(part);
+            Assert.Equal("", Free());
+            Assert.Equal("b", Free("other:1"));
+            Assert.Equal("", Free(height: 101));
+        }
+
         /// <summary>Two vaults whose UIDs the database takes for one, and one whose UID is too long for its indexes: answered as the store answers.</summary>
         [Fact]
         public void AVault_IsTheOneTheDatabaseTakesItFor()
@@ -205,6 +250,21 @@ namespace VerifiedXCore.Tests
             Assert.Throws<InvalidOperationException>(() => Free());
             GiveBackLocksOracle.Watch();
             Assert.Equal("a", Free());
+        }
+
+        /// <summary>Closed locks that can't be read are an error each time they are asked for, never "none".</summary>
+        [Fact]
+        public void ClosedLocksThatCantBeRead_AreNeverNone()
+        {
+            Lock("a", drawnSats: 60_000);
+            GiveBackLocksOracle.Stop();
+            var row = new LiteDB.BsonDocument { ["_id"] = 99, ["LockId"] = "unreadable", ["SmartContractUID"] = Vault, ["IsUnlocked"] = true, ["Amount"] = "no amount" };
+            var rows = DbContext.DB_VBTCWithdrawalRequests.GetCollection(VBTCBridgeLockState.CollectionName);
+            rows.Insert(row);
+            for (var i = 0; i < 2; i++)
+                Assert.ThrowsAny<Exception>(() => GiveBackLocks.Of(Vault, 100).Closed.ToList());
+            rows.Delete(99);
+            Assert.Equal(new[] { "a" }, GiveBackLocks.Of(Vault, 100).Closed);
         }
 
         /// <summary>

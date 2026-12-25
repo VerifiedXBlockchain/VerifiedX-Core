@@ -30,7 +30,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// expired) are final.
         /// </summary>
         /// <param name="Burn">The exit's burn, by which its record is read.</param>
-        /// <param name="Held">Counts until its row says otherwise.</param>
+        /// <param name="Held">A part on this vault that counts until its row says otherwise.</param>
         /// <param name="PaidIn">Counts until this Bitcoin block, its payment's, is past the window; null: not paid.</param>
         private readonly record struct Part(string Burn, bool Held, long? PaidIn);
 
@@ -39,6 +39,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             private readonly string _uid;
             private readonly long _height;
+            private readonly IEqualityComparer<string> _asStored;
             private long _tip;
             private readonly Dictionary<string, Part> _parts;                                  // by reference
             private readonly Dictionary<string, (int Parts, HashSet<string> Locks)> _burns;    // the exits those are parts of, and what each drew
@@ -52,6 +53,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _uid = uid;
                 _height = height;
                 _tip = tip;
+                _asStored = asStored;
                 _parts = new(asStored);
                 _burns = new(asStored);
                 foreach (var row in BtcAttestStore.WithdrawalsOf(uid, VaultWithdrawalState.Waiting)
@@ -82,19 +84,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     if (_closed == null)
                     {
+                        var locks = VBTCBridgeLockState.LocksOf(_uid); // before anything is kept: a failed read leaves none, not an empty set
                         _closed = new(Comparer<(bool Blacklisted, string LockId)>.Create((a, b) =>
                             a.Blacklisted != b.Blacklisted ? a.Blacklisted.CompareTo(b.Blacklisted) : string.CompareOrdinal(a.LockId, b.LockId)));
-                        foreach (var rec in VBTCBridgeLockState.LocksOf(_uid)) Set(rec);
+                        foreach (var rec in locks) Set(rec);
                     }
                     return _closed.Select(x => x.LockId);
                 }
             }
 
-            /// <summary>A part's row as the store has it, and the Bitcoin block it was paid in.</summary>
+            /// <summary>A part's row as the store has it, and the Bitcoin block it was paid in from the vault's coins.</summary>
             internal void Set(string reference, VaultWithdrawalRow? row, long? paidIn)
             {
                 Part? now = row is { IsBridgeExit: true } && !string.IsNullOrEmpty(row.ExitBurnHash)
-                    ? new Part(row.ExitBurnHash, row.State is VaultWithdrawalState.Waiting or VaultWithdrawalState.Pinned || BtcAttestStore.StillOwesAShare(row), paidIn)
+                    ? new Part(row.ExitBurnHash, _asStored.Equals(row.SmartContractUID, _uid)
+                        && (row.State is VaultWithdrawalState.Waiting or VaultWithdrawalState.Pinned || BtcAttestStore.StillOwesAShare(row)), paidIn)
                     : null;
                 if (now is { } n && !CanGiveBack(n)) now = null;
                 var was = _parts.TryGetValue(reference, out var before) ? before.Burn : null;
@@ -138,6 +142,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
 
             internal long Tip => _tip;
+            internal string Uid => _uid;
 
             private bool CanGiveBack(Part part) => part.Held || part.PaidIn > _tip - BtcAttestRules.RewindWindowBlocks;
 
@@ -185,7 +190,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             /// <summary>Equal as the database compares ids and vault UIDs.</summary>
             public readonly StringComparer AsStored;
             public readonly Dictionary<string, OfVault> Vaults;
-            /// <summary>What was written since it was last looked at: the vault (of a part or a lock) and the id.</summary>
+            /// <summary>What was written since it was last looked at: its id and, for a lock, its vault.</summary>
             public readonly ConcurrentQueue<(Written What, string Vault, string Id)> Notes = new();
 
             public Kept(long height)
@@ -199,17 +204,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public void CatchUp()
             {
                 if (Notes.IsEmpty) return;
-                var parts = new Dictionary<string, OfVault>(AsStored);
+                var parts = new HashSet<string>(AsStored);
                 var burns = new HashSet<string>(AsStored);
                 var locks = new Dictionary<string, OfVault>(StringComparer.Ordinal);
                 while (Notes.TryDequeue(out var note))
-                    if (note.What == Written.Exit) burns.Add(note.Id);
-                    else if (Vaults.TryGetValue(note.Vault, out var vault)) (note.What == Written.Part ? parts : locks)[note.Id] = vault;
-                foreach (var (reference, vault) in parts)
+                    if (note.What == Written.Part) parts.Add(note.Id);
+                    else if (note.What == Written.Exit) burns.Add(note.Id);
+                    else if (Vaults.TryGetValue(note.Vault, out var vault)) locks[note.Id] = vault;
+                foreach (var reference in parts)
                 {
                     var row = BtcAttestStore.Withdrawal(reference);
-                    vault.Set(reference, row, row is not { State: VaultWithdrawalState.Settled, SettledTxid: { } txid } ? null : PaidInOf(row,
-                        BtcAttestStore.CoinsSpentBy(txid).Where(c => AsStored.Equals(c.SmartContractUID, row.SmartContractUID) && ExitPartsOn(c).Contains(reference, AsStored))));
+                    var coins = row is { State: VaultWithdrawalState.Settled, SettledTxid: { } txid }
+                        ? BtcAttestStore.CoinsSpentBy(txid).Where(c => ExitPartsOn(c).Contains(reference, AsStored)).ToList() : new List<VaultCoinRow>();
+                    foreach (var vault in Vaults.Values)
+                        vault.Set(reference, row, PaidInOf(row, coins.Where(c => AsStored.Equals(c.SmartContractUID, vault.Uid))));
                 }
                 foreach (var burn in burns)
                     foreach (var vault in Vaults.Values) vault.ReadAgain(burn);
@@ -248,7 +256,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         internal static void PartWritten(VaultWithdrawalRow row)
         {
-            if (row.IsBridgeExit) _kept?.Notes.Enqueue((Written.Part, row.SmartContractUID ?? "", row.Ref));
+            if (row.IsBridgeExit) _kept?.Notes.Enqueue((Written.Part, "", row.Ref));
         }
 
         /// <summary>A coin spent, or no longer spent, changes until when the parts it paid can give back.</summary>
@@ -256,7 +264,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (_kept is not { } kept || coin.SpentByTxid == null && previous?.SpentByTxid == null) return;
             foreach (var reference in ExitPartsOn(coin).Concat(previous == null ? Enumerable.Empty<string>() : ExitPartsOn(previous)))
-                kept.Notes.Enqueue((Written.Part, coin.SmartContractUID ?? "", reference));
+                kept.Notes.Enqueue((Written.Part, "", reference));
         }
 
         internal static void ExitWritten(string burn) => _kept?.Notes.Enqueue((Written.Exit, "", burn));
@@ -268,7 +276,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             BtcWithdrawals.RefsOn(coin).Where(r => r.StartsWith(BtcWithdrawals.ExitRefStart, StringComparison.Ordinal));
 
         /// <summary>The Bitcoin block that paid a part: the highest in which one of <paramref name="coins"/> was spent by the transaction that settled it.</summary>
-        private static long? PaidInOf(VaultWithdrawalRow row, IEnumerable<VaultCoinRow> coins) =>
-            row.State != VaultWithdrawalState.Settled ? null : coins.Where(c => c.SpentByTxid != null && c.SpentByTxid == row.SettledTxid).Max(c => (long?)c.SpentInHeight);
+        private static long? PaidInOf(VaultWithdrawalRow? row, IEnumerable<VaultCoinRow> coins) =>
+            row is not { State: VaultWithdrawalState.Settled } ? null : coins.Where(c => c.SpentByTxid != null && c.SpentByTxid == row.SettledTxid).Max(c => (long?)c.SpentInHeight);
     }
 }

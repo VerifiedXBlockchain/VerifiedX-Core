@@ -716,10 +716,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var outstanding = new Dictionary<string, long>(StringComparer.Ordinal);
             if (vfxHeight < Globals.BridgeGiveBackMinimumHeight) return outstanding;
-            var drawn = GivenBackAllocationsOf(exit, vfxHeight);
+            var drawn = GivenBackAllocationsOf(exit, vfxHeight).ToLookup(VaultOfLock, StringComparer.Ordinal); // each lock read once, not again for every part
             foreach (var part in parts.Where(p => p != null))
             {
-                var onVault = drawn.Where(a => VaultOfLock(a) == part.SmartContractUID).Sum(a => SatsOf(a.UnlockAmount));
+                var onVault = drawn[part.SmartContractUID].Sum(a => SatsOf(a.UnlockAmount));
                 var givenBack = part.ShareGivenBackOnLocks is { Count: > 0 } ? ShareGivenBackSats(part)
                     : part.ShareReturnedAtVfxHeight > 0 ? VBTCBridgeRefundState.Get(ShareRefundId(exit.BaseBurnTxHash, part.SmartContractUID))?.AmountSats ?? part.ShareReturnSats
                     : 0;

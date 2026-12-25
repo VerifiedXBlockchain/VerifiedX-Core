@@ -142,6 +142,54 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// An exit drawn on many vaults expires: each lock it drew is looked up a fixed number of times, not again for every
+        /// vault, so an exit on four times the vaults takes four times the look-ups.
+        /// </summary>
+        [Fact]
+        public async Task AnExitOnManyVaults_ThatExpires_LooksEachOfItsLocksUp_NotAgainForEveryVault()
+        {
+            var prior = (Globals.BridgeAllocationsDrawnHeight, Globals.VaultRemainderMinimumHeight);
+            try
+            {
+                Globals.BridgeAllocationsDrawnHeight = 1;
+                Globals.VaultRemainderMinimumHeight = 1;
+                Globals.BridgeGiveBackMinimumHeight = 1;
+                await Start();
+                GiveBackLocksOracle.Stop(); // it reads the stores itself
+                var bridge = BridgeStoreReads.Open();
+                async Task<int> LockLookUps(int vaults)
+                {
+                    var drawn = new List<(string Lock, string Vault, decimal Amount)>();
+                    for (var i = 0; i < vaults; i++)
+                    {
+                        var (vault, id) = (Guid.NewGuid().ToString("N") + ":1", Guid.NewGuid().ToString("N"));
+                        BtcAttestStore.SaveScript(new VaultDepositScriptRow { ScriptHex = "5120" + Hash64(), SmartContractUID = vault, KeyUID = vault, DepositAddress = NewTaprootAddress(), CreatedAtVfxHeight = 1, Holders = Signers.Select(x => x.Address).ToList(), MinSigners = 3 });
+                        Assert.True(VBTCBridgeLockState.TryInsertFromLockTx(new VfxTx { FromAddress = "xHolder", Hash = Hash64() }, vault, id, 0.0006M, 60_000, "0xa"));
+                        drawn.Add((id, vault, 0.0003M));
+                    }
+                    var burn = NewBurn();
+                    var exit = Exit(burn, BtcDest, drawn.ToArray());
+                    var (ok, why) = await Verify(exit, Tip + 1);
+                    Assert.True(ok, why);
+                    await Apply(Tip + 1, exit);
+                    await AdvanceTo(Tip + VBTCWithdrawalRequest.EXPIRY_BLOCKS);
+                    while ((Tip + 1) % BtcAttestRules.TakeRetryBlocks == 0) await Apply(Tip + 1);
+                    var read = await bridge.DuringAsync(() => Apply(Tip + 1));
+                    Assert.StartsWith("FAILED:expired@", Record(burn).BtcTxHash);
+                    Assert.All(drawn, d => Assert.Equal(0, VBTCBridgeLockState.GetByLockId(d.Lock)!.UnlockedAmountSats));
+                    return read.Count(r => r.Collection == VBTCBridgeLockState.CollectionName);
+                }
+                var (few, many) = (await LockLookUps(8), await LockLookUps(32));
+                Assert.True(few >= 8 && many <= 4 * few + 8, $"8 vaults: {few}, 32 vaults: {many}");
+            }
+            finally
+            {
+                (Globals.BridgeAllocationsDrawnHeight, Globals.VaultRemainderMinimumHeight) = prior;
+                Globals.BridgeGiveBackMinimumHeight = _priorGiveBackMinimum;
+            }
+        }
+
+        /// <summary>
         /// Blocks that cancel several exits with small draws, and between them open and close locks, make new exits, take
         /// payments from Bitcoin and drop them again: each cancel's small give-back is placed by the locks as they are at that
         /// moment of the block, and a last block expires all that is left. Two vaults, one whose exits are fixed on its coins
@@ -202,8 +250,10 @@ namespace VerifiedXCore.Tests
                         live.Add(burn);
                     }
                     for (var i = random.Next(5); i > 0; i--) txs.Add(LockTx(Any(vaults), Guid.NewGuid().ToString("N"), 0.0006M));
-                    // Bitcoin shows a payment, reported among the block's other transactions.
-                    var fixedPart = live.Where(b => Record(b) != null).SelectMany(b => vaults.Select(v => BtcAttestStore.Withdrawal(BtcWithdrawals.ExitRefOf(Record(b), v)))).FirstOrDefault(p => p is { State: VaultWithdrawalState.Pinned });
+                    // Bitcoin shows a payment, reported among the block's other transactions: one whose coins it still has (a
+                    // reorganisation can have dropped the payment whose change it spends).
+                    var fixedPart = live.Where(b => Record(b) != null).SelectMany(b => vaults.Select(v => BtcAttestStore.Withdrawal(BtcWithdrawals.ExitRefOf(Record(b), v))))
+                        .FirstOrDefault(p => p is { State: VaultWithdrawalState.Pinned } && p.Pins.Last(x => !x.Dead).Inputs.All(i => BtcAttestStore.Coin(i) is { Status: VaultCoinStatus.Pinned }));
                     if (fixedPart != null && random.Next(2) == 0)
                     {
                         var at = _btc.Mine(NBitcoin.Transaction.Parse(fixedPart.Pins.Last(p => !p.Dead).TxHex, NBitcoin.Network.Main));

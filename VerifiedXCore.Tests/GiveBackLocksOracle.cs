@@ -58,18 +58,19 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The locks of the vault drawn on by an exit that can still give back what it drew there, read whole: every part of the
-        /// vault, and for a settled one every coin its transaction spent.
+        /// vault, and every settled one that a coin of the vault names as the payment it was spent for.
         /// </summary>
         private static HashSet<string> DrawnByReversibleExits(string vault, long height)
         {
             var tip = BtcAttestStore.GetMeta()?.TipHeight ?? 0;
             var coins = BtcAttestStore.Db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).FindAll().Where(c => IsOf(c.SmartContractUID, vault) && c.SpentByTxid != null && c.SpentInHeight > tip - BtcAttestRules.RewindWindowBlocks).ToList();
             var drawn = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var part in BtcAttestStore.Db.GetCollection<VaultWithdrawalRow>(BtcAttestStore.Withdrawals).FindAll().Where(p => IsOf(p.SmartContractUID, vault) && p.IsBridgeExit && !string.IsNullOrEmpty(p.ExitBurnHash)))
+            foreach (var part in BtcAttestStore.Db.GetCollection<VaultWithdrawalRow>(BtcAttestStore.Withdrawals).FindAll().Where(p => p.IsBridgeExit && !string.IsNullOrEmpty(p.ExitBurnHash)))
             {
-                var counts = part.State is VaultWithdrawalState.Waiting or VaultWithdrawalState.Pinned
+                var ofVault = IsOf(part.SmartContractUID, vault);
+                var counts = ofVault && part.State is VaultWithdrawalState.Waiting or VaultWithdrawalState.Pinned
                     || part.State == VaultWithdrawalState.Settled
-                        && (part.ShareReturnDueBitcoinHeight > 0 && part.ShareReturnSats > 0 && part.ShareReturnedAtVfxHeight == 0
+                        && (ofVault && part.ShareReturnDueBitcoinHeight > 0 && part.ShareReturnSats > 0 && part.ShareReturnedAtVfxHeight == 0
                             || coins.Any(c => c.SpentByTxid == part.SettledTxid && BtcWithdrawals.RefsOn(c).Contains(part.Ref)));
                 if (counts) drawn.UnionWith(VBTCBridgeLockState.LocksDrawnBy(VBTCBridgeBtcExitState.GetCollection().FindById(part.ExitBurnHash), height));
             }
