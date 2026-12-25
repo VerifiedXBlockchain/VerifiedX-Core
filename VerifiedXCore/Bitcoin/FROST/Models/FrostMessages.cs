@@ -240,6 +240,14 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public string LeaderSignature { get; set; } = "";
         /// <summary>The creation has its key, and no other attempt follows (<see cref="FrostSessionStorage.GiveBackDkgPlace"/>).</summary>
         public bool Finished { get; set; }
+        /// <summary>
+        /// Of a start that a web wallet's owner delegated: the owner's signature over its session id (<see cref="FrostDKGStartRequest.LeaderSignature"/>).
+        /// A validator that knows nothing of the start sees by it that the owner made that id, which names the coordinator that signs this.
+        /// </summary>
+        [JsonBound(Bytes = FrostRequestBodyLimits.SignatureBytes)]
+        public string? OwnerSignature { get; set; }
+        /// <summary>The time in <see cref="OwnerSignature"/>.</summary>
+        public long? OwnerTimestamp { get; set; }
 
         /// <summary>
         /// What the leader signs: distinct from a start's "{sessionId}.{leader}.{timestamp}", so a start's signature does not abort, and for

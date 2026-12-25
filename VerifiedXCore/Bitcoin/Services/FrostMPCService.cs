@@ -1126,7 +1126,11 @@ namespace VerifiedXCore.Bitcoin.Services
                     var signature = preSignedAuth?.Coordinator != null ? preSignedAuth.Coordinator.Sign(message)
                         : VerifiedXCore.Services.SignatureService.AddressSignature(leaderAddress, message);
                     return string.IsNullOrEmpty(signature) || signature == "F" ? null
-                        : new FrostDKGAbortRequest { SessionId = sessionId, LeaderAddress = leaderAddress, Timestamp = timestamp, LeaderSignature = signature, Finished = finishedAt != null };
+                        : new FrostDKGAbortRequest
+                        {
+                            SessionId = sessionId, LeaderAddress = leaderAddress, Timestamp = timestamp, LeaderSignature = signature, Finished = finishedAt != null,
+                            OwnerSignature = preSignedAuth?.StartSignature, OwnerTimestamp = preSignedAuth?.StartTimestamp,
+                        };
                 }
                 var givesUp = finished ? null : Signed(null);
                 if (!finished && givesUp == null) return;

@@ -1,0 +1,125 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Text;
+using System.Threading.Tasks;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.TestHost;
+using Newtonsoft.Json;
+using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Bitcoin.FROST;
+using VerifiedXCore.Bitcoin.FROST.Models;
+using VerifiedXCore.Bitcoin.Services;
+using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
+using SignatureService = VerifiedXCore.Services.SignatureService;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// A re-key's start that its leader ended is not taken later, also where it was refused before anything of it was looked at. And the next attempt of a
+    /// leader whose last one still holds a place, as what ended it did not arrive, takes that place in a full room, rather than wait for it to lapse.
+    /// </summary>
+    public partial class BtcAttest21_VaultRekeyTests
+    {
+        private static FrostDKGStartRequest RekeyStartOf(VaultDepositScriptRow key, string vault, V leader, IEnumerable<string> participants, int secondsAgo = 0)
+        {
+            var (at, id) = (TimeUtil.GetTime() - secondsAgo, FrostDkgLeaderAuth.NewSessionId(leader.Address));
+            var start = new FrostDKGStartRequest
+            {
+                SessionId = id, SmartContractUID = BtcVaultKeys.NewKeyUid(key, leader.Address), LeaderAddress = leader.Address, Timestamp = at,
+                LeaderSignature = SignatureService.CreateSignature($"{id}.{leader.Address}.{at}", leader.Key, leader.Pub),
+                ParticipantAddresses = participants.ToList(), RequiredThreshold = FrostDkgAttestation.RekeyThresholdPercent, RekeyOf = vault,
+            };
+            start.BodySignature = SignatureService.CreateSignature(FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(start)), leader.Key, leader.Pub);
+            return start;
+        }
+
+        private static FrostDKGAbortRequest EndOf(FrostDKGStartRequest start, V leader)
+        {
+            var at = TimeUtil.GetTime();
+            return new FrostDKGAbortRequest
+            {
+                SessionId = start.SessionId, LeaderAddress = start.LeaderAddress, Timestamp = at,
+                LeaderSignature = SignatureService.CreateSignature(FrostDKGAbortRequest.Message(start.SessionId, start.LeaderAddress, at), leader.Key, leader.Pub),
+            };
+        }
+
+        private static async Task<(HttpStatusCode Status, string Body)> Send(HttpClient client, string step, object body)
+        {
+            var answer = await client.PostAsync("/frost/dkg/" + step, new StringContent(JsonConvert.SerializeObject(body), Encoding.UTF8, "application/json"));
+            return (answer.StatusCode, await answer.Content.ReadAsStringAsync());
+        }
+
+        /// <summary>Every place of the re-key room but <paramref name="free"/>, held by leaders with <paramref name="each"/> of them for vaults made up here, or for <paramref name="vault"/>.</summary>
+        private static List<DKGSession> OthersHoldTheRekeyPlaces(List<string> participants, string? vault, int free = 0, int each = 1)
+        {
+            var now = TimeUtil.GetTime();
+            var places = Enumerable.Range(0, FrostSessionStorage.DkgPlaces(rekey: true) - free).Select(i => new DKGSession
+            {
+                SessionId = Guid.NewGuid().ToString(), SmartContractUID = "rk-" + Guid.NewGuid().ToString("N"), RekeyOf = vault ?? "ended-fill-" + i / each, LeaderAddress = "xFill" + i / each, LeaderSigned = true,
+                ParticipantAddresses = participants.ToList(), RequiredThreshold = FrostDkgAttestation.RekeyThresholdPercent, StartTimestamp = now, LastProgressTimestamp = now, Round1SecretPackage = "secret",
+            }).ToList();
+            foreach (var s in places) Assert.True(FrostSessionStorage.DKGSessions.TryAdd(s.SessionId, s));
+            return places;
+        }
+
+        private async Task InAPublicVaultsRekeyRoom(Func<string, VaultDepositScriptRow, List<string>, HttpClient, Task> run)
+        {
+            var (priorEligible, priorSynced, priorValidator) = (BtcVaultKeyService.Eligible, Globals.IsChainSynced, Globals.ValidatorAddress);
+            try
+            {
+                var (vault, key, order) = await DueVaultWithTurns();
+                // The one whose turn it is first, then the two others: the last of them is this validator.
+                order = order.OrderByDescending(a => BtcVaultKeyService.HoldsTurn(vault, a, Globals.LastBlock.Height)).ToList();
+                (Globals.IsChainSynced, Globals.ValidatorAddress) = (true, order[2]);
+                VBTCValidatorRegistry.InvalidateCache();
+                FrostSessionStorage.ForgetDkgStarts();
+                FrostSessionStorage.DKGSessions.Clear();
+                await run(vault, key, order, new TestServer(new WebHostBuilder().UseStartup<FrostStartup>()).CreateClient());
+            }
+            finally
+            {
+                (BtcVaultKeyService.Eligible, Globals.IsChainSynced, Globals.ValidatorAddress) = (priorEligible, priorSynced, priorValidator);
+                FrostSessionStorage.DKGSessions.Clear();
+                FrostSessionStorage.ForgetDkgStarts();
+                VBTCValidatorRegistry.InvalidateCache();
+            }
+        }
+
+        /// <summary>
+        /// A full room, and a leader whose turn it is not: its start is refused before its signature is looked at. It ends each of them. Once a place is free,
+        /// a copy that a participant kept is not taken, and the leader's next start is.
+        /// </summary>
+        [Theory]
+        [InlineData(1)]
+        [InlineData(2)]
+        public async Task ARekeyStartRefusedBeforeItWasLookedAt_AndEnded_IsNotTakenLater(int copies)
+        {
+            await InAPublicVaultsRekeyRoom(async (vault, key, order, client) =>
+            {
+                var leader = Signer(order[1]);
+                var others = OthersHoldTheRekeyPlaces(order, vault, each: 2);
+                var ended = new List<FrostDKGStartRequest>();
+                for (var i = 0; i < copies; i++)
+                {
+                    ended.Add(RekeyStartOf(key, vault, leader, order));
+                    Assert.Contains(FrostSessionStorage.RekeyRoomFullReason, (await Send(client, "start", ended[i])).Body);
+                    Assert.Equal(HttpStatusCode.OK, (await Send(client, "abort", EndOf(ended[i], leader))).Status);
+                }
+                foreach (var s in others) FrostSessionStorage.AbortDkg(s);
+                foreach (var start in ended)
+                {
+                    var (status, body) = await Send(client, "start", start);
+                    Assert.Equal(HttpStatusCode.TooManyRequests, status);
+                    Assert.Contains(FrostSessionStorage.DkgStartUsedReason, body);
+                }
+                var next = await Send(client, "start", RekeyStartOf(key, vault, leader, order));
+                Assert.True(next.Status == HttpStatusCode.OK, next.Body);
+            });
+        }
+    }
+}

@@ -646,6 +646,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         private sealed record StartAskedForFee(string SessionId, string Leader, long At, string Signer)
         {
             public bool GivenUp { get; set; }
+            /// <summary>Nothing was known here of the start when it was given up (<see cref="MayGiveUpUnknownDkgStart"/>).</summary>
+            public bool Unknown { get; init; }
         }
 
         /// <summary>One leader's refused starts, oldest first, and what its account held on chain at the last of them.</summary>
@@ -686,7 +688,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// owner delegated to before, refused under a plain id first, left the start of the one that goes on with the creation unknown here, and it
         /// could not be given up. With <paramref name="givenUp"/> it is given up at once.
         /// </remarks>
-        public static void NoteDkgStartAskedForFee(string sessionId, long nowSeconds, string leaderAddress, string contentSigner, decimal? holds = null, bool givenUp = false)
+        public static void NoteDkgStartAskedForFee(string sessionId, long nowSeconds, string leaderAddress, string contentSigner, decimal? holds = null, bool givenUp = false, bool unknown = false)
         {
             var balance = holds ?? LeaderBalanceNow(leaderAddress, nowSeconds);
             lock (SeenDkgStartsGate)
@@ -696,10 +698,10 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 bool Expired(StartAskedForFee s) => s.At < nowSeconds - 2 * DKG_START_MAX_AGE_SECONDS;
                 if (_dkgStartsAskedForFee >= MaxDkgStartsAskedForFee)
                     foreach (var kept in DkgStartsAskedForFee.Values.Where(kept => Expired(kept.Starts[0])).ToList())
-                        while (kept.Starts.Count > 0 && Expired(kept.Starts[0])) DropOldest(kept);
+                        while (kept.Starts.Count > 0 && Expired(kept.Starts[0])) Drop(kept, 0);
                 if (!DkgStartsAskedForFee.TryGetValue(leaderAddress, out var own)) DkgStartsAskedForFee[leaderAddress] = own = new LeadersRefusedStarts();
                 own.Holds = balance;
-                own.Starts.Add(new StartAskedForFee(sessionId, leaderAddress, nowSeconds, contentSigner) { GivenUp = givenUp });
+                own.Starts.Add(new StartAskedForFee(sessionId, leaderAddress, nowSeconds, contentSigner) { GivenUp = givenUp, Unknown = unknown });
                 _dkgStartsAskedForFee++;
                 if (own.Starts.Count > MaxDkgStartsAskedForFeePerLeader) DropOldest(own);
                 // Judged with this one among them: a leader that holds less than any other for each start loses its own, not another's.
@@ -708,10 +710,13 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             }
         }
 
-        private static void DropOldest(LeadersRefusedStarts of)
+        /// <summary>The oldest that was not known here goes first: a participant may pass on what ended attempts that this validator was not in, and must not have a start refused here forgotten by it.</summary>
+        private static void DropOldest(LeadersRefusedStarts of) => Drop(of, Math.Max(0, of.Starts.FindIndex(s => s.Unknown)));
+
+        private static void Drop(LeadersRefusedStarts of, int at)
         {
-            var leader = of.Starts[0].Leader;
-            of.Starts.RemoveAt(0);
+            var leader = of.Starts[at].Leader;
+            of.Starts.RemoveAt(at);
             _dkgStartsAskedForFee--;
             if (of.Starts.Count == 0) DkgStartsAskedForFee.Remove(leader);
         }
@@ -756,14 +761,38 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <summary>
         /// A start of <paramref name="leaderAddress"/> refused here for want of the fee, or worked on now, is given up by its coordinator: used
         /// from now on; the leader's own word gives up every start under the id. Gives the session held under its id now, if any, for the caller to give up: not one that another key than
-        /// <paramref name="signedBy"/> signed in full, unless that is the leader's own.
+        /// <paramref name="signedBy"/> signed in full, unless that is the leader's own. So is one this validator knows nothing of, with <paramref name="unknown"/>.
         /// </summary>
-        public static DKGSession? GiveUpDkgStartAskedForFee(string sessionId, string leaderAddress, string signedBy)
+        public static DKGSession? GiveUpDkgStartAskedForFee(string sessionId, string leaderAddress, string signedBy, bool unknown = false)
         {
-            if (SignersOfDkgStartAskedForFee(sessionId, leaderAddress).Count > 0) NoteDkgStartAskedForFee(sessionId, TimeUtil.GetTime(), leaderAddress, signedBy, givenUp: true);
+            if (unknown || SignersOfDkgStartAskedForFee(sessionId, leaderAddress).Count > 0) NoteDkgStartAskedForFee(sessionId, TimeUtil.GetTime(), leaderAddress, signedBy, givenUp: true, unknown: unknown);
             // A copy being settled now is waited for; one settled later finds the start used.
             return HeldDkg(sessionId) is { } held && string.Equals(held.LeaderAddress, leaderAddress, StringComparison.Ordinal)
                 && (!held.LeaderSigned || IsTheLeadersOr(held.ContentSigner, signedBy, leaderAddress)) ? held : null;
+        }
+
+        /// <summary>
+        /// Whether <paramref name="signedBy"/> may give up a start of <paramref name="leaderAddress"/> that this validator knows nothing of: its request
+        /// was lost, or it was refused before its signatures were looked at. A copy of it, sent on by a participant, was taken for as long as it was
+        /// recent, and held one of the leader's places. The id must be the leader's, or name no leader, and name <paramref name="signedBy"/> where that
+        /// is not the leader itself; it is not that of a start taken before; and the leader has an account that may lead a ceremony. It is kept as a refused start is
+        /// (<see cref="NoteDkgStartAskedForFee"/>).
+        /// </summary>
+        public static bool MayGiveUpUnknownDkgStart(string sessionId, string leaderAddress, string signedBy)
+        {
+            if (sessionId.Length > MAX_SESSION_ID_LENGTH || FrostDkgLeaderAuth.IsReserved(sessionId)) return false;
+            if (FrostDkgLeaderAuth.IsTagged(sessionId) && !sessionId.StartsWith(FrostDkgLeaderAuth.LeaderTag(leaderAddress), StringComparison.Ordinal)) return false;
+            if (!string.Equals(signedBy, leaderAddress, StringComparison.Ordinal) && !string.Equals(FrostDkgLeaderAuth.CoordinatorTagOf(sessionId), FrostDkgLeaderAuth.CoordinatorTag(signedBy), StringComparison.Ordinal)) return false;
+            return !DkgStartWasSeen(sessionId) && (LeaderBalanceRefusal(leaderAddress) == null || RekeyLeaderRefusal(leaderAddress) == null);
+        }
+
+        /// <summary>
+        /// What the checks of a leader's messages that give up starts not known here are counted in (FrostSignatureChecks.TakeForSession): its refused
+        /// starts. While none are kept a new object each time, and the leader's count over all sessions alone.
+        /// </summary>
+        public static object ChecksOfUnknownStarts(string leaderAddress)
+        {
+            lock (SeenDkgStartsGate) return DkgStartsAskedForFee.TryGetValue(leaderAddress, out var kept) ? kept : new object();
         }
 
         /// <summary>

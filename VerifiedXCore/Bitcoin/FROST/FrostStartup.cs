@@ -2311,7 +2311,14 @@ namespace VerifiedXCore.Bitcoin.FROST
                             && !string.Equals(session.LeaderAddress, request.LeaderAddress, StringComparison.Ordinal)) session = null;
                         // The creation has its key: of an attempt given up here before, the place kept since is what is left.
                         var keptPlaceSigner = request.Finished ? FrostSessionStorage.SignerOfKeptDkgPlace(request.SessionId, request.LeaderAddress) : null;
-                        if (session == null && startSigners.Count == 0 && keptPlaceSigner == null)
+                        var dkgAbortInDate = Math.Abs(TimeUtil.GetTime() - request.Timestamp) <= FrostSessionStorage.DKG_START_MAX_AGE_SECONDS;
+                        var claimedSigner = VerifiedXCore.Services.SignatureService.ClaimedSigner(request.LeaderSignature, orOf: request.LeaderAddress);
+                        // Nothing is known here of the start: remembered as given up where its leader says so, or the coordinator that the id names, with
+                        // the owner's signature over that id (anybody can make an id that names a key of its own).
+                        var startUnknown = session == null && startSigners.Count == 0 && keptPlaceSigner == null;
+                        var ownersWord = !string.Equals(claimedSigner, request.LeaderAddress, StringComparison.Ordinal);
+                        if (startUnknown && (!dkgAbortInDate || claimedSigner == null || !FrostSessionStorage.MayGiveUpUnknownDkgStart(request.SessionId, request.LeaderAddress, claimedSigner)
+                            || (ownersWord && (string.IsNullOrEmpty(request.OwnerSignature) || request.OwnerTimestamp is not { } ownerSignedAt || FrostSessionStorage.DelegatedOwnerTimeRefusal(ownerSignedAt, TimeUtil.GetTime()) != null))))
                         {
                             context.Response.StatusCode = StatusCodes.Status404NotFound;
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "No session of this leader" }));
@@ -2319,8 +2326,6 @@ namespace VerifiedXCore.Bitcoin.FROST
                         }
                         // Whoever has a refused start signs message after message to give it up, and each verifies, so none is counted: what the
                         // key that this one carries may give up is given up already, and it is answered without a check.
-                        var dkgAbortInDate = Math.Abs(TimeUtil.GetTime() - request.Timestamp) <= FrostSessionStorage.DKG_START_MAX_AGE_SECONDS;
-                        var claimedSigner = VerifiedXCore.Services.SignatureService.ClaimedSigner(request.LeaderSignature, orOf: request.LeaderAddress);
                         if (session == null && dkgAbortInDate && claimedSigner != null && FrostSessionStorage.GaveUpDkgStart(request.SessionId, request.LeaderAddress, claimedSigner)
                             && (keptPlaceSigner == null || !FrostSessionStorage.IsTheLeadersOr(keptPlaceSigner, claimedSigner, request.LeaderAddress)))
                         {
@@ -2340,7 +2345,17 @@ namespace VerifiedXCore.Bitcoin.FROST
                         var dkgAbortVerified = false;
                         string dkgAbortRefusal = "";
                         string? dkgAbortSigner = null;
-                        if (dkgAbortInDate)
+                        if (startUnknown)
+                        {
+                            // Counted for the leader, whoever of the two signed it: nothing else limits those that verify.
+                            var countedIn = FrostSessionStorage.ChecksOfUnknownStarts(request.LeaderAddress);
+                            bool Signs(string signer, string message, string signature) =>
+                                FrostSignatureChecks.Checked(dkgAbortSource, signer, message, signature, out dkgAbortRefusal, "Invalid or old leader signature", countedIn, countAs: request.LeaderAddress);
+                            dkgAbortVerified = (!ownersWord || Signs(request.LeaderAddress, $"{request.SessionId}.{request.LeaderAddress}.{request.OwnerTimestamp}", request.OwnerSignature!))
+                                && Signs(claimedSigner!, abortMessage, request.LeaderSignature);
+                            if (dkgAbortVerified) dkgAbortSigner = claimedSigner;
+                        }
+                        else if (dkgAbortInDate)
                         {
                             // The coordinator first when there is one (it is the one that gives up a delegated ceremony), and both
                             // under one place: an abort signed by the coordinator is never charged as a leader's that did not verify.
@@ -2362,7 +2377,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                         }
                         // The session held now, not the one found above: the start may have been kept, or have taken the place of a copy's
                         // meanwhile. A copy of a message acted on before has nothing left to do.
-                        var givenUp = dkgAbortSigner == null ? null : FrostSessionStorage.GiveUpDkgStartAskedForFee(request.SessionId, request.LeaderAddress, dkgAbortSigner);
+                        var givenUp = dkgAbortSigner == null ? null : FrostSessionStorage.GiveUpDkgStartAskedForFee(request.SessionId, request.LeaderAddress, dkgAbortSigner, startUnknown);
                         var aborted = givenUp != null && FrostSessionStorage.AbortDkg(givenUp);
                         if (request.Finished && dkgAbortSigner != null) FrostSessionStorage.GiveBackDkgPlace(request.SessionId, request.LeaderAddress, dkgAbortSigner);
                         if (aborted) LogUtility.Log($"[FROST] DKG session {request.SessionId} given up by its leader {request.LeaderAddress}.", "FrostStartup.DKGAbort");
