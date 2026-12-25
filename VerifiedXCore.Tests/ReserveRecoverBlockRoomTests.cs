@@ -2280,6 +2280,48 @@ namespace VerifiedXCore.Tests
             finally { (MempoolSizeUtility.MaxCandidatesCheckedPerBlock, TransactionData.FullCheckingForTests) = (prior, seam); }
         }
 
+        /// <summary>An AdnrCreate() of <paramref name="name"/> by a funded sender of its own.</summary>
+        private static Transaction ANameClaim(long at, string name)
+        {
+            var from = Funded();
+            return Sign(new Transaction
+            {
+                FromAddress = from.Address, ToAddress = "Adnr_Base", Amount = Globals.ADNRRequiredRBX.ToNormalizeDecimal(), Nonce = 0, TransactionType = TransactionType.ADNR,
+                Data = JsonConvert.SerializeObject(new { Function = "AdnrCreate()", Name = name }),
+            }, (from.Key, from.Pub), at);
+        }
+
+        /// <summary>
+        /// Forty senders' claims of one name, that name then mined: the pool offers a proposal one claim of a name at a time
+        /// (TransactionData.EarliestRegistrationPerName), so each proposal checks at most one of them in full and that one
+        /// leaves the pool, while the honest registrations go in at the first.
+        /// </summary>
+        [Fact]
+        public async Task ClaimsOfOneNameThatWasMined_LeaveOneAProposal_AndHonestRegistrationsGoIn()
+        {
+            var seam = TransactionData.FullCheckingForTests;
+            try
+            {
+                var now = TimeUtil.GetTime();
+                var claims = Enumerable.Range(0, 40).Select(i => ANameClaim(now - 300 + i, "alpha")).ToList();
+                Adnr.GetAdnr()!.InsertSafe(new Adnr { Name = "alpha.vfx", Address = AccountData.GetHumanAddress(NewKey().Pub), TxHash = Guid.NewGuid().ToString("N"), Timestamp = 1 });
+                var honest = Enumerable.Range(0, 5).Select(i => ANameClaim(now - 10 + i, $"honest{i}")).ToList();
+                foreach (var tx in claims.Concat(honest)) { Pooled(tx); MempoolEvictionUtility.NoteInserted(tx); }
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+                var claimHashes = claims.Select(c => c.Hash).ToHashSet();
+                var checkedInFull = 0;
+                TransactionData.FullCheckingForTests = t => { seam?.Invoke(t); if (claimHashes.Contains(t.Hash)) Interlocked.Increment(ref checkedInFull); };
+                var chosen = (await TransactionData.ProcessTxPool()).Select(t => t.Hash).ToHashSet();
+                Assert.All(honest, h => Assert.Contains(h.Hash, chosen));
+                Assert.Equal(39, claims.Count(InPool));
+                for (var proposal = 2; proposal <= 40; proposal++)
+                    await TransactionData.ProcessTxPool();
+                Assert.All(claims, c => Assert.False(InPool(c)));
+                Assert.InRange(checkedInFull, 1, 40); // at most one a proposal
+            }
+            finally { TransactionData.FullCheckingForTests = seam; }
+        }
+
         /// <summary>
         /// A reconcile of the reserve's wallet runs while this node's own Recover() is sent, between its insert and its balance
         /// write: the reconcile counts the row as waiting, and the send's write would take its fee off a second time; the send
