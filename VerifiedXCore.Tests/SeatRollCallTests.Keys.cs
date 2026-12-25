@@ -198,6 +198,39 @@ namespace VerifiedXCore.Tests
         });
 
         /// <summary>
+        /// Six of ten seats are gone for good. One of the four left was suspended when finality stopped and is back in P since: it has
+        /// no vote until another checkpoint is final, and none will be. The three that vote hear no more than a third by their
+        /// votes, but the fourth is here by its heartbeats, and the four are enough: the gone are found silent, and the key they
+        /// held with them reads as unable to sign and as due, as it does when all four vote.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public Task HoldersGoneForGood_AreFound_ThoughOneOfThoseHereCannotVoteYet(bool oneCannotVote) => WithKeys(10, Start, async () =>
+        {
+            var (here, gone) = (_seats.Take(4).ToList(), _seats.Skip(4).ToList());
+            Key("aa", _seats, FrostDkgAttestation.PairThreshold(10));
+            if (oneCannotVote)
+            {
+                var row = ValidatorSeats.Row(here[3].Address)!;
+                (row.State, row.SuspendedAtHeight) = (SeatState.Suspended, Start);
+                SeatRows.Update(row);
+                var sets = DbContext.DB_BtcAttest.GetCollection<SeatSetRow>(ValidatorSeats.SetsCollection);
+                var set = ValidatorSeats.SetAt(Start)!;
+                set.Members.Remove(here[3].Address);
+                sets.Update(set);
+                ResetCaches();
+            }
+            var voting = here.Take(oneCannotVote ? 3 : 4).ToList();
+            await RunTerm(voting, here.Except(voting).ToList(), Voting.Stopped, 61, 1_901);
+            Assert.Equal(!oneCannotVote, Finality.VotersFor(Finality.LastJustified()!.Epoch).Contains(here[3].Address));
+            Assert.Equal((SeatState.Seat, 10), (StateOf(here[3]), ValidatorSeats.SetAt(1_800)!.Reference));
+            Assert.Equal(gone.Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal), SilentAt(1_800));
+            Assert.Equal((4, 1_900L), (KeyRow("aa").HealthyHolders, KeyRow("aa").RekeyDueSinceVfxHeight));
+            Assert.False(CanSign("aa", 1_901));
+        });
+
+        /// <summary>
         /// A node that hears no more than half of the reference is cut off, and names nobody, while blocks show more than half alive.
         /// When blocks show no more either, it names those it does not hear, but none that the change point could suspend: their
         /// names count for a suspension as before the rule. Those found silent earlier stay off their keys all the same.
@@ -358,9 +391,9 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Four of sixteen seats have the block committee. Blocks carry their heartbeats alone, each naming every other seat, so they
         /// show no more than half of the seats alive. Two of the other twelve are cut off one after the other, for some 900 and
-        /// 700 blocks, and hear themselves alone, or the four too. Blocks carry the heartbeat each one's node writes meanwhile, and
-        /// nothing it says once it is back. Never more than five of the sixteen are dishonest or cut off, less than a third: every
-        /// holder of the key still counts. The two named the other ten, and with the four that was more than a third.
+        /// 700 blocks, and hear themselves alone, or the four too: no more than a third, so they name nobody. Blocks carry the
+        /// heartbeat each one's node writes meanwhile, and nothing it says once it is back. Every holder of the key still counts.
+        /// The two named the other ten, and with the four that was more than a third.
         /// </summary>
         [Theory]
         [InlineData(false)]
