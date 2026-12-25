@@ -969,25 +969,25 @@ namespace VerifiedXCore.Bitcoin.Controllers
         public async Task<string> GetvBTCBalance(string address, [FromQuery] long after = 0)
         {
             var share = VerifiedXCore.Bitcoin.Services.VBTCChainView.PassShare.OfItsVaults(inParts: true);
-            var scs = SmartContractStateTrei.GetvBTCSmartContracts(address, after);
-            if(!scs.Any())
-                return JsonConvert.SerializeObject(new { Success = true, Message = $"", TotalBalance = 0.0M, SmartContractList = new List<object>(), Complete = true, Next = (long?)null });
-
             var last = after;
             long? next = null;
             decimal totalBalance = 0.0M;
             var (contractBalanceList, held) = (new List<object>(), new List<object>()); // the address's own come first
             var processedContractUIDs = new HashSet<string>(); // Track processed contracts
 
-            var client = await share.NotCounting(Bitcoin.ElectrumXClient());
+            Client? client = null;
 
-            if(client == null)
-                return JsonConvert.SerializeObject(new { Success = false, Message = $"Could not connect to bitcoin network. Please ensure you are not blocking connections to the BTC Network.", TotalBalance = 0.0M, SmartContractList = new List<object>() });
-
-            foreach (var scState in scs)
+            foreach (var (id, scState) in SmartContractStateTrei.GetvBTCSmartContracts(address, after))
             {
                 if (!share.Another()) { next = last; break; }
-                last = scState.Id;
+                last = id;
+                if (scState == null) continue;
+
+                client ??= await share.NotCounting(Bitcoin.ElectrumXClient());
+
+                if(client == null)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = $"Could not connect to bitcoin network. Please ensure you are not blocking connections to the BTC Network.", TotalBalance = 0.0M, SmartContractList = new List<object>() });
+
                 try
                 {
                     string scUID = scState.SmartContractUID;

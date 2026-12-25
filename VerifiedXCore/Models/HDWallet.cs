@@ -176,7 +176,7 @@ namespace VerifiedXCore.Models
                         bool active =
                             StateData.GetSpecificAccountStateTrei(address) != null ||
                             Adnr.GetAdnr(address) != null ||
-                            SmartContractStateTrei.OwnedOrManagedInTheStoresEyes(address).Count > 0;
+                            SmartContractStateTrei.OwnsOrManagesInTheStoresEyes(address);
 
                         if (active)
                         {

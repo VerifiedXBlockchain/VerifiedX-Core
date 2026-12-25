@@ -33,10 +33,11 @@ namespace VerifiedXCore.BrowserWalletServices
             var seen = new HashSet<string>();
             next = null;
 
-            foreach (var scState in SmartContractStateTrei.GetvBTCSmartContracts(address, after))
+            foreach (var (id, scState) in SmartContractStateTrei.GetvBTCSmartContracts(address, after))
             {
                 if (!share.Another()) { next = after; break; }
-                after = scState.Id;
+                after = id;
+                if (scState == null) continue;
                 bool isOwner = scState.OwnerAddress == address;
 
                 decimal ledgerBalance = 0M;

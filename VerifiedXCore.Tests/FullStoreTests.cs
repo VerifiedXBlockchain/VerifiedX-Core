@@ -460,5 +460,33 @@ namespace VerifiedXCore.Tests
             Assert.InRange(counted.Read(DbContext.RSRV_SCSTATE_TREI), 2, 10);
             Assert.Equal(restored, VerifiedXCore.Models.SmartContracts.SmartContractMain.SmartContractData.GetSCs().FindAll().Select(c => c.SmartContractUID).OrderBy(u => u, StringComparer.Ordinal));
         }
+
+        /// <summary>A list that is given in parts reads each contract in one of them: a later part does not go over those of the earlier ones again.</summary>
+        [Fact]
+        public async Task ALaterPartOfAList_ReadsNoContractOfAnEarlierOne()
+        {
+            await Start();
+            var (address, other) = (NewKey().Address, NewKey().Address);
+            for (var i = 0; i < 90; i++) SmartContractStateTrei.GetSCST().InsertSafe(new SmartContractStateTrei
+            {
+                SmartContractUID = $"7f{i:x30}:1", ContractData = "x", MinterAddress = other, OwnerAddress = i % 3 == 0 ? address : other,
+                // (a third names it, and a third has so many rows that it is gone over to know)
+                SCStateTreiTokenizationTXes = Enumerable.Range(0, i % 3 == 2 ? SmartContractStateTrei.MostRowsNamed + 1 : 1).Select(n => new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = i % 3 == 1 ? address : "xHolder" + n, Amount = 1M }).ToList(),
+            });
+            var (db, counted) = CountedStore.InPlaceOf(DbContext.DB_SmartContractStateTrei, DbContext.RSRV_DB_SCSTATE_TREI);
+            DbContext.DB_SmartContractStateTrei = db;
+
+            var (listed, read, after) = (new List<long>(), new List<int>(), 0L);
+            for (var more = true; more; read.Add(counted.WithCode(DbContext.RSRV_SCSTATE_TREI)))
+            {
+                counted.Clear();
+                var part = SmartContractStateTrei.GetvBTCSmartContracts(address, after).Take(9).ToList();
+                listed.AddRange(part.Where(c => c.Contract != null).Select(c => c.Id));
+                if (more = part.Count > 0) after = part[^1].Id;
+            }
+            Assert.Equal(60, listed.Distinct().Count());
+            Assert.Equal(60, listed.Count);
+            Assert.Equal(Enumerable.Repeat(9, 10).Append(0), read);
+        }
     }
 }

@@ -193,6 +193,21 @@ namespace VerifiedXCore.Models
             OwnedInTheStoresEyes(address).Concat(InTheStoresEyes(MinterIndexExpression, address, s => s.MinterAddress).Where(s => s.MinterManaged == true))
                 .DistinctBy(s => s.Id).OrderBy(s => s.Id).ToList();
 
+        /// <summary>
+        /// Whether <see cref="OwnedOrManagedInTheStoresEyes"/> gives any: read up to the first, without code or ledger, for who asks it of one address
+        /// after another.
+        /// </summary>
+        internal static bool OwnsOrManagesInTheStoresEyes(string address)
+        {
+            bool Same(string? text) => text != null && ChangeOrder.Compare(text, address) == 0;
+            return Any(OwnerIndexExpression, c => Same(c.OwnerAddress)) || Any(MinterIndexExpression, c => c.MinterManaged == true && Same(c.MinterAddress));
+
+            bool Any(string index, Func<(string? OwnerAddress, string? MinterAddress, bool? MinterManaged), bool> its) =>
+                new[] { VerifiedXCore.Data.DbQuery.Between(index, ChangeOrder.Start(address), ChangeOrder.End(address)), VerifiedXCore.Data.DbQuery.EQ(index, "") }
+                    .Any(which => GetSCST().Query().Where(which).Select(x => new { x.OwnerAddress, x.MinterAddress, x.MinterManaged }).ToEnumerable()
+                        .Any(x => its((x.OwnerAddress, x.MinterAddress, x.MinterManaged))));
+        }
+
         private static List<SmartContractStateTrei> InTheStoresEyes(string index, string owner, Func<SmartContractStateTrei, string?> ownerOf) =>
             ChangeOrder.All(GetSCST(), index, owner).Concat(ChangeOrder.OfNoAddress(GetSCST(), index))
                 .Where(s => ownerOf(s) is { } text && ChangeOrder.Compare(text, owner) == 0).OrderBy(s => s.Id).ToList();
@@ -242,14 +257,19 @@ namespace VerifiedXCore.Models
 
         /// <summary>
         /// The address's contracts and those whose ledger names it, in the order they were made: an answer that ends before the last goes on
-        /// in a later one, with the id of the contract it got to as <paramref name="after"/>. Read as above.
+        /// in a later one, with the id of the contract it got to as <paramref name="after"/>. Only the ids are found ahead. Each contract is read
+        /// when it is asked for, and those up to <paramref name="after"/> not again. Null for one that turns out to be neither, so that the
+        /// caller can end its answer there too.
         /// </summary>
-        public static IEnumerable<SmartContractStateTrei> GetvBTCSmartContracts(string address, long after = 0) =>
-            OneByOne(OwnedBy(address).Concat(WithLedgerNaming(address)).Distinct().Where(id => id > after).OrderBy(id => id).ToList());
+        public static IEnumerable<(long Id, SmartContractStateTrei? Contract)> GetvBTCSmartContracts(string address, long after = 0) =>
+            OwnedBy(address).Concat(MayNameInDocument(address)).Concat(MovedNaming(address)).Distinct().Where(id => id > after).OrderBy(id => id).ToList()
+                .Select(id => (id, GetSCST()?.FindById(id) is { } c && (c.OwnerAddress == address || VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Names(c, address)) ? c : null));
 
         /// <summary>The ids of the contracts <paramref name="address"/> owns.</summary>
         private static List<long> OwnedBy(string address) =>
-            OwnedByChange(address, "").Where(c => c.Contract != null).Select(c => c.Contract!.Id).Distinct().OrderBy(id => id).ToList();
+            ChangeOrder.After(GetSCST, OwnerIndexExpression, address, "", q => q.Select(x => new { x.Id, x.OwnerAddress, x.LastModifiedHeight }),
+                    c => ChangeOrder.Key(c.OwnerAddress, c.LastModifiedHeight, ChangeOrder.Number(c.Id)))
+                .Where(c => c.Row.OwnerAddress == address).Select(c => c.Row.Id).Distinct().OrderBy(id => id).ToList();
 
         /// <summary>
         /// The ids of the contracts whose ledger names <paramref name="address"/>, found by the index of the holders, and, until all ledgers have
@@ -259,11 +279,20 @@ namespace VerifiedXCore.Models
         /// number.
         /// </summary>
         internal static List<long> WithLedgerNaming(string address) =>
-            (VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.MovedInThisState() ? Enumerable.Empty<long>()
-                : OneByOne(new[] { address, ManyRows }.SelectMany(key => GetSCST()?.Query().Where(VerifiedXCore.Data.DbQuery.AnyEQ(NamedIndexExpression, key)).Select(x => new { x.Id }).ToList().Select(x => x.Id).ToList() ?? new()).Distinct().ToList())
-                    .Where(c => VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Names(c, address)).Select(c => c.Id))
-            .Concat(VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.MovedLedgersNaming(address, "").Where(c => c.ContractUid != null).Select(c => GetSmartContractHeader(c.ContractUid!)?.Id ?? 0))
-            .Where(id => id > 0).Distinct().OrderBy(id => id).ToList();
+            OneByOne(MayNameInDocument(address)).Where(c => VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Names(c, address)).Select(c => c.Id)
+                .Concat(MovedNaming(address)).Distinct().OrderBy(id => id).ToList();
+
+        /// <summary>The ids of the contracts that may name <paramref name="address"/> in the ledger of their document: by the index, and those with many rows.</summary>
+        private static List<long> MayNameInDocument(string address) =>
+            VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.MovedInThisState() ? new() : new[] { address, ManyRows }
+                .SelectMany(key => GetSCST()?.Query().Where(VerifiedXCore.Data.DbQuery.AnyEQ(NamedIndexExpression, key)).Select(x => new { x.Id }).ToList() ?? new())
+                .Select(x => x.Id).Distinct().ToList();
+
+        /// <summary>The ids of the contracts whose moved ledger names <paramref name="address"/>: of a UID's documents the oldest, as <see cref="GetSmartContractHeader"/>.</summary>
+        private static IEnumerable<long> MovedNaming(string address) =>
+            VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.MovedLedgersNaming(address, "").Where(c => c.ContractUid != null)
+                .Select(c => GetSCST()?.Query().Where(x => x.SmartContractUID == c.ContractUid).OrderBy(x => x.Id).Select(x => new { x.Id }).FirstOrDefault()?.Id ?? 0)
+                .Where(id => id > 0);
 
         /// <summary>
         /// The contracts with these ids, each read as it is asked for. For who reads their code, or waits, between them: a query of the

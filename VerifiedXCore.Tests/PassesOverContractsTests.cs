@@ -686,6 +686,7 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// The older lists of what an address has, for its V1 balances and for the browser wallet, go over as many contracts as fit an
         /// answer's share too, and on from there: each once, also one that changes hands meanwhile, and in an answer the address's own first.
+        /// Vaults with many holders are gone over for whether they name it, and an answer ends among those as well.
         /// </summary>
         [Theory]
         [InlineData(false, false)]
@@ -698,17 +699,27 @@ namespace VerifiedXCore.Tests
             var (address, other) = (Casters[2].Address, Casters[3].Address);
             var all = Enumerable.Range(0, 24).Select(i => i % 3 == 0 ? StoredVault(address, address) : StoredVault(other, address)).ToList();
             StoredVault(other, other);
+            for (var i = 0; i < 20; i++)
+            {
+                var vault = SmartContractStateTrei.GetSmartContractState(StoredVault(other, other))!;
+                vault.SCStateTreiTokenizationTXes = Enumerable.Range(0, SmartContractStateTrei.MostRowsNamed + 1).Select(n => new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = "xHolder" + n, Amount = 1M }).ToList();
+                SmartContractStateTrei.UpdateSmartContract(vault);
+            }
             if (ledgersMoved) MoveLedgers();
             var servers = Globals.ClientSettings;
             try
             {
+                Globals.ClientSettings = new(); // (who has nothing is told so without a Bitcoin server)
+                var nothing = JObject.Parse(await new BTCV2Controller().GetvBTCBalance(Casters[4].Address));
+                Assert.True((bool)nothing["Success"]! && (bool)nothing["Complete"]! && !nothing["SmartContractList"]!.Any(), nothing.ToString());
+
                 VBTCChainView.PassShare.ClockMs = () => Interlocked.Add(ref _now, VBTCChainView.PassShare.MostMsItsVaults / 8);
                 var (listed, answers, next) = (new List<string>(), 0, 0L);
                 do
                 {
                     List<string> part;
                     (part, next) = await Part(next);
-                    Assert.InRange(part.Count, 1, 8);
+                    Assert.InRange(part.Count, listed.Count < all.Count ? 1 : 0, 8);
                     var its = part.Where(uid => SmartContractStateTrei.GetSmartContractHeader(uid)!.OwnerAddress == address).ToList();
                     Assert.Equal(its, part.Take(its.Count));
                     listed.AddRange(part);
@@ -718,7 +729,7 @@ namespace VerifiedXCore.Tests
                     Hand(part[^1], address);
                 } while (next > 0);
                 Assert.Equal(all, listed.OrderBy(all.IndexOf));
-                Assert.True(answers > 2);
+                Assert.InRange(answers, ledgersMoved ? 3 : 5, 10);
             }
             finally { Globals.ClientSettings = servers; }
 
