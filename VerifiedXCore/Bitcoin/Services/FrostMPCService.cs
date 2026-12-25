@@ -304,7 +304,7 @@ namespace VerifiedXCore.Bitcoin.Services
             public string? Error;
             /// <summary>Every participant took the start: one that has no room after that costs the attempt minutes, not seconds.</summary>
             public bool Began;
-            /// <summary>Some participant took the start, and holds a place for it until it is given up or lapses.</summary>
+            /// <summary>Some participant took the start, or may have (it was sent there, and no answer came): it holds a place for it until it is given up or lapses.</summary>
             public bool SomeTookTheStart;
             /// <summary>The hash of the start every participant opened its session with (reports are signed over it).</summary>
             public string? StartBodyHash;
@@ -761,12 +761,19 @@ namespace VerifiedXCore.Bitcoin.Services
             // Not past the time its owner's signatures are good for, nor once the fee it paid counts no more: neither start would be taken.
             var startsGoodUntil = StartsGoodUntil(preSignedAuths);
             double LeftToWait() => feePaid && PaidAlready() <= 0M ? 0 : Math.Min(WaitForPlacesSeconds - waited, (startsGoodUntil - 30 - TimeUtil.GetTime()) ?? double.MaxValue);
+            // It ends with the block in which the fee counts no more here: validators count it for some blocks after, and the next start is sent in these.
             async Task Wait(double seconds)
             {
                 waited += seconds;
                 progressCallback?.Invoke(0, 5);
+                var tip = Globals.LastBlock?.Height;
                 for (var left = seconds; left > 0 && stillWanted?.Invoke() != false; left -= 1)
+                {
                     await WaitBetweenAttempts(TimeSpan.FromSeconds(Math.Min(1, left)));
+                    if (!feePaid || Globals.LastBlock?.Height == tip) continue;
+                    tip = Globals.LastBlock?.Height;                           // read once a block: it goes through those that the fee counts in
+                    if (PaidAlready() <= 0M) return;
+                }
             }
             // Few starts signed beforehand: none is spent on asking a validator again at once that said its network has too many, if it can be waited for.
             var fewSigned = attempts <= MaxPreSignedDkgAttempts;
@@ -1238,6 +1245,33 @@ namespace VerifiedXCore.Bitcoin.Services
             }
         }
 
+        /// <summary>A request's body that tells when it is sent: there is a connection by then, and the other side may have the request whether or not it answers.</summary>
+        private sealed class ToldWhenSent : HttpContent
+        {
+            private readonly HttpContent _body;
+            private readonly Action _sent;
+            public ToldWhenSent(HttpContent body, Action sent)
+            {
+                (_body, _sent) = (body, sent);
+                Headers.ContentType = body.Headers.ContentType;
+            }
+            protected override Task SerializeToStreamAsync(Stream stream, System.Net.TransportContext? context)
+            {
+                _sent();
+                return _body.CopyToAsync(stream, context);
+            }
+            protected override bool TryComputeLength(out long length)
+            {
+                length = 0;
+                return false;
+            }
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing) _body.Dispose();
+                base.Dispose(disposing);
+            }
+        }
+
         /// <summary>
         /// The hash of the public key package the holders of a key attested when they made it, when the chain has it. For
         /// the key a vault was created with (named by the vault's UID) the vault's proof names it, whether or not the vault
@@ -1536,9 +1570,10 @@ namespace VerifiedXCore.Bitcoin.Services
             var keepPlaces = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(); // whether it took the start
             var feeThatWins = new System.Collections.Concurrent.ConcurrentDictionary<string, decimal>();
             var atItsMost = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>();
+            var unanswered = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(); // it was sent there: it may have been taken
             var tasks = (onlyTo == null ? validators : new List<VBTCValidator> { onlyTo }).Select(async validator =>
             {
-                var saidBusy = false;
+                var (saidBusy, sent) = (false, false);
                 try
                 {
                     // FIND-007 Fix: Defensive IP validation before HTTP call (last resort)
@@ -1553,7 +1588,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     var url = $"http://{validator.IPAddress}:{Globals.FrostValidatorPort}/frost/dkg/start";
                     // Asked again on a reset or a "busy" answer: the same start is answered the same way twice. No attempt waits for one
                     // whose place is only held (HoldPlaces): it is asked for nearly as long as a refused start may still be taken.
-                    var response = await SendRetryingBusy(_httpClient, () => new HttpRequestMessage(HttpMethod.Post, url) { Content = JsonContent.Create(startRequest) }, tries: onlyTo == null ? 3 : 12, cancel: cancel, busy: () => saidBusy = true);
+                    var response = await SendRetryingBusy(_httpClient, () => new HttpRequestMessage(HttpMethod.Post, url) { Content = new ToldWhenSent(JsonContent.Create(startRequest), () => sent = true) },
+                        tries: onlyTo == null ? 3 : 12, cancel: cancel, busy: () => (saidBusy, sent) = (true, false)); // busy: not taken
                     if (response.Headers.Contains(KeptDkgPlace.Header)) keepPlaces[validator.ValidatorAddress] = response.IsSuccessStatusCode;
                     if (!response.IsSuccessStatusCode)
                     {
@@ -1578,6 +1614,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     LogUtility.Log($"[FROST MPC] Failed to contact validator {validator.ValidatorAddress}: {ex.Message}",
                         "FrostMPCService.BroadcastDKGStart");
                     failures[validator.ValidatorAddress] = "did not answer the DKG start";
+                    if (sent) unanswered[validator.ValidatorAddress] = true;
                     if (saidBusy) noRoom[validator.ValidatorAddress] = false; // busy, or without room, to the end of its time
                 }
             });
@@ -1585,7 +1622,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
             foreach (var (address, reason) in failures) failed[address] = reason;
             NoteNoRoom(noRoom, busy, null);
-            if (attempt != null) attempt.SomeTookTheStart = failures.Count < validators.Count;
+            if (attempt != null) attempt.SomeTookTheStart = failures.Count < validators.Count || !unanswered.IsEmpty;
             attempt?.RefusedStart.UnionWith(refused.Keys);
             attempt?.AtItsMost.UnionWith(atItsMost.Keys);
             attempt?.KeepPlaces.UnionWith(keepPlaces.Keys);

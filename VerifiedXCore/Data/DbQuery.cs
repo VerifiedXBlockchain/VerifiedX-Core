@@ -17,6 +17,13 @@ namespace VerifiedXCore.Data
         public static BsonExpression LT(string field, BsonValue value) => BsonExpression.Create(field + " < @0", value);
         /// <summary>From <paramref name="start"/> to <paramref name="end"/>, both included.</summary>
         public static BsonExpression Between(string field, BsonValue start, BsonValue end) => BsonExpression.Create(field + " BETWEEN @0 AND @1", start, end);
+        /// <summary>
+        /// Text that starts with <paramref name="value"/>. As in LiteDB.Query, % and _ in it stand for any text and any character,
+        /// and an empty one is refused: every text starts with it.
+        /// </summary>
+        public static BsonExpression StartsWith(string field, string value) => string.IsNullOrWhiteSpace(value)
+            ? throw new ArgumentNullException(nameof(value))
+            : BsonExpression.Create(field + " LIKE @0", new BsonValue(value + "%"));
         public static BsonExpression In(string field, IEnumerable<BsonValue> values) => BsonExpression.Create(field + " IN @0", new BsonArray(values));
     }
 }

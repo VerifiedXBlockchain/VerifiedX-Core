@@ -218,6 +218,72 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A start that was sent to a validator and never answered may have been taken there, and holds a place then. One that found no
+        /// connection was not, nor one last answered "too many".
+        /// </summary>
+        [Theory]
+        [InlineData("no answer", true)]
+        [InlineData("cut off", true)]
+        [InlineData("refused", false)]
+        [InlineData("unreachable", false)]
+        [InlineData("too many, then refused", false)]
+        [InlineData("too many, then no answer", true)]
+        public async Task AStart_WhoseAnswerIsLost_MayHaveBeenTaken(string how, bool mayBe)
+        {
+            using var waits = new Waits();
+            var prior = FrostMPCService.SigningHttpForTests;
+            var tries = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
+            using var client = new HttpClient(new SocketsHttpHandler
+            {
+                ConnectCallback = async (to, cancel) =>
+                {
+                    var now = how.StartsWith("too many") && tries.AddOrUpdate(to.DnsEndPoint.Host, 1, (_, n) => n + 1) == 1 ? "too many" : how.Split(", then ").Last();
+                    if (now == "unreachable") await Task.Delay(-1, cancel);
+                    if (now == "refused") throw new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.ConnectionRefused);
+                    return new Connection(now == "no answer" ? null : now == "cut off" ? "" : "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+            }) { Timeout = TimeSpan.FromSeconds(how.EndsWith("no answer") || how == "unreachable" ? 2 : 30) };
+            FrostMPCService.SigningHttpForTests = client;
+            try
+            {
+                var owner = FundedKey();
+                var uid = FrostDkgAttestation.NewContractUid(owner.Address);
+                var (attempt, auth) = (new FrostMPCService.DkgAttempt(), SignedBeforehand(owner, uid, null)[0]);
+                await FrostMPCService.BroadcastDKGStart(auth.SessionId, uid, owner.Address, AllFour(), 51, auth, attempt.Failed, null, attempt.Busy, attempt);
+                Assert.Equal(Enumerable.Repeat("did not answer the DKG start", 4), attempt.Failed.Values);
+                Assert.Equal(mayBe, attempt.SomeTookTheStart);
+            }
+            finally { FrostMPCService.SigningHttpForTests = prior; }
+        }
+
+        /// <summary>A connection that takes a request and then gives <paramref name="answer"/> and ends; with none, it stays silent.</summary>
+        private sealed class Connection : System.IO.Stream
+        {
+            private readonly System.IO.MemoryStream? _answer;
+            private readonly System.Threading.CancellationTokenSource _closed = new();
+            public Connection(string? answer) => _answer = answer == null ? null : new(Encoding.ASCII.GetBytes(answer));
+            public override async ValueTask<int> ReadAsync(Memory<byte> buffer, System.Threading.CancellationToken cancel = default)
+            {
+                if (_answer != null) return _answer.Read(buffer.Span);
+                try { await Task.Delay(-1, _closed.Token); } catch (OperationCanceledException) { }
+                throw new System.IO.IOException("closed");
+            }
+            public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, System.Threading.CancellationToken cancel = default) => default;
+            public override Task FlushAsync(System.Threading.CancellationToken cancel) => Task.CompletedTask;
+            protected override void Dispose(bool disposing) { _closed.Cancel(); base.Dispose(disposing); }
+            public override bool CanRead => true;
+            public override bool CanWrite => true;
+            public override bool CanSeek => false;
+            public override long Length => throw new NotSupportedException();
+            public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+            public override void Flush() { }
+            public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            public override long Seek(long offset, System.IO.SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+        }
+
+        /// <summary>
         /// A validator that was waited for, and is busy for another reason when it is asked again (too many signatures to check, say), is asked
         /// once more; and if it is busy then too, it is dropped. With many attempts or the few that an owner signed.
         /// </summary>
@@ -569,6 +635,55 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(hasAPlace || !feeCountsOn, waits.Seconds == 0);
             }
             finally { FrostMPCService.PlacesHeldForTests = null; }
+        }
+
+        /// <summary>
+        /// A wait begun while the fee counts ends with the block in which it counts no more: the next start is sent while validators
+        /// count it still. That is looked up once a block. A wait whose fee counts on goes to its end, and so does one before any is paid.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        [InlineData(null)]
+        public async Task AWaitOnceTheFeeIsPaid_EndsWithTheBlockInWhichItCountsNoMore(bool? countsOn)
+        {
+            var owner = FundedKey();
+            using var room = new FewPlaces(owner.Address);
+            var (paid, reads, readsBefore, readsWrong) = (0M, 0, -1, 0);
+            FrostSessionStorage.TicketFeesForTests = _ => { reads++; return paid; };
+            var tip = Globals.LastBlock;
+            using var waits = new Waits(seconds =>
+            {
+                if (readsBefore < 0) readsBefore = reads;
+                if (reads - readsBefore != (countsOn == null ? 0 : ((int)Math.Ceiling(seconds) - 1) / 10)) readsWrong++;
+                if (seconds % 10 != 0) return;
+                Globals.LastBlock = new VerifiedXCore.Models.Block { Height = Globals.LastBlock.Height + 1 };
+                if (seconds == 20 && countsOn == false) paid = 0M;
+            });
+            var all = Enumerable.Range(0, 6).Select(i => new VBTCValidator { ValidatorAddress = $"xW{i}", IPAddress = "127.0.0.1" }).ToList();
+            try
+            {
+                using var attempts = new EachAttempt((n, _) =>
+                {
+                    if (countsOn == null) n++;                                // none asks for a fee
+                    if (n == 2) return Refused("xW1", networkFull: true);
+                    if (n > 3) return null;
+                    var attempt = new FrostMPCService.DkgAttempt { Error = "failed", Began = n == 3 };
+                    foreach (var address in n == 1 ? new[] { "xW0", "xW1", "xW2" } : new[] { "xW4", "xW5" })
+                        attempt.Failed[address] = n == 1 ? FrostMPCService.PriorityFeeNeededFailure : "did not finish the key ceremony";
+                    if (n == 1) attempt.Busy.UnionWith(attempt.Failed.Keys);
+                    return attempt;
+                });
+                var uid = FrostDkgAttestation.NewContractUid(owner.Address);
+                var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, all, 51, participantShortfall: AllOfFour,
+                    payPriorityFee: () => { paid = FrostSessionStorage.DkgPriorityFeePerPlace; return Task.FromResult(true); },
+                    preSignedAuths: SignedBeforehand(owner, uid, CoordinatorKeyFor(uid)).Take(6).ToList());
+                Assert.True(run.Result != null, run.Error);
+                Assert.Equal((countsOn == null ? 3 : 4, 0), (attempts.Asked.Count, readsWrong));
+                if (countsOn == false) Assert.Equal(20, waits.Seconds);
+                else Assert.InRange(waits.Seconds, 30, 150);
+            }
+            finally { Globals.LastBlock = tip; }
         }
 
         /// <summary>
