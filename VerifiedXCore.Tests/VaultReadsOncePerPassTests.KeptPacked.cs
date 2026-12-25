@@ -31,6 +31,11 @@ namespace VerifiedXCore.Tests
             return (vault.Uid, vault.Script);
         }
 
+        /// <summary>A vault's kept set read and its index by destination built, nothing of either left on the caller's stack.</summary>
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private void IndexBuilt(string uid, long from, long vfxHeight) =>
+            KeptPaymentsCache.Reduced(KeptPaymentsCache.PackedSeenSince(uid, from, vfxHeight, null), Destination.ToHex(), new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+
         [Fact]
         public async Task KeptPaymentsInMemory_HoldAnOrdinaryOutputInAboutItsSizeOnBitcoin_CountedAsTheHeapHoldsThem()
         {
@@ -42,6 +47,8 @@ namespace VerifiedXCore.Tests
             var read = KeptPaymentsCache.SeenSince(vault.Uid, from, Tip + 1, null);
             Assert.Equal(payments, read.Count);
             read = null;
+            // Their index by destination built too: it is counted with them from when they are kept.
+            IndexBuilt(vault.Uid, from, Tip + 1);
             KeptPaymentsCache.NextBlockForTests(); // what the block made of them let go: what is kept from block to block stays
             GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
             var holding = GC.GetTotalMemory(true);
@@ -50,9 +57,9 @@ namespace VerifiedXCore.Tests
             GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
             var grown = holding - GC.GetTotalMemory(true);
             Assert.Equal(payments, transactions);
-            // 34 bytes an output on Bitcoin (a value, the script's length and 25 bytes of script).
+            // 34 bytes an output on Bitcoin (a value, the script's length and 25 bytes of script), and 8 for its place in the index.
             var perOutput = counted / (double)(payments * (outputsEach + 1));
-            Assert.True(perOutput < 45, $"{perOutput:F1} bytes counted an output");
+            Assert.True(perOutput < 53, $"{perOutput:F1} bytes counted an output");
             Assert.True(counted >= grown * 0.9 && counted <= grown * 1.6, $"{counted} bytes counted, it held {grown}");
         }
 

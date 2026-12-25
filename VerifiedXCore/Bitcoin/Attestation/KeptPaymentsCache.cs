@@ -798,7 +798,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         private static long BytesOf(PackedPayment payment) =>
             160 + 8 + Str(payment.Id) + Str(payment.Txid) + Str(payment.SmartContractUID) + Str(payment.ReportHash) + Str(payment.ClaimedByRef) + Str(payment.TxKey)
-            + (payment.Inputs is { } inputs ? 24 + inputs.Length : 32 + payment.OddInputs!.Sum(i => 8 + Str(i)));
+            + (payment.Inputs is { } inputs ? 24 + inputs.Length : 32 + payment.OddInputs!.Sum(i => 8 + Str(i))) + IndexBytesOf(payment);
+
+        /// <summary>The most a payment takes in its set's index by destination once built (<see cref="IndexOf"/>): counted with it from the start.</summary>
+        private static long IndexBytesOf(PackedPayment payment)
+        {
+            var bytes = 4L;
+            foreach (var sats in payment.Outputs.Sats) if (sats >= BtcCanonicalWithdrawal.DustSats) bytes += 8;
+            return bytes;
+        }
 
         private static long Str(string? text) => text == null ? 0 : 24 + 2L * text.Length;
 
