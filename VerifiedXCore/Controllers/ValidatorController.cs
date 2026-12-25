@@ -1353,13 +1353,14 @@ namespace VerifiedXCore.Controllers
 
         /// <summary>
         /// Wave 5: producer-readiness signal. Casters query this before finalizing a winner —
-        /// a node mid-recovery answers "false" and is skipped instead of wasting a round.
+        /// a node mid-recovery answers "false" and is skipped instead of wasting a round. A caster that asks with
+        /// <paramref name="probation"/> is told "probation" by a node only its state probation holds back; any other is told "false".
         /// </summary>
         [HttpGet]
         [Route("ProducerReady")]
-        public ActionResult<string> ProducerReadyCheck()
+        public ActionResult<string> ProducerReadyCheck([FromQuery] bool probation = false)
         {
-            return Ok(Globals.ProducerReady ? "true" : "false");
+            return Ok(Globals.ProducerReady ? "true" : probation && Globals.ReadyButForProbation ? ProofUtility.OnProbationAnswer : "false");
         }
 
         /// <summary>

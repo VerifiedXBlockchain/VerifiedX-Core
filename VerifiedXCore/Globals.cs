@@ -2972,19 +2972,27 @@ namespace VerifiedXCore
         /// (resync, fork recovery/reorg, snapshot restore, state probation, or unsynced) so
         /// casters exclude it from winner selection — no timers, clears itself when recovery
         /// completes. Round-retry + shared exclusion remain the backstop for mid-round failures.</summary>
-        public static bool ProducerReady =>
+        public static bool ProducerReady => ReadyButForProbation && !Services.BlockValidatorService.GetProbationStatus().Active;
+
+        /// <summary>
+        /// <see cref="ProducerReady"/> leaving the state probation aside. A node held back by that alone can serve a block, so
+        /// casters take it when too many are on probation at once to pass them all over (ProofUtility.PassedOverOnProbation).
+        /// One that judges no block until its state is repaired cannot.
+        /// </summary>
+        public static bool ReadyButForProbation =>
             !IsResyncing
             && IsChainSynced
             && !IsDeparting
             && !Utilities.ForkRecoveryUtility.IsRecoveryInProgress
             && !Utilities.SnapshotRestoreUtility.IsRestoreRunning
             && !Utilities.SnapshotRestoreUtility.StateDestroyedByFailedRestore
-            && !Services.BlockValidatorService.GetProbationStatus().Active
             // It judges no block while its withdrawal store is rebuilt or left unfinished.
             && !Bitcoin.Services.VBTCWithdrawalStoreRebuildService.IsRunning
             // STALL-RESOLVE: a node whose tip has not moved while the network is ahead is
             // stranded on a dead branch — casters must not select it as a winner.
             && !Services.ForkDetectionService.IsStalled
+            && Services.StateTreiStatusService.SlashDigestOutvoted() == null
+            && !Services.StateTreiStatusService.HeldForBurnRepair()
             && ProofVerifierReady;
 
         /// <summary>

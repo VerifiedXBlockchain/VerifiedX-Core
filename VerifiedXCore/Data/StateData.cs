@@ -270,11 +270,14 @@ namespace VerifiedXCore.Data
         /// a fault of this node (<see cref="IsNodeLocalFault"/>), except a record refused for its size. A node has a record
         /// only for a vault its wallet owns or holds vBTC of, and applies the same block in full without one.
         /// </summary>
-        internal static bool IsWalletRecordFault(Exception? ex)
+        internal static bool IsWalletRecordFault(Exception? ex) => !IsRefusedForItsSize(ex) && IsNodeLocalFault(ex);
+
+        /// <summary>Whether <see cref="IsDocumentTooLarge"/> is at the bottom of <paramref name="ex"/>, as writers rethrow it.</summary>
+        private static bool IsRefusedForItsSize(Exception? ex)
         {
             for (var e = ex; e != null; e = e.InnerException)
-                if (IsDocumentTooLarge(e)) return false;
-            return IsNodeLocalFault(ex);
+                if (IsDocumentTooLarge(e)) return true;
+            return false;
         }
 
         /// <summary>The message prefix of LiteDB's internal consistency check (ENSURE) in the bundled 5.0.15.</summary>
@@ -1594,7 +1597,12 @@ namespace VerifiedXCore.Data
                     if (IsNodeLocalFault(ex))
                     {
                         appliedCleanly = false;
-                        StateTreiStatusService.SetFailed($"Reserve settlement {rtx.Hash} failed on this node: {ex.Message}");
+                        var failure = $"Reserve settlement {rtx.Hash} failed on this node: {ex.Message}";
+                        // Half settled it is settled over again a block later, and settled late it may meet another state than on
+                        // the other nodes: clean blocks do not put either right. A write refused for its size is refused on every
+                        // node alike: none falls behind the others by it, and marked for repair no caster would be left to cast.
+                        if (IsRefusedForItsSize(ex)) StateTreiStatusService.SetFailed(failure);
+                        else StateTreiStatusService.SetIncompleteApply(failure);
                     }
                 }
             }
