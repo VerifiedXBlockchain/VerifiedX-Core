@@ -114,21 +114,11 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>
-        /// The Bitcoin transactions that paid bridge exits (recorded from the chain on every node when the exit completes).
-        /// An exit spends the same vaults; its outflow is carried by the exit's lock debit, never by a withdrawal add-back.
+        /// Those of <paramref name="among"/> that paid bridge exits (recorded from the chain on every node when the exit
+        /// completes). An exit spends the same vaults; its outflow is carried by the exit's lock debit, never by a withdrawal
+        /// add-back. Only the exits these transactions paid are read, not every exit there ever was.
         /// </summary>
-        public static HashSet<string> BridgeExitTxIds()
-        {
-            var set = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var exit in VBTCBridgeBtcExitState.GetCollection().FindAll())
-            {
-                if (string.IsNullOrWhiteSpace(exit.BtcTxHash) || exit.IsFailedRecord)
-                    continue;
-                foreach (var part in exit.BtcTxHash.Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries))
-                    set.Add(Txid(part));
-            }
-            return set;
-        }
+        public static HashSet<string> BridgeExitTxIds(IEnumerable<string?> among) => VBTCBridgeBtcExitState.TxidsThatPaidAnExit(among.Select(Txid));
 
         /// <summary>The Completed withdrawals on <paramref name="scUID"/> that the owner add-back counts, with their Bitcoin txids and destinations.</summary>
         public static List<Candidate> Candidates(string scUID, long currentHeight)
@@ -146,8 +136,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         /// <param name="depositAddress">The vault's deposit address, for who has it already: finding it can take a run of the vault's code.</param>
         /// <param name="share">For a pass over vaults: its share, in which the lookups do not count.</param>
-        /// <param name="bridgeExitTxIds">For a pass over vaults: <see cref="BridgeExitTxIds"/>, read once for all of them.</param>
-        public static async Task<decimal?> NotYetCountedAmountAsync(string scUID, long currentHeight, string? depositAddress = null, VBTCChainView.PassShare? share = null, Lazy<HashSet<string>>? bridgeExitTxIds = null)
+        public static async Task<decimal?> NotYetCountedAmountAsync(string scUID, long currentHeight, string? depositAddress = null, VBTCChainView.PassShare? share = null)
         {
             List<Candidate> candidates;
             string? deposit;
@@ -158,7 +147,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (candidates.Count == 0)
                     return 0M;
                 deposit = depositAddress ?? ResolveDepositAddress(scUID);
-                exits = bridgeExitTxIds?.Value ?? BridgeExitTxIds();
+                exits = BridgeExitTxIds(candidates.Select(c => c.BtcTxId));
             }
             catch (Exception ex)
             {
@@ -243,7 +232,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 var db = VBTCWithdrawalRequest.GetVBTCWithdrawalRequestDb();
                 if (db == null) return false;
                 var wanted = Txid(btcTxHash);
-                var other = db.Query().Where(x => x.IsCompleted && x.BTCTxHash != null).ToList()
+                var other = VBTCWithdrawalRequest.CompletedRowsNaming(db, wanted)
                     .FirstOrDefault(x => string.Equals(Txid(x.BTCTxHash), wanted, StringComparison.Ordinal)
                                          && !string.Equals(x.TransactionHash, requestHash, StringComparison.Ordinal));
                 if (other == null) return false;
@@ -267,7 +256,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 return $"Bitcoin transaction {txid} already completed withdrawal {usedBy}; a transaction pays one withdrawal.";
             try
             {
-                if (BridgeExitTxIds().Contains(txid))
+                if (BridgeExitTxIds(new[] { txid }).Contains(txid))
                     return $"Bitcoin transaction {txid} paid a bridge exit; it cannot complete a withdrawal.";
             }
             catch { }

@@ -184,6 +184,12 @@ namespace VerifiedXCore.Data
             // A request's UniqueId is looked up under its requester and contract; a requester's other rows are never deleted.
             try { VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.EnsureKeyHashes(DB_VBTCWithdrawalRequests); }
             catch (Exception ex) { ErrorLogUtility.LogError($"Withdrawal request key index: {ex.Message}", caller); }
+            // Whether a Bitcoin transaction already completed a withdrawal is asked when another completion names it.
+            try { vbtcWithdrawalRequests.EnsureIndex(VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.CompletedTxidIndexName, VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.CompletedTxidIndexExpression); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Withdrawal request Bitcoin transaction index: {ex.Message}", caller); }
+            // And whether it paid a bridge exit: those records are in the same database.
+            try { DB_VBTCWithdrawalRequests.GetCollection(VerifiedXCore.Bitcoin.Models.VBTCBridgeBtcExitState.CollectionName).EnsureIndex(VerifiedXCore.Bitcoin.Models.VBTCBridgeBtcExitState.PaidByIndexName, BsonExpression.Create(VerifiedXCore.Bitcoin.Models.VBTCBridgeBtcExitState.PaidByIndexExpression)); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Bridge exit Bitcoin transaction index: {ex.Message}", caller); }
             // The bridge's records of a burn, in the same database: looked up by the burn's id, in whatever form it was written.
             VerifiedXCore.Bitcoin.Models.BridgeBurnIndex.Ensure(DB_VBTCWithdrawalRequests, caller);
         }
@@ -516,6 +522,7 @@ namespace VerifiedXCore.Data
             DB_Privacy.Rollback();
             DB_BtcAttest.Rollback();
             VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.NoteScriptsWritten(); // vault key rows written in the rolled-back writes are gone
+            VerifiedXCore.Bitcoin.Attestation.GiveBackLocks.Forget(); // and locks, exits and their parts
             VerifiedXCore.Bitcoin.Attestation.BtcReportSignatures.ForgetSignerSets(); // so is a signer set written in them
         }
 
