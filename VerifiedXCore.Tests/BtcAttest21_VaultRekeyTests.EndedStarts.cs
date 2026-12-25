@@ -164,6 +164,60 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>A move's start signed by a coordinator the owner delegated to, over a session id the owner signed <paramref name="ownerSecondsAgo"/> ago.</summary>
+        /// <summary>
+        /// What reaches the last attempt while the next one's place is settled. With its last share it finishes at once: it is kept as it is, the next one is
+        /// refused, and is taken when it is sent again once the place is free. One that does not have them all is ended, and takes no share any more.
+        /// </summary>
+        [Theory]
+        [InlineData("its last share", false)]
+        [InlineData("its key", false)]
+        [InlineData("one share of several", true)]
+        [InlineData("its end", true)]
+        public async Task WhatReachesTheLastAttempt_WhileTheNextIsSettled_DecidesWhichIsKept(string meanwhile, bool takesIt)
+        {
+            await InAnS3CMovesRekeyRoom(async (vault, key, pool, client) =>
+            {
+                var before = RekeyStartOf(key, vault, Minter, pool, secondsAgo: 40);
+                var (taken, why) = await Send(client, "start", before);
+                Assert.True(taken == HttpStatusCode.OK, why);
+                var others = OthersHoldTheRekeyPlaces(pool, null, free: 1);
+                var last = FrostSessionStorage.DKGSessions[before.SessionId];
+                var dealers = pool.Where(p => p != Globals.ValidatorAddress).ToList();
+                Assert.True(dealers.Count > 1);
+
+                // The size of the room is read again after the last attempt was chosen to give its place.
+                var (size, reached) = (FrostSessionStorage.CeremonyValidatorsForTests!, false);
+                FrostSessionStorage.CeremonyValidatorsForTests = () =>
+                {
+                    if (!reached && !FrostSessionStorage.DKGSessions.ContainsKey(before.SessionId))
+                    {
+                        reached = true;
+                        if (meanwhile == "its end") Assert.True(FrostSessionStorage.AbortDkg(last));
+                        else foreach (var dealer in meanwhile == "one share of several" ? dealers.Take(1) : dealers) Assert.True(FrostSessionStorage.TakeDkgShare(last, dealer, "share"));
+                        if (meanwhile == "its key") last.IsCompleted = true;
+                    }
+                    return size();
+                };
+                var next = RekeyStartOf(key, vault, Minter, pool);
+                var (status, body) = await Send(client, "start", next);
+
+                Assert.True(reached);
+                Assert.True(status == (takesIt ? HttpStatusCode.OK : HttpStatusCode.TooManyRequests), $"{status}: {body}");
+                Assert.Equal((takesIt, !takesIt), (FrostSessionStorage.DKGSessions.ContainsKey(next.SessionId), FrostSessionStorage.DKGSessions.ContainsKey(before.SessionId)));
+                Assert.Equal((takesIt, takesIt ? 0 : dealers.Count), (last.IsAborted, last.ReceivedSharesJson.Count));
+                Assert.All(others, s => Assert.False(s.IsAborted));
+                if (takesIt) Assert.False(FrostSessionStorage.TakeDkgShare(last, dealers[1], "share"));
+                else
+                {
+                    Assert.NotNull(last.Round1SecretPackage);
+                    last.IsCompleted = true;
+                    var (again, reason) = await Send(client, "start", next);
+                    Assert.True(again == HttpStatusCode.OK, reason);
+                    Assert.True(FrostSessionStorage.DKGSessions.ContainsKey(before.SessionId));
+                }
+            });
+        }
+
         private static FrostDKGStartRequest DelegatedMoveStart(VaultDepositScriptRow key, string vault, V owner, List<string> pool, FrostCoordinatorKey coordinator, string uid, int ownerSecondsAgo, int secondsAgo)
         {
             var now = TimeUtil.GetTime();
