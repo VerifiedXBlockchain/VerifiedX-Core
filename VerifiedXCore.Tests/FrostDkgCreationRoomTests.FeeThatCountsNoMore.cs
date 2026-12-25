@@ -270,6 +270,58 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Validators that stay without room are asked in turns: those asked next are not always those that just refused for want of the dropped
+        /// fee. It is mined again all the same, before they are asked, and before the last attempt is over.
+        /// </summary>
+        [Theory]
+        [InlineData(16)]
+        [InlineData(17)]
+        [InlineData(18)]
+        [InlineData(19)]
+        public async Task AFeeDroppedDuringTheLastAttempt_IsMinedAgain_WhoeverIsAskedNext(int turnsFrom)
+        {
+            FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
+            var owner = NewKey();
+            Holds(owner.Address, 10M);
+            using var chain = new Miner(owner.Address);
+            var (last, dropped, priorTime, signed, sentAt) = (FrostMPCService.MaxDkgAttempts(5), new List<Transaction>(), Globals.BlockTime, SignedFee(owner), Globals.LastBlock.Height);
+            Globals.BlockTime = 1;                                                              // no block comes, and is waited for a moment: the fee counts to the end
+            var validators = Enumerable.Range(0, 20).Select(i => new VBTCValidator { ValidatorAddress = $"xV{i:D2}", IPAddress = "127.0.0.1" }).ToList();
+            var (attempts, withoutTheFee) = (0, 0);
+            FrostMPCService.AttemptRunnerForTests = (_, _, participants, _, _) =>
+            {
+                attempts++;
+                var asked = participants.Select(v => v.ValidatorAddress).ToList();
+                var attempt = new FrostMPCService.DkgAttempt { Error = "places full" };
+                attempt.KeepPlaces.UnionWith(asked);
+                if (attempts == last) dropped = chain.Drop(1);
+                var feeCounts = FrostSessionStorage.LeaderTicketNow(owner.Address) >= 1M;
+                if (dropped.Count > 0 && attempts > last && !feeCounts) withoutTheFee++;
+                foreach (var address in asked)
+                {
+                    // Three of the five it can spare are gone from the start, and every other one asks for the fee.
+                    if (attempts == 1 && address is "xV17" or "xV18" or "xV19") { attempt.Failed[address] = "did not answer the DKG start"; continue; }
+                    var full = attempts == 1 || (!(feeCounts && dropped.Count > 0)
+                        && (address is "xV00" or "xV02" || (address == "xV03" && attempts < turnsFrom) || (address == "xV01" && attempts > turnsFrom)));
+                    if (!full) continue;
+                    attempt.Failed[address] = feeCounts ? "refused the DKG start (HTTP 429)" : FrostMPCService.PriorityFeeNeededFailure;
+                    attempt.Busy.Add(address);
+                }
+                if (attempt.Failed.Count == 0) attempt.Result = new FrostDKGResult { TaprootAddress = "tb1q", ParticipantAddresses = asked };
+                return Task.FromResult(attempt);
+            };
+            try
+            {
+                var run = await chain.Until(FrostMPCService.CoordinateDKGCeremony("c", owner.Address, validators, 51,
+                    participantShortfall: count => count >= 15 ? null : $"Only {count}.", payPriorityFee: () => DkgPriorityFee.SendAndWaitAsync(signed, sentAt)));
+                Assert.Equal(2, dropped.Count);
+                Assert.Equal((true, last + 1, 0), (run.Result != null, run.Attempts, withoutTheFee));
+                Assert.Equal((1M, 0), (chain.Paid, chain.Waiting().Count));
+            }
+            finally { (FrostMPCService.AttemptRunnerForTests, Globals.BlockTime) = (null, priorTime); }
+        }
+
+        /// <summary>
         /// A creation with few attempts left waits many blocks between them. The fee is looked for meanwhile: dropped, it is sent again with the next
         /// block, not once the wait is over.
         /// </summary>

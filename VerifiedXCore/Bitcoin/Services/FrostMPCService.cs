@@ -943,11 +943,13 @@ namespace VerifiedXCore.Bitcoin.Services
                         LogUtility.Log($"[FROST MPC] {asking} validator(s) asked for the priority fee; " +
                             (paid ? "sent and mined, running again with them." : "it could not be paid."), "FrostMPCService.CoordinateDKGCeremony");
                     }
-                    else if (feePaid && back.Any(sits => refusedLast.Contains(sits.Key)))
+                    else if (feePaid && refusedLast.Count > 0)
                     {
-                        await WaitToAskAgain();                                // after one for places (above) too: that is not spread over the fee's blocks
+                        // After a wait for places (above) too: that is not spread over the fee's blocks. Others than those that just refused are asked at once.
+                        if (back.Any(sits => refusedLast.Contains(sits.Key))) await WaitToAskAgain();
                         refusedLast.Clear();
-                        // Refused all the same: the chain may have dropped the block with the fee since. It counts nowhere until it is mined again.
+                        // Refused all the same: the chain may have dropped the block with the fee since. It counts nowhere until it is mined again,
+                        // whoever is asked next.
                         if (DkgPriorityFee.Dropped(paidWith) is { Count: > 0 } dropped)
                         {
                             progressCallback?.Invoke(0, 5);
