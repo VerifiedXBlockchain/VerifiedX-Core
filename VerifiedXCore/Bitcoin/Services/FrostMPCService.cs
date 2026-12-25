@@ -728,12 +728,19 @@ namespace VerifiedXCore.Bitcoin.Services
             // Not past the time its owner's signatures are good for, nor once the fee it paid counts no more: neither start would be taken.
             var startsGoodUntil = StartsGoodUntil(preSignedAuths);
             double LeftToWait() => feePaid && PaidAlready() <= 0M ? 0 : Math.Min(WaitForPlacesSeconds - waited, (startsGoodUntil - 30 - TimeUtil.GetTime()) ?? double.MaxValue);
+            // It ends with the block in which the fee counts no more here: validators count it for some blocks after, and the next start is sent in these.
             async Task Wait(double seconds)
             {
                 waited += seconds;
                 progressCallback?.Invoke(0, 5);
+                var tip = Globals.LastBlock?.Height;
                 for (var left = seconds; left > 0 && stillWanted?.Invoke() != false; left -= 1)
+                {
                     await WaitBetweenAttempts(TimeSpan.FromSeconds(Math.Min(1, left)));
+                    if (!feePaid || Globals.LastBlock?.Height == tip) continue;
+                    tip = Globals.LastBlock?.Height;                           // read once a block: it goes through those that the fee counts in
+                    if (PaidAlready() <= 0M) return;
+                }
             }
             // Few starts signed beforehand: none is spent on asking a validator again at once that said its network has too many, if it can be waited for.
             var fewSigned = attempts <= MaxPreSignedDkgAttempts;

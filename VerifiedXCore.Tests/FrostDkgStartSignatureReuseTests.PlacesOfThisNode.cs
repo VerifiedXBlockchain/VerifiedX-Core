@@ -638,6 +638,55 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A wait begun while the fee counts ends with the block in which it counts no more: the next start is sent while validators
+        /// count it still. That is looked up once a block. A wait whose fee counts on goes to its end, and so does one before any is paid.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        [InlineData(null)]
+        public async Task AWaitOnceTheFeeIsPaid_EndsWithTheBlockInWhichItCountsNoMore(bool? countsOn)
+        {
+            var owner = FundedKey();
+            using var room = new FewPlaces(owner.Address);
+            var (paid, reads, readsBefore, readsWrong) = (0M, 0, -1, 0);
+            FrostSessionStorage.TicketFeesForTests = _ => { reads++; return paid; };
+            var tip = Globals.LastBlock;
+            using var waits = new Waits(seconds =>
+            {
+                if (readsBefore < 0) readsBefore = reads;
+                if (reads - readsBefore != (countsOn == null ? 0 : ((int)Math.Ceiling(seconds) - 1) / 10)) readsWrong++;
+                if (seconds % 10 != 0) return;
+                Globals.LastBlock = new VerifiedXCore.Models.Block { Height = Globals.LastBlock.Height + 1 };
+                if (seconds == 20 && countsOn == false) paid = 0M;
+            });
+            var all = Enumerable.Range(0, 6).Select(i => new VBTCValidator { ValidatorAddress = $"xW{i}", IPAddress = "127.0.0.1" }).ToList();
+            try
+            {
+                using var attempts = new EachAttempt((n, _) =>
+                {
+                    if (countsOn == null) n++;                                // none asks for a fee
+                    if (n == 2) return Refused("xW1", networkFull: true);
+                    if (n > 3) return null;
+                    var attempt = new FrostMPCService.DkgAttempt { Error = "failed", Began = n == 3 };
+                    foreach (var address in n == 1 ? new[] { "xW0", "xW1", "xW2" } : new[] { "xW4", "xW5" })
+                        attempt.Failed[address] = n == 1 ? FrostMPCService.PriorityFeeNeededFailure : "did not finish the key ceremony";
+                    if (n == 1) attempt.Busy.UnionWith(attempt.Failed.Keys);
+                    return attempt;
+                });
+                var uid = FrostDkgAttestation.NewContractUid(owner.Address);
+                var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, all, 51, participantShortfall: AllOfFour,
+                    payPriorityFee: () => { paid = FrostSessionStorage.DkgPriorityFeePerPlace; return Task.FromResult(true); },
+                    preSignedAuths: SignedBeforehand(owner, uid, CoordinatorKeyFor(uid)).Take(6).ToList());
+                Assert.True(run.Result != null, run.Error);
+                Assert.Equal((countsOn == null ? 3 : 4, 0), (attempts.Asked.Count, readsWrong));
+                if (countsOn == false) Assert.Equal(20, waits.Seconds);
+                else Assert.InRange(waits.Seconds, 30, 150);
+            }
+            finally { Globals.LastBlock = tip; }
+        }
+
+        /// <summary>
         /// Two kinds of validators refuse once the fee is paid: one is at its network's most, others stay full. Whichever has a place first is
         /// asked in time. Asked alone, those that stayed full used up every attempt there was; and they are not left out for the other, above all not
         /// where that one would not be enough.
