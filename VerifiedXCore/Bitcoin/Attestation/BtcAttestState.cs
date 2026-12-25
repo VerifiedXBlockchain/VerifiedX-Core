@@ -1821,7 +1821,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static IEnumerable<(VaultPaymentRow? Row, long Height, string Key)> EachPaymentChangedAfter(string scUID, long afterHeight, string? afterKey, long seenFrom, LiteDatabase? db = null)
         {
             // From the window's first block at the earliest: a payment last written before it was seen before it too (a write never comes
-            // before its sight), so it is none of the window's, and a pass walked every one the vault ever kept.
+            // before its sight), so it is none of the window's.
             if (afterHeight < seenFrom) (afterHeight, afterKey) = (seenFrom, null);
             var d = db ?? Db;
             var collation = d.Collation;

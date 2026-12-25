@@ -455,7 +455,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// they were kept (a new key's address is known once its ceremony is done, before the re-key is mined): the only payments whose answer
         /// a new key changes (an output to the vault's own key is change, not paid out). Found by script (BtcAttestStore.PaymentsPayingKeyScript),
         /// all of them read and counted, and null, so the pass starts again, when a key row went or more than <see cref="MarkUnits"/> pay the new
-        /// keys. Started again at every re-key, a pass of three parts or more never ended while an owner re-keyed by turns.
+        /// keys.
         /// </summary>
         private static List<VaultPaymentRow>? PaymentsPayingNewKeys(string vault, int markKeys, int keys, long vfxHeight, LiteDatabase? db, ref long units)
         {

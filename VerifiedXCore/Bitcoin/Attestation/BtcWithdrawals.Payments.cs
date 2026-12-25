@@ -1415,7 +1415,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// From Globals.WithdrawalMatchBudgetHeight, right before a kept payment is claimed for a row: its row read from the store, once, by
         /// id. One claimed by another row or dropped is not claimed, whatever the copy that offered it says (a view, a part's packing, a
-        /// read kept for a pass): the one failure here that pays Bitcoin twice. Below the height as before.
+        /// read kept for a pass). Below the height as before.
         /// </summary>
         private static bool ClaimableNow(VaultPaymentRow payment, VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db)
         {

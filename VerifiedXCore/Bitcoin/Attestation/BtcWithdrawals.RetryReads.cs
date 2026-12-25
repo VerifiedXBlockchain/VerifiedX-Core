@@ -409,8 +409,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// is counted, the retry and a part after one row at least; a piece that cannot be cut
         /// (one row's try, one settlement) may pass the half once. What passes it comes off this half, never off the other: the block's own
         /// requests can always count the budget less what the start counted, and never less than the other half (<see cref="PinBudgetSpent"/>).
-        /// Counted apart, two vaults' kept payments, one with rows waiting and one with rows held, took the whole budget before the block's own
-        /// requests, block after block while the retry went on. In all a block counts at most its budget and two such pieces.
+        /// In all a block counts at most its budget and two such pieces.
         /// </summary>
         public const int StartShare = PinCoinReadBudget / 2;
         private static long StartShareNow => (PinCoinReadBudgetForTests ?? PinCoinReadBudget) / 2;
@@ -461,8 +460,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// What matching a row counts besides <see cref="PinMatchCharge"/>: one for each open kept payment to its address, and from
         /// Globals.WithdrawalMatchBudgetHeight one more for every <see cref="OutputsPerUnit"/> outputs of at least dust they pay it
-        /// (<see cref="OutputsTo"/>): the views a row is matched to are made output by output, and rows to two addresses by turns made them
-        /// again for every row, 21 million outputs in a block counted as 50,000. For a close, once a block for each vault and address: the
+        /// (<see cref="OutputsTo"/>): the views a row is matched to are made output by output. For a close, once a block for each vault and address: the
         /// closes after it to the same address go through the same list, read once and kept.
         /// </summary>
         private static long OpenPaymentsCharge(VaultWithdrawalRow row, List<VaultPaymentRow> kept, LiteDatabase? db)
