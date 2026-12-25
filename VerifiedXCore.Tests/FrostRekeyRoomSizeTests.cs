@@ -96,6 +96,37 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// A block becomes the tip before its state is applied, and a branch can have another block at the same height. A count read before
+        /// the state was there, or on the other branch, is not the one of this block: it is read again.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void TheDueKeys_AreReadAgain_OnceTheBlocksStateIsApplied_AndForAnotherBlockAtItsHeight(bool anotherBlock)
+        {
+            var (priorTip, priorApplied) = (Globals.LastBlock, VerifiedXCore.Data.StateData.StateAppliedThrough);
+            var (due, reads) = (60, 0);
+            try
+            {
+                FrostSessionStorage.ForgetDueKeys();
+                FrostSessionStorage.DueKeysReadForTests = () => { reads++; return due; };
+                VerifiedXCore.Data.StateData.NoteStateAppliedThrough(anotherBlock ? 700_001 : 700_000);
+                Globals.LastBlock = new VerifiedXCore.Models.Block { Height = 700_001, Hash = "one" };
+                Assert.Equal((120, 120, 1), (FrostSessionStorage.RekeyRoomSize(), FrostSessionStorage.RekeyRoomSize(), reads));
+
+                due = 80;
+                if (anotherBlock) Globals.LastBlock = new VerifiedXCore.Models.Block { Height = 700_001, Hash = "another" };
+                else VerifiedXCore.Data.StateData.NoteStateAppliedThrough(700_001);
+                Assert.Equal((160, 160, 2), (FrostSessionStorage.RekeyRoomSize(), FrostSessionStorage.RekeyRoomSize(), reads));
+            }
+            finally
+            {
+                Globals.LastBlock = priorTip;
+                VerifiedXCore.Data.StateData.NoteStateAppliedThrough(priorApplied);
+            }
+        }
+
         [Fact]
         public void ARoomFullAtTheOldSize_TakesAnotherStart_WhenMoreKeysAreDue()
         {
