@@ -239,6 +239,99 @@ namespace VerifiedXCore.Tests
             Assert.True(await TransactionData.DoubleSpendReplayCheck(Recover(1)));
         }
 
+        // ── A second call of an NFT its sender already moves ───────────────────────────────────────
+
+        [Theory]
+        [InlineData("Transfer()", TransactionType.NFT_TX, "Transfer()", TransactionType.NFT_TX)]
+        [InlineData("Transfer()", TransactionType.NFT_TX, "Burn()", TransactionType.NFT_BURN)]
+        [InlineData("Burn()", TransactionType.NFT_BURN, "Transfer()", TransactionType.NFT_TX)]
+        public async Task SendRawTransaction_ASecondMoveOfAnNftWhoseFirstWaits_AnswersNotBroadcast_AsPeersRefuseIt(string first, TransactionType firstType, string second, TransactionType secondType)
+        {
+            var waiting = CallNft(first, firstType, 0);
+            await Waits(waiting);
+
+            var message = await IsRefusedHereAndByAPeer(CallNft(second, secondType, 1));
+
+            Assert.Contains(waiting.Hash, message);
+            Assert.DoesNotContain("again", message); // once the first is mined the sender no longer has it
+            Assert.Equal(waiting.Hash, Assert.Single(await TransactionData.ProcessTxPool()).Hash); // proposed: beside a second one neither was
+        }
+
+        private Transaction Offer(string contract) => Signed(TransactionType.NFT_SALE, 0M, 1, new { Function = "M_Sale_Start()", ContractUID = contract, NextOwner = _other.Address, SoldFor = 1M });
+
+        /// <summary>
+        /// Which calls of one contract follow another of its sender's that waits. The two that are mined one after the other, a
+        /// Transfer() after an Update(), stay possible; what can not follow is refused, whatever the case its contract is written in.
+        /// </summary>
+        [Fact]
+        public async Task ACallOfAContract_IsRefusedBesideAWaitingOneItCanNotFollow_AndNoOther()
+        {
+            async Task<bool> Follows(Transaction waiting, Transaction next)
+            {
+                TransactionData.GetPool().DeleteAll();
+                TransactionData.GetPool().InsertSafe(waiting);
+                var refused = await TransactionData.DoubleSpendReplayCheck(next);
+                Assert.Equal(refused, TransactionData.PendingOverspendReason(next) != null);
+                Assert.False(await TransactionData.DoubleSpendReplayCheck(next, skipDebitGuard: true)); // a producer has its own rule for the pair, which deletes neither
+                return !refused;
+            }
+            Transaction Call(string function, long nonce, string contract = Nft) => Signed(TransactionType.NFT_TX, 0M, nonce, new[] { new { Function = function, ContractUID = contract } });
+            const string other = "8f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f:1790500004";
+
+            Assert.False(await Follows(Call("Transfer()", 0), Call("Update()", 1)));
+            Assert.False(await Follows(Call("Transfer()", 0), Call("Transfer()", 1, Nft.ToUpperInvariant())));
+            Assert.False(await Follows(Call("Transfer()", 0), Offer(Nft)));
+            Assert.False(await Follows(Offer(Nft), Call("Transfer()", 2)));
+
+            Assert.True(await Follows(Call("Update()", 0), Call("Transfer()", 1)));
+            Assert.True(await Follows(Call("Update()", 0), Call("Update()", 1)));
+            Assert.False(await Follows(Offer(Nft), Call("Update()", 2)));
+            Assert.True(await Follows(Offer(Nft), Call("Update()", 2, other)));
+            Assert.True(await Follows(Call("Transfer()", 0), Call("Transfer()", 1, other)));
+            Assert.True(await Follows(Call("Transfer()", 0), Signed(TransactionType.NFT_SALE, 0M, 1, new { Function = "Sale_Cancel()", ContractUID = Nft })));
+            Assert.True(await Follows(Call("Transfer()", 0), Pay(1M, 1)));
+
+            // One whose fee can no longer be paid holds nothing back.
+            var unpaid = Call("Transfer()", 0);
+            var fee = unpaid.Fee;
+            BalanceIsNow(fee / 2);
+            var cheaper = Call("Burn()", 1);
+            cheaper.Fee = fee / 4;
+            Assert.True(await Follows(unpaid, cheaper));
+        }
+
+        /// <summary>A producer dropped a waiting offer of an NFT for an Update() of it that came later, though both had been answered as sent.</summary>
+        [Fact]
+        public async Task SendRawTransaction_AnUpdateOfAnNftWhoseOfferWaits_AnswersNotBroadcast_AndTheOfferIsProposed()
+        {
+            var offer = Signed(TransactionType.NFT_SALE, 0M, 0, new
+            {
+                Function = "M_Sale_Start()", ContractUID = Nft, NextOwner = _other.Address, SoldFor = 1M, KeySign = Guid.NewGuid().ToString("N"), Locators = "l", MD5List = "m",
+            });
+            await Waits(offer);
+
+            await IsRefusedHereAndByAPeer(CallNft("Update()", TransactionType.NFT_TX, 1));
+
+            Assert.Equal(offer.Hash, Assert.Single(await TransactionData.ProcessTxPool()).Hash);
+        }
+
+        /// <summary>A token owner's waiting call names a ticker that is no text: no reason to refuse its token transfer.</summary>
+        [Fact]
+        public async Task SendRawTransaction_ATokenTransferBesideAWaitingTokenCallWhoseTickerIsNoText_IsSentAndAPeerTakesIt()
+        {
+            var token = SmartContractStateTrei.GetSmartContractState(Token)!;
+            token.TokenDetails!.ContractOwner = _sender.Address;
+            SmartContractStateTrei.UpdateSmartContract(token);
+            var pause = Signed(TransactionType.NFT_TX, 0M, 0, new { Function = "TokenPause()", ContractUID = Token, FromAddress = _sender.Address, Pause = true, TokenTicker = new { a = 1 } }, "Token_Base");
+            await Waits(pause);
+
+            var send = SendToken(1);
+            await IsSentAndAPeerTakesIt(send);
+
+            await TransactionData.ProcessTxPool();
+            Assert.Contains(send.Hash, Pooled()); // the producer deleted it
+        }
+
         // ── Submitted at the same moment ───────────────────────────────────────────────────────────
 
         /// <summary>Holds each of the first <paramref name="together"/> submissions, once judged, until all of them are.</summary>

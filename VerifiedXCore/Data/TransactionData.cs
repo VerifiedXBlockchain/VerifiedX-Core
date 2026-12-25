@@ -1947,7 +1947,7 @@ namespace VerifiedXCore.Data
         /// </summary>
         private static string NotBroadcast(Transaction tx, string reason, LiteDB.ILiteCollection<Transaction> pool) =>
             OverspendWithWaiting(tx, new List<WaitingRow>(), pool) is { } alone ? $"Not broadcast: by itself it would overspend ({alone})."
-            : SameBlockDebitGuard.IsReserveRecover(tx) || SameBlockDebitGuard.IsReserveRegister(tx, null) ? $"Not broadcast: {reason}"
+            : reason.StartsWith(ContractTakenPrefix, StringComparison.Ordinal) || SameBlockDebitGuard.IsReserveRecover(tx) || SameBlockDebitGuard.IsReserveRegister(tx, null) ? $"Not broadcast: {reason}"
             : $"Not broadcast: together with this address's transactions still waiting to be mined it would overspend ({reason}). Submit it again once they are mined, if the address then still holds enough for it.";
 
         /// <summary>Reads a row passed to the debit guard without its Data whole, by its id (null when it is gone).</summary>
@@ -1967,6 +1967,58 @@ namespace VerifiedXCore.Data
             return waiting.Where(x => x.Amount + x.Fee is var takes
                 && (takes == 0M || takes <= (x.TransactionType == TransactionType.RESERVE ? spendable : spendable - reserveKeeps))
                 && !(noncesEnforced && x.Nonce < account.Nonce)).ToList();
+        }
+
+        /// <summary>What a contract call of a sender is to the block's rules for calls of one contract, as it stands in a <see cref="ContractSteps"/> key.</summary>
+        private const string MovesContract = "moves|", OffersContract = "offers|", CallsContract = "calls|";
+
+        /// <summary>The contract each waiting contract call names, and whether it moves it, offers it for sale or calls it otherwise.</summary>
+        internal static readonly WaitingKeys ContractSteps = new(static (tx, _) => ContractStepOf(tx) is { } step ? new[] { step.Kind + step.Contract.ToUpperInvariant() } : null);
+
+        private static bool MayStepContract(TransactionType type) => type == TransactionType.NFT_SALE || LedgerIntegrityRules.ContractFunctionTypes.Contains(type);
+
+        /// <summary>
+        /// A Transfer() or Burn() moves a contract, a Sale_Start() or M_Sale_Start() offers it, any other call the block's rule
+        /// compares with a move (<see cref="ContractSiblingKey"/>) calls it. Null for every other transaction. Contracts are found
+        /// whatever the case of their id, so it is compared so.
+        /// </summary>
+        private static (string Kind, string Contract)? ContractStepOf(Transaction tx)
+        {
+            if (!MayStepContract(tx.TransactionType) || string.IsNullOrEmpty(tx.Data)) return null;
+            var (named, list, uid, function, _) = TransactionUtility.GetSCTXFunctionAndUID(tx);
+            if (!named) return null;
+            var kind = tx.TransactionType == TransactionType.NFT_SALE ? (function is "Sale_Start()" or "M_Sale_Start()" ? OffersContract : null)
+                : function is "Transfer()" or "Burn()" ? MovesContract
+                : list && ContractSiblingTypes.Contains(tx.TransactionType) ? CallsContract : null;
+            return kind == null ? null : (kind, uid.Trim());
+        }
+
+        /// <summary>What starts the reason a contract call is refused beside a waiting one of its sender's (<see cref="MovedByWaiting"/>).</summary>
+        private const string ContractTakenPrefix = "this contract is already taken by a waiting transaction";
+
+        /// <summary>
+        /// Why a contract call cannot follow what its sender already has waiting for the contract, or null. Beside a waiting
+        /// Transfer() or Burn() no call or offer of the contract is mined: no block carries both, a proposal leaves out both, and
+        /// once the first is mined the sender no longer holds the contract. Beside a waiting offer a producer drops the offer for
+        /// any NFT call of the contract (the offer's own check, VerifyTX), and once the offer is mined the contract is locked. A
+        /// Transfer() or Burn() after any other call is mined: the call in one block, it in the next.
+        /// </summary>
+        private static string? MovedByWaiting(Transaction tx, List<WaitingRow> txs, LiteDB.ILiteCollection<Transaction> mempool)
+        {
+            if (txs.Count == 0 || ContractStepOf(tx) is not { } step) return null;
+            var contract = step.Contract.ToUpperInvariant();
+            foreach (var waits in txs.Where(x => MayStepContract(x.TransactionType)))
+            {
+                // One it takes the place of, at the same nonce for a higher fee.
+                if (WalletService.ReplaceByFeeIsActive() && waits.Nonce == tx.Nonce && waits.Fee < tx.Fee) continue;
+                var named = ContractSteps.Of(waits, mempool);
+                if (named.Contains(MovesContract + contract))
+                    return $"{ContractTakenPrefix}: {tx.FromAddress} transfers or burns {step.Contract} in {waits.Hash}, which waits to be mined.";
+                if (named.Contains(OffersContract + contract)
+                    && (step.Kind == MovesContract || tx.TransactionType is TransactionType.NFT_TX or TransactionType.NFT_BURN or TransactionType.NFT_SALE))
+                    return $"{ContractTakenPrefix}: {tx.FromAddress} puts {step.Contract} up for sale in {waits.Hash}, which waits to be mined.";
+            }
+            return null;
         }
 
         /// <summary>
@@ -2057,6 +2109,7 @@ namespace VerifiedXCore.Data
             // NEW-07: every debit-writing type (vBTC V2/V1 and fungible tokens, both data shapes), jointly with the
             // sender's pending transactions. The vBTC V2 check above only counted typed transfers against each other.
             if (skipDebitGuard) return null;
+            if (MovedByWaiting(tx, txs, mempool) is { } moved) return moved;
             var (ok, reason) = SameBlockDebitGuard.CheckAgainstPending(tx, txs.Select(w => w.WithoutData()), WholeRowOf(mempool));
             return ok ? null : reason;
         }
@@ -2088,240 +2141,7 @@ namespace VerifiedXCore.Data
                 txs.AddRange(beside.Where(x => txs.All(waits => waits.Hash != x.Hash)).ToList()
                     .Select(x => new WaitingRow(x.Id, x.Hash, x.FromAddress, x.TransactionType, x.Amount, x.Fee, x.Nonce, x.Signature, x.TransactionRating)));
 
-            if (OverspendWithWaiting(tx, txs, mempool, skipDebitGuard) != null)
-                return true;//douple spend or overspend has occured
-
-            //double NFT transfer or burn check
-            if (tx.TransactionType != TransactionType.TX && 
-                tx.TransactionType != TransactionType.ADNR && 
-                tx.TransactionType != TransactionType.VOTE_TOPIC && 
-                tx.TransactionType != TransactionType.VOTE && 
-                tx.TransactionType != TransactionType.DSTR &&
-                tx.TransactionType != TransactionType.RESERVE &&
-                tx.TransactionType != TransactionType.NFT_SALE &&
-                tx.TransactionType != TransactionType.VBTC_V2_TRANSFER &&
-                tx.TransactionType != TransactionType.VBTC_V2_CONTRACT_CREATE &&
-                tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_REGISTER &&
-                tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_EXIT &&
-                tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT &&
-                tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_REQUEST &&
-                tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_COMPLETE &&
-                tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_CANCEL &&
-                tx.TransactionType != TransactionType.VBTC_V2_COIN_PIN &&
-                tx.TransactionType != TransactionType.VBTC_V2_S3C_VAULT_MOVE &&
-                tx.TransactionType != TransactionType.VALIDATOR_EVIDENCE &&
-                tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_VOTE &&
-                tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_LOCK &&
-                tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_UNLOCK &&
-                tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK &&
-                tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC &&
-                tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE &&
-                tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL &&
-                tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_BURN_REFUND &&
-                tx.TransactionType != TransactionType.VFX_SHIELD &&
-                tx.TransactionType != TransactionType.VFX_UNSHIELD &&
-                tx.TransactionType != TransactionType.VFX_PRIVATE_TRANSFER &&
-                tx.TransactionType != TransactionType.VBTC_V2_SHIELD &&
-                tx.TransactionType != TransactionType.VBTC_V2_UNSHIELD &&
-                tx.TransactionType != TransactionType.VBTC_V2_PRIVATE_TRANSFER &&
-                !VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType))
-            {
-                if(tx.Data != null)
-                {
-                    var scInfo = TransactionUtility.GetSCTXFunctionAndUID(tx);
-                    if (!scInfo.Item1)
-                        return false;
-
-                    var txData = tx.Data;
-
-                    string scUID = "";
-                    string function = "";
-                    bool skip = false;
-                    JToken? scData = null;
-                    try
-                    {
-                        var scDataArray = JsonConvert.DeserializeObject<JArray>(tx.Data);
-                        scData = scDataArray[0];
-
-                        function = (string?)scData["Function"];
-                        scUID = (string?)scData["ContractUID"];
-                        skip = true;
-                    }
-                    catch { }
-
-                    try
-                    {
-                        if (!skip)
-                        {
-                            var jobj = JObject.Parse(txData);
-                            scUID = jobj["ContractUID"]?.ToObject<string?>();
-                            function = jobj["Function"]?.ToObject<string?>();
-                        }
-                    }
-                    catch { }
-
-                    if (!string.IsNullOrWhiteSpace(function))
-                    {
-                        switch (function)
-                        {
-                            case "Transfer()":
-                                //do something
-                                var otherTransferTxs = WholeRows(mempool, WaitingRows(mempool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash)
-                                    .Where(x => x.TransactionType == TransactionType.NFT_TX || x.TransactionType == TransactionType.NFT_BURN));
-                                if(otherTransferTxs.Count() > 0)
-                                {
-                                    foreach(var ottx in otherTransferTxs)
-                                    {
-                                        if(ottx.TransactionType == TransactionType.NFT_TX || ottx.TransactionType == TransactionType.NFT_BURN)
-                                        {
-                                            if(ottx.Data != null)
-                                            {
-                                                var memscInfo = TransactionUtility.GetSCTXFunctionAndUID(ottx);
-                                                if(memscInfo.Item1 && memscInfo.Item2)
-                                                {
-                                                    var ottxDataArray = JsonConvert.DeserializeObject<JArray>(ottx.Data);
-                                                    if (ottxDataArray != null)
-                                                    {
-                                                        var ottxData = ottxDataArray[0];
-
-                                                        var ottxFunction = (string?)ottxData["Function"];
-                                                        var ottxscUID = (string?)ottxData["ContractUID"];
-                                                        if (!string.IsNullOrWhiteSpace(ottxFunction))
-                                                        {
-                                                            if (ottxscUID == scUID)
-                                                            {
-                                                                //FAIL
-                                                                return false;
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                break;
-                            case "Burn()":
-                                var otherBurnTxs = WholeRows(mempool, WaitingRows(mempool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash)
-                                    .Where(x => x.TransactionType == TransactionType.NFT_TX || x.TransactionType == TransactionType.NFT_BURN));
-                                if (otherBurnTxs.Count() > 0)
-                                {
-                                    foreach (var obtx in otherBurnTxs)
-                                    {
-                                        if (obtx.TransactionType == TransactionType.NFT_TX || obtx.TransactionType == TransactionType.NFT_BURN)
-                                        {
-                                            if (obtx.Data != null)
-                                            {
-                                                var memscInfo = TransactionUtility.GetSCTXFunctionAndUID(obtx);
-                                                if(memscInfo.Item1 && memscInfo.Item2)
-                                                {
-                                                    var ottxDataArray = JsonConvert.DeserializeObject<JArray>(obtx.Data);
-                                                    if (ottxDataArray != null)
-                                                    {
-                                                        var ottxData = ottxDataArray[0];
-
-                                                        var ottxFunction = (string?)ottxData["Function"];
-                                                        var ottxscUID = (string?)ottxData["ContractUID"];
-                                                        if (!string.IsNullOrWhiteSpace(ottxFunction))
-                                                        {
-                                                            if (ottxscUID == scUID)
-                                                            {
-                                                                //FAIL
-                                                                return false;
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                break;
-                            case string i when i == "TokenTransfer()" || i == "TokenBurn()":
-                                {
-                                    var waitingRows = WaitingRows(mempool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash);
-                                    if(waitingRows.Count() > 0)
-                                    {
-                                        decimal xferBurnAmount = 0.0M;
-                                        var originaljobj = JObject.Parse(tx.Data);
-                                        var tokenTicker = originaljobj["TokenTicker"]?.ToObject<string?>();
-                                        var amount = originaljobj["Amount"]?.ToObject<decimal?>();
-
-                                        if (amount == null)
-                                            return false;
-
-                                        var tokenAccount = StateData.GetSpecificAccountStateTrei(tx.FromAddress)?.TokenAccounts?.Where(x => x.TokenTicker == tokenTicker).FirstOrDefault();
-
-                                        if (tokenAccount == null)
-                                            return false;
-
-                                        xferBurnAmount += amount.Value;
-
-                                        // Only the NFT_TX rows are read: the others were only counted.
-                                        var otherTxs = WholeRows(mempool, waitingRows.Where(x => x.TransactionType == TransactionType.NFT_TX));
-                                        foreach (var otx in otherTxs)
-                                        {
-                                            if (otx.TransactionType == TransactionType.NFT_TX)
-                                            {
-                                                if (otx.Data != null)
-                                                {
-                                                    var memscInfo = TransactionUtility.GetSCTXFunctionAndUID(otx);
-                                                    if(!memscInfo.Item2 && memscInfo.Item1)
-                                                    {
-                                                        var jobj = JObject.Parse(otx.Data);
-                                                        var otscUID = jobj["ContractUID"]?.ToObject<string?>();
-                                                        var otFunction = jobj["Function"]?.ToObject<string?>();
-
-                                                        if (otscUID == scUID)
-                                                        {
-                                                            var otTokenTicker = jobj["TokenTicker"]?.ToObject<string?>();
-                                                            if (otFunction != null)
-                                                            {
-                                                                if (otFunction == "TokenTransfer()" || otFunction == "TokenBurn()")
-                                                                {
-                                                                    // Read for these two alone: any other call may carry an Amount that is no number.
-                                                                    var otAmount = jobj["Amount"]?.ToObject<decimal?>();
-                                                                    if (otAmount != null)
-                                                                    {
-                                                                        if (otTokenTicker == tokenTicker)
-                                                                        {
-                                                                            xferBurnAmount += otAmount.Value;
-                                                                        }
-
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-
-                                        if(xferBurnAmount > tokenAccount.Balance) return false; //failed due to overspend/overburn
-                                    }
-                                }
-                                break;
-                            case "TransferCoinMulti()":
-                                {
-                                    var jobj = JObject.Parse(txData);
-                                    var signatureInput = jobj["SignatureInput"]?.ToObject<string?>();
-
-                                    if (signatureInput == null)
-                                        return false;
-
-                                    if (Globals.MemMutliTransfers.ContainsKey(signatureInput))
-                                        return false;
-                                }
-                                break;
-                            default:
-                                break;
-                        }
-                    }
-                    
-                }
-            }
-            return result;
+            return OverspendWithWaiting(tx, txs, mempool, skipDebitGuard) != null;//double spend or overspend has occurred
         }
 
         public static async Task<Transaction?> GetNetworkTXByHash(string txHash, int startAtBlock = 0, bool startAtBeginning = false, bool forcedRun = false)
