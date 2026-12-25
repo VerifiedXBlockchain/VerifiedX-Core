@@ -394,7 +394,7 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static bool AnswerKept(string scUID) => SmartContractStateTrei.GetSmartContractHeader(scUID) is not { } header || AnswerKept(header);
 
         /// <summary>Whether <see cref="FromState(SmartContractStateTrei?)"/> answers for the contract without running its code.</summary>
-        private static bool AnswerKept(SmartContractHeader contract)
+        internal static bool AnswerKept(SmartContractHeader contract)
         {
             if (string.IsNullOrEmpty(contract.ContractData)) return true;
             if (!VBTCService.VaultAnswerKept(contract)) return false;

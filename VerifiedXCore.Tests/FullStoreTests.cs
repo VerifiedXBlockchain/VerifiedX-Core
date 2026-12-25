@@ -443,7 +443,11 @@ namespace VerifiedXCore.Tests
                 });
                 return uid;
             }
-            for (var i = 0; i < 300; i++) SmartContractStateTrei.GetSCST().InsertSafe(new SmartContractStateTrei { SmartContractUID = $"7f{i:x30}:1", ContractData = "x", MinterAddress = other, OwnerAddress = other, MinterManaged = true });
+            for (var i = 0; i < 300; i++) SmartContractStateTrei.GetSCST().InsertSafe(new SmartContractStateTrei
+            {
+                SmartContractUID = $"7f{i:x30}:1", ContractData = "x", MinterAddress = other, OwnerAddress = other, MinterManaged = true,
+                SCStateTreiTokenizationTXes = new() { new() { FromAddress = "+", ToAddress = "xHolder" + i, Amount = 1M } },
+            });
             var restored = new[] { Contract($"8f{1:x30}:1", address, address, true), Contract($"8f{2:x30}:1", address, other, true), Contract($"8f{3:x30}:1", other, address, true) };
             Contract($"8f{4:x30}:1", address, other, false); // sent on, with nothing left for its minter to do
 
@@ -451,6 +455,9 @@ namespace VerifiedXCore.Tests
             DbContext.DB_SmartContractStateTrei = db;
             await AccountData.RestoreSmartContractsForAddress(address);
             Assert.InRange(counted.Read(DbContext.RSRV_SCSTATE_TREI), 3, 30);
+            counted.Clear();
+            Assert.Equal(2, SmartContractStateTrei.GetvBTCSmartContracts(address).Count()); // (the lists of what it has)
+            Assert.InRange(counted.Read(DbContext.RSRV_SCSTATE_TREI), 2, 10);
             Assert.Equal(restored, VerifiedXCore.Models.SmartContracts.SmartContractMain.SmartContractData.GetSCs().FindAll().Select(c => c.SmartContractUID).OrderBy(u => u, StringComparer.Ordinal));
         }
     }

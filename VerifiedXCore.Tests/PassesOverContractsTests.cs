@@ -685,7 +685,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The older lists of what an address has, for its V1 balances and for the browser wallet, go over as many contracts as fit an
-        /// answer's share too, and on from there: those it owns, then those it holds a balance on, each once.
+        /// answer's share too, and on from there: each once, also one that changes hands meanwhile, and in an answer the address's own first.
         /// </summary>
         [Theory]
         [InlineData(false, false)]
@@ -696,9 +696,7 @@ namespace VerifiedXCore.Tests
         {
             await Start();
             var (address, other) = (Casters[2].Address, Casters[3].Address);
-            var held = Enumerable.Range(0, 8).Select(_ => StoredVault(other, address)).ToList();
-            var owned = Enumerable.Range(0, 12).Select(_ => StoredVault(address, other)).ToList();
-            held.AddRange(Enumerable.Range(0, 4).Select(_ => StoredVault(other, address)));
+            var all = Enumerable.Range(0, 24).Select(i => i % 3 == 0 ? StoredVault(address, address) : StoredVault(other, address)).ToList();
             StoredVault(other, other);
             if (ledgersMoved) MoveLedgers();
             var servers = Globals.ClientSettings;
@@ -711,13 +709,25 @@ namespace VerifiedXCore.Tests
                     List<string> part;
                     (part, next) = await Part(next);
                     Assert.InRange(part.Count, 1, 8);
+                    var its = part.Where(uid => SmartContractStateTrei.GetSmartContractHeader(uid)!.OwnerAddress == address).ToList();
+                    Assert.Equal(its, part.Take(its.Count));
                     listed.AddRange(part);
                     Assert.InRange(++answers, 1, 30);
+                    if (answers > 1) continue;
+                    Hand(its[0], other);
+                    Hand(part[^1], address);
                 } while (next > 0);
-                Assert.Equal(owned.Concat(held), listed);
+                Assert.Equal(all, listed.OrderBy(all.IndexOf));
                 Assert.True(answers > 2);
             }
             finally { Globals.ClientSettings = servers; }
+
+            static void Hand(string uid, string to)
+            {
+                var contract = SmartContractStateTrei.GetSmartContractState(uid)!;
+                contract.OwnerAddress = to;
+                SmartContractStateTrei.UpdateSmartContract(contract);
+            }
 
             async Task<(List<string>, long)> Part(long after)
             {
@@ -738,6 +748,60 @@ namespace VerifiedXCore.Tests
                 Assert.Equal((bool)answer["Complete"]! ? "" : $"There are more: ask again with after={answer["Next"]}", (string)answer["Message"]!);
                 return (contracts.Select(c => (string)c["SmartContractUID"]!).ToList(), (long?)answer["Next"] ?? 0);
             }
+        }
+
+        /// <summary>The wait until a Bitcoin server has answered at all is no part of an answer's share either: one that is away takes some seconds.</summary>
+        [Fact]
+        public async Task ABitcoinServerThatIsAway_LeavesNoContractOutOfTheOlderBalances()
+        {
+            await Start();
+            var vaults = Enumerable.Range(0, 5).Select(_ => StoredVault(Casters[2].Address, Casters[2].Address)).ToList();
+            var away = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+            away.Start();
+            using var electrum = new ElectrumCertificateTests.TlsServer("localhost", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[\"a\",\"1.4\"]}\n");
+            var servers = Globals.ClientSettings;
+            try
+            {
+                Globals.ClientSettings = new()
+                {
+                    new() { Host = "127.0.0.1", Port = ((System.Net.IPEndPoint)away.LocalEndpoint).Port, UseSsl = true },
+                    new() { Host = "localhost", Port = electrum.Port, UseSsl = true, CertSha256 = electrum.Fingerprint },
+                };
+                var asked = Task.Run(async () =>
+                {
+                    using var caller = await away.AcceptTcpClientAsync();
+                    await Task.Delay(200); // (who asked waits by then)
+                    Interlocked.Add(ref _now, 2 * VBTCChainView.PassShare.MostMsItsVaults);
+                });
+                var answer = JObject.Parse(await new BTCV2Controller().GetvBTCBalance(Casters[2].Address));
+                await asked.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.True((bool)answer["Complete"]!, (string?)answer["Message"]);
+                Assert.Equal(vaults, answer["SmartContractList"]!.Select(c => (string)c["SmartContractUID"]!));
+                Assert.Equal(5M, (decimal)answer["TotalBalance"]!);
+            }
+            finally
+            {
+                Globals.ClientSettings = servers;
+                away.Stop();
+            }
+        }
+
+        /// <summary>To ask ahead is a help only: a contract that cannot be read for a moment then ends no plan.</summary>
+        [Fact]
+        public async Task AFaultWhileBalancesAreAskedForAhead_EndsNoPlan()
+        {
+            await Start();
+            var owner = Casters[2].Address;
+            for (var i = 0; i < 4; i++) StoredVault(owner, deposit: NewTaprootAddress());
+            for (var (complete, asks) = (false, 0); !complete; Assert.True(++asks < 40)) VBTCChainView.VaultsFor(owner, out complete);
+            using var server = new FakeElectrum(("a", true, 1M));
+            var share = VBTCChainView.PassShare.OfItsVaults(inParts: false);
+            var vaults = VBTCChainView.VaultsFor(owner, out _).ToList();
+            var ahead = new DepositsAhead(owner, vaults, share);
+            SmartContractStateTrei.HeaderReadForTests = uid => { if (uid == vaults[1]) throw new System.IO.IOException("the disk"); };
+            try { await ahead.BeforeAsync(vaults[0]); }
+            finally { SmartContractStateTrei.HeaderReadForTests = null; }
+            Assert.Equal(3, server.Asked.Count);
         }
 
         /// <summary>Of a vault's balance only the wait for a Bitcoin server is left out: that this node then writes it to its own record of the vault counts.</summary>

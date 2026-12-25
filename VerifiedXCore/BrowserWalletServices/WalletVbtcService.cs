@@ -23,20 +23,20 @@ namespace VerifiedXCore.BrowserWalletServices
         }
 
         /// <summary>
-        /// The address's vBTC contracts, as many as can be gone over in a set time: <paramref name="next"/> is null, or what to give as
+        /// The address's vBTC contracts, its own first, as many as can be gone over in a set time: <paramref name="next"/> is null, or what to give as
         /// <paramref name="after"/> for those that are left.
         /// </summary>
         public static List<object> GetVBTCContracts(string address, out long? next, long after = 0)
         {
             var share = Bitcoin.Services.VBTCChainView.PassShare.OfItsVaults(inParts: true);
-            var resultList = new List<object>();
+            var (resultList, held) = (new List<object>(), new List<object>());
             var seen = new HashSet<string>();
             next = null;
 
-            foreach (var (place, scState) in SmartContractStateTrei.GetvBTCSmartContracts(address, after))
+            foreach (var scState in SmartContractStateTrei.GetvBTCSmartContracts(address, after))
             {
                 if (!share.Another()) { next = after; break; }
-                after = place;
+                after = scState.Id;
                 bool isOwner = scState.OwnerAddress == address;
 
                 decimal ledgerBalance = 0M;
@@ -94,7 +94,7 @@ namespace VerifiedXCore.BrowserWalletServices
                     // record's fields are never cleared when a request expires.
                     var withdrawals = Bitcoin.Services.VBTCChainView.MinedWithdrawals(scState.SmartContractUID);
                     var active = Bitcoin.Services.VBTCChainView.ActiveWithdrawal(scState.SmartContractUID, withdrawals);
-                    resultList.Add(new
+                    (isOwner ? resultList : held).Add(new
                     {
                         scUID = scState.SmartContractUID,
                         ownerAddress = scState.OwnerAddress,
@@ -129,7 +129,7 @@ namespace VerifiedXCore.BrowserWalletServices
                 }
             }
 
-            return resultList;
+            return resultList.Concat(held).ToList();
         }
 
         public static async Task<(bool success, string message)> RequestWithdrawal(

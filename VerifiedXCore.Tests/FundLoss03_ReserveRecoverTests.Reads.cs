@@ -201,6 +201,8 @@ namespace VerifiedXCore.Tests
                         // (What a wallet restores for an address, by the query its restore had.)
                         var restored = Ids(contracts.Find(x => x.OwnerAddress == asked || (x.MinterAddress == asked && x.MinterManaged == true)).OrderBy(x => x.Id).ToList()).ToList();
                         Alike("restored for", restored, SmartContractStateTrei.OwnedOrManagedInTheStoresEyes(asked));
+                        if (!VaultLedgerStore.MovedInThisState()) // (what a wallet lists and restores; after the move the entries alone are asked)
+                            Assert.Equal(All.Where(x => VaultLedgerStore.Names(x, asked)).Select(x => x.Id), SmartContractStateTrei.WithLedgerNaming(asked));
                         hits += owned.Count + tokens.Count;
 
                         // (The sweep moved a balance above zero, of the contracts whose ledger names the address.)

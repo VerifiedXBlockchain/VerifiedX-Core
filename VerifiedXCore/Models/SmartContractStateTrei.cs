@@ -241,16 +241,11 @@ namespace VerifiedXCore.Models
         }
 
         /// <summary>
-        /// The address's contracts and then those whose ledger names it, each in the order they were made and with its place: an answer that
-        /// ends before the last goes on in a later one, with the place it got to as <paramref name="after"/>. Read as above.
+        /// The address's contracts and those whose ledger names it, in the order they were made: an answer that ends before the last goes on
+        /// in a later one, with the id of the contract it got to as <paramref name="after"/>. Read as above.
         /// </summary>
-        public static IEnumerable<(long Place, SmartContractStateTrei Contract)> GetvBTCSmartContracts(string address, long after = 0)
-        {
-            const long HeldAfter = 1L << 50; // after the id of any contract, and a number that JavaScript still has exactly
-            var owned = OwnedBy(address);
-            return owned.Concat(WithLedgerNaming(address).Except(owned).Select(id => HeldAfter + id)).Where(place => place > after).ToList()
-                .Select(place => (place, GetSCST()?.FindById(place % HeldAfter)!)).Where(c => c.Item2 != null);
-        }
+        public static IEnumerable<SmartContractStateTrei> GetvBTCSmartContracts(string address, long after = 0) =>
+            OneByOne(OwnedBy(address).Concat(WithLedgerNaming(address)).Distinct().Where(id => id > after).OrderBy(id => id).ToList());
 
         /// <summary>The ids of the contracts <paramref name="address"/> owns.</summary>
         private static List<long> OwnedBy(string address) =>
@@ -258,13 +253,15 @@ namespace VerifiedXCore.Models
 
         /// <summary>
         /// The ids of the contracts whose ledger names <paramref name="address"/>, found by the index of the holders, and, until all ledgers have
-        /// moved to the holders' entries, by that of the contracts that keep one in their document. Those move one after another: the documents
-        /// are read first, so one that moves meanwhile is found in the entries. No query is open while another is asked: each request had two
-        /// then, and the store has a limited number.
+        /// moved to the holders' entries, by that of the addresses in the ledgers kept in documents (<see cref="NamedIndexExpression"/>: of
+        /// those, the ones with many rows are gone over). Those move one after another: the documents are read first, so one that moves
+        /// meanwhile is found in the entries. No query is open while another is asked: each request had two then, and the store has a limited
+        /// number.
         /// </summary>
         internal static List<long> WithLedgerNaming(string address) =>
             (VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.MovedInThisState() ? Enumerable.Empty<long>()
-                : WithLedgerByChange("").Where(c => VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Names(c.Contract, address)).Select(c => c.Contract.Id))
+                : OneByOne(new[] { address, ManyRows }.SelectMany(key => GetSCST()?.Query().Where(VerifiedXCore.Data.DbQuery.AnyEQ(NamedIndexExpression, key)).Select(x => new { x.Id }).ToList().Select(x => x.Id).ToList() ?? new()).Distinct().ToList())
+                    .Where(c => VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Names(c, address)).Select(c => c.Id))
             .Concat(VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.MovedLedgersNaming(address, "").Where(c => c.ContractUid != null).Select(c => GetSmartContractHeader(c.ContractUid!)?.Id ?? 0))
             .Where(id => id > 0).Distinct().OrderBy(id => id).ToList();
 

@@ -1005,7 +1005,7 @@ function loadVBTC(){
   var addr=selAddr;
   el('vbtc-content').innerHTML='<div class=""ld""><span class=""spin""></span>Loading vBTC...</div>';
   fetchVBTC(addr).then(function(contracts){if(addr===selAddr)renderVBTC(contracts);})
-    .catch(function(){el('vbtc-content').innerHTML='<div class=""empty""><div class=""empty-icon"">&#9888;</div><div>Failed to load vBTC</div></div>';});
+    .catch(function(){if(addr===selAddr)el('vbtc-content').innerHTML='<div class=""empty""><div class=""empty-icon"">&#9888;</div><div>Failed to load vBTC</div></div>';});
 }
 
 function renderVBTC(contracts){

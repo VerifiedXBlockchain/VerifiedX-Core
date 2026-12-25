@@ -976,18 +976,18 @@ namespace VerifiedXCore.Bitcoin.Controllers
             var last = after;
             long? next = null;
             decimal totalBalance = 0.0M;
-            var contractBalanceList = new List<object>();
+            var (contractBalanceList, held) = (new List<object>(), new List<object>()); // the address's own come first
             var processedContractUIDs = new HashSet<string>(); // Track processed contracts
 
-            var client = await Bitcoin.ElectrumXClient();
+            var client = await share.NotCounting(Bitcoin.ElectrumXClient());
 
             if(client == null)
                 return JsonConvert.SerializeObject(new { Success = false, Message = $"Could not connect to bitcoin network. Please ensure you are not blocking connections to the BTC Network.", TotalBalance = 0.0M, SmartContractList = new List<object>() });
 
-            foreach (var (place, scState) in scs)
+            foreach (var scState in scs)
             {
                 if (!share.Another()) { next = last; break; }
-                last = place;
+                last = scState.Id;
                 try
                 {
                     string scUID = scState.SmartContractUID;
@@ -1042,7 +1042,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                         }
 
                         totalBalance += balance;
-                        contractBalanceList.Add(new
+                        (isOwner ? contractBalanceList : held).Add(new
                         {
                             SmartContractUID = scUID,
                             Balance = balance,
@@ -1052,7 +1052,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 }
                 catch(Exception ex)
                 {
-                    contractBalanceList.Add(new
+                    (address == scState.OwnerAddress ? contractBalanceList : held).Add(new
                     {
                         SmartContractUID = scState.SmartContractUID,
                         Balance = 0.0M,
@@ -1066,7 +1066,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 Success = true,
                 Message = next == null ? "" : $"There are more: ask again with after={next}",
                 TotalBalance = totalBalance,
-                SmartContractList = contractBalanceList,
+                SmartContractList = contractBalanceList.Concat(held),
                 Complete = next == null,
                 Next = next
             });

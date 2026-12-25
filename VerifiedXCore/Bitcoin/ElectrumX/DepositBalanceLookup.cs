@@ -63,9 +63,12 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
 
         private static bool IsRecent(DateTime atUtc) => DateTime.UtcNow - atUtc < CacheTtl;
 
-        /// <summary>How many addresses <see cref="AskAheadAsync"/> asks for at once, and how many of its calls beside the first are open on this node together: each has a connection of its own.</summary>
+        /// <summary>
+        /// How many addresses <see cref="AskAheadAsync"/> asks for at once, and how many of its calls beside each caller's first are open on
+        /// this node together: each has a connection of its own to the same server, and servers take a dozen or so from one address.
+        /// </summary>
         internal const int AtOnce = 6;
-        internal const int MoreAtOnce = 12;
+        internal const int MoreAtOnce = 5;
         private static int _moreOpen;
 
         /// <summary>

@@ -30,8 +30,13 @@ namespace VerifiedXCore.Bitcoin.Services
             for (var i = 0; i < AFew && _vaults.TryDequeue(out var next); i++)
             {
                 _seen.Add(next);
-                if (Attestation.BtcAttestBalance.IsAttestedVault(next) || SmartContractStateTrei.GetSmartContractHeader(next)?.OwnerAddress != _owner || !VBTCChainView.AnswerKept(next)) continue;
-                if (VBTCChainView.GetVault(next)?.Feature.DepositAddress is { Length: > 0 } address) addresses.Add(address);
+                try
+                {
+                    if (Attestation.BtcAttestBalance.IsAttestedVault(next) || SmartContractStateTrei.GetSmartContractHeader(next) is not { } contract
+                        || contract.OwnerAddress != _owner || !VBTCChainView.AnswerKept(contract)) continue;
+                    if (VBTCChainView.FromState(contract.CodeOnly())?.Feature.DepositAddress is { Length: > 0 } address) addresses.Add(address);
+                }
+                catch (Exception) { } // the pass reads it again, and says so
             }
             if (addresses.Count > 1) await _share.NotCounting(DepositBalanceLookup.AskAheadAsync(addresses));
         }

@@ -175,6 +175,23 @@ namespace VerifiedXCore.Tests
             Assert.Contains(a, ElectrumServerPool.GetCandidates());
         }
 
+        /// <summary>Calls that are under way as a server goes away fail together: that is one failure, not as many in a row as there were calls.</summary>
+        [Fact]
+        public async Task Pool_CallsThatFailTogether_AreOneFailure()
+        {
+            var a = Server("a");
+            Globals.ClientSettings = new List<ClientSettings> { a };
+            var gone = new TaskCompletionSource();
+            var calls = Enumerable.Range(0, 6).Select(_ => ElectrumServerPool.AttemptAsync<int>(a, async _ => { await gone.Task; throw new System.IO.IOException("gone"); })).ToList();
+            gone.SetResult();
+            Assert.All(await Task.WhenAll(calls), c => Assert.False(c.Ok));
+            Assert.Equal((1UL, 6UL), (a.FailCount, a.Count));
+            Assert.InRange(a.CooldownUntilUtc, DateTime.UtcNow, DateTime.UtcNow + ElectrumServerPool.BaseCooldown);
+
+            await ElectrumServerPool.AttemptAsync<int>(a, _ => throw new System.IO.IOException("still gone"));
+            Assert.Equal(2UL, a.FailCount);
+        }
+
         [Fact]
         public void Pool_CooldownDoublesWithConsecutiveFailures_UpToTheCap()
         {

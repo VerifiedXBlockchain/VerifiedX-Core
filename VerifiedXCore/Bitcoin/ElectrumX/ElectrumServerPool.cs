@@ -71,13 +71,16 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             }
         }
 
-        public static void ReportFailure(ClientSettings server, string? reason)
+        /// <param name="begunUtc">When the attempt began. One that was under way as another failed is the same failure: they do not add up to several in a row.</param>
+        public static void ReportFailure(ClientSettings server, string? reason, DateTime? begunUtc = null)
         {
             TimeSpan cooldown;
             ulong failures;
             lock (_lock)
             {
                 server.Count++;
+                if (begunUtc <= server.LastFailureUtc) return;
+                server.LastFailureUtc = DateTime.UtcNow;
                 server.FailCount++;
                 failures = server.FailCount;
                 cooldown = CooldownFor(failures);
@@ -114,7 +117,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                 client.RequestTimeout = t;
             }
 
-            var sw = Stopwatch.StartNew();
+            var (sw, begun) = (Stopwatch.StartNew(), DateTime.UtcNow);
             T value;
             try
             {
@@ -123,7 +126,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             }
             catch (Exception ex)
             {
-                ReportFailure(server, ex.Message);
+                ReportFailure(server, ex.Message, begun);
                 return (false, default!);
             }
 
@@ -136,7 +139,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             if (client.LastCallAnswered)
                 ReportAnswered(server);
             else
-                ReportFailure(server, client.LastFailure);
+                ReportFailure(server, client.LastFailure, begun);
             return (false, default!);
         }
 

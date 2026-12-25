@@ -23,6 +23,9 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
 
         public DateTime? LastSuccessUtc { get; set; }
 
+        /// <summary>When a failure was last counted in <see cref="FailCount"/>.</summary>
+        public DateTime LastFailureUtc { get; set; }
+
         /// <summary>Round trip of the last successful attempt; the pool prefers the fastest healthy server.</summary>
         public long? LastLatencyMs { get; set; }
 
