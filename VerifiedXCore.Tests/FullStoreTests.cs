@@ -29,15 +29,22 @@ namespace VerifiedXCore.Tests
     /// A store takes a hundred open queries at a time and refuses the next. That is this node being busy: it blames no block for it, does
     /// not count a block as applied over it, and requests that list contracts leave room for the look-ups of a block.
     /// </summary>
-    public class FullStoreTests : MembershipChainTestBase
+    public partial class FullStoreTests : MembershipChainTestBase
     {
         private readonly bool _api = Startup.APIEnabled;
+        private readonly (int, int, int, int, int, int) _room = (StoreRoom.MostOfRequests, StoreRoom.MostOfRequestsInAll, StoreRoom.MostWaiting, StoreRoom.RequestWaitMs, StoreRoom.BesideABlockMs, StoreRoom.PatienceMs);
         private readonly long _startFailed = StateData.BlockStartFailedAtHeight;
         private readonly int _doorWait = ContractRequestReads.DoorWaitMs;
         private readonly (long, long, long, long) _heights = (Globals.VaultLedgerHeight, Globals.PathAuditRulesHeight, Globals.ContractBlockReadBudgetHeight, Globals.OneMovePerContractHeight);
 
+        /// <summary>A store is full for good here as soon as a block's work met it so; FullStoreTests.Room.cs has those that are for a moment.</summary>
+        public FullStoreTests() => StoreRoom.PatienceMs = 50;
+
         public override void Dispose()
         {
+            CloseStores();
+            StoreRoom.OpenForTests = null;
+            (StoreRoom.MostOfRequests, StoreRoom.MostOfRequestsInAll, StoreRoom.MostWaiting, StoreRoom.RequestWaitMs, StoreRoom.BesideABlockMs, StoreRoom.PatienceMs) = _room;
             ChangeOrder.RowReadForTests = null;
             StateData.TxApplyForTests = null;
             SignatureService.BeforeVerifyForTests = null;
@@ -49,7 +56,7 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>So many queries of a store, all it takes unless said otherwise, open until disposed.</summary>
-        private sealed class Full : IDisposable
+        internal sealed class Full : IDisposable
         {
             private readonly ManualResetEventSlim _done = new();
             private readonly Thread _holder;

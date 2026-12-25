@@ -1,0 +1,420 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using LiteDB;
+using LiteDB.Engine;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using VerifiedXCore.Trillium;
+using VerifiedXCore.Utilities;
+
+namespace VerifiedXCore.Data
+{
+    /// <summary>
+    /// The room in one of this node's stores. A store takes a hundred open queries and writes at a time and refuses the next, whoever asks
+    /// (<see cref="StateData.IsStoreFull"/>). Every store is opened through this (<see cref="DbContext"/>), so what it says holds for each
+    /// route there is and each that comes:
+    /// What a request to this node asks for (<see cref="UseStoreRoom"/>: its API, its validator port, its peers) has <see cref="MostOfRequests"/>
+    /// rooms, and the next waits for one, those of the caller with the fewest first. A look-up inside another, which holds a room already, and
+    /// a write, which holds its collection against all others, find up to <see cref="MostOfRequestsInAll"/>; a write never waits.
+    /// A request may hold a lock while it waits, and a block may need that lock: while a block is worked on, requests wait no longer than
+    /// <see cref="BesideABlockMs"/> from its start, all of them together, and are refused as a full store refuses them.
+    /// What judges, applies, replays or takes back a block (<see cref="ForABlock"/>) and is refused all the same asks again, for at most
+    /// <see cref="PatienceMs"/>: nothing was done yet when a store refuses, and a room is free again in a moment. A store that stays full is
+    /// a fault of this node, as before. Requests get no room in it meanwhile.
+    /// What this node does with neither around it asks the store as it always did.
+    /// This node's own handling: no block or transaction means anything else by it.
+    /// </summary>
+    internal sealed class StoreRoom : ILiteEngine
+    {
+        /// <summary>How many of a store's hundred rooms requests take. (Tests lower it.)</summary>
+        internal static int MostOfRequests = 75;
+
+        /// <summary>As <see cref="MostOfRequests"/>, with their writes and their look-ups inside others, and while a block is worked on. (Tests lower it.)</summary>
+        internal static int MostOfRequestsInAll = 90;
+
+        /// <summary>The most requests waiting for a room, in all stores: each holds a thread. (Tests lower it.)</summary>
+        internal static int MostWaiting = 512;
+
+        /// <summary>How long a request waits for a room. (Tests lower it.)</summary>
+        internal static int RequestWaitMs = 10_000;
+
+        /// <summary>How long after a block's work began requests still wait for a room. (Tests change it.)</summary>
+        internal static int BesideABlockMs = 200;
+
+        /// <summary>Blocks that follow one another within this are one piece of work for <see cref="BesideABlockMs"/>.</summary>
+        private const int BetweenBlocksMs = 1_000;
+
+        /// <summary>How long a block's work waits for a store that is full. (Tests lower it.)</summary>
+        internal static int PatienceMs = 10_000;
+
+        /// <summary>How often who waits looks whether it still may.</summary>
+        private const int LookMs = 50;
+
+        /// <summary>Test seam: runs in a request's query that has its room and is open, with the collection it asks.</summary>
+        internal static Action<string>? OpenForTests;
+
+        /// <summary>What a store says that has no room, said here: to a request, or once a block's patience ran out.</summary>
+        internal sealed class NoRoom : LiteException
+        {
+            public NoRoom() : base(0, StateData.StoreFullMessage) { }
+        }
+
+        // ── Whose work a flow does ───────────────────────────────────────────────────────────────
+
+        private sealed class Work : IDisposable
+        {
+            private readonly Work? _outer;
+            /// <summary>The request's caller; null for a block's work.</summary>
+            public readonly string? Caller;
+            private int _ended;
+
+            public Work(string? caller)
+            {
+                (_outer, Caller) = (Live, caller);
+                Flow.Value = this;
+                if (caller == null) BlockBegins();
+            }
+
+            /// <summary>The one a flow does now. Work that goes on after what began it ended, on a copy of its flow, is no longer that one's.</summary>
+            public static Work? Live
+            {
+                get
+                {
+                    var work = Flow.Value;
+                    while (work != null && Volatile.Read(ref work._ended) == 1) work = work._outer;
+                    return work;
+                }
+            }
+
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref _ended, 1) == 1) return;
+                Flow.Value = _outer;
+                if (Caller == null) BlockEnds();
+            }
+        }
+
+        private static readonly AsyncLocal<Work?> Flow = new();
+
+        /// <summary>What is asked on this flow until disposed judges, applies, replays or takes back a block, whoever began it.</summary>
+        public static IDisposable ForABlock() => new Work(null);
+
+        /// <summary>What is asked on this flow until disposed is asked for a request of <paramref name="caller"/>'s.</summary>
+        internal static IDisposable ForARequest(string caller) => new Work(caller);
+
+        /// <summary>Goes first in every host that answers others: what its routes and hubs ask the stores is a request's.</summary>
+        public static void UseStoreRoom(IApplicationBuilder app) => app.Use(async (HttpContext context, Func<Task> next) =>
+        {
+            using var request = ForARequest(RemoteIp.Group(context.Connection.RemoteIpAddress) ?? "");
+            await next();
+        });
+
+        private static readonly object Blocks = new();
+        private static int _blocks; // pieces of a block's work under way, on any flow
+        private static long _blockSince, _noneSince = -BetweenBlocksMs;
+
+        private static void BlockBegins()
+        {
+            lock (Blocks)
+                if (_blocks++ == 0 && Environment.TickCount64 - _noneSince >= BetweenBlocksMs) Volatile.Write(ref _blockSince, Environment.TickCount64);
+        }
+
+        private static void BlockEnds()
+        {
+            lock (Blocks)
+                if (--_blocks == 0) _noneSince = Environment.TickCount64;
+        }
+
+        private static bool BlockAtWork => Volatile.Read(ref _blocks) > 0;
+
+        private static bool RequestsMayWait => !BlockAtWork || Environment.TickCount64 - Volatile.Read(ref _blockSince) < BesideABlockMs;
+
+        // ── The room requests take ───────────────────────────────────────────────────────────────
+
+        /// <summary>The rooms the requests' work on one thread holds, in any store.</summary>
+        private sealed class Here { public int Rooms, Writes; }
+
+        [ThreadStatic] private static Here? _here;
+
+        private sealed class Waiting
+        {
+            public string Caller = "";
+            public bool Inner; // inside a look-up that holds a room
+            public readonly TaskCompletionSource<bool> Turn = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        private readonly ILiteEngine _store;
+        private readonly object _gate = new();
+        private readonly Dictionary<string, int> _callers = new(StringComparer.Ordinal); // the rooms each caller's requests hold
+        private readonly List<Waiting> _line = new();
+        private readonly ThreadLocal<Room?> _transaction = new(); // that of the transaction a request began on this thread
+        private static int _waiting; // in every store's line
+        private int _ofRequests;
+        private int _blocksWaiting;
+        private long _fullSince; // since when no query or write found room; 0: the last one did
+
+        public StoreRoom(ILiteEngine store) => _store = store;
+
+        /// <summary>The rooms requests hold in this store and how many wait for one, now (tests).</summary>
+        internal (int Rooms, int Waiting) NowForTests { get { lock (_gate) return (_ofRequests, _line.Count); } }
+
+        /// <summary>A room a request holds, until its query or write ended. One nobody ended is given back once nothing holds it any more.</summary>
+        private sealed class Room : IDisposable
+        {
+            private readonly StoreRoom _in;
+            private readonly string _caller;
+            private readonly Here _of;
+            private readonly bool _write;
+            private int _left;
+
+            public Room(StoreRoom store, string caller, Here of, bool write)
+            {
+                (_in, _caller, _of, _write) = (store, caller, of, write);
+                Interlocked.Increment(ref of.Rooms);
+                if (write) Interlocked.Increment(ref of.Writes);
+            }
+
+            ~Room() => Leave();
+
+            public void Dispose()
+            {
+                Leave();
+                GC.SuppressFinalize(this);
+            }
+
+            private void Leave()
+            {
+                if (Interlocked.Exchange(ref _left, 1) == 1) return;
+                Interlocked.Decrement(ref _of.Rooms);
+                if (_write) Interlocked.Decrement(ref _of.Writes);
+                lock (_in._gate)
+                {
+                    _in._ofRequests--;
+                    if (--_in._callers[_caller] == 0) _in._callers.Remove(_caller);
+                    _in.LetIn();
+                }
+            }
+        }
+
+        private int Most(bool more) => Volatile.Read(ref _blocksWaiting) > 0 ? 0 : more || BlockAtWork ? MostOfRequestsInAll : MostOfRequests;
+
+        /// <summary>A room for a request's query or write. Throws what a full store throws when there is none for it, in time.</summary>
+        private Room Enter(string caller, bool write)
+        {
+            var here = _here ??= new();
+            Waiting? waiting = null;
+            lock (_gate)
+            {
+                var inner = here.Rooms > 0;
+                if (_ofRequests < Most(inner || write)) Take(caller);
+                else if (write || here.Writes > 0 || !RequestsMayWait || !MayLineUp(caller)) throw new NoRoom();
+                else
+                {
+                    _line.Add(waiting = new Waiting { Caller = caller, Inner = inner });
+                    Interlocked.Increment(ref _waiting);
+                }
+            }
+            if (waiting != null) WaitFor(waiting);
+            return new Room(this, caller, here, write);
+        }
+
+        /// <summary>One caller's do not fill the line: one with none in it finds a place while there is any.</summary>
+        private bool MayLineUp(string caller) => _line.Count(w => w.Caller == caller) < MostWaiting - Volatile.Read(ref _waiting);
+
+        private void Take(string caller)
+        {
+            _ofRequests++;
+            _callers[caller] = _callers.GetValueOrDefault(caller) + 1;
+        }
+
+        private void WaitFor(Waiting waiting)
+        {
+            var since = Environment.TickCount64;
+            ContractRequestReads.Threads(1); // nothing else this node does waits for a thread because of it
+            try
+            {
+                while (!waiting.Turn.Task.Wait(LookMs))
+                    lock (_gate)
+                    {
+                        LetIn(); // (a block's work that began or ended changes how many there may be)
+                        if (waiting.Turn.Task.IsCompleted || (RequestsMayWait && Environment.TickCount64 - since < RequestWaitMs)) continue;
+                        Leave(waiting);
+                        throw new NoRoom();
+                    }
+            }
+            finally { ContractRequestReads.Threads(-1); }
+        }
+
+        private void Leave(Waiting waiting)
+        {
+            _line.Remove(waiting);
+            Interlocked.Decrement(ref _waiting);
+        }
+
+        /// <summary>Lets in who waits while there is room: a look-up inside another first, then those of the caller with the fewest rooms, in turn.</summary>
+        private void LetIn()
+        {
+            while (_line.Count > 0)
+            {
+                var next = _line.MinBy(w => (!w.Inner, _callers.GetValueOrDefault(w.Caller)))!;
+                if (_ofRequests >= Most(next.Inner)) return;
+                Leave(next);
+                Take(next.Caller);
+                next.Turn.SetResult(true);
+            }
+        }
+
+        // ── A block's patience ───────────────────────────────────────────────────────────────────
+
+        [ThreadStatic] private static bool _asksAgain;
+
+        /// <summary>
+        /// Whether <paramref name="refusal"/>, a store's that is full, is no answer yet, as it is thrown on this thread: a block's work asks
+        /// again (<see cref="NodeStateFaultException"/> notes a refusal as it is thrown, whoever catches it).
+        /// </summary>
+        internal static bool IsAskedAgain(Exception refusal) => _asksAgain && refusal is not NoRoom;
+
+        private T AskForABlock<T>(Func<T> ask)
+        {
+            var (began, waits) = (0L, false);
+            try
+            {
+                while (true)
+                {
+                    var outer = _asksAgain;
+                    _asksAgain = true;
+                    try { return Found(ask()); }
+                    catch (LiteException ex) when (ex is not NoRoom && StateData.IsStoreFull(ex)) { }
+                    finally { _asksAgain = outer; }
+
+                    var now = Environment.TickCount64;
+                    if (!waits)
+                    {
+                        (began, waits) = (now, true);
+                        Interlocked.Increment(ref _blocksWaiting);
+                    }
+                    var full = Interlocked.CompareExchange(ref _fullSince, now, 0);
+                    // Full for so long already: it is not waited for once more by each step.
+                    if (now - began >= PatienceMs || (full != 0 && now - full >= PatienceMs)) throw new NoRoom();
+                    Thread.Sleep(5);
+                }
+            }
+            finally
+            {
+                if (waits)
+                {
+                    Interlocked.Decrement(ref _blocksWaiting);
+                    lock (_gate) LetIn();
+                }
+            }
+        }
+
+        private T Found<T>(T answer)
+        {
+            if (Volatile.Read(ref _fullSince) != 0) Volatile.Write(ref _fullSince, 0);
+            return answer;
+        }
+
+        // ── The store ────────────────────────────────────────────────────────────────────────────
+
+        public IBsonDataReader Query(string collection, Query query)
+        {
+            if (Work.Live is not { } work) return Found(_store.Query(collection, query));
+            if (work.Caller is not { } caller) return AskForABlock(() => _store.Query(collection, query));
+            var room = Enter(caller, write: false);
+            try
+            {
+                var rows = new Rows(Found(_store.Query(collection, query)), room);
+                OpenForTests?.Invoke(collection);
+                return rows;
+            }
+            catch
+            {
+                room.Dispose();
+                throw;
+            }
+        }
+
+        private T Write<T>(Func<T> write)
+        {
+            if (Work.Live is not { } work) return Found(write());
+            if (work.Caller is not { } caller) return AskForABlock(write);
+            using var room = Enter(caller, write: true);
+            return Found(write());
+        }
+
+        /// <summary>The rows of a request's query. The store ends the query at the last one, or as it is disposed.</summary>
+        private sealed class Rows : IBsonDataReader
+        {
+            private readonly IBsonDataReader _of;
+            private readonly Room _room;
+            public Rows(IBsonDataReader of, Room room) => (_of, _room) = (of, room);
+
+            public BsonValue this[string field] => _of[field];
+            public string Collection => _of.Collection;
+            public BsonValue Current => _of.Current;
+            public bool HasValues => _of.HasValues;
+
+            public bool Read()
+            {
+                var more = false;
+                try { return more = _of.Read(); }
+                finally { if (!more) _room.Dispose(); }
+            }
+
+            public void Dispose()
+            {
+                try { _of.Dispose(); }
+                finally { _room.Dispose(); }
+            }
+        }
+
+        public bool BeginTrans()
+        {
+            if (Work.Live is not { Caller: { } caller }) return Write(_store.BeginTrans);
+            var room = Enter(caller, write: true);
+            var began = false;
+            try { return began = Found(_store.BeginTrans()); }
+            finally
+            {
+                if (began) (_transaction.Value, room) = (room, _transaction.Value);
+                room?.Dispose();
+            }
+        }
+
+        public bool Commit() => End(_store.Commit);
+        public bool Rollback() => End(_store.Rollback);
+
+        private bool End(Func<bool> transaction)
+        {
+            try { return transaction(); }
+            finally
+            {
+                if (_transaction.Value is { } room)
+                {
+                    _transaction.Value = null;
+                    room.Dispose();
+                }
+            }
+        }
+
+        public int Insert(string collection, IEnumerable<BsonDocument> docs, BsonAutoId autoId) => Write(() => _store.Insert(collection, docs, autoId));
+        public int Update(string collection, IEnumerable<BsonDocument> docs) => Write(() => _store.Update(collection, docs));
+        public int UpdateMany(string collection, BsonExpression transform, BsonExpression predicate) => Write(() => _store.UpdateMany(collection, transform, predicate));
+        public int Upsert(string collection, IEnumerable<BsonDocument> docs, BsonAutoId autoId) => Write(() => _store.Upsert(collection, docs, autoId));
+        public int Delete(string collection, IEnumerable<BsonValue> ids) => Write(() => _store.Delete(collection, ids));
+        public int DeleteMany(string collection, BsonExpression predicate) => Write(() => _store.DeleteMany(collection, predicate));
+        public bool DropCollection(string name) => Write(() => _store.DropCollection(name));
+        public bool RenameCollection(string name, string newName) => Write(() => _store.RenameCollection(name, newName));
+        public bool EnsureIndex(string collection, string name, BsonExpression expression, bool unique) => Write(() => _store.EnsureIndex(collection, name, expression, unique));
+        public bool DropIndex(string collection, string name) => Write(() => _store.DropIndex(collection, name));
+        public BsonValue Pragma(string name) => _store.Pragma(name);
+        public bool Pragma(string name, BsonValue value) => Write(() => _store.Pragma(name, value));
+        public int Checkpoint() => _store.Checkpoint();
+        public long Rebuild(RebuildOptions options) => _store.Rebuild(options);
+        public void Dispose() => _store.Dispose();
+    }
+}

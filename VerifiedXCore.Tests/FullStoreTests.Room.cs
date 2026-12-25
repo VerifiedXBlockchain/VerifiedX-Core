@@ -1,0 +1,512 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
+using System.Net;
+using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using LiteDB;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.SignalR.Client;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
+using VerifiedXCore.Models;
+using VerifiedXCore.Services;
+using Xunit;
+using VfxBlock = VerifiedXCore.Models.Block;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// The room in a store (StoreRoom): requests leave some of it to blocks, whatever route they come by, and a block's work waits for a
+    /// store that is full for a moment.
+    /// </summary>
+    public partial class FullStoreTests
+    {
+        private static StoreRoom RoomIn(LiteDatabase store) =>
+            Assert.IsType<StoreRoom>(typeof(LiteDatabase).GetField("_engine", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(store));
+
+        private readonly List<LiteDatabase> _fresh = new();
+        private readonly List<Task> _full = new();
+
+        /// <summary>A store closes once no query of it is open: those of <see cref="FullFor"/> are waited for first.</summary>
+        private void CloseStores()
+        {
+            Task.WaitAll(_full.ToArray());
+            _fresh.ForEach(s => s.Dispose());
+        }
+
+        /// <summary>A store with nothing else in it, closed after the test.</summary>
+        private (LiteDatabase Store, ILiteCollection<BsonDocument> Rows, StoreRoom Room) Fresh()
+        {
+            var room = new StoreRoom(new LiteDB.Engine.LiteEngine(new LiteDB.Engine.EngineSettings { DataStream = new System.IO.MemoryStream() }));
+            var store = new LiteDatabase(room);
+            _fresh.Add(store);
+            var rows = store.GetCollection("rows");
+            rows.InsertBulk(Enumerable.Range(1, 3).Select(i => new BsonDocument { ["_id"] = i }));
+            return (store, rows, room);
+        }
+
+        /// <summary>A store that is full from now on, for so long.</summary>
+        private void FullFor(LiteDatabase store, int ms)
+        {
+            var full = new Full(store);
+            _full.Add(Task.Run(async () => { await Task.Delay(ms); full.Dispose(); }));
+        }
+
+        /// <summary>A query a request has open until it is disposed, on a thread of its own.</summary>
+        private sealed class Asked : IDisposable
+        {
+            private readonly ManualResetEventSlim _end = new();
+            private readonly TaskCompletionSource<Exception?> _open = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            private readonly Thread _thread;
+
+            public Asked(string caller, ILiteCollection<BsonDocument> rows, Action? before = null, Action? inside = null)
+            {
+                _thread = new Thread(() =>
+                {
+                    using var request = StoreRoom.ForARequest(caller);
+                    before?.Invoke();
+                    try
+                    {
+                        using var row = rows.FindAll().GetEnumerator();
+                        row.MoveNext();
+                        inside?.Invoke();
+                        _open.SetResult(null);
+                        _end.Wait();
+                    }
+                    catch (Exception ex) { _open.TrySetResult(ex); }
+                }) { IsBackground = true };
+                _thread.Start();
+            }
+
+            public bool Answered => _open.Task.IsCompleted;
+            /// <summary>What came of it: null when it is open, or what it was refused with.</summary>
+            public Exception? Outcome(int ms = 20_000) => _open.Task.Wait(ms) ? _open.Task.Result : new TimeoutException("still waiting");
+            public void Dispose() { _end.Set(); _thread.Join(); }
+        }
+
+        private static void Until(Func<bool> so, string what) => Assert.True(SpinWait.SpinUntil(so, 20_000), what);
+
+        // ── Requests leave room ──────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// How large a document is decides only how long a query of it stays open. Here each stays open until the block was judged and
+        /// taken, longer than the largest document a store can hold takes. The routes are not among those the door of contract reads knows.
+        /// </summary>
+        [Theory]
+        [InlineData("/scapi/SCV1/GetSmartContractsState/" + Vault, false)]
+        [InlineData("/scapi/SCV1/GetLastKnownLocators/" + Vault, false)]
+        [InlineData("/valapi/Validator/GetSeatNotices", true)]
+        [InlineData("/valapi/Validator/GetEvidence", true)]
+        public async Task FourHundredRequestsAtOnce_OfAnyRoute_LeaveRoomForABlock(string path, bool validatorPort)
+        {
+            await Start();
+            StateTreiStatusService.SetSynced(Tip);
+            Startup.APIEnabled = true;
+            StoreRoom.RequestWaitMs = 60_000; // however long this machine takes for the rest
+            var block = MintBlock(21);
+            var store = validatorPort ? DbContext.DB_BtcAttest : DbContext.DB_SmartContractStateTrei;
+            var (room, own) = (RoomIn(store), store.GetCollectionNames().ToHashSet());
+            using var host = validatorPort
+                ? new TestServer(new WebHostBuilder().ConfigureServices(s => s.AddSingleton<IStartupFilter>(new FromHeader())).UseStartup<StartupP2PCaster>())
+                : Api();
+            using var release = new ManualResetEventSlim();
+            StoreRoom.OpenForTests = collection => { if (own.Contains(collection)) release.Wait(60_000); };
+            ThreadPool.GetMinThreads(out var workers, out var io);
+            ThreadPool.SetMinThreads(450, io);
+            try
+            {
+                var asked = Enumerable.Range(0, 400).Select(i => Task.Run(() => Ask(host, path, $"10.{i / 250 + 20}.{i % 250}.1"))).ToList();
+                try
+                {
+                    Until(() => room.NowForTests is { Rooms: 75, Waiting: 325 }, $"{room.NowForTests}");
+                    for (var i = 0; i < 50; i++)
+                    {
+                        Assert.NotNull(SmartContractStateTrei.GetSmartContractState(Vault));
+                        ValidatorBond.AllRows();
+                    }
+                    Assert.True(await Judge(block, forTask: true));
+                    Assert.True(await Judge(block, forTask: false));
+                    Assert.InRange(room.NowForTests.Rooms, 75, 90);
+                    Assert.True(StateTreiStatusService.IsSynced());
+                }
+                finally
+                {
+                    release.Set();
+                    await Task.WhenAll(asked);
+                }
+                // Those that had room, or came to it beside the block, are answered; the others were told what a full store says.
+                Assert.InRange(asked.Count(a => a.Result.Status == HttpStatusCode.OK), 75, 400);
+                Assert.Equal((0, 0), room.NowForTests);
+            }
+            finally { ThreadPool.SetMinThreads(workers, io); }
+        }
+
+        /// <summary>With no block at work who finds no room waits for it and is answered: a full store refused three in four of these.</summary>
+        [Fact]
+        public async Task FourHundredRequestsAtOnce_AreAllAnswered()
+        {
+            await Start();
+            Startup.APIEnabled = true;
+            var uid = $"7e{1:x30}:1";
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = new string('x', 1_100_000), MinterAddress = "xA", OwnerAddress = "xA" });
+            using var api = Api();
+            StoreRoom.OpenForTests = _ => Thread.Sleep(20);
+            ThreadPool.GetMinThreads(out var workers, out var io);
+            ThreadPool.SetMinThreads(450, io);
+            try
+            {
+                var asked = await Task.WhenAll(Enumerable.Range(0, 400).Select(i => Task.Run(() => Ask(api, "/scapi/SCV1/GetLastKnownLocators/" + uid, $"10.{i % 3 + 20}.1.1"))));
+                Assert.All(asked, a => Assert.Equal(HttpStatusCode.OK, a.Status));
+                Assert.All(asked, a => Assert.Contains("Locators Found", a.Text));
+            }
+            finally { ThreadPool.SetMinThreads(workers, io); }
+        }
+
+        /// <summary>
+        /// A request that waits for room may hold a lock a block needs. While a block is worked on, all that hold it in turn wait for
+        /// room no longer than a moment, together.
+        /// </summary>
+        [Fact]
+        public void ABlockIsNotHeldUp_ByRequestsThatWaitForRoomWithALockItNeeds()
+        {
+            var (store, rows, room) = Fresh();
+            (StoreRoom.MostOfRequests, StoreRoom.MostOfRequestsInAll) = (2, 2);
+            using var a = new Asked("a", rows);
+            using var b = new Asked("b", rows);
+            Assert.Null(a.Outcome());
+            Assert.Null(b.Outcome());
+            var needed = new object();
+            var holders = Enumerable.Range(0, 20).Select(i => new Thread(() =>
+            {
+                using var request = StoreRoom.ForARequest("h" + i);
+                lock (needed) { try { rows.Count(); } catch (LiteException) { } }
+            }) { IsBackground = true }).ToList();
+            holders.ForEach(h => h.Start());
+            Until(() => room.NowForTests.Waiting == 1, "one holds the lock and waits");
+            Thread.Sleep(1_100); // no block for a while
+            Assert.Equal(1, room.NowForTests.Waiting);
+
+            var took = Stopwatch.StartNew();
+            using (StoreRoom.ForABlock())
+                lock (needed) Assert.InRange(took.ElapsedMilliseconds, 0, 2_500);
+            holders.ForEach(h => h.Join());
+        }
+
+        /// <summary>A look-up inside another, and a write, find room when the requests' share is taken; a write never waits for it.</summary>
+        [Fact]
+        public void WhoHoldsRoomAlready_AndWhoWrites_FindRoomBeyondTheShare()
+        {
+            var (store, rows, room) = Fresh();
+            (StoreRoom.MostOfRequests, StoreRoom.MostOfRequestsInAll) = (2, 4);
+            using var go = new ManualResetEventSlim();
+            using var a = new Asked("a", rows, inside: () => { go.Wait(); Assert.Equal(3, rows.Count()); });
+            using var b = new Asked("b", rows);
+            Until(() => room.NowForTests.Rooms == 2, "both open");
+            using var waits = new Asked("c", rows);
+            Until(() => room.NowForTests.Waiting == 1, "the third waits");
+            go.Set();
+            Assert.Null(a.Outcome());
+
+            using (StoreRoom.ForARequest("d")) rows.Insert(new BsonDocument { ["_id"] = 10 });
+            Assert.False(waits.Answered);
+            using (new Full(store, 96)) Assert.NotNull(rows.FindById(10)); // (the node's own, beside the requests')
+            (StoreRoom.MostOfRequests, StoreRoom.MostOfRequestsInAll) = (2, 2);
+            var took = Stopwatch.StartNew();
+            using (StoreRoom.ForARequest("d")) Assert.True(StateData.IsStoreFull(Assert.ThrowsAny<LiteException>(() => rows.Insert(new BsonDocument { ["_id"] = 11 }))));
+            Assert.InRange(took.ElapsedMilliseconds, 0, 1_000);
+            Assert.Null(rows.FindById(11));
+
+            b.Dispose();
+            Assert.Null(waits.Outcome());
+        }
+
+        /// <summary>A transaction a request began has a room until it ends, and its look-ups and writes do not wait in it.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void ARequestsTransaction_HoldsItsRoomUntilItEnds(bool commit)
+        {
+            var (store, rows, room) = Fresh();
+            using (StoreRoom.ForARequest("a"))
+            {
+                Assert.True(store.BeginTrans());
+                Assert.False(store.BeginTrans());
+                rows.Insert(new BsonDocument { ["_id"] = 10 });
+                Assert.Equal(4, rows.Count());
+                Assert.Equal(1, room.NowForTests.Rooms);
+                Assert.True(commit ? store.Commit() : store.Rollback());
+                Assert.Equal(0, room.NowForTests.Rooms);
+                Assert.Equal(commit ? 4 : 3, rows.Count());
+            }
+            Assert.Equal((0, 0), room.NowForTests);
+        }
+
+        /// <summary>One caller with many requests keeps no other's waiting behind them, and does not fill the line.</summary>
+        [Fact]
+        public void TheCallerWithTheFewestRooms_IsNext_AndNoneFillsTheLine()
+        {
+            var (store, rows, room) = Fresh();
+            (StoreRoom.MostOfRequests, StoreRoom.MostWaiting) = (3, 8);
+            var many = Enumerable.Range(0, 3).Select(_ => new Asked("many", rows)).ToList();
+            many.ForEach(m => Assert.Null(m.Outcome()));
+            for (var i = 1; i <= 4; i++)
+            {
+                many.Add(new Asked("many", rows));
+                Until(() => room.NowForTests.Waiting == i, $"{i} wait");
+            }
+            using var tooMany = new Asked("many", rows);
+            Assert.True(StateData.IsStoreFull(tooMany.Outcome()));
+            using var other = new Asked("other", rows);
+            Until(() => room.NowForTests.Waiting == 5, "another's finds a place in the line");
+
+            many[0].Dispose();
+            Assert.Null(other.Outcome());
+            Assert.Equal(4, room.NowForTests.Waiting);
+            many.ForEach(m => m.Dispose());
+        }
+
+        [Fact]
+        public void ARequestWaitsNoLongerThanItMay_AndIsToldWhatAFullStoreSays()
+        {
+            var (store, rows, room) = Fresh();
+            (StoreRoom.MostOfRequests, StoreRoom.RequestWaitMs) = (1, 300);
+            using var a = new Asked("a", rows);
+            Assert.Null(a.Outcome());
+            var took = Stopwatch.StartNew();
+            using var b = new Asked("b", rows);
+            Assert.True(StateData.IsStoreFull(b.Outcome()));
+            Assert.InRange(took.ElapsedMilliseconds, 250, 5_000);
+            Assert.Equal((1, 0), room.NowForTests);
+        }
+
+        /// <summary>Whatever becomes of a request's query, its room is free afterwards.</summary>
+        [Fact]
+        public void ARoomIsGivenBack_HoweverTheQueryEnds()
+        {
+            var (store, rows, room) = Fresh();
+            using (StoreRoom.ForARequest("a"))
+            {
+                Assert.Equal(3, rows.FindAll().ToList().Count);
+                Assert.NotNull(rows.FindAll().First()); // left after the first
+                Assert.Empty(store.GetCollection("none").FindAll());
+                Assert.ThrowsAny<Exception>(() => rows.Insert(new BsonDocument { ["_id"] = 1 })); // a key that is there
+                Assert.ThrowsAny<Exception>(() => rows.Insert(Enumerable.Range(20, 3).Select(i => i == 22 ? throw new InvalidOperationException() : new BsonDocument { ["_id"] = i })));
+                Assert.Equal((0, 0), room.NowForTests);
+            }
+            var endless = new StoreRoom(DispatchProxy.Create<LiteDB.Engine.ILiteEngine, Endless>());
+            Left(endless);
+            Until(() => { GC.Collect(); GC.WaitForPendingFinalizers(); return endless.NowForTests.Rooms == 0; }, "one nobody ended is given back too");
+
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+            static void Left(StoreRoom store)
+            {
+                using var request = StoreRoom.ForARequest("a");
+                Assert.True(store.Query("rows", new Query()).Read());
+                Assert.Equal(1, store.NowForTests.Rooms);
+            }
+        }
+
+        /// <summary>A store whose queries have no last row, and hold nothing of LiteDB's.</summary>
+        public class Endless : DispatchProxy
+        {
+            protected override object? Invoke(MethodInfo? method, object?[]? args) =>
+                method!.ReturnType == typeof(IBsonDataReader) ? Create<IBsonDataReader, Endless>() : method.ReturnType == typeof(bool) ? true : null;
+        }
+
+        /// <summary>Work a request began and left running is the node's own once the request ended; so is what a block's work left.</summary>
+        [Fact]
+        public async Task WorkThatOutlivesWhatBeganIt_IsTheNodesOwn()
+        {
+            var (store, rows, room) = Fresh();
+            StoreRoom.MostOfRequests = StoreRoom.MostOfRequestsInAll = 0;
+            using var ended = new ManualResetEventSlim();
+            Task<int> left;
+            using (StoreRoom.ForARequest("a"))
+            {
+                Assert.ThrowsAny<LiteException>(() => rows.Insert(new BsonDocument { ["_id"] = 10 }));
+                left = Task.Run(() => { ended.Wait(); return rows.Count(); });
+                using (StoreRoom.ForABlock()) Assert.Equal(3, rows.Count()); // a block a request brought is judged as any other
+            }
+            ended.Set();
+            Assert.Equal(3, await left);
+
+            ended.Reset();
+            Task<Exception?> after;
+            using (StoreRoom.ForABlock()) after = Task.Run(() => { ended.Wait(); return Xunit.Record.Exception(() => rows.Count()); });
+            using (new Full(store))
+            {
+                StoreRoom.PatienceMs = 20_000;
+                ended.Set();
+                Assert.True(StateData.IsStoreFull(await after.WaitAsync(TimeSpan.FromSeconds(5)))); // at once
+            }
+        }
+
+        // ── A block's work waits ─────────────────────────────────────────────────────────────────
+
+        /// <summary>A step of a block's apply that finds no room for a moment is done once there is some, once, and marks nothing.</summary>
+        [Theory]
+        [InlineData("read")]
+        [InlineData("caught")]
+        [InlineData("write")]
+        [InlineData("write of many")]
+        public async Task AStoreFullForAMoment_DelaysAnApply_AndMarksNothing(string how)
+        {
+            await Start();
+            StoreRoom.PatienceMs = 20_000;
+            StateData.BlockStartFailedAtHeight = -1;
+            var (took, steps, given) = (new Stopwatch(), 0, 0);
+            SmartContractStateTrei Row(int i) { given++; return new() { SmartContractUID = $"written:{i}", ContractData = "x", MinterAddress = "xA", OwnerAddress = "xA" }; }
+            StateData.TxApplyForTests = _ =>
+            {
+                steps++;
+                took.Start();
+                FullFor(DbContext.DB_SmartContractStateTrei, 400);
+                if (how == "read") Assert.NotNull(SmartContractStateTrei.GetSmartContractState(Vault));
+                else if (how == "caught") { try { SmartContractStateTrei.GetSmartContractState(Vault); } catch (Exception) { } }
+                else if (how == "write") SmartContractStateTrei.GetSCST().InsertSafe(Row(1));
+                else SmartContractStateTrei.GetSCST().InsertBulkSafe(Enumerable.Range(1, 5).Select(Row));
+                took.Stop();
+            };
+
+            Assert.True(await StateData.UpdateTreis(new VfxBlock { Height = 7, StateRoot = "sr", Transactions = new List<VerifiedXCore.Models.Transaction> { new() { Hash = "t", FromAddress = "xA", ToAddress = "xB", Amount = 1M } } }));
+
+            Assert.Equal(-1, StateData.BlockStartFailedAtHeight);
+            Assert.True(took.ElapsedMilliseconds >= 300, $"{took.ElapsedMilliseconds} ms");
+            Assert.Equal((1, how == "write" ? 1 : how == "write of many" ? 5 : 0), (steps, given));
+            Assert.Equal(given, SmartContractStateTrei.GetSCST().FindAll().Count(s => s.SmartContractUID.StartsWith("written:")));
+        }
+
+        /// <summary>A block judged and taken over a store that is full for a moment, in each: the state stays good, and the block is taken.</summary>
+        [Theory]
+        [InlineData(400, true)]
+        [InlineData(3_000, false)]
+        public async Task ABlockTakenOverAFullStore_LeavesTheStateGood_UnlessItStaysFull(int fullMs, bool good)
+        {
+            await Start();
+            StateTreiStatusService.SetSynced(Tip);
+            StoreRoom.PatienceMs = good ? 20_000 : 300;
+            var block = MintBlock(22);
+            StateData.TxApplyForTests = _ => { StateData.TxApplyForTests = null; FullFor(DbContext.DB_SmartContractStateTrei, fullMs); };
+            Assert.True(await Judge(block, forTask: false));
+            Assert.Equal(block.Hash, Globals.LastBlock.Hash);
+            Assert.Equal(good, StateTreiStatusService.IsSynced());
+            if (good) Assert.NotNull(SmartContractStateTrei.GetSmartContractState($"9e{22:x30}:1"));
+        }
+
+        /// <summary>A store that stays full is waited for once, not again by each step, and is asked as before once it has room.</summary>
+        [Fact]
+        public void AStoreThatStaysFull_IsWaitedForOnce()
+        {
+            var (store, rows, _) = Fresh();
+            StoreRoom.PatienceMs = 400;
+            using (StoreRoom.ForABlock())
+            {
+                var took = Stopwatch.StartNew();
+                using (new Full(store))
+                    for (var i = 0; i < 20; i++) Assert.True(StateData.IsStoreFull(Assert.ThrowsAny<LiteException>(() => rows.Count())));
+                Assert.InRange(took.ElapsedMilliseconds, 350, 2_500);
+                Assert.Equal(3, rows.Count());
+                FullFor(store, 100);
+                Assert.Equal(3, rows.Count()); // and is waited for again when it next is full
+            }
+        }
+
+        /// <summary>A refusal a block's work waited out is no fault of this node to those who watch for them; one it gave up on is, whoever caught it.</summary>
+        [Fact]
+        public void OnlyARefusalThatStood_IsNoted()
+        {
+            var (store, rows, _) = Fresh();
+            using var work = StoreRoom.ForABlock();
+            using (var watch = NodeStateFaultException.Watching())
+            {
+                StoreRoom.PatienceMs = 20_000;
+                FullFor(store, 100);
+                Assert.Equal(3, rows.Count());
+                Assert.False(watch.StoreWasFull);
+                Assert.Null(watch.Seen);
+            }
+            var (other, _, _) = Fresh();
+            using (var watch = NodeStateFaultException.Watching())
+            {
+                StoreRoom.PatienceMs = 50;
+                using (new Full(store))
+                    // read while a write to another store takes its rows from it
+                    Assert.ThrowsAny<LiteException>(() => other.GetCollection("copy").InsertBulk(rows.FindAll()));
+                Assert.True(watch.StoreWasFull);
+            }
+        }
+
+        /// <summary>While a block's work waits for room no request is given any: what gets free is the block's.</summary>
+        [Fact]
+        public void WhileABlockWaits_NoRequestTakesTheRoomThatGetsFree()
+        {
+            var (store, rows, room) = Fresh();
+            StoreRoom.PatienceMs = 20_000;
+            using var full = new Full(store);
+            var counted = Task.Run(() => { using (StoreRoom.ForABlock()) return rows.Count(); });
+            Thread.Sleep(StoreRoom.BesideABlockMs + 200);
+            using (StoreRoom.ForARequest("a")) Assert.IsType<StoreRoom.NoRoom>(Assert.ThrowsAny<LiteException>(() => rows.Count()));
+            Assert.False(counted.IsCompleted);
+            full.Dispose();
+            Assert.Equal(3, counted.Result);
+            using (StoreRoom.ForARequest("a")) Assert.Equal(3, rows.Count());
+        }
+
+        // ── Every store and every host ───────────────────────────────────────────────────────────
+
+        /// <summary>Each of the node's stores is opened with its room shared out. One opened another way fails here.</summary>
+        [Fact]
+        public void EveryStoreOfTheNode_IsShared()
+        {
+            var stores = typeof(DbContext).GetProperties(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static).Where(p => p.PropertyType == typeof(LiteDatabase)).ToList();
+            Assert.True(stores.Count >= 28);
+            Assert.All(stores, s => Assert.Equal(1, RoomIn((LiteDatabase)s.GetValue(null)!).NowForTests.Rooms + 1));
+        }
+
+        /// <summary>Each host that answers others says so before anything else in it runs. A new one that does not fails here.</summary>
+        [Fact]
+        [Trait("Category", "CodeRules")]
+        public void EveryHost_MarksWhatItsCallersAsk()
+        {
+            var hosts = typeof(Globals).Assembly.GetTypes().SelectMany(t => t.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly))
+                .Where(m => m.Name == "Configure" && m.GetParameters().FirstOrDefault()?.ParameterType == typeof(IApplicationBuilder)).ToList();
+            Assert.True(hosts.Count >= 7);
+            Assert.All(hosts, h => Assert.Equal(nameof(StoreRoom.UseStoreRoom), ContractReadingRoutesTests.Calls(h).First().Name));
+        }
+
+        /// <summary>What a peer asks over a hub is a request's too: here of the P2P host as the node builds it, without its background work.</summary>
+        [Fact]
+        public async Task WhatAHubIsAsked_IsARequests()
+        {
+            await Start();
+            Globals.BannedIPs ??= new(); // (read as the node starts)
+            var asked = new ConcurrentQueue<string>();
+            StoreRoom.OpenForTests = asked.Enqueue;
+            var port = FrostConnectionLimitsTests.FreePortPair();
+            using var host = new WebHostBuilder().UseKestrel(o => o.ListenLocalhost(port)).UseStartup<StartupP2P>().ConfigureTestServices(s =>
+            {
+                foreach (var background in s.Where(d => d.ServiceType == typeof(IHostedService)).ToList()) s.Remove(background);
+            }).Build();
+            await host.StartAsync();
+            await using (var peer = new HubConnectionBuilder().WithUrl($"http://127.0.0.1:{port}/blockchain", o =>
+            {
+                o.Transports = Microsoft.AspNetCore.Http.Connections.HttpTransportType.WebSockets;
+                o.SkipNegotiation = true;
+            }).Build())
+            {
+                await peer.StartAsync();
+                await peer.InvokeAsync<VfxBlock?>("SendBlock", Tip - 1);
+            }
+            Assert.Contains(DbContext.RSRV_BLOCKS, asked);
+            await host.StopAsync();
+        }
+    }
+}

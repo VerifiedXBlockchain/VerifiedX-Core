@@ -890,6 +890,7 @@ namespace VerifiedXCore.Services
             }
 
             await ValidateBlockSemaphore.WaitAsync();
+            using var room = StoreRoom.ForABlock(); // one block's at a time: a store that is full for a moment is waited for
             using var judging = MembershipChain.Judging(block); // committee reads in this validation: the chain's and this block's own
             // Its certificate's entries carry only what a rule at its height reads, before anything judges or stores it.
             ConsensusCertificateVerifier.KeepReadFields(block);
@@ -2425,6 +2426,7 @@ namespace VerifiedXCore.Services
         public static async Task<bool> ValidateBlockForTask(Block block, bool ignoreAdjSignatures, bool blockDownloads = false)
         {
             using var noRequestBudget = VerifiedXCore.Trillium.ContractReadScope.Suspend(); // as ValidateBlock
+            using var room = StoreRoom.ForABlock();
             using var judging = MembershipChain.Judging(block);
             using var nodeFaults = NodeStateFaultException.Watching();
             // A vault's figures, read once per vault for the block's transactions (VaultFigureReads), not once per transaction.

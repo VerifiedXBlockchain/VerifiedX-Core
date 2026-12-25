@@ -97,6 +97,44 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A store that is full for a moment while a block is replayed delays the restore, which then succeeds. One that stays full fails
+        /// it, as any fault of this node's storage does.
+        /// </summary>
+        [Theory]
+        [InlineData(500, true)]
+        [InlineData(4_000, false)]
+        public async Task AStoreFullWhileABlockIsReplayed_FailsTheRestore_OnlyWhenItStaysFull(int fullMs, bool good)
+        {
+            await ChainWithSlotAt45_ThatFailsToReplay();
+            Globals.ValidatorBondHeight = _priorBondHeight;
+            BlockchainData.GetBlocks().DeleteManySafe(x => x.Height > 45);
+            for (long h = 46; h <= 48; h++) AddBlock(h);
+            var patience = StoreRoom.PatienceMs;
+            StoreRoom.PatienceMs = good ? 20_000 : 200;
+            var full = 0;
+            StateData.ApplyStepForTests = height =>
+            {
+                if (height != 47) return;
+                full++;
+                var store = new FullStoreTests.Full(DbContext.DB_WorldStateTrei);
+                _ = Task.Run(async () => { await Task.Delay(fullMs); store.Dispose(); });
+            };
+            try
+            {
+                Assert.Equal(good, await SnapshotRestoreUtility.TryRestoreAsync(48));
+                Assert.Equal(1, full);
+                Assert.Equal(good, StateTreiStatusService.IsSynced());
+                Assert.Equal(!good, SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+            }
+            finally
+            {
+                StateData.ApplyStepForTests = null;
+                StoreRoom.PatienceMs = patience;
+                if (!good) await Task.Delay(fullMs); // (the store closes with no query open)
+            }
+        }
+
+        /// <summary>
         /// A restore brings the withdrawal store back as the slot held it: it does not clear a rebuild left unfinished
         /// (blocks stay held until a rebuild finishes).
         /// </summary>
