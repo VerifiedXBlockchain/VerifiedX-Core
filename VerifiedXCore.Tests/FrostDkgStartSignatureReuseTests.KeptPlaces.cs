@@ -193,7 +193,9 @@ namespace VerifiedXCore.Tests
             foreach (var id in FrostSessionStorage.DKGSessions.Keys.ToList()) FrostSessionStorage.DKGSessions.TryRemove(id, out _);
             FrostSessionStorage.ForgetDkgStarts();
             Assert.Empty(KeptPlaces());
-            FrostSessionStorage.RestoreKeptDkgPlaces(TimeUtil.GetTime() + stoppedSeconds);          // FrostServer.Start, before the first request
+            var startedAt = TimeUtil.GetTime() + stoppedSeconds;                    // FrostServer.Start, before the first request
+            FrostSessionStorage.RestoreDkgStarts(startedAt);
+            FrostSessionStorage.RestoreKeptDkgPlaces(startedAt);
         }
 
         /// <summary>
@@ -286,8 +288,49 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A leader with more starts here than one creation makes, and a validator that restarts twice: none of them is forgotten, the oldest, the
-        /// newest before the first restart and the ones since then alike.
+        /// A validator restarts before a creation has paid, so no place is kept yet. Its starts from before, refused for the fee and taken while there
+        /// was room, do not take the place that is kept for it later, sent on by a participant.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AStartFromBeforeTheFee_DoesNotTakeThePlaceKeptAfterARestart(bool webWallet)
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var owner = Signers[3];
+            using var room = new FewPlaces(owner.Address) { Paid = 0M };
+            var (taken, takenSign) = NextStart(webWallet, owner);
+            await Taken(server, taken);
+            Assert.Equal(HttpStatusCode.OK, (await Abort(server, AbortOf(taken, takenSign))).Status);
+            OthersTakeEveryFreePlace();
+            checks.Now += 60_000;
+            var refused = NextStart(webWallet, owner).Start;
+            await RefusedForTheFee(server, refused);
+            Assert.Empty(KeptPlaces());
+            Restart(0);
+            OthersTakeEveryFreePlace();
+            room.Paid = FrostSessionStorage.DkgPriorityFeePerPlace;
+            checks.Now += 60_000;
+            var (paid, paidSign) = NextStart(webWallet, owner);
+            await Taken(server, paid);
+            room.Paid = 0M;                                                         // it counts no more
+            Assert.Equal(HttpStatusCode.OK, (await Abort(server, AbortOf(paid, paidSign))).Status);
+            foreach (var copied in new[] { taken, refused })
+            {
+                checks.Now += 60_000;
+                var (status, body) = await TryStart(server, ForwardedFrom, copied);
+                Assert.Equal(HttpStatusCode.TooManyRequests, status);
+                Assert.Contains(FrostSessionStorage.DkgStartUsedReason, body);
+            }
+            checks.Now += 60_000;
+            await Taken(server, NextStart(webWallet, owner).Start);
+        }
+
+        /// <summary>
+        /// A leader with more starts here than one creation makes, and a validator that restarts twice: no copy of any of them has the place, the
+        /// oldest, the newest before the first restart and the ones since then alike.
         /// </summary>
         [Fact]
         public async Task OfALeaderWithManyStarts_NoneTakesTheKeptPlace_AfterTwoRestarts()
@@ -326,26 +369,69 @@ namespace VerifiedXCore.Tests
             }
         }
 
-        /// <summary>With as many places kept as there can be, as many starts of each leader are saved as one creation makes, the newest, after a restart too.</summary>
+        /// <summary>
+        /// With as many places kept as there can be, one of them for a leader with as many starts here as one may have: every one of its starts is
+        /// known after two restarts, those taken and those refused, and none is another leader's.
+        /// </summary>
         [Fact]
-        public void WithEveryPlaceKept_TheNewestStartsOfEachLeaderAreSaved()
+        public void WithEveryPlaceKept_NoStartIsForgotten()
         {
-            const int most = FrostMPCService.MaxDkgAttempts;
             var now = TimeUtil.GetTime();
-            var starts = Enumerable.Range(0, most).Select(i => $"start-{i}").ToList();
             KeptDkgPlaceStore.Save(Enumerable.Range(0, FrostSessionStorage.MAX_DKG_SESSIONS).Select(p => new KeptDkgPlaceStore.Place
             {
-                KeptFor = $"xLeader{p}", TakenBy = $"start-{most - 1} of {p}", TakenAt = now, Starts = 1, PaidAt = now, TakenStarts = starts.Select(s => $"{s} of {p}").ToList(),
+                KeptFor = $"xLeader{p / 4}", TakenBy = $"last-{p}", TakenAt = now, Starts = 1, PaidAt = now,          // four of each leader
             }).ToList());
-            Restart(0);
-            Assert.Equal(FrostSessionStorage.MAX_DKG_SESSIONS, KeptPlaces().Count());
-            Assert.True(FrostSessionStorage.NoteDkgStart("the newest", now, "xLeader7"));
-            FrostSessionStorage.NoteDkgStartAskedForFee("refused", now, "xLeader7", "xLeader7", 1M);        // written down with it
-            var saved = KeptDkgPlaceStore.Load();
-            Assert.Equal(starts.Skip(1).Select(s => $"{s} of 7").Append("the newest"), saved.Single(p => p.KeptFor == "xLeader7").TakenStarts);
-            Assert.Equal("refused", Assert.Single(saved.Single(p => p.KeptFor == "xLeader7").RefusedStarts));
-            Assert.Equal(starts.Select(s => $"{s} of 8"), saved.Single(p => p.KeptFor == "xLeader8").TakenStarts);
+            var taken = Enumerable.Range(0, FrostSessionStorage.MaxSeenDkgStartsPerLeader).Select(i => $"taken-{i}").ToList();
+            var refused = Enumerable.Range(0, FrostSessionStorage.MaxDkgStartsAskedForFeePerLeader).Select(i => $"refused-{i}").ToList();
+            foreach (var id in taken) Assert.True(FrostSessionStorage.NoteDkgStart(id, now, "xLeader7"));
+            foreach (var id in refused) FrostSessionStorage.NoteDkgStartAskedForFee(id, now, "xLeader7", "xCoordinator", 1M);
+            for (var again = 0; again < 2; again++)
+            {
+                Restart(0);
+                Assert.Equal(FrostSessionStorage.MAX_DKG_SESSIONS, KeptPlaces().Count());
+                Assert.All(taken.Concat(refused), id => Assert.True(FrostSessionStorage.DkgStartWasSeen(id, "xLeader7", now)));
+                Assert.All(refused, id => Assert.False(FrostSessionStorage.DkgStartWasSeen(id, "xLeader8", now)));
+                Assert.Equal(new[] { "xCoordinator" }, FrostSessionStorage.SignersOfDkgStartAskedForFee(refused[0], "xLeader7"));
+                Assert.Equal(FrostSessionStorage.DkgStartsOfLeaderFullReason, FrostSessionStorage.DkgStartRecordRefusal("xLeader7", now));
+                Assert.Null(FrostSessionStorage.DkgStartRecordRefusal("xLeader8", now));
+            }
         }
+
+        /// <summary>A start is written down for as long as it is known: the ones past their time are gone from the database too, and so are a leader's oldest refused ones past its limit.</summary>
+        [Fact]
+        public void AStartKnownNoMore_IsWrittenDownNoMore()
+        {
+            var (now, kept) = (TimeUtil.GetTime(), 2 * StartMaxAge);
+            Assert.Empty(UsedDkgStartStore.Load());
+            Assert.True(FrostSessionStorage.NoteDkgStart("first", now - kept, "xLeader"));
+            Assert.True(FrostSessionStorage.NoteDkgStart("second", now, "xLeader"));                                   // the first is in time to the second still
+            Assert.False(FrostSessionStorage.NoteDkgStart("second", now, "xLeader"));
+            Assert.Equal(new[] { "first", "second" }, UsedDkgStartStore.Load().Select(s => s.SessionId));
+            Assert.True(FrostSessionStorage.NoteDkgStart("third", now + 1, "xLeader"));
+            Assert.Equal(new[] { "second", "third" }, UsedDkgStartStore.Load().Select(s => s.SessionId));
+
+            const int most = FrostSessionStorage.MaxDkgStartsAskedForFeePerLeader;
+            for (var i = 0; i < most + 3; i++) FrostSessionStorage.NoteDkgStartAskedForFee($"refused-{i}", now + 2, "xLeader", "xLeader", 1M);
+            FrostSessionStorage.NoteDkgStartAskedForFee($"refused-{most}", now + 2, "xLeader", "xLeader", 1M);
+            Assert.Equal(Enumerable.Range(3, most).Select(i => $"refused-{i}"), UsedDkgStartStore.Load().Where(s => s.RefusedSigner != null).Select(s => s.SessionId));
+
+            Restart((int)kept + 1);                                                 // the second is past its time by then, the others are not
+            Assert.False(FrostSessionStorage.DkgStartWasSeen("second", "xLeader", now));
+            Assert.True(FrostSessionStorage.DkgStartWasSeen("third", "xLeader", now));
+            Assert.Equal(most + 1, UsedDkgStartStore.Load().Count);
+            Restart((int)kept + 10);
+            Assert.Empty(UsedDkgStartStore.Load());
+            Assert.False(FrostSessionStorage.DkgStartWasSeen("third", "xLeader", now));
+
+            // Noted by a clock that was a thousand seconds ahead: known for as long as one noted at the restart, not for that much longer.
+            Assert.True(FrostSessionStorage.NoteDkgStart("ahead", now, "xLeader"));
+            Restart(-1000);
+            Assert.True(FrostSessionStorage.DkgStartWasSeen("ahead", "xLeader", now));
+            Assert.True(FrostSessionStorage.NoteDkgStart("fourth", now - 1000 + kept + 10, "xLeader"));
+            Assert.False(FrostSessionStorage.DkgStartWasSeen("ahead", "xLeader", now));
+        }
+
+        private const long StartMaxAge = FrostSessionStorage.DKG_START_MAX_AGE_SECONDS;
 
         /// <summary>
         /// A start refused for the fee is used for its own leader alone, after a restart too: its id, without a leader's tag, may be the one of

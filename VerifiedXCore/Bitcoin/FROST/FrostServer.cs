@@ -25,8 +25,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                     // Signing records from here on are under exact spellings only (older ones may hide an overwritten one):
                     // stamped before the server takes a request.
                     VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence.EnsureExactSpellingSince();
-                    // And the places kept for creations that paid are taken again, before anybody else's start is.
-                    Models.FrostSessionStorage.RestoreKeptDkgPlaces(VerifiedXCore.Utilities.TimeUtil.GetTime());
+                    // So are the starts used before known again, and the places kept for creations that paid taken again, before anybody else's start is.
+                    var startedAt = VerifiedXCore.Utilities.TimeUtil.GetTime();
+                    Models.FrostSessionStorage.RestoreDkgStarts(startedAt);
+                    Models.FrostSessionStorage.RestoreKeptDkgPlaces(startedAt);
                     _ = builder.RunConsoleAsync();
 
                     // Pins live in memory; rebuild them from the durable signed evidence so a restart cannot

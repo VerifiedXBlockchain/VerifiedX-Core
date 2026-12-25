@@ -9,8 +9,7 @@ namespace VerifiedXCore.Bitcoin.FROST
     /// The places this validator keeps for creations that paid the priority fee (<see cref="Models.KeptDkgPlace"/>), in its own database: a
     /// validator that restarted knew nothing of them, others filled its places meanwhile, and once the fee counted no more it asked for it
     /// again. The creation pays once, so it went on without that validator, and ended where it had none to spare. They are few
-    /// (Models.FrostSessionStorage.DkgPlaces) and last ten minutes, with a bounded number of starts between them
-    /// (Models.FrostSessionStorage.MaxSavedDkgStarts), so they are one row, written as a whole. Local to the node: nothing on chain reads it.
+    /// (Models.FrostSessionStorage.DkgPlaces) and last ten minutes, so they are one row, written as a whole. Local to the node: nothing on chain reads it.
     /// </summary>
     internal static class KeptDkgPlaceStore
     {
@@ -26,10 +25,6 @@ namespace VerifiedXCore.Bitcoin.FROST
             public long PaidAt { get; set; }
             public string? SourceIp { get; set; }
             public string? ContentSigner { get; set; }
-            /// <summary>The session ids of its leader's last starts here that were taken, whichever place they had, oldest first.</summary>
-            public List<string> TakenStarts { get; set; } = new();
-            /// <summary>And of those that were refused, for want of the fee or of a place.</summary>
-            public List<string> RefusedStarts { get; set; } = new();
         }
 
         public sealed class Row
