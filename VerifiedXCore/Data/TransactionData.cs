@@ -916,7 +916,8 @@ namespace VerifiedXCore.Data
         }
 
         /// <summary>
-        /// The pool's transactions in the order a producer verifies them for a block's contract read allowance: those that read
+        /// The pool's transactions in the order a producer verifies them for a block's contract read allowance, or below
+        /// Globals.ContractBlockReadBudgetHeight, where no allowance is in force, for the proposal's time: those that read
         /// no contract code first, in the order given; then those that do, by what each pays for the work a block reads for it
         /// (its fee for the units admission counted), the best paid first. In the order of their timestamps, which their
         /// senders choose, a few with heavy code and a small fee took the allowance of every block. One whose units this node
@@ -927,9 +928,8 @@ namespace VerifiedXCore.Data
         /// the answer its facts keep (CandidateFacts.MayReadCode, read again when a rule's height is passed): its text is not
         /// read here. Producer-local: no block's validity changes.
         /// </summary>
-        internal static List<Transaction> BestPaidReadsFirst(List<Transaction> txs, long height)
+        internal static List<Transaction> BestPaidReadsFirst(List<Transaction> txs)
         {
-            if (height < Globals.ContractBlockReadBudgetHeight) return txs;
             var senders = new Dictionary<string, double>(StringComparer.Ordinal);
             return txs.Select(tx =>
             {
@@ -1291,10 +1291,10 @@ namespace VerifiedXCore.Data
             // transactions: they wait for a later proposal, and count for their sender as ones the block did not take.
             var overspendWaits = new HashSet<string>(StringComparer.Ordinal);
 
-            // From Globals.ContractBlockReadBudgetHeight the rest lane's candidates that may read contract code (the block's read
-            // allowance, PoolContractReads; payments that may read are among them, MempoolSizeUtility.BlockCut) come after its
-            // others, the best paid first (BestPaidReadsFirst): whether one may read is read when its turn comes, in the lane's time.
-            var readBudget = proposedHeight >= Globals.ContractBlockReadBudgetHeight;
+            // The rest lane's candidates that may read contract code or carried text (payments that may read are among them,
+            // MempoolSizeUtility.BlockCut) come after its others, the best paid first (BestPaidReadsFirst): whether one may read is
+            // read when its turn comes, in the lane's time. At every height, as the proposal's time limits are; the block's read
+            // allowance (PoolContractReads) starts at Globals.ContractBlockReadBudgetHeight.
             var mayRead = new Dictionary<Transaction, bool>(ReferenceEqualityComparer.Instance);
             var readers = new List<Transaction>();
             // The readers' order, made once a proposal (and again only when the lane found more readers since), in the lane's time.
@@ -1320,12 +1320,12 @@ namespace VerifiedXCore.Data
                 }
                 while (nextMarked < marked.Count)
                     yield return (marked[nextMarked++], false);
-                if (lane != MempoolSizeUtility.Lane.Rest || !readBudget)
+                if (lane != MempoolSizeUtility.Lane.Rest)
                     yield break;
                 if (readersOrder == null || readersOrdered != readers.Count)
                 {
                     var started = ProposalMilliseconds();
-                    readersOrder = BestPaidReadsFirst(readers.ToList(), proposedHeight); // equal prices keep the lane's turns
+                    readersOrder = BestPaidReadsFirst(readers.ToList()); // equal prices keep the lane's turns
                     readersOrdered = readers.Count;
                     budget.Took(lane, ProposalMilliseconds() - started);
                 }
@@ -1360,7 +1360,7 @@ namespace VerifiedXCore.Data
                     var sender = SenderOf(tx);
                     if (sender != null && leftOut.GetValueOrDefault(sender) >= MempoolSizeUtility.MaxLeftOutPerSenderPerBlock)
                         continue; // its later candidates wait for the next block, unchecked
-                    if (lane == MempoolSizeUtility.Lane.Rest && readBudget && !readersTurn)
+                    if (lane == MempoolSizeUtility.Lane.Rest && !readersTurn)
                     {
                         if (!mayRead.TryGetValue(tx, out var reads))
                         {

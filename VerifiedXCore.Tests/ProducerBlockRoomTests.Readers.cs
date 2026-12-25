@@ -98,6 +98,111 @@ namespace VerifiedXCore.Tests
             return 0;
         }
 
+        /// <summary>128 packed texts of about 60,000 '#' each, under keys named Data: valid, and slow for a full check to read.</summary>
+        private static string SlowData() => JsonConvert.SerializeObject(Enumerable.Range(0, 128).Select(i => new { Data = NEW29_ContractCodeTests.Body(new string('#', 60_000 + i)) }));
+
+        /// <summary>A payment of a funded sender carrying <see cref="SlowData"/>.</summary>
+        private static Transaction ASlowPayment(long at)
+        {
+            var from = Funded();
+            return Sign(new Transaction
+            {
+                FromAddress = from.Address, ToAddress = AKey().Address, Amount = (0.1M).ToNormalizeDecimal(), Nonce = 0, TransactionType = TransactionType.TX, Data = SlowData(),
+            }, from, at);
+        }
+
+        /// <summary>
+        /// The proposal's clock moves on by <paramref name="slowMs"/> for each full check of one of <paramref name="slow"/>, as a
+        /// slow machine's does, and stands still otherwise.
+        /// </summary>
+        private static void SlowChecksOf(IEnumerable<Transaction> slow, long slowMs)
+        {
+            var hashes = slow.Select(t => t.Hash).ToHashSet();
+            long clock = 0;
+            TransactionData.ProposalMilliseconds = () => System.Threading.Interlocked.Read(ref clock);
+            TransactionData.FullCheckingForTests = t => { if (hashes.Contains(t.Hash)) System.Threading.Interlocked.Add(ref clock, slowMs); };
+        }
+
+        /// <summary>
+        /// Below the read allowance's height (none of its heights set, as on mainnet): ten payments carrying text that is slow to
+        /// check, each taking 1.2 s of the proposal's time, dated before twenty honest payments. Rows that may read go behind
+        /// the others at every height, as the time limits act at every height: the honest payments are in the first block.
+        /// </summary>
+        [Fact]
+        public async Task BelowTheReadHeights_SlowPayments_GoBehind_AndHonestPaymentsGoIn()
+        {
+            try
+            {
+                await Start();
+                Assert.True(Tip + 1 < Globals.ContractBlockReadBudgetHeight);
+                var now = Now;
+                var slow = new List<Transaction>();
+                for (var i = 0; i < 10; i++)
+                {
+                    var tx = ASlowPayment(now - 300 + i);
+                    Assert.True(await PeerTakes(tx), "a payment carrying slow text is taken");
+                    slow.Add(tx);
+                }
+                Assert.True(CandidateFacts.Of(slow[0]).MayReadCode);
+                var honest = await Payments(20);
+                SlowChecksOf(slow, 1_200);
+
+                var block = await CraftAndRelay();
+
+                var hashes = block.Transactions.Select(t => t.Hash).ToHashSet();
+                Assert.All(honest, p => Assert.Contains(p.Hash, hashes));
+            }
+            finally { RestoreLanes(); }
+        }
+
+        /// <summary>
+        /// Below the read allowance's height, slow rows in all three lanes (heartbeats, payments and token transfers carrying text
+        /// that is slow to check, 1.2 s each), dated before honest rows of each lane: the owner's Recover(), payments, token
+        /// transfers and a mint, which reads code too and goes after the slow rows only by what they pay per read. All honest
+        /// rows are in the first block.
+        /// </summary>
+        [Fact]
+        public async Task BelowTheReadHeights_SlowRowsInEveryLane_GoBehind_AndHonestRowsGoIn()
+        {
+            try
+            {
+                await Start();
+                var now = Now;
+                var token = TokenUid(7);
+                Token(token);
+                var slow = new List<Transaction>();
+                for (var i = 0; i < 3; i++) slow.Add(AValidatorRow(TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, NEW29_ContractCodeTests.Body(new string('#', 60_000))));
+                for (var i = 0; i < 3; i++) slow.Add(ASlowPayment(now - 300 + i));
+                for (var i = 0; i < 2; i++)
+                {
+                    var from = Holder(token);
+                    slow.Add(Sign(new Transaction
+                    {
+                        FromAddress = from.Address, ToAddress = AKey().Address, Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.FTKN_TX,
+                        Data = JsonConvert.SerializeObject(new { Function = "TokenTransfer()", ContractUID = token, FromAddress = from.Address, ToAddress = AKey().Address, Amount = 1M, Data = NEW29_ContractCodeTests.Body(new string('#', 60_000)) }),
+                    }, from, now - 290 + i));
+                }
+                foreach (var tx in slow) { Pooled(tx); MempoolEvictionUtility.NoteInserted(tx); }
+                Assert.All(slow, t => Assert.True(CandidateFacts.Of(t).MayReadCode));
+                var owners = Recover(AReserve());
+                Assert.True(await PeerTakes(owners));
+                var payments = await Payments(10);
+                var transfers = new List<Transaction>();
+                for (var i = 0; i < 3; i++) { var t = Transfer(Holder(token), token, AKey().Address, now - 10 + i); Assert.True(await PeerTakes(t)); transfers.Add(t); }
+                var mint = AMint(heavy: false, now - 5);
+                Assert.True(await PeerTakes(mint));
+                SlowChecksOf(slow, 1_200);
+
+                var block = await CraftAndRelay();
+
+                var hashes = block.Transactions.Select(t => t.Hash).ToHashSet();
+                Assert.Contains(owners.Hash, hashes);
+                Assert.All(payments.Concat(transfers), t => Assert.Contains(t.Hash, hashes));
+                Assert.Contains(mint.Hash, hashes);
+            }
+            finally { RestoreLanes(); }
+        }
+
         /// <summary>
         /// Right after a restart, when this node has counted no row's reads: 12 valid payments carrying heavy contract code,
         /// older than two larger mints, keep them out of no proposal: both are in the first.

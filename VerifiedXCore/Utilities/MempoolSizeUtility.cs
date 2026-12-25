@@ -506,11 +506,12 @@ namespace VerifiedXCore.Utilities
                 // timestamp their sender chose.
                 var stalledOrder = rest.Where(x => x.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT)
                     .ToDictionary(x => x, x => StalledOrder(x, next), ReferenceEqualityComparer.Instance);
-                // From Globals.ContractBlockReadBudgetHeight a Recover(), a heartbeat or a validator registration whose judging may
-                // read contract code (its facts' MayReadCode, read once) takes its turn with the rest lane's readers, as a payment
-                // that may read does (below): an honest one carries no code and keeps its place here.
+                // A Recover(), a heartbeat or a validator registration whose judging may read contract code or carried text (its
+                // facts' MayReadCode, read once) takes its turn with the rest lane's readers, as a payment that may read does
+                // (below): an honest one carries none and keeps its place here. At every height, as the proposal's time limits
+                // are: the block's read allowance itself starts at Globals.ContractBlockReadBudgetHeight (PoolContractReads).
                 bool PriorityThatReads(Transaction x) => x.TransactionType is TransactionType.RESERVE or TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT
-                    or TransactionType.VBTC_V2_VALIDATOR_REGISTER && next >= Globals.ContractBlockReadBudgetHeight && Data.CandidateFacts.Of(x).MayReadCode;
+                    or TransactionType.VBTC_V2_VALIDATOR_REGISTER && Data.CandidateFacts.Of(x).MayReadCode;
                 var laneOrder = rest.Where(x => InPriorityLane(x) && !PriorityThatReads(x)).OrderBy(x => PriorityLaneRank(x))
                     .ThenByDescending(x => stalledOrder.TryGetValue(x, out var o) ? o.Fresh : 0)
                     .ThenBy(x => stalledOrder.TryGetValue(x, out var o) ? o.Hash : "", StringComparer.Ordinal)
@@ -559,12 +560,11 @@ namespace VerifiedXCore.Utilities
                     })
                     .OrderBy(t => t.Turn).ThenBy(t => t.Tx.TransactionRating).ThenBy(t => t.Index)
                     .Select(t => t.Tx).ToList());
-                // From Globals.ContractBlockReadBudgetHeight a payment whose judging may read contract code (its facts' MayReadCode,
-                // read once) takes its turn with the rest lane's readers, after the lane's others and the best paid per read first
+                // A payment whose judging may read contract code or carried text (its facts' MayReadCode, read once) takes its turn
+                // with the rest lane's readers, after the lane's others and the best paid per read first
                 // (TransactionData.BestPaidReadsFirst), not in the payments lane's: else payments carrying code, taken first, spent
-                // the block's read allowance before any reader the rest lane holds.
-                bool PaymentThatReads(Transaction x) => x.TransactionType == TransactionType.TX && next >= Globals.ContractBlockReadBudgetHeight
-                    && Data.CandidateFacts.Of(x).MayReadCode;
+                // the block's read allowance, or below its height the proposal's time, before any other. At every height.
+                bool PaymentThatReads(Transaction x) => x.TransactionType == TransactionType.TX && Data.CandidateFacts.Of(x).MayReadCode;
                 var restLane = others.Where(x => x.TransactionType != TransactionType.TX || PaymentThatReads(x)).ToList();
                 foreach (var tx in restLane.Where(x => LedgerIntegrityRules.ContractCallTypes.Contains(x.TransactionType)))
                     foreach (var uid in Data.CandidateFacts.Of(tx).Groups) _namedByCalls.Add(uid);

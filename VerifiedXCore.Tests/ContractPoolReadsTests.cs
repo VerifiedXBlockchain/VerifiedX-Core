@@ -650,8 +650,7 @@ function NftMain(q : string) : string {{ if q == ""getroyaltydata"" {{ return ""
             var next = Signed(new VfxTx { ToAddress = Casters[2].Address, Amount = 0.1M, TransactionType = TransactionType.TX }, Casters[0], ago: 200);
             var other = Signed(new VfxTx { ToAddress = Casters[2].Address, Amount = 0.1M, TransactionType = TransactionType.TX }, Casters[1], ago: 100);
             foreach (var tx in new[] { mint, next, other }) await Offer(tx);
-            Assert.Equal(new[] { other.Hash, mint.Hash, next.Hash }, TransactionData.BestPaidReadsFirst(new List<VfxTx> { mint, next, other }, Tip + 1).Select(t => t.Hash));
-            Assert.Equal(new[] { mint.Hash, next.Hash, other.Hash }, TransactionData.BestPaidReadsFirst(new List<VfxTx> { mint, next, other }, 0).Select(t => t.Hash)); // below the read budget's height: as before
+            Assert.Equal(new[] { other.Hash, mint.Hash, next.Hash }, TransactionData.BestPaidReadsFirst(new List<VfxTx> { mint, next, other }).Select(t => t.Hash));
             Assert.Equal(3, (await Chosen()).Count);
         }
 
@@ -723,7 +722,7 @@ function NftMain(q : string) : string {{ if q == ""getroyaltydata"" {{ return ""
             Assert.All(read, sender => Assert.True(ContractAdmissionReads.UnitsOf(sender) >= ContractAdmissionReads.MostUnitsPerSender / 4));
 
             var waiting = changing.Where(c => Pooled(c.Tx) && read.Contains(c.By.Address)).Select(c => c.Tx).First();
-            Assert.Equal(new[] { usual[0].Hash, waiting.Hash }, TransactionData.BestPaidReadsFirst(new List<VfxTx> { waiting, usual[0] }, Tip + 1).Select(t => t.Hash));
+            Assert.Equal(new[] { usual[0].Hash, waiting.Hash }, TransactionData.BestPaidReadsFirst(new List<VfxTx> { waiting, usual[0] }).Select(t => t.Hash));
 
             // One refused then is not judged again for a while, whoever offers it: it costs its sender no more than it did.
             var (gone, by1) = changing.First(c => !Pooled(c.Tx));
@@ -825,7 +824,7 @@ function NftMain(q : string) : string {{ if q == ""getroyaltydata"" {{ return ""
             Assert.Equal(new[] { usual.Hash }, (await Chosen(later)).Select(t => t.Hash));
             Assert.True(Pooled(grows));
             Assert.True(ContractAdmissionReads.BlockUnitsOf(grows.Hash) > 2 * before);
-            Assert.Equal(new[] { usual.Hash, grows.Hash }, TransactionData.BestPaidReadsFirst(new List<VfxTx> { grows, usual }, Tip + 1).Select(t => t.Hash));
+            Assert.Equal(new[] { usual.Hash, grows.Hash }, TransactionData.BestPaidReadsFirst(new List<VfxTx> { grows, usual }).Select(t => t.Hash));
             Assert.Equal(Hashes(new[] { usual, grows }), Hashes(await Chosen(later)));
         }
 
