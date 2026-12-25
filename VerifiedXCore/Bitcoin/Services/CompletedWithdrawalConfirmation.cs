@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.IO;
+using System.Security.Cryptography;
+using System.Text;
 using NBitcoin;
 using VerifiedXCore.Bitcoin.ElectrumX;
 using VerifiedXCore.Bitcoin.FROST;
@@ -42,7 +44,7 @@ namespace VerifiedXCore.Bitcoin.Services
     /// too long) each is asked for by its txid, and counts only once it is deep: the balance can be of a server that is behind.
     ///
     /// The transaction body and its inputs' previous transactions are checked against their txids, so a server cannot
-    /// make up a body. What was read of a transaction is kept for the life of the process: a check reads so much
+    /// make up a body. What follows from a transaction is kept for the life of the process: a check reads so much
     /// (<see cref="LookupAllowance"/>), and the next has less to read. No answer is reported as null: the caller fails closed
     /// exactly as it does when the deposit balance itself cannot be read.
     /// </summary>
@@ -60,10 +62,10 @@ namespace VerifiedXCore.Bitcoin.Services
             /// <summary>Set when the transaction was not examined (see <see cref="MaxInputs"/>); it then counts for nothing.</summary>
             public string? NotExamined { get; set; }
             /// <summary>
-            /// Set when not every input was read, because by the history it was looked up in none of their coins is the vault's. It then holds
-            /// for the server that gave it, and for a while (<see cref="ByHistoryTtl"/>): it is that server's word.
+            /// The transactions it spends (<see cref="DepositHistory.Short"/>) that were not read, because by the history it was looked up in none
+            /// of their coins is the vault's. With any, the facts hold for that history.
             /// </summary>
-            public DateTime? ByHistoryAt { get; set; }
+            public ulong[] NotRead { get; set; } = Array.Empty<ulong>();
 
             public long SpentFrom(string? address) => Inputs.Where(i => SameAddress(i.Address, address)).Sum(i => i.Sats);
             public long PaidTo(string? address) => Outputs.Where(o => SameAddress(o.Address, address)).Sum(o => o.Sats);
@@ -101,29 +103,36 @@ namespace VerifiedXCore.Bitcoin.Services
 
         private const int MaxServersPerLookup = 3;
         /// <summary>
-        /// Facts of CONFIRMED transactions (a confirmed transaction's inputs and outputs never change), by txid, vault address and
-        /// destination: they hold what these two gave and got, and the rest in one row. Only the facts are cached: every
-        /// candidate is still judged against its own amount, so a txid that completed one withdrawal cannot vouch for
-        /// another (re-audit, 9 Oct 2026).
+        /// Facts of CONFIRMED transactions (a confirmed transaction's inputs and outputs never change) that were read in full, by txid,
+        /// vault address and destination. Only the facts are cached: every candidate is still judged against its own amount, so
+        /// a txid that completed one withdrawal cannot vouch for another (re-audit, 9 Oct 2026).
+        /// None is let go. A check has to know all withdrawals of a vault at once, so with room for fewer it would read for ever; and
+        /// there is one, of some 150 bytes, for a completed withdrawal on the chain.
         /// </summary>
-        private static readonly Kept<BtcTxFacts> _confirmedFacts = new();
-        /// <summary>What was read so far of transactions that are not among those, by the same: it is what their txids commit to, so it never changes either.</summary>
+        private static readonly ConcurrentDictionary<uint256, Sums> _confirmedFacts = new();
+        /// <summary>
+        /// Transactions that pay the vault and by its history spend none of its coins, by txid and vault address: those they spend that
+        /// were not read (<see cref="DepositHistory.Short"/>). Any later history says again whether one of them is the vault's, with nothing
+        /// read: a server can leave a deposit out once. None is let go either: each is for a completed withdrawal, with eight bytes an input.
+        /// </summary>
+        private static readonly ConcurrentDictionary<uint256, ulong[]> _onlyPay = new();
+        /// <summary>What was read so far of transactions that are not among those, by txid, vault address and destination: it is what their txids commit to, so it never changes either.</summary>
         private static readonly Kept<Reading> _readings = new();
         /// <summary>For vaults without a history: how many confirmations a transaction had, and when. It has no fewer later.</summary>
         private static readonly Kept<Tuple<int, DateTime>> _seen = new();
         internal static TimeSpan SeenTtl = TimeSpan.FromMinutes(10); // (tests lower it)
-        internal static TimeSpan ByHistoryTtl = TimeSpan.FromHours(1); // (tests lower it)
         /// <summary>The check being made: what it may still read, the vault's history and address, and the destination of the withdrawal it is at.</summary>
         private sealed record Check(LookupAllowance Allowance, VaultHistory History, string? Vault, string? Destination);
         private static readonly AsyncLocal<Check?> _check = new();
         private static readonly ConcurrentDictionary<string, byte> _logged = new(StringComparer.Ordinal);
 
-        internal static void ResetForTests() { _confirmedFacts.Clear(); _readings.Clear(); _seen.Clear(); _logged.Clear(); }
+        internal static void ResetForTests() { _confirmedFacts.Clear(); _onlyPay.Clear(); _readings.Clear(); _seen.Clear(); _logged.Clear(); }
 
         public static long ToSats(decimal btc) => (long)decimal.Round(btc * 100_000_000M, 0, MidpointRounding.AwayFromZero);
 
         private static string Txid(string? t) => (t ?? string.Empty).Trim().ToLowerInvariant();
         private static string KeptAs(string txid, string? vault, string? destination) => $"{txid}|{vault}|{destination}";
+        private static uint256 HashOf(string text) => new(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
 
         /// <summary>
         /// The Bitcoin transaction this node signed for the withdrawal: its durable signing record (every validator that
@@ -221,7 +230,8 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 if (why == null)
                 {
-                    var facts = _confirmedFacts.Find(KeptAs(txid, depositAddress, c.Destination));
+                    var kept = KeptAs(txid, depositAddress, c.Destination);
+                    var facts = _confirmedFacts.TryGetValue(HashOf(kept), out var sums) ? sums.Facts(depositAddress, c.Destination) : null;
                     if (facts == null)
                     {
                         try
@@ -237,8 +247,11 @@ namespace VerifiedXCore.Bitcoin.Services
                         }
                         if (facts == null)
                             return null; // no answer: the caller fails closed
-                        if (facts.Confirmations >= CacheAfterConfirmations && facts.ByHistoryAt == null)
-                            Settle(KeptAs(txid, depositAddress, c.Destination), facts);
+                        if (facts.Confirmations >= CacheAfterConfirmations && facts.NotRead.Length == 0)
+                        {
+                            _confirmedFacts[HashOf(kept)] = Sums.Of(facts, depositAddress, c.Destination);
+                            _readings.Drop(kept);
+                        }
                     }
                     if (facts.Confirmations < 1 && facts.NotExamined == null)
                     {
@@ -254,13 +267,6 @@ namespace VerifiedXCore.Bitcoin.Services
                     LogUtility.Log($"[VBTC V2] Completed withdrawal {c.RequestHash} on {c.SmartContractUID} ({c.Amount} BTC) is not added back to the owner: {why}.", "CompletedWithdrawalConfirmation");
             }
             return notCounted;
-        }
-
-        /// <summary>Keeps the facts of a deep transaction in place of what was read for them.</summary>
-        private static void Settle(string key, BtcTxFacts facts, string? server = null)
-        {
-            _confirmedFacts.Keep(key + server, facts, 0);
-            _readings.Drop(key);
         }
 
         /// <summary>
@@ -380,6 +386,22 @@ namespace VerifiedXCore.Bitcoin.Services
             return reading.Facts(confirmations);
         }
 
+        /// <summary>All that is judged of a deep transaction: what the vault gave and got, what the withdrawal's destination got, and the rest in one.</summary>
+        private readonly record struct Sums(long FromVault, long FromOthers, long ToVault, long ToDestination, long ToOthers, string? NotExamined)
+        {
+            public static Sums Of(BtcTxFacts facts, string? vault, string? destination)
+            {
+                var (from, to, paid) = (facts.SpentFrom(vault), facts.PaidTo(vault), SameAddress(vault, destination) ? 0 : facts.PaidTo(destination));
+                return new(from, facts.Inputs.Sum(i => i.Sats) - from, to, paid, facts.Outputs.Sum(o => o.Sats) - to - paid, facts.NotExamined);
+            }
+
+            public BtcTxFacts Facts(string? vault, string? destination) => new()
+            {
+                Confirmations = CacheAfterConfirmations, NotExamined = NotExamined,
+                Inputs = { (vault, FromVault), (null, FromOthers) }, Outputs = { (vault, ToVault), (destination, ToDestination), (null, ToOthers) },
+            };
+        }
+
         /// <summary>
         /// What was read of one transaction: what it pays, and of each coin it spends, once the transaction that made the coin was
         /// read, who held it and its value. Several checks can read on at once.
@@ -458,7 +480,7 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 lock (_facts)
                 {
-                    var facts = new BtcTxFacts { Confirmations = confirmations, NotExamined = _facts.NotExamined, ByHistoryAt = _read.Contains(false) ? DateTime.UtcNow : null };
+                    var facts = new BtcTxFacts { Confirmations = confirmations, NotExamined = _facts.NotExamined, NotRead = Unread().Select(t => DepositHistory.Short(t.ToString())).ToArray() };
                     facts.Inputs.AddRange(_facts.Inputs);
                     facts.Outputs.AddRange(_facts.Outputs);
                     return facts;
@@ -509,11 +531,11 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>
-        /// The rows each of the stores keeps, some 20 MB: ten for any transaction, and one for each input of one that is being
-        /// read or is not deep yet. (Tests lower it.)
+        /// The rows each of the two keeps, some 20 MB: ten for any transaction, and one for each input of one that is being
+        /// read or is not deep yet. That is enough for 18,000 withdrawals of the last hour. (Tests lower it.)
         /// </summary>
         internal static int MostRowsKept = 200_000;
-        internal static int RowsKeptForTests => new[] { _confirmedFacts.Rows, _readings.Rows, _seen.Rows }.Max();
+        internal static int RowsKeptForTests => Math.Max(_readings.Rows, _seen.Rows);
 
         // ── Electrum ──────────────────────────────────────────────────────────────────────────────────────────
 
@@ -529,19 +551,18 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             var check = _check.Value ?? new Check(LookupAllowance.OfACheck(null, null), new VaultHistory(null), null, null);
             var key = KeptAs(txid, check.Vault, check.Destination);
-            var history = await check.History.GetAsync().ConfigureAwait(false);
+            var history = await check.History.GetAsync(check.Allowance).ConfigureAwait(false);
+            if (ReferenceEquals(history, DepositHistory.NotAsked))
+                return null;
+            var onlyPays = HashOf($"{txid}|{check.Vault}");
             int confirmations;
             if (history != null)
             {
                 if (!history.Heights.TryGetValue(txid, out var height) || height < 1)
                     return new BtcTxFacts();
-                if (_confirmedFacts.Find(key + history.Server) is { } known)
-                {
-                    if (DateTime.UtcNow - known.ByHistoryAt < ByHistoryTtl)
-                        return known;
-                    _confirmedFacts.Drop(key + history.Server);
-                }
                 confirmations = Math.Max(1, (history.TipHeight ?? 0) - height + 1);
+                if (_onlyPay.TryGetValue(onlyPays, out var spent) && !spent.Any(history.Lists))
+                    return new BtcTxFacts { Confirmations = confirmations, NotRead = spent };
             }
             else
             {
@@ -573,10 +594,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (!await ReadAsync(reading.Unread(history)).ConfigureAwait(false))
                     return null;
                 var facts = reading.Facts(confirmations);
-                if (facts.ByHistoryAt != null && facts.SpentFrom(check.Vault) == 0)
+                if (facts.NotRead.Length > 0 && facts.SpentFrom(check.Vault) == 0)
                 {
-                    if (confirmations >= CacheAfterConfirmations)
-                        Settle(key, facts, history.Server);
+                    _onlyPay[onlyPays] = facts.NotRead;
+                    _readings.Drop(key);
                     return facts;
                 }
             }

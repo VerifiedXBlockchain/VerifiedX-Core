@@ -45,7 +45,7 @@ namespace VerifiedXCore.Tests
         private readonly Network? _priorNetwork = Globals.BTCNetwork;
         private readonly List<ClientSettings>? _priorServers = Globals.ClientSettings;
         private readonly Func<string, string?> _priorResolve = ResolveDepositAddress;
-        private readonly (long, long, long, int, TimeSpan, TimeSpan) _priorLimits = (LookupAllowance.MostOfACheck, LookupAllowance.LeastOfARequest, LookupAllowance.MostMsOfAFill, MostRowsKept, SeenTtl, ByHistoryTtl);
+        private readonly (long, long, long, int, TimeSpan, int) _priorLimits = (LookupAllowance.MostOfACheck, LookupAllowance.LeastOfARequest, LookupAllowance.MostMsOfAFill, MostRowsKept, SeenTtl, DepositBalanceLookup.MostHistoryRows);
         private readonly BitcoinServer _server = new();
         private readonly string _vault = "vault:" + Guid.NewGuid().ToString("N");
         private long _clock = 1_700_000_000;
@@ -65,7 +65,7 @@ namespace VerifiedXCore.Tests
         public void Dispose()
         {
             _server.Dispose();
-            (LookupAllowance.MostOfACheck, LookupAllowance.LeastOfARequest, LookupAllowance.MostMsOfAFill, MostRowsKept, SeenTtl, ByHistoryTtl) = _priorLimits;
+            (LookupAllowance.MostOfACheck, LookupAllowance.LeastOfARequest, LookupAllowance.MostMsOfAFill, MostRowsKept, SeenTtl, DepositBalanceLookup.MostHistoryRows) = _priorLimits;
             ResolveDepositAddress = _priorResolve;
             ResetForTests();
             DepositBalanceLookup.ClearCache();
@@ -183,7 +183,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A transaction that pays the vault something, so that it is in its history, and spends coins of others: it is read, those it spends
-        /// are not. What the history said of them is kept for a while and no longer: a server can leave a deposit out once.
+        /// are not. Each later history is asked about them, with nothing read again: a server can leave a deposit out once.
         /// </summary>
         [Fact]
         public async Task ATransactionThatOnlyPaysTheVault_IsReadWithoutThoseItSpends()
@@ -195,7 +195,7 @@ namespace VerifiedXCore.Tests
             _server.Add(tx, 100);
             Completed((tx.GetHash().ToString(), 0.5M));
             await Expect(0.5M, 1);
-            Assert.InRange(RowsKeptForTests, 1, 10);               // deep: its 300 inputs are not kept
+            Assert.Equal(0, RowsKeptForTests);                     // its 300 inputs are not kept
             await Expect(0.5M, 0);
 
             foreach (var confirmations in new[] { 3, 100 })
@@ -204,9 +204,10 @@ namespace VerifiedXCore.Tests
                 Completed(withdrawal);
                 _server.Hidden = _server.Get(withdrawal.Txid).Inputs[0].PrevOut.Hash.ToString();
                 await Expect(0.51M, 1);
+                await Expect(0.51M, 0);
                 _server.Hidden = null;
-                if (confirmations == 100) ByHistoryTtl = TimeSpan.Zero;
-                await Expect(0.5M, confirmations == 100 ? 3 : 1);  // (deep: the transaction again, its deposit, and the first transaction again)
+                await Expect(0.5M, 2);                             // the withdrawal again, and its deposit
+                await Expect(0.5M, 0);
             }
         }
 
@@ -335,7 +336,7 @@ namespace VerifiedXCore.Tests
 
             Assert.Equal(0M, checks[^1].NotCounted);
             Assert.All(checks, c => Assert.InRange(c.Requests, 0, 10));
-            Assert.InRange(checks.Count, 6, 8);
+            Assert.InRange(checks.Count, 7, 8);                    // (one of the ten is the vault's history)
             using (ElectrumCheckScope.Enter(ElectrumCheckMode.BlockProposal))
                 await Expect(0M, 0);
         }
@@ -347,7 +348,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task APassReadsItsAllowance_AndOneVaultLeavesTheOthersTheirs()
         {
-            LookupAllowance.MostOfACheck = 40 * LookupAllowance.LeastOfARequest;
+            LookupAllowance.MostOfACheck = 60 * LookupAllowance.LeastOfARequest;
             var addresses = new Dictionary<string, BitcoinAddress>();
             ResolveDepositAddress = v => (addresses.TryGetValue(v, out var own) ? own : Vault).ToString();
             Completed(Withdrawal(200, CacheAfterConfirmations));
@@ -359,15 +360,15 @@ namespace VerifiedXCore.Tests
 
             using (ElectrumCheckScope.Enter(ElectrumCheckMode.BlockProposal))
             {
-                await Expect(null, 10);
+                await Expect(null, 15);
                 for (var i = 0; i < 20; i++) await Expect(null, 0);
                 foreach (var other in addresses.Keys)
                     Assert.Equal(0M, (await Check(other)).NotCounted);
             }
-            Assert.Equal(10 + 2 * 12, _server.Asked.Count);
+            Assert.Equal((15 + 2 * 12, 1 + 12), (_server.Asked.Count, _server.Histories));
 
             // A check that is part of no pass has an allowance of its own.
-            Assert.Equal(40, (await Check()).Requests);
+            Assert.Equal(60 - 1, (await Check()).Requests);
         }
 
         /// <summary>A block waits for the pass that fills it: however slow the servers are, that pass does not wait for them for long, and it gets on each time.</summary>
@@ -388,6 +389,32 @@ namespace VerifiedXCore.Tests
             Assert.InRange(passes, 4, 10);
             Completed(Withdrawal(9, 3));
             await Expect(0M, 10);                                  // an owner who asks waits
+        }
+
+        /// <summary>
+        /// The histories count too. A pass that has used up its allowance asks for none, however many vaults are left; these have no answer in
+        /// it, and are the first the next pass has an allowance for.
+        /// </summary>
+        [Fact]
+        public async Task APassAsksForNoMoreHistories_ThanItsAllowanceIsFor()
+        {
+            LookupAllowance.MostOfACheck = 8 * LookupAllowance.LeastOfARequest;
+            _server.Balance = 100_000_000;
+            var vaults = Enumerable.Range(0, 20).Select(i => (Uid: "many:" + i, Address: new NBitcoin.Key().PubKey.GetAddress(ScriptPubKeyType.TaprootBIP86, Net).ToString())).ToList();
+            foreach (var vault in vaults) Completed(Foreign(1), vault.Uid);
+
+            for (var pass = 1; vaults.Count > 0; pass++)
+            {
+                var before = _server.Histories;
+                using (ElectrumCheckScope.Enter(ElectrumCheckMode.BlockProposal))
+                    foreach (var vault in vaults.ToList())
+                    {
+                        var check = await VbtcOwnerDeposit.CheckAsync(() => vault.Address, 0.5M, false, false, vault.Uid, Height);
+                        if (check == new OwnerDepositCheck(OwnerDepositStatus.Checked, 0.99M)) vaults.Remove(vault);
+                        else Assert.Equal(OwnerDepositStatus.Unverifiable, check.Status);
+                    }
+                Assert.Equal((Math.Max(0, 20 - 8 * pass), Math.Min(8, 20 - 8 * (pass - 1))), (vaults.Count, _server.Histories - before));
+            }
         }
 
         /// <summary>Work started in a pass that goes on after it does not go on with what the pass had left.</summary>
@@ -412,16 +439,56 @@ namespace VerifiedXCore.Tests
         public async Task WhatIsKept_HasAnEnd()
         {
             MostRowsKept = 60;
-            for (var i = 0; i < 30; i++) Completed(Withdrawal(3, CacheAfterConfirmations), "vault" + i);
+            for (var i = 0; i < 30; i++) Completed(Withdrawal(3, CacheAfterConfirmations - 1), "vault" + i);
             for (var round = 0; round < 2; round++)
                 for (var i = 0; i < 30; i++)
                 {
                     Assert.Equal(0M, (await Check("vault" + i)).NotCounted);
                     Assert.InRange(RowsKeptForTests, 1, 60);
                 }
-            Completed(Withdrawal(80, CacheAfterConfirmations));    // more rows than all that is kept: it is still read
+            Completed(Withdrawal(80, 1));                          // more rows than all that is kept: it is still read
             await Expect(0M, 81);
             await Expect(0M, 0);
+        }
+
+        /// <summary>
+        /// A vault with more withdrawals than there is room for transactions is verified all the same: what a deep one comes to is not let go. Nor
+        /// is what one that only pays the vault spends, so those make no check longer either.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AVaultWithMoreWithdrawalsThanAreKept_IsVerified(bool onlyPayTheVault)
+        {
+            (MostRowsKept, LookupAllowance.MostOfACheck) = (60, 10 * LookupAllowance.LeastOfARequest);
+            for (var i = 0; i < 30; i++)
+                if (!onlyPayTheVault) Completed(Withdrawal(1, CacheAfterConfirmations));
+                else
+                {
+                    var (tx, outputs) = (Net.CreateTransaction(), 1 + i % 2);
+                    tx.Inputs.Add(new OutPoint(new uint256(RandomUtils.GetBytes(32)), 0));
+                    for (var o = 0; o < outputs; o++) tx.Outputs.Add(Money.Satoshis(600), Vault);
+                    _server.Add(tx, 100);
+                    Completed((tx.GetHash().ToString(), 0.01M));
+                }
+            await Fill(until: onlyPayTheVault ? 0.3M : 0M, passes: 40);
+            Assert.All(_server.Asked.GroupBy(a => a), g => Assert.Single(g));
+            await Expect(onlyPayTheVault ? 0.3M : 0M, 0);
+        }
+
+        /// <summary>One without any transaction takes room too: what is remembered of addresses has an end whatever their histories are.</summary>
+        [Fact]
+        public async Task RememberedHistories_HaveAnEnd()
+        {
+            DepositBalanceLookup.MostHistoryRows = 1_000;
+            for (var i = 0; i < 25; i++)
+            {
+                var address = new NBitcoin.Key().PubKey.GetAddress(ScriptPubKeyType.TaprootBIP86, Net).ToString();
+                Assert.Empty((await DepositBalanceLookup.GetHistoryAsync(address))!.Heights);
+                Assert.Same(await DepositBalanceLookup.GetHistoryAsync(address), await DepositBalanceLookup.GetHistoryAsync(address));
+                Assert.InRange(DepositBalanceLookup.HistoriesForTests, 1, 10);
+            }
+            Assert.Equal(25, _server.Histories);
         }
 
         [Fact]

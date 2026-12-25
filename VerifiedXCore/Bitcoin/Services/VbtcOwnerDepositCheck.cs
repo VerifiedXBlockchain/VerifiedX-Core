@@ -92,10 +92,10 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <param name="exclude">Labels of servers not to ask.</param>
         public VaultHistory(string? address, bool bypassCache = false, params string[] exclude) => (_address, _bypassCache, _exclude) = (address, bypassCache, exclude);
 
-        public Task<DepositHistory?> GetAsync() => _asked ??= DepositBalanceLookup.GetHistoryAsync(_address, _bypassCache, _exclude);
+        public Task<DepositHistory?> GetAsync(LookupAllowance? allowance = null) => _asked ??= DepositBalanceLookup.GetHistoryAsync(_address, _bypassCache, allowance, _exclude);
 
         /// <summary>The history a server gave for this look. Null when none was needed, or none was given.</summary>
-        public DepositHistory? Used => _asked is { IsCompletedSuccessfully: true } asked && asked.Result != DepositHistory.None ? asked.Result : null;
+        public DepositHistory? Used => _asked is { IsCompletedSuccessfully: true } asked && asked.Result is { Server.Length: > 0 } given ? given : null;
     }
 
     /// <summary>A vault's Bitcoin (<paramref name="Balance"/>) and the completed withdrawals that are still in it (<paramref name="NotCounted"/>).</summary>

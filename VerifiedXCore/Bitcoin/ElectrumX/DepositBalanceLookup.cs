@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using NBitcoin;
+using VerifiedXCore.Bitcoin.Services;
 
 namespace VerifiedXCore.Bitcoin.ElectrumX
 {
@@ -17,6 +19,16 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
     {
         /// <summary>Of a text that is no address on this network: nothing can pay it.</summary>
         public static readonly DepositHistory None = new(string.Empty, DateTime.MinValue, null, new Dictionary<string, int>());
+        /// <summary>No server was asked, as what may be asked is used up. It says nothing of the address.</summary>
+        public static readonly DepositHistory NotAsked = new(string.Empty, DateTime.MinValue, null, new Dictionary<string, int>());
+
+        private HashSet<ulong>? _short;
+
+        /// <summary>Whether a transaction with this <see cref="Short"/> txid is in it.</summary>
+        public bool Lists(ulong txid) => (_short ??= Heights.Keys.Select(Short).ToHashSet()).Contains(txid);
+
+        /// <summary>The first eight bytes of a txid, enough to tell the transactions of one address apart. 0 for a text that is none.</summary>
+        public static ulong Short(string txid) => txid.Length == 64 && ulong.TryParse(txid.AsSpan(0, 16), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var first) ? first : 0;
     }
 
     /// <summary>
@@ -75,14 +87,18 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
 
         /// <summary>The transactions the remembered histories have in all. (Tests lower it.)</summary>
         internal static int MostHistoryRows = 100_000;
+        /// <summary>What a history counts as besides its transactions: one without any takes room too. So no more than a thousand are remembered.</summary>
+        private const int RowsOfAnyHistory = 100;
         private static readonly Dictionary<string, DepositHistory> _histories = new();
+        internal static int HistoriesForTests { get { lock (_histories) return _histories.Count; } }
 
         /// <summary>
         /// The transactions of an address from the best server that gives them, remembered as long as a balance is. Null when none does:
         /// a server gives no history that is longer than it allows (500 transactions with some, 10,000 or more with most).
         /// </summary>
+        /// <param name="allowance">What the question counts in. When it is used up nobody is asked: <see cref="DepositHistory.NotAsked"/>.</param>
         /// <param name="exclude">Labels of servers not to ask.</param>
-        public static async Task<DepositHistory?> GetHistoryAsync(string? address, bool bypassCache = false, params string[] exclude)
+        public static async Task<DepositHistory?> GetHistoryAsync(string? address, bool bypassCache = false, LookupAllowance? allowance = null, params string[] exclude)
         {
             if (string.IsNullOrEmpty(address) || !IsBitcoinAddress(address))
                 return DepositHistory.None;
@@ -93,8 +109,17 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                     if (_histories.TryGetValue(address, out var kept) && DateTime.UtcNow - kept.AtUtc < CacheTtl && candidates.Any(s => s.Label == kept.Server))
                         return kept;
 
+            if (allowance is { Another: false })
+                return DepositHistory.NotAsked;
             var destination = VerifiedXCore.Utilities.BoundedDecode.BitcoinAddress(address, Globals.BTCNetwork);
-            var found = await ElectrumServerPool.FirstSuccessAsync(candidates, s => ElectrumServerPool.AttemptAsync(s, c => c.GetHistory(destination)));
+            var (bytes, from) = (0L, Environment.TickCount64);
+            var found = await ElectrumServerPool.FirstSuccessAsync(candidates, s => ElectrumServerPool.AttemptAsync(s, async c =>
+            {
+                var rows = await c.GetHistory(destination);
+                if (c.LastCallSucceeded) Interlocked.Add(ref bytes, c.LastAnswerBytes);
+                return rows;
+            }));
+            allowance?.TookAHistory(Interlocked.Read(ref bytes), Environment.TickCount64 - from);
             if (found == null)
                 return null;
 
@@ -110,7 +135,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             {
                 foreach (var old in _histories.Where(h => history.AtUtc - h.Value.AtUtc >= CacheTtl).Select(h => h.Key).ToList())
                     _histories.Remove(old);
-                if (_histories.Sum(h => h.Value.Heights.Count) + heights.Count > MostHistoryRows)
+                if (_histories.Sum(h => h.Value.Heights.Count + RowsOfAnyHistory) + heights.Count + RowsOfAnyHistory > MostHistoryRows)
                     _histories.Clear();
                 _histories[address] = history;
             }

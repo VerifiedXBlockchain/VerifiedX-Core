@@ -47,6 +47,12 @@ namespace VerifiedXCore.Bitcoin.Services
             _pass?.Took(bytes, ms);
         }
 
+        /// <summary>
+        /// A vault's history was asked for. It counts for the whole pass, not in the vault's part of it: that is for what is then read, and a
+        /// vault whose history took long would get none of it.
+        /// </summary>
+        internal void TookAHistory(long bytes, long ms) => (_pass ?? this).Took(bytes, ms);
+
         /// <summary>The pass has ended. What was started in it and goes on after it reads on allowances of its own.</summary>
         internal volatile bool Over;
 
