@@ -56,6 +56,7 @@ namespace VerifiedXCore.Tests
         {
             StateData.ApplyStepForTests = null;
             NodeShutdown.BeforeStoresCloseForTests = null;
+            LetTheExitEnd();
             NodeShutdown.EndProcess = _priorEnd;
             NodeShutdown.Limit = _priorLimit;
             NodeShutdown.SetRestartVariable = _priorRestartVariable;
@@ -72,6 +73,19 @@ namespace VerifiedXCore.Tests
             Globals.StopAllTimers = _priorTimers;
             base.Dispose();
             try { if (_filesAtTheEnd != "") Directory.Delete(_filesAtTheEnd, true); } catch { }
+        }
+
+        /// <summary>
+        /// Before a test gives up its node: an exit it left under way, as one that failed in the middle of it does, would go on
+        /// into the next test and end that one's node, with its own code, or the whole run.
+        /// </summary>
+        internal static void LetTheExitEnd()
+        {
+            var exit = (Task?)typeof(NodeShutdown).GetField("_exit", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null);
+            if (exit is null or { IsCompleted: true }) return;
+            var limit = NodeShutdown.HardLimit;
+            NodeShutdown.ResetForTests();                        // what the test still holds is let go of
+            exit.Wait(limit);
         }
 
         // ── The files a process that ends now leaves ─────────────────────────────────────────────
@@ -782,6 +796,32 @@ namespace VerifiedXCore.Tests
 
         // ── The mark ────────────────────────────────────────────────────────────────────────────
 
+        /// <summary>
+        /// While the stores have their last checkpoints, one after another, those already done may be written to. What was
+        /// committed then and has not reached the disk when the mark is due leaves the mark unset.
+        /// </summary>
+        [Fact]
+        public async Task ACommitAfterAStoresLastCheckpoint_ThatIsNotOnDisk_LeavesTheMarkUnset()
+        {
+            var priorWait = StoreCheckpoint.DurableWait;
+            Action? release = null;
+            NodeShutdown.BeforeTheMarkForTests = () =>
+            {
+                StoreCheckpoint.DurableWait = TimeSpan.FromMilliseconds(300);
+                release = HoldTheLogWriter(DbContext.DB_AccountStateTrei);
+                Pay(9M);
+            };
+            try
+            {
+                await NodeShutdown.ExitAsync(0, "test");
+                await Ended();
+                Assert.NotNull(release);
+                Assert.Equal(0M, ReceivedIn(_filesAtTheEnd));
+                Assert.False(_markAtTheEnd);
+            }
+            finally { StoreCheckpoint.DurableWait = priorWait; release?.Invoke(); }
+        }
+
         private static bool MarkedCleanOnDiskNow()
         {
             var files = CopyOfTheFiles();                        // a process that ends here
@@ -809,6 +849,27 @@ namespace VerifiedXCore.Tests
             Assert.False(Settings.StartRecorded);
             Assert.True(MarkedCleanOnDiskNow());                 // a crash from here on would go unseen
             release();
+            Assert.True(await Settings.RecordStartAsync());
+            Assert.False(MarkedCleanOnDiskNow());
+        }
+
+        /// <summary>The write was reported to be on disk, and the file says otherwise: what the file says counts.</summary>
+        [Fact]
+        public async Task AStartThatTheFileDoesNotHold_IsNotTakenForRecorded()
+        {
+            TheRunBeforeEndedCleanly();
+            var tries = 0;
+            Settings.StartWrittenForTests = () =>
+            {
+                tries++;
+                var rec = Settings.GetSettings()!;
+                rec.CorrectShutdown = true;                      // as if the write had never reached the file
+                Assert.Null(DbContext.SaveOnDisk(DbContext.DB_Settings, () => Settings.GetSettingsDb()!.Update(rec)));
+            };
+            Assert.False(await Settings.RecordStartAsync());
+            Assert.Equal(5, tries);
+            Assert.False(Settings.StartRecorded);
+            Settings.StartWrittenForTests = null;
             Assert.True(await Settings.RecordStartAsync());
             Assert.False(MarkedCleanOnDiskNow());
         }

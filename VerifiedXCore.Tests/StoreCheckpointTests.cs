@@ -56,6 +56,7 @@ namespace VerifiedXCore.Tests
             StoreCheckpoint.Patience = _priorPatience;
             StoreCheckpoint.FreeDiskBytes = _priorFree;
             StateData.ApplyStepForTests = null;
+            NodeShutdownTests.LetTheExitEnd();
             NodeShutdown.EndProcess = _priorEnd;
             NodeShutdown.ResetForTests();
             Globals.StopAllTimers = _priorTimers;
@@ -421,6 +422,26 @@ namespace VerifiedXCore.Tests
             Assert.Equal(10, Rows(db).Count());
         }
 
+        /// <summary>Stores whose logs cannot be moved, each tried for as long as a step may take, cost a block that time once and not each.</summary>
+        [Fact]
+        public void ManyStoresThatAreHeld_CostABlockNoMoreThanOne()
+        {
+            (StoreCheckpoint.DuePages, StoreCheckpoint.LongPages, StoreCheckpoint.AgainAfter, StoreCheckpoint.StepWait) = (10, 40, TimeSpan.Zero, TimeSpan.FromMilliseconds(200));
+            var stores = DbContext.Stores().Select(x => x.Db).Where(x => !ReferenceEquals(x, DbContext.DB_Mempool) && !ReferenceEquals(x, DbContext.DB_Snapshot)).Take(8).ToList();
+            stores.ForEach(x => Commits(x, 1));
+            var end = HoldAReadOf(stores.ToArray());
+            stores.ForEach(x => { Commits(x, 60); Assert.Null(StoreCheckpoint.OnDisk(x)); });
+            var quickest = TimeSpan.MaxValue;                    // one of them may be held up for longer, once a minute
+            for (var i = 0; i < 4; i++)
+            {
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                StoreCheckpoint.StepAll();
+                if (clock.Elapsed < quickest) quickest = clock.Elapsed;
+            }
+            end();
+            Assert.InRange(quickest, StoreCheckpoint.StepWait, 4 * StoreCheckpoint.StepWait);          // all of them would be eight times as long
+        }
+
         /// <summary>A store whose log cannot be moved uses up a step's time. The step after it begins with the next store.</summary>
         [Fact]
         public void AStoreThatIsHeld_DoesNotTakeTheTurnOfTheOthers()
@@ -515,6 +536,8 @@ namespace VerifiedXCore.Tests
                 {
                     Rows(db).Upsert(Row(id, ++last[id]));
                     if (Rows(db).FindById(id)?["V"].AsInt32 != last[id]) Interlocked.Increment(ref wrong);
+                    // Commits are quicker than the disk: left to themselves they leave the log writer seconds behind.
+                    if (last[id] % 10 == 0) StoreCheckpoint.OnDisk(db);
                 }
             }) { IsBackground = true }).ToList();
             writers.ForEach(x => x.Start());
@@ -760,6 +783,7 @@ namespace VerifiedXCore.Tests
             var running = queue.GetType().GetField("_running", Any)!;
             running.SetValue(queue, 1);
             Assert.NotNull(StoreCheckpoint.OnDisk(db, TimeSpan.FromMilliseconds(100)));
+            Assert.Equal("its log writer has not caught up", StoreCheckpoint.Try(db, TimeSpan.Zero));    // nor is its log moved
             running.SetValue(queue, 0);
             Assert.Null(StoreCheckpoint.OnDisk(db));
         }
