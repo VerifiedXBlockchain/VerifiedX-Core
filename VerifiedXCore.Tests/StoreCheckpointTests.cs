@@ -1297,19 +1297,20 @@ namespace VerifiedXCore.Tests
                 Assert.True(SpinWait.SpinUntil(() => gate.WaitingReadCount == 1, 10_000));
                 number = Last();                                     // it has its number, and waits
             };
-            Assert.Null(StoreCheckpoint.Try(db));
+            var disk = TimeSpan.FromSeconds(60);                     // for nine thousand pages, whatever the disk
+            Assert.Null(StoreCheckpoint.Try(db, disk));
             begun.Wait();
             Assert.True(number > 0);
             do others.Insert(new BsonDocument { ["_id"] = Last() }); while (Last() < number + 5);
             var held = Enumerable.Range(0, 95).Select(_ => HoldAReadOf(db)).ToList();
             go.Set();
             written.Wait();
-            Assert.Null(StoreCheckpoint.OnDisk(db));
+            Assert.Null(StoreCheckpoint.OnDisk(db, disk));
             Assert.True(LogPages(path) > 1_000);                     // part of it is in the log
             end.Set();
             large.Join();
             held.ForEach(x => x());
-            Assert.Null(StoreCheckpoint.Try(db));
+            Assert.Null(StoreCheckpoint.Try(db, disk));
             Assert.Equal(0, rows.Count(Query.EQ("V", 2)));
             Assert.Equal(count, rows.Count(Query.EQ("V", 1)));
             Assert.Null(StoreCheckpoint.Close("the store", db));
