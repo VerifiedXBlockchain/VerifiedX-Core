@@ -1586,6 +1586,25 @@ namespace VerifiedXCore.Tests
                     Pooled(tx);
                     CandidateFacts.Of(tx);
                 }
+            // Evidence of a double vote that the lanes' order takes first (MempoolSizeUtility.TakeEvidence): its signer and kind in its facts.
+            var signer = Funded();
+            string Voted(string target) => new FinalityVote
+            {
+                ChainId = "a-chain:0", SourceEpoch = 1, SourceHash = new string('1', 64),
+                TargetEpoch = 2, TargetHash = target, TargetCommitment = new string('c', 64), Voter = signer.Address,
+            }.Text;
+            var evidence = Sign(new Transaction
+            {
+                FromAddress = signer.Address, ToAddress = signer.Address, Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.VALIDATOR_EVIDENCE,
+                Data = JsonConvert.SerializeObject(new
+                {
+                    Signer = signer.Address, Kind = SlashingEvidence.FinalityDoubleKind,
+                    A = new { Text = Voted(new string('a', 64)), Signature = "a" }, B = new { Text = Voted(new string('b', 64)), Signature = "b" },
+                }),
+            }, (signer.Key, signer.Pub), now - 100);
+            Pooled(evidence);
+            Assert.Equal((signer.Address, SlashingEvidence.FinalityDoubleKind), (CandidateFacts.Of(evidence).Evidence?.Signer, CandidateFacts.Of(evidence).Evidence?.Kind));
+            Assert.Contains(new MempoolSizeUtility.BlockCut(TransactionData.GetPool().FindAll().ToList(), Globals.LastBlock?.Hash).Order(MempoolSizeUtility.Lane.Priority), t => t.Hash == evidence.Hash);
             MempoolEvictionUtility.InvalidateAdmissionStats();
             var where = new List<string>();
             Transaction.TextReadForTests = () =>
@@ -1599,7 +1618,12 @@ namespace VerifiedXCore.Tests
             try { await TransactionData.ProcessTxPool(); }
             finally { Transaction.TextReadForTests = null; }
 
-            Assert.True(where.Count == 0, $"{where.Count} reads: " + string.Join(" | ", where.GroupBy(w => w).OrderByDescending(g => g.Count()).Select(g => $"{g.Count()} x {g.Key}")));
+            // The one read allowed: the lanes' order sizes each evidence it reaches by its whole row (MempoolSizeUtility.TakeEvidence),
+            // once for each, here the one double vote.
+            var sizing = where.Count(w => w.StartsWith("MempoolSizeUtility.TakeEvidence", StringComparison.Ordinal));
+            var elsewhere = where.Where(w => !w.StartsWith("MempoolSizeUtility.TakeEvidence", StringComparison.Ordinal)).ToList();
+            Assert.True(elsewhere.Count == 0, $"{elsewhere.Count} reads: " + string.Join(" | ", elsewhere.GroupBy(w => w).OrderByDescending(g => g.Count()).Select(g => $"{g.Count()} x {g.Key}")));
+            Assert.Equal(1, sizing);
         }
 
         /// <summary>
@@ -2046,7 +2070,10 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// This node's own Recover() runs past its ten minutes and a proposal finds it dead and removes it: the fee goes back to the
         /// reserve's wallet balance there too, once, while a newer payment of the same reserve, still waiting, keeps what it took
-        /// and what it locks. Worked out again, the figures stay the same.
+        /// and what it locks. Worked out again, the figures stay the same. This node's own way into the pool removes a reserve's
+        /// waiting sends when a Recover() is admitted (MempoolEvictionUtility.GiveWayToRecover), so this state is made by hand to
+        /// hold the balance rule: the payment is put in the pool after the Recover(), as a row the pool holds, at the reserve's
+        /// nonce, so it stays valid once the Recover() is gone.
         /// </summary>
         [Fact]
         public async Task AProposalRemovingThisNodesExpiredRecover_GivesItsFeeBack_AndANewerWaitingOneKeepsWhatItTook()
@@ -2059,7 +2086,7 @@ namespace VerifiedXCore.Tests
             // A newer payment of the reserve's, sent by its wallet (as WalletService.SendReserveTransaction takes it off).
             var payment = Sign(new Transaction
             {
-                FromAddress = _owner.Address, ToAddress = AccountData.GetHumanAddress(NewKey().Pub), Amount = (2M).ToNormalizeDecimal(), Nonce = 1,
+                FromAddress = _owner.Address, ToAddress = AccountData.GetHumanAddress(NewKey().Pub), Amount = (2M).ToNormalizeDecimal(), Nonce = 0,
                 TransactionType = TransactionType.TX, UnlockTime = TimeUtil.GetReserveTime(),
             }, _owner.Vault);
             payment.TransactionRating = TransactionRating.A;
@@ -2072,18 +2099,14 @@ namespace VerifiedXCore.Tests
             await TransactionData.ProcessTxPool();
 
             Assert.False(InPool(recover));
+            Assert.True(InPool(payment)); // still waiting
             var state = StateData.GetSpecificAccountStateTrei(_owner.Address)!;
+            var expected = (state.Balance - payment.Amount - payment.Fee, state.LockedBalance + payment.Amount);
             var reserve = ReserveAccount.GetReserveAccountSingle(_owner.Address)!;
-            if (InPool(payment))
-            {
-                Assert.Equal(state.Balance - payment.Amount - payment.Fee, reserve.AvailableBalance);
-                Assert.Equal(state.LockedBalance + payment.Amount, reserve.LockedBalance);
-            }
-            else Assert.Equal(state.Balance, reserve.AvailableBalance);
-            var (available, locked) = (reserve.AvailableBalance, reserve.LockedBalance);
+            Assert.Equal(expected, (reserve.AvailableBalance, reserve.LockedBalance));
             await TransactionData.ReconcileReserveWallet(_owner.Address);
             reserve = ReserveAccount.GetReserveAccountSingle(_owner.Address)!;
-            Assert.Equal((available, locked), (reserve.AvailableBalance, reserve.LockedBalance)); // once
+            Assert.Equal(expected, (reserve.AvailableBalance, reserve.LockedBalance)); // once
         }
 
         /// <summary>
