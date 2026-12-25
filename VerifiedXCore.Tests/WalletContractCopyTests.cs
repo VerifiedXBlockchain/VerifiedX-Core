@@ -800,7 +800,7 @@ namespace VerifiedXCore.Tests
 
             Assert.Equal(new[] { b }, (await NFTSearchUtility.Search(b.Split(':')[0])).Select(x => x.SmartContractUID));
             Assert.Equal(new[] { a, b }, (await NFTSearchUtility.Search("amber")).Select(x => x.SmartContractUID));
-            Assert.Equal(new[] { b, b }, (await NFTSearchUtility.Search("whale sea")).Select(x => x.SmartContractUID));
+            Assert.Equal(new[] { b }, (await NFTSearchUtility.Search("whale sea")).Select(x => x.SmartContractUID));
             Assert.Empty(await NFTSearchUtility.Search("zebra"));
         }
 

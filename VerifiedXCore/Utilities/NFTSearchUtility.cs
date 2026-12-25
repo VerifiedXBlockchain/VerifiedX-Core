@@ -7,8 +7,9 @@ namespace VerifiedXCore.Utilities
     {
         /// <summary>
         /// The wallet's copies that match <paramref name="searchParam"/>: one whose id holds it, else those whose name or
-        /// description holds it (names first), else those that hold any of its words. The copies are read one at a time and
-        /// summaries of the matches are returned (SmartContractData.Summary): the list routes read the rest from the state.
+        /// description holds it (names first), else those that hold any of its words; each contract once, where it matched first.
+        /// The copies are read one at a time and summaries of the matches are returned (SmartContractData.Summary): the list routes
+        /// read the rest from the state.
         /// </summary>
         public static async Task<List<SmartContractMain>> Search(string searchParam, bool isMinted = false)
         {
@@ -43,8 +44,8 @@ namespace VerifiedXCore.Utilities
             if (specificNFT != null)
                 return new List<SmartContractMain> { specificNFT };
             if (byName.Count + byDescription.Count > 0)
-                return byName.Concat(byDescription).ToList();
-            return byWord.SelectMany(w => w.Name.Concat(w.Description)).ToList();
+                return byName.Concat(byDescription).DistinctBy(sc => sc.SmartContractUID).ToList();
+            return byWord.SelectMany(w => w.Name.Concat(w.Description)).DistinctBy(sc => sc.SmartContractUID).ToList();
         }
     }
 }
