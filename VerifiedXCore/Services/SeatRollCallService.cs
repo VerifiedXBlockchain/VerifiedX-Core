@@ -43,6 +43,9 @@ namespace VerifiedXCore.Services
         /// passed on is forgotten. The committee is then judged again, though the tip is the same.
         /// </summary>
         private static long _takenBack;
+        /// <summary>How often something a proof may stand on was taken back: who keeps an answer judges again when it moves.</summary>
+        internal static long TakenBack => Interlocked.Read(ref _takenBack);
+        internal static void NoteTakenBack() => Interlocked.Increment(ref _takenBack);
         /// <summary>The votes for <see cref="_relayTarget"/> still to pass on, those begun first; null before they are chosen.</summary>
         private static List<Passing>? _toRelay;
 
@@ -131,7 +134,7 @@ namespace VerifiedXCore.Services
                 if (!_targets.TryGetValue(v.TargetEpoch, out var target))
                 {
                     var height = FinalityVote.HeightOf(v.TargetEpoch);
-                    _targets[v.TargetEpoch] = target = (BlockchainData.GetBlockByHeight(height)?.Hash, CheckpointCommitment.At(height)?.Commitment);
+                    _targets[v.TargetEpoch] = target = (BlockchainData.GetBlockHashByHeight(height), CheckpointCommitment.At(height)?.Commitment);
                 }
                 if (!_sources.TryGetValue(v.SourceEpoch, out var source))
                     _sources[v.SourceEpoch] = source = Finality.Checkpoint(v.SourceEpoch) is { Justified: true } row ? row.Hash : null;
@@ -368,6 +371,7 @@ namespace VerifiedXCore.Services
         internal static void ResetForTests()
         {
             _judged = null;
+            NoteTakenBack();
             Votes.Clear();
             LifeSeen.Clear();
             Missed.Clear();
