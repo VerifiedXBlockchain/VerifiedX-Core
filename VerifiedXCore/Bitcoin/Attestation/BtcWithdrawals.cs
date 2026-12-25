@@ -617,6 +617,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Before a block's transactions: requests that were never pinned and are past their window are closed and refunded.</summary>
         public static void OnBlockStart(long vfxHeight, LiteDatabase? db = null)
         {
+            ForgetLargeVaultReads();
             OpenPinBudget(vfxHeight, db); // first: every try of this block counts against it
             try
             {

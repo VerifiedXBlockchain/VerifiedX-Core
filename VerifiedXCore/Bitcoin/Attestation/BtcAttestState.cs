@@ -775,7 +775,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (string.IsNullOrEmpty(scUID)) return 0;
             var d = db ?? Db;
-            var key = $"{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(d)}|{scUID}";
+            var key = $"{StoreKey(d)}|{scUID}";
             var version = (ScriptsVersion, AllKeysVersion);
             lock (_scriptCounts)
                 if (_scriptCounts.TryGetValue(key, out var known) && known.Version == version) return known.Count;
@@ -788,6 +788,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return count;
         }
         private static readonly Dictionary<string, ((long, long) Version, int Count)> _scriptCounts = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// A number for each store this node opens, never given to another (a hash of the object may be): what this node keeps of a store's
+        /// rows in memory is kept under it, so a figure read of one store is never an answer for another.
+        /// </summary>
+        internal static long StoreKey(LiteDatabase d) => _storeKeys.GetValue(d, _ => new System.Runtime.CompilerServices.StrongBox<long>(Interlocked.Increment(ref _lastStoreKey))).Value;
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LiteDatabase, System.Runtime.CompilerServices.StrongBox<long>> _storeKeys = new();
+        private static long _lastStoreKey;
 
         /// <summary>Tests only: how many times every key of a vault was read.</summary>
         internal static long ScriptRowsForVaultCallsForTests => Interlocked.Read(ref _scriptRowsForVaultCalls);

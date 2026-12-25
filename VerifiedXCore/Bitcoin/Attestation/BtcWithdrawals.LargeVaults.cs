@@ -74,18 +74,25 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (vfxHeight < Globals.WithdrawalMatchBudgetHeight || string.IsNullOrEmpty(scUID)) return false;
             // Asked for each row tried: the answer is kept while the sums are not written (one read of them per vault and block).
-            var key = $"{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(db ?? BtcAttestStore.Db)}|{vfxHeight}|{LargeUnits}|{scUID}";
-            var known = _largeAnswers ??= new Dictionary<string, (long Version, bool Large)>(StringComparer.Ordinal);
-            if (known.TryGetValue(key, out var answer) && answer.Version == BtcAttestStore.PaymentSizesVersion) return answer.Large;
+            var key = $"{BtcAttestStore.StoreKey(db ?? BtcAttestStore.Db)}|{vfxHeight}|{LargeUnits}|{scUID}";
+            var known = _largeAnswers ??= new Dictionary<string, (long Sums, long Store, bool Large)>(StringComparer.Ordinal);
+            if (known.TryGetValue(key, out var answer) && answer.Sums == BtcAttestStore.PaymentSizesVersion && answer.Store == BtcAttestStore.AllKeysVersion) return answer.Large;
             if (known.Count > 10_000) known.Clear();
-            var version = BtcAttestStore.PaymentSizesVersion;
+            var (sums, store) = (BtcAttestStore.PaymentSizesVersion, BtcAttestStore.AllKeysVersion);
             var (payments, items) = BtcAttestStore.PaymentSizeSince(scUID, vfxHeight - BtcAttestRules.RememberedPaymentBlocks, db);
             var large = payments + (items + OutputsPerUnit - 1) / OutputsPerUnit > LargeUnits;
-            known[key] = (version, large);
+            known[key] = (sums, store, large);
             return large;
         }
 
-        [ThreadStatic] private static Dictionary<string, (long Version, bool Large)>? _largeAnswers;
+        /// <summary>
+        /// Answers of <see cref="IsLargeVault"/> on this thread, each under the store it was read of (<see cref="BtcAttestStore.StoreKey"/>, never
+        /// another's), the block it was for, and two counts that every change of the sums moves: every write of them
+        /// (<see cref="BtcAttestStore.PaymentSizesVersion"/>) and every rollback, wipe and restore of the store
+        /// (<see cref="BtcAttestStore.AllKeysVersion"/>, moved by each: the sums are taken back with it without a write). An answer kept is
+        /// then what a read now gives, whatever thread or block read it first. Let go at each block's start too.
+        /// </summary>
+        [ThreadStatic] private static Dictionary<string, (long Sums, long Store, bool Large)>? _largeAnswers;
 
         /// <summary>
         /// Since when a row has waited for its large vault's turn: its last turn (its mark's block), or when it was first held, or asked for.
@@ -124,7 +131,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// What reading a mark's payments since found, while no payment is written: how much was read, and whether it was too much. The
-        /// payments themselves are held for the block with its other reads (KeptPaymentsCache.HoldChanged), within its limit.
+        /// payments themselves are held for the block with its other reads (KeptPaymentsCache.HoldChanged), within its limit. Kept, as
+        /// they are, under a key of the store (<see cref="BtcAttestStore.StoreKey"/>), the block, the window, the mark and the count of the
+        /// store's rollbacks, wipes and restores (<see cref="BtcAttestStore.AllKeysVersion"/>, which each moves: the payments are taken back
+        /// without a write), and read again once a payment is written (<see cref="KeptPaymentsCache.WritesVersion"/>): what is kept is what a
+        /// read now gives, whatever thread or block read it first. Let go at each block's start too.
         /// </summary>
         [ThreadStatic] private static Dictionary<string, (long Version, bool TooMany, long Units)>? _changedReads;
 
@@ -146,7 +157,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             var mark = row.MatchMark!;
             var seenFrom = vfxHeight - BtcAttestRules.RememberedPaymentBlocks;
-            readKey = $"{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(db ?? BtcAttestStore.Db)}|{vfxHeight}|{seenFrom}|{mark.Height}|{row.SmartContractUID}";
+            readKey = $"{BtcAttestStore.StoreKey(db ?? BtcAttestStore.Db)}|{BtcAttestStore.AllKeysVersion}|{vfxHeight}|{seenFrom}|{mark.Height}|{row.SmartContractUID}";
             var reads = _changedReads ??= new Dictionary<string, (long, bool, long)>(StringComparer.Ordinal);
             KeptPaymentsCache.KeptSet? set = null;
             if (!reads.TryGetValue(readKey, out var known) || known.Version != KeptPaymentsCache.WritesVersion
@@ -206,16 +217,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         private static void EnterTurns(VaultWithdrawalRow row, LiteDatabase? db, bool save = true)
         {
-            if (row.TurnKey != null || row.MatchMark is { Pass: > 0 }) return;
-            var inTurns = _vaultsInTurns ??= new HashSet<string>(StringComparer.Ordinal);
-            if (inTurns.Contains(row.SmartContractUID) || BtcAttestStore.HasRowInTurns(row.SmartContractUID, db)) { inTurns.Add(row.SmartContractUID); return; }
+            // Asked of the store each time (one look-up): what a node remembers of an earlier block or another thread is never the answer.
+            if (row.TurnKey != null || row.MatchMark is { Pass: > 0 } || BtcAttestStore.HasRowInTurns(row.SmartContractUID, db)) return;
             row.TurnKey = TurnKeyOf(TurnWaitOf(row), row);
             if (save) BtcAttestStore.SaveWithdrawal(row, db, reasonOnly: true);
-            inTurns.Add(row.SmartContractUID);
         }
-
-        /// <summary>The vaults known to have a row in the turns in this block (let go at each block's start, as the turn may take them out).</summary>
-        [ThreadStatic] private static HashSet<string>? _vaultsInTurns;
 
         /// <summary>
         /// At a block's start, a held row the turns may not know of: on a large vault, with no mark or one written void. It enters the turns
@@ -254,7 +260,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         internal static void RunLargeVaultTurn(long vfxHeight, LiteDatabase? db)
         {
-            (_changedReads, _largeAnswers, _vaultsInTurns) = (null, null, null); // what a block before this one read (one rolled back included)
             if (vfxHeight < Globals.WithdrawalMatchBudgetHeight || !BtcAttestRules.PaysByDestination(vfxHeight)) return;
             for (var judged = 0; judged < TurnJudged; judged++)
             {
@@ -408,6 +413,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     EnterTurns(next, db);
             }
         }
+
+        /// <summary>At a block's start: what this thread kept of an earlier block's reads is let go (it would be read again in any case, see their keys).</summary>
+        internal static void ForgetLargeVaultReads() => (_changedReads, _largeAnswers) = (null, null);
 
         /// <summary>Whether a payment's place in the change index is after the place a row was matched up to.</summary>
         private static bool After((long Height, string Id) place, long height, string? id) =>
