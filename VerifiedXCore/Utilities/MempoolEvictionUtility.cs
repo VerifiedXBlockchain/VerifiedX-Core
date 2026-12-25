@@ -67,12 +67,12 @@ namespace VerifiedXCore.Utilities
                 return false;
             try
             {
-                var function = (string?)Newtonsoft.Json.Linq.JObject.Parse(tx.Data)["Function"];
+                var function = (string?)ConsensusData.ParseObjectNoDates(tx.Data)["Function"];
                 return function == "CallBack()" || function == "Recover()";
             }
-            catch (Newtonsoft.Json.JsonException)
+            catch (Exception)
             {
-                return false;
+                return false; // Data that does not read holds up no pool pass
             }
         }
 
