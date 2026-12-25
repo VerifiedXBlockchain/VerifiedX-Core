@@ -1212,7 +1212,7 @@ namespace VerifiedXCore.Models.SmartContracts
                 });
             }
 
-            var repl = new TrilliumRepl(); // new, so there is nothing to #reset, which looks for a folder on disk each time
+            var repl = new TrilliumRepl { ContractCode = textFromByte }; // new, so there is nothing to #reset, which looks for a folder on disk each time
             repl.Run(VerifiedXCore.Services.LedgerIntegrityRules.ReadText(textFromByte, packed: false, () => VerifiedXCore.Services.ContractClock.Prepare(textFromByte))); // in a block: the block's time, not this node's clock
 
             var scUID = repl.Run(@"GetNFTId()").Value.ToString();

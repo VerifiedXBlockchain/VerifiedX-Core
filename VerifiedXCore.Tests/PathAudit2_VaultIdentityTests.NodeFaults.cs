@@ -72,7 +72,6 @@ namespace VerifiedXCore.Tests
             }
             Assert.Null(Registered(first, a));
             Assert.Throws<NodeStateFaultException>(() => WhileTextFails(() => new OutOfMemoryException(), b, () => Registered(second, b), onlyWhereItRuns));
-            created.Remove(second);
             Assert.Contains("same deposit address", Registered(second, b));
         }
 

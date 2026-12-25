@@ -1525,8 +1525,10 @@ namespace VerifiedXCore.Services
         /// it or looks into it, by the rule of <see cref="FactsOf"/>: with a fault of this node it is done again, three times in all, and one
         /// that lasts is thrown as NodeStateFaultException where a transaction is judged or a block applied. That stands however the caller
         /// answers for the throw: judgement and apply notice it (NodeStateFaultException.Watch). Anything else is thrown as it is.
+        /// <paramref name="of"/>: the text of the contract it is read for, where <paramref name="code"/> is not that text itself; its length
+        /// is what tells a lack of memory of this node (<see cref="TextFaultIsThisNodes"/>).
         /// </summary>
-        internal static T ReadText<T>(string code, bool packed, Func<T> read)
+        internal static T ReadText<T>(string code, bool packed, Func<T> read, string? of = null)
         {
             for (var tries = 1; ; tries++)
                 try
@@ -1535,7 +1537,7 @@ namespace VerifiedXCore.Services
                     return read();
                 }
                 catch (Exception ex) when (ex is not VerifiedXCore.Data.NodeStateFaultException && VerifiedXCore.Trillium.ContractReadScope.ReadsForTheChain
-                    && TextFaultIsThisNodes(ex, code, packed))
+                    && (of == null ? TextFaultIsThisNodes(ex, code, packed) : TextFaultIsThisNodes(ex, of, packed: false)))
                 {
                     if (tries >= 3) throw CodeNotRead(ex);
                 }
@@ -2982,12 +2984,14 @@ namespace VerifiedXCore.Services
         public static string? RegisterCreationInBlock(Transaction tx, HashSet<string> createdInBlock, long height)
         {
             var uid = CreatedContractUid(tx, height);
-            if (uid != null && !createdInBlock.Add(uid)) return $"Duplicate creation of contract {uid} within block.";
+            if (uid == null) return null;
+            if (createdInBlock.Contains(uid)) return $"Duplicate creation of contract {uid} within block.";
             // One deposit address, one vault: the creation rule looks at the vaults already in state, so two
             // creations naming one address could share a block; the second would then be a vault the chain does not
             // watch, reading the first one's Bitcoin.
-            if (uid != null && height >= Globals.PathAuditRulesHeight && CreatedVaultDepositScript(tx, height) is { } script && !createdInBlock.Add("script:" + script))
+            if (height >= Globals.PathAuditRulesHeight && CreatedVaultDepositScript(tx, height) is { } script && !createdInBlock.Add("script:" + script))
                 return SameDepositAddressInBlock;
+            createdInBlock.Add(uid); // last: a creation that is refused, or cannot be read now, holds no UID in a producer's block
             return null;
         }
 

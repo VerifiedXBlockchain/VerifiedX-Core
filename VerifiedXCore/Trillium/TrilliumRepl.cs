@@ -236,6 +236,12 @@ namespace VerifiedXCore.Trillium
 			return true;
 		}
 
+		/// <summary>
+		/// The contract code this reads, as its body holds it. A block writes its clock in front of what is run first, and what is run
+		/// after it is a line: neither says whether the code is within the limits of a body (LedgerIntegrityRules.ReadText).
+		/// </summary>
+		internal string? ContractCode { get; init; }
+
 		protected override EvaluationResult? EvaluateSubmission(string text)
 		{
 			// NEW-29: every contract the node runs is parsed with the language's loop/recursion ban on. It was off (the
@@ -244,7 +250,7 @@ namespace VerifiedXCore.Trillium
 			// refuses while/for loops and call-graph cycles at parse time, so such a body never runs; to every reader it
 			// is an undecompilable body. No mainnet or testnet contract body uses a loop or recursion.
 			// Not covered by the ban: do-while (refused in new bodies by LedgerIntegrityRules.ContractBodyAllowed).
-			var syntaxTree = VerifiedXCore.Services.LedgerIntegrityRules.ReadText(text, packed: false, () => SyntaxTree.Parse(text, preventLoopsAndRecursion: true));
+			var syntaxTree = VerifiedXCore.Services.LedgerIntegrityRules.ReadText(text, packed: false, () => SyntaxTree.Parse(text, preventLoopsAndRecursion: true), of: ContractCode);
 			var compilation = Compilation.CreateScript(_previous, syntaxTree);
 
 			if (_showTree)

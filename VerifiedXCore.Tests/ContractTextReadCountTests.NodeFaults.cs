@@ -187,10 +187,17 @@ namespace VerifiedXCore.Tests
         private static readonly string[] JudgedByTheirText =
         {
             "vault mint without its ceremony", "ordinary mint", "mint of V1", "mint naming another contract", "mint of code that reads the clock", "burn of V1",
-            "rewrite into a vault", "royalty taken out", "transfer of a vault", "transfer of a watched vault",
+            "rewrite into a vault", "royalty taken out", "royalty taken out of the longest code that reads the clock", "mint of the longest code that reads the clock", "transfer of a vault", "transfer of a watched vault",
         };
         public static IEnumerable<object[]> JudgedByTheirTextAtBothCounts() => JudgedByTheirText.SelectMany(what => new[] { new object[] { what, true }, new object[] { what, false } })
             .Where(row => !((bool)row[1] && (string)row[0] == "transfer of a watched vault")); // reads no code from the height
+
+        /// <summary><paramref name="body"/> with a function that asks the clock, and blanks up to the most characters a body may have: within them, and past them with the clock a block writes in front.</summary>
+        private static string LongestThatReadsTheClock(string body)
+        {
+            var source = NEW29_ContractCodeTests.Source(NEW29_ContractCodeTests.WithCode(body, "function Passed() : bool { return dateProc(\"5\") }"));
+            return Pack(source.PadRight(LedgerIntegrityRules.MaxContractBodyChars - 20));
+        }
 
         /// <summary>A transaction of the kind <paramref name="what"/> about a contract no node has read yet, and the code that decides it.</summary>
         private (VfxTx Tx, string Code) JudgedByItsText(string what)
@@ -213,6 +220,8 @@ namespace VerifiedXCore.Tests
                 case "mint of code that reads the clock": return (Mint(uid, code = NEW29_ContractCodeTests.WithCode(Plain(uid, by), "var passed = dateProc(\"5\")"), by), code);
                 case "rewrite into a vault": return (Update(Plain(uid, by), code = VaultBody(uid, by)), code);
                 case "royalty taken out": return (Update(code = Royal(), Plain(uid, by)), code);
+                case "royalty taken out of the longest code that reads the clock": return (Update(code = LongestThatReadsTheClock(Royal()), Plain(uid, by)), code);
+                case "mint of the longest code that reads the clock": return (Mint(uid, code = LongestThatReadsTheClock(Royal()), by), code);
                 default:
                     var vault = Watched(by, what.Contains("watched"));
                     return (TransferFrom(by, Casters[1], vault), SmartContractStateTrei.GetSmartContractState(vault)!.ContractData!);
@@ -265,7 +274,7 @@ namespace VerifiedXCore.Tests
                 }
 
                 var clean = await Judged(int.MaxValue, 0);
-                Assert.StartsWith(what.StartsWith("ordinary") || what.StartsWith("transfer") || what.EndsWith("clock") ? "True" : "False", clean.Said);
+                Assert.StartsWith(what.StartsWith("ordinary") || what.StartsWith("transfer") || (what.StartsWith("mint") && what.EndsWith("clock")) ? "True" : "False", clean.Said);
                 Assert.True(clean.Reads >= 2, $"{clean.Reads}");
                 var judged = 0;
                 for (var at = 1; at <= clean.Reads; at++)
@@ -357,6 +366,56 @@ namespace VerifiedXCore.Tests
                     var parses = LedgerIntegrityRules.TimelessParses;
                     LedgerIntegrityRules.ContractCodeIsTimeless(body);
                     Assert.Equal(parses + 1, LedgerIntegrityRules.TimelessParses);                                      // not what was made of the fault
+                }
+            }
+            finally { Globals.VbtcV2DkgAttestationHeight = prior; }
+        }
+
+        /// <summary>
+        /// The clock a block writes in front of code can make a text longer than a body may be. A node without the memory to parse that takes no
+        /// block for it that the others refuse, and refuses none they take.
+        /// </summary>
+        [Fact]
+        public async Task TheLongestCodeThatReadsTheClock_IsJudgedAsOnEveryNode_OrNotAtAll()
+        {
+            await Start();
+            Globals.ContractTextReadCountHeight = Tip + 1;
+            foreach (var (what, valid) in new[] { ("royalty taken out of the longest code that reads the clock", false), ("mint of the longest code that reads the clock", true) })
+            {
+                var (tx, code) = JudgedByItsText(what);
+                var text = NEW29_ContractCodeTests.Source(code);
+                var (tip, faults, block) = (Tip, 0, NextBlock(null, null, tx));
+                LedgerIntegrityRules.ReadTextForTests = of => { if (of.Length > LedgerIntegrityRules.MaxContractBodyChars && of.EndsWith(text, StringComparison.Ordinal)) { faults++; throw new OutOfMemoryException(); } };
+                try { Assert.False(await BlockValidatorService.ValidateBlock(Relayed(block), false)); }
+                finally { LedgerIntegrityRules.ReadTextForTests = null; }
+                Assert.True(faults >= 3, $"{faults}");
+                Assert.Equal((tip, false), (Tip, BlockValidatorService.WasRefusedForItsContents(block.Height, block.Hash)));
+                Assert.Equal(valid, await BlockValidatorService.ValidateBlock(Relayed(block), false));
+                Assert.Equal((valid ? tip + 1 : tip, !valid), (Tip, BlockValidatorService.WasRefusedForItsContents(block.Height, block.Hash)));
+                if (valid) Assert.True(SmartContractStateTrei.GetSmartContractState(JArray.Parse(tx.Data!)[0]["ContractUID"]!.ToString())!.MinterManaged);
+            }
+        }
+
+        /// <summary>Code past the limits of a body does not stop a node either that lacks the memory only for a line run after it.</summary>
+        [Fact]
+        public async Task ALineRunAfterCodePastTheLimitsOfABody_DoesNotStopANodeWithoutTheMemoryForIt()
+        {
+            await Start();
+            var prior = Globals.VbtcV2DkgAttestationHeight;
+            try
+            {
+                Globals.VbtcV2DkgAttestationHeight = 1;
+                Globals.ContractTextReadCountHeight = Globals.ContractBodyKeySpellingHeight = Globals.ContractBodyLimitsHeight = Globals.ContractReadLimitsHeight = Globals.ContractRunLimitsHeight = long.MaxValue;
+                Globals.StoredReadBudgetHeight = Globals.StoredBodyReadCountHeight = Globals.StoredReadOncePerBlockHeight = Globals.ContractBlockReadBudgetHeight = long.MaxValue;
+                foreach (var (lines, taken) in new[] { (0, false), (LedgerIntegrityRules.MaxContractBodyChars, true) })
+                {
+                    var (uid, tip, faults) = (NewUid(), Tip, 0);
+                    var block = NextBlock(null, null, Mint(uid, Padded(Plain(uid, Casters[0]), lines), Casters[0]));
+                    LedgerIntegrityRules.ReadTextForTests = of => { if (of == "GetNFTId()") { faults++; throw new OutOfMemoryException(); } };
+                    try { Assert.Equal(taken, await BlockValidatorService.ValidateBlock(Relayed(block), false)); }
+                    finally { LedgerIntegrityRules.ReadTextForTests = null; }
+                    Assert.True(faults > 0);
+                    Assert.Equal((taken ? tip + 1 : tip, false), (Tip, BlockValidatorService.WasRefusedForItsContents(block.Height, block.Hash)));
                 }
             }
             finally { Globals.VbtcV2DkgAttestationHeight = prior; }

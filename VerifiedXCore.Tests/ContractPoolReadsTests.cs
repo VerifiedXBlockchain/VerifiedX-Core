@@ -159,7 +159,12 @@ namespace VerifiedXCore.Tests
                         Assert.True(faults > 0);
                         Assert.True(Pooled(mint));
                         using (ContractClock.ForBlock(TimeUtil.GetTime(), Tip + 1))
+                        {
                             Assert.Equal(new[] { second.Hash }, TransactionData.DropDuplicateContractCreations(new List<VfxTx> { mint, second }).Select(t => t.Hash));
+                            // Nor does it hold its UID against another's creation, which can be read.
+                            var same = Mint(unread, Plain(unread, Casters[2]), Casters[2]);
+                            Assert.Equal(new[] { same.Hash, second.Hash }, TransactionData.DropDuplicateContractCreations(new List<VfxTx> { mint, same, second }).Select(t => t.Hash));
+                        }
                     }
                     finally { LedgerIntegrityRules.ParseFactsForTests = null; }
                 }
