@@ -346,7 +346,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             /// (<see cref="IsHeldVault"/>, once a block), and what the matching of such vaults has counted for the block's budget together.
             /// </summary>
             public Dictionary<string, bool>? HeldVaults;
-            public long HeldVaultsMatch;
+            /// <summary>
+            /// From Globals.WithdrawalMatchBudgetHeight: what the block's start has counted of the work it does for rows of earlier blocks, all
+            /// together (<see cref="StartShare"/>): the retry pass, the held vaults' matching, a large vault's part, the refunds of exit parts.
+            /// </summary>
+            public long StartWork;
+            /// <summary>While the retry pass tries a row: all its work goes to <see cref="StartWork"/>, its matching with it.</summary>
+            public bool InRetry;
             /// <summary>Of the held vaults, whether each has kept payments to match (<see cref="HeldVaultsSpent"/>), once a block.</summary>
             public Dictionary<string, bool>? HeldVaultHasPayments;
         }
@@ -395,11 +401,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return rows;
         }
 
-        /// <summary>The most the matching of vaults with rows held from an earlier block counts together: half of the block's budget.</summary>
-        private static long HeldVaultsMatchShareNow => (PinCoinReadBudgetForTests ?? PinCoinReadBudget) / 2;
+        /// <summary>
+        /// From Globals.WithdrawalMatchBudgetHeight: the most the block's start counts for rows of earlier blocks, all together (the 30th block's
+        /// retry pass, the matching of vaults with rows held from an earlier block, a large vault's part, the refunds of exit parts): half of the
+        /// block's budget. The retry, which goes first, takes a quarter while held rows or a large vault's rows wait for this block, the half
+        /// otherwise; the part and the held vaults' matching then have what it left of the half, a quarter at least. Each stops once its share
+        /// is counted, the retry and a part after one row at least; a piece that cannot be cut
+        /// (one row's try, one settlement) may pass the half once. What passes it comes off this half, never off the other: the block's own
+        /// requests can always count the budget less what the start counted, and never less than the other half (<see cref="PinBudgetSpent"/>).
+        /// Counted apart, two vaults' kept payments, one with rows waiting and one with rows held, took the whole budget before the block's own
+        /// requests, block after block while the retry went on. In all a block counts at most its budget and two such pieces.
+        /// </summary>
+        public const int StartShare = PinCoinReadBudget / 2;
+        private static long StartShareNow => (PinCoinReadBudgetForTests ?? PinCoinReadBudget) / 2;
 
-        /// <summary>Tests only: what the matching of vaults with rows held from an earlier block counted in this block.</summary>
-        internal static long HeldVaultsMatchUsedForTests => _pinBudget?.HeldVaultsMatch ?? 0;
+        /// <summary>Tests only: what the block's start counted of the work for rows of earlier blocks (<see cref="StartShare"/>).</summary>
+        internal static long StartWorkUsedForTests => _pinBudget?.StartWork ?? 0;
 
         /// <summary>
         /// From Globals.WithdrawalMatchBudgetHeight: the most matching to kept payments on one vault counts for the block's budget, and
@@ -467,7 +484,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             byVault[scUID] = after;
             var counted = Math.Min(after, VaultMatchShareNow) - Math.Min(before, VaultMatchShareNow);
             _pinBudget.Used += counted;
-            if (counted > 0 && IsHeldVault(scUID)) _pinBudget.HeldVaultsMatch += counted;
+            if (counted > 0 && !_pinBudget.InRetry && IsHeldVault(scUID)) _pinBudget.StartWork += counted; // the retry counts all its work itself
         }
 
         /// <summary>Tests only: what matching on the vault counted in this block (<see cref="ChargeMatch"/>).</summary>
@@ -489,7 +506,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static bool HeldVaultsSpent(string? scUID, long vfxHeight, LiteDatabase? db)
         {
             if (_pinBudget is not { HeldVaults: not null } budget || budget.Height != vfxHeight || !ReferenceEquals(budget.Db, db)
-                || string.IsNullOrEmpty(scUID) || budget.HeldVaultsMatch < HeldVaultsMatchShareNow || !IsHeldVault(scUID)) return false;
+                || string.IsNullOrEmpty(scUID) || budget.StartWork < StartShareNow || !IsHeldVault(scUID)) return false;
             var has = budget.HeldVaultHasPayments ??= new Dictionary<string, bool>(StringComparer.Ordinal);
             if (!has.TryGetValue(scUID, out var any))
                 has[scUID] = any = BtcAttestStore.HasPaymentsSeenSince(scUID, vfxHeight - BtcAttestRules.RememberedPaymentBlocks, db);
@@ -521,7 +538,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Whether this block's budget is spent, so a withdrawal is not tried now.</summary>
         private static bool PinBudgetSpent(long vfxHeight, LiteDatabase? db) =>
             _pinBudget is { } budget && budget.Height == vfxHeight && ReferenceEquals(budget.Db, db)
-            && budget.Used >= (PinCoinReadBudgetForTests ?? PinCoinReadBudget);
+            && budget.Used - Math.Max(0, budget.StartWork - StartShareNow) >= (PinCoinReadBudgetForTests ?? PinCoinReadBudget); // what the start counted past its half is not the block's own
 
         /// <summary>
         /// A step of a block's start whose tries are held back only once they themselves have spent as much as a block may
@@ -542,6 +559,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 if (_block == null || _pinBudget == null) return;
                 _block.Used += _pinBudget.Used;
+                if (_block.HeldVaults != null) _block.StartWork += _pinBudget.Used; // from Globals.WithdrawalMatchBudgetHeight, the start's half (StartShare)
                 _block.HeldRows += _pinBudget.HeldRows;
                 _block.Closes = _pinBudget.Closes;
                 // And what matching counted for each vault's share (from Globals.WithdrawalMatchBudgetHeight), for the rest of the block.

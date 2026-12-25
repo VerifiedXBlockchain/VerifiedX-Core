@@ -360,7 +360,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 foreach (var row in ordered)
                 {
-                    if ((work >= (TurnWorkForTests ?? TurnWork) || Counted() >= PartShareNow) && finished > 0) break;
+                    if ((work >= (TurnWorkForTests ?? TurnWork) || Counted() >= PartShareNow || (_pinBudget?.StartWork ?? 0) + Counted() >= StartShareNow) && finished > 0) break;
                     var mark = row.MatchMark!;
                     if (row.State != VaultWithdrawalState.Waiting) continue;
                     if (!Matchable(row, vfxHeight)) { LeaveTurns(row, db); continue; }
@@ -401,7 +401,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _partCharges = null;
             }
             if (_pinBudget is { } budget && budget.Height == vfxHeight && ReferenceEquals(budget.Db, db))
+            {
                 budget.Used += counted; // the part's share counts for the block's budget
+                budget.StartWork += counted; // and for the start's half (StartShare)
+            }
             // Every row still in the pass goes behind the other vaults' rows in the turns.
             var left = BtcAttestStore.PassRowsOf(vault, db);
             foreach (var row in left.Where(r => r.TurnKey != TurnKeyOf(vfxHeight, r)))

@@ -780,7 +780,7 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(VaultWithdrawalState.Pinned, Row(mine, honest.Uid).State);
                 // The plain vault's held request is tried too, though the held vaults spent their half: it has nothing to match.
                 Assert.Equal(VaultWithdrawalState.Pinned, Row(plainRequest, plain.Uid).State);
-                if (fromTheHeight) Assert.True(BtcWithdrawals.HeldVaultsMatchUsedForTests >= budget / 2, $"{BtcWithdrawals.HeldVaultsMatchUsedForTests} counted for the held vaults");
+                if (fromTheHeight) Assert.True(BtcWithdrawals.StartWorkUsedForTests >= budget / 2, $"{BtcWithdrawals.StartWorkUsedForTests} counted for the held vaults");
             }
             finally { RestoreBudgetHeights(prior); }
         }
@@ -1152,7 +1152,7 @@ namespace VerifiedXCore.Tests
                 Assert.NotEqual(0, after % BtcAttestRules.TakeRetryBlocks);
                 Assert.Contains(txs, t => Row(t, vault.Uid).WaitingReason == BtcWithdrawals.PinBudgetWaitingReason);
                 await Apply(after);
-                Assert.True(BtcWithdrawals.HeldVaultsMatchUsedForTests > 0, "the vault's matching was not counted as a held vault's");
+                Assert.True(BtcWithdrawals.StartWorkUsedForTests > 0, "the vault's matching was not counted as a held vault's");
             }
             finally { RestoreBudgetHeights(prior); }
         }
