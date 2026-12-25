@@ -22,13 +22,14 @@ namespace VerifiedXCore.Services
     /// in any order, and no set of rows is found that hashes alike to another.</item>
     /// <item>Each element is kept beside the value, so a changed row's old element is known. A row changed since the checkpoint
     /// before carries a higher write height (LastModifiedHeight, which the snapshots read the same way); a removed contract is
-    /// noted where it is removed. A fixed share of the kept elements (one bucket of <see cref="Buckets"/>, by the checkpoint's
-    /// number) is read again against the state at every checkpoint. From <see cref="Globals.CheckpointFoldHeight"/> the block
+    /// noted where it is removed. Some of the kept elements are read again against the state at every checkpoint: from
+    /// <see cref="Globals.CheckpointFoldHeight"/> a fixed amount of rows' work, going on from where the checkpoint before stopped
+    /// (<see cref="ReadAgain"/>); below it one bucket of <see cref="Buckets"/>, by the checkpoint's number. From that height the block
     /// starts fold the keys written since (<see cref="FoldTo"/>); which of them a node has folded by the checkpoint depends on
     /// its own history (a fold that failed, a state not applied through the block, folds taken back), and the value does not:
     /// every write to a kept collection raises its row's write height (<see cref="Data.StateWriteContext"/>, which reports a
     /// write made with none set), so the checkpoint takes in whatever its node's folds left. A row changed without a raised
-    /// write height would be taken in by a node that had not folded it and missed by one that had, until its bucket comes; a
+    /// write height would be taken in by a node that had not folded it and missed by one that had, until it is read again; a
     /// node that built the value whole (a restore, a rebuild) takes it in at once.</item>
     /// <item>The value is built whole once: at the first checkpoint from the height, and again after the state was taken back
     /// below the checkpoint it was last brought to (a rollback, a restore, a rebuild), after a stop mid-update, or when the block
@@ -98,7 +99,7 @@ namespace VerifiedXCore.Services
         /// vaults written again) leave it more. The ledger rows do not depend on it: a fold takes them before the contracts.
         /// </summary>
         internal static int FoldWhereMetWork = 24;
-        /// <summary>The seeks one read transaction of the rows' store serves (<see cref="ReadKeys"/>).</summary>
+        /// <summary>The seeks one read transaction of the rows' store serves, or as many small rows' work read (<see cref="ReadTransactions"/>).</summary>
         internal const int SeeksPerReadTransaction = 2_000;
         /// <summary>Test seam: false turns the fold off (each checkpoint then reads all its epoch's keys, as before).</summary>
         internal static bool? FoldForTests;
@@ -118,7 +119,14 @@ namespace VerifiedXCore.Services
         /// <summary>Test seam: the rows folds read whole to fold their keys.</summary>
         internal static long RowsFoldReadForTests;
         internal static Action? FoldStepForTests;
-        /// <summary>The kept elements are read again in this many buckets, one a checkpoint.</summary>
+        /// <summary>
+        /// The work of the rows one checkpoint reads again from <see cref="Globals.CheckpointFoldHeight"/> (<see cref="ReadAgain"/>),
+        /// the same on every node: 1,024 small rows' (<see cref="WorkOf"/>), and the rest of the last key's rows.
+        /// </summary>
+        internal static int ReadAgainBudget = 1_024 * RowUnit;
+        /// <summary>Test seam: the collection and key of each kept element whose rows are read again, as it is.</summary>
+        internal static Action<string, BsonValue>? ReadAgainStepForTests;
+        /// <summary>Below <see cref="Globals.CheckpointFoldHeight"/> the kept elements are read again in this many buckets, one a checkpoint.</summary>
         public const int Buckets = 1024;
         /// <summary>
         /// The writes to the kept elements an update makes in one transaction of the store, rather than one each: few enough that
@@ -450,8 +458,28 @@ namespace VerifiedXCore.Services
         /// The name is of the key's spelling the element is taken under (<see cref="SpelledAs"/>), one spelling for all those the
         /// collation takes as one key, from the rows alone; a short name is its id, so its bucket is the one it always was.
         /// </summary>
-        internal static int BucketOf(string elementName) =>
-            BitConverter.ToUInt16(SHA256.HashData(Encoding.UTF8.GetBytes(elementName)), 0) % Buckets;
+        internal static int BucketOf(string elementName) => BitConverter.ToUInt16(PlaceOf(elementName), 0) % Buckets;
+
+        /// <summary>
+        /// An element's place in the order the checkpoints read the elements again in: the SHA-256 of its name as it is
+        /// (<see cref="ElementName"/>), so of its collection and key alone, the same on every node, as its bucket. Kept as bytes,
+        /// which a store orders alike whatever its collation (some take two letters of a hex text as one).
+        /// </summary>
+        internal static byte[] PlaceOf(string elementName) => SHA256.HashData(Encoding.UTF8.GetBytes(elementName));
+
+        /// <summary>
+        /// A kept element's document. It holds what the checkpoints of its rule read the elements again by, and the store has the
+        /// index for that one alone (<see cref="WipeFor"/>): its place from the fold height, its bucket below it. The first
+        /// checkpoint from the height builds the elements anew.
+        /// </summary>
+        private static BsonDocument Element(string id, byte[] hash, string tag, BsonValue key, bool byPlace)
+        {
+            var element = new BsonDocument { ["_id"] = id, ["Hash"] = hash, ["Tag"] = tag, ["Key"] = key };
+            var name = ElementName(tag, key);
+            if (byPlace) element["Place"] = PlaceOf(name);
+            else element["Bucket"] = BucketOf(name);
+            return element;
+        }
 
         /// <summary>
         /// The rows of a collection under one key: by the key field for accounts and contracts, by id otherwise. The key is passed
@@ -536,22 +564,19 @@ namespace VerifiedXCore.Services
             var elementsInOnePass = SweepForTests ?? kept <= (long)ScansPerSeek * byId.Count;
             if (elementsInOnePass) SweepsForTests++;
 
-            var reading = sdb.BeginTrans();                              // the rows' reads in one read transaction, not one each
-            try
+            // The rows' reads in one read transaction, not one each, ended and begun again by the reads made and the work of the
+            // rows read, so that what it holds stays small however many keys there are and however large their rows.
+            using var reads = new ReadTransactions();
+            foreach (var i in byKey)
             {
-                var seeks = 0;
-                foreach (var i in byKey)
-                {
-                    // A read transaction keeps the pages it read until it ends: it is ended and begun again every few thousand
-                    // seeks, so what it holds stays small however many keys there are.
-                    if (reading && ++seeks % SeeksPerReadTransaction == 0) { sdb.Rollback(); reading = sdb.BeginTrans(); }
-                    var rows = RowsUnder(coll, tag, keys[i]);
-                    RowsVisitedForTests += rows.Count;
-                    if (spell) spelt[i] = SpelledAs(tag, keys[i], rows, defaults);
-                    now[i] = ElementOf(tag, spelt[i], rows, defaults);
-                }
+                reads.Next(sdb);
+                var rows = RowsUnder(coll, tag, keys[i]);
+                reads.Took(rows.Sum(WorkOf));
+                RowsVisitedForTests += rows.Count;
+                if (spell) spelt[i] = SpelledAs(tag, keys[i], rows, defaults);
+                now[i] = ElementOf(tag, spelt[i], rows, defaults);
             }
-            finally { if (reading) sdb.Rollback(); }
+            reads.End();
 
             if (!elementsInOnePass)
             {
@@ -693,7 +718,7 @@ namespace VerifiedXCore.Services
                     count++;
                     if (keep == null) continue;
                     var id = ElementId(tag, key, keep.Collation);
-                    batch.Add(new BsonDocument { ["_id"] = id, ["Hash"] = element, ["Bucket"] = BucketOf(ElementName(tag, key)), ["Tag"] = tag, ["Key"] = key });
+                    batch.Add(Element(id, element, tag, key, byPlace: asOne));
                     if (batch.Count >= 5_000) Flush();
                 }
             }
@@ -747,13 +772,19 @@ namespace VerifiedXCore.Services
             return null;
         }
 
+        /// <summary>As the one below, the elements read again from the beginning of their order.</summary>
+        public static (string Digest, long Count) BringTo(long checkpoint, LiteDatabase? db = null) => BringTo(checkpoint, db, null, out _);
+
         /// <summary>
         /// The set's digest and element count at <paramref name="checkpoint"/> (the state through it, as the next block starts),
         /// the kept value brought to it, or built whole when it cannot be. Throws when the state cannot be read: the block's
         /// application then fails, as for any consensus state.
         /// </summary>
-        public static (string Digest, long Count) BringTo(long checkpoint, LiteDatabase? db = null)
+        /// <param name="readAgainAfter">Where the checkpoint before stopped reading the kept elements again (<see cref="ReadAgain"/>); null for the beginning.</param>
+        /// <param name="readAgainTo">Where this one stopped; null below <see cref="Globals.CheckpointFoldHeight"/>.</param>
+        public static (string Digest, long Count) BringTo(long checkpoint, LiteDatabase? db, byte[]? readAgainAfter, out byte[]? readAgainTo)
         {
+            readAgainTo = null;
             var d = db ?? BtcAttestStore.Db ?? throw new NodeStateFaultException("the attestation database is not open");
             var own = d.Collation;                                              // the set hash's own store's, asked once
             var meta = Meta(d).FindById(1);
@@ -762,8 +793,16 @@ namespace VerifiedXCore.Services
                 if (meta != null || checkpoint > Globals.CommitmentAccumulatorHeight)
                     LogUtility.Log($"[CheckpointAccumulator] Building the state's set hash whole at checkpoint {checkpoint}: {why}.", "CheckpointAccumulator");
                 BuiltWholeForTests++;
-                Wipe(d);
+                WipeFor(d, checkpoint);
                 Build(keep: d, checkpoint);
+                // The elements an update would read again are read here too, only for where that stops: the next checkpoint goes on
+                // from the same place on every node, whether this one built the value or brought it along.
+                if (checkpoint >= Globals.CheckpointFoldHeight)
+                {
+                    using var reads = new ReadTransactions();
+                    readAgainTo = ReadAgain(d, readAgainAfter, reads, (tag, coll, key, _) => RowsUnder(coll, tag, key));
+                    reads.End();
+                }
                 _rebuildNext = false;
                 meta = Meta(d).FindById(1)!;
                 return Finish(d, meta, BigInteger.One, BigInteger.One, checkpoint);
@@ -832,7 +871,7 @@ namespace VerifiedXCore.Services
                 {
                     if (!held) num = MulMod(num, Widen(now));
                     count++;
-                    var element = new BsonDocument { ["_id"] = id, ["Hash"] = now, ["Bucket"] = BucketOf(ElementName(tag, key)), ["Tag"] = tag, ["Key"] = key };
+                    var element = Element(id, now, tag, key, byPlace: checkpoint >= Globals.CheckpointFoldHeight);
                     if (!held) elements.Upsert(element);
                     else (old != null ? updates : inserts).Add(element);  // a kept one under the collation's id, or none: as Upsert would
 
@@ -953,14 +992,19 @@ namespace VerifiedXCore.Services
                     Wrote();
                 }
 
-                // One bucket of the kept elements read again against the state: a row changed or removed without a write height
-                // is taken in on every node at this checkpoint.
-                var bucket = (int)((checkpoint / Math.Max(1, Globals.FinalityEpochBlocks)) % Buckets);
-                foreach (var e in elements.Find(DbQuery.EQ("Bucket", bucket)).ToList())
+                // Some of the kept elements read again against the state: a row changed or removed without a write height is taken
+                // in on every node at the checkpoint that reads it.
+                if (checkpoint >= Globals.CheckpointFoldHeight)
+                    readAgainTo = ReadAgain(d, readAgainAfter, reads, (tag, coll, key, defaults) => Refresh(tag, coll, key, defaults, healing: true, spell: true));
+                else
                 {
-                    if (!sources.TryGetValue(e["Tag"].AsString, out var s) || s.Db() is not { } sdb) continue;
-                    reads.Next(sdb);
-                    reads.Took(Refresh(s.Tag, Source(sdb, s.Coll, s.Tag), e["Key"], CheckpointCommitment.DefaultFields(s.Tag, sdb), healing: true, spell: spelling).Sum(WorkOf));
+                    var bucket = (int)((checkpoint / Math.Max(1, Globals.FinalityEpochBlocks)) % Buckets);
+                    foreach (var e in elements.Find(DbQuery.EQ("Bucket", bucket)).ToList())
+                    {
+                        if (!sources.TryGetValue(e["Tag"].AsString, out var s) || s.Db() is not { } sdb) continue;
+                        reads.Next(sdb);
+                        reads.Took(Refresh(s.Tag, Source(sdb, s.Coll, s.Tag), e["Key"], CheckpointCommitment.DefaultFields(s.Tag, sdb), healing: true, spell: spelling).Sum(WorkOf));
+                    }
                 }
                 Flush();
                 reads.End();
@@ -977,6 +1021,84 @@ namespace VerifiedXCore.Services
             var result = Finish(d, meta, num, den, checkpoint);
             Meta(d).Delete(3);
             return result;
+        }
+
+        // ── Read again ──────────────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// From <see cref="Globals.CheckpointFoldHeight"/>, the part of the kept elements a checkpoint reads again against the state,
+        /// each by <paramref name="read"/> (which gives the rows under its key): those after place <paramref name="after"/>, in the
+        /// order of their places (<see cref="PlaceOf"/>), from the end on from the beginning, and none twice, until their rows come
+        /// to <see cref="ReadAgainBudget"/>. Returns the place it stopped at, which the checkpoint's row keeps
+        /// (<see cref="CheckpointCommitmentRow.ReadAgainTo"/>) and the next checkpoint goes on from, so every element is read again
+        /// once a round, and a checkpoint's work does not grow with the number of keys, nor with how many of them share anything.
+        /// <para>The place is the same on every node: it goes by the elements there are and by the work of what they hash
+        /// (<see cref="HashedWork"/>), not by what else a row holds, which can differ between nodes on one chain. An element whose
+        /// rows are gone (removed without a note), which a node that built the value whole does not have, is passed over: it does
+        /// not count towards the place, only towards a budget of its own as large.</para>
+        /// </summary>
+        private static byte[]? ReadAgain(LiteDatabase d, byte[]? after, ReadTransactions reads, Func<string, ILiteCollection<BsonDocument>, BsonValue, BsonDocument?, IReadOnlyList<BsonDocument>> read)
+        {
+            var sources = KeptSources.ToDictionary(s => s.Tag, s =>
+            {
+                var sdb = s.Db() ?? throw new NodeStateFaultException($"the state database of '{s.Tag}' is not open, so its elements cannot be read again");
+                return (Db: sdb, Coll: Source(sdb, s.Coll, s.Tag), Defaults: CheckpointCommitment.DefaultFields(s.Tag, sdb));
+            }, StringComparer.Ordinal);
+            var to = after;
+            long left = ReadAgainBudget, leftForGone = ReadAgainBudget;
+            using var elements = InPlaceOrder(Elements(d), after).GetEnumerator();
+            while (left > 0 && leftForGone > 0 && elements.MoveNext())
+            {
+                var (tag, key) = (elements.Current["Tag"].AsString, elements.Current["Key"]);
+                var source = sources[tag];
+                ReadAgainStepForTests?.Invoke(tag, key);
+                reads.Next(source.Db);
+                var rows = read(tag, source.Coll, key, source.Defaults);
+                reads.Took(rows.Sum(WorkOf));
+                var work = HashedWork(tag, rows, source.Defaults);
+                if (work == 0) { leftForGone -= RowUnit; continue; }
+                left -= work;
+                to = elements.Current["Place"].AsBinary;
+            }
+            return to;
+        }
+
+        /// <summary>
+        /// The kept elements after place <paramref name="after"/> to the last, then from the first through that place itself, read
+        /// through the index on their places a page at a time, each read ended before its elements are given (they may be written).
+        /// </summary>
+        private static IEnumerable<BsonDocument> InPlaceOrder(ILiteCollection<BsonDocument> elements, byte[]? after)
+        {
+            const int size = 256;
+            foreach (var round in after == null ? new[] { 1 } : new[] { 0, 1 })
+            {
+                var last = round == 0 ? after! : Array.Empty<byte>();
+                List<BsonDocument> page;
+                do
+                {
+                    page = elements.Query().Where(DbQuery.GT("Place", last)).OrderBy("Place").Limit(size).ToList();
+                    foreach (var element in page)
+                    {
+                        last = element["Place"].AsBinary;
+                        if (round == 1 && after != null && last.AsSpan().SequenceCompareTo(after) > 0) yield break;    // read above
+                        yield return element;
+                    }
+                }
+                while (page.Count == size);
+            }
+        }
+
+        /// <summary>
+        /// The work of the rows under a key as their element hashes them (<see cref="ElementOf"/>, <see cref="WorkOf"/>): of rows that
+        /// hash alike it is alike. A row's path fields, its write height, a field left at its class's own value (which a row
+        /// written before the field existed lacks) and an account row that holds nothing are not in it. 0 when nothing is hashed.
+        /// </summary>
+        private static long HashedWork(string tag, IReadOnlyList<BsonDocument> rows, BsonDocument? defaults)
+        {
+            var dropId = CheckpointCommitment.NaturalKeyOf(tag) != null;
+            var omit = CheckpointCommitment.PathFieldsOf(tag);
+            return rows.Where(row => tag != "astate" || defaults == null || !CheckpointCommitment.HoldsNothing(row, defaults))
+                .Sum(row => WorkOf(CheckpointCommitment.HashedPart(row, dropId, defaults, omit)));
         }
 
         // ── Folded through the epoch ─────────────────────────────────────────────────────────────
@@ -1219,7 +1341,7 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// Many single reads of stores in one read transaction a store (as <see cref="ReadKeys"/>): a read that opens its own
+        /// Many single reads of stores in one read transaction a store: a read that opens its own
         /// costs about twice as much. A transaction keeps the pages it read, and its store's log from being moved into its file,
         /// until it ends. So all are ended after <see cref="SeeksPerReadTransaction"/> reads, or as many small rows' work read
         /// (<see cref="Took"/>), of all stores together: none stays open while only another store is read. A store already in a
@@ -1229,6 +1351,8 @@ namespace VerifiedXCore.Services
         {
             private readonly Dictionary<ILiteDatabase, bool> _begun = new();
             private long _reads;
+            /// <summary>Test seam: the read transactions ended.</summary>
+            internal static long EndedForTests;
 
             /// <summary>Before each read of a store, with no read before it still going on.</summary>
             public void Next(ILiteDatabase db)
@@ -1245,6 +1369,7 @@ namespace VerifiedXCore.Services
             public void End()
             {
                 var open = _begun.Where(x => x.Value).Select(x => x.Key).ToList();
+                EndedForTests += open.Count;
                 _begun.Clear();
                 _reads = 0;
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo? first = null;
@@ -1533,7 +1658,12 @@ namespace VerifiedXCore.Services
                         if (now != null) { num = MulMod(num, Widen(now)); delta++; }
                         // Numbered within the fold: taken back latest first (two keys the collation takes as one share an element).
                         undo.Insert(new BsonDocument { ["Fold"] = seq, ["N"] = entries++, ["Id"] = id, ["Old"] = kept == null ? BsonValue.Null : kept });
-                        if (now != null) elements.Upsert(new BsonDocument { ["_id"] = id, ["Hash"] = now, ["Bucket"] = BucketOf(ElementName(tag, key)), ["Tag"] = tag, ["Key"] = key, ["Folded"] = through, ["W"] = rowsWork });
+                        if (now != null)
+                        {
+                            var element = Element(id, now, tag, key, byPlace: true);
+                            (element["Folded"], element["W"]) = (through, rowsWork);
+                            elements.Upsert(element);
+                        }
                         else elements.Delete(id);
                         return rowsWork;
                     }
@@ -1744,9 +1874,18 @@ namespace VerifiedXCore.Services
             Dropped(d, UndoCollection);
             Dropped(d, FoldsCollection);
             Dropped(d, LaterCollection);
-            Elements(d).EnsureIndex("Bucket");
             Removed(d).DeleteAll();
             _through = (d, -1);
+        }
+
+        /// <summary>
+        /// Before the value is built whole at <paramref name="height"/>: what is kept is dropped (<see cref="Wipe"/>), and the
+        /// elements to come are indexed by what the checkpoints of its rule read them again by (<see cref="Element"/>).
+        /// </summary>
+        private static void WipeFor(LiteDatabase d, long height)
+        {
+            Wipe(d);
+            Elements(d).EnsureIndex(height >= Globals.CheckpointFoldHeight ? "Place" : "Bucket");
         }
 
         /// <summary>
@@ -1770,7 +1909,7 @@ namespace VerifiedXCore.Services
                 var watch = System.Diagnostics.Stopwatch.StartNew();
                 BuiltWholeForTests++;
                 BuiltAtStartForTests++;
-                Wipe(d);
+                WipeFor(d, tip);
                 Build(keep: d, tip);
                 Finish(d, Meta(d).FindById(1)!, BigInteger.One, BigInteger.One, tip);
                 _rebuildNext = false;
@@ -1801,7 +1940,6 @@ namespace VerifiedXCore.Services
             // state as it is, at the node's start (BuildAtStart) or else at the next checkpoint: marked so before the kept
             // value is dropped, and cleared only by a whole build, so a drop that fails changes nothing.
             _rebuildNext = true;
-            Elements(db).EnsureIndex("Bucket");
             try
             {
                 UndoEntries(db);

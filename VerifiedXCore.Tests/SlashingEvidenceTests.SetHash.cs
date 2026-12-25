@@ -22,9 +22,14 @@ namespace VerifiedXCore.Tests
             (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height,
              Globals.CommitmentAccumulatorHeight, Globals.CheckpointFoldHeight);
 
-        private void RestoreSetHashGlobals() =>
+        private readonly int _priorReadAgain = CheckpointAccumulator.ReadAgainBudget;
+
+        private void RestoreSetHashGlobals()
+        {
+            CheckpointAccumulator.ReadAgainBudget = _priorReadAgain;
             (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height,
              Globals.CommitmentAccumulatorHeight, Globals.CheckpointFoldHeight) = _priorSetHash;
+        }
 
         /// <summary>The set hash from the next checkpoint on, and the blocks to the one after that checkpoint, whose start computes it, and one more.</summary>
         private async Task StartTheSetHash()
@@ -34,6 +39,7 @@ namespace VerifiedXCore.Tests
             var from = (Tip / 5 + 1) * 5;
             (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height,
              Globals.CommitmentAccumulatorHeight, Globals.CheckpointFoldHeight) = (from, 5, from, from, from, from);
+            CheckpointAccumulator.ReadAgainBudget = 0;                       // a removal that is missed is not taken in by the re-read
             StateTreiStatusService.SetSynced(Tip);
             await Advance((int)(from + 1 - Tip));
             Assert.NotNull(CheckpointCommitment.At(from));

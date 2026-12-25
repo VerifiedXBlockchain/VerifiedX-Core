@@ -32,7 +32,7 @@ namespace VerifiedXCore.Tests
         private readonly (long Vote, long Epoch, long Defaults, long Format, long Acc, long Fold) _prior =
             (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height,
              Globals.CommitmentAccumulatorHeight, Globals.CheckpointFoldHeight);
-        private readonly int _priorBudget = CheckpointAccumulator.FoldBudget;
+        private readonly (int Fold, int ReadAgain) _priorBudgets = (CheckpointAccumulator.FoldBudget, CheckpointAccumulator.ReadAgainBudget);
         private readonly long _began = TimeUtil.GetTime() - 3 * Day;
         private readonly V _reserve = NewReserveKey();
         private readonly V _receiver = NewKey();
@@ -47,7 +47,7 @@ namespace VerifiedXCore.Tests
             StateWriteContext.UnstampedWriteForTests = null;
             (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height,
              Globals.CommitmentAccumulatorHeight, Globals.CheckpointFoldHeight) = _prior;
-            CheckpointAccumulator.FoldBudget = _priorBudget;
+            (CheckpointAccumulator.FoldBudget, CheckpointAccumulator.ReadAgainBudget) = _priorBudgets;
             base.Dispose();
         }
 
@@ -122,7 +122,8 @@ namespace VerifiedXCore.Tests
             Assert.True(await BlockValidatorService.ValidateBlock(Relayed(Made()), false), Refusals(DateTime.UtcNow.AddMinutes(-1)));
             (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height,
              Globals.CommitmentAccumulatorHeight, Globals.CheckpointFoldHeight) = (FirstGate, 5, 103, 104, Fold, Fold);
-            CheckpointAccumulator.FoldBudget = 2 * CheckpointAccumulator.RowUnit;
+            // Folds that stop inside heights, and no kept element read again, which would take in a row they miss.
+            (CheckpointAccumulator.FoldBudget, CheckpointAccumulator.ReadAgainBudget) = (2 * CheckpointAccumulator.RowUnit, 0);
             StateTreiStatusService.SetSynced(Tip);
         }
 
@@ -171,9 +172,9 @@ namespace VerifiedXCore.Tests
             Assert.Equal(expected.Count, actual.Count);
         }
 
-        /// <summary>Every commitment stored for a checkpoint below <paramref name="tip"/>.</summary>
+        /// <summary>Every commitment stored for a checkpoint, with the place it stopped reading the kept elements again, below <paramref name="tip"/>.</summary>
         private static List<string> Commitments(long tip) => BtcAttestStore.Db!.GetCollection<CheckpointCommitmentRow>(CheckpointCommitment.Collection).FindAll()
-            .Where(c => c.Height < tip).OrderBy(c => c.Height).Select(c => $"{c.Height} {c.Commitment} {c.Previous} {c.Rows}").ToList();
+            .Where(c => c.Height < tip).OrderBy(c => c.Height).Select(c => $"{c.Height} {c.Commitment} {c.Previous} {c.Rows} {(c.ReadAgainTo is { } to ? Convert.ToHexString(to) : "-")}").ToList();
 
         /// <summary>The blocks above <paramref name="height"/> go from the store: a node that has the chain only that far.</summary>
         private static void KeepBlocksThrough(long height) => BlockchainData.GetBlocks().DeleteManySafe(b => b.Height > height);
@@ -391,6 +392,102 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(1, BtcAttestStore.Db!.GetCollection(CheckpointAccumulator.ElementsCollection).FindAll()
                     .Count(e => e["Tag"].AsString == tag.Tag && e["Key"].AsString.Equals(Spelt, StringComparison.OrdinalIgnoreCase)));
             });
+        }
+
+        /// <summary>
+        /// Each checkpoint goes on reading the kept elements again from where the one before stopped, and stops at the same place
+        /// on a node that kept its value all along, one restarted, one that rolled blocks back and took them again, one that
+        /// restored a slot and one that rebuilt its state. A row then changed without a write height is so taken in at the same
+        /// checkpoint on all of them.
+        /// </summary>
+        [Fact]
+        public async Task TheReReadGoesOnFromTheSamePlace_OnEveryRoute()
+        {
+            await StartTheChain();
+            CheckpointAccumulator.ReadAgainBudget = 7 * CheckpointAccumulator.RowUnit;
+            await StateSnapshotService.UpdateCycleAsync(Tip, Globals.LastBlock.Hash);
+            var slot = Tip;
+            const long tip = 122, end = 171;
+            // A new account a block up to the tip, then none, so that a round ends.
+            VfxBlock BlockAt(long h) => Paying(h, (h <= tip ? NewKey().Address : Casters[1].Address, 0.01M));
+            var blocks = new Dictionary<long, VfxBlock>();
+            async Task Through(long height)
+            {
+                while (Tip < height)
+                {
+                    var h = Tip + 1;
+                    if (!blocks.TryGetValue(h, out var block)) block = blocks[h] = BlockAt(h);
+                    await ApplyStored(block);
+                }
+            }
+            // A row whose turn comes late from here on: the last one before the place the last checkpoint stopped at.
+            string changed = "";
+            void ChangeUnstamped()
+            {
+                var row = StateData.GetAccountStateTrei().FindOne(x => x.Key == changed);
+                row.Balance += 1M;
+                StateData.GetAccountStateTrei().Update(row);
+            }
+            async Task<(List<string> AtTip, List<string> AtEnd, long TakenInAt)> Rest()
+            {
+                var atTip = Commitments(Tip);
+                if (changed == "")
+                {
+                    var to = Convert.ToHexString(CheckpointCommitment.At(120)!.ReadAgainTo!);
+                    var places = BtcAttestStore.Db!.GetCollection(CheckpointAccumulator.ElementsCollection).FindAll()
+                        .Where(e => e["Tag"].AsString == "astate" && !Casters.Any(c => c.Address == e["Key"].AsString))      // those the blocks pay from and to
+                        .OrderBy(e => Convert.ToHexString(e["Place"].AsBinary), StringComparer.Ordinal).ToList();
+                    var before = places.Where(e => string.CompareOrdinal(Convert.ToHexString(e["Place"].AsBinary), to) <= 0).ToList();
+                    changed = (before.Count > 0 ? before : places)[^1]["Key"].AsString;
+                }
+                ChangeUnstamped();
+                var built = CheckpointAccumulator.BuiltWholeForTests;
+                long takenIn = -1;
+                CheckpointAccumulator.ReadAgainStepForTests = (_, key) => { if (takenIn < 0 && key.IsString && key.AsString == changed) takenIn = Tip; };
+                try { await Through(end); }
+                finally { CheckpointAccumulator.ReadAgainStepForTests = null; }
+                Assert.Equal(built, CheckpointAccumulator.BuiltWholeForTests);                       // kept from the tip on
+                return (atTip, Commitments(Tip), takenIn);
+            }
+
+            await Through(tip);
+            var live = await Rest();
+            Assert.Equal(new[] { 105L, 110, 115, 120 }, live.AtTip.Select(c => long.Parse(c.Split(' ')[0])));
+            Assert.Equal(4, live.AtTip.Select(c => c.Split(' ')[4]).Distinct().Count());               // the place moved each time
+            Assert.True(live.TakenInAt > 125, $"taken in at {live.TakenInAt}");                       // not by the first checkpoint after the change
+
+            async Task SameAsLive()
+            {
+                CheckpointAccumulator.BuildAtStart();
+                var here = await Rest();
+                Assert.Equal(live.AtTip, here.AtTip);
+                Assert.Equal(live.AtEnd, here.AtEnd);
+                Assert.Equal(live.TakenInAt, here.TakenInAt);
+            }
+
+            // Restored from the slot, and the blocks above it replayed.
+            KeepBlocksThrough(tip);
+            StateSnapshotService.InvalidateAbove(slot);
+            Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(tip));
+            await SameAsLive();
+
+            // Restored, eight blocks rolled back and taken again, and the stores closed and opened again as at a restart.
+            KeepBlocksThrough(tip);
+            StateSnapshotService.InvalidateAbove(slot);
+            Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(tip));
+            Assert.True(await BlockRollbackUtility.RollbackBlocksFast(8));
+            Assert.Equal(tip - 8, Tip);
+            await Through(tip);
+            var last = Globals.LastBlock;
+            DbContext.CloseDB();
+            DbContext.Initialize();
+            Globals.LastBlock = last;
+            await SameAsLive();
+
+            // Rebuilt from the first block (which takes the slots with it, so last).
+            KeepBlocksThrough(tip);
+            await RebuildAtStartup();
+            await SameAsLive();
         }
     }
 }

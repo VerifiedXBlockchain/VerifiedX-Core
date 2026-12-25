@@ -13,7 +13,7 @@ namespace VerifiedXCore.Tests
 {
     /// <summary>
     /// The finality commitment's set hash (CheckpointAccumulator) and the snapshots read a committed row's changes by its write
-    /// height: a write that does not stamp LastModifiedHeight with StateWriteContext.WriteHeight is seen only when its bucket is
+    /// height: a write that does not stamp LastModifiedHeight with StateWriteContext.WriteHeight is seen only when its key is
     /// read again, and a restored node would miss it. Every write was checked when the set hash came in (20 Dec 2026). The write
     /// calls of each file that handles a committed row's class are held to <see cref="CommittedWriteBaseline"/>: a file with one
     /// more, or a new such file, fails here until the new write is checked to stamp and the entry raised. A file with fewer must

@@ -29,6 +29,7 @@ namespace VerifiedXCore.Tests
             (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height,
              Globals.CommitmentAccumulatorHeight, Globals.CheckpointFoldHeight);
         private readonly int _priorBudget = CheckpointAccumulator.FoldBudget;
+        private readonly int _priorReadAgain = CheckpointAccumulator.ReadAgainBudget;
         private readonly long[] _nonces = new long[5];
 
         public override void Dispose()
@@ -37,6 +38,7 @@ namespace VerifiedXCore.Tests
             (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height,
              Globals.CommitmentAccumulatorHeight, Globals.CheckpointFoldHeight) = _prior;
             CheckpointAccumulator.FoldBudget = _priorBudget;
+            CheckpointAccumulator.ReadAgainBudget = _priorReadAgain;
             base.Dispose();
         }
 
@@ -69,6 +71,7 @@ namespace VerifiedXCore.Tests
             (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height,
              Globals.CommitmentAccumulatorHeight, Globals.CheckpointFoldHeight) = (102, 5, 103, 104, 105, 105);
             CheckpointAccumulator.FoldBudget = (2) * CheckpointAccumulator.RowUnit;                                    // folds stop inside heights and leave rows behind
+            CheckpointAccumulator.ReadAgainBudget = 0;                                                                // nor are they taken in by the re-read
             foreach (var b in AppliedBlocks)
                 if (BlockchainData.GetBlockByHeight(b.Height) == null) BlockchainData.GetBlocks().InsertSafe(b);
             StateTreiStatusService.SetSynced(Tip);

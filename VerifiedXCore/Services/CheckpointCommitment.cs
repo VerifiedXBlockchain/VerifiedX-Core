@@ -18,6 +18,12 @@ namespace VerifiedXCore.Services
         public string Previous { get; set; } = "";
         /// <summary>Rows hashed into it.</summary>
         public int Rows { get; set; }
+        /// <summary>
+        /// From Globals.CheckpointFoldHeight, the place of the last kept element this checkpoint read again
+        /// (CheckpointAccumulator.ReadAgain): the next one goes on from it. Kept here, beside the commitment, so that it is what
+        /// it was after a restart, a rollback or a restore, and a replay computes it again. Not hashed.
+        /// </summary>
+        public byte[]? ReadAgainTo { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
@@ -80,12 +86,13 @@ namespace VerifiedXCore.Services
             // So does the first checkpoint of every later format (FormatHeights).
             var chains = Active(previousHeight) && SameFormat(previousHeight, checkpoint);
             var previous = chains ? Rows(db).FindById(previousHeight)?.Commitment ?? "" : "";
+            byte[]? readAgainTo = null;
             var (commitment, rows) = CheckpointAccumulator.Active(checkpoint)
-                ? ComposeV4(checkpoint, previous, CheckpointAccumulator.BringTo(checkpoint, db))
+                ? ComposeV4(checkpoint, previous, CheckpointAccumulator.BringTo(checkpoint, db, Rows(db).FindById(previousHeight)?.ReadAgainTo, out readAgainTo))
                 : Compute(checkpoint, previous);
             Rows(db).Upsert(new CheckpointCommitmentRow
             {
-                Height = checkpoint, Commitment = commitment, Previous = previous, Rows = rows,
+                Height = checkpoint, Commitment = commitment, Previous = previous, Rows = rows, ReadAgainTo = readAgainTo,
                 LastModifiedHeight = StateWriteContext.WriteHeight,
             });
             // From the format that hashes live votes only, the others are read by nothing: they go, so the votes kept stay
@@ -279,14 +286,25 @@ namespace VerifiedXCore.Services
         internal static string CanonicalRow(BsonDocument doc, bool dropId = false, BsonDocument? defaults = null, string[]? omit = null)
         {
             var sb = new StringBuilder("{");
+            foreach (var (key, value) in HashedFields(doc, dropId, defaults, omit))
+                sb.Append(Quote(key)).Append(':').Append(value).Append(',');
+            return sb.Append('}').ToString();
+        }
+
+        /// <summary>The fields of a row its canonical form (<see cref="CanonicalRow"/>) holds, by name, each value in its one spelling.</summary>
+        private static IEnumerable<(string Key, string Value)> HashedFields(BsonDocument doc, bool dropId, BsonDocument? defaults, string[]? omit)
+        {
             foreach (var key in doc.Keys.Where(k => k != "LastModifiedHeight" && !(dropId && k == "_id") && (omit == null || !omit.Contains(k))).OrderBy(k => k, StringComparer.Ordinal))
             {
                 var value = Canonical(doc[key]);
                 if (defaults != null && key != "_id" && value == (defaults.TryGetValue(key, out var unset) ? Canonical(unset) : "null")) continue;
-                sb.Append(Quote(key)).Append(':').Append(value).Append(',');
+                yield return (key, value);
             }
-            return sb.Append('}').ToString();
         }
+
+        /// <summary>A row with only the fields its canonical form (<see cref="CanonicalRow"/>) holds.</summary>
+        internal static BsonDocument HashedPart(BsonDocument doc, bool dropId, BsonDocument? defaults, string[]? omit) =>
+            new(HashedFields(doc, dropId, defaults, omit).ToDictionary(f => f.Key, f => doc[f.Key]));
 
         /// <summary>
         /// A value in one spelling: a document's keys sorted, a decimal with no trailing zeros, a double round-trippable,
