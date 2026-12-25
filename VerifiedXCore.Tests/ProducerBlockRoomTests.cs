@@ -349,6 +349,44 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// One block carries a send of 2 VFX of a reserve of this wallet (recorded by its wallet as it sent it, or not) and a
+        /// payment of 3 VFX to that reserve, in either order: right after the block the reserve's wallet figures equal its state,
+        /// the incoming amount counted once.
+        /// </summary>
+        [Theory]
+        [InlineData(true, true)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        [InlineData(false, false)]
+        public async Task AReservesOwnSendAndAPaymentToIt_InOneBlock_LeaveTheWalletEqualToState(bool recorded, bool sendFirst)
+        {
+            await Start();
+            var reserve = AReserve();
+            await ReserveAccount.SaveReserveAccount(new ReserveAccount { Address = reserve.Address, PublicKey = reserve.Vault.Pub, RecoveryAddress = reserve.Recovery.Address, AvailableBalance = 1000M });
+            var send = Sign(new Transaction
+            {
+                FromAddress = reserve.Address, ToAddress = AKey().Address, Amount = (2M).ToNormalizeDecimal(), Nonce = 0, TransactionType = TransactionType.TX, UnlockTime = TimeUtil.GetReserveTime(),
+            }, reserve.Vault);
+            if (recorded)
+            {
+                send.TransactionRating = TransactionRating.A;
+                send.TransactionStatus = TransactionStatus.Pending;
+                Assert.True(await TransactionData.AddToPool(send));
+                await TransactionData.AddTxToWallet(send, true);
+                ReserveAccount.UpdateLocalBalance(reserve.Address, send.Fee + send.Amount, send.Amount);
+            }
+            var payer = Funded();
+            var payment = Sign(new Transaction { FromAddress = payer.Address, ToAddress = reserve.Address, Amount = (3M).ToNormalizeDecimal(), Nonce = 0, TransactionType = TransactionType.TX }, payer);
+            foreach (var tx in new[] { send, payment }) { var (ok, why) = await TransactionValidatorService.VerifyTX(tx); Assert.True(ok, why); }
+
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, sendFirst ? new[] { send, payment } : new[] { payment, send })), false));
+
+            var state = StateData.GetSpecificAccountStateTrei(reserve.Address)!;
+            var wallet = ReserveAccount.GetReserveAccountSingle(reserve.Address)!;
+            Assert.Equal((state.Balance, state.LockedBalance), (wallet.AvailableBalance, wallet.LockedBalance));
+        }
+
+        /// <summary>
         /// This node's own CallBack() of a pending payment of its reserve, sent by its wallet, is removed by the pool's upkeep once
         /// the payment's time has come by this node's clock (its fee given back); a peer's block then carries it, still valid by
         /// that block's time. Once the block is applied the reserve's wallet balances equal its state: the fee is taken once and
@@ -1205,8 +1243,7 @@ namespace VerifiedXCore.Tests
             Assert.NotEqual(true, StateTreiStatusService.GetStatus()?.IncompleteApply);
             Assert.Equal(0M, BalanceOf(owner.Address));
             Assert.All(expiring, r => Assert.Equal(held[r.Address], BalanceOf(r.Address)));
-            await TransactionData.ProcessTxPool();
-            Assert.All(late, t => Assert.False(InPool(t))); // gone from the pool
+            Assert.All(late, t => Assert.False(InPool(t))); // gone from the pool by the proposal that made the block
         }
 
         /// <summary>
