@@ -74,16 +74,19 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         /// <summary>
         /// Asks for the balances of several addresses, some at once, for who then looks them up one after the other: the answers are
         /// remembered by then. One is asked first, and none after one that got no answer, so that servers that are away are waited for once.
-        /// However many callers there are, each has one call open at least.
+        /// However many callers there are, each has one call open at least. False when one got no answer.
         /// </summary>
         public static async Task<bool> AskAheadAsync(IEnumerable<string> addresses)
         {
             var left = new ConcurrentQueue<string>(addresses.Distinct().Where(a => !(_cache.TryGetValue(a, out var hit) && IsRecent(hit.AtUtc)) && IsBitcoinAddress(a)));
-            if (left.Count < 2 || !await AskNext()) return false;
+            if (left.Count < 2) return true;
+            var answered = true;
+            if (!await AskNext()) return false;
+            ElectrumServerPool.FailuresTellNothing.Value = true; // (for the calls from here on: it ends with this method)
             var asking = new List<Task> { AskOn() };
             while (asking.Count < Math.Min(AtOnce, left.Count + 1) && MayOpenOneMore()) asking.Add(AskOnAsOneMore());
             await Task.WhenAll(asking);
-            return true;
+            return answered;
 
             async Task<bool> AskNext()
             {
@@ -91,7 +94,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                 try { if ((await GetConfirmedBalanceAsync(address)).Answered) return true; }
                 catch (Exception) { } // whoever looks it up is told
                 left.Clear();
-                return false;
+                return answered = false;
             }
 
             async Task AskOn() { while (await AskNext()) { } }

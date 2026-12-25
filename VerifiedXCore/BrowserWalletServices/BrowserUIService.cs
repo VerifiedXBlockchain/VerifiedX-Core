@@ -1935,6 +1935,7 @@ function loadVbtcPrivacy(){
     loadVbtcPrivBalance(selZfx,selVbtcPrivSc);
     loadVbtcPoolState(selVbtcPrivSc);
   }).catch(function(){
+    if(addr!==selAddr)return;
     el('vbtc-priv-bal-num').innerHTML='-- <span>vBTC</span>';
     el('vbtc-priv-notes').textContent='Failed to load vBTC contracts';
   });

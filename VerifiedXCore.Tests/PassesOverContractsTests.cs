@@ -786,6 +786,39 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// A server that takes a few calls at a time and leaves more without an answer is one that is up: a plan asks it for each balance by
+        /// itself then, finds them all, and it stays in use.
+        /// </summary>
+        [Fact]
+        public async Task ABitcoinServerThatTakesAFewCallsAtATime_LeavesNoVaultOutOfAPlan()
+        {
+            await Start();
+            var owner = Casters[2].Address;
+            for (var i = 0; i < 70; i++) StoredVault(owner, deposit: NewTaprootAddress());
+            for (var (complete, asks) = (false, 0); !complete; Assert.True(++asks < 40)) VBTCChainView.VaultsFor(owner, out complete);
+            using var server = new FakeElectrum(("a", true, 1M));
+            var (answer, open, refused) = (DepositBalanceLookup.QueryServer, 0, 0);
+            DepositBalanceLookup.QueryServer = async (s, address) =>
+            {
+                var taken = Interlocked.Increment(ref open) <= 3;
+                await Task.Delay(taken ? 10 : 60);
+                Interlocked.Decrement(ref open);
+                if (taken) return await answer(s, address);
+                Interlocked.Increment(ref refused);
+                ElectrumServerPool.ReportFailure(s, "one too many");
+                return (false, 0M);
+            };
+            Assert.True((await VBTCService.BuildWithdrawalAllocationPlan(owner, 69.5M)).Ok);
+            Assert.InRange(refused, 1, DepositBalanceLookup.AtOnce); // it was tried once
+            Assert.Equal(0UL, Globals.ClientSettings.Single().FailCount);
+
+            server.Set("a", false, 0M); // it goes away: a call by itself tells
+            DepositBalanceLookup.ClearCache();
+            Assert.False((await VBTCService.BuildWithdrawalAllocationPlan(owner, 1M)).Ok);
+            Assert.Equal(1UL, Globals.ClientSettings.Single().FailCount);
+        }
+
         /// <summary>To ask ahead is a help only: a contract that cannot be read for a moment then ends no plan.</summary>
         [Fact]
         public async Task AFaultWhileBalancesAreAskedForAhead_EndsNoPlan()

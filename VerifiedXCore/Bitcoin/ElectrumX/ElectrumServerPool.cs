@@ -71,16 +71,20 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             }
         }
 
-        /// <param name="begunUtc">When the attempt began. One that was under way as another failed is the same failure: they do not add up to several in a row.</param>
-        public static void ReportFailure(ClientSettings server, string? reason, DateTime? begunUtc = null)
+        /// <summary>
+        /// Set, for its own calls, by who asks a server several things at once just after it answered. One that fails then can be one more
+        /// than the server takes from an address, so it is not counted: whether the server is up, the next call by itself tells.
+        /// </summary>
+        internal static readonly AsyncLocal<bool> FailuresTellNothing = new();
+
+        public static void ReportFailure(ClientSettings server, string? reason)
         {
+            if (FailuresTellNothing.Value) return;
             TimeSpan cooldown;
             ulong failures;
             lock (_lock)
             {
                 server.Count++;
-                if (begunUtc <= server.LastFailureUtc) return;
-                server.LastFailureUtc = DateTime.UtcNow;
                 server.FailCount++;
                 failures = server.FailCount;
                 cooldown = CooldownFor(failures);
@@ -117,7 +121,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                 client.RequestTimeout = t;
             }
 
-            var (sw, begun) = (Stopwatch.StartNew(), DateTime.UtcNow);
+            var sw = Stopwatch.StartNew();
             T value;
             try
             {
@@ -126,7 +130,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             }
             catch (Exception ex)
             {
-                ReportFailure(server, ex.Message, begun);
+                ReportFailure(server, ex.Message);
                 return (false, default!);
             }
 
@@ -139,7 +143,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             if (client.LastCallAnswered)
                 ReportAnswered(server);
             else
-                ReportFailure(server, client.LastFailure, begun);
+                ReportFailure(server, client.LastFailure);
             return (false, default!);
         }
 
