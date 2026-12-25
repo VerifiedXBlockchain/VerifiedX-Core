@@ -1365,14 +1365,14 @@ namespace VerifiedXCore.Data
             List<Transaction>? readersOrder = null;
             var readersOrdered = -1;
             // One place a proposal before the rest lane's other rows: the reader that pays the highest fee (by its price for its
-            // reads, one that reads nothing would always hold it; one whose reads are not counted yet, right after a restart,
-            // after the counted, by its text's length for the fee, as BestPaidReadsFirst), among those whose reads (or that
-            // length) are at most a quarter of the producer's allowance, not marked, whose sender's refused reads have not used a
-            // quarter of what this node reads for it, with no earlier transaction of its sender waiting, and, if it is larger
-            // than half the lane's part, only in blocks of even height. So rows that read no code do not keep out one that does
-            // not fit what they leave, and the lane's others keep half their part in every block. The place gives at most one
-            // full check a proposal and none once a quarter of the lane's time is used; one checked there and not taken, or
-            // that the closing passes leave out, is marked, and goes behind its lane's others from then on.
+            // reads, one that reads nothing would always hold it), counted or not, among those whose reads (for one not counted
+            // yet, right after a restart, its text's length) are at most a quarter of the producer's allowance, not marked, whose
+            // sender's refused reads have not used a quarter of what this node reads for it, with no earlier transaction of its
+            // sender waiting, and, if it is larger than half the lane's part, only in blocks of even height: in a block of odd
+            // height the lane's others keep at least half their part. So rows that read no code do not keep out one that does
+            // not fit what they leave. One refused there is marked, goes behind its lane's others from then on, and the place
+            // goes to the next, until one is taken or a quarter of the lane's time is used; one the closing passes leave out
+            // after it took the place is marked too.
             List<Transaction>? firstReaders = null;
             var firstPlaceDone = false;
             List<Transaction> FirstReaders()
@@ -1390,8 +1390,7 @@ namespace VerifiedXCore.Data
                         && VerifiedXCore.Trillium.ContractAdmissionReads.UnitsOf(sender) < VerifiedXCore.Trillium.ContractAdmissionReads.MostUnitsPerSender / 4
                         && t.Nonce <= lowest.GetValueOrDefault(sender, t.Nonce)
                         && (proposedHeight % 2 == 0 || cut.SizeOf(t) <= MempoolSizeUtility.PartOf(MempoolSizeUtility.PriorityLaneBytes, MempoolSizeUtility.Lane.Rest) / 2))
-                    .OrderBy(t => VerifiedXCore.Trillium.ContractAdmissionReads.BlockUnitsOf(t.Hash) == null) // not counted yet: after the counted, as BestPaidReadsFirst
-                    .ThenByDescending(t => VerifiedXCore.Trillium.ContractAdmissionReads.BlockUnitsOf(t.Hash) == null ? -CandidateFacts.Of(t).DataChars / (double)Math.Max(t.Fee, 0.000001M) : (double)t.Fee).ToList();
+                    .OrderByDescending(t => t.Fee).ToList();
                 budget.Took(MempoolSizeUtility.Lane.Rest, ProposalMilliseconds() - started);
                 return first;
             }
@@ -1404,9 +1403,8 @@ namespace VerifiedXCore.Data
                         if (!cut.IsOpen(tx)) continue;
                         var (facts, checks) = (CandidateFacts.Of(tx), budget.Checks(lane));
                         yield return (tx, true);
-                        if (Approved(tx)) firstTaken = facts;
-                        else if (budget.Checks(lane) > checks) facts.WaitedAt = CandidateFacts.TipNow(); // checked and not taken: not first again
-                        if (firstPlaceDone = budget.Checks(lane) > checks) break; // one full check a proposal, taken or not
+                        if (firstPlaceDone = Approved(tx)) { firstTaken = facts; break; }
+                        if (budget.Checks(lane) > checks) facts.WaitedAt = CandidateFacts.TipNow(); // checked and not taken: not first again
                     }
                 // A row marked as one that waited for a reason of its own goes behind its lane's others, and is still reached: one
                 // look in MarkedRowsLookEvery goes to the marked rows, oldest first, so new rows coming in never keep it out.

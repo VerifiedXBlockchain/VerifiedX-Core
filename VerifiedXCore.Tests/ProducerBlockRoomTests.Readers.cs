@@ -544,6 +544,69 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Twelve token transfers carrying contract code, each offering a high fee, whose senders the token's owner has banned
+        /// since, beside a crowd of rows that read no code and a full payments lane filled up again before every proposal: each
+        /// refused at the first place is marked and the place goes to the next, so an honest mint at fifty times the smallest fee
+        /// is in the first block.
+        /// </summary>
+        [Fact]
+        public async Task RefusedReadersOfferingAHighFee_DoNotKeepTheFirstPlaceFromAnHonestOne()
+        {
+            try
+            {
+                ClockStandsStill();
+                await Start();
+                var bad = TokenUid(8);
+                Token(bad);
+                var refused = new List<Transaction>();
+                for (var i = 0; i < 12; i++)
+                {
+                    var from = Holder(bad);
+                    var to = AKey().Address;
+                    var uid = NewContractUid();
+                    var tx = SignAtFee(new Transaction { FromAddress = from.Address, ToAddress = to, Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.FTKN_TX,
+                        Data = JsonConvert.SerializeObject(new { Function = "TokenTransfer()", ContractUID = bad, FromAddress = from.Address, ToAddress = to, Amount = 1M, Data = VbtcTestContracts.BuildContractData(uid, from.Address, null, name: "Plain") }) }, from, 500M);
+                    Assert.True(await PeerTakes(tx), "a transfer carrying code is taken");
+                    refused.Add(tx);
+                }
+                var contract = SmartContractStateTrei.GetSmartContractState(bad)!; // its owner bans their senders since
+                contract.TokenDetails!.AddressBlackList = refused.Select(t => t.FromAddress).ToList();
+                SmartContractStateTrei.UpdateSmartContract(contract);
+                var mint = AMintAt(50M);
+                Assert.True(await PeerTakes(mint));
+                Assert.True(refused[0].Fee > mint.Fee);
+
+                Assert.Equal(1, await BlocksUntilIn(new[] { mint }, 10, () => Crowd(270, 1_100)));
+            }
+            finally { RestoreLanes(); }
+        }
+
+        /// <summary>
+        /// Right after a restart two mints at 50 and 20 times the smallest fee wait, not counted, and one new mint at the smallest
+        /// fee comes in every block, counted as it is admitted: the place goes by the fee, counted or not, so the two are in
+        /// within two blocks.
+        /// </summary>
+        [Fact]
+        public async Task AfterARestart_ACheapNewReaderEveryBlock_DoesNotKeepBetterPaidOnesOut()
+        {
+            try
+            {
+                ClockStandsStill();
+                await Start();
+                var mints = new[] { AMintAt(50M), AMintAt(20M) };
+                foreach (var m in mints) Assert.True(await PeerTakes(m));
+                ContractAdmissionReads.Forget();
+                CandidateFacts.ForgetAllForTests();
+                Assert.InRange(await BlocksUntilIn(mints, 12, () =>
+                {
+                    Assert.True(PeerTakes(AMintAt(1M, Now - 5)).GetAwaiter().GetResult());
+                    Crowd(270, 1_100);
+                }), 1, 2);
+            }
+            finally { RestoreLanes(); }
+        }
+
+        /// <summary>
         /// Right after a restart, when this node has counted no row's reads: two mints at 50 and 20 times the smallest fee beside
         /// 270 KB of rows that read no code and a full payments lane, filled up again before every proposal, compete for the
         /// first place by their text's length, and both are in within two proposals.
@@ -660,7 +723,7 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// A reader at a hundred times the smallest fee that its full check refuses for now (it stays in the pool) takes the first
         /// place once: given a full check there and not taken, it is marked, and the place goes to the next best paid reader in
-        /// the next proposal; it is not first again.
+        /// the same proposal; it is not first again.
         /// </summary>
         [Fact]
         public async Task AReaderRefusedAtTheFirstPlace_IsMarked_AndThePlaceMovesOn()
@@ -673,7 +736,7 @@ namespace VerifiedXCore.Tests
                 foreach (var m in new[] { refused, next }) Assert.True(await PeerTakes(m));
                 TransactionData.FullCheckRefusalForTests = t => t.Hash == refused.Hash ? "refused for now" : null;
 
-                Assert.InRange(await BlocksUntilIn(new[] { next }, 2, () => Crowd(270, 1_100)), 2, 2); // one full check a proposal
+                Assert.Equal(1, await BlocksUntilIn(new[] { next }, 2, () => Crowd(270, 1_100))); // the place goes on to the next
 
                 Assert.True(InPool(refused));
                 Assert.NotNull(CandidateFacts.Of(TransactionData.GetPool().FindOne(x => x.Hash == refused.Hash)).WaitedAt);
@@ -721,11 +784,15 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Right after a restart, when this node has counted no row's reads: 12 valid payments carrying heavy contract code,
-        /// older than two larger mints, keep them out of no proposal: both are in the first.
+        /// Right after a restart, when this node has counted no row's reads: 12 valid payments carrying heavy contract code, each
+        /// paying about twenty times what a larger mint pays and reading about 9.96 million units (nearly a block's allowance),
+        /// older than two larger mints. The first place goes by the fee, so a payment takes it, one a block; the pass also reads
+        /// one or two more each block up to its reading limit (twice the allowance), and a payment counted since reads more than a
+        /// quarter of the allowance and takes the place no more. So the mints wait by price for as long as payments that pay more
+        /// are taken or counted: about 12 / 2, six proposals here.
         /// </summary>
         [Fact]
-        public async Task AfterARestart_LargerMints_AreProposedFirst_BesidePaymentsCarryingHeavyCode()
+        public async Task AfterARestart_LargerMints_WaitBehindBetterPaidPayments_AtMostSixProposals()
         {
             try
             {
@@ -749,7 +816,7 @@ namespace VerifiedXCore.Tests
                 ContractAdmissionReads.Forget(); // a node just restarted has counted none of their reads
                 Assert.Null(ContractAdmissionReads.BlockUnitsOf(mints[0].Hash));
 
-                Assert.Equal(1, await ProposalTheyAreIn(mints, 6));
+                Assert.InRange(await ProposalTheyAreIn(mints, 6), 1, 6);
             }
             finally { RestoreLanes(); }
         }
