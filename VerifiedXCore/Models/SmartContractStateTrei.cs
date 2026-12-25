@@ -214,13 +214,15 @@ namespace VerifiedXCore.Models
             OwnedByChange(address, "").Where(c => c.Contract != null).Select(c => c.Contract!.Id).Distinct().OrderBy(id => id).ToList();
 
         /// <summary>
-        /// The ids of the contracts whose ledger names <paramref name="address"/>, found by the index of the holders, or of the contracts that
-        /// keep a ledger in their document. No query is open while another is asked: each request had two then, and the store has a limited number.
+        /// The ids of the contracts whose ledger names <paramref name="address"/>, found by the index of the holders, and, until all ledgers have
+        /// moved to the holders' entries, by that of the contracts that keep one in their document. Those move one after another: the documents
+        /// are read first, so one that moves meanwhile is found in the entries. No query is open while another is asked: each request had two
+        /// then, and the store has a limited number.
         /// </summary>
         internal static List<long> WithLedgerNaming(string address) =>
-            (VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.MovedInThisState()
-                ? VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.MovedLedgersNaming(address, "").Where(c => c.ContractUid != null).Select(c => GetSmartContractHeader(c.ContractUid!)?.Id ?? 0)
+            (VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.MovedInThisState() ? Enumerable.Empty<long>()
                 : WithLedgerByChange("").Where(c => VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Names(c.Contract, address)).Select(c => c.Contract.Id))
+            .Concat(VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.MovedLedgersNaming(address, "").Where(c => c.ContractUid != null).Select(c => GetSmartContractHeader(c.ContractUid!)?.Id ?? 0))
             .Where(id => id > 0).Distinct().OrderBy(id => id).ToList();
 
         /// <summary>

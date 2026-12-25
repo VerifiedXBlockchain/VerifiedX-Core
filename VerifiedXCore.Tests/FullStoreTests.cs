@@ -326,6 +326,45 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The ledgers move one contract after another, and a move cut short goes on at the next block. In between, a list and a restore find
+        /// what an address holds on those that have moved and on those that have not.
+        /// </summary>
+        [Fact]
+        public async Task WhileTheLedgersMove_AListAndARestoreFindAllAnAddressHolds()
+        {
+            await Start();
+            Startup.APIEnabled = true;
+            var (address, other) = (NewKey().Address, NewKey().Address);
+            var held = Enumerable.Range(1, 3).Select(i =>
+            {
+                var uid = $"1e{i:x30}:1";
+                SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+                {
+                    SmartContractUID = uid, ContractData = VbtcTestContracts.VaultContractData(uid, other, "bc1q" + uid[..32].PadLeft(38, '4')), MinterAddress = other, OwnerAddress = other,
+                    SCStateTreiTokenizationTXes = new List<SmartContractStateTreiTokenizationTX> { new() { FromAddress = "+", ToAddress = address, Amount = 1M } },
+                });
+                return uid;
+            }).ToList();
+            using var api = Api();
+            async Task<List<string>> Listed() => JArray.Parse((await Ask(api, "/wallet/api/vbtc/" + address, "10.1.0.1")).Text).Select(n => (string)n["scUID"]!).ToList();
+            Assert.Equal(held, await Listed());
+
+            Globals.VaultLedgerHeight = 1;
+            SmartContractStateTrei.HeaderReadForTests = uid => { if (uid == held[1]) throw new System.IO.IOException("disk"); };
+            try { Assert.Throws<System.IO.IOException>(() => VaultLedgerStore.MoveAll(Tip + 1)); }
+            finally { SmartContractStateTrei.HeaderReadForTests = null; }
+            Assert.Equal(new[] { true, false, false }, held.Select(uid => SmartContractStateTrei.GetSmartContractState(uid)!.LedgerMoved == true));
+            Assert.False(VaultLedgerStore.MovedInThisState());
+
+            Assert.Equal(held, await Listed());
+            await AccountData.RestoreSmartContractsForAddress(address);
+            Assert.All(held, uid => Assert.NotNull(VerifiedXCore.Bitcoin.Models.VBTCContractV2.GetContract(uid)));
+
+            Assert.Equal(2, VaultLedgerStore.MoveAll(Tip + 1));
+            Assert.Equal(held, await Listed());
+        }
+
+        /// <summary>
         /// The pass that chooses a block's transactions reads the contract a waiting one names, beside judging it. A store with no room
         /// for that says nothing about the transaction: it stays in the pool and is chosen when there is room.
         /// </summary>
