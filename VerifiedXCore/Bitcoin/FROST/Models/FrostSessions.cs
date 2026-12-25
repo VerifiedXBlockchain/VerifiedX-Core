@@ -2690,7 +2690,15 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// </summary>
         public static int SupersedeOwnDkgSessions(string? smartContractUID, string? leaderAddress, string? exceptSessionId, bool bySignedStart)
         {
-            return OwnDkgSessions(smartContractUID, leaderAddress, exceptSessionId, bySignedStart).Count(AbortDkg);
+            var ended = 0;
+            foreach (var session in OwnDkgSessions(smartContractUID, leaderAddress, exceptSessionId, bySignedStart))
+                lock (session.StageGate)
+                {
+                    if (session.IsCompleted || !DKGSessions.TryRemove(new KeyValuePair<string, DKGSession>(session.SessionId, session))) continue;
+                    AbortDkg(session);
+                    ended++;
+                }
+            return ended;
         }
 
         /// <summary>This leader's other sessions for the contract, finished ones too: those a start signed in full (<paramref name="bySignedStart"/>), or not, may replace.</summary>
