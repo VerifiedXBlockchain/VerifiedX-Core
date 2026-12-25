@@ -199,6 +199,544 @@ namespace VerifiedXCore.Tests
             await RefusedForTheFee(server, NextStart(webWallet, owner).Start);
         }
 
+        /// <summary>This validator stops and starts again: what it holds in memory is gone.</summary>
+        private static void Restart(int stoppedSeconds = 30)
+        {
+            foreach (var id in FrostSessionStorage.DKGSessions.Keys.ToList()) FrostSessionStorage.DKGSessions.TryRemove(id, out _);
+            FrostSessionStorage.ForgetDkgStarts();
+            Assert.Empty(KeptPlaces());
+            FrostServer.RestoreKeyCeremonyStarts(TimeUtil.GetTime() + stoppedSeconds); // by FrostServer.Start, before the first request
+        }
+
+        /// <summary>
+        /// A validator restarts between two attempts of a creation that paid, and others fill its places. The place is the creation's still, though
+        /// the fee counts no more: for its next start, and the one after that. Its leader can give it back, and so it can after a second restart.
+        /// No start from before a restart takes it, sent on by a participant: not the one that had it last, nor one before that, nor one that was
+        /// refused, before the fee was paid or while another start had the place.
+        /// </summary>
+        [Theory]
+        [InlineData(true, false)]
+        [InlineData(false, false)]
+        [InlineData(true, true)]
+        public async Task APlaceKeptForACreationThatPaid_IsItsOwnAfterARestart(bool webWallet, bool duringTheAttempt)
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var (owner, other) = (Signers[3], FundedKey());
+            using var room = new FewPlaces(owner.Address) { Paid = 0M };
+            OthersTakeEveryFreePlace();
+            var (start, sign) = NextStart(webWallet, owner);
+            await RefusedForTheFee(server, start);
+            await Abort(server, AbortOf(start, sign));
+            var earlier = new List<FrostDKGStartRequest> { start };
+            room.Paid = FrostSessionStorage.DkgPriorityFeePerPlace;
+            (start, sign) = NextStart(webWallet, owner);
+            await Taken(server, start);
+            room.Paid = 0M;                                                         // it counts no more
+            for (var again = 0; again < 3; again++)
+            {
+                checks.Now += 60_000;
+                earlier.Add(NextStart(webWallet, owner).Start);                     // of another creation of its own
+                await RefusedForTheFee(server, earlier.Last());
+                if (!duringTheAttempt) Assert.Equal(HttpStatusCode.OK, (await Abort(server, AbortOf(start, sign))).Status);
+                var before = Assert.Single(KeptPlaces());
+                Restart();
+                var after = Assert.Single(KeptPlaces());
+                Assert.Equal((owner.Address, start.SessionId, before.TakenAt, before.Starts, before.PaidAt, before.SourceIp, before.ContentSigner),
+                    (after.KeptFor, after.TakenBy, after.TakenAt, after.Starts, after.PaidAt, after.SourceIp, after.ContentSigner));
+                Assert.Equal(1, PlacesTaken());                                     // no other start has it by then
+                OthersTakeEveryFreePlace();
+                checks.Now += 60_000;
+                await RefusedForTheFee(server, NextStart(webWallet, other).Start);
+
+                earlier.Add(start);
+                foreach (var copied in earlier)
+                {
+                    checks.Now += 60_000;
+                    var (copyStatus, copyBody) = await TryStart(server, ForwardedFrom, copied);
+                    Assert.Equal(HttpStatusCode.TooManyRequests, copyStatus);
+                    Assert.Contains(FrostSessionStorage.DkgStartUsedReason, copyBody);
+                }
+                Assert.Equal(start.SessionId, Assert.Single(KeptPlaces()).TakenBy);
+
+                checks.Now += 60_000;
+                (start, sign) = NextStart(webWallet, owner);
+                await Taken(server, start);
+            }
+            // The creation has its key elsewhere: what this validator is told then holds after a restart too.
+            await Abort(server, Told(start, sign, finished: true));
+            Assert.Empty(KeptPlaces());
+            Restart();
+            Assert.Empty(KeptPlaces());
+        }
+
+        /// <summary>One fee keeps one place. A start of the leader's that had another, there being room, does not take the kept one after a restart, sent on by a participant.</summary>
+        [Fact]
+        public async Task AStartThatHadAnotherPlace_DoesNotTakeTheKeptOneAfterARestart()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var owner = Signers[3];
+            using var room = new FewPlaces(owner.Address);
+            var starts = new[] { NextStart(true, owner), NextStart(true, owner) };
+            foreach (var (start, _) in starts) await Taken(server, start);
+            foreach (var (start, sign) in starts) Assert.Equal(HttpStatusCode.OK, (await Abort(server, AbortOf(start, sign))).Status);
+            Assert.Equal(starts[0].Start.SessionId, Assert.Single(KeptPlaces()).TakenBy);
+            Restart();
+            OthersTakeEveryFreePlace();
+            foreach (var (start, _) in starts)
+            {
+                checks.Now += 60_000;
+                var (status, body) = await TryStart(server, ForwardedFrom, start);
+                Assert.Equal(HttpStatusCode.TooManyRequests, status);
+                Assert.Contains(FrostSessionStorage.DkgStartUsedReason, body);
+            }
+            checks.Now += 60_000;
+            await Taken(server, NextStart(true, owner).Start);
+        }
+
+        /// <summary>
+        /// A validator restarts before a creation has paid, so no place is kept yet. Its starts from before, refused for the fee and taken while there
+        /// was room, do not take the place that is kept for it later, sent on by a participant.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AStartFromBeforeTheFee_DoesNotTakeThePlaceKeptAfterARestart(bool webWallet)
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var owner = Signers[3];
+            using var room = new FewPlaces(owner.Address) { Paid = 0M };
+            var (taken, takenSign) = NextStart(webWallet, owner);
+            await Taken(server, taken);
+            Assert.Equal(HttpStatusCode.OK, (await Abort(server, AbortOf(taken, takenSign))).Status);
+            OthersTakeEveryFreePlace();
+            checks.Now += 60_000;
+            var refused = NextStart(webWallet, owner).Start;
+            await RefusedForTheFee(server, refused);
+            Assert.Empty(KeptPlaces());
+            Restart(0);
+            OthersTakeEveryFreePlace();
+            room.Paid = FrostSessionStorage.DkgPriorityFeePerPlace;
+            checks.Now += 60_000;
+            var (paid, paidSign) = NextStart(webWallet, owner);
+            await Taken(server, paid);
+            room.Paid = 0M;                                                         // it counts no more
+            Assert.Equal(HttpStatusCode.OK, (await Abort(server, AbortOf(paid, paidSign))).Status);
+            foreach (var copied in new[] { taken, refused })
+            {
+                checks.Now += 60_000;
+                var (status, body) = await TryStart(server, ForwardedFrom, copied);
+                Assert.Equal(HttpStatusCode.TooManyRequests, status);
+                Assert.Contains(FrostSessionStorage.DkgStartUsedReason, body);
+            }
+            checks.Now += 60_000;
+            await Taken(server, NextStart(webWallet, owner).Start);
+        }
+
+        /// <summary>
+        /// A leader with more starts here than one creation makes, and a validator that restarts twice: no copy of any of them has the place, the
+        /// oldest, the newest before the first restart and the ones since then alike.
+        /// </summary>
+        [Fact]
+        public async Task OfALeaderWithManyStarts_NoneTakesTheKeptPlace_AfterTwoRestarts()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var owner = Signers[3];
+            using var room = new FewPlaces(owner.Address);
+            OthersTakeEveryFreePlace();
+            var copies = new List<FrostDKGStartRequest>();
+            async Task Attempt()
+            {
+                checks.Now += 60_000;
+                var (start, sign) = NextStart(true, owner);
+                await Taken(server, start);
+                Assert.Equal(HttpStatusCode.OK, (await Abort(server, AbortOf(start, sign))).Status);
+                copies.Add(start);
+            }
+            await Attempt();
+            for (var i = 0; i < 2 * FrostMPCService.MaxDelegatedDkgAttempts; i++) Assert.True(FrostSessionStorage.NoteDkgStart($"another-{i}", TimeUtil.GetTime(), owner.Address));
+            await Attempt();
+            room.Paid = 0M;
+            for (var again = 0; again < 2; again++)
+            {
+                Restart(0);
+                OthersTakeEveryFreePlace();
+                foreach (var copied in copies)
+                {
+                    checks.Now += 60_000;
+                    var (status, body) = await TryStart(server, ForwardedFrom, copied);
+                    Assert.Equal(HttpStatusCode.TooManyRequests, status);
+                    Assert.Contains(FrostSessionStorage.DkgStartUsedReason, body);
+                }
+                await Attempt();
+            }
+        }
+
+        /// <summary>
+        /// With as many places kept as there can be, one of them for a leader with as many starts here as one may have: every one of its starts is
+        /// known after two restarts, those taken and those refused, and none is another leader's.
+        /// </summary>
+        [Fact]
+        public void WithEveryPlaceKept_NoStartIsForgotten()
+        {
+            var now = TimeUtil.GetTime();
+            KeptDkgPlaceStore.Save(Enumerable.Range(0, FrostSessionStorage.MAX_DKG_SESSIONS).Select(p => new KeptDkgPlaceStore.Place
+            {
+                KeptFor = $"xLeader{p / 4}", TakenBy = $"last-{p}", TakenAt = now, Starts = 1, PaidAt = now,          // four of each leader
+            }).ToList());
+            var taken = Enumerable.Range(0, FrostSessionStorage.MaxSeenDkgStartsPerLeader).Select(i => $"taken-{i}").ToList();
+            var refused = Enumerable.Range(0, FrostSessionStorage.MaxDkgStartsAskedForFeePerLeader).Select(i => $"refused-{i}").ToList();
+            foreach (var id in taken) Assert.True(FrostSessionStorage.NoteDkgStart(id, now, "xLeader7"));
+            foreach (var id in refused) FrostSessionStorage.NoteDkgStartAskedForFee(id, now, "xLeader7", "xCoordinator", 1M);
+            for (var again = 0; again < 2; again++)
+            {
+                Restart(0);
+                Assert.Equal(FrostSessionStorage.MAX_DKG_SESSIONS, KeptPlaces().Count());
+                Assert.All(taken.Concat(refused), id => Assert.True(FrostSessionStorage.DkgStartWasSeen(id, "xLeader7", now)));
+                Assert.All(refused, id => Assert.False(FrostSessionStorage.DkgStartWasSeen(id, "xLeader8", now)));
+                Assert.Equal(new[] { "xCoordinator" }, FrostSessionStorage.SignersOfDkgStartAskedForFee(refused[0], "xLeader7"));
+                Assert.Equal(FrostSessionStorage.DkgStartsOfLeaderFullReason, FrostSessionStorage.DkgStartRecordRefusal("xLeader7", now));
+                Assert.Null(FrostSessionStorage.DkgStartRecordRefusal("xLeader8", now));
+            }
+        }
+
+        /// <summary>A start is written down for as long as it is known: the ones past their time are gone from the database too, and so are a leader's oldest refused ones past its limit.</summary>
+        [Fact]
+        public void AStartKnownNoMore_IsWrittenDownNoMore()
+        {
+            var (now, kept) = (TimeUtil.GetTime(), 2 * StartMaxAge);
+            Assert.Empty(UsedDkgStartStore.Load());
+            Assert.True(FrostSessionStorage.NoteDkgStart("first", now - kept, "xLeader"));
+            Assert.True(FrostSessionStorage.NoteDkgStart("second", now, "xLeader"));                                   // the first is in time to the second still
+            Assert.False(FrostSessionStorage.NoteDkgStart("second", now, "xLeader"));
+            Assert.Equal(new[] { "first", "second" }, UsedDkgStartStore.Load().Select(s => s.SessionId));
+            Assert.True(FrostSessionStorage.NoteDkgStart("third", now + 1, "xLeader"));
+            Assert.Equal(new[] { "second", "third" }, UsedDkgStartStore.Load().Select(s => s.SessionId));
+
+            var most = FrostSessionStorage.MaxDkgStartsAskedForFeePerLeader;
+            for (var i = 0; i < most + 3; i++) FrostSessionStorage.NoteDkgStartAskedForFee($"refused-{i}", now + 2, "xLeader", "xLeader", 1M);
+            FrostSessionStorage.NoteDkgStartAskedForFee($"refused-{most}", now + 2, "xLeader", "xLeader", 1M);
+            Assert.Equal(Enumerable.Range(3, most).Select(i => $"refused-{i}"), UsedDkgStartStore.Load().Where(s => s.RefusedSigner != null).Select(s => s.SessionId));
+
+            Restart((int)kept + 1);                                                 // the second is past its time by then, the others are not
+            Assert.False(FrostSessionStorage.DkgStartWasSeen("second", "xLeader", now));
+            Assert.True(FrostSessionStorage.DkgStartWasSeen("third", "xLeader", now));
+            Assert.Equal(most + 1, UsedDkgStartStore.Load().Count);
+            Restart((int)kept + 10);
+            Assert.Empty(UsedDkgStartStore.Load());
+            Assert.False(FrostSessionStorage.DkgStartWasSeen("third", "xLeader", now));
+
+            // Noted by a clock that was five thousand seconds ahead: known for as long as one that names the latest time a start may at the restart, not for that much longer.
+            Assert.True(FrostSessionStorage.NoteDkgStart("ahead", now, "xLeader"));
+            Restart(-5000);
+            Assert.True(FrostSessionStorage.DkgStartWasSeen("ahead", "xLeader", now));
+            Assert.True(FrostSessionStorage.NoteDkgStart("fourth", now - 5000 + StartMaxAge + kept + 10, "xLeader"));
+            Assert.False(FrostSessionStorage.DkgStartWasSeen("ahead", "xLeader", now));
+        }
+
+        /// <summary>
+        /// What is forgotten at the limit of all leaders' starts is written down no more either: no more rows than starts that are known. The
+        /// others are known after a restart as before it, with the times they name, and nothing that their leader signed up to the forgotten ones is
+        /// taken after it either. That is of no use, and gone too, once no start of that time is in date.
+        /// </summary>
+        [Fact]
+        public void StartsForgottenAtTheLimitOfAll_AreWrittenDownNoMore()
+        {
+            var (now, prior) = (TimeUtil.GetTime(), FrostSessionStorage.MaxSeenDkgStarts);
+            FrostSessionStorage.MaxSeenDkgStarts = 9;
+            try
+            {
+                for (var i = 0; i < 8; i++) Assert.True(FrostSessionStorage.NoteDkgStart($"often-{i}", now, "xOften", out _, now - 60 + i));
+                for (var i = 0; i < 2; i++) Assert.True(FrostSessionStorage.NoteDkgStart($"other-{i}", now, $"xOther{i}", out _, now - 30));
+                var known = new[] { "often-4", "often-5", "often-6", "often-7", "other-0", "other-1" };                  // the older half of the one with the most is not
+                for (var again = 0; again < 2; again++)
+                {
+                    Assert.Equal(known, UsedDkgStartStore.Load().Select(s => s.SessionId).OrderBy(id => id));
+                    Assert.All(known, id => Assert.True(FrostSessionStorage.DkgStartWasSeen(id)));
+                    Assert.Equal((6, now - 53), (FrostSessionStorage.SeenDkgStartCount, UsedDkgStartStore.Load().Single(s => s.SessionId == "often-7").NamesTime));
+                    Assert.Equal(FrostSessionStorage.DkgStartsOfLeaderFullReason, FrostSessionStorage.DkgStartRecordRefusal("xOften", now, now - 57));
+                    Assert.Null(FrostSessionStorage.DkgStartRecordRefusal("xOften", now, now - 56));
+                    Assert.All(Enumerable.Range(0, 9), i => Assert.Null(FrostSessionStorage.DkgStartRecordRefusal($"xOther{i}", now, now - 60)));
+                    Restart(0);
+                }
+                // At the limit after the restart too: what goes by then goes by the times that were written down.
+                for (var i = 2; i < 6; i++) Assert.True(FrostSessionStorage.NoteDkgStart($"other-{i}", now, $"xOther{i}", out _, now));
+                Assert.False(FrostSessionStorage.DkgStartWasSeen("often-5"));
+                Assert.Equal(FrostSessionStorage.DkgStartsOfLeaderFullReason, FrostSessionStorage.DkgStartRecordRefusal("xOften", now, now - 55));
+                Assert.Null(FrostSessionStorage.DkgStartRecordRefusal("xOften", now, now - 54));
+                Assert.Equal(FrostSessionStorage.SeenDkgStartCount, UsedDkgStartStore.Load().Count);
+                Assert.Equal(now - 55, Assert.Single(UsedDkgStartStore.LoadForgotten(0)).UpTo);
+                Restart((int)(2 * StartMaxAge) - 60);
+                Assert.NotNull(FrostSessionStorage.DkgStartRecordRefusal("xOften", now, now - 55));
+                Restart((int)(2 * StartMaxAge) + 60);
+                Assert.Empty(UsedDkgStartStore.LoadForgotten(0));
+                Assert.Null(FrostSessionStorage.DkgStartRecordRefusal("xOften", now, now - 55));
+            }
+            finally { FrostSessionStorage.MaxSeenDkgStarts = prior; }
+        }
+
+        /// <summary>
+        /// The start that took a paid place is forgotten at the limit of all leaders' starts, and the validator restarts, twice. A copy of it, in date
+        /// still and sent on by a participant, does not take the place that is kept: its leader's next start does.
+        /// </summary>
+        [Fact]
+        public async Task AStartForgottenAtTheLimitOfAll_DoesNotTakeTheKeptPlace_AfterARestart()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var owner = Signers[3];
+            using var room = new FewPlaces(owner.Address);
+            var prior = FrostSessionStorage.MaxSeenDkgStarts;
+            FrostSessionStorage.MaxSeenDkgStarts = 5;
+            try
+            {
+                FrostDKGStartRequest At(int secondsAgo)
+                {
+                    var start = UnsignedStart(FrostDkgLeaderAuth.NewSessionId(owner.Address), FrostDkgAttestation.NewContractUid(owner.Address), owner, timestamp: TimeUtil.GetTime() - secondsAgo);
+                    start.Network = VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName;
+                    start.BodySignature = SignedBy(owner, FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(start)));
+                    return start;
+                }
+                OthersTakeEveryFreePlace();
+                var took = At(60);
+                await Taken(server, took);
+                room.Paid = 0M;                                                     // it counts no more
+                for (var i = 0; i < 5; i++) Assert.True(FrostSessionStorage.NoteDkgStart("others" + i, TimeUtil.GetTime() + 1, "xOther" + i));
+                Assert.False(FrostSessionStorage.DkgStartWasSeen(took.SessionId, owner.Address));
+                for (var again = 0; again < 2; again++)
+                {
+                    Restart(0);
+                    OthersTakeEveryFreePlace();
+                    checks.Now += 60_000;
+                    var (status, body) = await TryStart(server, ForwardedFrom, took);
+                    Assert.Equal(HttpStatusCode.TooManyRequests, status);
+                    Assert.Contains(FrostSessionStorage.DkgStartsOfLeaderFullReason, body);
+                    Assert.Equal(took.SessionId, Assert.Single(KeptPlaces()).TakenBy);
+                }
+                checks.Now += 60_000;
+                await Taken(server, At(0));
+            }
+            finally { FrostSessionStorage.MaxSeenDkgStarts = prior; }
+        }
+
+        /// <summary>
+        /// A start that names a time ahead of this validator's clock is in date for longer, and is known for as long: also after a restart, and
+        /// where a copy of it that named an earlier time was taken first. It is in one row all along.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AStartThatNamesALaterTime_IsUsedForAsLong_AfterARestart(bool aCopyCameFirst)
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: false);
+            using var checks = new CountedChecks();
+            var owner = Signers[3];
+            using var room = new FewPlaces(owner.Address);
+            var (start, coordinator) = PlainIdStart(owner);
+            var (now, signedAt) = (TimeUtil.GetTime(), start.Timestamp - 40);
+            (start.Timestamp, start.OwnerTimestamp, start.LeaderSignature) = (now + 200, signedAt, SignedBy(owner, $"{start.SessionId}.{owner.Address}.{signedAt}"));
+            start.BodySignature = coordinator.Sign(FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(start)));
+            if (aCopyCameFirst) await Taken(server, UnsignedStart(start.SessionId, FrostDkgAttestation.NewContractUid(owner.Address), owner, start.LeaderSignature, signedAt));
+            await Taken(server, start);
+            Assert.Equal((start.SessionId, now + 200, now + 200), UsedDkgStartStore.Load().Select(s => (s.SessionId, s.At, s.NamesTime)).Single());
+            Restart(0);
+            Assert.False(FrostSessionStorage.NoteDkgStart(start.SessionId, now + 200 + 2 * StartMaxAge, owner.Address));
+            Assert.True(FrostSessionStorage.NoteDkgStart(start.SessionId, now + 201 + 2 * StartMaxAge, owner.Address));
+        }
+
+        /// <summary>
+        /// The starts of two coordinators refused under one id, and one that was ended before it was known here: all are used after a restart, for
+        /// their leader alone, and what makes room first is still the one that was not known here. No start is ended under an id the database does not keep.
+        /// </summary>
+        [Fact]
+        public async Task RefusedAndEndedStarts_AreKnownAsBefore_AfterARestart()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var owner = Signers[3];
+            using var room = new FewPlaces(owner.Address);
+            var now = TimeUtil.GetTime();
+            FrostSessionStorage.NoteDkgStartAskedForFee("refused", now - 1, owner.Address, "xFormer", 1M);
+            FrostSessionStorage.NoteDkgStartAskedForFee("refused", now - 1, owner.Address, "xCoordinator", 1M);
+            var (ended, sign) = NextStart(false, owner);
+            Assert.Equal(HttpStatusCode.OK, (await Abort(server, EndOf(ended, sign, 0))).Status);
+            var spaced = NextStart(false, owner).Start;
+            spaced.SessionId = "abc ";
+            checks.Now += 60_000;
+            Assert.Equal(HttpStatusCode.NotFound, (await Abort(server, EndOf(spaced, sign, 0))).Status);
+            Assert.Equal(3, UsedDkgStartStore.Load().Count);
+
+            Restart(0);
+            Assert.Equal(new[] { "xCoordinator", "xFormer" }, FrostSessionStorage.SignersOfDkgStartAskedForFee("refused", owner.Address).OrderBy(s => s));
+            Assert.All(new[] { "refused", ended.SessionId }, id => Assert.True(FrostSessionStorage.DkgStartWasSeen(id, owner.Address)));
+            Assert.False(FrostSessionStorage.DkgStartWasSeen("refused", "xOther"));
+            checks.Now += 60_000;
+            Assert.Contains(FrostSessionStorage.DkgStartUsedReason, (await TryStart(server, ForwardedFrom, ended)).Body);
+            for (var i = 3; i < FrostSessionStorage.MaxDkgStartsAskedForFeePerLeader + 1; i++)
+                FrostSessionStorage.NoteDkgStartAskedForFee($"later-{i}", TimeUtil.GetTime(), owner.Address, "xCoordinator", 1M);
+            Assert.False(FrostSessionStorage.DkgStartWasSeen(ended.SessionId, owner.Address));
+            Assert.Equal(2, FrostSessionStorage.SignersOfDkgStartAskedForFee("refused", owner.Address).Count);
+            Assert.Equal(FrostSessionStorage.MaxDkgStartsAskedForFeePerLeader, UsedDkgStartStore.Load().Count);
+        }
+
+        /// <summary>
+        /// The database trims text and keeps an empty one as none. A start under an id that is not the same there is refused, whether or not a place is
+        /// free, and leaves nothing to restore. The ids coordinators make are taken as before.
+        /// </summary>
+        [Theory]
+        [InlineData(" ")]
+        [InlineData("\u00a0")]
+        [InlineData("\n")]
+        [InlineData("abc ")]
+        [InlineData(" abc")]
+        [InlineData("ab\0c")]
+        [InlineData("ab\u00e9")]
+        public async Task AStartUnderAnIdTheDatabaseDoesNotKeep_IsRefused(string id)
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var owner = Signers[3];
+            using var room = new FewPlaces(owner.Address) { Paid = 0M };
+            FrostDKGStartRequest StartUnder(string sessionId)
+            {
+                var start = NextStart(false, owner).Start;
+                start.SessionId = sessionId;
+                start.LeaderSignature = SignedBy(owner, $"{start.SessionId}.{start.LeaderAddress}.{start.Timestamp}");
+                start.BodySignature = SignedBy(owner, FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(start)));
+                return start;
+            }
+            async Task IsRefused()
+            {
+                var (status, body) = await TryStart(server, StartedFrom, StartUnder(id));
+                Assert.Equal(HttpStatusCode.BadRequest, status);
+                Assert.Contains("Invalid SessionId", body);
+                Assert.Empty(UsedDkgStartStore.Load());
+            }
+            await IsRefused();
+            OthersTakeEveryFreePlace();
+            await IsRefused();
+            FrostSessionStorage.DKGSessions.Clear();
+            await Taken(server, StartUnder(Guid.NewGuid().ToString()));
+            checks.Now += 60_000;
+            FrostSessionStorage.DKGSessions.Clear();
+            await Taken(server, StartUnder(FrostDkgLeaderAuth.NewSessionId(owner.Address)));
+        }
+
+        /// <summary>
+        /// Rows this validator cannot use, a start and a kept place without an id, starts without a leader: a restart comes to its end, what else is
+        /// written down is known, and an owner's start is taken after it. Nor does what cannot be read at all keep the server from starting.
+        /// </summary>
+        [Fact]
+        public async Task ARowThatCannotBeUsed_KeepsNothingFromBeingRestored()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var owner = Signers[3];
+            using var room = new FewPlaces(owner.Address) { Paid = 0M };
+            var now = TimeUtil.GetTime();
+            Assert.NotEqual(0, UsedDkgStartStore.Add(new() { SessionId = " ", Leader = "xLeader", At = now }));
+            Assert.NotEqual(0, UsedDkgStartStore.Add(new() { SessionId = "", Leader = "xLeader", At = now, RefusedSigner = "xLeader" }));
+            Assert.NotEqual(0, UsedDkgStartStore.Add(new() { SessionId = "refused-of-no-leader", Leader = "", At = now, RefusedSigner = "xLeader" }));
+            Assert.True(FrostSessionStorage.NoteDkgStart("of-no-leader", now));
+            Assert.True(FrostSessionStorage.NoteDkgStart("of-a-leader", now, "xLeader"));
+            KeptDkgPlaceStore.Save(new() { new() { KeptFor = "xLeader", TakenBy = " ", TakenAt = now }, new() { KeptFor = "xOther", TakenBy = "last", TakenAt = now } });
+
+            FrostSessionStorage.ForgetDkgStarts();
+            FrostSessionStorage.RestoreDkgStarts(now);                              // neither throws
+            FrostSessionStorage.RestoreKeptDkgPlaces(now);
+            Assert.True(FrostSessionStorage.DkgStartWasSeen("of-no-leader"));
+            Assert.True(FrostSessionStorage.DkgStartWasSeen("of-a-leader", "xLeader"));
+            Assert.Equal(new[] { "refused-of-no-leader", "of-no-leader", "of-a-leader" }, UsedDkgStartStore.Load().Select(s => s.SessionId));
+            Assert.Equal("xOther", Assert.Single(KeptPlaces()).KeptFor);
+            await Taken(server, NextStart(false, owner).Start);
+
+            KeptDkgPlaceStore.Save(new() { null! });
+            Restart(0);                                                             // as FrostServer.Start does it
+            Assert.True(FrostSessionStorage.DkgStartWasSeen("of-a-leader", "xLeader"));
+            Assert.Empty(KeptPlaces());
+        }
+
+        private const long StartMaxAge = FrostSessionStorage.DKG_START_MAX_AGE_SECONDS;
+
+        /// <summary>
+        /// A start refused for the fee is used for its own leader alone, after a restart too: its id, without a leader's tag, may be the one of
+        /// another leader's start, which that leader still has to make.
+        /// </summary>
+        [Fact]
+        public async Task AfterARestart_ARefusedStartIsUsedForItsOwnLeaderAlone()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var (payer, honest) = (Signers[3], FundedKey());
+            using var room = new FewPlaces(payer.Address);
+            OthersTakeEveryFreePlace();
+            await Taken(server, NextStart(false, payer).Start);
+            room.Paid = 0M;
+            FrostDKGStartRequest StartUnder(string id, V by)
+            {
+                var start = NextStart(false, by).Start;
+                start.SessionId = id;
+                start.LeaderSignature = SignedBy(by, $"{start.SessionId}.{start.LeaderAddress}.{start.Timestamp}");
+                start.BodySignature = SignedBy(by, FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(start)));
+                return start;
+            }
+            var id = Guid.NewGuid().ToString();
+            var (theirs, underTheirId) = (StartUnder(id, honest), StartUnder(id, payer));
+            checks.Now += 60_000;
+            await RefusedForTheFee(server, underTheirId);
+            Restart(0);
+            checks.Now += 60_000;
+            var (status, body) = await TryStart(server, ForwardedFrom, underTheirId);
+            Assert.Equal(HttpStatusCode.TooManyRequests, status);
+            Assert.Contains(FrostSessionStorage.DkgStartUsedReason, body);
+            checks.Now += 60_000;
+            await Taken(server, theirs);
+        }
+
+        /// <summary>A place is not kept longer for a restart: not past its ten minutes, nor where another leader that paid has it by then; nor without end, where the clock was set back.</summary>
+        [Fact]
+        public async Task APlaceKeptNoMore_IsNotKeptAfterARestart()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var (owner, payer) = (Signers[3], Signers[2]);
+            using var room = new FewPlaces(owner.Address);
+            OthersTakeEveryFreePlace();
+            var (start, sign) = NextStart(true, owner);
+            await Taken(server, start);
+            Restart(FrostSessionStorage.DKG_PLACE_KEPT_SECONDS - 5);
+            Assert.Single(KeptPlaces());
+            Restart(FrostSessionStorage.DKG_PLACE_KEPT_SECONDS + 5);
+            Assert.Empty(KeptPlaces());
+            Restart(-FrostSessionStorage.DKG_PLACE_KEPT_SECONDS - 5);
+            Assert.Empty(KeptPlaces());
+
+            Restart();
+            Assert.Equal(owner.Address, Assert.Single(KeptPlaces()).KeptFor);
+            OthersTakeEveryFreePlace();
+            // Every other place is one that somebody runs a ceremony in who paid as well.
+            FrostSessionStorage.TicketFeesForTests = leader => leader == owner.Address ? 0M : 2M;
+            await Taken(server, NextStart(true, payer).Start);
+            var kept = KeptPlaces().Select(p => p.KeptFor).ToList();
+            Restart();
+            Assert.Equal(kept, KeptPlaces().Select(p => p.KeptFor));
+            Assert.DoesNotContain(owner.Address, kept);
+        }
+
         /// <summary>One fee keeps one place: a leader that ran two ceremonies while it counted, there being room, has a place for one of them later.</summary>
         [Fact]
         public async Task OneFee_KeepsOnePlace()
