@@ -477,7 +477,8 @@ namespace VerifiedXCore.Controllers
         /// <summary>
         /// A contract in state as the wallet's lists show it. One whose code cannot be read is listed by its id, with a note, and
         /// does not cost the list the others. Its entry has every field a readable one has: a wallet that misses one can drop the
-        /// whole list. The note is this node's own; why a read failed can repeat a text the code made.
+        /// whole list. The note is this node's own; why a read failed can repeat a text the code made. Texts that are more than an entry
+        /// gives are cut here (<see cref="ContractListEntry"/>), so no list holds them while it reads the others.
         /// </summary>
         private static SmartContractMain ReadForList(SmartContractStateTrei scState)
         {
@@ -485,6 +486,7 @@ namespace VerifiedXCore.Controllers
             {
                 var scMain = SmartContractMain.ReadStored(scState);
                 TokenIconFormat.BlankUndrawableIcons(scMain);
+                ContractListEntry.Fit(scMain);
                 return scMain;
             }
             catch (Exception)
