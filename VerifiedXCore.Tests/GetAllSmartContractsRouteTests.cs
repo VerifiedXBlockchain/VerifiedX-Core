@@ -477,6 +477,18 @@ namespace VerifiedXCore.Tests
             Assert.InRange(Encoding.UTF8.GetByteCount(JsonConvert.SerializeObject(entry)), 1, ContractListEntry.MaxBytes + 8 * 1024);
         }
 
+        /// <summary>A property whose name does not fit any more is left out: none is given under an empty name.</summary>
+        [Fact]
+        public void PropertiesPastTheLimit_KeepTheirNames()
+        {
+            var entry = new SmartContractMain { Name = "", Description = "", Properties = Enumerable.Range(0, 1_000).ToDictionary(i => $"{i:d1000}", _ => "") };
+
+            ContractListEntry.Fit(entry);
+
+            Assert.InRange(entry.Properties!.Count, 100, 999);
+            Assert.All(entry.Properties.Keys, name => Assert.Equal(1_000, name.Length));
+        }
+
         /// <summary>
         /// A contract that names phases and gives none is listed without that feature: the desktop wallet takes the first phase of each,
         /// and drops the whole list where there is none. The second's code gives two lists of phases, and the texts of the first
