@@ -18,22 +18,6 @@ namespace VerifiedXCore.Tests
     /// </summary>
     public partial class BtcAttest12_BridgeExitTests
     {
-        /// <summary>The other rules for withdrawals and exits Marigold runs, from block 1; returns what puts them back.</summary>
-        private static Action MarigoldExitRulesFromOne()
-        {
-            var names = "ExitShareGivenBackHeight ExitReopenFromVoidingBlockHeight ShownPaymentHoldsItsCoinsHeight RewindMustDivergeHeight VaultShortfallSharedFromStartHeight VaultFiguresHeight SharedCoinReplacementHeight VaultBlockTotalExactHeight TakeoverPayoutBoundHeight CoinBacksHeight DepthAtCreditHeight ReplacedKeyCoinsHeight VaultFeesBookedHeight SweepRateRingHeight RekeyFloorStepHeight ExpiredExitRefundHeight HeldRowsTurnHeight WithdrawalOwnScriptAttributionHeight StoredReadOncePerBlockHeight BridgeGiveBackMinimumHeight BackingFourInputsHeight VaultRemainderMinimumHeight ExitPartRefundHeight ExitPartUnpaidRefundHeight ExitPartTakeoverHeight".Split(' ');
-            var back = new List<Action>();
-            foreach (var name in names)
-            {
-                var field = typeof(Globals).GetField(name);
-                var property = typeof(Globals).GetProperty(name);
-                if (field != null) { var was = field.GetValue(null); field.SetValue(null, 1L); back.Add(() => field.SetValue(null, was)); }
-                else if (property != null) { var was = property.GetValue(null); property.SetValue(null, 1L); back.Add(() => property.SetValue(null, was)); }
-                else throw new InvalidOperationException(name);
-            }
-            return () => back.ForEach(b => b());
-        }
-
         [Theory]
         [InlineData(1, "spentElsewhere")]
         [InlineData(2, "spentElsewhere")]

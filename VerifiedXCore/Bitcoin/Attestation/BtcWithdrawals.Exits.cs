@@ -612,6 +612,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 // A part reopened after a void (from ExitPartTakeoverHeight) closes void, so its vault sits out of exit
                 // plans for a while as for any voided part (PausedByVoidedExit).
+                OnClosingForTests?.Invoke(part, db);
                 part.State = part.ReopenedAtBitcoinHeight > 0 && vfxHeight >= Globals.ExitPartTakeoverHeight ? VaultWithdrawalState.Void : VaultWithdrawalState.Expired;
                 part.ClosedAtVfxHeight = vfxHeight;
                 part.WaitingReason = why;
@@ -958,6 +959,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // A part fixed again earlier (waiting, with dead pins) goes with the exit: it is made again from other locks.
                 foreach (var refixed in others.Where(p => p.State == VaultWithdrawalState.Waiting && p.Pins.Count > 0))
                 {
+                    OnClosingForTests?.Invoke(refixed, db);
                     refixed.State = VaultWithdrawalState.Void;
                     refixed.ClosedAtVfxHeight = vfxHeight;
                     refixed.WaitingReason = $"the exit failed: {why}";

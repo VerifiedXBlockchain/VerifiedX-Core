@@ -99,7 +99,7 @@ namespace VerifiedXCore.Tests
             (Globals.VaultShortfallSharedFromStartHeight, Globals.TakeoverPayoutBoundHeight) = (1, 1);
             BtcWithdrawals.CheckFixesAgainstKeptForTests = true;
             BtcWithdrawals.FixMismatchesForTests.Clear();
-            BtcWithdrawals.LargeTurnsForTests.Clear();
+            BtcWithdrawals.LargeTurnsForTests = new();
             try
             {
                 await Start();
@@ -175,7 +175,7 @@ namespace VerifiedXCore.Tests
                     Assert.True(afterReport.State == VaultWithdrawalState.Waiting, $"{afterReport.State} at {afterReport.ClosedAtVfxHeight}, tip {Tip}, turns {string.Join(",", BtcWithdrawals.LargeTurnsForTests)}");
                     var marked = afterReport.MatchMark;
                     Assert.NotNull(marked);
-                    Assert.True(BtcWithdrawals.LargeTurnsForTests.Any(t => t.Vault == vault.Uid), "no turn");
+                    Assert.True(BtcWithdrawals.LargeTurnsForTests!.Any(t => t.Vault == vault.Uid), "no turn");
                     expected = pay.GetHash().ToString();
                     if (change.EndsWith("Cancelled"))
                     {
@@ -215,7 +215,7 @@ namespace VerifiedXCore.Tests
                 for (var b = 0; b < 3 && Row(request, vault.Uid).State == VaultWithdrawalState.Waiting; b++) await Apply(Tip + 1);
 
                 // Settled on its mark when the payment came after it; at its vault's next turn when the mark was void.
-                Assert.Equal(change.StartsWith("arrives") ? 1 : 2, BtcWithdrawals.LargeTurnsForTests.Count(t => t.Vault == vault.Uid));
+                Assert.Equal(change.StartsWith("arrives") ? 1 : 2, BtcWithdrawals.LargeTurnsForTests!.Count(t => t.Vault == vault.Uid));
                 var settled = Row(request, vault.Uid);
                 Assert.Empty(BtcWithdrawals.FixMismatchesForTests);
                 Assert.Equal(VaultWithdrawalState.Settled, settled.State);

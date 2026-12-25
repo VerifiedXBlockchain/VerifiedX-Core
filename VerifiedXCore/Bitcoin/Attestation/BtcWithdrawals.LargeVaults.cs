@@ -29,8 +29,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>Tests only: one rule of the large vaults' matching left out, to show a history fails without it.</summary>
         internal static string? LargeRuleOffForTests;
-        /// <summary>Tests only: each large vault's turn, at its block.</summary>
-        internal static readonly List<(long Height, string Vault)> LargeTurnsForTests = new();
+        /// <summary>Tests only: each large vault's turn, at its block, while a test has set it (null on a node: nothing is kept).</summary>
+        internal static List<(long Height, string Vault)>? LargeTurnsForTests;
+        /// <summary>Tests only: the turn reads the vault's figures and key scripts again for every row, as a read outside a pass did.</summary>
+        internal static bool LargeTurnReadsAfreshForTests;
 
         /// <summary>
         /// Whether a vault is large at <paramref name="vfxHeight"/>: the one place it is decided, for a block's check and its apply alike,
@@ -175,18 +177,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
             }
             if (chosen == null) return;
-            LargeTurnsForTests.Add((vfxHeight, chosen));
+            LargeTurnsForTests?.Add((vfxHeight, chosen));
             var rows = BtcAttestStore.WithdrawalsOf(chosen, VaultWithdrawalState.Waiting, db).Where(w => Matchable(w, vfxHeight))
                 .OrderBy(w => w.IsBridgeExit ? 0 : 1).ThenBy(w => w.RequestVfxHeight).ThenBy(w => w.Ref, StringComparer.Ordinal).ToList();
             var own = OwnScriptsOf(chosen, db);
             var turn = KeptPaymentsCache.TurnSet(chosen, vfxHeight - BtcAttestRules.RememberedPaymentBlocks,
                 rows.Select(w => w.DestinationScriptHex!).Distinct(StringComparer.OrdinalIgnoreCase).ToList(), own, db);
             var keys = KeyRowsOf(chosen, db);
-            // The vault's figures read once, and again after each settlement (it moves them): what a row is matched and marked on.
+            // The vault's figures read once, and again after each settlement (it moves them): what a row is matched and marked on. Its key
+            // scripts held for the whole turn while no key is written (as a settlement holds them), not read again for each row's match.
             VaultShortfall? current = null;
+            var outerScripts = _settlingScripts;
+            try
+            {
             foreach (var row in rows)
             {
                 if (row.State != VaultWithdrawalState.Waiting) continue;
+                if (LargeTurnReadsAfreshForTests) current = null;
+                _settlingScripts = LargeTurnReadsAfreshForTests ? null : (chosen, db, own, BtcAttestStore.ScriptsVersion);
                 VaultShortfall? figure = current ??= ShortfallOf(chosen, vfxHeight, db);
                 var kept = KeptPaymentsCache.TurnViews(turn, row.DestinationScriptHex!, own);
                 if (ClaimRememberedPaymentIndexed(row, kept, vfxHeight, db, ref figure)) { current = null; continue; }
@@ -205,6 +213,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 };
                 BtcAttestStore.SaveWithdrawal(row, db, reasonOnly: true);
             }
+            }
+            finally { _settlingScripts = outerScripts; }
         }
 
         /// <summary>

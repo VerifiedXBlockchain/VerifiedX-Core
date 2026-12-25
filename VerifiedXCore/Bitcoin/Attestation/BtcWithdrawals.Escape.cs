@@ -545,6 +545,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         private static void CloseReleased(VaultWithdrawalRow row, VaultPin release, Transaction report, long vfxHeight, LiteDatabase? db, string? why = null)
         {
+            OnClosingForTests?.Invoke(row, db);
             row.State = VaultWithdrawalState.Released;
             row.SettledTxid = release.Txid;
             row.ClosedAtVfxHeight = vfxHeight;

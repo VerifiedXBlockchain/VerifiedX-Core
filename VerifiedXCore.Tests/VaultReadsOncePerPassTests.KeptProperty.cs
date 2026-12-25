@@ -60,6 +60,9 @@ namespace VerifiedXCore.Tests
             var log = new List<string>();
             // What is kept in memory: as it comes, nothing (every read from the store), or a little of each (vaults let go and read again).
             (KeptPaymentsCache.MaxBytesForTests, KeptPaymentsCache.BlockMaxBytesForTests) = (seed % 3) switch { 1 => (1L, 1L), 2 => (200_000L, 200_000L), _ => ((long?)null, (long?)null) };
+            // The other rules for withdrawals and exits that devnet runs, from block 1 (without them an exit whose last pinned part is
+            // voided fails as a whole, the takeover rule unset, though another part is paid by a payment kept two blocks before).
+            var marigold = MarigoldExitRulesFromOne();
             BtcWithdrawals.CheckKeptAgainstStoreForTests = true;
             BtcWithdrawals.KeptMismatchesForTests.Clear();
             // From the height, one seed in two has large vaults (a size low enough that vaults move between large and ordinary): matched at
@@ -68,7 +71,7 @@ namespace VerifiedXCore.Tests
             var largeSize = BtcWithdrawals.LargeVaultUnitsForTests;
             BtcWithdrawals.CheckFixesAgainstKeptForTests = true;
             BtcWithdrawals.FixMismatchesForTests.Clear();
-            BtcWithdrawals.LargeTurnsForTests.Clear();
+            BtcWithdrawals.LargeTurnsForTests = new();
             var waitingForTurn = new Dictionary<string, long>(StringComparer.Ordinal);
             // What payments of its vault the store kept, standing, when each row was closed unpaid: a row paid by one of them was refunded.
             var keptWhenClosed = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
@@ -100,6 +103,9 @@ namespace VerifiedXCore.Tests
                             if (coin != null) await MineAndReport(Spending(coin, (Elsewhere(), 5_000L), (vault.Script, coin.ValueSats - 6_000)));
                         }
 
+                static long FloorOf(VaultWithdrawalRow row) =>
+                    row.Pins.Where(p => !p.IsRelease && p.DestinationSats > 0).Select(p => p.DestinationSats).DefaultIfEmpty(0).Min();
+
                 void Check(string after)
                 {
                     var (keptSizes, countedSizes) = BtcAttestStore.PaymentSizesForTests();
@@ -113,7 +119,7 @@ namespace VerifiedXCore.Tests
                             {
                                 stillWaiting.Add(row.Ref);
                                 if (!waitingForTurn.TryGetValue(row.Ref, out var since)) waitingForTurn[row.Ref] = Tip;
-                                else Assert.True(Tip - since <= vaults.Count + 3, $"seed {seed}, after {after} at block {Tip}: {row.Ref} has waited for its vault's turn since {since} (turns {string.Join(",", BtcWithdrawals.LargeTurnsForTests.TakeLast(8).Select(t => $"{t.Height}:{t.Vault[..6]}"))})");
+                                else Assert.True(Tip - since <= vaults.Count + 3, $"seed {seed}, after {after} at block {Tip}: {row.Ref} has waited for its vault's turn since {since} (turns {string.Join(",", BtcWithdrawals.LargeTurnsForTests!.TakeLast(8).Select(t => $"{t.Height}:{t.Vault[..6]}"))})");
                             }
                     foreach (var gone in waitingForTurn.Keys.Where(k => !stillWaiting.Contains(k)).ToList()) waitingForTurn.Remove(gone);
                     Assert.True(keptSizes == countedSizes, $"seed {seed}, after {after} at block {Tip}: the vaults' payment sums are not a count of the payments");
@@ -127,6 +133,8 @@ namespace VerifiedXCore.Tests
                     foreach (var a in asked.Where(a => a.PaidAtVfxHeight != null))
                     {
                         var row = BtcAttestStore.Withdrawal(BtcWithdrawals.RefOf(a.Hash, a.Vault))!;
+                        if (row.State is VaultWithdrawalState.Cancelled or VaultWithdrawalState.Expired or VaultWithdrawalState.Void or VaultWithdrawalState.Released && !keptWhenClosed.ContainsKey(row.Ref))
+                            Assert.True(false, $"seed {seed}, after {after}: {row.Ref} closed {row.State} without the check hearing of it ({row.WaitingReason})");
                         // Closed unpaid while the store kept the payment made for it (recorded at the moment it closed, whatever the order in its block).
                         if (row.State is VaultWithdrawalState.Cancelled or VaultWithdrawalState.Expired or VaultWithdrawalState.Void
                             && keptWhenClosed.TryGetValue(row.Ref, out var keptThen) && keptThen.Contains(a.PaidTxid!))
@@ -183,7 +191,9 @@ namespace VerifiedXCore.Tests
                         if (overBudget) BtcWithdrawals.ReportBudgetForTests = 0;
                         try { await InABlock(() => MineAndReport(pay), spent); }
                         finally { BtcWithdrawals.ReportBudgetForTests = null; }
-                        (a.PaidTxid, a.PaidAtVfxHeight) = (pay.GetHash().ToString(), Tip);
+                        // Counted as its payment only when it pays at least what the row's own fixed transactions pay it (the chain's floor, from
+                        // TakeoverPayoutBoundHeight): one below that is a key holder giving Bitcoin away, which settles nothing.
+                        if (paid >= FloorOf(before)) (a.PaidTxid, a.PaidAtVfxHeight) = (pay.GetHash().ToString(), Tip);
                         log.Add($"{Tip}: payment of {a.Hash[..8]} on {vault.Uid[..6]}{(overBudget ? " (report over its budget)" : "")}{(spent ? " (block's budget spent)" : "")}");
                     }
                     else if (kind < 55)
@@ -291,12 +301,13 @@ namespace VerifiedXCore.Tests
                 // Every row matched on what a read of the store gives, however much was kept.
                 Assert.True(BtcWithdrawals.KeptMismatchesForTests.Count == 0, $"seed {seed}: {string.Join("; ", BtcWithdrawals.KeptMismatchesForTests.Take(3))}");
                 File.AppendAllText(Path.Combine(Path.GetTempPath(), "kept-property-seeds.log"),
-                    $"seed {seed} {(fromTheHeight ? "from" : "below")}{(largeSize is { } large ? $", large above {large} ({BtcWithdrawals.LargeTurnsForTests.Count} turns)" : "")}: {asked.Count} requests, {asked.Count(a => a.PaidTxid != null)} paid ({paidWaiting} while waiting, {paidHeld} held), cancels {cancelsHeld} taken to its turn, {cancelsClosed} closed at once, takeovers {asked.Count(a => BtcAttestStore.Withdrawal(BtcWithdrawals.RefOf(a.Hash, a.Vault))!.Pins.Count(p => p.Dead) > 0)} rows with a dead fix; end states {string.Join(",", asked.Select(a => BtcAttestStore.Withdrawal(BtcWithdrawals.RefOf(a.Hash, a.Vault))!.State).GroupBy(s => s).Select(g => $"{g.Key}={g.Count()}"))}\n");
+                    $"seed {seed} {(fromTheHeight ? "from" : "below")}{(largeSize is { } large ? $", large above {large} ({BtcWithdrawals.LargeTurnsForTests!.Count} turns)" : "")}: {asked.Count} requests, {asked.Count(a => a.PaidTxid != null)} paid ({paidWaiting} while waiting, {paidHeld} held), cancels {cancelsHeld} taken to its turn, {cancelsClosed} closed at once, takeovers {asked.Count(a => BtcAttestStore.Withdrawal(BtcWithdrawals.RefOf(a.Hash, a.Vault))!.Pins.Count(p => p.Dead) > 0)} rows with a dead fix; end states {string.Join(",", asked.Select(a => BtcAttestStore.Withdrawal(BtcWithdrawals.RefOf(a.Hash, a.Vault))!.State).GroupBy(s => s).Select(g => $"{g.Key}={g.Count()}"))}\n");
             }
             finally
             {
                 (KeptPaymentsCache.MaxBytesForTests, KeptPaymentsCache.BlockMaxBytesForTests, BtcWithdrawals.CheckKeptAgainstStoreForTests) = (null, null, false);
                 (BtcWithdrawals.LargeVaultUnitsForTests, BtcWithdrawals.CheckFixesAgainstKeptForTests, BtcWithdrawals.OnClosingForTests) = (null, false, null);
+                marigold();
                 BtcAttestRules.StuckPinBlocksOverride = null;
                 (BtcWithdrawals.ReportBudgetForTests, BtcWithdrawals.PinBudgetStartsUsedForTests) = (null, null);
                 RestoreBudgetHeights(prior);
