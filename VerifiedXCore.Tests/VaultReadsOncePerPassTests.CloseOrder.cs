@@ -77,11 +77,12 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// One vault whose every close counts the whole allowance (5,000 kept payments to the address its requests ask for): 40 of its
-        /// cancels taken, then an honest cancel on another vault. The vaults' order in a round turns with the block's height, so the honest
-        /// cancel is closed within as many blocks as there are vaults with closes waiting, not as many as there are cancels before it.
+        /// cancels taken, then an honest cancel on another vault. The vaults' order in a round is drawn from the block's height and their
+        /// ids, so the honest cancel is closed in the first block that puts its vault first, not after all the cancels before it. Which block
+        /// that is follows from the vaults' ids, which are new each run: the test works it out from them.
         /// </summary>
         [Fact]
-        public async Task OneVaultsCostlyCloses_HoldAnotherVaultsCancelNoLongerThanTheVaultsWithClosesWaiting()
+        public async Task OneVaultsCostlyCloses_HoldAnotherVaultsCancelOnlyUntilABlockPutsItsVaultFirst()
         {
             const int before = 40, kept = 5_000;
             var prior = DevnetMatchHeights();
@@ -114,12 +115,43 @@ namespace VerifiedXCore.Tests
                 await ValidThenApply(Tip + 1, flood.Select(t => Cancel(Signers[0], attacker.Uid, t.Hash)).ToArray());
                 await ValidThenApply(Tip + 1, Cancel(Signers[1], honest.Uid, mine.Hash));
                 (BtcWithdrawals.ClosesStartUsedForTests, BtcWithdrawals.PinBudgetStartsUsedForTests) = (null, null);
+                var expected = Tip + 1;
+                while (string.CompareOrdinal(BtcWithdrawals.TurnOf($"{expected}|{honest.Uid}"), BtcWithdrawals.TurnOf($"{expected}|{attacker.Uid}")) > 0) expected++;
+                Assert.True(expected - Tip < before, "the ids put the attacker's vault first in every block of the test; run it again");
                 var blocks = 0;
                 while (blocks < before + 5 && Row(mine, honest.Uid).State == VaultWithdrawalState.Waiting) { await Apply(Tip + 1); blocks++; }
                 Assert.Equal(VaultWithdrawalState.Cancelled, Row(mine, honest.Uid).State);
-                Assert.True(blocks <= 2, $"the honest cancel closed after {blocks} blocks, behind {before} costly cancels on one vault");
+                Assert.Equal(expected, Tip);
             }
             finally { (BtcWithdrawals.PinBudgetStartsUsedForTests, BtcWithdrawals.ClosesStartUsedForTests) = (null, null); RestoreMatchHeights(prior); }
+        }
+
+        /// <summary>
+        /// On the order itself, with fixed ids: of two vaults with closes waiting, which comes first in a block does not change when rows on
+        /// other vaults are cancelled too, and each comes first in about half of the blocks.
+        /// </summary>
+        [Fact]
+        public void TwoVaultsOrderInARound_DoesNotMoveWithTheOtherVaultsWithCloses_AndEachIsFirstInAboutHalfTheBlocks()
+        {
+            static string Uid(int i) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(BitConverter.GetBytes(i)))[..32].ToLowerInvariant() + ":1766600000";
+            static VaultWithdrawalRow Cancelled(string vault, int i) => new()
+            {
+                Ref = $"{i:x8}|{vault}", SmartContractUID = vault, State = VaultWithdrawalState.Waiting, CancelRequestedAtVfxHeight = 900, RequestVfxHeight = 1,
+            };
+            var (heavy, honest) = (Uid(1), Uid(2));
+            var two = new[] { Cancelled(heavy, 1), Cancelled(heavy, 2), Cancelled(honest, 3) };
+            var others = Enumerable.Range(10, 30).Select(i => Cancelled(Uid(i), i)).ToList();
+            var honestFirst = 0;
+            for (long height = 1_000; height < 1_200; height++)
+            {
+                bool HonestFirst(IEnumerable<VaultWithdrawalRow> rows) =>
+                    BtcWithdrawals.ClosesInTurn(rows, height, null).First(r => r.SmartContractUID == heavy || r.SmartContractUID == honest).SmartContractUID == honest;
+                var alone = HonestFirst(two);
+                for (var more = 1; more <= others.Count; more += 7)
+                    Assert.Equal(alone, HonestFirst(two.Concat(others.Take(more))));
+                if (alone) honestFirst++;
+            }
+            Assert.InRange(honestFirst, 70, 130);
         }
     }
 }

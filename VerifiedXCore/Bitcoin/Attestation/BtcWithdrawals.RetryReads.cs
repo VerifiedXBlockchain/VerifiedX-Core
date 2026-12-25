@@ -674,7 +674,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// From Globals.WithdrawalMatchBudgetHeight, the held rows to close at a block's start, in one order for plain rows and exits alike:
         /// round the vaults, each vault's longest waiting close first, then the second of each, and so on; within a round the vaults in an
-        /// order that turns with the block's height. A plain row whose cancel was taken, or whose window passed, waits from then; an exit (once, by its first part,
+        /// order drawn from the block's height and their ids. A plain row whose cancel was taken, or whose window passed, waits from then; an exit (once, by its first part,
         /// under that part's vault) from its holder's cancel. One vault's many closes, or many exits cancelled every block, hold back
         /// another vault's close by a round at most.
         /// </summary>
@@ -695,15 +695,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 else if (row.CancelRequestedAtVfxHeight is { } cancelled) closes.Add((row, row.SmartContractUID ?? "", cancelled));
                 else if (PastItsWindow(row, vfxHeight)) closes.Add((row, row.SmartContractUID ?? "", row.RequestVfxHeight + VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.EXPIRY_BLOCKS));
             }
-            // The vaults' order in a round turns with the block's height: each vault with closes waiting is first in one block of as many
-            // as there are such vaults. By how long their closes had waited, a vault whose every close spends the allowance came first in
-            // every block, one close a block, and held back another vault's close behind all of its own.
-            var vaults = closes.Select(c => c.Vault).Distinct(StringComparer.Ordinal).OrderBy(v => v, StringComparer.Ordinal).ToList();
-            var place = vaults.Select((v, i) => (v, i)).ToDictionary(x => x.v, x => (int)((x.i - vfxHeight % Math.Max(1, vaults.Count) + vaults.Count) % Math.Max(1, vaults.Count)), StringComparer.Ordinal);
+            // The vaults' order in a round is drawn from the block's height and each vault's id (as HeldInTurnByVault's): of any two vaults
+            // with closes waiting, each comes first in about half of the blocks, whatever other vaults have closes waiting, and no one can
+            // choose the order of a block to come. By how long their closes had waited, a vault whose every close spends the allowance came
+            // first in every block, one close a block, and held back another vault's close behind all of its own; by places that turned with
+            // the height among the vaults with closes, cancelling a row on one vault more moved every other vault's place.
+            var place = closes.Select(c => c.Vault).Distinct(StringComparer.Ordinal).ToDictionary(v => v, v => TurnOf($"{vfxHeight}|{v}"), StringComparer.Ordinal);
             return closes
                 .GroupBy(c => c.Vault, StringComparer.Ordinal)
                 .SelectMany(vault => vault.OrderBy(c => c.Since).ThenBy(c => c.Row.Ref, StringComparer.Ordinal).Select((c, round) => (c.Row, c.Vault, Round: round)))
-                .OrderBy(c => c.Round).ThenBy(c => place[c.Vault]).ThenBy(c => c.Row.Ref, StringComparer.Ordinal)
+                .OrderBy(c => c.Round).ThenBy(c => place[c.Vault], StringComparer.Ordinal).ThenBy(c => c.Vault, StringComparer.Ordinal).ThenBy(c => c.Row.Ref, StringComparer.Ordinal)
                 .Select(c => c.Row).ToList();
         }
 
