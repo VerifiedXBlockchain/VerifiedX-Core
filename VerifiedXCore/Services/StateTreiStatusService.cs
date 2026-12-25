@@ -34,31 +34,54 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Gets the current StateTreiStatus: the one held in this process while it is not written, else the stored one. Returns null if no
-        /// record exists (meaning state trie was wiped or never built). A record that cannot be read now is answered as it was last read:
-        /// a fault of this node's storage lifts no mark. Not to be changed by the caller.
+        /// record exists (meaning state trie was wiped or never built). A record that cannot be read now is answered as it was last read, and
+        /// one this process never read as one that waits for a repair (<see cref="NotRead"/>): a fault of this node's storage lifts no mark.
+        /// Not to be changed by the caller.
         /// </summary>
         public static StateTreiStatus? GetStatus()
         {
             var db = DbContext.DB_AccountStateTrei;
             if (db == null) return null;
-            return Held(db) is { } held ? held.Status : Stored(db, out _);
+            var (status, unread) = Held(db) is { } held ? (held.Status, held.Unread) : (Stored(db, out var failed), failed);
+            return unread ? NotRead(status) : status;
         }
 
+        /// <summary>The stored record, or as it was last read where it cannot be read now. <paramref name="unread"/>: nor was it ever, so nothing is known of it.</summary>
         private static StateTreiStatus? Stored(LiteDB.LiteDatabase db, out bool unread)
         {
             unread = false;
+            var before = Volatile.Read(ref _lastRead);
             try
             {
                 var status = db.GetCollection<StateTreiStatus>(COLLECTION_NAME).FindOne(x => true);
-                Volatile.Write(ref _lastRead, new Known(db, status));
+                Interlocked.CompareExchange(ref _lastRead, new Known(db, status), before); // (never over what was written meanwhile)
                 return status;
             }
             catch (Exception ex)
             {
                 LogUtility.Log($"[StateTreiStatusService] Error reading status: {ex.Message}", "StateTreiStatusService.GetStatus");
+                if (Volatile.Read(ref _lastRead) is { } last && ReferenceEquals(last.Db, db)) return last.Status;
                 unread = true;
-                return Volatile.Read(ref _lastRead) is { } last && ReferenceEquals(last.Db, db) ? last.Status : null;
+                return null;
             }
+        }
+
+        /// <summary>
+        /// The answer while the stored record cannot be read and never was: it may hold any mark, so the state counts as one that misses writes,
+        /// with the marks <paramref name="made"/> since. Never written: once the record reads, it is what counts.
+        /// </summary>
+        private static StateTreiStatus NotRead(StateTreiStatus? made)
+        {
+            var status = FailedRecord(made, made?.LastFailureReason ?? "This node's record of its state could not be read.");
+            status.IncompleteApply = true;
+            return status;
+        }
+
+        /// <summary>The state database is being closed: a read of it from here on fails, which says nothing of the record.</summary>
+        internal static void NoteClosing(LiteDB.LiteDatabase? db)
+        {
+            if (db == null || (Volatile.Read(ref _lastRead) is { } last && ReferenceEquals(last.Db, db))) return;
+            Volatile.Write(ref _lastRead, new Known(db, null));
         }
 
         /// <summary>The stored record is <paramref name="status"/> now, and holds whatever was held. Under <see cref="_marking"/>.</summary>
@@ -81,14 +104,19 @@ namespace VerifiedXCore.Services
                 var (before, unread) = (Held(db), false);
                 var status = FailedRecord(before != null ? before.Status : Stored(db, out unread), reason);
                 also?.Invoke(status);
-                var held = new Known(db, status, before?.Unread ?? unread);
-                Volatile.Write(ref _held, held);
-                try { Write(held); }
-                catch
-                {
-                    _ = WriteOnceItCanAsync(held);
-                    throw;
-                }
+                HoldAndWrite(new Known(db, status, before?.Unread ?? unread));
+            }
+        }
+
+        /// <summary>Makes <paramref name="record"/> the one that counts, and writes it: now, or once the storage takes it, and then what refused it is thrown. Under <see cref="_marking"/>.</summary>
+        private static void HoldAndWrite(Known record)
+        {
+            Volatile.Write(ref _held, record);
+            try { Write(record); }
+            catch
+            {
+                _ = WriteOnceItCanAsync(record);
+                throw;
             }
         }
 
@@ -102,10 +130,10 @@ namespace VerifiedXCore.Services
             Written(held.Db, status);
         }
 
-        /// <summary>How long after a write of a mark that failed the next is tried, in milliseconds. (Tests lower it.)</summary>
+        /// <summary>How long after a write of a record that failed the next is tried, in milliseconds. (Tests lower it.)</summary>
         internal static int WriteAgainMs = 30_000;
 
-        /// <summary>Writes a mark whose write failed, so that a restart does not forget it: tried until it is written, lifted, or taken up in a later mark.</summary>
+        /// <summary>Writes a record whose write failed, so that a restart does not forget it: tried until it is written, lifted, or taken up in a later one.</summary>
         private static async Task WriteOnceItCanAsync(Known held)
         {
             for (var over = false; !over;)
@@ -121,7 +149,7 @@ namespace VerifiedXCore.Services
                         catch (Exception) { return; }
                         over = true;
                     }
-                    LogUtility.Log($"[StateTreiStatusService] The mark that could not be written is: {held.Status!.LastFailureReason}", "StateTreiStatusService.WriteOnceItCanAsync");
+                    LogUtility.Log($"[StateTreiStatusService] The record that could not be written is: {held.Status!.LastFailureReason ?? "synced"}", "StateTreiStatusService.WriteOnceItCanAsync");
                 });
             }
         }
@@ -145,6 +173,7 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// Marks the state trie as fully synced after a successful rebuild.
         /// Called at the END of ResetTreis() after all blocks have been replayed.
+        /// It counts from here on also when it cannot be written yet, as a mark does: a repaired node does not wait for another repair.
         /// </summary>
         public static void SetSynced(long height)
         {
@@ -153,29 +182,14 @@ namespace VerifiedXCore.Services
                 var db = DbContext.DB_AccountStateTrei;
                 if (db == null) return;
 
-                lock (_marking)
-                {
-                    var col = db.GetCollection<StateTreiStatus>(COLLECTION_NAME);
-
-                    // Delete any existing record first
-                    col.DeleteAll();
-
-                    var status = new StateTreiStatus
-                    {
-                        Id = 1,
-                        IsSynced = true,
-                        LastSyncedHeight = height,
-                        LastSyncTime = DateTime.UtcNow,
-                        LastFailureReason = null
-                    };
-
-                    col.Insert(status);
-                    db.Checkpoint();
-                    Written(db, status);
-                }
-                // The marks a rebuild or restore lifts are gone, those held in this process too, and the state is applied
+                // The marks a rebuild or restore lifts are gone with it, those held in this process too, and the state is applied
                 // through the height it was marked synced at.
-                StateData.RaiseStateAppliedThroughOnRepair(height);
+                try
+                {
+                    lock (_marking)
+                        HoldAndWrite(new Known(db, new StateTreiStatus { Id = 1, IsSynced = true, LastSyncedHeight = height, LastSyncTime = DateTime.UtcNow }));
+                }
+                finally { StateData.RaiseStateAppliedThroughOnRepair(height); }
 
                 LogUtility.Log(
                     $"[StateTreiStatusService] State trie marked as SYNCED at height {height}.",
@@ -200,12 +214,10 @@ namespace VerifiedXCore.Services
             if (db == null) return;
             lock (_marking)
             {
-                var col = db.GetCollection<StateTreiStatus>(COLLECTION_NAME);
-                var status = Held(db) is { } held ? FailedRecord(held.Status, held.Status!.LastFailureReason ?? "")
-                    : col.FindOne(x => true) ?? new StateTreiStatus { Id = 1, IsSynced = false, LastSyncTime = DateTime.UtcNow };
+                var now = GetStatus() ?? new StateTreiStatus { IsSynced = false };
+                var status = KeepStops(new() { Id = 1, IsSynced = now.IsSynced, LastSyncedHeight = now.LastSyncedHeight, LastSyncTime = DateTime.UtcNow, LastFailureReason = now.LastFailureReason }, now);
                 status.RestoreDestroyed = destroyed;
-                col.Upsert(status);
-                db.Checkpoint();
+                ReplaceRecord(db, db.GetCollection<StateTreiStatus>(COLLECTION_NAME), status);
                 Written(db, status);
             }
         }
@@ -228,7 +240,7 @@ namespace VerifiedXCore.Services
                     LastSyncedHeight = Globals.LastBlock?.Height ?? 0,
                     LastSyncTime = DateTime.UtcNow,
                     LastFailureReason = "A state rebuild started and did not complete.",
-                    RestoreDestroyed = (Held(db)?.Status ?? col.FindOne(x => true))?.RestoreDestroyed,
+                    RestoreDestroyed = GetStatus()?.RestoreDestroyed,
                     RebuildInProgress = true,
                 };
                 ReplaceRecord(db, col, status);

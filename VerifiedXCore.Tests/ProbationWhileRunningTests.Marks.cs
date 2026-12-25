@@ -6,6 +6,7 @@ using LiteDB;
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
 using Xunit;
 
 namespace VerifiedXCore.Tests
@@ -25,6 +26,23 @@ namespace VerifiedXCore.Tests
         {
             StoredStatus.EnsureIndex("LastFailureReason", unique: true);
             StoredStatus.Insert(new BsonDocument { ["_id"] = 2, ["LastFailureReason"] = Reason });
+        }
+
+        /// <summary>What a process that starts knows of the record: nothing.</summary>
+        private static void StartAgain()
+        {
+            foreach (var kept in new[] { "_lastRead", "_held" })
+                typeof(StateTreiStatusService).GetField(kept, System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.SetValue(null, null);
+        }
+
+        /// <summary>Damages the stored record so that it cannot be read, and gives what puts it right.</summary>
+        private static Action DamageTheRecord()
+        {
+            var row = StoredStatus.FindById(1);
+            var height = row["LastSyncedHeight"];
+            row["LastSyncedHeight"] = "not a number";
+            Assert.True(StoredStatus.Update(row));
+            return () => { row["LastSyncedHeight"] = height; Assert.True(StoredStatus.Update(row)); };
         }
 
         private static void Mark(string kind)
@@ -167,7 +185,7 @@ namespace VerifiedXCore.Tests
             await Start();
             StateTreiStatusService.SetIncompleteApply("missing writes");
             Assert.True(StateTreiStatusService.NeedsRepair());
-            if (!readBefore) typeof(StateTreiStatusService).GetField("_lastRead", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.SetValue(null, null);
+            if (!readBefore) StartAgain();
             var again = StateTreiStatusService.WriteAgainMs;
             try
             {
@@ -176,7 +194,7 @@ namespace VerifiedXCore.Tests
                 var height = row["LastSyncedHeight"];
                 row["LastSyncedHeight"] = "not a number";
                 StoredStatus.Update(row);
-                Assert.Equal(readBefore, StateTreiStatusService.NeedsRepair());
+                Assert.True(StateTreiStatusService.NeedsRepair());                                                       // never read: it may say anything
                 Assert.False(StateTreiStatusService.IsSynced());
 
                 if (!readBefore) StateTreiStatusService.SetFailed(Reason);
@@ -195,6 +213,183 @@ namespace VerifiedXCore.Tests
             {
                 StateTreiStatusService.WriteAgainMs = again;
                 StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
+            }
+        }
+
+        /// <summary>
+        /// A node that starts and cannot read its record does not take it for one that was never written: that is where a node of an earlier
+        /// release trusts its state. Its state counts as one that misses writes, whatever the record says, and once the record reads that counts.
+        /// </summary>
+        [Theory]
+        [InlineData("missing writes")]
+        [InlineData("burn cut off")]
+        [InlineData("outvoted")]
+        [InlineData("destroyed by a restore")]
+        [InlineData("synced")]
+        public async Task AStartWithARecordThatCannotBeRead_TrustsNoState(string says)
+        {
+            await Start();
+            StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
+            await TakeBlocks(1);
+            if (says == "missing writes") StateTreiStatusService.SetIncompleteApply(Reason);
+            else if (says == "burn cut off") StateTreiStatusService.SetBurnCutOff(Reason);
+            else if (says == "outvoted") StateTreiStatusService.SetSlashDigestOutvoted(Globals.LastBlock.Height, Reason);
+            else if (says == "destroyed by a restore") { StateTreiStatusService.SetFailed(Reason); StateTreiStatusService.SetRestoreDestroyed(true); }
+            var resyncing = Globals.IsResyncing;
+            try
+            {
+                var repair = DamageTheRecord();
+                var stored = StoredStatus.FindById(1).ToString();
+                StartAgain();
+                Globals.IsResyncing = true;                                                                              // the catch-up with peers is left out
+                await StartupService.DownloadBlocksOnStart();
+                Globals.IsResyncing = resyncing;
+                Assert.Equal(stored, StoredStatus.FindById(1).ToString());                                               // nothing was written over it
+                Assert.Equal((false, true), (StateTreiStatusService.IsSynced(), StateTreiStatusService.NeedsRepair()));
+                await TakeBlocks(BlockValidatorService.STATE_PROBATION_BLOCKS + 1);
+                Assert.Equal((false, true), (StateTreiStatusService.IsSynced(), StateTreiStatusService.NeedsRepair()));
+                Assert.Equal(stored, StoredStatus.FindById(1).ToString());
+
+                repair();
+                var status = StateTreiStatusService.GetStatus()!;
+                Assert.Equal((says == "synced", says is "missing writes" or "burn cut off", says == "burn cut off", says == "outvoted" ? Reason : null, says == "destroyed by a restore"),
+                    (status.IsSynced, status.IncompleteApply == true, status.BurnCutOff == true, status.SlashDigestOutvoted, status.RestoreDestroyed == true));
+            }
+            finally
+            {
+                Globals.IsResyncing = resyncing;
+                SnapshotRestoreUtility.ClearStateDestroyed();
+                StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
+            }
+        }
+
+        /// <summary>
+        /// A mark made while the stored record cannot be read and never was: clean blocks do not lift what that record may say. A rebuild, which
+        /// needs nothing of it, starts and ends all the same.
+        /// </summary>
+        [Fact]
+        public async Task ARecordThatCannotBeRead_IsLiftedByARebuild_AndNotByCleanBlocks()
+        {
+            await Start();
+            await TakeBlocks(1);
+            StateTreiStatusService.SetIncompleteApply("missing writes");
+            DamageTheRecord();
+            StartAgain();
+            BlockValidatorService.ResetProbationForTests();
+            var again = StateTreiStatusService.WriteAgainMs;
+            try
+            {
+                StateTreiStatusService.WriteAgainMs = 300_000;
+                StateTreiStatusService.SetFailed("Improper shutdown");
+                await TakeBlocks(BlockValidatorService.STATE_PROBATION_BLOCKS + 1);
+                Assert.Equal((false, true), (StateTreiStatusService.IsSynced(), StateTreiStatusService.NeedsRepair()));
+                Assert.True(StoredStatus.FindById(1)["LastSyncedHeight"].IsString);
+
+                StateTreiStatusService.SetRebuildStarted();
+                Assert.Equal((false, (bool?)true, false), (StateTreiStatusService.IsSynced(), StateTreiStatusService.GetStatus()!.RebuildInProgress, StateTreiStatusService.NeedsRepair()));
+                Assert.True(StoredStatus.FindById(1)["RebuildInProgress"].AsBoolean);
+                StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
+                Assert.True(StateTreiStatusService.IsSynced());
+                Assert.True(StoredStatus.FindById(1)["IsSynced"].AsBoolean);
+            }
+            finally
+            {
+                StateTreiStatusService.WriteAgainMs = again;
+                StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
+            }
+        }
+
+        /// <summary>
+        /// The end of a repair counts at once too when it cannot be written, and is written once the storage takes it: a node whose state is right
+        /// does not sit out until somebody repairs it again.
+        /// </summary>
+        [Fact]
+        public async Task TheEndOfARepairThatCannotBeWritten_CountsAtOnce_AndIsWrittenOnceItCan()
+        {
+            await Start();
+            StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
+            await TakeBlocks(1);
+            var again = StateTreiStatusService.WriteAgainMs;
+            try
+            {
+                StateTreiStatusService.WriteAgainMs = 50;
+                StateTreiStatusService.SetRebuildStarted();
+                Assert.Equal(("probation", "false"), Answers());
+                StateTreiStatusService.BeforeMarkWriteForTests = _ => throw new IOException("the disk");
+                StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
+                Assert.True(StoredStatus.FindById(1)["RebuildInProgress"].AsBoolean);                                    // the store did not take it
+                Assert.True(StateTreiStatusService.IsSynced());
+                Assert.False(StateTreiStatusService.IsBeingReplaced());
+                Assert.Equal(("true", "true"), Answers());
+                StateTreiStatusService.BeforeMarkWriteForTests = null;
+                for (var i = 0; i < 200 && !StoredStatus.FindById(1)["IsSynced"].AsBoolean; i++) await Task.Delay(50);
+                var written = StoredStatus.FindById(1);
+                Assert.Equal((true, false), (written["IsSynced"].AsBoolean, written["RebuildInProgress"] == true));
+                Assert.Equal(("true", "true"), Answers());
+            }
+            finally
+            {
+                StateTreiStatusService.BeforeMarkWriteForTests = null;
+                StateTreiStatusService.WriteAgainMs = again;
+                StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
+            }
+        }
+
+        /// <summary>Marks made beside each other, with every third write refused, all count, and are all written in the end.</summary>
+        [Fact]
+        public async Task MarksMadeAtTheSameTime_AllCount()
+        {
+            await Start();
+            await TakeBlocks(1);
+            var (again, writes) = (StateTreiStatusService.WriteAgainMs, 0);
+            try
+            {
+                StateTreiStatusService.WriteAgainMs = 5;
+                StateTreiStatusService.BeforeMarkWriteForTests = status => { if (!status.IsSynced && System.Threading.Interlocked.Increment(ref writes) % 3 == 0) throw new IOException("the disk"); };
+                for (var round = 0; round < 30; round++)
+                {
+                    StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
+                    Parallel.Invoke(
+                        () => StateTreiStatusService.SetFailed(Reason),
+                        () => StateTreiStatusService.SetIncompleteApply(Reason),
+                        () => StateTreiStatusService.SetBurnCutOff(Reason),
+                        () => StateTreiStatusService.SetSlashDigestOutvoted(5, Reason),
+                        () => { for (var i = 0; i < 50; i++) Assert.NotNull(StateTreiStatusService.GetStatus()); });
+                    var status = StateTreiStatusService.GetStatus()!;
+                    Assert.Equal((false, (bool?)true, (bool?)true, Reason), (status.IsSynced, status.IncompleteApply, status.BurnCutOff, status.SlashDigestOutvoted));
+                    bool IsWritten() => StoredStatus.FindById(1) is { } row && !row["IsSynced"].AsBoolean && row["IncompleteApply"] == true && row["BurnCutOff"] == true && row["SlashDigestOutvoted"] == Reason;
+                    for (var i = 0; i < 400 && !IsWritten(); i++) await Task.Delay(5);
+                    Assert.True(IsWritten(), $"round {round}: {StoredStatus.FindById(1)}");
+                }
+                Assert.True(writes >= 120);
+            }
+            finally
+            {
+                StateTreiStatusService.BeforeMarkWriteForTests = null;
+                StateTreiStatusService.WriteAgainMs = again;
+                StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
+            }
+        }
+
+        /// <summary>A state database that is being closed, whose record was never read, is no record that cannot be read: nothing is known, and nothing is marked.</summary>
+        [Fact]
+        public void AStateDatabaseThatIsClosed_SaysNothingOfItsRecord()
+        {
+            var open = DbContext.DB_AccountStateTrei;
+            var closed = new LiteDatabase(new MemoryStream());
+            try
+            {
+                DbContext.DB_AccountStateTrei = closed;
+                StartAgain();
+                StateTreiStatusService.NoteClosing(closed);
+                closed.Dispose();
+                Assert.Null(StateTreiStatusService.GetStatus());
+                Assert.False(StateTreiStatusService.NeedsRepair());
+            }
+            finally
+            {
+                DbContext.DB_AccountStateTrei = open;
+                StartAgain();
             }
         }
     }
