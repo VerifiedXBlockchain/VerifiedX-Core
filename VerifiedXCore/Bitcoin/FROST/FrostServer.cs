@@ -8,6 +8,20 @@ namespace VerifiedXCore.Bitcoin.FROST
     /// </summary>
     public class FrostServer
     {
+        /// <summary>
+        /// What this validator knew of the key ceremony starts before it stopped, and the places it kept. Whatever is wrong with them, it signs
+        /// withdrawals and makes keys without them: they never keep the server from starting.
+        /// </summary>
+        internal static void RestoreKeyCeremonyStarts(long nowSeconds)
+        {
+            try
+            {
+                Models.FrostSessionStorage.RestoreDkgStarts(nowSeconds);
+                Models.FrostSessionStorage.RestoreKeptDkgPlaces(nowSeconds);
+            }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"The key ceremony starts from before could not be restored: {ex.Message}", "FrostServer.RestoreKeyCeremonyStarts"); }
+        }
+
         public static async Task Start()
         {
             try
@@ -25,6 +39,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                     // Signing records from here on are under exact spellings only (older ones may hide an overwritten one):
                     // stamped before the server takes a request.
                     VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence.EnsureExactSpellingSince();
+                    // So are the starts used before known again, and the places kept for creations that paid taken again, before anybody else's start is.
+                    RestoreKeyCeremonyStarts(VerifiedXCore.Utilities.TimeUtil.GetTime());
                     _ = builder.RunConsoleAsync();
 
                     // Pins live in memory; rebuild them from the durable signed evidence so a restart cannot
