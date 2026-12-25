@@ -696,10 +696,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 else if (PastItsWindow(row, vfxHeight)) closes.Add((row, row.SmartContractUID ?? "", row.RequestVfxHeight + VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.EXPIRY_BLOCKS));
             }
             // The vaults' order in a round is drawn from the block's height and each vault's id (as HeldInTurnByVault's): of any two vaults
-            // with closes waiting, each comes first in about half of the blocks, whatever other vaults have closes waiting, and no one can
-            // choose the order of a block to come. By how long their closes had waited, a vault whose every close spends the allowance came
-            // first in every block, one close a block, and held back another vault's close behind all of its own; by places that turned with
-            // the height among the vaults with closes, cancelling a row on one vault more moved every other vault's place.
+            // with closes waiting, each comes first in about half of the blocks, whatever other vaults have closes waiting: the order
+            // follows from the height and the ids alone, the same on every node. By how long their closes had waited, a vault whose every
+            // close spends the allowance came first in every block, one close a block, and held back another vault's close behind all of
+            // its own; by places that turned with the height among the vaults with closes, cancelling a row on one vault more moved every
+            // other vault's place.
             var place = closes.Select(c => c.Vault).Distinct(StringComparer.Ordinal).ToDictionary(v => v, v => TurnOf($"{vfxHeight}|{v}"), StringComparer.Ordinal);
             return closes
                 .GroupBy(c => c.Vault, StringComparer.Ordinal)
@@ -757,7 +758,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// vault of which a block tries one only is not tried with the same one each time.
         /// </summary>
         /// <remarks>
-        /// From Globals.WithdrawalMatchBudgetHeight a held row cannot be cancelled, and does not expire, until it is tried: by turns
+        /// From Globals.WithdrawalMatchBudgetHeight a held row does not expire, and a cancel of it taken meanwhile does not close it,
+        /// until it is tried: by turns
         /// with that order, every held row of every vault the longest held first (<see cref="VaultWithdrawalRow.HeldSinceVfxHeight"/>,
         /// then the oldest requested, then by reference). A row tried leaves the held rows, and one held again goes behind those held
         /// before it, so each is tried within the blocks it takes to try the rows held before it, however many are held after it: in

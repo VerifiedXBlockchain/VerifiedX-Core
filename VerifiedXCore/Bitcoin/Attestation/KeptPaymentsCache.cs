@@ -387,10 +387,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static long IndexBytesForTests => Interlocked.Read(ref _indexBytes);
 
         /// <summary>
-        /// Where the index's hashes start: a random number drawn once per process, so no one can prepare scripts that share a hash on a
-        /// node (all of them would be gone through for each). Nothing nodes must agree on depends on it: the index only finds the payments
-        /// that may pay a destination, and every view compares the whole scripts (<see cref="Reduced"/> leaves out a payment that only
-        /// shares the hash), so two nodes with different numbers make the same views.
+        /// Where the index's hashes start: a random number drawn once per process, so scripts prepared to share a hash (all of them would
+        /// be gone through for each) share it on nearly no node, not on every one. Nothing nodes must agree on depends on it: the index
+        /// only finds the payments that may pay a destination, and every view compares the whole scripts (<see cref="Reduced"/> leaves out
+        /// a payment that only shares the hash), so two nodes with different numbers make the same views.
         /// </summary>
         private static readonly uint HashStart = BitConverter.ToUInt32(System.Security.Cryptography.RandomNumberGenerator.GetBytes(4));
 

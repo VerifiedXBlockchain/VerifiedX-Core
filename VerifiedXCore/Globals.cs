@@ -1911,7 +1911,8 @@ namespace VerifiedXCore
         /// From this height (with CoinsInValueOrderHeight and VaultPinBudgetHeight) matching a waiting withdrawal or exit part to the
         /// vault's kept payments counts for the block's budget (BtcWithdrawals.PinMatchCharge for the request, and one for each kept
         /// payment to its address), and once the budget is spent no more are matched in the block: they wait as held back, and are
-        /// tried first at the next block's start. A withdrawal held back so cannot be cancelled until it has been tried. Before it,
+        /// tried first at the next block's start. A cancel of a withdrawal held back so is taken at once and closes it at its vault's
+        /// turn among the held ones, matched to the vault's kept payments first: settled if one pays it, else refunded. Before it,
         /// every waiting request was matched to every kept payment to its address at every retry and block start, whatever the
         /// block had spent.
         /// Unset (long.MaxValue) on mainnet and testnet.
