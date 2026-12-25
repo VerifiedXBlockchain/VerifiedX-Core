@@ -771,6 +771,40 @@ namespace VerifiedXCore.Tests
             Assert.Equal(10 - MempoolSizeUtility.MaxLeftOutPerSenderPerBlock, failing.Count(InPool));
         }
 
+        /// <summary>
+        /// As above, with each of the sender's failing candidates calling a contract of its own: the rest lane gives each contract
+        /// a turn of its own (MempoolSizeUtility.TakeInTurns), and the sender's candidates are still checked only
+        /// MaxLeftOutPerSenderPerBlock times a block.
+        /// </summary>
+        [Fact]
+        public async Task ASendersFailingCandidates_OnContractsOfTheirOwn_AreCheckedAFewTimesABlock()
+        {
+            var now = TimeUtil.GetTime();
+            var sender = Funded();
+            var other = NewKey();
+            var failing = Enumerable.Range(0, 10).Select(i =>
+            {
+                var tx = new Transaction
+                {
+                    FromAddress = sender.Address, ToAddress = "Token_Base", Amount = 0M, Nonce = i, TransactionType = TransactionType.FTKN_TX, Timestamp = now - 100 + i,
+                    Data = JsonConvert.SerializeObject(new[] { new { Function = "TokenTransfer()", ContractUID = $"{i:x32}:1", FromAddress = sender.Address, ToAddress = "y", Amount = 1M } }),
+                };
+                tx.Fee = FeeCalcService.CalculateTXFee(tx);
+                tx.Build();
+                tx.Signature = SignatureService.CreateSignature(tx.Hash, other.Key, other.Pub); // refused by its full check
+                return tx;
+            }).ToList();
+            foreach (var tx in failing) Pooled(tx);
+            Assert.Equal(10, failing.Select(t => CandidateFacts.Of(t).Groups.Single()).Distinct().Count()); // ten turns of their own
+            var seam = TransactionData.FullCheckingForTests;
+            var checkedInFull = 0;
+            TransactionData.FullCheckingForTests = t => { seam?.Invoke(t); if (t.FromAddress == sender.Address) Interlocked.Increment(ref checkedInFull); };
+            try { await TransactionData.ProcessTxPool(); }
+            finally { TransactionData.FullCheckingForTests = seam; }
+            Assert.Equal(MempoolSizeUtility.MaxLeftOutPerSenderPerBlock, checkedInFull);
+            Assert.Equal(10 - MempoolSizeUtility.MaxLeftOutPerSenderPerBlock, failing.Count(InPool));
+        }
+
         private static (PrivateKey Key, string Pub, string Address) Funded(decimal balance = 1000M)
         {
             var key = NewKey();
