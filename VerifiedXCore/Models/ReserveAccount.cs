@@ -270,15 +270,20 @@ namespace VerifiedXCore.Models
 
         /// <summary>
         /// Saves an account whose key was just made or restored. Returns once it is on disk (<see cref="KeyRows"/>), and throws
-        /// when it is not. One that is there already gets the key wrapped under the new password.
+        /// when it is not. One that is there already gets the key wrapped under the new password. A new one that was not saved is
+        /// taken out again: nobody was given its restore code, nor the key of the account that its funds are recovered to.
         /// </summary>
-        private static void SaveKey(ReserveAccount reserveAccount) => KeyRows.Save(DbContext.DB_Wallet, () =>
+        private static void SaveKey(ReserveAccount reserveAccount)
         {
             var db = DbContext.DB_Wallet.GetCollection<ReserveAccount>(DbContext.RSRV_RESERVE_ACCOUNTS);
-            if (db.FindOne(x => x.Address == reserveAccount.Address) is not { } there) { db.Insert(reserveAccount); return; }
-            reserveAccount.Id = there.Id;
-            if (!db.Update(reserveAccount)) throw new KeyNotSavedException("its row is gone.");
-        });
+            var added = false;
+            KeyRows.Save(DbContext.DB_Wallet, () =>
+            {
+                if (db.FindOne(x => x.Address == reserveAccount.Address) is not { } there) { db.Insert(reserveAccount); added = true; return; }
+                reserveAccount.Id = there.Id;
+                if (!db.Update(reserveAccount)) throw new KeyNotSavedException("its row is gone.");
+            }, undo: () => { if (added) db.Delete(reserveAccount.Id); });
+        }
 
         #region Get Reserve Accounts List
         public static List<ReserveAccount>? GetReserveAccounts()

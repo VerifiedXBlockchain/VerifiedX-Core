@@ -172,6 +172,26 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A reserve account that could not be saved in time is not in the wallet, now or after the next start: its restore code
+        /// and the key of its recovery account were not given out.
+        /// </summary>
+        [Fact]
+        public async Task AReserveAccountThatWasNotSaved_IsNotThereAfterwards()
+        {
+            var kept = await Make("reserve new");
+            Assert.NotNull(kept);
+            StoreCheckpoint.DurableWait = TimeSpan.FromMilliseconds(300);
+            var release = NodeShutdownTests.HoldTheLogWriter(DbContext.DB_Wallet);
+            Assert.Null(await Make("reserve new"));
+            release();
+            StoreCheckpoint.DurableWait = _priorWait;
+            Assert.Null(StoreCheckpoint.OnDisk(DbContext.DB_Wallet));
+            Assert.Equal(kept, ReserveAccount.GetReserveAccounts()!.Single().Address);
+            Restart(NodeShutdownTests.CopyOfTheFiles());
+            Assert.Equal(kept, ReserveAccount.GetReserveAccounts()!.Single().Address);
+        }
+
+        /// <summary>
         /// The records that open the sealed keys come first. When they cannot be saved the wallet is as it was, for this process
         /// and for the next start, and can be encrypted then.
         /// </summary>
