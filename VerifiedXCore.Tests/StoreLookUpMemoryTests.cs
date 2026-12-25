@@ -73,7 +73,7 @@ namespace VerifiedXCore.Tests
             await DbQueryTests.KeepsNothing(60, i =>
             {
                 BtcAttestStore.SaveMeta(new AttestationMetaRow { TipHeight = 900_000 + i });
-                Assert.Empty(VBTCBridgeLockState.DrawnByReversibleExits("vault:1", 100));
+                Assert.Empty(GiveBackLocks.Of("vault:1", 100).Open);
             });
         }
 

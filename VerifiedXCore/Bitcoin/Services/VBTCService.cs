@@ -904,9 +904,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// balance is the ledger alone (a lower bound).
         /// </summary>
         /// <param name="share">For a pass over vaults: its share, in which the waits for a Bitcoin server do not count.</param>
-        /// <param name="bridgeExitTxIds">For a pass over vaults: <see cref="CompletedWithdrawalConfirmation.BridgeExitTxIds"/>, read once for all of them.</param>
         public static async Task<(bool success, decimal availableBalance, string? error)> TryGetAvailableTransparentVbtcBalance(string scUid, string fromAddress, long? blockHeight = null,
-            VBTCChainView.PassShare? share = null, Lazy<HashSet<string>>? bridgeExitTxIds = null)
+            VBTCChainView.PassShare? share = null)
         {
             try
             {
@@ -974,7 +973,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     btcDepositBalance = answer.ConfirmedBtc;
                     // Fund-loss audit item 8: a Completed withdrawal whose Bitcoin transaction has not confirmed is
                     // still in that confirmed balance, so its add-back (inside ledgerBalance) is taken out again.
-                    var unconfirmed = await CompletedWithdrawalConfirmation.NotYetCountedAmountAsync(scUid, blockHeight ?? NextBlockHeight, depositAddress, share, bridgeExitTxIds);
+                    var unconfirmed = await CompletedWithdrawalConfirmation.NotYetCountedAmountAsync(scUid, blockHeight ?? NextBlockHeight, depositAddress, share);
                     if (unconfirmed == null)
                         return (false, ledgerBalance, VbtcOwnerDeposit.UnverifiableReason);
                     btcDepositBalance -= unconfirmed.Value;
@@ -1620,7 +1619,6 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             var vaults = VBTCChainView.VaultsFor(address, out var allRead);
             var (share, codeReads) = (VBTCChainView.PassShare.OfItsVaults(), new VBTCChainView.PassShare());
-            var exits = new Lazy<HashSet<string>>(CompletedWithdrawalConfirmation.BridgeExitTxIds, LazyThreadSafetyMode.PublicationOnly); // (a failed read is tried again)
             var over = 0;
             foreach (var scUid in vaults)
             {
@@ -1634,7 +1632,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (!codeReads.Another()) { allRead = false; continue; }
                     frozen = Attestation.BtcLegacyFreeze.IsFrozen(scUid, NextBlockHeight);
                 }
-                if (!frozen) await take(scUid, () => TryGetAvailableTransparentVbtcBalance(scUid, address, null, share, exits));
+                if (!frozen) await take(scUid, () => TryGetAvailableTransparentVbtcBalance(scUid, address, null, share));
             }
             return (allRead, NotAllRead(allRead));
         }
@@ -4504,52 +4502,254 @@ namespace VerifiedXCore.Bitcoin.Services
         /// every vBTC V2 contract in the state trei that a local account owns or holds a ledger balance
         /// on. Covers transfers received before receive-time record creation existed. Idempotent
         /// (all saves are insert-only), so it is safe to run every boot or via ResyncVBTCContracts.
+        ///
+        /// How many contracts an address has, and what their code does, is up to whoever sends them. So it runs behind whoever starts it, by
+        /// itself, a step at a time with a rest after each (<see cref="ContractsOfThisWalletAsync"/>), one at a time.
+        /// What it settles is kept (<see cref="LocalVaultCheck"/>), and the code is not run again for it.
         /// </summary>
         public static async Task<(int Scanned, int LocalInvolvement, int Created, int SkippedExisting)> BackfillLocalVBTCContracts()
         {
-            int scanned = 0, localInvolvement = 0, created = 0, skippedExisting = 0;
-            var priorRuleHeight = _storedTipRuleHeight.Value;
-            try
+            var backfill = BackfillFromNow(asked: false);
+            await backfill.Done;
+            return (backfill.Scanned, backfill.LocalInvolvement, backfill.Created, backfill.SkippedExisting);
+        }
+
+        /// <summary>
+        /// For a request: a backfill begun after it was asked for, waited for no longer than <see cref="BackfillRequestWaitMs"/>. One that is
+        /// not done by then goes on by itself. It reads code again that could not be read a while ago, however long that is to be left alone.
+        /// </summary>
+        internal static async Task<Backfill> ResyncLocalVBTCContracts()
+        {
+            var backfill = BackfillFromNow(asked: true);
+            await Task.WhenAny(backfill.Done, Task.Delay(BackfillRequestWaitMs));
+            return backfill;
+        }
+
+        /// <summary>One backfill, and what it has done so far.</summary>
+        internal sealed class Backfill
+        {
+            public int Scanned, LocalInvolvement, Created, SkippedExisting;
+            /// <summary>The contracts whose code could not be read, now or not long ago: they are looked at again another time.</summary>
+            public int NotRead;
+            /// <summary>It was asked for by a request.</summary>
+            public bool Asked;
+            /// <summary>It has its list of contracts, or soon will: what comes now may not be in it.</summary>
+            public bool Begun;
+            /// <summary>It went over every contract; false while it goes on, and when a fault of this node ended it.</summary>
+            public volatile bool Whole;
+            public Task Done = Task.CompletedTask;
+        }
+
+        /// <summary>How long a step of the backfill goes on for (one contract at least), and for how many times as long nothing is read after it: a quarter of one core at most.</summary>
+        internal const int BackfillStepMs = 250, BackfillRestFactor = 3;
+        /// <summary>How long a request waits for a backfill. (Tests lower it.)</summary>
+        internal static int BackfillRequestWaitMs = 5_000;
+        /// <summary>This process's clock for the backfill's steps. (Tests move it.)</summary>
+        internal static Func<long> BackfillClockMs = () => Environment.TickCount64;
+        /// <summary>The rest after a step. (Tests watch it.)</summary>
+        internal static Func<TimeSpan, Task> BackfillRest = Task.Delay;
+
+        private static readonly object _backfillGate = new();
+        private static Backfill _lastBackfill = new() { Begun = true };
+
+        /// <summary>A backfill that has not begun yet: the one that waits for its turn, or a new one, after the one that runs.</summary>
+        private static Backfill BackfillFromNow(bool asked)
+        {
+            lock (_backfillGate)
             {
-                // Run at startup before the tip is loaded: contracts are read at the height after the stored tip, as they will
-                // be once it is, not as at height 0.
-                if ((Globals.LastBlock?.Height ?? -1) < 0 && BlockchainData.GetLastBlock() is { } storedTip)
-                    _storedTipRuleHeight.Value = storedTip.Height + 1;
-                var accountDb = AccountData.GetAccounts();
-                if (accountDb == null)
-                    return (scanned, localInvolvement, created, skippedExisting);
-
-                var localAddresses = accountDb.FindAll().Select(x => x.Address).ToHashSet();
-
-                // Reserve (xRBX) accounts can own and hold vBTC V2 — a wallet holding vBTC
-                // only on reserve addresses previously backfilled nothing after a restore.
-                var reserveAccountsBackfill = ReserveAccount.GetReserveAccounts();
-                if (reserveAccountsBackfill != null)
+                var before = _lastBackfill;
+                if (before.Begun)
                 {
-                    foreach (var r in reserveAccountsBackfill)
-                        localAddresses.Add(r.Address);
+                    var next = _lastBackfill = new Backfill();
+                    // Without the caller's flow: it is no part of a request that began it.
+                    using System.Threading.AsyncFlowControl? noFlow = System.Threading.ExecutionContext.IsFlowSuppressed() ? null : System.Threading.ExecutionContext.SuppressFlow();
+                    next.Done = Task.Run(async () =>
+                    {
+                        await before.Done;
+                        lock (_backfillGate) next.Begun = true;
+                        await BackfillAsync(next);
+                    });
                 }
+                _lastBackfill.Asked |= asked;
+                return _lastBackfill;
+            }
+        }
 
-                if (!localAddresses.Any())
+        /// <summary>The addresses of this wallet, its reserve accounts' among them.</summary>
+        private static HashSet<string> BackfillAddresses()
+        {
+            var localAddresses = AccountData.GetAccounts()?.FindAll().Select(x => x.Address).ToHashSet() ?? new HashSet<string>();
+
+            // Reserve (xRBX) accounts can own and hold vBTC V2 — a wallet holding vBTC
+            // only on reserve addresses previously backfilled nothing after a restore.
+            var reserveAccountsBackfill = ReserveAccount.GetReserveAccounts();
+            if (reserveAccountsBackfill != null)
+            {
+                foreach (var r in reserveAccountsBackfill)
+                    localAddresses.Add(r.Address);
+            }
+            localAddresses.RemoveWhere(string.IsNullOrEmpty);
+            return localAddresses;
+        }
+
+        /// <summary>
+        /// The contracts <paramref name="local"/> own or hold a ledger balance on, with the address it was found by (null: its ledger is in its
+        /// document, and names one of them). Found by the addresses, not by going over every contract. Null for each row read that is none of
+        /// them, and after each address, so that who goes over it can stop there.
+        /// </summary>
+        private static IEnumerable<(SmartContractHeader Contract, string? Address)?> InvolvedIn(HashSet<string> local)
+        {
+            foreach (var (_, contract) in SmartContractStateTrei.WithLedgerByChange(""))
+                yield return VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.NamesAny(contract, local) && SmartContractStateTrei.GetSmartContractHeader(contract.SmartContractUID) is { } header ? (header, null) : null;
+            foreach (var address in local)
+            {
+                foreach (var (_, contract) in SmartContractStateTrei.OwnedByChange(address, ""))
+                    yield return contract == null ? null : (contract, address);
+                foreach (var (_, uid) in VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.MovedLedgersNaming(address, ""))
+                    yield return uid != null && SmartContractStateTrei.GetSmartContractHeader(uid) is { } header ? (header, address) : null;
+                yield return null;
+            }
+        }
+
+        /// <summary>
+        /// The contracts of this wallet's addresses, each read as it is asked for, those the chain watches as vaults first: whoever sent the
+        /// others does not hold those up. What is done with one is inside the same unit of <see cref="DbBackgroundWork"/> as its read. After a
+        /// step (<see cref="BackfillStepMs"/>) it rests outside, and it waits while the stores are closed or the state is replaced, and before a
+        /// contract's code is run for a block being judged or applied, as a request's read does (ContractRequestReads). A state that was taken
+        /// back or replaced is gone over again from the first.
+        /// </summary>
+        private static async IAsyncEnumerable<(SmartContractStateTrei Contract, HashSet<string> LocalAddresses, BackfillLook Look)> ContractsOfThisWalletAsync(Backfill progress)
+        {
+            static (object? Store, long TimesTakenBack) StateNow() => (DbContext.DB_SmartContractStateTrei, StateData.TimesTakenBack);
+            static async Task<DbBackgroundWork.Scope> UnitAsync()
+            {
+                while (true)
+                {
+                    var unit = DbBackgroundWork.Enter();
+                    if (unit.Entered && !StateTreiStatusService.IsBeingReplaced()) return unit;
+                    unit.Dispose();
+                    await Task.Delay(500);
+                }
+            }
+            long worked = 0, from = 0; // (what it waits for before a unit is no work)
+            async Task RestAsync()
+            {
+                if (worked < BackfillStepMs) return;
+                await BackfillRest(TimeSpan.FromMilliseconds(worked * BackfillRestFactor));
+                worked = 0;
+            }
+
+            for (var again = true; again;)
+            {
+                again = false;
+                (progress.Scanned, progress.LocalInvolvement, progress.SkippedExisting, progress.NotRead) = (0, 0, 0, 0);
+                HashSet<string> local;
+                (object?, long) state;
+                using (await UnitAsync()) (state, local) = (StateNow(), BackfillAddresses());
+                if (local.Count == 0)
                 {
                     SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: skipped — no local accounts.", "VBTCService.BackfillLocalVBTCContracts()");
-                    return (scanned, localInvolvement, created, skippedExisting);
+                    yield break;
                 }
+                SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: starting — local accounts: {local.Count}", "VBTCService.BackfillLocalVBTCContracts()");
 
-                var scStateTrei = SmartContractStateTrei.GetSCST();
-                if (scStateTrei == null)
+                var found = new Dictionary<long, (bool Watched, List<string> By)>();
+                using (var involved = InvolvedIn(local).GetEnumerator())
+                    for (var more = true; more && !again;)
+                    {
+                        using (await UnitAsync())
+                        {
+                            from = BackfillClockMs();
+                            if (!state.Equals(StateNow())) again = true;
+                            else if ((more = involved.MoveNext()) && involved.Current is var (contract, address))
+                            {
+                                if (!found.TryGetValue(contract.Id, out var known))
+                                    found[contract.Id] = known = (VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(contract.SmartContractUID), new List<string>(1));
+                                if (address != null) known.By.Add(address);
+                            }
+                            worked += BackfillClockMs() - from;
+                        }
+                        await RestAsync();
+                    }
+
+                foreach (var (id, (_, by)) in found.OrderBy(f => f.Value.Watched ? 0 : 1).ThenBy(f => f.Key))
                 {
-                    SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: skipped — state trei DB was null.", "VBTCService.BackfillLocalVBTCContracts()");
-                    return (scanned, localInvolvement, created, skippedExisting);
+                    if (again) break;
+                    for (bool done = false, gaveWay = false; !done; gaveWay = true)
+                    {
+                        done = true;
+                        using (await UnitAsync())
+                        {
+                            from = BackfillClockMs();
+                            if (!state.Equals(StateNow())) again = true;
+                            // As it is now: it may have been sent on while the ones before were read.
+                            else if (SmartContractStateTrei.GetSCST()?.FindById(id) is { } contract && (local.Contains(contract.OwnerAddress ?? "")
+                                || (contract.LedgerMoved == true && by.Count > 0 ? by.Any(a => VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Names(contract, a))
+                                    : VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.NamesAny(contract, local))))
+                            {
+                                var look = BackfillLook.At(contract.SmartContractUID, progress.Asked);
+                                if (!gaveWay && look is { Stands: false } && VerifiedXCore.Trillium.ContractReadScope.BlockAtWork) done = false;
+                                else if (look != null) yield return (contract, local, look);
+                                else progress.NotRead++;
+                            }
+                            worked += BackfillClockMs() - from;
+                        }
+                        for (var since = Environment.TickCount64; !done && VerifiedXCore.Trillium.ContractReadScope.BlockAtWork
+                            && Environment.TickCount64 - since < VerifiedXCore.Trillium.ContractRequestReads.GivesWayMs;) await Task.Delay(10);
+                    }
+                    await RestAsync();
                 }
+                // No record is made while the state is replaced: if that began with the last contract, they are gone over again as well.
+                if (!again) using (await UnitAsync()) again = !state.Equals(StateNow());
+            }
+        }
 
-                SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: starting — local accounts: {localAddresses.Count}", "VBTCService.BackfillLocalVBTCContracts()");
-
-                foreach (var scState in SmartContractStateTrei.All())
+        /// <summary>
+        /// What the backfill goes by for a contract: the wallet's record of it, what an answer kept for it must be of
+        /// (<see cref="LocalVaultCheck.DigestOf"/>), whether it was looked at before and nothing changed, and whether its code could not be
+        /// read then.
+        /// </summary>
+        private sealed record BackfillLook(VBTCContractV2? Record, string Of, bool Stands, bool Failed)
+        {
+            /// <summary>Null (logged) when the contract's rows could not be read: the pass goes on with the next.</summary>
+            public static BackfillLook? At(string? scUid, bool asked)
+            {
+                if (string.IsNullOrWhiteSpace(scUid)) return new(null, "", false, false);
+                try
                 {
+                    ReadAtTheStoredTip();
+                    var (record, watched) = (VBTCContractV2.GetContract(scUid), VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(scUid));
+                    var of = LocalVaultCheck.DigestOf(SmartContractStateTrei.GetSmartContractHeader(scUid)?.ContractData, record, watched);
+                    // (Not for a vault the chain watches that has no record here: it is one.)
+                    var failed = false;
+                    return new(record, of, (record != null || !watched) && LocalVaultCheck.Stands(scUid, of, asked, out failed), failed);
+                }
+                catch (Exception ex)
+                {
+                    ErrorLogUtility.LogError($"VBTC-TRACE [6-Backfill]: backfill failed for SCUID: {scUid}. Error: {ex.Message}", "VBTCService.BackfillLocalVBTCContracts()");
+                    return null;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Before the tip is loaded (at startup), contracts are read on this flow at the height after the stored tip, as they will be once it
+        /// is, not as at height 0.
+        /// </summary>
+        private static void ReadAtTheStoredTip() =>
+            _storedTipRuleHeight.Value = (Globals.LastBlock?.Height ?? -1) < 0 && BlockchainData.GetLastBlock() is { } stored ? stored.Height + 1 : null;
+
+        private static async Task BackfillAsync(Backfill progress)
+        {
+            try
+            {
+                await foreach (var (scState, localAddresses, look) in ContractsOfThisWalletAsync(progress))
+                {
+                    bool? settled = null; // whether there is nothing to do for the contract, or its code could not be read; null: not kept
                     try
                     {
-                        scanned++;
+                        ReadAtTheStoredTip();
+                        progress.Scanned++;
                         if (string.IsNullOrWhiteSpace(scState.SmartContractUID) || string.IsNullOrWhiteSpace(scState.ContractData))
                         {
                             SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: SKIP (empty-contract-data) — SCUID: '{scState.SmartContractUID}'", "VBTCService.BackfillLocalVBTCContracts()");
@@ -4557,14 +4757,27 @@ namespace VerifiedXCore.Bitcoin.Services
                         }
 
                         var isLocalOwner = localAddresses.Contains(scState.OwnerAddress);
-                        var hasLocalLedger = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.NamesAny(scState, localAddresses);
+                        progress.LocalInvolvement++;
 
-                        if (!isLocalOwner && !hasLocalLedger)
+                        if (look.Stands)
+                        {
+                            if (look.Failed)
+                            {
+                                progress.NotRead++;
+                                SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: SKIP (could not be read before, tried again later) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
+                            }
+                            if (look.Record != null) progress.SkippedExisting++;
                             continue;
+                        }
 
-                        localInvolvement++;
+                        // A vault the wallet has spent all of: no record is kept of it (StartupService.UpdateSCOwnership), so none is made.
+                        if (look.Record == null && !isLocalOwner && VBTCContractV2.HasLocalClaim(scState.SmartContractUID) == false)
+                        {
+                            SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: SKIP (nothing left on it) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
+                            continue;
+                        }
 
-                        if (VBTCContractV2.GetContract(scState.SmartContractUID) != null)
+                        if (look.Record != null)
                         {
                             // A record kept before the wallet asked the chain (see WalletKeepsVaultRecord): one for a contract that
                             // is no vault goes; the contract itself stays in the wallet.
@@ -4584,20 +4797,26 @@ namespace VerifiedXCore.Bitcoin.Services
                                         SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: KEPT (not-a-vault-on-chain, but it holds this node's own data now, or could not be removed) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
                                 }
                                 else
+                                {
+                                    settled = NotAVaultSettled(scState.SmartContractUID, chainCode);
                                     SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: KEPT (not-a-vault-on-chain, but the answer is not certain or the record holds this node's own data) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
+                                }
                                 continue;
                             }
                             // A record an earlier build wrote with a proof, a list that repeats names or an overlong text is brought
                             // to the form a record keeps, from its own fields, once (a record of a vault this node made too).
+                            var asItWas = true;
                             if (VBTCContractV2.GetContract(scState.SmartContractUID) is { } unbounded && !VBTCContractV2.IsBounded(unbounded))
                             {
+                                asItWas = false;
                                 BeforeRecordWriteForTests?.Invoke(scState.SmartContractUID);
                                 if (VBTCContractV2.KeepBounded(unbounded, scState.OwnerAddress))
                                     SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: BOUNDED (proof dropped, each name once) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
                             }
                             // A record filled from another contract (a wallet copy whose code gave this vault's id) is filled again
                             // from the vault as the chain has it, when it holds nothing of this node's own.
-                            if (!string.IsNullOrEmpty(chainCode) && ChainVaultForRecord(scState.SmartContractUID, chainCode) is { } heldVault
+                            var heldVault = string.IsNullOrEmpty(chainCode) ? null : ChainVaultForRecord(scState.SmartContractUID, chainCode);
+                            if (heldVault != null
                                 && VBTCContractV2.GetContract(scState.SmartContractUID) is { } held && !RecordMatchesVault(held, heldVault))
                             {
                                 // In place, the vault's own fields only: what this node keeps in the record (withdrawals) stays, also
@@ -4610,7 +4829,8 @@ namespace VerifiedXCore.Bitcoin.Services
                                     ErrorLogUtility.LogError($"The vault record of {scState.SmartContractUID} differs from the chain's vault and was kept as it is (this node made or expects it, or the write failed).", "VBTCService.BackfillLocalVBTCContracts()");
                                 continue;
                             }
-                            skippedExisting++;
+                            if (asItWas) settled = heldVault != null;
+                            progress.SkippedExisting++;
                             SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: SKIP (already-exists) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
                             continue; // record already present; logo handled by the startup logo sweep
                         }
@@ -4631,12 +4851,14 @@ namespace VerifiedXCore.Bitcoin.Services
 
                         if (scMain == null)
                         {
+                            settled = false;
                             SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: SKIP (decompile-failed) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
                             continue;
                         }
 
                         if (scMain.Features?.Exists(x => x.FeatureName == FeatureName.TokenizationV2) != true)
                         {
+                            settled = true;
                             SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: SKIP (no-V2-feature) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
                             continue;
                         }
@@ -4645,15 +4867,21 @@ namespace VerifiedXCore.Bitcoin.Services
                         // another contract whose code gave this id.
                         if (ChainVaultForRecord(scState.SmartContractUID, scState.ContractData) is not { } chainVault)
                         {
+                            settled = NotAVaultSettled(scState.SmartContractUID, scState.ContractData);
                             SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: SKIP (not-a-vault-on-chain) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
                             continue;
                         }
 
+                        // While its code was read, the state may have begun to be replaced (the records are put back with it: the pass
+                        // goes over them again), and blocks went on: the owner is who it is now.
+                        if (StateTreiStatusService.IsBeingReplaced()) continue;
+                        var ownerNow = SmartContractStateTrei.GetSmartContractHeader(scState.SmartContractUID)?.OwnerAddress;
+
                         SmartContractMain.SmartContractData.SaveReadCopy(scMain, scState.SmartContractUID, scState.ContractData);
 
-                        if (isLocalOwner)
+                        if (ownerNow != null && localAddresses.Contains(ownerNow))
                         {
-                            await VBTCContractV2.SaveSmartContract(chainVault, null, scState.OwnerAddress);
+                            await VBTCContractV2.SaveSmartContract(chainVault, null, ownerNow);
                         }
                         else
                         {
@@ -4663,30 +4891,33 @@ namespace VerifiedXCore.Bitcoin.Services
                             await VBTCContractV2.SaveSmartContractTransfer(chainVault, localAddresses.First());
                         }
 
+                        if (VBTCContractV2.PruneLocalRecordsIfNoClaim(scState.SmartContractUID)) continue; // sent on meanwhile
+
                         if (Globals.VBTCDefaultAssetOnly)
                             await NFTAssetFileUtility.AssociateDefaultVBTCLogo(scState.SmartContractUID);
 
-                        created++;
+                        progress.Created++;
                         SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: backfilled local vBTC V2 contract record: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
                     }
                     catch (Exception scEx)
                     {
+                        settled = false;
                         ErrorLogUtility.LogError($"VBTC-TRACE [6-Backfill]: backfill failed for SCUID: {scState.SmartContractUID}. Error: {scEx.Message}", "VBTCService.BackfillLocalVBTCContracts()");
+                    }
+                    finally
+                    {
+                        if (settled == false) progress.NotRead++;
+                        if (settled != null && look.Of.Length > 0) LocalVaultCheck.Keep(scState.SmartContractUID, look.Of, settled.Value);
                     }
                 }
 
-                SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: complete — state records scanned: {scanned}, with local involvement: {localInvolvement}, records created: {created}, skipped existing: {skippedExisting}", "VBTCService.BackfillLocalVBTCContracts()");
+                progress.Whole = true;
+                SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: complete — state records scanned: {progress.Scanned}, with local involvement: {progress.LocalInvolvement}, records created: {progress.Created}, skipped existing: {progress.SkippedExisting}", "VBTCService.BackfillLocalVBTCContracts()");
             }
             catch (Exception ex)
             {
                 ErrorLogUtility.LogError(ex.ToString(), "VBTCService.BackfillLocalVBTCContracts()");
             }
-            finally
-            {
-                _storedTipRuleHeight.Value = priorRuleHeight;
-            }
-
-            return (scanned, localInvolvement, created, skippedExisting);
         }
 
         #endregion

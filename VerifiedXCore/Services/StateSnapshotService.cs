@@ -875,6 +875,15 @@ namespace VerifiedXCore.Services
                 var snap = DbContext.DB_Snapshot.GetCollection(SlotCollName(slotId, spec.Tag));
                 var live = sourceDb.GetCollection(spec.SourceColl);
                 var statuses = spec.Tag == ReserveRowsTag ? ReserveStatusesOf(slotId) : null;
+                // The wallet's own records of vaults can be written by its background work after the wipe: one made meanwhile gives way,
+                // whether it has the number of one that is put back or is for the same vault.
+                var putBack = spec.SourceColl == DbContext.RSRV_VBTC_V2_CONTRACTS ? new HashSet<BsonValue>() : null;
+                void Write(List<BsonDocument> rows)
+                {
+                    if (putBack == null) { live.Insert(rows); return; }
+                    live.Upsert(rows);
+                    putBack.UnionWith(rows.Select(r => r["_id"]));
+                }
 
                 var batch = new List<BsonDocument>(2000);
                 foreach (var doc in snap.FindAll())
@@ -884,12 +893,13 @@ namespace VerifiedXCore.Services
                     batch.Add(doc);
                     if (batch.Count >= 2000)
                     {
-                        live.Insert(batch);
+                        Write(batch);
                         batch.Clear();
                     }
                 }
                 if (batch.Count > 0)
-                    live.Insert(batch);
+                    Write(batch);
+                if (putBack != null) VBTCContractV2.DropMadeBeside(putBack);
             }
             return true;
         }

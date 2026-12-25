@@ -184,6 +184,12 @@ namespace VerifiedXCore.Data
             // A request's UniqueId is looked up under its requester and contract; a requester's other rows are never deleted.
             try { VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.EnsureKeyHashes(DB_VBTCWithdrawalRequests); }
             catch (Exception ex) { ErrorLogUtility.LogError($"Withdrawal request key index: {ex.Message}", caller); }
+            // Whether a Bitcoin transaction already completed a withdrawal is asked when another completion names it.
+            try { vbtcWithdrawalRequests.EnsureIndex(VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.CompletedTxidIndexName, VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.CompletedTxidIndexExpression); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Withdrawal request Bitcoin transaction index: {ex.Message}", caller); }
+            // And whether it paid a bridge exit: those records are in the same database.
+            try { DB_VBTCWithdrawalRequests.GetCollection(VerifiedXCore.Bitcoin.Models.VBTCBridgeBtcExitState.CollectionName).EnsureIndex(VerifiedXCore.Bitcoin.Models.VBTCBridgeBtcExitState.PaidByIndexName, BsonExpression.Create(VerifiedXCore.Bitcoin.Models.VBTCBridgeBtcExitState.PaidByIndexExpression)); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Bridge exit Bitcoin transaction index: {ex.Message}", caller); }
             // The bridge's records of a burn, in the same database: looked up by the burn's id, in whatever form it was written.
             VerifiedXCore.Bitcoin.Models.BridgeBurnIndex.Ensure(DB_VBTCWithdrawalRequests, caller);
         }
@@ -220,6 +226,7 @@ namespace VerifiedXCore.Data
         public const string RSRV_SHARES = "rsrv_shares";
         public const string RSRV_VBTC_V2_VALIDATORS = "rsrv_vbtc_v2_validators";
         public const string RSRV_VBTC_V2_CONTRACTS = "rsrv_vbtc_v2_contracts";
+        public const string RSRV_VBTC_V2_LOCAL_CHECKS = "rsrv_vbtc_v2_local_checks"; // this node's own (Bitcoin.Services.LocalVaultCheck)
         public const string RSRV_VBTC_V2_CANCELLATIONS = "rsrv_vbtc_v2_cancellations";
         public const string RSRV_SNAPSHOT_MANIFEST = "snapshot_manifest";
         public const string RSRV_STATE_TOMBSTONES = "state_tombstones";
@@ -327,15 +334,20 @@ namespace VerifiedXCore.Data
             // What an address owns or holds is asked by anyone, for any address: read without every other contract and holder.
             try
             {
+                // (Under these names an earlier build ordered texts of any characters: ChangeOrder.)
+                scTrei.DropIndex("OwnerByChange");
+                vaultLedger.DropIndex("HolderByChange");
                 scTrei.EnsureIndex(SmartContractStateTrei.OwnerIndexName, SmartContractStateTrei.OwnerIndexExpression);
+                scTrei.EnsureIndex(SmartContractStateTrei.TokenOwnerIndexName, SmartContractStateTrei.TokenOwnerIndexExpression);
                 scTrei.EnsureIndex(SmartContractStateTrei.LedgerIndexName, SmartContractStateTrei.LedgerIndexExpression);
+                scTrei.EnsureIndex(SmartContractStateTrei.NamedIndexName, SmartContractStateTrei.NamedIndexExpression);
                 vaultLedger.EnsureIndex(VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.HolderIndexName, VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.HolderIndexExpression);
             }
             catch (Exception ex) { ErrorLogUtility.LogError($"Contract owner and ledger holder indexes: {ex.Message}", "DbContext.Initialize()"); }
             // The holder count's claims (Globals.VaultFiguresHeight): by height for the snapshot's diff copy and the rollback's check.
             DB_SmartContractStateTrei.GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultClaims.ClaimRow>(VerifiedXCore.Bitcoin.Attestation.VaultClaims.CollectionName)
                 .EnsureIndexSafe(x => x.LastModifiedHeight, false);
-            // Not indexed by the owner or token owner as it is (OwnerByChange above bounds its key): an owner change writes the text a transaction names (TokenContractOwnerChange
+            // Not indexed by the owner or token owner as it is (ChangeOrder.IndexBy above bounds its keys): an owner change writes the text a transaction names (TokenContractOwnerChange
             // takes any string), LiteDB refuses an index key over 1,023 bytes and the write was lost on a node with the
             // index and kept on one without it (round 33 added them, round 34 drops them where a node built them).
             DropIndexOn(DbContext.DB_SmartContractStateTrei, RSRV_SCSTATE_TREI, "$.OwnerAddress");
@@ -516,6 +528,7 @@ namespace VerifiedXCore.Data
             DB_Privacy.Rollback();
             DB_BtcAttest.Rollback();
             VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.NoteScriptsWritten(); // vault key rows written in the rolled-back writes are gone
+            VerifiedXCore.Bitcoin.Attestation.GiveBackLocks.Forget(); // and locks, exits and their parts
             VerifiedXCore.Bitcoin.Attestation.BtcReportSignatures.ForgetSignerSets(); // so is a signer set written in them
         }
 
