@@ -209,7 +209,7 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>A one-connection TLS server with a self-signed certificate: answers one request line with a fixed reply.</summary>
-        private sealed class TlsServer : IDisposable
+        internal sealed class TlsServer : IDisposable
         {
             private readonly TcpListener _listener = TcpListener.Create(0); // both address families: "localhost" may resolve to either
             private readonly X509Certificate2 _certificate;

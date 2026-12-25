@@ -196,17 +196,25 @@ namespace VerifiedXCore.Utilities
         /// </summary>
         public static string? Refusal(HttpContext context)
         {
-            var remote = context.Connection.RemoteIpAddress;
-            var mapped = remote != null && remote.IsIPv4MappedToIPv6 ? remote.MapToIPv4() : remote;
-            if (mapped == null || !IPAddress.IsLoopback(mapped)) return NotThisMachine;
-            var notLocal = ApiRequestGuard.GetRejection(context.Request.Host.Value, context.Request.Headers["Origin"].ToString(),
-                context.Request.Headers["Sec-Fetch-Site"].ToString(), openApi: false);
-            if (notLocal != null) return notLocal;
+            if (NotFromThisMachine(context) is { } notLocal) return notLocal;
             var token = Token;
             if (token == null) return $"Operator endpoint — this node could not read or write its operator token ({TokenPath}).";
             if (!SameToken(context.Request.Headers[TokenHeader].ToString(), token))
                 return $"Operator endpoint — send this node's operator token in the {TokenHeader} header. It is in the file {TokenPath}, which only the node's own user can read.";
             return null;
+        }
+
+        /// <summary>
+        /// Why a request is not taken for one of a program on this machine, or null: the first two parts of <see cref="Refusal"/>. Whose
+        /// program it is stays open, so it opens no route: it is for what such a request is to be served before others (ContractRequestReads).
+        /// </summary>
+        internal static string? NotFromThisMachine(HttpContext context)
+        {
+            var remote = context.Connection.RemoteIpAddress;
+            var mapped = remote != null && remote.IsIPv4MappedToIPv6 ? remote.MapToIPv4() : remote;
+            if (mapped == null || !IPAddress.IsLoopback(mapped)) return NotThisMachine;
+            return ApiRequestGuard.GetRejection(context.Request.Host.Value, context.Request.Headers["Origin"].ToString(),
+                context.Request.Headers["Sec-Fetch-Site"].ToString(), openApi: false);
         }
 
         /// <summary>The command an operator runs for a route of theirs, with the token read from its file.</summary>
