@@ -178,6 +178,9 @@ namespace VerifiedXCore.Bitcoin.Services
             // suspended however long no block carries anything of it.
             var from = Math.Max(0, tip - window);
             foreach (var address in _earlierContacts.Keys.Where(latest.ContainsKey).ToList()) _earlierContacts.TryRemove(address, out _);
+            // An address given without a key is newer than the one kept, and stands once it has left the window too.
+            foreach (var (address, ip) in addressOnly)
+                if (_earlierContacts.TryGetValue(address, out var kept)) _earlierContacts[address] = (kept.PublicKey, ip);
             var others = VerifiedXCore.Services.ValidatorSeats.AllRows()
                 .Where(r => !latest.ContainsKey(r.Address) && (r.State != VerifiedXCore.Services.SeatState.Out || r.LastSignOfLifeHeight >= from)).ToList();
             foreach (var (address, contact) in ContactsBefore(others, addressOnly, from, tip)) latest[address] = contact;
@@ -259,8 +262,9 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>
-        /// What <see cref="SearchEarlier"/> found, "" for what it did not. An address the window gives again is taken out
-        /// (<see cref="SeatContactsV6"/>), so once it has left the window it is searched for anew, and found where it left.
+        /// What <see cref="SearchEarlier"/> found, "" for what it did not. A seat the window gives a key of again is taken out
+        /// (<see cref="SeatContactsV6"/>), so once it has left the window it is searched for anew, and found where it left. One the
+        /// window gives an address of alone keeps its entry, with that address.
         /// </summary>
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string PublicKey, string IPAddress)> _earlierContacts = new(StringComparer.Ordinal);
         private static readonly object _searchEarlier = new();

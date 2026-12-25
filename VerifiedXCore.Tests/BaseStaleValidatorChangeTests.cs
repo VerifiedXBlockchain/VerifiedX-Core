@@ -1868,6 +1868,34 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A seat that only votes was looked up below the window, and then moves with a heartbeat that leaves its key out. It is asked
+        /// at the new address, also once that heartbeat has left the window, on a node that ran all along as on one just started.
+        /// </summary>
+        [Fact]
+        public async Task ASeatThatMovedWithoutGivingItsKey_IsNotAskedAtTheAddressFoundBefore()
+        {
+            Set("FinalityVoteHeight", Seats); Set("FinalityEnforceHeight", Seats); Set("FinalityEpochBlocks", 50L);
+            var seats = New(10);
+            await Start(seats);
+            var voter = seats[0];
+            Task Votes(long h) => Apply(h, new[] { VoteTx(voter, h) });
+            for (var day = 0; day < 34; day++) await DayWithout(seats.Skip(1), Votes);
+            Assert.Equal((voter.Pub, voter.Ip), BaseSignerSetPolicy.SeatContactsV6(Tip)[voter.Vfx]);
+
+            var moved = Tx(voter, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT);
+            moved.Data = JsonConvert.SerializeObject(new { ValidatorAddress = voter.Vfx, IPAddress = "10.8.8.8", IsS3C = false });
+            await Apply(Tip + 5, new[] { moved });
+            var at = Tip;
+            Assert.Equal((voter.Pub, "10.8.8.8"), BaseSignerSetPolicy.SeatContactsV6(Tip)[voter.Vfx]);
+            for (var day = 0; day < 34; day++) await DayWithout(seats.Skip(1), Votes);
+            Assert.True(at < Tip - Window);
+            Assert.Equal((voter.Pub, "10.8.8.8"), BaseSignerSetPolicy.SeatContactsV6(Tip)[voter.Vfx]);
+            BaseSignerSetPolicy.ForgetContacts();
+            Assert.Equal((voter.Pub, "10.8.8.8"), BaseSignerSetPolicy.SeatContactsV6(Tip)[voter.Vfx]);
+            await StaysOnTheList(voter, seats[1]);
+        }
+
+        /// <summary>
         /// From the roll call a seat the others still hear is not suspended, however long no block carries anything of it. Its key
         /// is in the last block that did.
         /// </summary>
