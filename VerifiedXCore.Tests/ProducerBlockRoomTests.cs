@@ -67,9 +67,15 @@ namespace VerifiedXCore.Tests
 
         private static Key AKey()
         {
-            var key = new PrivateKey("secp256k1");
-            var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
-            return new Key(key, pub, AccountData.GetHumanAddress(pub));
+            while (true)
+            {
+                var key = new PrivateKey("secp256k1");
+                var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
+                // About one key in 50,000 has a public key that begins with two zero bytes, which this signer does not sign
+                // with ("ERROR"); a test that makes thousands of keys takes another.
+                if (SignatureService.CreateSignature("a key that signs", key, pub) != "ERROR")
+                    return new Key(key, pub, AccountData.GetHumanAddress(pub));
+            }
         }
 
         private static Key Funded(decimal balance = 1000M)
