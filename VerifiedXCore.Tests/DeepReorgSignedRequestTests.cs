@@ -52,7 +52,7 @@ namespace VerifiedXCore.Tests
             base.Dispose();
         }
 
-        private static VfxTx RequestOf(V who, string vault, decimal amount, long ageSeconds = 0)
+        private static VfxTx RequestOf(V who, string vault, decimal amount, long ageSeconds = 0, string? note = null)
         {
             var tx = new VfxTx
             {
@@ -60,6 +60,7 @@ namespace VerifiedXCore.Tests
                 TransactionType = TransactionType.VBTC_V2_WITHDRAWAL_REQUEST,
                 Data = JsonConvert.SerializeObject(new { Function = "VBTCWithdrawalRequest()", ContractUID = vault, BTCAddress = BtcDest, Amount = amount, FeeRate = 10, UniqueId = Guid.NewGuid().ToString("N") }),
             };
+            if (note != null) tx.Data = tx.Data[..^1] + ",\"Note\":" + JsonConvert.SerializeObject(note) + "}";
             tx.Fee = FeeCalcService.CalculateTXFee(tx);
             tx.Build();
             tx.Signature = SignatureService.CreateSignature(tx.Hash, who.Key, who.Pub);
@@ -137,6 +138,58 @@ namespace VerifiedXCore.Tests
             Assert.Equal(1, EscrowDebits(vault.Uid, Minter.Address, 0.0003M));
             Assert.Empty(await SignedRequestCarry.ResubmitDueAsync());
             Assert.Empty(SignedRequestCarry.Held());
+        }
+
+        /// <summary>
+        /// Text beside the request's fields that the pool refuses (ConsensusData.DateTextRefusal) does not keep a request this
+        /// validator signed for off the chain: below Globals.SameBlockReadsHeight, where blocks take it, it is put back, proposed
+        /// and mined as it is. From the height no block takes it, and it is not put back.
+        /// </summary>
+        [Fact]
+        public async Task ARequestThisValidatorSignedFor_IsPutBackAsItWasMined_WhateverTextItCarries_WhileBlocksTakeIt()
+        {
+            const string text = "/Date(9999999999999999)/";
+            var prior = (Globals.SameBlockReadsHeight, Globals.DataDatesAsTextHeight);
+            try
+            {
+                (Globals.SameBlockReadsHeight, Globals.DataDatesAsTextHeight) = (long.MaxValue, 1);
+                var vault = await CreateVault(H1 - 50, keyHolders: Signers);
+                await Start();
+                foreach (var block in AppliedBlocks) BlockchainData.GetBlocks().InsertSafe(block);
+                StateTreiStatusService.SetSynced(Tip);
+                var slot = Tip;
+                await StateSnapshotService.UpdateCycleAsync(slot, Globals.LastBlock.Hash);
+
+                var signedFor = RequestOf(Minter, vault.Uid, 0.0003M, note: text);
+                var unsigned = RequestOf(Minter, vault.Uid, 0.0001M, note: text);
+                await MineStored(signedFor);
+                Assert.True(FrostSignedWithdrawalEvidence.Record(vault.Uid, signedFor.Hash, "aa".PadLeft(64, 'a'), new[] { "aa:0" }));
+                for (var i = 0; i < FrostSigningAuthorization.WithdrawalSigningDepth; i++) await MineStored();
+                Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(slot));
+                Globals.LastBlock = new Block { Height = slot, Hash = BlockchainData.GetBlockByHeight(slot)!.Hash, Timestamp = TimeUtil.GetTime() };
+                using var electrum = new FakeElectrum(("a", true, 1M));
+
+                // The pool takes neither another such request, nor this one once blocks would refuse it.
+                Assert.StartsWith(TransactionValidatorService.UnreadableDataPrefix, (await TransactionValidatorService.VerifyTX(unsigned)).Item2);
+                Globals.SameBlockReadsHeight = slot + 1;
+                Assert.Empty(await SignedRequestCarry.ResubmitDueAsync());
+                Assert.StartsWith(TransactionValidatorService.UnreadableDataPrefix, Assert.Single(SignedRequestCarry.Held()).LastRefusal);
+
+                // One block before that it is put back, sent on and proposed.
+                Globals.SameBlockReadsHeight = slot + 2;
+                var put = await SignedRequestCarry.ResubmitDueAsync();
+                Assert.True(put.Count == 1 && put[0] == signedFor.Hash, $"not put back: {SignedRequestCarry.Held().FirstOrDefault()?.LastRefusal}");
+                Assert.Equal(new[] { signedFor.Hash }, _sent);
+                var proposed = Assert.Single(await TransactionData.ProcessTxPool());
+                Assert.Equal(signedFor.Hash, proposed.Hash);
+
+                // Mined again, its escrow stands and it is no longer held.
+                await MineStored(proposed);
+                Assert.Equal(1, EscrowDebits(vault.Uid, Minter.Address, 0.0003M));
+                Assert.Empty(await SignedRequestCarry.ResubmitDueAsync());
+                Assert.Empty(SignedRequestCarry.Held());
+            }
+            finally { (Globals.SameBlockReadsHeight, Globals.DataDatesAsTextHeight) = prior; }
         }
 
         /// <summary>

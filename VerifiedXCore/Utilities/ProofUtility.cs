@@ -953,10 +953,12 @@ namespace VerifiedXCore.Utilities
         {
             try
             {
-                //skip call because current winner is our node (unless it cannot verify private-tx proofs yet).
+                //skip call because current winner is our node (unless it cannot verify private-tx proofs yet, or is on
+                //probation: the other casters pass it over then, and this one would vote for another winner than theirs).
                 if (winningProof.Address == Globals.ValidatorAddress)
                 {
-                    return (Globals.ProofVerifierReady, null);
+                    return (Globals.ProofVerifierReady
+                        && !(BlockValidatorService.GetProbationStatus().Active && PassedOverOnProbation(winningProof.Address)), null);
                 }
 
                 var cleanIP = winningProof.IPAddress.Replace("::ffff:", "");
@@ -1081,7 +1083,7 @@ namespace VerifiedXCore.Utilities
                 // as ready; only an explicit "false" rejects.
                 try
                 {
-                    var prUri = $"http://{cleanIP}:{Globals.ValAPIPort}/valapi/validator/ProducerReady";
+                    var prUri = $"http://{cleanIP}:{Globals.ValAPIPort}/valapi/validator/ProducerReady?probation=true";
                     // A short answer within the timeout, body included; a longer one is not read further and counts as no answer.
                     var prBody = (await NodeHttp.GetForShortReplyAsync(prUri, ct, TimeSpan.FromMilliseconds(1500)))?.Trim().Trim('"').ToLowerInvariant();
                     if (prBody == "false" && !ct.IsCancellationRequested)
@@ -1090,6 +1092,8 @@ namespace VerifiedXCore.Utilities
                         ClearProofGenerationCache();
                         return (false, null);
                     }
+                    if (prBody == OnProbationAnswer && !ct.IsCancellationRequested && PassedOverOnProbation(winningProof.Address))
+                        return (false, null);
                 }
                 catch { /* unreachable/legacy — fall through to the block-fetch check */ }
 
@@ -1103,6 +1107,49 @@ namespace VerifiedXCore.Utilities
             }
 
             return (false, null);
+        }
+
+        /// <summary>What a node held back by its state probation alone answers a caster that asks whether it is ready.</summary>
+        public const string OnProbationAnswer = "probation";
+
+        /// <summary>
+        /// How many candidates on state probation a round passes over. Probation ends after so many blocks, so there must be
+        /// blocks while it runs. A node or two on probation are left out. When one fault put many on it, leaving out each of
+        /// them would cost every round the time to ask them all, and leave no candidate in the end.
+        /// </summary>
+        internal const int MaxPassedOverOnProbation = 2;
+
+        /// <summary>The candidates this round passed over for their probation, and whether they are taken now that no other is left.</summary>
+        private static readonly HashSet<string> _passedOver = new(StringComparer.Ordinal);
+        private static bool _passedOverAreTaken;
+
+        /// <summary>A round starts to look for a producer: nothing is passed over yet. Rounds do not add up, so casters that saw different candidates in one agree again in the next.</summary>
+        internal static void StartOfSearch()
+        {
+            _passedOver.Clear();
+            _passedOverAreTaken = false;
+        }
+
+        /// <summary>
+        /// Whether a candidate that is on state probation, and could produce but for that, is passed over. The first
+        /// <see cref="MaxPassedOverOnProbation"/> of a round are; the next one is taken.
+        /// </summary>
+        private static bool PassedOverOnProbation(string producer)
+        {
+            var passedOver = !_passedOverAreTaken && _passedOver.Count < MaxPassedOverOnProbation && _passedOver.Add(producer);
+            CasterLogUtility.Log($"ProducerReadyGate: {producer} is on state probation: {(passedOver ? "passed over this round" : "taken, too many are to leave them all out")}.", "PRODUCER-READY");
+            return passedOver;
+        }
+
+        /// <summary>Whether this round passed <paramref name="producer"/> over for its probation. It answered, so that is no failure to count against it.</summary>
+        internal static bool WasPassedOverOnProbation(string? producer) => producer != null && !_passedOverAreTaken && _passedOver.Contains(producer);
+
+        /// <summary>No other candidate is left: the ones passed over for their probation, which are taken from now on. Empty when there are none, or when they were taken already.</summary>
+        internal static IReadOnlyCollection<string> TakeThePassedOver()
+        {
+            if (_passedOverAreTaken) return Array.Empty<string>();
+            _passedOverAreTaken = true;
+            return _passedOver;
         }
 
         /// <summary>

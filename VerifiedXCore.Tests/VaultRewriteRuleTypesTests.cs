@@ -216,7 +216,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A vault creation goes through the same apply dispatcher as the dispatched types, but takes Mint() only: one
-        /// naming a rewrite of a stored vault is refused below the gate by the vault rule and from it by its own rules.
+        /// naming a rewrite of a stored vault is refused in a block below the gate by the vault rule and from it by its own
+        /// rules. Outside a block the state refuses it on both sides, since the vault exists, and the code it carries is not read.
         /// </summary>
         [Theory]
         [InlineData("Transfer()")]
@@ -226,15 +227,21 @@ namespace VerifiedXCore.Tests
             var vault = Vault();
             var creation = Rewrite(function, vault.Uid, vault.Swapped, TransactionType.VBTC_V2_CONTRACT_CREATE);
 
+            foreach (var tip in new Action[] { TipBelowGate, TipAtGate })
+            {
+                tip();
+                var (ok, why) = await Admit(creation);
+                Assert.False(ok);
+                Assert.Equal(LedgerIntegrityRules.VaultAlreadyMinted, why);
+            }
+            Assert.Equal(0, Reads(vault.Swapped));
+
             TipBelowGate();
-            var (okBelow, whyBelow) = await Admit(creation);
+            var (okBelow, whyBelow) = await InBlock(creation, Gate - 1);
             Assert.False(okBelow);
             Assert.Equal(CodeRefusal, whyBelow);
 
             TipAtGate();
-            var (ok, why) = await Admit(creation);
-            Assert.False(ok);
-            Assert.NotEqual(CodeRefusal, why);
             var (okBlock, whyBlock) = await InBlock(creation, Gate);
             Assert.False(okBlock);
             Assert.NotEqual(CodeRefusal, whyBlock);

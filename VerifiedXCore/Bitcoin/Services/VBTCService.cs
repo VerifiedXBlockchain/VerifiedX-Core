@@ -2075,17 +2075,22 @@ namespace VerifiedXCore.Bitcoin.Services
         /// yields the single-shape (ContractUID, Amount) pair. A hybrid Data (multi Function PLUS
         /// top-level ContractUID) deliberately parses as single — that matches how pre-gate nodes
         /// validate/apply it, and post-gate the validator rejects the hybrid shape outright.
-        /// Empty list on parse failure. Mirrors <see cref="GetVbtcV2TransferOutflows"/>.
+        /// Empty list on parse failure. Mirrors <see cref="GetVbtcV2TransferOutflows"/>. From
+        /// <see cref="Globals.SameBlockReadsHeight"/> (judged at <paramref name="height"/>, the tip + 1 when not given) read as
+        /// the request's own rules read it. With <paramref name="asWritten"/> every string is kept as written at any height: for
+        /// what a node decides for itself, never for a verdict on a block.
         /// </summary>
-        public static List<(string ScUid, decimal Amount)> GetVbtcV2WithdrawalOutflows(Transaction tx)
+        public static List<(string ScUid, decimal Amount)> GetVbtcV2WithdrawalOutflows(Transaction tx, long? height = null, bool asWritten = false)
         {
+            var judged = height ?? ((Globals.LastBlock?.Height ?? 0) + 1);
             var outflows = new List<(string, decimal)>();
             try
             {
                 if (tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_REQUEST || string.IsNullOrEmpty(tx.Data))
                     return outflows;
 
-                var jobj = JObject.Parse(tx.Data);
+                var jobj = asWritten ? ConsensusData.ParseObjectNoDates(tx.Data)
+                    : judged >= Globals.SameBlockReadsHeight ? ConsensusData.ParseObjectNoDates(tx.Data, judged) : JObject.Parse(tx.Data);
                 var function = jobj["Function"]?.ToObject<string>();
                 var scUID = jobj["ContractUID"]?.ToObject<string>();
 
