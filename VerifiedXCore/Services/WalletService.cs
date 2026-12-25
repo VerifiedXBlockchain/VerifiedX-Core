@@ -481,6 +481,7 @@ namespace VerifiedXCore.Services
 
         public static async Task SendReserveTransaction(Transaction txRequest, ReserveAccount account, bool noLockUp = false)
         {
+            var seen = TransactionData.Reconciles; // a reconcile between the insert and the balance write is made good after it
             if(!string.IsNullOrEmpty(Globals.ValidatorAddress))
             {
                 await TransactionData.AddToPool(txRequest);
@@ -493,6 +494,7 @@ namespace VerifiedXCore.Services
                 {
                     ReserveAccount.UpdateLocalBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount), txRequest.Amount);
                 }
+                await TransactionData.ReconcileIfMoved(txRequest.FromAddress, seen);
                 await P2PValidatorClient.SendTXMempool(txRequest);//send directly to adjs
             }
             else
@@ -507,6 +509,7 @@ namespace VerifiedXCore.Services
                 {
                     ReserveAccount.UpdateLocalBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount), txRequest.Amount);
                 }
+                await TransactionData.ReconcileIfMoved(txRequest.FromAddress, seen);
                 await P2PClient.SendTXMempool(txRequest);//send out to mempool
             }
         }

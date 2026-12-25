@@ -249,6 +249,28 @@ namespace VerifiedXCore.Data
         /// </summary>
         internal static async Task ReconcileReserveWallet(string? address)
         {
+            Interlocked.Increment(ref _reconciles);
+            try { await Reconcile(address); }
+            finally { Interlocked.Increment(ref _reconciles); }
+        }
+
+        /// <summary>
+        /// Raised as a reconcile begins and once it has written: a send of this wallet's reserve that saw it move between its
+        /// insert and its balance write works the reserve out again itself (<see cref="ReconcileIfMoved"/>), as a reconcile in
+        /// between counted the row already and its own write then took it off a second time.
+        /// </summary>
+        private static long _reconciles;
+        internal static long Reconciles => Interlocked.Read(ref _reconciles);
+        internal static async Task ReconcileIfMoved(string? address, long seen)
+        {
+            if (Reconciles != seen) await ReconcileReserveWallet(address);
+        }
+
+        /// <summary>Test seam: runs in this node's own sends of a reserve between the insert and the balance write.</summary>
+        internal static Func<Task>? BeforeOwnBalanceWriteForTests;
+
+        private static async Task Reconcile(string? address)
+        {
             if (string.IsNullOrEmpty(address) || ReserveAccount.GetReserveAccountSingle(address) is not { } reserve) return;
             if (StateData.GetSpecificAccountStateTrei(address) is not { } state) return;
             var pool = GetPool();
@@ -400,10 +422,13 @@ namespace VerifiedXCore.Data
         /// </summary>
         public static async Task<string?> SubmitOwnRecover(Transaction transaction)
         {
+            var seen = Reconciles;
             if (!await AddToPool(transaction))
                 return "this node's mempool did not take it";
             await AddTxToWallet(transaction, true);
+            if (BeforeOwnBalanceWriteForTests is { } between) await between();
             ReserveAccount.UpdateOnlyBalance(transaction.FromAddress, transaction.Fee + transaction.Amount);
+            await ReconcileIfMoved(transaction.FromAddress, seen);
             return (await VerifiedXCore.P2P.P2PClient.SendTXMempoolAndHear(transaction)).NoneTookReason() is { } noneTook
                 ? $"{noneTook}. It waits in this node's mempool only"
                 : null;

@@ -2088,6 +2088,27 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A reconcile of the reserve's wallet runs while this node's own Recover() is sent, between its insert and its balance
+        /// write: the reconcile counts the row as waiting, and the send's write would take its fee off a second time; the send
+        /// sees the reconcile and works the figures out again, so the fee is off once.
+        /// </summary>
+        [Fact]
+        public async Task AReconcileDuringASend_LeavesTheFeeTakenOffOnce()
+        {
+            var state = StateData.GetSpecificAccountStateTrei(_owner.Address)!;
+            await ReserveAccount.SaveReserveAccount(new ReserveAccount { Address = _owner.Address, PublicKey = _owner.Vault.Pub, RecoveryAddress = _owner.RecoveryAddress, AvailableBalance = state.Balance, LockedBalance = state.LockedBalance });
+            var recover = Recover(_owner, 0);
+            recover.TransactionRating = TransactionRating.A;
+            recover.TransactionStatus = TransactionStatus.Pending;
+            var prior = TransactionData.BeforeOwnBalanceWriteForTests;
+            TransactionData.BeforeOwnBalanceWriteForTests = () => TransactionData.ReconcileReserveWallet(_owner.Address);
+            try { await TransactionData.SubmitOwnRecover(recover); }
+            finally { TransactionData.BeforeOwnBalanceWriteForTests = prior; }
+            Assert.True(InPool(recover));
+            Assert.Equal(state.Balance - recover.Fee, ReserveAccount.GetReserveAccountSingle(_owner.Address)!.AvailableBalance);
+        }
+
+        /// <summary>
         /// This node's own Recover() runs past its ten minutes and a proposal finds it dead and removes it: the fee goes back to the
         /// reserve's wallet balance there too, once, while a newer payment of the same reserve, still waiting, keeps what it took
         /// and what it locks. Worked out again, the figures stay the same. This node's own way into the pool removes a reserve's
