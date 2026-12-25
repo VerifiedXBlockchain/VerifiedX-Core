@@ -38,8 +38,11 @@ namespace VerifiedXCore.Services
         /// <summary>This node's own clock, in seconds: it only goes forward. Test seam.</summary>
         internal static Func<long> Seconds = () => Environment.TickCount64 / 1000;
         private static long _listeningFrom = -1, _highestTip = -1, _prunedAtEpoch = -1, _relayTarget = -1, _mempoolReadAt = -1;
-        /// <summary>Goes up when a second vote of a voter is heard: a proof its first one was part of is judged again.</summary>
-        private static long _secondVotes;
+        /// <summary>
+        /// Goes up, once it is done, when something a proof may stand on is taken back: a second vote of a voter is heard, or what was
+        /// passed on is forgotten. The committee is then judged again, though the tip is the same.
+        /// </summary>
+        private static long _takenBack;
         /// <summary>The votes for <see cref="_relayTarget"/> still to pass on, those begun first; null before they are chosen.</summary>
         private static List<Passing>? _toRelay;
 
@@ -66,7 +69,7 @@ namespace VerifiedXCore.Services
             if (tip + SeatRollCall.LongestWindowBlocks < Globals.SeatRollCallHeight) return;
             var held = Votes.AddOrUpdate((vote.Voter, vote.TargetEpoch), _ => new[] { new HeardVote(vote, tip) },
                 (_, held) => held.Length >= 2 ? held : held.Append(new HeardVote(vote, tip)).ToArray());
-            if (held.Length > 1) Interlocked.Increment(ref _secondVotes);
+            if (held.Length > 1) Interlocked.Increment(ref _takenBack);
         }
 
         /// <summary>
@@ -83,6 +86,7 @@ namespace VerifiedXCore.Services
                 _listeningFrom = _highestTip = tip;
                 PassedOn.Clear();                                                                 // by the tip it had then
                 Offered.Clear();
+                Interlocked.Increment(ref _takenBack);
             }
             var newest = FinalityVoteService.TargetEpochAt(tip);
             if (tip - _highestTip > CaughtUpBlocks)
@@ -316,14 +320,14 @@ namespace VerifiedXCore.Services
         /// <item>A voter known to have signed two votes for a checkpoint does not count, nor one whose bond is gone by now: the
         /// committee may hold only votes no block can carry.</item>
         /// </list>
-        /// Read from blocks below the tip and from votes whose time is over, so it stays as it is while the chain stands still.
+        /// Read from blocks below the tip and from votes whose time is over, so while the chain stands still it changes only when something it stands on is taken back.
         /// </summary>
         internal static string? CommitteeHoldsBackVotes(long tipHeight)
         {
             if (!SeatRollCall.Active(tipHeight + 1) || Finality.LastFinal() is not { } final) return null;
             if (FinalityVote.EpochOf(tipHeight) - final.Epoch < Globals.FinalityCensorshipEpochs) return null;
-            // Every member's probe asks, several times a block: judged once a tip, and again when a voter's second vote is heard.
-            var at = $"{tipHeight}|{Globals.LastBlock?.Hash}|{final.Epoch}|{Interlocked.Read(ref _secondVotes)}";
+            // Every member's probe asks, several times a block: judged once a tip, and again when something it stands on is taken back.
+            var at = $"{tipHeight}|{Globals.LastBlock?.Hash}|{final.Epoch}|{Interlocked.Read(ref _takenBack)}";
             lock (JudgeLock)
             {
                 if (_judged is { } known && known.At == at) return known.Proof;

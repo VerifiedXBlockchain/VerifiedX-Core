@@ -344,6 +344,30 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// This node holds a proof. Its chain is set back by more than a checkpoint and comes back to the same tip, and it is not asked
+        /// meanwhile. It forgot what it had passed on, so it holds no proof any more, until the committee holds votes back for three
+        /// more checkpoints.
+        /// </summary>
+        [Fact]
+        public async Task ARollbackToTheSameTipAgain_TakesTheProofBack()
+        {
+            await NetworkWithCommittee();
+            var due = new List<(FinalityVotePool.Received Vote, long At)>();
+            await RunCommittee(Opens(70) + 1, _ => _seats, Dishonest(Carrying.EveryOther), due: due);
+            var tip = Globals.LastBlock;
+            Assert.EndsWith("epochs 69, 67, 65", Finality.CommitteeCensorsVotes(tip.Height) ?? "");
+            Assert.False((await Probe(Office)).Ack);
+            Globals.LastBlock = BlockchainData.GetBlockByHeight(Opens(67) - 1)!;                  // for one look of its loop
+            await FinalityVoteService.StepAsync();
+            Globals.LastBlock = tip;
+            NotBlamed(tip.Height);
+            var answer = await Probe(Office);
+            Assert.True(answer.Ack, answer.Reason);
+            await RunCommittee(Opens(76) + 1, _ => _seats, Dishonest(Carrying.EveryOther), due: due);
+            Assert.EndsWith("epochs 75, 73, 71", Finality.CommitteeCensorsVotes(Globals.LastBlock.Height) ?? "");
+        }
+
+        /// <summary>
         /// The blocks after each checkpoint come so fast that every vote is heard too late to be passed on. A committee that carries none is
         /// replaced all the same: so many voters do not hide theirs.
         /// </summary>
