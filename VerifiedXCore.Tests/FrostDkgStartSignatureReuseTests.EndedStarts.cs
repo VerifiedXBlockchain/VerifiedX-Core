@@ -175,10 +175,14 @@ namespace VerifiedXCore.Tests
             });
             Assert.Equal((limit, 30), (answers.Count(a => a == HttpStatusCode.OK), answers.Count(a => a == HttpStatusCode.TooManyRequests)));
             Assert.Equal(limit, made);
+            // More of them in the minutes after it, until there are more than its leader's room holds.
+            for (var ended = limit; ended <= FrostSessionStorage.MaxDkgStartsAskedForFeePerLeader; ended++)
+            {
+                if (ended % limit == 0) checks.Now += 61_000;
+                Assert.Equal(HttpStatusCode.OK, (await EndAnother()).Status);
+            }
             Assert.Equal(FrostSessionStorage.MaxDkgStartsAskedForFeePerLeader, FrostSessionStorage.DkgStartsAskedForFeeCount);
             Assert.Single(FrostSessionStorage.SignersOfDkgStartAskedForFee(refused.SessionId, owner.Address));
-            checks.Now += 61_000;
-            Assert.Equal(HttpStatusCode.OK, (await EndAnother()).Status);
         }
 
         /// <summary>
