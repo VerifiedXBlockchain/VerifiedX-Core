@@ -114,6 +114,33 @@ namespace VerifiedXCore.Tests
             Assert.Null(HDWallet.HDWalletData.GetHDWallet());
         }
 
+        /// <summary>
+        /// An address that has nothing but a contract, which it owns or minted, is one that was used. To tell, a restore reads no other's contracts,
+        /// and of the address's own no code and none after the first.
+        /// </summary>
+        [Fact]
+        public async Task AnAddressWithAContractAlone_IsRestored_WithoutReadingOthersContracts()
+        {
+            void Contract(string uid, string owner, string minter, bool managed = true) =>
+                SmartContractStateTrei.GetSCST().InsertSafe(new SmartContractStateTrei { SmartContractUID = uid, ContractData = "x", OwnerAddress = owner, MinterAddress = minter, MinterManaged = managed });
+            for (var i = 0; i < 300; i++) Contract($"other{i}:1", "xSomeoneElse", "xSomeoneElse");
+            Contract("owned:1", AddressAt(PhraseSeed, 2), "xSomeoneElse");
+            Contract("minted:1", "xSomeoneElse", AddressAt(PhraseSeed, 4));
+            for (var i = 0; i < 50; i++) Contract($"ownedToo{i}:1", AddressAt(PhraseSeed, 2), "xSomeoneElse");
+            for (var i = 0; i < 50; i++) Contract($"sentOn{i}:1", "xSomeoneElse", AddressAt(PhraseSeed, 6), managed: false); // nothing is left for its minter to do
+            var (db, counted) = CountedStore.InPlaceOf(DbContext.DB_SmartContractStateTrei, DbContext.RSRV_DB_SCSTATE_TREI);
+            DbContext.DB_SmartContractStateTrei = db;
+
+            var result = await HDWallet.HDWalletData.RestoreHDWallet(Phrase);
+
+            Assert.Contains("2 previously used address(es) restored", result);
+            Assert.Equal(5, HDWallet.HDWalletData.GetHDWallet()!.Nonce);
+            Assert.True(await InWallet(AddressAt(PhraseSeed, 2)));
+            Assert.True(await InWallet(AddressAt(PhraseSeed, 4)));
+            Assert.InRange(counted.WithCode(DbContext.RSRV_SCSTATE_TREI), 52, 60); // (those it restores then)
+            Assert.InRange(counted.Read(DbContext.RSRV_SCSTATE_TREI), 102, 170);
+        }
+
         [Fact]
         public async Task ExtraSpaceWalletWithFunds_ItsAddressesAreRestoredAlongsideTheRealWallet()
         {

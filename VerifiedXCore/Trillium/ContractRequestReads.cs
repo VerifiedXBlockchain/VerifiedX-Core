@@ -23,7 +23,8 @@ namespace VerifiedXCore.Trillium
     /// worked on at a time. One that finds no room waits there, holding no thread, and is told the node is busy once that took
     /// <see cref="DoorWaitMs"/>, with nothing done for it yet.
     /// Both go round the callers (<see cref="RemoteIp.Group"/>), so one caller's many requests do not keep another's waiting, and this
-    /// machine's own (<see cref="Request.Own"/>), its owner's wallet, find room and a place however many others ask.
+    /// machine's own (<see cref="Request.Own"/>), its owner's wallet, find room and a place however many others ask: they are a caller of
+    /// their own, apart from what a proxy on this machine passes on for others.
     /// What waits here holds nothing a block needs: no lock, and no query of the state (SmartContractStateTrei.OneByOne).
     /// What a read leaves in memory stops the whole node while it is cleared, so even a few of them make a block take several times as
     /// long: none begins while a block is judged or applied, for as long as a request can wait for that (<see cref="GivesWayMs"/>).
@@ -73,6 +74,7 @@ namespace VerifiedXCore.Trillium
             public bool Own;
             public Endpoint? Route;
             public bool Ended;
+            public CancellationToken Aborted; // its caller went away
             public long GaveWayMs, WaitedMs;
             public readonly TaskCompletionSource<bool> LetIn = new(TaskCreationOptions.RunContinuationsAsynchronously);
         }
@@ -96,6 +98,28 @@ namespace VerifiedXCore.Trillium
         internal static long WaitedMs => Current.Value is { } request ? Interlocked.Read(ref request.WaitedMs) : 0;
 
         /// <summary>
+        /// Whether the caller of the request on this flow went away: its answer reaches nobody. For who goes from one contract to another, to
+        /// stop between two. A read is not refused for it: many callers take one that failed for an answer.
+        /// </summary>
+        internal static bool CallerGone => Current.Value is { Ended: false } request && request.Aborted.IsCancellationRequested;
+
+        /// <summary>
+        /// Does a read as a request of <paramref name="caller"/>'s does its own, so that it takes a place in turn with the others: for work that
+        /// goes on after the request that began it, over as many contracts as somebody else names. It takes no request's room.
+        /// </summary>
+        internal static T As<T>(string caller, Func<T> read)
+        {
+            var (before, request) = (Current.Value, new Request { Caller = caller });
+            Current.Value = request;
+            try { return read(); }
+            finally
+            {
+                End(request);
+                Current.Value = before;
+            }
+        }
+
+        /// <summary>
         /// A place to read contract code in, until disposed; the caller waits for it here. Null, at once, when no request waits for the read,
         /// when it judges or applies a block or a transaction, and inside a read that has a place. <paramref name="forItself"/>:
         /// <see cref="ContractReadScope.ForItself"/> as the caller found it, when it has set a contract's own clock since.
@@ -109,8 +133,11 @@ namespace VerifiedXCore.Trillium
             lock (Gate)
             {
                 if (request.Ended) return null; // work a request began and left running: a validator's block loop, say
-                if (request.Route != null) Routes.Add(request.Route);
-                CountInside(request);
+                if (request.Route != null)
+                {
+                    Routes.Add(request.Route);
+                    CountInside(request);
+                } // (who has none did not come by the door: As)
                 var caller = Of(request.Caller);
                 if (caller.Reading == 0 && caller.Waiting == 0) caller.Served = _turn;
                 if (_reading < Places) Give(caller);
@@ -242,12 +269,16 @@ namespace VerifiedXCore.Trillium
             if (Callers.TryGetValue(caller, out var c) && c is { Inside: 0, AtDoor: 0, Reading: 0, Waiting: 0 }) Callers.Remove(caller);
         }
 
+        /// <summary>What a proxy adds to a request it passes on: one on this machine may name this machine as its host too.</summary>
+        private static readonly string[] PassedOn = { "X-Forwarded-For", "Forwarded", "X-Real-IP" };
+
         /// <summary>Works on a request once there is room for it, its reads taking places; false when it was not worked on (<see cref="Busy"/>).</summary>
         private static async Task<bool> RunAsync(HttpContext context, Func<Task> work)
         {
+            var own = OperatorRoutes.NotFromThisMachine(context) == null && !PassedOn.Any(context.Request.Headers.ContainsKey);
             var request = new Request
             {
-                Caller = RemoteIp.Group(context.Connection.RemoteIpAddress) ?? "", Own = OperatorRoutes.NotFromThisMachine(context) == null, Route = context.GetEndpoint(),
+                Caller = own ? "own" : RemoteIp.Group(context.Connection.RemoteIpAddress) ?? "", Own = own, Route = context.GetEndpoint(), Aborted = context.RequestAborted,
             };
             if (!await EnterAsync(request, context.RequestAborted)) return false;
             Current.Value = request;
