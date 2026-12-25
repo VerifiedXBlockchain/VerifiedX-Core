@@ -6,9 +6,9 @@ using VfxTx = VerifiedXCore.Models.Transaction;
 namespace VerifiedXCore.Tests
 {
     /// <summary>
-    /// From WithdrawalMatchBudgetHeight a held exit's taken cancel and a held withdrawal's are closed in one order, by how long each cancel
-    /// has waited: exits are not closed before plain withdrawals. An allowance with room for one close closes the one that waited
-    /// longest, and the other in the next block; the exit's close counts its own charge.
+    /// From WithdrawalMatchBudgetHeight a held exit's taken cancel and a held withdrawal's on the same vault are closed in one order, by how
+    /// long each cancel has waited: exits are not closed before plain withdrawals. An allowance with room for one close closes the one that
+    /// waited longest, and the other in the next block; the exit's close counts its own charge.
     /// </summary>
     public partial class BtcAttest12_BridgeExitTests
     {
@@ -23,8 +23,7 @@ namespace VerifiedXCore.Tests
             {
                 BtcWithdrawalSigner.SettleBlocksOverride = 10;
                 var (vault, lockId, burn) = await AHoldersBurn();
-                var other = await CreateVault(Tip + 1);
-                await Deposit(other.Script, 1_000_000);
+                var other = (Uid: vault, Script: (NBitcoin.Script?)null); // the same vault: within a vault the cancel that waited longest is closed first
                 (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.ExitCancelBeforePinHeight, Globals.VreeActivationHeight, Globals.WithdrawalMatchBudgetHeight) = (1, 1, 1, 1, 1);
                 while (IsLook(Tip + 1) || IsLook(Tip + 2) || IsLook(Tip + 3) || IsLook(Tip + 4) || IsLook(Tip + 5) || IsLook(Tip + 6)) await Apply(Tip + 1);
                 BtcWithdrawals.PinBudgetStartsUsedForTests = 50_000; // held, both

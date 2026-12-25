@@ -74,5 +74,52 @@ namespace VerifiedXCore.Tests
             }
             finally { (BtcWithdrawals.PinBudgetStartsUsedForTests, BtcWithdrawals.ClosesStartUsedForTests) = (null, null); RestoreMatchHeights(prior); }
         }
+
+        /// <summary>
+        /// One vault whose every close counts the whole allowance (5,000 kept payments to the address its requests ask for): 40 of its
+        /// cancels taken, then an honest cancel on another vault. The vaults' order in a round turns with the block's height, so the honest
+        /// cancel is closed within as many blocks as there are vaults with closes waiting, not as many as there are cancels before it.
+        /// </summary>
+        [Fact]
+        public async Task OneVaultsCostlyCloses_HoldAnotherVaultsCancelNoLongerThanTheVaultsWithClosesWaiting()
+        {
+            const int before = 40, kept = 5_000;
+            var prior = DevnetMatchHeights();
+            (Globals.VaultShortfallSharedFromStartHeight, Globals.TakeoverPayoutBoundHeight) = (1, 1);
+            try
+            {
+                await Start();
+                var attacker = await CreateVault(Tip + 1, keyHolders: Signers);
+                await MineAndReport(Pay(null, Enumerable.Range(0, 40).Select(_ => (attacker.Script, 5_000_000L)).ToArray()));
+                await ValidThenApply(Tip + 1, TransferTo(attacker.Uid, 1M, Signers[0]));
+                var honest = await CreateVault(Tip + 1, keyHolders: Signers);
+                await MineAndReport(Pay(null, Enumerable.Range(0, 4).Select(_ => (honest.Script, 5_000_000L)).ToArray()));
+                await ValidThenApply(Tip + 1, TransferTo(honest.Uid, 0.1M, Signers[1]));
+                for (var i = 0; i < kept; i++)
+                    BtcAttestStore.SavePayment(new VaultPaymentRow
+                    {
+                        Txid = NBitcoin.Crypto.Hashes.DoubleSHA256(System.Text.Encoding.UTF8.GetBytes($"{attacker.Uid}|{i}")).ToString(), SmartContractUID = attacker.Uid, TxHex = "",
+                        Inputs = new List<string> { new string('a', 64) + ":" + i }, InputSats = 2_000, BitcoinHeight = 1, SeenAtVfxHeight = Tip,
+                        Outputs = new List<BtcTxOutput> { new() { ScriptHex = Destination.ToHex(), Sats = 546 } },
+                    });
+                (Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight, Globals.WithdrawalMatchBudgetHeight) = (1, 1, 1);
+                Assert.False(BtcWithdrawals.IsLargeVault(attacker.Uid, Tip + 1, null));
+                while (Tip % BtcAttestRules.TakeRetryBlocks != 1) await Apply(Tip + 1);
+                BtcWithdrawals.PinBudgetStartsUsedForTests = 1_000_000;
+                var flood = Enumerable.Range(0, before).Select(_ => RequestBy(Signers[0], attacker.Uid, 100_000, 5)).ToArray();
+                await ValidThenApply(Tip + 1, flood);
+                var mine = RequestBy(Signers[1], honest.Uid, 100_000, 5);
+                await ValidThenApply(Tip + 1, mine);
+                BtcWithdrawals.ClosesStartUsedForTests = BtcWithdrawals.CloseAllowance; // the cancels' blocks close nothing
+                await ValidThenApply(Tip + 1, flood.Select(t => Cancel(Signers[0], attacker.Uid, t.Hash)).ToArray());
+                await ValidThenApply(Tip + 1, Cancel(Signers[1], honest.Uid, mine.Hash));
+                (BtcWithdrawals.ClosesStartUsedForTests, BtcWithdrawals.PinBudgetStartsUsedForTests) = (null, null);
+                var blocks = 0;
+                while (blocks < before + 5 && Row(mine, honest.Uid).State == VaultWithdrawalState.Waiting) { await Apply(Tip + 1); blocks++; }
+                Assert.Equal(VaultWithdrawalState.Cancelled, Row(mine, honest.Uid).State);
+                Assert.True(blocks <= 2, $"the honest cancel closed after {blocks} blocks, behind {before} costly cancels on one vault");
+            }
+            finally { (BtcWithdrawals.PinBudgetStartsUsedForTests, BtcWithdrawals.ClosesStartUsedForTests) = (null, null); RestoreMatchHeights(prior); }
+        }
     }
 }
