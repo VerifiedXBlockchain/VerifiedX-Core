@@ -441,13 +441,19 @@ namespace VerifiedXCore.Data
         {
             // Mapped by the pool's own mapper, as a Find maps a row (text kept as stored).
             var mapper = DbContext.DB_Mempool?.Mapper ?? LiteDB.BsonMapper.Global;
-            return pool.Query().Where(filter)
+            var rows = pool.Query().Where(filter)
                 .Select(WaitingRowFields)
                 .ToEnumerable()
                 .Select(doc => mapper.ToObject<Transaction>(doc))
                 .Select(x => new WaitingRow(x.Id, x.Hash, x.FromAddress, x.TransactionType, x.Amount, x.Fee, x.Nonce, x.Signature, x.TransactionRating))
                 .ToList();
+            Interlocked.Add(ref _waitingRowsReadForTests, rows.Count);
+            return rows;
         }
+
+        /// <summary>How many waiting rows <see cref="WaitingRows"/> has read (tests).</summary>
+        internal static long WaitingRowsReadForTests => Interlocked.Read(ref _waitingRowsReadForTests);
+        private static long _waitingRowsReadForTests;
 
         private static readonly LiteDB.BsonExpression WaitingRowFields =
             LiteDB.BsonExpression.Create("{ _id, Hash, FromAddress, TransactionType, Amount, Fee, Nonce, Signature, TransactionRating }");

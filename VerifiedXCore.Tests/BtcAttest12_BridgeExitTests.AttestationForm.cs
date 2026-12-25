@@ -263,6 +263,13 @@ namespace VerifiedXCore.Tests
                 Burner = "0x" + new string('c', 40), MinPayoutSats = 2_100_000_000_000_000, BaseBlockNumber = 99_999_999,
             }, 9_999_999, keys.Select(k => new BurnAttestations.SeatSignature { Signer = k.Address, Signature = Signed(k) })));
             Holds(burn, 120_000);
+            // Its claim alone, every field at its longest, is within the claim's part.
+            var claimAlone = BurnAttestations.ToData(new BurnAttestations.Claim
+            {
+                BurnHash = "0x" + new string('a', 64), BurnType = BurnAttestations.BtcExit, AmountSats = 2_100_000_000_000_000, Destination = "bc1p" + new string('q', 86),
+                Burner = "0x" + new string('c', 40), MinPayoutSats = 2_100_000_000_000_000, BaseBlockNumber = 99_999_999,
+            }, 9_999_999, Array.Empty<BurnAttestations.SeatSignature>());
+            Assert.InRange(claimAlone.Length, 1, BtcAttestTxValidator.MostCharsOfABurnClaim);
 
             // A re-key of 512 participants with possession terms (an S3C vault's move).
             var proof = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.BuildProof(Guid.NewGuid().ToString("N") + ":1790600001", new string('a', 64), "bc1p" + new string('q', 58), keys[0].Address,

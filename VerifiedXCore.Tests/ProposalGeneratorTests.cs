@@ -168,7 +168,7 @@ namespace VerifiedXCore.Tests
         {
             // Each pool in stores of its own, the last pool's removed: a long run keeps one pool's stores at a time.
             try { DbContext.CloseDB(); } catch { }
-            if (Globals.CustomPath != _tempRoot && Globals.CustomPath is { } last)
+            if (Globals.CustomPath is { } last && last != _tempRoot && last.StartsWith(_tempRoot, StringComparison.Ordinal))
                 try { Directory.Delete(last, recursive: true); } catch (IOException) { } // left to the run's end
             Globals.CustomPath = Path.Combine(_tempRoot, $"pool{pool}x{slower}") + Path.DirectorySeparatorChar;
             Directory.CreateDirectory(Globals.CustomPath);

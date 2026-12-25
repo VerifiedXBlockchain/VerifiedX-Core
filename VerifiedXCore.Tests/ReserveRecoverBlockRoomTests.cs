@@ -855,21 +855,23 @@ namespace VerifiedXCore.Tests
             MempoolSizeUtility.MaxCandidatesCheckedPerBlock = 10;
             try
             {
-                // Each within the admission size limit, taken by a peer a few seconds inside the rule, and dead by the
-                // producer's pass after the wait.
+                // Each within the admission size limit, taken by a peer ten seconds inside the rule (its unlock time set as it is
+                // made, so however long the others take to be admitted), and dead by the producer's pass after the wait.
                 var now = TimeUtil.GetTime();
-                var unlock = TimeUtil.GetReserveTime(-3) + 4;
-                var dying = Enumerable.Range(0, 40).Select(i =>
+                var dying = new List<Transaction>();
+                for (var i = 0; i < 40; i++)
                 {
                     var r = NewReserve();
-                    return Sign(new Transaction
+                    var tx = Sign(new Transaction
                     {
                         FromAddress = r.Address, ToAddress = AccountData.GetHumanAddress(NewKey().Pub), Amount = (0.1M).ToNormalizeDecimal(), Nonce = 0,
-                        TransactionType = TransactionType.TX, UnlockTime = unlock,
+                        TransactionType = TransactionType.TX, UnlockTime = TimeUtil.GetReserveTime(-3) + 10,
                         Data = JsonConvert.SerializeObject(new { Pad = new string('p', 28_000) }),
                     }, r.Vault, now - 3000 + i);
-                }).ToList();
-                foreach (var tx in dying) Assert.True(await PeerTakes(tx));
+                    Assert.True(await PeerTakes(tx));
+                    dying.Add(tx);
+                }
+                var unlock = dying.Max(t => t.UnlockTime!.Value);
                 while (TimeUtil.GetReserveTime(-3) <= unlock) await Task.Delay(200);
                 Assert.All(dying, tx => Assert.NotNull(ClockRules.ProducerRefusal(tx)));
                 Assert.True(dying.Sum(MempoolSizeUtility.CandidateBytes) > MempoolSizeUtility.PriorityLaneBytes);
@@ -1385,5 +1387,106 @@ namespace VerifiedXCore.Tests
             Assert.Equal(new[] { first.Hash }, (await TransactionData.ProcessTxPool()).Select(x => x.Hash));
             Assert.True(InPool(second));
         }
+
+        /// <summary>
+        /// Many waiting transactions of one sender: a proposal judges each beside what it took of that sender, and does not read
+        /// the sender's other waiting rows for each of them, so a candidate's look does not grow with what its sender has waiting.
+        /// </summary>
+        [Theory]
+        [InlineData(100)]
+        [InlineData(600)]
+        public async Task OneSendersManyWaiting_AreNotEachJudgedBesideAllTheOthers(int count)
+        {
+            var sender = Funded(1_000_000M);
+            var now = TimeUtil.GetTime();
+            for (var i = 0; i < count; i++)
+                Pooled(Sign(new Transaction
+                {
+                    FromAddress = sender.Address, ToAddress = AccountData.GetHumanAddress(NewKey().Pub), Amount = (0.01M).ToNormalizeDecimal(), Nonce = i,
+                    TransactionType = TransactionType.TX,
+                }, (sender.Key, sender.Pub), now - 600 + i % 500));
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            var before = TransactionData.WaitingRowsReadForTests;
+
+            var chosen = await TransactionData.ProcessTxPool();
+
+            Assert.NotEmpty(chosen);
+            Assert.Equal(0, TransactionData.WaitingRowsReadForTests - before);
+        }
+
+        /// <summary>
+        /// Fields of Globals that end in Height but follow the node as it runs (a validator's last block, the height its validator
+        /// list was synced to) are no rules: the tip going on several blocks, with the field set to it each time, reads no waiting
+        /// row's text again.
+        /// </summary>
+        [Theory]
+        [InlineData(nameof(Globals.ValidatorLastBlockHeight))]
+        [InlineData(nameof(Globals.ValidatorListSyncedHeight))]
+        public async Task AFieldThatFollowsTheTip_DoesNotMakeTheProducerReadRowsAgain(string field)
+        {
+            var info = typeof(Globals).GetField(field)!;
+            var prior = (long)info.GetValue(null)!;
+            try
+            {
+                var now = TimeUtil.GetTime();
+                foreach (var tx in Enumerable.Range(0, 20).Select(i => Paying(Funded(), now - 100 + i))) Assert.True(await PeerTakes(tx));
+                await TransactionData.ProcessTxPool();
+                var before = CandidateFacts.ReadsForTests;
+                for (var block = 0; block < 5; block++)
+                {
+                    Globals.LastBlock = new Block { Height = Globals.LastBlock.Height + 1, Hash = $"next{block}" };
+                    info.SetValue(null, Globals.LastBlock.Height);
+                    await TransactionData.ProcessTxPool();
+                }
+                Assert.Equal(before, CandidateFacts.ReadsForTests);
+            }
+            finally { info.SetValue(null, prior); }
+        }
+
+        /// <summary>
+        /// Every long field of Globals named *Height that the node assigns outside its start-up (the network heights, the config,
+        /// Program, the custom network's heights) is either left out of the rule heights the producer's facts follow, or listed
+        /// as a rule set at run time, each with its reason (CandidateFacts.FollowsTheNode, CandidateFacts.RulesSetAtRunTime).
+        /// </summary>
+        [Fact]
+        public void EveryHeightTheNodeSetsAtRunTime_IsLeftOutOrNamedAsARule()
+        {
+            var root = Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(SourceFile()))!, "VerifiedXCore");
+            var startUp = new[] { "GlobalsNetworkHeights.cs", Path.Combine("Config", "Config.cs"), "Program.cs" };
+            var longHeights = typeof(Globals).GetFields(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)
+                .Where(f => f.FieldType == typeof(long) && f.Name.EndsWith("Height", StringComparison.Ordinal)).Select(f => f.Name).ToHashSet();
+            var assigned = new SortedSet<string>(StringComparer.Ordinal);
+            foreach (var file in Directory.EnumerateFiles(root, "*.cs", SearchOption.AllDirectories))
+            {
+                var relative = Path.GetRelativePath(root, file);
+                if (relative.Split(Path.DirectorySeparatorChar)[0] is "bin" or "obj" || startUp.Contains(relative)) continue;
+                var tree = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(File.ReadAllText(file));
+                string? NameOf(Microsoft.CodeAnalysis.CSharp.Syntax.ExpressionSyntax e) => e switch
+                {
+                    Microsoft.CodeAnalysis.CSharp.Syntax.MemberAccessExpressionSyntax m when m.Expression.ToString() is "Globals" or "VerifiedXCore.Globals" => m.Name.Identifier.Text,
+                    Microsoft.CodeAnalysis.CSharp.Syntax.IdentifierNameSyntax i when relative.StartsWith("Globals", StringComparison.Ordinal) => i.Identifier.Text,
+                    _ => null,
+                };
+                foreach (var node in tree.GetRoot().DescendantNodes())
+                {
+                    var target = node switch
+                    {
+                        Microsoft.CodeAnalysis.CSharp.Syntax.AssignmentExpressionSyntax a => NameOf(a.Left),
+                        Microsoft.CodeAnalysis.CSharp.Syntax.PostfixUnaryExpressionSyntax p => NameOf(p.Operand),
+                        Microsoft.CodeAnalysis.CSharp.Syntax.PrefixUnaryExpressionSyntax p when p.OperatorToken.Text is "++" or "--" => NameOf(p.Operand),
+                        Microsoft.CodeAnalysis.CSharp.Syntax.ArgumentSyntax g when g.RefKindKeyword.Text is "ref" or "out" => NameOf(g.Expression),
+                        _ => null,
+                    };
+                    if (target != null && longHeights.Contains(target)) assigned.Add(target);
+                }
+            }
+            Assert.Contains(nameof(Globals.ValidatorLastBlockHeight), assigned); // the search finds what it is for
+            var named = CandidateFacts.FollowsTheNode.Keys.Concat(CandidateFacts.RulesSetAtRunTime.Keys).ToHashSet();
+            Assert.Empty(assigned.Where(n => !named.Contains(n)));
+            Assert.All(CandidateFacts.FollowsTheNode.Concat(CandidateFacts.RulesSetAtRunTime), kv => Assert.False(string.IsNullOrWhiteSpace(kv.Value)));
+            Assert.Contains(nameof(Globals.CertEnforceHeight), CandidateFacts.RulesSetAtRunTime.Keys);
+        }
+
+        private static string SourceFile([System.Runtime.CompilerServices.CallerFilePath] string path = "") => path;
     }
 }
