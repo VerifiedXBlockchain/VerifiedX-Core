@@ -281,8 +281,7 @@ namespace VerifiedXCore.Data
 		/// <remarks><paramref name="onlyMissing"/>: a contract this wallet already holds a copy of is not read again; what is kept beside that copy (a vault's own record) is saved from it where it is missing.</remarks>
 		public static async Task RestoreSmartContractsForAddress(string address, bool onlyMissing = false)
 		{
-			var scStateTrei = SmartContractStateTrei.GetSCST();
-			var scs = scStateTrei.Find(x => x.OwnerAddress == address || (x.MinterAddress == address && x.MinterManaged == true)).ToList();
+			var scs = SmartContractStateTrei.OwnedOrManagedInTheStoresEyes(address);
 
 			if (scs.Count() > 0)
 			{

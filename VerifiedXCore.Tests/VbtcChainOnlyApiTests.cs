@@ -217,6 +217,26 @@ namespace VerifiedXCore.Tests
             Assert.DoesNotContain(all, x => (string?)x["SmartContractUID"] == Nft);                           // vaults only
         }
 
+        /// <summary>The list of the contracts gives the latest of a contract's withdrawals, and how many there are; its history gives all. For the list they are read once.</summary>
+        [Fact]
+        public async Task ContractList_GivesTheLatestWithdrawalsOfAContract()
+        {
+            for (var i = 1; i <= 30; i++) MinedRequest($"req-{i:00}", 4_000 + i, VBTCWithdrawalStatus.Completed, completed: true, completionHash: $"complete-{i:00}");
+            MinedRequest("req-open", 4_990, VBTCWithdrawalStatus.Requested, completed: false);
+            var asked = 0;
+            DbContext.DB_VBTCWithdrawalRequests = WatchedStore.InPlaceOf(DbContext.DB_VBTCWithdrawalRequests, DbContext.RSRV_DB_VBTC_WITHDRAWAL_REQUESTS, (call, collection) =>
+            {
+                if ((call, collection) == ("Query", DbContext.RSRV_VBTC_WITHDRAWAL_REQUESTS)) asked++;
+            });
+            var c = Assert.Single((JArray)JObject.Parse(await _api.GetContractList(_owner.Address))["Contracts"]!);
+            Assert.Equal(2, asked); // one read of a contract's rows: those under its id, and those whose id is too long for the index
+            Assert.Equal(Enumerable.Range(11, 20).Select(i => $"req-{i:00}"), c["WithdrawalHistory"]!.Select(h => (string)h["RequestHash"]!));
+            Assert.Equal(30, (int)c["WithdrawalHistoryCount"]!);
+            Assert.Equal(("req-open", 4_990), ((string?)c["ActiveWithdrawalRequestHash"], (int)c["WithdrawalRequestBlock"]!));
+            Assert.Equal((int)VBTCWithdrawalStatus.Requested, (int)c["WithdrawalStatus"]!);
+            Assert.Equal(30, JObject.Parse(await _api.GetWithdrawalHistory(Vault))["WithdrawalHistory"]!.Count());
+        }
+
         [Fact]
         public void PrepareCompleteWithdrawalRaw_TakesTheDepositAddressFromChain()
         {
