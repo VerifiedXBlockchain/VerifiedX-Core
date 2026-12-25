@@ -561,7 +561,7 @@ namespace VerifiedXCore.Tests
         [InlineData(12)]
         public void ARandomHistoryOfBlocks_GivesTheSameCommitments_FoldedThroughTheEpochOrNot(int seed)
         {
-            CheckpointAccumulator.FoldBudget = 3 + seed % 23;                // folds stop inside heights, often
+            CheckpointAccumulator.FoldBudget = (3 + seed % 23) * CheckpointAccumulator.RowUnit;                // folds stop inside heights, often
             var (folds, passes) = (CheckpointAccumulator.FoldsForTests, CheckpointAccumulator.RowsPassedForTests);
             var folded = History(seed, fold: true);
             Assert.True(CheckpointAccumulator.FoldsForTests > folds);
@@ -622,11 +622,11 @@ namespace VerifiedXCore.Tests
 
             // More than a fold's budget in one block: folded a budget at a time, the next fold going on inside the height, and
             // then the next block's keys.
-            At(Gate + 21, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, CheckpointAccumulator.FoldBudget + 10)
+            At(Gate + 21, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, CheckpointAccumulator.FoldBudget / CheckpointAccumulator.RowUnit + 10)
                 .Select(i => new AccountStateTrei { Key = $"xBig{i:D5}", Balance = 2M }).ToList()));
             var big = CheckpointAccumulator.KeysFoldedForTests;
             Start(Gate + 22);
-            Assert.Equal(CheckpointAccumulator.FoldBudget, CheckpointAccumulator.KeysFoldedForTests - big);
+            Assert.Equal(CheckpointAccumulator.FoldBudget / CheckpointAccumulator.RowUnit, CheckpointAccumulator.KeysFoldedForTests - big);
             Assert.Equal(Gate + 21, CheckpointAccumulator.FoldedToForTests()!.Value.PartialHeight);    // stopped inside the height
             Write(Gate + 22, 0, 10);
             var after = CheckpointAccumulator.KeysFoldedForTests;
@@ -753,7 +753,7 @@ namespace VerifiedXCore.Tests
         [InlineData(108)]
         public void ARandomHistoryWithKeysTheCollationTakesAsOne_GivesTheSameCommitments_FoldedOrNot(int seed)
         {
-            CheckpointAccumulator.FoldBudget = 3 + seed % 23;                // folds stop inside heights, often
+            CheckpointAccumulator.FoldBudget = (3 + seed % 23) * CheckpointAccumulator.RowUnit;                // folds stop inside heights, often
             var (folds, passes) = (CheckpointAccumulator.FoldsForTests, CheckpointAccumulator.RowsPassedForTests);
             var folded = History(seed, fold: true, variants: true);
             Assert.True(CheckpointAccumulator.FoldsForTests > folds);
@@ -812,7 +812,7 @@ namespace VerifiedXCore.Tests
             System.Collections.Generic.List<string> Run()
             {
                 var commitments = new System.Collections.Generic.List<string> { Checkpoint(Gate).Commitment };
-                CheckpointAccumulator.FoldBudget = 5;
+                CheckpointAccumulator.FoldBudget = (5) * CheckpointAccumulator.RowUnit;
                 var (folds, keys) = (CheckpointAccumulator.FoldsForTests, CheckpointAccumulator.KeysFoldedForTests);
                 At(Gate + 1, () =>
                 {
@@ -1109,7 +1109,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void AFoldReadsABoundedNumberOfRowsToChoose_WhateverTheBacklog()
         {
-            CheckpointAccumulator.FoldBudget = 8_192;
+            CheckpointAccumulator.FoldBudget = (8_192) * CheckpointAccumulator.RowUnit;
             Checkpoint(Gate);
             const int perBlock = 5_000;
             CheckpointAccumulator.FoldForTests = false;
@@ -1125,8 +1125,8 @@ namespace VerifiedXCore.Tests
             finally { CheckpointAccumulator.FoldForTests = null; }
             var (keys, chosen) = (CheckpointAccumulator.KeysFoldedForTests, CheckpointAccumulator.RowsChosenFromForTests);
             Start(Gate + 4);
-            Assert.InRange(CheckpointAccumulator.RowsChosenFromForTests - chosen, CheckpointAccumulator.FoldBudget, CheckpointAccumulator.FoldBudget + 2 * 512);
-            Assert.Equal(CheckpointAccumulator.FoldBudget, CheckpointAccumulator.KeysFoldedForTests - keys);   // a budget's keys
+            Assert.InRange(CheckpointAccumulator.RowsChosenFromForTests - chosen, CheckpointAccumulator.FoldBudget / CheckpointAccumulator.RowUnit, CheckpointAccumulator.FoldBudget / CheckpointAccumulator.RowUnit + 2 * 512);
+            Assert.Equal(CheckpointAccumulator.FoldBudget / CheckpointAccumulator.RowUnit, CheckpointAccumulator.KeysFoldedForTests - keys);   // a budget's keys
             // The block before whole (5,000 within three quarters of the budget), then the backlog from its first height.
             Assert.Equal(new[] { (Gate + 1, Gate, Gate + 1), (Gate + 3, Gate + 3, -1L) }, CheckpointAccumulator.FoldedRunsForTests());
             for (var b = 5; b <= 9; b++) Start(Gate + b);
@@ -1229,10 +1229,10 @@ namespace VerifiedXCore.Tests
         [InlineData(-1)]
         public void ExactlyTheBudgetAtTheFirstHeight_TheRowsAboveAreNotSkipped(int off)
         {
-            CheckpointAccumulator.FoldBudget = 1_000;
+            CheckpointAccumulator.FoldBudget = (1_000) * CheckpointAccumulator.RowUnit;
             Checkpoint(Gate);
             var trei = StateData.GetAccountStateTrei();
-            At(Gate + 1, () => trei.InsertBulkSafe(Enumerable.Range(0, CheckpointAccumulator.FoldBudget + off).Select(i => new AccountStateTrei { Key = $"xE{i:D5}", Balance = 1M }).ToList()));
+            At(Gate + 1, () => trei.InsertBulkSafe(Enumerable.Range(0, CheckpointAccumulator.FoldBudget / CheckpointAccumulator.RowUnit + off).Select(i => new AccountStateTrei { Key = $"xE{i:D5}", Balance = 1M }).ToList()));
             At(Gate + 2, () => trei.InsertBulkSafe(Enumerable.Range(0, 5).Select(i => new AccountStateTrei { Key = $"xAbove{i}", Balance = 1M }).ToList()));
             for (var b = 3; b <= 9; b++) Start(Gate + b);   // the start of Gate + 2 never folded: a catch-up
             Assert.NotNull(CheckpointAccumulator.FoldedToForTests());
@@ -1247,7 +1247,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void AHeightTooLargeForOneFold_IsFoldedInParts_AndTheCheckpointReadsOnlyTheRest()
         {
-            CheckpointAccumulator.FoldBudget = 100;
+            CheckpointAccumulator.FoldBudget = (100) * CheckpointAccumulator.RowUnit;
             Checkpoint(Gate);
             At(Gate + 6, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, 350).Select(i => new AccountStateTrei { Key = $"xPartOf{i:D3}", Balance = 1M }).ToList()));
             StartWithoutFold(Gate + 7);                                                          // left behind: a backlog, folded by the budget
@@ -1274,7 +1274,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void AnEpochsFolds_AreDeletedAPartAtATimeByTheNextEpochsFolds_NotByItsCheckpoint()
         {
-            CheckpointAccumulator.FoldBudget = 50;
+            CheckpointAccumulator.FoldBudget = (50) * CheckpointAccumulator.RowUnit;
             Checkpoint(Gate);
             for (var b = 1; b <= 9; b++)
             {
@@ -1365,7 +1365,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void FoldsTakenBack_ArePutBackABudgetAtATime_AndFoldingWaitsForThem()
         {
-            CheckpointAccumulator.FoldBudget = 30;
+            CheckpointAccumulator.FoldBudget = (30) * CheckpointAccumulator.RowUnit;
             Checkpoint(Gate);
             for (var b = 1; b <= 4; b++)
             {
@@ -1407,7 +1407,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void AFoldsBudget_CountsTheWorkOfItsRows_NotTheirNumber()
         {
-            CheckpointAccumulator.FoldBudget = 1_000;
+            CheckpointAccumulator.FoldBudget = (1_000) * CheckpointAccumulator.RowUnit;
             Checkpoint(Gate);
             At(Gate + 1, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, 120).Select(i => new AccountStateTrei
             {
@@ -1421,7 +1421,7 @@ namespace VerifiedXCore.Tests
             var (folded, read) = (CheckpointAccumulator.KeysFoldedForTests, CheckpointAccumulator.RowsChosenFromForTests);
             Start(Gate + 3);
             var first = CheckpointAccumulator.KeysFoldedForTests - folded;
-            Assert.InRange(first, 1, 1_000 / each + 1);                                         // what the budget's work takes, not 120
+            Assert.InRange(first, 1, CheckpointAccumulator.FoldBudget / each + 1);               // what the budget's work takes, not 120
             // And what it reads is sized by the rows' work too: about one part ahead of what it takes, not 512 large rows.
             Assert.InRange(CheckpointAccumulator.RowsChosenFromForTests - read, first, first + CheckpointAccumulator.PartWork / each + 1);
             for (var b = 4; b <= 9; b++) Start(Gate + b);
@@ -1461,7 +1461,7 @@ namespace VerifiedXCore.Tests
         {
             System.Collections.Generic.List<string> Run()
             {
-                CheckpointAccumulator.FoldBudget = budget;
+                CheckpointAccumulator.FoldBudget = (budget) * CheckpointAccumulator.RowUnit;
                 var commitments = new System.Collections.Generic.List<string> { Checkpoint(Gate).Commitment };
                 At(Gate + 1, () =>
                 {
@@ -1752,7 +1752,7 @@ namespace VerifiedXCore.Tests
         [InlineData(80_000, 1)]
         public void ARowWithATextIdMadeAgainInTheOtherCase_IsHashedUnderItsOwnSpelling(int text, int budget)
         {
-            CheckpointAccumulator.FoldBudget = budget;
+            CheckpointAccumulator.FoldBudget = (budget) * CheckpointAccumulator.RowUnit;
             var ledger = DbContext.DB_SmartContractStateTrei.GetCollection(VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.CollectionName);
             BsonDocument Row(string id, decimal balance, long h) => new() { ["_id"] = id, ["ContractUid"] = "u", ["Fat"] = new string('f', text), ["Address"] = "x", ["Balance"] = balance, ["LastModifiedHeight"] = h };
             At(Gate - 40, () => ledger.Insert(Row("led-a", 1M, Gate - 40)));
@@ -1937,7 +1937,7 @@ namespace VerifiedXCore.Tests
         [InlineData(false)]
         public void ALargeRowPendingAndWrittenInTheCheckpointsOwnBlock_IsTakenInOnce(bool writtenAgain)
         {
-            CheckpointAccumulator.LargeRowWork = 1;
+            CheckpointAccumulator.LargeRowWork = 1 * CheckpointAccumulator.RowUnit;
             At(Gate - 40, () => StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei
             {
                 Key = "xLarge", Balance = 1M,
@@ -1967,7 +1967,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void PendingLargeKeys_AreFoldedWithSpareBudget_InTheirOrder_ReadAsFarAsTheBudgetTakes()
         {
-            CheckpointAccumulator.LargeRowWork = 1;
+            CheckpointAccumulator.LargeRowWork = 1 * CheckpointAccumulator.RowUnit;
             string Key(int i) => $"xQueue{i:D3}";
             At(Gate - 40, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, 300).Select(i => new AccountStateTrei
             {
@@ -1983,14 +1983,16 @@ namespace VerifiedXCore.Tests
             HashSet<string> InState(int state) => later.FindAll().Where(e => e["State"].AsInt32 == state).Select(e => e["Key"].AsString).ToHashSet();
             var first = Enumerable.Range(0, 150).Select(Key).ToHashSet();
 
-            CheckpointAccumulator.FoldBudget = 150;                     // each row passed costs one: nothing to spare
+            var pass = CheckpointAccumulator.WorkOf(DbContext.DB_AccountStateTrei.GetCollection(DbContext.RSRV_ASTATE_TREI).FindOne(BsonExpression.Create("Key = @0", Key(0)))) / 8
+                + CheckpointAccumulator.RowUnit;                                                   // what passing a large row met first costs
+            CheckpointAccumulator.FoldBudget = (int)(150 * pass);                                  // each row passed costs that: nothing to spare
             Pay(Gate + 1, Enumerable.Range(0, 150));
             Start(Gate + 2);
             Pay(Gate + 2, Enumerable.Range(150, 150));
             Start(Gate + 3);
             Assert.Equal(300, InState(1).Count);                          // all Pending
 
-            CheckpointAccumulator.FoldBudget = 60;
+            CheckpointAccumulator.FoldBudget = (60) * CheckpointAccumulator.RowUnit;
             var (chosen, folded) = (CheckpointAccumulator.RowsChosenFromForTests, CheckpointAccumulator.LaterFoldedForTests);
             Start(Gate + 4);                                              // an empty block: all of it to spare
             var foldedNow = InState(2);
@@ -1999,14 +2001,14 @@ namespace VerifiedXCore.Tests
             Assert.Subset(first, foldedNow);                              // the longest waiting first
             Assert.InRange(CheckpointAccumulator.RowsChosenFromForTests - chosen, foldedNow.Count, 2 * (60 / 2 + 1));
 
-            CheckpointAccumulator.FoldBudget = foldedNow.Count;           // passed again, costing one each: nothing to spare
+            CheckpointAccumulator.FoldBudget = (foldedNow.Count) * CheckpointAccumulator.RowUnit;           // passed again, costing one each: nothing to spare
             At(Gate + 5, () =>
             {
                 foreach (var k in foldedNow) { var a = Account(k); a.Balance += 1M; StateData.GetAccountStateTrei().UpdateSafe(a); }
             });
             Start(Gate + 6);
             Assert.True(foldedNow.SetEquals(InState(3)));                 // Pending again
-            CheckpointAccumulator.FoldBudget = 60;
+            CheckpointAccumulator.FoldBudget = (60) * CheckpointAccumulator.RowUnit;
             Start(Gate + 7);
             var foldedThen = InState(2);
             Assert.NotEmpty(foldedThen);
@@ -2029,7 +2031,7 @@ namespace VerifiedXCore.Tests
         [InlineData(false)]
         public void AnEntryWhoseRowIsNoLongerLarge_IsDropped_ByASpareFold_OrByTheCheckpoint(bool spareFold)
         {
-            CheckpointAccumulator.LargeRowWork = 1;
+            CheckpointAccumulator.LargeRowWork = 1 * CheckpointAccumulator.RowUnit;
             At(Gate - 40, () => StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei
             {
                 Key = "xShrinks", Balance = 1M,
@@ -2065,7 +2067,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void AFoldedEntryWhoseRowShrinksInTheCheckpointsOwnBlock_IsDropped()
         {
-            CheckpointAccumulator.LargeRowWork = 1;
+            CheckpointAccumulator.LargeRowWork = 1 * CheckpointAccumulator.RowUnit;
             At(Gate - 40, () => StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei
             {
                 Key = "xShrinksLate", Balance = 1M,
@@ -2157,25 +2159,23 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Two accounts written twice in an epoch, one whose rows cost seven units and one eight: written again, the first is
-        /// folded where it is met (FoldWhereMetWork), the second passed by its mark, with an entry.
+        /// Two accounts written twice in an epoch, one whose rows cost at most the line (FoldWhereMetWork) and one just over it:
+        /// written again, the first is folded where it is met, the second passed by its mark, with an entry.
         /// </summary>
         [Fact]
-        public void AKeyOfSevenUnits_IsFoldedWhereMet_AndOneOfEight_IsPassedByItsMark()
+        public void AKeyAtTheLine_IsFoldedWhereMet_AndOneJustOverIt_IsPassedByItsMark()
         {
-            int TokensFor(long units)
-            {
-                for (var n = 0; ; n++)
-                    if (CheckpointAccumulator.WorkOf(BsonMapper.Global.ToDocument(new AccountStateTrei { Key = "xW", Balance = 1M, TokenAccounts = Tokens(n) })) == units) return n;
-            }
+            long WorkWith(int n) => CheckpointAccumulator.WorkOf(BsonMapper.Global.ToDocument(new AccountStateTrei { Key = "xW", Balance = 1M, TokenAccounts = Tokens(n) }));
             System.Collections.Generic.List<TokenAccount> Tokens(int n) => Enumerable.Range(0, n).Select(t => TokenAccount.CreateTokenAccount($"uid-{t}", $"T{t}", $"T{t}", 1M, 0, Gate - 40)).ToList();
-            var (seven, eight) = (TokensFor(7), TokensFor(8));
+            var eight = Enumerable.Range(0, 10_000).First(n => WorkWith(n) > CheckpointAccumulator.FoldWhereMetWork);
+            var seven = eight - 1;
             At(Gate - 40, () =>
             {
                 StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = "xSeven", Balance = 1M, TokenAccounts = Tokens(seven) });
                 StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = "xEight", Balance = 1M, TokenAccounts = Tokens(eight) });
             });
-            Assert.Equal(7, CheckpointAccumulator.WorkOf(StateData.GetAccountStateTrei().Query().Where(x => x.Key == "xSeven").ToList().Select(a => BsonMapper.Global.ToDocument(a)).Single()));
+            Assert.InRange(CheckpointAccumulator.WorkOf(StateData.GetAccountStateTrei().Query().Where(x => x.Key == "xSeven").ToList().Select(a => BsonMapper.Global.ToDocument(a)).Single()),
+                CheckpointAccumulator.FoldWhereMetWork - 8, CheckpointAccumulator.FoldWhereMetWork);
             Checkpoint(Gate);
             void Pay(long h) => At(h, () => { foreach (var k in new[] { "xSeven", "xEight" }) { var a = Account(k); a.Balance += 1M; StateData.GetAccountStateTrei().UpdateSafe(a); } });
             Pay(Gate + 1);
@@ -2196,7 +2196,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void AFoldedEntryWhoseRowIsUnchanged_IsKeptByTheCheckpoint()
         {
-            CheckpointAccumulator.LargeRowWork = 1;
+            CheckpointAccumulator.LargeRowWork = 1 * CheckpointAccumulator.RowUnit;
             At(Gate - 40, () => StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei
             {
                 Key = "xStays", Balance = 1M,
@@ -2246,7 +2246,7 @@ namespace VerifiedXCore.Tests
         public void TakingBackEntriesOfFoldsThatFoldLargeKeysWithSpareBudget_DoNotPileUp()
         {
             CheckpointAccumulator.LargeRowWork = 0;                                              // every row is large: passed, then folded with budget to spare
-            CheckpointAccumulator.FoldBudget = 100;
+            CheckpointAccumulator.FoldBudget = (100) * CheckpointAccumulator.RowUnit;
             var undo = DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.UndoCollection);
             Checkpoint(Gate);
             var most = 0;
@@ -2264,7 +2264,7 @@ namespace VerifiedXCore.Tests
                 else
                 {
                     Assert.True(CheckpointAccumulator.StaleEntriesDeletedForTests > deleted, "the folds deleted none of the epoch before's entries");
-                    Assert.InRange(undo.Count(), 1, most + 2 * CheckpointAccumulator.FoldBudget);
+                    Assert.InRange(undo.Count(), 1, most + 2 * CheckpointAccumulator.FoldBudget / CheckpointAccumulator.RowUnit);
                 }
             }
         }
@@ -2305,7 +2305,7 @@ namespace VerifiedXCore.Tests
             At(Gate - 40, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, 300).Select(i => new AccountStateTrei { Key = $"xH{i:D4}", Balance = 1M }).ToList()));
             accounts.AddRange(Enumerable.Range(0, 300).Select(i => $"xH{i:D4}"));
             // Accounts that hold tokens, large for the folds here (LargeRowWork), written again in many blocks: the folds pass them.
-            CheckpointAccumulator.LargeRowWork = 1;
+            CheckpointAccumulator.LargeRowWork = 1 * CheckpointAccumulator.RowUnit;
             var large = Enumerable.Range(0, 8).Select(i => $"xL{i:D2}").ToList();
             At(Gate - 40, () => StateData.GetAccountStateTrei().InsertBulkSafe(large.Select(k => new AccountStateTrei
             {

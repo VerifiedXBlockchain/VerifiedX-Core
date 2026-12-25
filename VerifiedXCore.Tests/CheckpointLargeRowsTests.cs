@@ -143,7 +143,7 @@ namespace VerifiedXCore.Tests
         public async Task CheapRowsWrittenTwice_InFullBlocks_LeaveNothingToTheCheckpoint()
         {
             const int perBlock = 180, sets = 10;
-            CheckpointAccumulator.FoldBudget = 200;
+            CheckpointAccumulator.FoldBudget = (200) * CheckpointAccumulator.RowUnit;
             var vault = Uid("vault0");
             VaultLedgerEntry Row(long i, long h) => new() { Id = VaultLedgerStore.EntryId(vault, "R" + i.ToString("D33")), ContractUid = vault, Address = "R" + i.ToString("D33"), Balance = 0.0001M * (h % 7 + 1), LastModifiedHeight = h };
             await Apply(Gate + 1);
@@ -211,7 +211,8 @@ namespace VerifiedXCore.Tests
         public async Task ABurntLargeContractsRowId_GivenToTheNextContract_IsHashedUnderItsOwnKey(bool restart)
         {
             SmartContractStateTrei Contract(string uid, int kb) => new() { SmartContractUID = uid, OwnerAddress = Address("owner"), MinterAddress = Address("owner"), ContractData = new string('c', kb * 1024) };
-            CheckpointAccumulator.FoldBudget = 2;                                                // no spare budget: the entry stays Pending to the checkpoint
+            CheckpointAccumulator.FoldBudget = (2) * CheckpointAccumulator.RowUnit;                                                // no spare budget: the entry stays Pending to the checkpoint
+            CheckpointAccumulator.LargeRowWork = CheckpointAccumulator.RowUnit;                  // so that the contract is large (text costs little)
             await Apply(Gate + 1);
             var h = Gate + 2;
             await Apply(h); At(h, () => SmartContractStateTrei.GetSCST().InsertSafe(Contract("uid-large", 80)));

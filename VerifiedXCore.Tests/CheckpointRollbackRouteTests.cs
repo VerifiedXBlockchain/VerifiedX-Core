@@ -68,7 +68,7 @@ namespace VerifiedXCore.Tests
             Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null)), false));
             (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height,
              Globals.CommitmentAccumulatorHeight, Globals.CheckpointFoldHeight) = (102, 5, 103, 104, 105, 105);
-            CheckpointAccumulator.FoldBudget = 2;                                    // folds stop inside heights and leave rows behind
+            CheckpointAccumulator.FoldBudget = (2) * CheckpointAccumulator.RowUnit;                                    // folds stop inside heights and leave rows behind
             foreach (var b in AppliedBlocks)
                 if (BlockchainData.GetBlockByHeight(b.Height) == null) BlockchainData.GetBlocks().InsertSafe(b);
             StateTreiStatusService.SetSynced(Tip);

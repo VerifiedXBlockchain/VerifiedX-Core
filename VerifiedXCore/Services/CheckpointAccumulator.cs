@@ -67,15 +67,25 @@ namespace VerifiedXCore.Services
         /// ask more than the budget, and what the folds cannot reach is left to the checkpoint. A start that folds a full block
         /// of 18,450 ledger rows took 5.0 s of CPU on average, 5.3 s at most (eight starts, measured on a busy machine).
         /// </summary>
-        internal static int FoldBudget = 24_576;
+        internal static int FoldBudget = 24_576 * RowUnit;
+        /// <summary>
+        /// The work of a small row (<see cref="WorkOf"/>): a ledger row or an account that holds nothing costs this, and every
+        /// other row its cost in sixteenths of one, so that a row about a fifth dearer than a small one costs a fifth more.
+        /// </summary>
+        internal const int RowUnit = 16;
+        /// <summary>
+        /// The rows' worth of entries a fold puts back when folds are taken back, or deletes of an earlier epoch's, at most:
+        /// the budget in small rows (an entry is one key's).
+        /// </summary>
+        private static int FoldEntries => Math.Max(1, FoldBudget / RowUnit);
         /// <summary>At most about how much work of rows a fold holds read from one collection ahead of what it takes (<see cref="WorkOf"/>).</summary>
-        internal const int PartWork = 4_096;
+        internal const int PartWork = 4_096 * RowUnit;
         /// <summary>
         /// The work above which a fold does not fold a row where it meets it (<see cref="LaterCollection"/>): an account holding
         /// about 4,000 values, a contract with a few long vote topics. The rows a block writes in numbers (payments, ledger
         /// entries) are far below it.
         /// </summary>
-        internal static int LargeRowWork = 64;
+        internal static int LargeRowWork = 64 * RowUnit;
         /// <summary>
         /// The work of a key's rows up to which a fold folds a row where it meets it though its key was folded already in the
         /// epoch (above it the row is passed for one unit and its key folded once later). Passing costs a unit more than
@@ -85,7 +95,7 @@ namespace VerifiedXCore.Services
         /// does too. Of the lines from one to sixteen units, over full blocks of rows of one to 321 units each written in two,
         /// three or all of an epoch's blocks, this one leaves the fewest keys to the checkpoint.
         /// </summary>
-        internal static int FoldWhereMetWork = 7;
+        internal static int FoldWhereMetWork = 7 * RowUnit;
         /// <summary>The seeks one read transaction of the rows' store serves (<see cref="ReadKeys"/>).</summary>
         internal const int SeeksPerReadTransaction = 2_000;
         /// <summary>Test seam: false turns the fold off (each checkpoint then reads all its epoch's keys, as before).</summary>
@@ -292,20 +302,32 @@ namespace VerifiedXCore.Services
         private static string HeightPlace(long height) => height.ToString("D20", CultureInfo.InvariantCulture);
 
         /// <summary>
-        /// The work a row costs a fold, in units the budget counts (<see cref="FoldBudget"/>): one, and one more for every 64 values
-        /// it holds and every kilobyte of its text, so that a row holding a thousand token entries costs about as much as the
-        /// hundred and fifty small rows it takes as long to read and hash. From the row alone, the same on every node.
+        /// The work a row costs a fold, in the units the budget counts (<see cref="FoldBudget"/>), from the row alone and in
+        /// integers, the same on every node: a small row's (<see cref="RowUnit"/>), and one more unit for every 4 values it holds
+        /// beyond 8 (its fields and the items of its arrays, at every depth), every 1,024 characters of its text and binary, and
+        /// every 64 characters of its key beyond 64. Measured (CPU, Release, a row folded where it is met against a ledger row's
+        /// 0.32 ms): a value costs about 0.002 to 0.0026 ms, a kilobyte of text about 0.003 to 0.005 ms, and a long key about
+        /// half a small row more for every thousand characters, so that no row costs less here than its time in small rows.
         /// </summary>
-        internal static long WorkOf(BsonDocument row) => 1 + Values(row) / 64;
-
-        private static long Values(BsonValue value) => value.Type switch
+        internal static long WorkOf(BsonDocument row)
         {
-            BsonType.Document => value.AsDocument.Sum(f => 1 + Values(f.Value)),
-            BsonType.Array => value.AsArray.Sum(v => 1 + Values(v)),
-            BsonType.String => value.AsString.Length / 16,
-            BsonType.Binary => value.AsBinary.Length / 16,
-            _ => 1,
-        };
+            long values = 0, text = 0;
+            void Walk(BsonValue v)
+            {
+                switch (v.Type)
+                {
+                    case BsonType.Document: foreach (var field in v.AsDocument) { values++; Walk(field.Value); } break;
+                    case BsonType.Array: foreach (var item in v.AsArray) { values++; Walk(item); } break;
+                    case BsonType.String: text += v.AsString.Length; break;
+                    case BsonType.Binary: text += v.AsBinary.Length; break;
+                }
+            }
+            Walk(row);
+            var key = row.TryGetValue("Key", out var k) && k.IsString ? k.AsString.Length
+                : row.TryGetValue("SmartContractUID", out var uid) && uid.IsString ? uid.AsString.Length
+                : row["_id"].IsString ? row["_id"].AsString.Length : 0;
+            return RowUnit + Math.Max(0, values - 8) / 4 + text / 1_024 + Math.Max(0, key - 64) / 64;
+        }
 
         /// <summary>The keys of a collection with a row written above block <paramref name="height"/>, the key as a parameter.</summary>
         private static BsonExpression WrittenAbove(long height) => BsonExpression.Create("LastModifiedHeight > @0", height);
@@ -1025,7 +1047,7 @@ namespace VerifiedXCore.Services
                 .Select(f => f["_id"].AsInt32).OrderBy(x => x).ToList();
             if (stale.Count == 0) return;
             var undo = UndoEntries(d);
-            var left = 2 * FoldBudget;
+            var left = 2 * FoldEntries;
             var began = d.BeginTrans();
             try
             {
@@ -1190,7 +1212,7 @@ namespace VerifiedXCore.Services
                 if (height <= through) return;
                 if (through < Globals.CheckpointFoldHeight) return;              // the first checkpoint from the fold height builds it whole
                 // Folds taken back first, the budget's elements at a block start; while some are left, no fold is made.
-                if (!SettleFolds(d, meta, FoldBudget)) return;
+                if (!SettleFolds(d, meta, FoldEntries)) return;
                 DeleteStaleFolds(d, through, meta["ThroughHash"].AsString);
                 var last = LastFold(d);
                 // What is folded: from the kept value's block, runs of rows in the folds' order, each from the start of a height
@@ -1262,7 +1284,7 @@ namespace VerifiedXCore.Services
                                 || keptElements.FindById(ElementId(sources[s].Tag, atKey, own)) is { } e && e.TryGetValue("Folded", out var f) && f.IsInt64 && f.AsInt64 == through
                                     && e.TryGetValue("W", out var foldedWork) && foldedWork.IsInt64 && foldedWork.AsInt64 > FoldWhereMetWork)
                             {
-                                rowWork = 1;
+                                rowWork = RowUnit;                                  // a pass costs about a small row
                                 buffers[s].Enqueue((height, atPlace, at["id"], null, atKey, rowWork, true));
                             }
                             else
@@ -1273,7 +1295,7 @@ namespace VerifiedXCore.Services
                                 var full = WorkOf(row);
                                 if (full > LargeRowWork)
                                 {
-                                    rowWork = full / 8 + 1;
+                                    rowWork = full / 8 + RowUnit;
                                     buffers[s].Enqueue((height, atPlace, at["id"], null, KeyOf(row, sources[s].Tag), rowWork, true));
                                 }
                                 else

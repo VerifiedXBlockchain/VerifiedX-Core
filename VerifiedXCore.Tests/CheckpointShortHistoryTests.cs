@@ -39,7 +39,7 @@ namespace VerifiedXCore.Tests
             Globals.CustomPath = _root;
             DbContext.Initialize();
             (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height, Globals.CommitmentAccumulatorHeight, Globals.CheckpointFoldHeight) = (600, 10, 610, 620, Gate, Gate);
-            CheckpointAccumulator.LargeRowWork = 1;
+            CheckpointAccumulator.LargeRowWork = 1 * CheckpointAccumulator.RowUnit;
             CheckpointAccumulator.FoldWhereMetWork = 0;     // a small row whose key was folded this epoch is passed, as a dear one is
             Seed();
         }
@@ -222,7 +222,7 @@ namespace VerifiedXCore.Tests
                     foreach (var o1 in ops) foreach (var o2 in ops) foreach (var o3 in "-ws")
                     {
                         if (!Full && (++_combination % 24) != 0) continue;                 // one in 24 of them, unless full
-                        CheckpointAccumulator.FoldBudget = budget;
+                        CheckpointAccumulator.FoldBudget = (budget) * CheckpointAccumulator.RowUnit;
                         Epoch($"{c} budget {budget} rollback {back}", $"{o1}{o2} back {back} {o3}", () =>
                         {
                             // Always from a large row in one spelling.
@@ -274,7 +274,7 @@ namespace VerifiedXCore.Tests
         [InlineData(24_576, false)]
         public void AnEntryDroppedInAFoldTakenBack_ComesBack(int budget, bool asTheyWere)
         {
-            CheckpointAccumulator.FoldBudget = budget;
+            CheckpointAccumulator.FoldBudget = (budget) * CheckpointAccumulator.RowUnit;
             var before = Did();
             var atRollback = before;
             Epoch("drop taken back", "", () =>
@@ -304,7 +304,7 @@ namespace VerifiedXCore.Tests
         public void ALargeKeyFoldedWithSpareBudget_InAFoldTakenBack_IsTakenInAtTheCheckpoint(int budget, bool asTheyWere)
         {
             var w = Stopwatch.StartNew();
-            CheckpointAccumulator.FoldBudget = budget;
+            CheckpointAccumulator.FoldBudget = (budget) * CheckpointAccumulator.RowUnit;
             var before = Did();
             var atRollback = before;
             Epoch("taken back", "", () =>
@@ -357,9 +357,9 @@ namespace VerifiedXCore.Tests
             for (var e = 0; e < epochs; e++)
             {
                 var script = new List<string>();
-                CheckpointAccumulator.FoldBudget = new[] { 1, 2, 3, 5, 24_576 }[random.Next(5)];
+                CheckpointAccumulator.FoldBudget = (new[] { 1, 2, 3, 5, 24_576 }[random.Next(5)]) * CheckpointAccumulator.RowUnit;
                 script.Add($"b{CheckpointAccumulator.FoldBudget}");
-                CheckpointAccumulator.FoldWhereMetWork = new[] { 0, 1, 6 }[random.Next(3)];        // small rows passed by the mark, or folded where met
+                CheckpointAccumulator.FoldWhereMetWork = new[] { 0, 1, 6 }[random.Next(3)] * CheckpointAccumulator.RowUnit;        // small rows passed by the mark, or folded where met
                 script.Add($"m{CheckpointAccumulator.FoldWhereMetWork}");
                 var end = _h + 9;
                 var restarted = false;
