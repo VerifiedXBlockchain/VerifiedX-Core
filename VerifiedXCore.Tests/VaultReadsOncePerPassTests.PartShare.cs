@@ -38,8 +38,10 @@ namespace VerifiedXCore.Tests
                 BtcWithdrawals.PinBudgetStartsUsedForTests = 1_000_000;
                 await ValidThenApply(Tip + 1, requests.ToArray());
                 BtcWithdrawals.PinBudgetStartsUsedForTests = null;
-                // Each row paid by a kept payment of 200 coins: a settlement counts 125 + 20 x 200.
+                // Each row paid by a kept payment of 200 coins: a settlement counts 125 + 20 x 200. Written in the last block (a part ends before
+                // the payments written in its own block).
                 var n = 0;
+                VerifiedXCore.Data.StateWriteContext.SetHeight(Tip);
                 foreach (var row in requests.Select(r => Row(r, large.Uid)))
                 {
                     var k = n++;
@@ -51,6 +53,7 @@ namespace VerifiedXCore.Tests
                         Outputs = new List<BtcTxOutput> { new() { ScriptHex = row.DestinationScriptHex!, Sats = row.AmountSats - 1_100 } },
                     });
                 }
+                VerifiedXCore.Data.StateWriteContext.Clear();
                 var settledIn = new List<int>();
                 for (var b = 0; b < 4; b++)
                 {

@@ -334,6 +334,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var reachedEnd = true;
             foreach (var (payment, height, id) in BtcAttestStore.EachPaymentChangedAfter(vault, first.UptoHeight, first.UptoId, vfxHeight - BtcAttestRules.RememberedPaymentBlocks, db))
             {
+                // Written in this block (claimed by its retry, or kept by a report): a part ends before them, as at the last payment, so its
+                // rows' marks stand and read them, with any this block writes later. A place among them would pass over a payment a later
+                // report of the block keeps with an id before it (the change index orders this block's writes by id, not by when).
+                if (height >= vfxHeight && LargeRuleOffForTests != "partInBlock") break;
                 var size = payment == null ? 1 : 1 + ((payment.Outputs?.Count ?? 0) + (payment.Inputs?.Count ?? 0) + OutputsPerUnit - 1) / OutputsPerUnit;
                 if (units > 0 && units + size > (TurnUnitsForTests ?? TurnUnits)) { reachedEnd = false; break; }
                 units += size;
