@@ -923,6 +923,8 @@ namespace VerifiedXCore.Services
         /// <item>more than half of the reference named in the roll call, or</item>
         /// <item>were found silent at the change point before and have shown none since: a term whose roll calls blocks left out
         /// does not bring back one that is away, or</item>
+        /// <item>come into P at this change point: nobody can name one that was not in the set before, and one last heard that long
+        /// ago counted for no key until now, or</item>
         /// <item>more than a third of the reference named, when blocks show no more than half of it alive (<see cref="FewShowLife"/>):
         /// as few cannot be more than half. A block committee can bring that about by leaving messages out, so blocks alone
         /// never decide: dishonest seats, less than a third, cannot name anybody by themselves. With two thirds of the seats
@@ -935,7 +937,8 @@ namespace VerifiedXCore.Services
             var seats = rows.Where(r => r.State == SeatState.Seat).ToList();
             var names = previous != null && FewShowLife(previous, seats, height) ? named.SilentToMoreThanAThird : named.Silent;
             bool SilentSince(ValidatorSeatRow row) => previous?.SilentMembers?.Contains(row.Address) == true && row.LastSignOfLifeHeight < previous.ChangePointHeight;
-            return seats.Where(r => QuietForItsKeysAt(r, height) && (names.Contains(r.Address) || SilentSince(r))).Select(r => r.Address).ToList();
+            bool ComesIn(ValidatorSeatRow row) => previous != null && previous.Members.BinarySearch(row.Address, StringComparer.Ordinal) < 0;
+            return seats.Where(r => QuietForItsKeysAt(r, height) && (names.Contains(r.Address) || SilentSince(r) || ComesIn(r))).Select(r => r.Address).ToList();
         }
 
         /// <summary>

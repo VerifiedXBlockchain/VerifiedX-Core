@@ -229,6 +229,48 @@ namespace VerifiedXCore.Tests
         });
 
         /// <summary>
+        /// A suspended seat showed life once and went away again before the change point that takes it back into P. Nobody can name it
+        /// there, as it was not in the set before. With its last sign of life more than 1,000 blocks back it does not count for
+        /// its keys on its return either, until a block carries one; with a later one it counts as any seat does. Change points
+        /// are 2,400 blocks apart here and a seat is suspended after three times that, as on mainnet.
+        /// </summary>
+        [Theory]
+        [InlineData(601, false)]
+        [InlineData(2_400, true)]
+        public Task ASeatThatComesBackIntoP_CountsForItsKeys_OnlyWithALateSignOfLife(long lastLife, bool counts) => WithKeys(10, Start, async () =>
+        {
+            (Globals.SeatChangePointBlocks, Globals.SeatSuspendBlocks) = (2_400, 7_200);
+            var (here, back) = (_seats.Take(9).ToList(), _seats[9]);
+            Key("aa", _seats, 10);
+            var row = ValidatorSeats.Row(back.Address)!;
+            (row.State, row.SuspendedAtHeight) = (SeatState.Suspended, Start);
+            SeatRows.Update(row);
+            var sets = DbContext.DB_BtcAttest.GetCollection<SeatSetRow>(ValidatorSeats.SetsCollection);
+            var set = ValidatorSeats.SetAt(Start)!;
+            set.Members.Remove(back.Address);
+            sets.Update(set);
+
+            foreach (var h in new[] { 1_500L, 2_400L })
+            {
+                await Through(h - 1);
+                await Apply(h, (h == lastLife ? _seats : here).Select(s => Life(s)).ToArray());
+            }
+            await Through(2_999);
+            Assert.Equal((SeatState.Suspended, lastLife), (StateOf(back), ValidatorSeats.Row(back.Address)!.LastSignOfLifeHeight));
+            Assert.Equal(counts ? 10 : 9, KeyRow("aa").HealthyHolders);                            // by its heartbeat, as before the height
+            await Through(3_101);
+            Assert.Equal(SeatState.Seat, StateOf(back));
+            Assert.Contains(back.Address, ValidatorSeats.SetAt(3_000)!.Members);
+            Assert.Equal(counts ? Array.Empty<string>() : new[] { back.Address }, SilentAt(3_000));
+            Assert.Equal(counts ? 10 : 9, KeyRow("aa").HealthyHolders);
+            Assert.Equal(counts, CanSign("aa", 3_102));
+            await Apply(3_102, Life(back));
+            await Through(3_201);
+            Assert.Equal(10, KeyRow("aa").HealthyHolders);
+            Assert.True(CanSign("aa", 3_202));
+        });
+
+        /// <summary>
         /// Three seats that are away were found silent at 1,800. Then blocks leave every heartbeat, and with them the roll calls, out of the
         /// window before the next change point, while the votes go on: nobody names the three there, and they still do not
         /// count, for a term and the ones after it. The key stays due, and the coins under a replaced key that cannot move
