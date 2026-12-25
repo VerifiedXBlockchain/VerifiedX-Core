@@ -27,6 +27,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public const int MarkMarginParts = 20;
 
+        /// <summary>
+        /// The most rows a large vault's turn matches: its turn is outside the block's budget, and each row matched costs its views and a
+        /// write. Those left wait, with their place, for the vault's next turn.
+        /// </summary>
+        public const int LargeTurnRows = 500;
+        /// <summary>Tests only: another number of rows a turn takes than <see cref="LargeTurnRows"/>.</summary>
+        internal static int? LargeTurnRowsForTests;
+
         /// <summary>Tests only: one rule of the large vaults' matching left out, to show a history fails without it.</summary>
         internal static string? LargeRuleOffForTests;
         /// <summary>Tests only: each large vault's turn, at its block, while a test has set it (null on a node: nothing is kept).</summary>
@@ -188,8 +196,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             if (chosen == null) return;
             LargeTurnsForTests?.Add((vfxHeight, chosen));
-            var rows = BtcAttestStore.WithdrawalsOf(chosen, VaultWithdrawalState.Waiting, db).Where(w => Matchable(w, vfxHeight))
-                .OrderBy(w => w.IsBridgeExit ? 0 : 1).ThenBy(w => w.RequestVfxHeight).ThenBy(w => w.Ref, StringComparer.Ordinal).ToList();
+            // The rows without a standing mark (a row whose mark stands is matched to the payments written since it anyway), exit parts
+            // first, then the longest waiting; at most LargeTurnRows of them. The rest keep their place and are the vault's next turn's.
+            var standing = ShortfallOf(chosen, vfxHeight, db);
+            var chosenKeys = KeyRowsOf(chosen, db);
+            var rows = BtcAttestStore.WithdrawalsOf(chosen, VaultWithdrawalState.Waiting, db)
+                .Where(w => Matchable(w, vfxHeight) && (LargeRuleOffForTests == "allRows" || !MarkStands(w, standing, chosenKeys)))
+                .OrderBy(w => w.IsBridgeExit ? 0 : 1).ThenBy(w => HeldSince(w) ?? w.MatchMark?.Since ?? w.RequestVfxHeight).ThenBy(w => w.RequestVfxHeight)
+                .ThenBy(w => w.Ref, StringComparer.Ordinal).Take(LargeTurnRowsForTests ?? LargeTurnRows).ToList();
             var own = OwnScriptsOf(chosen, db);
             var turn = KeptPaymentsCache.TurnSet(chosen, vfxHeight - BtcAttestRules.RememberedPaymentBlocks,
                 // Not an address of the vault's own: its change is the vault's (a row asking for one is never paid by it).
