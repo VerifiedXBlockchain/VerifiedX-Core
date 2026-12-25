@@ -66,7 +66,7 @@ namespace VerifiedXCore.Services
         /// 56,192. From the rows' measured times (CPU, Release) such a block's rows take about 9.9 s to fold, and a start that
         /// uses the whole budget on ledger rows behind (0.32 ms each, the dearest work a unit) about 11.2 s, and about 11.7 s
         /// with its share of the deletes of an epoch of such starts before it (<see cref="DeleteStaleFolds"/>; an entry about
-        /// 13 µs, at most 69,632 a fold, 0.9 s). Full blocks that write anew rows dearer in time than the budget leave what the
+        /// 13 µs, at most 69,632 a fold, 0.9 s). Measured on a lightly loaded machine, such a start took 7.0 to 8.4 s. Full blocks that write anew rows dearer in time than the budget leave what the
         /// folds cannot reach to the checkpoint.
         /// </summary>
         internal static int FoldBudget = 34_816 * RowUnit;
