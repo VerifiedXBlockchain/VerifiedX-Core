@@ -425,6 +425,8 @@ namespace VerifiedXCore.Data
             if (IsPoolConflict(transaction))
                 return false;
 
+            // What the producer reads of its text, read before the lock and kept once it is in (as TryAdmitAndInsert does).
+            var facts = CandidateFacts.Holds(transaction.Hash) ? null : CandidateFacts.ReadAhead(transaction);
             // Under the admission lock, as TryAdmitAndInsert: this node's own submissions arriving together cannot all pass
             // a per-sender limit before any of them is in the pool.
             lock (MempoolEvictionUtility.AdmitLock)
@@ -441,6 +443,7 @@ namespace VerifiedXCore.Data
                 }
                 if (TransactionPool.InsertSafe(transaction) == null)
                     return false;
+                CandidateFacts.Keep(transaction, facts);
                 VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(transaction);
                 VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.DropCopiesReplacedBy(transaction);
                 MempoolEvictionUtility.GiveWayToRecover(transaction, TransactionPool);
