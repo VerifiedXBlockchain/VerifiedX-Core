@@ -760,21 +760,23 @@ namespace VerifiedXCore.Bitcoin.Services
                 // up the attempts before it was. Not sooner, nor after that: with them come those that fail next, and each of them costs an attempt.
                 return full && (atItsMost.Count == 0 || (refusedSinceAWait ?? 0) < 2) ? (Array.IndexOf(order, why), stayedFull.GetValueOrDefault(address), -since) : (Array.IndexOf(order, why), 0, 0);
             }
-            // Not past the time its owner's signatures are good for, nor once the fee it paid counts no more: neither start would be taken.
+            // Not past the time its owner's signatures are good for, nor once nothing that its owner paid counts any more: neither start would be taken.
             var startsGoodUntil = StartsGoodUntil(preSignedAuths);
-            double LeftToWait() => feePaid && !WinsAPlace(PaidAlready()) ? 0 : Math.Min(WaitForPlacesSeconds - waited, (startsGoodUntil - 30 - TimeUtil.GetTime()) ?? double.MaxValue);
+            double LeftToWait() => feePaid && PaidAlready() <= 0M ? 0 : Math.Min(WaitForPlacesSeconds - waited, (startsGoodUntil - 30 - TimeUtil.GetTime()) ?? double.MaxValue);
             // It ends with the block in which the fee counts no more here: validators count it for some blocks after, and the next start is sent in these.
+            // Not one begun as the fee won no place: what the owner sent before is taken off it, so it may count for a little less than the price from
+            // the start, and a place comes free without a fee too. It goes on while anything counts.
             async Task Wait(double seconds)
             {
                 waited += seconds;
                 progressCallback?.Invoke(0, 5);
-                var tip = Globals.LastBlock?.Height;
+                var (tip, wonAPlace) = (Globals.LastBlock?.Height, feePaid && WinsAPlace(PaidAlready()));
                 for (var left = seconds; left > 0 && stillWanted?.Invoke() != false; left -= 1)
                 {
                     await WaitBetweenAttempts(TimeSpan.FromSeconds(Math.Min(1, left)));
                     if (!feePaid || Globals.LastBlock?.Height == tip) continue;
                     tip = Globals.LastBlock?.Height;                           // read once a block: it goes through those that the fee counts in
-                    if (!WinsAPlace(PaidAlready())) return;
+                    if (wonAPlace ? !WinsAPlace(PaidAlready()) : PaidAlready() <= 0M) return;
                 }
             }
             // Few starts signed beforehand: none is spent on asking a validator again at once that said its network has too many, if it can be waited for.
