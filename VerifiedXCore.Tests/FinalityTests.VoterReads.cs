@@ -207,6 +207,59 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A stored block whose hash is damaged on this node says nothing of a vote for it: the votes are neither taken nor refused, and are
+        /// judged as on every other node once the row is right.
+        /// </summary>
+        [Theory]
+        [InlineData("number")]
+        [InlineData("list")]
+        [InlineData("document")]
+        [InlineData("true or false")]
+        [InlineData("missing")]
+        [InlineData("empty")]
+        public async Task VotesForABlockWhoseStoredHashIsDamaged_GetNoVerdict(string damage)
+        {
+            await ApplyThrough(621);
+            Globals.BitcoinAttestationRecordHeight = 1;
+            var votes = BtcAttestTxValidator.Create(TransactionType.FINALITY_VOTES, Finality.ToData(_seats.Take(3).Select(s => Vote(s, 60, 61)).ToArray()));
+            var blocks = DbContext.DB.GetCollection(DbContext.RSRV_BLOCKS);
+            var row = blocks.FindOne(Query.EQ("Height", 610));
+            var hash = row["Hash"];
+            Task<(bool, string)> InItsBlock() => TransactionValidatorService.VerifyTX(votes, blockVerify: true, blockHeight: 622, blockTimestamp: TimeUtil.GetTime());
+            row["Hash"] = damage switch
+            {
+                "number" => new BsonValue(610), "list" => new BsonArray { hash }, "document" => new BsonDocument(), "true or false" => new BsonValue(true), "missing" => BsonValue.Null, _ => new BsonValue(""),
+            };
+            Assert.True(blocks.Update(row));
+            await Assert.ThrowsAsync<NodeStateFaultException>(InItsBlock);
+            Assert.Throws<NodeStateFaultException>(() => BlockchainData.GetBlockHashByHeight(610));
+            row["Hash"] = hash;
+            Assert.True(blocks.Update(row));
+            var (ok, why) = await InItsBlock();
+            Assert.True(ok, why);
+            Assert.Null(BlockchainData.GetBlockHashByHeight(9_999));                                                    // no such block: an answer
+        }
+
+        /// <summary>
+        /// The length of a vote's signature is looked at where a transaction is let in, not where a block is judged: every node, of this release
+        /// or an earlier one, refuses such a vote there for the same reason, that the signature is not the voter's.
+        /// </summary>
+        [Fact]
+        public async Task ASignatureTooLongToBeOne_IsRefusedInABlock_AsTheVotersIsNot()
+        {
+            await ApplyThrough(621);
+            Globals.BitcoinAttestationRecordHeight = 1;
+            var votes = BtcAttestTxValidator.Create(TransactionType.FINALITY_VOTES, Finality.ToData(new[] { new FinalityVotePool.Received(Vote(_seats[0], 60, 61).Vote, TooLong) }));
+            var (ok, why) = await TransactionValidatorService.VerifyTX(votes, blockVerify: true, blockHeight: 622, blockTimestamp: TimeUtil.GetTime());
+            Assert.False(ok);
+            Assert.Contains("the signature is not the voter's", why);
+            Assert.DoesNotContain("too long", why);
+            (ok, why) = await TransactionValidatorService.VerifyTX(votes);
+            Assert.False(ok);
+            Assert.Contains("too long", why);
+        }
+
+        /// <summary>
         /// Whether the committee keeps votes out of blocks, asked by every probe of the tip. With no vote held for a newer checkpoint not
         /// one seat is read; with a vote held the voters are read once for the tip; asked again nothing is.
         /// </summary>
