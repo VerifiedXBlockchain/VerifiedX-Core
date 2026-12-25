@@ -16,12 +16,17 @@ namespace VerifiedXCore.Tests
     /// it has emptied the queue, and one that finds it empty ends without giving its place up, so none follows it. That takes
     /// a commit that is held up for as long as a flush lasts, which in memory is no time at all. The writer is then started
     /// again here.
+    ///
+    /// LiteDB's own checkpoints are off, as in the node's stores: one inside a commit throws, also by chance, when it meets
+    /// the log writer.
     /// </summary>
     internal sealed class TestStore : LiteDatabase
     {
-        public TestStore(string connection, BsonMapper? mapper = null) : base(connection, mapper) { }
-        public TestStore(ConnectionString connection, BsonMapper? mapper = null) : base(connection, mapper) { }
-        public TestStore(Stream stream) : base(stream) { }
+        public TestStore(string connection, BsonMapper? mapper = null) : base(connection, mapper) => NoOwnCheckpoints();
+        public TestStore(ConnectionString connection, BsonMapper? mapper = null) : base(connection, mapper) { if (!connection.ReadOnly) NoOwnCheckpoints(); }
+        public TestStore(Stream stream) : base(stream) => NoOwnCheckpoints();
+
+        private void NoOwnCheckpoints() { if (CheckpointSize != 0) CheckpointSize = 0; }
 
         /// <summary>How long the writer may take before it is taken for gone.</summary>
         internal TimeSpan Patience { get; init; } = TimeSpan.FromSeconds(10);

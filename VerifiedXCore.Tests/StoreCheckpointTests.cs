@@ -1176,7 +1176,7 @@ namespace VerifiedXCore.Tests
             var file = Path.Combine(Path.GetTempPath(), $"store_{Guid.NewGuid():N}.db");
             try
             {
-                using (var old = new TestStore(file)) { Commits(old, 50); Assert.Equal(1000, old.CheckpointSize); }
+                using (var old = new TestStore(file)) { old.CheckpointSize = 1000; Commits(old, 50); Assert.Equal(1000, old.CheckpointSize); }
                 var db = StoreCheckpoint.Open(file);
                 Assert.Equal(0, db.CheckpointSize);
                 Commits(db, 1500);
@@ -1354,6 +1354,20 @@ namespace VerifiedXCore.Tests
             Assert.True(At("StartupService.StartupDatabase()") < At("StoreCheckpoint.StartTimer()"));
             foreach (var later in new[] { "PrivacyDbRebuildService.EnsureRebuiltOnceAtStartupAsync()", "StoreCheckpoint.All()", "StoreCheckpoint.Require(", "BlockRollbackUtility.ResetTreis()", "StartupService.RunSettingChecks(" })
                 Assert.True(At("StoreCheckpoint.StartTimer()") < At(later), later);
+        }
+
+        /// <summary>A store of the tests' own keeps what it writes in its log, as the node's do: none of its commits runs a checkpoint.</summary>
+        [Fact]
+        public void AStoreOfTheTests_RunsNoCheckpointOfItsOwn()
+        {
+            var file = Path.Combine(Path.GetTempPath(), $"own_{Guid.NewGuid():N}.db");
+            try
+            {
+                foreach (var open in new Func<TestStore>[] { () => new TestStore($"Filename={file}"), () => new TestStore(new ConnectionString { Filename = file }), () => new TestStore(new MemoryStream()) })
+                    using (var db = open()) Assert.Equal(0, db.CheckpointSize);
+                using (var db = new TestStore(new ConnectionString { Filename = file, ReadOnly = true })) Assert.Equal(0, db.CheckpointSize);
+            }
+            finally { File.Delete(file); File.Delete(LogOf(file)); }
         }
 
         // ── Nothing goes around it ───────────────────────────────────────────────────────────────
