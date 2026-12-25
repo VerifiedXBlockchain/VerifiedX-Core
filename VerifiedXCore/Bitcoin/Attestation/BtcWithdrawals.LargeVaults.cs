@@ -31,11 +31,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// The most rows a large vault's pass holds: the rows that need one when it starts, the oldest held first. Rows that come during a
         /// pass wait and join the next one together.
         /// </summary>
-        public const int PassRows = 500;
+        public const int PassRows = 100;
         /// <summary>The most a part of a pass reads of the vault's kept payments, in units (<see cref="SizeOf"/>), whole payments, at least one.</summary>
-        public const long TurnUnits = 20_000;
+        public const long TurnUnits = 10_000;
         /// <summary>The most work a part does matching its rows: payments gone through for each, the wide check included; at least one row a part.</summary>
-        public const long TurnWork = 200_000;
+        public const long TurnWork = 100_000;
+        /// <summary>
+        /// What a part counts for the block's budget: one for every <see cref="PartUnitsPerCharge"/> units it read and every
+        /// <see cref="PartWorkPerCharge"/> steps of its work, so the tries after it have that much less (a part and a full budget's tries
+        /// together take about what a full budget does).
+        /// </summary>
+        public const int PartUnitsPerCharge = 2, PartWorkPerCharge = 20;
         /// <summary>The most a standing mark reads of the payments written since it; past that the row needs a part again, from where it was.</summary>
         public const long MarkUnits = 2_000;
         /// <summary>The most rows a block's turn takes out of the turns as no longer belonging there, before it gives a part.</summary>
@@ -369,6 +375,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
             }
             finally { _settlingScripts = outerScripts; }
+            if (_pinBudget is { } budget && budget.Height == vfxHeight && ReferenceEquals(budget.Db, db))
+                budget.Used += units / PartUnitsPerCharge + work / PartWorkPerCharge; // the part counts for the block's budget
             // Every row still in the pass goes behind the other vaults' rows in the turns.
             var left = BtcAttestStore.PassRowsOf(vault, db);
             foreach (var row in left.Where(r => r.TurnKey != TurnKeyOf(vfxHeight, r)))
