@@ -259,7 +259,9 @@ namespace VerifiedXCore.Data
         internal static long Reconciles => Interlocked.Read(ref _reconciles);
         internal static async Task ReconcileIfMoved(string? address, long seen)
         {
-            if (Reconciles != seen) await ReconcileReserveWallet(address);
+            if (Reconciles == seen) return;
+            try { await ReconcileReserveWallet(address); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Reading reserve {address}'s wallet balance again failed: {ex.Message}", "TransactionData.ReconcileIfMoved()"); }
         }
 
         /// <summary>Test seam: runs in this node's own sends of a reserve between the insert and the balance write.</summary>
@@ -270,8 +272,9 @@ namespace VerifiedXCore.Data
             if (string.IsNullOrEmpty(address) || ReserveAccount.GetReserveAccountSingle(address) is not { } reserve) return;
             if (StateData.GetSpecificAccountStateTrei(address) is not { } state) return;
             var pool = GetPool();
-            var waiting = GetAll().Find(x => x.FromAddress == address && x.TransactionStatus == TransactionStatus.Pending)
-                .Where(x => x.Hash != null && pool.Exists(p => p.Hash == x.Hash)).ToList();
+            // A row of the wallet with no status (a reserve's vBTC transfer is stored without one) counts as waiting too.
+            var waiting = GetAll().Find(x => x.FromAddress == address)
+                .Where(x => x.TransactionStatus is null or TransactionStatus.Pending && x.Hash != null && pool.Exists(p => p.Hash == x.Hash)).ToList();
             // (The wallet keeps a sent transaction's amount and fee as negative figures.)
             reserve.AvailableBalance = state.Balance - waiting.Sum(x => Math.Abs(x.Amount) + Math.Abs(x.Fee));
             reserve.LockedBalance = state.LockedBalance + waiting.Where(x => x.TransactionType != TransactionType.RESERVE).Sum(x => Math.Abs(x.Amount));

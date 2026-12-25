@@ -2097,6 +2097,59 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The deadline check of the pool's passes asks no facts of a row that is no reserve transaction: a waiting payment with no
+        /// Data, handed in stripped of its other fields after a rule's height, has its facts not read again from that copy.
+        /// </summary>
+        [Fact]
+        public void TheDeadlineCheck_ReadsNoFactsOfAStrippedCopyOfAPayment()
+        {
+            var prior = Globals.ContractTextReadCountHeight;
+            try
+            {
+                var payment = Paying(Funded(), TimeUtil.GetTime() - 50);
+                Pooled(payment);
+                MempoolEvictionUtility.NoteInserted(payment);
+                Globals.ContractTextReadCountHeight = Globals.LastBlock.Height + 2;
+                CandidateFacts.ReadRuleHeights();
+                Globals.LastBlock = new Block { Height = Globals.LastBlock.Height + 1, Hash = "a block on" };
+                var stripped = new Transaction { Hash = payment.Hash, FromAddress = payment.FromAddress, TransactionType = payment.TransactionType, Amount = payment.Amount, Fee = payment.Fee, Nonce = payment.Nonce };
+                var reads = CandidateFacts.ReadsForTests;
+                Assert.False(MempoolEvictionUtility.IsDeadlineBound(stripped));
+                Assert.Equal(reads, CandidateFacts.ReadsForTests);
+            }
+            finally { Globals.ContractTextReadCountHeight = prior; CandidateFacts.ReadRuleHeights(); }
+        }
+
+        /// <summary>A CallBack() whose Data does not read as an object (a constructor in it) has no deadline, and the periodic cleanup goes on past it.</summary>
+        [Fact]
+        public void ACallBackWhoseDataDoesNotRead_HasNoDeadline_AndTheCleanupGoesOn()
+        {
+            var odd = Sign(new Transaction { FromAddress = _owner.Address, ToAddress = "Reserve_Base", Amount = 0M, Nonce = 0, TransactionType = TransactionType.RESERVE,
+                Data = "{\"Function\":\"CallBack()\",\"Hash\":new (1)}" }, _owner.Vault);
+            Assert.Null(MempoolEvictionUtility.CallBackDeadline(odd));
+            var dead = Recover(NewReserve(), 0, signedAt: TimeUtil.GetTime() - 700);
+            foreach (var tx in new[] { odd, dead }) Pooled(tx);
+            MempoolEvictionUtility.CleanupMempool();
+            Assert.False(InPool(dead));
+        }
+
+        /// <summary>A reserve's waiting transaction kept by its wallet with no status (as a vBTC transfer is) counts as waiting in a reconcile.</summary>
+        [Fact]
+        public async Task AReconcile_CountsAWaitingRowOfTheWalletWithNoStatus()
+        {
+            var state = StateData.GetSpecificAccountStateTrei(_owner.Address)!;
+            await ReserveAccount.SaveReserveAccount(new ReserveAccount { Address = _owner.Address, PublicKey = _owner.Vault.Pub, RecoveryAddress = _owner.RecoveryAddress, AvailableBalance = 1M });
+            var transfer = Sign(new Transaction { FromAddress = _owner.Address, ToAddress = _otherAddress, Amount = 0M, Nonce = 0, TransactionType = TransactionType.VBTC_V2_TRANSFER,
+                Data = "{\"Function\":\"TransferVBTCV2()\",\"ContractUID\":\"a:1\",\"Amount\":0.1}", UnlockTime = TimeUtil.GetReserveTime() }, _owner.Vault);
+            Pooled(transfer);
+            var record = JsonConvert.DeserializeObject<Transaction>(JsonConvert.SerializeObject(transfer))!;
+            (record.TransactionStatus, record.Fee) = (null, -transfer.Fee);
+            TransactionData.GetAll().InsertSafe(record);
+            await TransactionData.ReconcileReserveWallet(_owner.Address);
+            Assert.Equal(state.Balance - transfer.Fee, ReserveAccount.GetReserveAccountSingle(_owner.Address)!.AvailableBalance);
+        }
+
+        /// <summary>
         /// A reconcile of the reserve's wallet runs while this node's own Recover() is sent, between its insert and its balance
         /// write: the reconcile counts the row as waiting, and the send's write would take its fee off a second time; the send
         /// sees the reconcile and works the figures out again, so the fee is off once.

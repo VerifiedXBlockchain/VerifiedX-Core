@@ -63,6 +63,7 @@ namespace VerifiedXCore.Utilities
                 || VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType)
                 || IsVotedBridgeTransaction(tx))
                 return true;
+            if (tx.TransactionType != TransactionType.RESERVE) return false; // no reserve call: and no facts asked of a row handed in without its Data
             // A row of the pool's call is in its facts, read once as ReserveCallOf reads it; another's is read by ReserveCallOf.
             return (Data.CandidateFacts.Known(tx) is { } facts ? facts.ReserveCall : MempoolSizeUtility.ReserveCallOf(tx)).Length > 0;
         }
@@ -198,9 +199,9 @@ namespace VerifiedXCore.Utilities
                 if (data["Function"]?.Type != Newtonsoft.Json.Linq.JTokenType.String || (string?)data["Function"] != "CallBack()") return null;
                 hash = data["Hash"]?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)data["Hash"] : null;
             }
-            catch (Newtonsoft.Json.JsonException)
+            catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or ArgumentException or InvalidCastException or FormatException or InvalidOperationException)
             {
-                return null; // validation refuses Data it cannot read
+                return null; // validation refuses Data it cannot read: no deadline here
             }
             return string.IsNullOrEmpty(hash) ? null : CallBackDeadlineOf(hash);
         }
