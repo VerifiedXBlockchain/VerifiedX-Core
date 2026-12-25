@@ -77,6 +77,24 @@ namespace VerifiedXCore.Tests
             finally { SmartContractUtility.UnpackForTests = null; }
         }
 
+        /// <summary>Nothing is kept of the faulty scraps a transaction can carry by the thousand: that would be more than they are.</summary>
+        [Fact]
+        public async Task ShortPackedCodeWithAFault_IsJudgedAlike_AndNothingIsKeptOfIt()
+        {
+            await Start();
+            Globals.ContractTextReadCountHeight = 1;
+            string Packed(int bytes, byte last) => Convert.ToBase64String(Enumerable.Repeat((byte)1, bytes - 1).Append(last).ToArray());
+            var scraps = Enumerable.Range(0, 200).Select(i => Packed(63, (byte)i)).ToArray();
+            var kept = Packed(64, 1);
+            using var craft = CraftReads.Open();
+            using var block = ContractReadWork.BeginBlock();
+            var (ok, why) = await TransactionValidatorService.VerifyTX(PaymentCarrying(Casters[0], Casters[1], scraps.Append(kept).ToArray()), blockVerify: true, blockHeight: Tip + 1, blockTimestamp: TimeUtil.GetTime());
+            Assert.True(ok, why);
+            Assert.Equal(201 * Reads * ContractReadWork.EachBodyUnits, block.Units);
+            Assert.All(scraps, scrap => Assert.Null(ContractReadWork.FaultOfPacked(scrap)));
+            Assert.NotNull(ContractReadWork.FaultOfPacked(kept));
+        }
+
         /// <summary>
         /// Data a little too long and faulty at its end is judged by the step it is unpacked in: with both in one step, as here, the fault is met
         /// first, and with the end in a later step, its length. Blocks were judged so, and are.

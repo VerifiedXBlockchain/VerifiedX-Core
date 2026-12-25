@@ -201,16 +201,23 @@ namespace VerifiedXCore.Trillium
         /// Keeps that the packed data of <paramref name="body"/> is faulty, and how, for the block, or the judgement at admission, open on this
         /// flow, and for the block a producer is making (<see cref="CraftReads"/>). A fault can sit at the end of the data, and each reader of
         /// the body unpacked all of it again to meet it. It is a fact of the data alone: nothing counts by it, and it stands whether
-        /// or not the transaction is taken into the block.
+        /// or not the transaction is taken into the block. Not kept for a body under <see cref="ShortestFaultyKept"/>.
         /// </summary>
         internal static void KeepFaultyPacked(string body, string fault)
         {
+            if (body.Length < ShortestFaultyKept) return;
             string? digest = null;
             for (var work = Live; work != null; work = work._outer)
                 if (!work._disposed && work._faultyPacked is { } faulty)
                     lock (faulty) faulty[digest ??= Services.LedgerIntegrityRules.BodyDigest(body)] = fault;
             CraftReads.KeepFaultyPacked(body, fault);
         }
+
+        /// <summary>
+        /// The fewest characters of a body whose fault is kept: 64 bytes, packed. Fewer unpack to 66 KB at most, a twentieth of a millisecond, and
+        /// a block can carry so many of them that what is kept would take many times the memory the block does.
+        /// </summary>
+        internal const int ShortestFaultyKept = 88;
 
         /// <summary>The fault <see cref="KeepFaultyPacked"/> keeps on this flow for <paramref name="body"/>; null for none.</summary>
         internal static string? FaultOfPacked(string body)
