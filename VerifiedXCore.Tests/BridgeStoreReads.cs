@@ -38,9 +38,10 @@ namespace VerifiedXCore.Tests
         /// <summary>The collections counted; null for all.</summary>
         private string[]? _counted = Stores;
 
-        public static BridgeStoreReads Open()
+        /// <param name="also">Other collections of the same database to count.</param>
+        public static BridgeStoreReads Open(params string[] also)
         {
-            var reads = new BridgeStoreReads();
+            var reads = new BridgeStoreReads { _counted = Stores.Concat(also).ToArray() };
             DbContext.DB_VBTCWithdrawalRequests.Dispose();
             DbContext.DB_VBTCWithdrawalRequests = new LiteDatabase(new Engine(new LiteEngine(GetDatabasePath() + DbContext.RSRV_DB_VBTC_WITHDRAWAL_REQUESTS), reads));
             return reads;

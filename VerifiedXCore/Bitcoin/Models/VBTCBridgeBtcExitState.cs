@@ -178,6 +178,38 @@ namespace VerifiedXCore.Bitcoin.Models
             }
         }
 
+        private static readonly char[] BetweenTxids = { ',', ';', ' ' };
+
+        /// <summary>The Bitcoin transactions that paid the exit, in lower case: one per vault it drew on. None for one that failed or is not paid yet.</summary>
+        internal IEnumerable<string> PaidByTxids() => string.IsNullOrWhiteSpace(BtcTxHash) || IsFailedRecord
+            ? Enumerable.Empty<string>()
+            : BtcTxHash.Split(BetweenTxids, StringSplitOptions.RemoveEmptyEntries).Select(t => t.Trim().ToLowerInvariant());
+
+        /// <summary>
+        /// The index on every Bitcoin transaction id in <see cref="BtcTxHash"/> (one key each, as <see cref="PaidByTxids"/> parts
+        /// them). An id over 200 characters, or a text of more ids than any exit has vaults, is under '|long' (LiteDB refuses a
+        /// key over 1,023 bytes, and the record's write with it); a record with no text is under '-'.
+        /// </summary>
+        internal const string PaidByIndexExpression = "MAP(SPLIT(IIF(LENGTH($.BtcTxHash) > 0, IIF(LENGTH($.BtcTxHash) <= 8000, REPLACE(REPLACE(LOWER($.BtcTxHash), ';', ','), ' ', ','), '|long'), '-'), ',') => IIF(LENGTH(@) <= 200, TRIM(@), '|long'))";
+        internal const string PaidByIndexName = "PaidByBitcoinTx";
+
+        /// <summary>
+        /// Those of the Bitcoin transactions <paramref name="txids"/> (lower case) that paid an exit. Read through
+        /// <see cref="PaidByIndexExpression"/>, a thousand at a time: the exits other transactions paid, kept for good, are not
+        /// loaded. Each record found is judged as it was when all were read, so the answer is the same without the index too.
+        /// </summary>
+        internal static HashSet<string> TxidsThatPaidAnExit(IEnumerable<string> txids)
+        {
+            var paid = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var some in txids.Where(t => t.Length > 0).Distinct(StringComparer.Ordinal).Chunk(1_000))
+            {
+                var asked = some.ToHashSet(StringComparer.Ordinal);
+                foreach (var exit in GetCollection().Find(BsonExpression.Create(PaidByIndexExpression + " ANY IN @0", new BsonArray(some.Where(t => t.Length <= 200).Append("|long").Select(t => new BsonValue(t))))))
+                    paid.UnionWith(exit.PaidByTxids().Where(asked.Contains));
+            }
+            return paid;
+        }
+
         /// <summary>Alias for <see cref="GetByBurnHash"/> used by FAIL TX handler.</summary>
         public static VBTCBridgeBtcExitState? GetByBurnTxHash(string baseBurnTxHash)
             => GetByBurnHash(baseBurnTxHash);
