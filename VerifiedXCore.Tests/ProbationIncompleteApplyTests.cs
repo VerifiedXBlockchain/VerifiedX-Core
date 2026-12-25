@@ -74,5 +74,82 @@ namespace VerifiedXCore.Tests
             CleanBlocks(11, BlockValidatorService.STATE_PROBATION_BLOCKS);
             Assert.True(StateTreiStatusService.IsSynced());
         }
+
+        /// <summary>A state that was synced and is marked failed later, by the same process, each time over.</summary>
+        [Fact]
+        public void AFailureWhileTheNodeRuns_IsOnProbationAtOnce_AndTheStreakClearsIt()
+        {
+            StateTreiStatusService.SetSynced(10);
+            CleanBlocks(11, 1);
+            Assert.False(BlockValidatorService.GetProbationStatus().Active);
+
+            for (long failedAt = 12; failedAt <= 212; failedAt += 100)
+            {
+                StateTreiStatusService.SetFailed($"An error after block {failedAt} was committed.");
+                Assert.True(BlockValidatorService.GetProbationStatus().Active);
+
+                CleanBlocks(failedAt + 1, BlockValidatorService.STATE_PROBATION_BLOCKS - 1);
+                Assert.True(BlockValidatorService.GetProbationStatus().Active);
+                Assert.False(StateTreiStatusService.IsSynced());
+
+                CleanBlocks(failedAt + BlockValidatorService.STATE_PROBATION_BLOCKS, 1);
+                Assert.False(BlockValidatorService.GetProbationStatus().Active);
+                Assert.True(StateTreiStatusService.IsSynced());
+            }
+        }
+
+        /// <summary>The blocks before a failure say nothing about the state after it: one marked during probation takes a whole streak of its own.</summary>
+        [Fact]
+        public void AFailureDuringProbation_StartsTheStreakAgain()
+        {
+            StateTreiStatusService.SetSynced(10);
+            StateTreiStatusService.SetFailed("An error after block 11 was committed.");
+            CleanBlocks(12, BlockValidatorService.STATE_PROBATION_BLOCKS - 1);
+            System.Threading.Thread.Sleep(5); // the record keeps its time in milliseconds
+            StateTreiStatusService.SetFailed("An error after block 60 was committed.");
+
+            CleanBlocks(61, BlockValidatorService.STATE_PROBATION_BLOCKS - 1);
+            Assert.True(BlockValidatorService.GetProbationStatus().Active);
+            CleanBlocks(110, 1);
+            Assert.False(BlockValidatorService.GetProbationStatus().Active);
+        }
+
+        /// <summary>Writes lost while the node runs put the state on probation as well, and no streak ends that one.</summary>
+        [Fact]
+        public void AnIncompleteApplyWhileTheNodeRuns_StaysOnProbation()
+        {
+            StateTreiStatusService.SetSynced(10);
+            CleanBlocks(11, 1);
+            StateTreiStatusService.SetIncompleteApply("Incomplete state application at block 12.");
+            Assert.True(BlockValidatorService.GetProbationStatus().Active);
+            CleanBlocks(13, BlockValidatorService.STATE_PROBATION_BLOCKS * 2);
+            Assert.True(BlockValidatorService.GetProbationStatus().Active);
+        }
+
+        /// <summary>
+        /// The failure and the missing writes are one write: a stop between two would leave a failure that clean blocks clear,
+        /// with the writes still missing.
+        /// </summary>
+        [Fact]
+        public async System.Threading.Tasks.Task MissingWrites_AreNeverMarkedAsAPlainFailureFirst()
+        {
+            StateTreiStatusService.SetSynced(10);
+            using var stop = new System.Threading.CancellationTokenSource();
+            var seen = System.Threading.Tasks.Task.Run(() =>
+            {
+                var plain = 0;
+                while (!stop.IsCancellationRequested)
+                    if (StateTreiStatusService.GetStatus() is { IsSynced: false } status && status.IncompleteApply != true) plain++;
+                return plain;
+            });
+            for (var i = 0; i < 100; i++)
+            {
+                StateTreiStatusService.SetIncompleteApply("Incomplete state application at block 11.");
+                Assert.True(StateTreiStatusService.NeedsRepair());
+                StateTreiStatusService.SetSynced(11);
+            }
+            stop.Cancel();
+            Assert.Equal(0, await seen);
+        }
     }
 }

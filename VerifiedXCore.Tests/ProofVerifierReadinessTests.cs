@@ -125,6 +125,7 @@ namespace VerifiedXCore.Tests
             {
                 Globals.PrivateTxProofRulesHeight = 500;
                 Globals.ValidatorAddress = "xSelf";
+                StateTreiStatusService.SetSynced(1_000); // not on probation
                 Globals.NextValidatorBlock = new Block { Height = 1_001, Hash = "staged", Transactions = new System.Collections.Generic.List<Transaction>() };
                 Globals.HttpClientFactory = new PlainHttpClientFactory();
                 var self = new Proof { Address = "xSelf" };
