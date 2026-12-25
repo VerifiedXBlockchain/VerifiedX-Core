@@ -73,6 +73,30 @@ namespace VerifiedXCore.Tests
             finally { MempoolEvictionUtility.AdmissionSizeCacheTtl = ttl; }
         }
 
+        /// <summary>The first admission after a start finds a Recover() among the transactions left in the pool without reading them again.</summary>
+        [Fact]
+        public async Task AfterAStart_AWaitingRecoverIsFound_WithoutReadingWhatItsReservesOtherCallsCarry()
+        {
+            var ttl = MempoolEvictionUtility.AdmissionSizeCacheTtl;
+            MempoolEvictionUtility.AdmissionSizeCacheTtl = TimeSpan.FromHours(1); // the pool's bytes are recounted apart from this
+            try
+            {
+                for (var i = 0; i < 40; i++) TransactionData.GetPool().InsertSafe(OtherCall(i, 9_000)); // left in the pool when the node stopped
+                TransactionData.GetPool().InsertSafe(Recover(40));
+                await StartupService.ClearStaleMempool();
+                MempoolEvictionUtility.GetAdmissionStats();
+
+                var (send, other) = (ReserveSend(41), OtherSend(0));
+                var before = GC.GetAllocatedBytesForCurrentThread();
+                Assert.False(MempoolEvictionUtility.TryAdmitAndInsert(send, TransactionData.GetPool(), out var why));
+                var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+                Assert.Contains("Recover()", why);
+                Assert.True(allocated < 40 * 18_000L, $"the first admission allocated {allocated} bytes");
+                Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(other, TransactionData.GetPool()));
+            }
+            finally { MempoolEvictionUtility.AdmissionSizeCacheTtl = ttl; }
+        }
+
         [Fact]
         public async Task ASecondCallBackOfOnePayment_IsRefused_HoweverItSpellsTheHash_AndOneOfAnotherPaymentIsTaken()
         {
