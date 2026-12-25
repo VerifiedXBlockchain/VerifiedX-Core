@@ -959,8 +959,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // A place its leader's last start took here with a paid fee is this start's: it needs no other, and no fee,
                             // also in a room that has fewer places by now (FrostSessionStorage.DkgPlaces).
                             var dkgOwnPlace = FrostSessionStorage.KeptPlaceFor(request.LeaderAddress, leaderSignedStart, request.RekeyOf, dkgNow);
+                            var startSignedBy = leaderSignedStart ? contentSigner : null;
                             var dkgLeaderRefusal = dkgMayNotLead
-                                ?? FrostSessionStorage.DkgStartRefusal(DkgSessionsBesideHeld().Where(s => !ReferenceEquals(s, dkgOwnPlace)), dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, countRoom: dkgOwnPlace == null, replacesHeld: replacesHeld);
+                                ?? FrostSessionStorage.DkgStartRefusal(DkgSessionsBesideHeld().Where(s => !ReferenceEquals(s, dkgOwnPlace)), dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, countRoom: dkgOwnPlace == null, replacesHeld: replacesHeld, signedBy: startSignedBy);
                             // Every creation's place taken: for a start its leader signed in full, its own limits as if there
                             // were room, then the place of the leader that holds least on chain for each place, if this leader
                             // holds more. Given up once this start's session is kept.
@@ -980,13 +981,13 @@ namespace VerifiedXCore.Bitcoin.FROST
                                     FrostSessionStorage.NoteDkgStartAskedForFee(request.SessionId, dkgNow, request.LeaderAddress, contentSigner);
                             }
                             if (dkgLeaderRefusal == FrostSessionStorage.DkgRoomFullReason && leaderSignedStart)
-                                dkgLeaderRefusal = FrostSessionStorage.DkgStartRefusal(DkgSessionsBesideHeld(), dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, countRoom: false, replacesHeld: replacesHeld)
+                                dkgLeaderRefusal = FrostSessionStorage.DkgStartRefusal(DkgSessionsBesideHeld(), dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, countRoom: false, replacesHeld: replacesHeld, signedBy: startSignedBy)
                                     ?? ((dkgPlaceTaken = FrostSessionStorage.DkgPlaceToTake(DkgSessionsBesideHeld(), dkgNow, request.LeaderAddress)) == null ? FullRoomRefusal() : null);
                             // Every re-key's place taken: a start by the leader holding its vault's turn takes the place of a
                             // ceremony whose leader does not hold its own vault's turn, or else one of a leader that holds more of them.
                             else if (dkgLeaderRefusal == FrostSessionStorage.RekeyRoomFullReason && leaderSignedStart
                                 && VerifiedXCore.Bitcoin.Attestation.BtcVaultKeyService.HoldsTurn(request.RekeyOf, request.LeaderAddress, Globals.LastBlock?.Height ?? 0))
-                                dkgLeaderRefusal = FrostSessionStorage.DkgStartRefusal(DkgSessionsBesideHeld(), dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, countRoom: false, replacesHeld: replacesHeld)
+                                dkgLeaderRefusal = FrostSessionStorage.DkgStartRefusal(DkgSessionsBesideHeld(), dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, countRoom: false, replacesHeld: replacesHeld, signedBy: startSignedBy)
                                     ?? ((dkgPlaceTaken = FrostSessionStorage.RekeyPlaceToTake(DkgSessionsBesideHeld(), dkgNow, request.LeaderAddress, request.RekeyOf)) == null ? FrostSessionStorage.RekeyRoomFullReason : null);
                             if (dkgLeaderRefusal != null)
                             {

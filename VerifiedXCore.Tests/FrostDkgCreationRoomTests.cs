@@ -357,7 +357,7 @@ namespace VerifiedXCore.Tests
             {
                 SessionId = held.SessionId, SmartContractUID = "sc-busy", LeaderAddress = "xOwner", SourceIp = "10.7.0.0/24",
                 ParticipantAddresses = held.ParticipantAddresses, RequiredThreshold = 51, StartTimestamp = now, LastProgressTimestamp = now,
-                LeaderSigned = true, StartBodyHash = "signed", Round1SecretPackage = "kept-secret",
+                LeaderSigned = true, ContentSigner = "xCoordinator", StartBodyHash = "signed", Round1SecretPackage = "kept-secret",
             };
 
             Assert.True(held.Gate.Wait(0)); // a share batch is being taken in it
