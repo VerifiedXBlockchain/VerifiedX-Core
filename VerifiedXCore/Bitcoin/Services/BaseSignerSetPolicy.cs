@@ -177,10 +177,6 @@ namespace VerifiedXCore.Bitcoin.Services
             // A seat needs neither to stay one: a finality vote is a sign of life too, and one the other seats still hear is not
             // suspended however long no block carries anything of it.
             var from = Math.Max(0, tip - window);
-            foreach (var address in _earlierContacts.Keys.Where(latest.ContainsKey).ToList()) _earlierContacts.TryRemove(address, out _);
-            // An address given without a key is newer than the one kept, and stands once it has left the window too.
-            foreach (var (address, ip) in addressOnly)
-                if (_earlierContacts.TryGetValue(address, out var kept)) _earlierContacts[address] = (kept.PublicKey, ip);
             var others = VerifiedXCore.Services.ValidatorSeats.AllRows()
                 .Where(r => !latest.ContainsKey(r.Address) && (r.State != VerifiedXCore.Services.SeatState.Out || r.LastSignOfLifeHeight >= from)).ToList();
             foreach (var (address, contact) in ContactsBefore(others, addressOnly, from, tip)) latest[address] = contact;
@@ -217,7 +213,7 @@ namespace VerifiedXCore.Bitcoin.Services
             SearchEarlier(rows.Where(r => !_ownKeys.ContainsKey(r.Address) || (AddressOf(r) == null && !rowsHaveAddresses)).Select(r => r.Address), from);
             foreach (var r in rows)
             {
-                var earlier = _earlierContacts.TryGetValue(r.Address, out var e) ? e : (PublicKey: "", IPAddress: "");
+                var earlier = _earlierContacts.TryGetValue(r.Address, out var e) ? e : (Below: 0L, PublicKey: "", IPAddress: "");
                 var key = _ownKeys.TryGetValue(r.Address, out var own) ? own : earlier.PublicKey;
                 if (key.Length > 0) yield return (r.Address, (key, AddressOf(r) ?? earlier.IPAddress));
             }
@@ -262,29 +258,38 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>
-        /// What <see cref="SearchEarlier"/> found, "" for what it did not. A seat the window gives a key of again is taken out
-        /// (<see cref="SeatContactsV6"/>), so once it has left the window it is searched for anew, and found where it left. One the
-        /// window gives an address of alone keeps its entry, with that address.
+        /// What <see cref="SearchEarlier"/> found in the blocks below a height, "" for what it did not. Nothing of the window goes in:
+        /// a block there can still be rolled back, and one that leaves it is searched then.
         /// </summary>
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string PublicKey, string IPAddress)> _earlierContacts = new(StringComparer.Ordinal);
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Below, string PublicKey, string IPAddress)> _earlierContacts = new(StringComparer.Ordinal);
         private static readonly object _searchEarlier = new();
 
         /// <summary>
         /// Looks for the latest registration or heartbeat of each of <paramref name="addresses"/> below <paramref name="from"/>, down
-        /// to the blocks the first seats were read from (every seat has one there or later). Once for each address: a node that
-        /// runs as one leaves the window finds it in the first blocks read, one started later reads back to it.
+        /// to the blocks the first seats were read from (every seat has one there or later). A block is searched once for each address:
+        /// after the first time only those that have left the window since. A node that runs as one leaves it finds it in the first
+        /// blocks read, one started later reads back to it.
         /// </summary>
         private static void SearchEarlier(IEnumerable<string> addresses, long from)
         {
-            var asked = addresses.Where(a => !_earlierContacts.ContainsKey(a)).ToList();
+            long SearchedBelow(string address) => _earlierContacts.TryGetValue(address, out var k) ? k.Below : 0;
+            var asked = addresses.Where(a => SearchedBelow(a) < from).ToList();
             if (asked.Count == 0) return;
             lock (_searchEarlier)
             {
-                var missing = asked.Where(a => !_earlierContacts.ContainsKey(a)).ToDictionary(a => a, _ => (PublicKey: "", IPAddress: ""), StringComparer.Ordinal);
+                var missing = asked.Where(a => SearchedBelow(a) < from).ToDictionary(a => a, _ => (PublicKey: "", IPAddress: ""), StringComparer.Ordinal);
                 var oldest = Math.Max(0, Globals.SeatPopulationHeight - Globals.SeatSignOfLifeBlocks);
                 // Ten blocks a query, read forward, as ValidatorSeats.ReadAddresses does and for its reasons.
-                for (var to = from - 1; to >= oldest && missing.Count > 0; to -= 10)
+                for (var to = from - 1; missing.Count > 0; to -= 10)
                 {
+                    // From here down an address was searched before: what was found then stands for what is not found since.
+                    foreach (var address in missing.Keys.Where(a => to < Math.Max(oldest, SearchedBelow(a))).ToList())
+                    {
+                        var (since, before) = (missing[address], _earlierContacts.TryGetValue(address, out var k) ? k : (Below: 0L, PublicKey: "", IPAddress: ""));
+                        _earlierContacts[address] = (from, since.PublicKey.Length > 0 ? since.PublicKey : before.PublicKey, since.IPAddress.Length > 0 ? since.IPAddress : before.IPAddress);
+                        missing.Remove(address);
+                    }
+                    if (missing.Count == 0) break;
                     var blocks = BlockchainData.GetBlocks().Query().Where(DbQuery.Between(nameof(VerifiedXCore.Models.Block.Height), Math.Max(oldest, to - 9), to)).OrderBy(b => b.Height).ToList();
                     foreach (var block in Enumerable.Reverse(blocks))
                         foreach (var tx in Enumerable.Reverse(block.Transactions ?? new List<VerifiedXCore.Models.Transaction>()))
@@ -297,11 +302,10 @@ namespace VerifiedXCore.Bitcoin.Services
                             if (known.IPAddress.Length == 0) known.IPAddress = ip ?? "";
                             missing[tx.FromAddress] = known;
                             if (known.PublicKey.Length == 0 || known.IPAddress.Length == 0) continue;
-                            _earlierContacts[tx.FromAddress] = known;
+                            _earlierContacts[tx.FromAddress] = (from, known.PublicKey, known.IPAddress);
                             missing.Remove(tx.FromAddress);
                         }
                 }
-                foreach (var (address, known) in missing) _earlierContacts[address] = known;
             }
         }
 

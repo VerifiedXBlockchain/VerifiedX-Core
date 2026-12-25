@@ -1869,10 +1869,13 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A seat that only votes was looked up below the window, and then moves with a heartbeat that leaves its key out. It is asked
-        /// at the new address, also once that heartbeat has left the window, on a node that ran all along as on one just started.
+        /// at the new address, also once that heartbeat has left the window, on a node that ran all along as on one just started. If the
+        /// heartbeat's block is rolled back and another takes its place, the address found before is its last one again.
         /// </summary>
-        [Fact]
-        public async Task ASeatThatMovedWithoutGivingItsKey_IsNotAskedAtTheAddressFoundBefore()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ASeatThatMovedWithoutGivingItsKey_IsAskedWhereTheChainSays(bool rolledBack)
         {
             Set("FinalityVoteHeight", Seats); Set("FinalityEnforceHeight", Seats); Set("FinalityEpochBlocks", 50L);
             var seats = New(10);
@@ -1887,11 +1890,23 @@ namespace VerifiedXCore.Tests
             await Apply(Tip + 5, new[] { moved });
             var at = Tip;
             Assert.Equal((voter.Pub, "10.8.8.8"), BaseSignerSetPolicy.SeatContactsV6(Tip)[voter.Vfx]);
-            for (var day = 0; day < 34; day++) await DayWithout(seats.Skip(1), Votes);
+            if (rolledBack)
+            {
+                var parent = BlockchainData.GetBlockByHeight(at - 1)!;
+                BlockchainData.GetBlocks().DeleteMany(b => b.Height >= at);
+                (_mined, Globals.LastBlock) = ((parent.Height, parent.Hash), parent);
+                await Votes(at);
+                Assert.Equal((voter.Pub, voter.Ip), BaseSignerSetPolicy.SeatContactsV6(Tip)[voter.Vfx]);
+            }
+            var last = (voter.Pub, rolledBack ? voter.Ip : "10.8.8.8");
+            for (var day = 0; day < 34; day++)
+            {
+                await DayWithout(seats.Skip(1), Votes);
+                Assert.Equal(last, BaseSignerSetPolicy.SeatContactsV6(Tip)[voter.Vfx]);
+            }
             Assert.True(at < Tip - Window);
-            Assert.Equal((voter.Pub, "10.8.8.8"), BaseSignerSetPolicy.SeatContactsV6(Tip)[voter.Vfx]);
             BaseSignerSetPolicy.ForgetContacts();
-            Assert.Equal((voter.Pub, "10.8.8.8"), BaseSignerSetPolicy.SeatContactsV6(Tip)[voter.Vfx]);
+            Assert.Equal(last, BaseSignerSetPolicy.SeatContactsV6(Tip)[voter.Vfx]);
             await StaysOnTheList(voter, seats[1]);
         }
 
