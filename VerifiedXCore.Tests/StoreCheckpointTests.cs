@@ -75,6 +75,9 @@ namespace VerifiedXCore.Tests
         private static object Get(object o, string name) => o.GetType().GetField(name, Any)?.GetValue(o) ?? o.GetType().GetProperty(name, Any)!.GetValue(o)!;
         private static object Disk(LiteDatabase db) => Get(Get(db, "_engine"), "_disk");
 
+        /// <summary>The pages of the store that wait to be written.</summary>
+        internal static int WaitingPages(LiteDatabase db) => (int)Get(Get(Disk(db), "Queue"), "Length");
+
         /// <summary>The store's log writer is held up: what is committed from here on stays queued until the returned action.</summary>
         internal static Action HoldTheLogWriter(LiteDatabase db)
         {

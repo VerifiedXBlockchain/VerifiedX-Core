@@ -60,8 +60,9 @@ namespace VerifiedXCore.Data
         /// The pages of one store that may wait for its writer, in memory. From here on the disk is slower than the blocks, and
         /// the blocks go at its pace: each step waits up to <see cref="MostPatience"/>, without a rest, until the writer has
         /// caught up and the log is moved. Else both would grow for as long as blocks follow one another.
+        /// 40 MB, room for a burst: a full block, or 300 transactions a second, leaves a few hundred waiting on a disk of 40 MB/s.
         /// </summary>
-        internal static long MostWaiting = 2_000;
+        internal static long MostWaiting = 5_000;
         /// <summary>How long a caller that needs its write on disk waits for the writer.</summary>
         internal static TimeSpan DurableWait = TimeSpan.FromSeconds(5);
         /// <summary>A step that did not get through is tried again after this.</summary>

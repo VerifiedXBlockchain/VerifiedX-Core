@@ -2168,22 +2168,13 @@ namespace VerifiedXCore.Services
                         using var walletContracts = WalletContractWork.BeginBlock();
                         if (block.Transactions.Count() > 0)
                         {
+                            // Before the wallet's part: what that reads of the mempool, a nonce for a payment it makes itself, it reads after all of them have left.
+                            if (mempool != null) TransactionData.RemoveMined(mempool, block.Transactions);
                             foreach (var localFromTransaction in block.Transactions)
                             {
                                 Globals.BroadcastedTrxDict.TryRemove(localFromTransaction.Hash, out _);
                                 Globals.ConsensusBroadcastedTrxDict.TryRemove(localFromTransaction.Hash, out _);
 
-                                if (mempool != null)
-                                {
-                                    // Through the hash index: the whole mempool was read for each of the block's transactions
-                                    // (fifth review, round 34). The same exact comparison.
-                                    var mempoolTx = mempool.Find(x => x.Hash == localFromTransaction.Hash).Where(x => x.Hash == localFromTransaction.Hash);
-                                    if (mempoolTx.Any())
-                                    {
-                                        mempool.DeleteManySafe(x => x.Hash == localFromTransaction.Hash);
-                                        TransactionData.ReleasePrivateMempoolNullifiersForTx(localFromTransaction.Hash);
-                                    }
-                                }
                                 try
                                 {
                                     //Process transactions sent ->From<- wallet
