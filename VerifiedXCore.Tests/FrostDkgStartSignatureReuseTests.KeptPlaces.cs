@@ -11,6 +11,7 @@ using VerifiedXCore.Bitcoin.FROST;
 using VerifiedXCore.Bitcoin.FROST.Models;
 using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Bitcoin.Services;
+using VerifiedXCore.Data;
 using VerifiedXCore.Models;
 using VerifiedXCore.Utilities;
 using Xunit;
@@ -439,6 +440,45 @@ namespace VerifiedXCore.Tests
             Assert.True(FrostSessionStorage.DkgStartWasSeen("ahead", "xLeader", now));
             Assert.True(FrostSessionStorage.NoteDkgStart("fourth", now - 5000 + StartMaxAge + kept + 10, "xLeader"));
             Assert.False(FrostSessionStorage.DkgStartWasSeen("ahead", "xLeader", now));
+        }
+
+        /// <summary>
+        /// Many starts past their time are deleted together, a few thousand to a transaction: one by one they wrote the store's log full. This
+        /// validator stops after the first transaction and starts again: each start in time is known as before, none past its time is.
+        /// </summary>
+        [Fact]
+        public void ManyStartsPastTheirTime_AreDeletedTogether_AndAStopBetweenTakesNoneThatIsInTime()
+        {
+            var (now, kept) = (TimeUtil.GetTime(), 2 * StartMaxAge);
+            var rows = DbContext.DB_vBTC.GetCollection<UsedDkgStartStore.Start>(UsedDkgStartStore.Collection);
+            long LogPages() => DbContext.DB_vBTC.GetCollection("$database").FindAll().First()["logFileSize"].AsInt64 / 8192;
+            const int Old = 2 * UsedDkgStartStore.DeletedTogether + 500;
+            UsedDkgStartStore.Start Row(string id, int leader, long at, string? refused = null) => new() { SessionId = id, Leader = $"xLeader{leader}", At = at, NamesTime = at, RefusedSigner = refused, Holds = 1M };
+            rows.InsertBulk(Enumerable.Range(0, Old).Select(i => Row($"old-{i}", i % 9, now)));
+            rows.InsertBulk(Enumerable.Range(0, 300).Select(i => Row($"new-{i}", i % 9, now + 100)).Append(Row("refused", 1, now + 100, "xLeader1")));
+            var inTime = Enumerable.Range(0, 300).Select(i => $"new-{i}").Append("refused").OrderBy(id => id).ToList();
+            var transactions = 0;
+            try
+            {
+                Restart(0);
+                Assert.Equal(Old + 300, FrostSessionStorage.SeenDkgStartCount);
+                UsedDkgStartStore.AfterDeleteForTests = () => { transactions++; throw new OperationCanceledException("stopped"); };
+                Assert.Null(StoreCheckpoint.Try(DbContext.DB_vBTC));
+                Assert.Throws<OperationCanceledException>(() => FrostSessionStorage.NoteDkgStart("next", now + kept + 1, "xLeader0"));
+                Assert.Equal(Old - UsedDkgStartStore.DeletedTogether + 301, rows.Count());                  // whole transactions, and only of the old
+                Assert.Equal(inTime, UsedDkgStartStore.Load().Where(s => s.At > now).Select(s => s.SessionId).OrderBy(id => id));
+
+                UsedDkgStartStore.AfterDeleteForTests = () => transactions++;
+                Restart((int)kept + 1);                                                                     // deletes the rest as it reads them
+                Assert.Equal(inTime, UsedDkgStartStore.Load().Select(s => s.SessionId).OrderBy(id => id));
+                Assert.Equal((300, 3), (FrostSessionStorage.SeenDkgStartCount, transactions));
+                Assert.All(inTime.Where(id => id != "refused"), id => Assert.False(FrostSessionStorage.NoteDkgStart(id, now + kept + 1, "xLeader0")));
+                Assert.True(FrostSessionStorage.DkgStartWasSeen("refused", "xLeader1", now + kept + 1));
+                Assert.False(FrostSessionStorage.DkgStartWasSeen("old-0", "xLeader0", now + kept + 1));
+                Assert.Null(StoreCheckpoint.OnDisk(DbContext.DB_vBTC));
+                Assert.InRange(LogPages(), 1, Old / 4);
+            }
+            finally { UsedDkgStartStore.AfterDeleteForTests = null; }
         }
 
         /// <summary>

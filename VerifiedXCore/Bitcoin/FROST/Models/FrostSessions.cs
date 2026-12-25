@@ -643,15 +643,21 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <summary>Drops the starts past their time, oldest first. Called with <see cref="SeenDkgStartsGate"/> held.</summary>
         private static void DropExpiredDkgStarts(long nowSeconds)
         {
-            while (SeenDkgStartsInOrder.Count > 0 && SeenDkgStartsInOrder.Min.At < nowSeconds - 2 * DKG_START_MAX_AGE_SECONDS) ForgetDkgStart(SeenDkgStartsInOrder.Min);
+            if (SeenDkgStartsInOrder.Count == 0 || SeenDkgStartsInOrder.Min.At >= nowSeconds - 2 * DKG_START_MAX_AGE_SECONDS) return;
+            ForgetDkgStarts(SeenDkgStartsInOrder.TakeWhile(start => start.At < nowSeconds - 2 * DKG_START_MAX_AGE_SECONDS).ToList());
         }
 
-        private static void ForgetDkgStart((long At, string SessionId) start)
+        private static void ForgetDkgStarts(List<(long At, string SessionId)> starts)
         {
-            SeenDkgStartsInOrder.Remove(start);
-            SeenDkgStarts.Remove(start.SessionId, out var seen);
-            UsedDkgStartStore.Delete(seen.Row);
-            if (--SeenDkgStartsByLeader[seen.Leader] == 0) SeenDkgStartsByLeader.Remove(seen.Leader);
+            var rows = new List<int>(starts.Count);
+            foreach (var start in starts)
+            {
+                SeenDkgStartsInOrder.Remove(start);
+                SeenDkgStarts.Remove(start.SessionId, out var seen);
+                rows.Add(seen.Row);
+                if (--SeenDkgStartsByLeader[seen.Leader] == 0) SeenDkgStartsByLeader.Remove(seen.Leader);
+            }
+            UsedDkgStartStore.Delete(rows);
         }
 
         /// <summary>Makes room at the limit of all (<see cref="MaxSeenDkgStarts"/>). Called with <see cref="SeenDkgStartsGate"/> held.</summary>
@@ -664,7 +670,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             ref var upTo = ref (_forgottenUpTo ??= new long[FORGOTTEN_ENTRIES])[entry];
             upTo = Math.Max(upTo, forgotten.Max(start => SeenDkgStarts[start.SessionId].NamesTime));
             UsedDkgStartStore.SaveForgotten(entry, upTo);                       // before their rows go: whenever this validator stops, they are known by one or the other
-            forgotten.ForEach(ForgetDkgStart);
+            ForgetDkgStarts(forgotten);
         }
 
         /// <summary>
@@ -741,15 +747,17 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 foreach (var (entry, upTo) in UsedDkgStartStore.LoadForgotten(nowSeconds - 2 * DKG_START_MAX_AGE_SECONDS))
                     if (entry is >= 0 and < FORGOTTEN_ENTRIES)
                         (_forgottenUpTo ??= new long[FORGOTTEN_ENTRIES])[entry] = Math.Max(_forgottenUpTo[entry], Math.Min(upTo, nowSeconds + DKG_START_MAX_AGE_SECONDS));
+                var useless = new List<int>();
                 foreach (var start in UsedDkgStartStore.Load())
                 {
                     // No further ahead than a start may name, where this computer's clock was set right since: it would be kept for that much longer.
                     var (at, leader) = (Math.Min(start.At, nowSeconds + DKG_START_MAX_AGE_SECONDS), start.Leader ?? "");
-                    if (!IsDkgSessionId(start.SessionId) || at < nowSeconds - 2 * DKG_START_MAX_AGE_SECONDS) UsedDkgStartStore.Delete(start.Id);
+                    if (!IsDkgSessionId(start.SessionId) || at < nowSeconds - 2 * DKG_START_MAX_AGE_SECONDS) useless.Add(start.Id);
                     else if (start.RefusedSigner == null) { if (!SeenDkgStarts.ContainsKey(start.SessionId)) AddDkgStart(start.SessionId, at, leader, Math.Min(start.NamesTime, at), start.Id); }
                     else if (AskedForFee(start.SessionId, leader).All(s => s.Signer != start.RefusedSigner))
                         AddDkgStartAskedForFee(new StartAskedForFee(start.SessionId, leader, at, start.RefusedSigner) { GivenUp = true, Unknown = start.Unknown, Row = start.Id }, start.Holds, nowSeconds);
                 }
+                UsedDkgStartStore.Delete(useless);
             }
         }
 
@@ -825,8 +833,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             // Those past their time are of no use to anybody (a start that old is refused for its age): dropped when the room is needed.
             bool Expired(StartAskedForFee s) => s.At < nowSeconds - 2 * DKG_START_MAX_AGE_SECONDS;
             if (_dkgStartsAskedForFee >= MaxDkgStartsAskedForFee)
-                foreach (var kept in DkgStartsAskedForFee.Values.Where(kept => Expired(kept.Starts[0])).ToList())
-                    while (kept.Starts.Count > 0 && Expired(kept.Starts[0])) Drop(kept, 0);
+                UsedDkgStartStore.Delete(DkgStartsAskedForFee.Values.Where(kept => Expired(kept.Starts[0])).ToList()
+                    .SelectMany(kept => kept.Starts.TakeWhile(Expired).ToList().Select(_ => Drop(kept, 0))).ToList());
             if (!DkgStartsAskedForFee.TryGetValue(start.Leader, out var own)) DkgStartsAskedForFee[start.Leader] = own = new LeadersRefusedStarts();
             own.Holds = balance;
             own.Starts.Add(start);
@@ -838,15 +846,16 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         }
 
         /// <summary>The oldest that was not known here goes first: a participant may pass on what ended attempts that this validator was not in, and must not have a start refused here forgotten by it.</summary>
-        private static void DropOldest(LeadersRefusedStarts of) => Drop(of, Math.Max(0, of.Starts.FindIndex(s => s.Unknown)));
+        private static void DropOldest(LeadersRefusedStarts of) => UsedDkgStartStore.Delete(new[] { Drop(of, Math.Max(0, of.Starts.FindIndex(s => s.Unknown))) });
 
-        private static void Drop(LeadersRefusedStarts of, int at)
+        /// <summary>Drops one from memory, and gives its row for the caller to delete.</summary>
+        private static int Drop(LeadersRefusedStarts of, int at)
         {
-            var leader = of.Starts[at].Leader;
-            UsedDkgStartStore.Delete(of.Starts[at].Row);
+            var (leader, row) = (of.Starts[at].Leader, of.Starts[at].Row);
             of.Starts.RemoveAt(at);
             _dkgStartsAskedForFee--;
             if (of.Starts.Count == 0) DkgStartsAskedForFee.Remove(leader);
+            return row;
         }
 
         /// <summary>The refused starts kept of this leader under this id, one for each key that signed one. Called with <see cref="SeenDkgStartsGate"/> held.</summary>

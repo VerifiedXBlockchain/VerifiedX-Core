@@ -70,11 +70,24 @@ namespace VerifiedXCore.Bitcoin.FROST
                 ErrorLogUtility.LogError($"A key ceremony start is not known to be on disk: {why}.", "UsedDkgStartStore.WaitUntilOnDisk");
         }
 
-        internal static void Delete(int row)
+        /// <summary>The rows that one transaction deletes. Deleted one by one, each writes every page it touches: thousands past their time together wrote the log full within a moment.</summary>
+        internal const int DeletedTogether = 2_000;
+        /// <summary>Test seam: runs after each transaction of <see cref="Delete"/>.</summary>
+        internal static Action? AfterDeleteForTests;
+
+        /// <summary>
+        /// Deletes the rows of starts that are known no more, <see cref="DeletedTogether"/> to a transaction. Where this validator stops between two,
+        /// or one fails, the rows left are read at the next start: those past their time are deleted then, and one forgotten for room is known once
+        /// more, so it is refused as before.
+        /// </summary>
+        internal static void Delete(IEnumerable<int> rows)
         {
-            if (row == 0) return;
-            try { Rows()?.DeleteSafe(row); }
-            catch (Exception ex) { ErrorLogUtility.LogError($"A key ceremony start could not be deleted: {ex.Message}", "UsedDkgStartStore.Delete"); }
+            foreach (var some in rows.Where(row => row != 0).Chunk(DeletedTogether))
+            {
+                try { Rows()?.DeleteManySafe(DbQuery.In("_id", some.Select(row => new BsonValue(row)))); }
+                catch (Exception ex) { ErrorLogUtility.LogError($"{some.Length} key ceremony start(s) could not be deleted: {ex.Message}", "UsedDkgStartStore.Delete"); }
+                AfterDeleteForTests?.Invoke();
+            }
         }
 
         internal const string ForgottenCollection = "rsrv_frost_forgotten_dkg_starts";
