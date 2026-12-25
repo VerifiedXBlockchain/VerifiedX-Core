@@ -87,10 +87,14 @@ namespace VerifiedXCore.Data
             public (long File, DateTime Since)? Stuck;
             public bool LongStayed;
             public bool Behind;
+            public Dictionary<OpenWrite, int> Writing = new();
             public string LogPath => System.IO.Path.Combine(System.IO.Path.GetDirectoryName(Path!) ?? "", $"{System.IO.Path.GetFileNameWithoutExtension(Path)}-log{System.IO.Path.GetExtension(Path)}");
             public long LogFileBytes { get { var log = new FileInfo(LogPath); return log.Exists ? log.Length : 0; } }
             public Inside? Inside;
         }
+
+        /// <summary>A transaction that writes and has not ended. It takes pages as it goes on, so one that is worked in is another a moment later; one that waits for another to end has none yet.</summary>
+        private readonly record struct OpenWrite(uint Id, int Thread, int Pages);
 
         /// <summary>
         /// The parts of a store that LiteDB keeps to itself. Its lock: a read or a commit holds it shared from its beginning
@@ -111,6 +115,7 @@ namespace VerifiedXCore.Data
             private readonly object _log;
             private readonly System.Reflection.FieldInfo _number;
             private readonly Func<object?> _open;
+            private readonly Func<List<OpenWrite>> _writing;
 
             public readonly ReaderWriterLockSlim Lock;
 
@@ -126,6 +131,16 @@ namespace VerifiedXCore.Data
                 var slot = monitor.GetType().GetField("_slot", Any)!.GetValue(monitor)!;
                 var open = slot.GetType().GetProperty("Value")!;
                 _open = () => open.GetValue(slot);
+                var all = (System.Collections.IDictionary)monitor.GetType().GetField("_transactions", Any)!.GetValue(monitor)!;
+                var one = all.GetType().GetGenericArguments()[1];
+                var (id, thread, reads, pages) = (one.GetProperty("TransactionID", Any)!, one.GetProperty("ThreadID", Any)!, one.GetProperty("QueryOnly", Any)!, one.GetProperty("Pages", Any)!);
+                var taken = pages.PropertyType.GetProperty("TransactionSize", Any)!;
+                _writing = () =>
+                {
+                    lock (all)                                          // as LiteDB does
+                        return all.Values.Cast<object>().Where(t => !(bool)reads.GetValue(t)!)
+                            .Select(t => new OpenWrite((uint)id.GetValue(t)!, (int)thread.GetValue(t)!, (int)taken.GetValue(pages.GetValue(t))!)).Where(write => write.Pages > 0).ToList();
+                };
                 var disk = engine.GetType().GetField("_disk", Any)!.GetValue(engine)!;
                 var writer = disk.GetType().GetProperty("Queue", Any)!.GetValue(disk)!;
                 var type = writer.GetType();
@@ -141,11 +156,14 @@ namespace VerifiedXCore.Data
                 _logBytes = () => (long)size.Invoke(disk, log)!;
                 var cache = disk.GetType().GetProperty("Cache", Any)!.GetValue(disk)!;
                 _pages = (System.Collections.IDictionary)cache.GetType().GetField("_readable", Any)!.GetValue(cache)!;
-                _ = (_task(), _length(), _running(), _open(), Read(db));       // not there: found out now, not at the first use
+                _ = (_task(), _length(), _running(), _open(), _writing(), Read(db));       // not there: found out now, not at the first use
             }
 
             /// <summary>Whether this thread has a transaction open that writes: what it writes joins that one, and is not committed before its end.</summary>
             public bool OpenOnThisThread => _open() != null;
+
+            /// <summary>The transactions of all threads that write and are open now, with a page at least. A single insert is one, for as long as it takes.</summary>
+            public List<OpenWrite> Writing => _writing();
 
             /// <summary>The pages that wait to be written, in memory.</summary>
             public int Waiting => _length();
@@ -358,6 +376,35 @@ namespace VerifiedXCore.Data
                 return why;
             }
             catch (Exception ex) { return ex.Message; }
+        }
+
+        /// <summary>How often a write of another thread is looked at, <see cref="HoldUp"/> apart, before it is taken for one that was left open.</summary>
+        internal static int LeftOpenLooks = 100;
+
+        /// <summary>
+        /// The store in which a write was left open by an apply that began on the thread <paramref name="beganOn"/>, or null. What LiteDB
+        /// could neither commit nor undo stays open: whatever its thread writes to that store from then on joins it, returns as if it
+        /// were written, and is lost at the end of the process.
+        ///
+        /// This thread is in no write now, so one that is open on it was left. An apply that waited for a collection went on on another
+        /// thread, and may have left one on a thread before: one of another thread counts only if it is open and takes no page through
+        /// <see cref="LeftOpenLooks"/> looks, as background work writes to the state's stores too, and its writes end or go on.
+        /// </summary>
+        internal static string? LeftOpen(int beganOn)
+        {
+            foreach (var (_, db) in DbContext.Stores())
+                if (InsideOf(db, Of(db)).OpenOnThisThread) return Of(db).Name;
+            if (beganOn == Environment.CurrentManagedThreadId) return null;
+            var open = Writing();
+            for (var look = 1; look < LeftOpenLooks && open.Count > 0; look++)
+            {
+                Thread.Sleep(HoldUp);
+                open.IntersectWith(Writing());
+            }
+            return open.Select(x => Of(x.Db).Name).FirstOrDefault();
+
+            static HashSet<(LiteDatabase Db, OpenWrite Write)> Writing() =>
+                StateSnapshotService.StateStores.SelectMany(db => InsideOf(db, Of(db)).Writing.Select(write => (db, write))).ToHashSet();
         }
 
         /// <summary>
@@ -580,10 +627,14 @@ namespace VerifiedXCore.Data
                 if (Try(store.Db) is { } why) LogUtility.Log($"The log of {store.Name} stays for now: {why}.", "StoreCheckpoint.All()");
         }
 
-        /// <summary>Whether a store's log writer failed, or owes pages and has stopped writing: its commits return and are lost.</summary>
+        /// <summary>Whether a store's log writer failed, or owes pages and has stopped writing, or a write to it was left open: its commits return and are lost.</summary>
         private static void WatchWriter(LiteDatabase db)
         {
             if (!Stores.TryGetValue(db, out var store) || store.Path == null || store.Lost) return;
+            // One write that is open at three ticks and took no page between them was left so (see LeftOpen): no log is moved any more, and what its thread writes is lost.
+            store.Writing = InsideOf(db, store).Writing.ToDictionary(write => write, write => store.Writing.TryGetValue(write, out var ticks) ? ticks + 1 : 1);
+            if (store.Writing.ContainsValue(3))
+                NodeShutdown.EndStateUnsure($"A write to {store.Name} was neither finished nor undone: what was written after it may not be saved. Start the node again: it restores the state from a snapshot.", restartHelps: true);
             // One that failed in the flush after its last page leaves none behind: only its task tells.
             bool idle;
             try { idle = InsideOf(db, store).AllWritten(); }

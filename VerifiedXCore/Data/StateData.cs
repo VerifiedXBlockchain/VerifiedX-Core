@@ -400,6 +400,7 @@ namespace VerifiedXCore.Data
             // its contract bodies alike (a transaction's own judgment opens its own).
             using var noRequestBudget = Trillium.ContractReadScope.Suspend();
             Globals.TreisUpdating = true;
+            var beganOn = Environment.CurrentManagedThreadId;
             try
             {
                 // A write to the withdrawal store the storage swallowed would leave this node's table unlike its peers':
@@ -428,6 +429,14 @@ namespace VerifiedXCore.Data
                         Bitcoin.Services.VBTCWithdrawalStoreRebuildService.MarkNeedsStateRebuild(why);
                         try { VerifiedXCore.Services.StateTreiStatusService.SetFailed($"Withdrawal store: {why}."); } catch { }
                     }
+                }
+                // A write that is still open is not saved, nor is what came after it on its thread, though each returned as if it were.
+                if (StoreCheckpoint.LeftOpen(beganOn) is { } leftOpen)
+                {
+                    var why = $"A write to {leftOpen} was neither finished nor undone when block {block.Height} was applied, so not all of the block's state is saved.";
+                    NoteApplyStepFailed(block.Height, new System.IO.IOException(why));
+                    VerifiedXCore.Services.NodeShutdown.EndStateUnsure($"{why} Start the node again: it restores the state from a snapshot.", restartHelps: true);
+                    return false;
                 }
                 if (storeWrites.Count > 0)
                 {

@@ -9,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using LiteDB;
 using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
 using VerifiedXCore.Utilities;
@@ -59,7 +60,7 @@ namespace VerifiedXCore.Tests
             StoreCheckpoint.MostWaiting = _priorWaiting;
             (StoreCheckpoint.SoonPages, StoreCheckpoint.MostPages) = _priorLengths;
             StoreCheckpoint.FreeDiskBytes = _priorFree;
-            StateData.ApplyStepForTests = null;
+            (StateData.ApplyStepForTests, StateData.TxApplyForTests) = (null, null);
             NodeShutdownTests.LetTheExitEnd();
             NodeShutdown.EndProcess = _priorEnd;
             NodeShutdown.ResetForTests();
@@ -141,6 +142,162 @@ namespace VerifiedXCore.Tests
         private static ILiteCollection<BsonDocument> Rows(LiteDatabase db) => db.GetCollection("checkpoint_rows");
         private static BsonDocument Row(int id, int v) => new() { ["_id"] = id, ["V"] = v, ["Pad"] = new string('x', 200) };
         private static void Commits(LiteDatabase db, int count) { for (var i = 0; i < count; i++) Rows(db).Upsert(Row(i % 50, i)); }
+
+        // ── A write that is left open ────────────────────────────────────────────────────────────
+
+        /// <summary>A thread of its own that begins a write to the store and does not end it, until the returned action undoes it.</summary>
+        private static Action LeaveAWriteOpen(LiteDatabase db)
+        {
+            using var begun = new ManualResetEventSlim();
+            var end = new ManualResetEventSlim();
+            var thread = new Thread(() =>
+            {
+                db.BeginTrans();
+                db.GetCollection("left_open").Upsert(Row(1, 1));
+                begun.Set();
+                end.Wait();
+                try { db.Rollback(); } catch (Exception) { }                                 // the node may have closed it
+            }) { IsBackground = true };
+            thread.Start();
+            Assert.True(begun.Wait(10_000));
+            return () => { end.Set(); thread.Join(10_000); };
+        }
+
+        /// <summary>
+        /// Makes the apply of the next block with a transfer go on on another thread than it began on: it finds the accounts being written to, and waits.
+        /// </summary>
+        private static void TheApplyChangesThreads()
+        {
+            StateData.TxApplyForTests = _ =>
+            {
+                StateData.TxApplyForTests = null;
+                using var held = new ManualResetEventSlim();
+                new Thread(() => StateData.GetAccountStateTrei().Command(() => { held.Set(); Thread.Sleep(100); })) { IsBackground = true }.Start();
+                Assert.True(held.Wait(10_000));
+            };
+        }
+
+        /// <summary>
+        /// What LiteDB could neither commit nor undo stays open, and takes all that its thread writes after it with it, though each write returns. A
+        /// block whose apply leaves one is not counted as applied, and the node ends and restores its state at the next start.
+        /// </summary>
+        [Fact]
+        public async Task ABlockWhoseApplyLeavesAWriteOpen_IsNotCountedAsApplied_AndTheNodeEnds()
+        {
+            await Start();
+            StateTreiStatusService.SetSynced(Tip);
+            var before = StateData.StateAppliedThrough;
+            Globals.IsWardenMonitoring = true;
+            StateData.ApplyStepForTests = _ => { DbContext.DB_DNR.BeginTrans(); Commits(DbContext.DB_DNR, 1); };
+            var block = Relayed(NextBlock(null, null, Transfer()));
+            var thread = new Thread(() =>
+            {
+                BlockValidatorService.ValidateBlock(block, false).GetAwaiter().GetResult();
+                try { DbContext.DB_DNR.Rollback(); } catch (Exception) { }
+            });
+            thread.Start();
+            Assert.True(thread.Join(60_000));
+            Assert.Equal(before, StateData.StateAppliedThrough);
+            Assert.False(StateTreiStatusService.IsSynced());
+            Assert.Equal(1, await Ended());                                             // a warden may start it again
+            Assert.False(MarkedCleanAtTheEnd());
+        }
+
+        /// <summary>The same where the apply went on on another thread: the one it began on is not there to be asked.</summary>
+        [Fact]
+        public async Task AWriteLeftOpenOnTheThreadBefore_IsSeen_WhereTheApplyChangedThreads()
+        {
+            await Start();
+            StateTreiStatusService.SetSynced(Tip);
+            Globals.IsWardenMonitoring = true;
+            var end = LeaveAWriteOpen(DbContext.DB_DNR);
+            try
+            {
+                TheApplyChangesThreads();
+                await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, Transfer())), false);
+                Assert.False(StateTreiStatusService.IsSynced());
+                Assert.Equal(1, await Ended());                                             // a warden may start it again
+                Assert.False(MarkedCleanAtTheEnd());
+            }
+            finally { end(); }
+        }
+
+        /// <summary>
+        /// Background work writes to the state's stores beside the blocks: single writes one after the other, and one transaction that goes on for as long
+        /// as the test, for which another write waits. None of them is taken for one that was left, a hundred blocks long.
+        /// </summary>
+        [Fact]
+        public async Task WritesOfBackgroundWork_BesideAHundredBlocks_CountForNothing()
+        {
+            await Start();
+            StateTreiStatusService.SetSynced(Tip);
+            using var stop = new CancellationTokenSource();
+            long written = 0;
+            var stores = new[] { DbContext.DB_AccountStateTrei, DbContext.DB_BtcAttest, DbContext.DB_vBTC, DbContext.DB_VBTCWithdrawalRequests };
+            var writers = stores.Select(db => new Thread(() =>
+            {
+                for (var i = 0; !stop.IsCancellationRequested; i++) { Rows(db).Upsert(Row(i % 50, i)); Interlocked.Increment(ref written); Thread.Sleep(4); }
+            })).Append(new Thread(() =>
+            {
+                IEnumerable<BsonDocument> Slowly() { for (var i = 0; !stop.IsCancellationRequested; i++) { Thread.Sleep(20); yield return new() { ["_id"] = i, ["Pad"] = new string('x', 3_000) }; } }
+                DbContext.DB_Privacy.GetCollection("long_write").Insert(Slowly());
+            })).Append(new Thread(() =>
+            {
+                Thread.Sleep(200);
+                try { DbContext.DB_Privacy.GetCollection("long_write").Upsert(Row(-1, 1)); } catch (LiteException) { }   // it waits for a minute at the most
+            })).ToList();
+            writers.ForEach(t => { t.IsBackground = true; t.Start(); });
+            try
+            {
+                for (var i = 0; i < 100; i++)
+                {
+                    if (i % 10 == 0) StoreCheckpoint.Tick();
+                    if (i == 0) TheApplyChangesThreads();
+                    Assert.True(await BlockValidatorService.ValidateBlock(Relayed(i == 0 ? NextBlock(null, null, Transfer()) : NextBlock(null, null)), false));
+                    Assert.Equal(Tip, StateData.StateAppliedThrough);
+                    Assert.Null(StoreCheckpoint.LeftOpen(0));                                 // as where the apply changed threads
+                }
+            }
+            finally { stop.Cancel(); writers.ForEach(t => t.Join(10_000)); }
+            Assert.True(written > 1_000, $"{written} writes");
+            Assert.True(StateTreiStatusService.IsSynced());
+            Assert.Equal(1M, Received());
+            Assert.False(NodeShutdown.Stopping || _ended.Task.IsCompleted);
+        }
+
+        /// <summary>
+        /// A write to any store that is left open outside a block is found by the timer, once it was the same at three of its steps. A read may stay
+        /// open for as long as it likes, and so may a write that goes on.
+        /// </summary>
+        [Fact]
+        public async Task TheTimer_EndsTheNode_ForAWriteLeftOpen_NotForAReadOrAWriteThatGoesOn()
+        {
+            Commits(DbContext.DB_DNR, 50);
+            using var read = Rows(DbContext.DB_DNR).FindAll().GetEnumerator();
+            Assert.True(read.MoveNext());
+            var goesOn = new Thread(() =>
+            {
+                DbContext.DB_Peers.BeginTrans();
+                for (var i = 0; i < 6; i++) { DbContext.DB_Peers.GetCollection("long_write").Insert(new BsonDocument { ["_id"] = i, ["Pad"] = new string('x', 9_000) }); StoreCheckpoint.Tick(); }
+                DbContext.DB_Peers.Rollback();
+            });
+            goesOn.Start();
+            goesOn.Join();
+            Assert.False(NodeShutdown.Stopping);
+            read.Dispose();
+            Globals.IsWardenMonitoring = true;
+            var end = LeaveAWriteOpen(DbContext.DB_Peers);
+            try
+            {
+                StoreCheckpoint.Tick();
+                StoreCheckpoint.Tick();
+                Assert.False(NodeShutdown.Stopping);
+                StoreCheckpoint.Tick();
+                Assert.Equal(1, await Ended());                                             // a warden may start it again
+                Assert.False(MarkedCleanAtTheEnd());
+            }
+            finally { end(); }
+        }
 
         // ── A block's apply, with the log writer late ────────────────────────────────────────────
 
