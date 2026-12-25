@@ -131,6 +131,43 @@ namespace VerifiedXCore.Tests
 
         private static List<string> Hashes(IEnumerable<VfxTx> txs) => txs.Select(t => t.Hash).OrderBy(h => h, StringComparer.Ordinal).ToList();
 
+        /// <summary>
+        /// A mint whose code this producer cannot read now (its disk, its memory) is no bad mint: it waits in the pool, the others go into the
+        /// block, and it is taken for the next one. So is a creation that cannot be read once the block's transactions are gone over again.
+        /// </summary>
+        [Fact]
+        public async Task AMintTheProducerCannotReadNow_StaysInThePool_AndIsTakenLater()
+        {
+            await Start();
+            var prior = Globals.VbtcV2DkgAttestationHeight;
+            try
+            {
+                Globals.VbtcV2DkgAttestationHeight = Globals.PathAuditRulesHeight = 1;
+                var (unread, other) = (NewUid(), NewUid());
+                var body = Plain(unread, Casters[0]);
+                var (mint, second) = (Mint(unread, body, Casters[0]), Mint(other, Plain(other, Casters[1]), Casters[1]));
+                await Offer(mint);
+                await Offer(second);
+                foreach (var fault in new Func<Exception>[] { () => new OutOfMemoryException(), () => new System.IO.IOException("the disk") })
+                {
+                    var faults = 0;
+                    LedgerIntegrityRules.ForgetStoredFeatureReads();
+                    LedgerIntegrityRules.ParseFactsForTests = text => { if (text == body) { faults++; throw fault(); } };
+                    try
+                    {
+                        Assert.Equal(new[] { second.Hash }, (await Chosen()).Select(t => t.Hash));
+                        Assert.True(faults > 0);
+                        Assert.True(Pooled(mint));
+                        using (ContractClock.ForBlock(TimeUtil.GetTime(), Tip + 1))
+                            Assert.Equal(new[] { second.Hash }, TransactionData.DropDuplicateContractCreations(new List<VfxTx> { mint, second }).Select(t => t.Hash));
+                    }
+                    finally { LedgerIntegrityRules.ParseFactsForTests = null; }
+                }
+                Assert.Equal(Hashes(new[] { mint, second }), Hashes(await Chosen()));
+            }
+            finally { Globals.VbtcV2DkgAttestationHeight = prior; }
+        }
+
         /// <summary>The largest contract the node writes, evolved or rewritten, is offered, passed over the pool and taken into the next block, on both sides of the height.</summary>
         [Theory]
         [InlineData("Evolve()", false)]

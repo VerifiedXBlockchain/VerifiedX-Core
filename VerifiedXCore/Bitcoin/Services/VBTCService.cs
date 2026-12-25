@@ -296,7 +296,8 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static void DecompileSucceeded(string key) => _decompileFailures.TryRemove(key, out _);
 
         /// <summary>
-        /// A decompile that failed for a reason of this node, not of the code: its disk. (A runner that is reset creates and
+        /// A decompile that failed for a reason of this node, not of the code: its disk, or what was told as such a fault already
+        /// (NodeStateFaultException: the code's text could not be read). (A runner that is reset creates and
         /// deletes its submissions folder, and two at once race on it: access denied, wrapped by the meta-command's reflection
         /// call. A read makes a new one instead.) Passed on rather than answered "not a vault", which left a vault created
         /// in a block unwatched on this node alone, silently: in a block's apply the step fails and the block is flagged
@@ -307,7 +308,7 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static bool DecompileFaultIsNodeLocal(Exception? ex)
         {
             for (var e = ex; e != null; e = e.InnerException)
-                if ((e is System.IO.IOException && e is not System.IO.EndOfStreamException) || e is UnauthorizedAccessException)
+                if ((e is System.IO.IOException && e is not System.IO.EndOfStreamException) || e is UnauthorizedAccessException || e is NodeStateFaultException)
                     return true;
             return false;
         }

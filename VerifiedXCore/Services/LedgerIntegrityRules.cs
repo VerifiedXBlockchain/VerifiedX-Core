@@ -1372,13 +1372,14 @@ namespace VerifiedXCore.Services
         /// Whether a contract body's code gives the same result whenever and wherever it runs: it parses, it has no
         /// do-while loop, and every function it calls is one it declares itself or one of
         /// <see cref="PureBuiltins"/>. An allow-list: a built-in this node does not know to be pure is not allowed.
-        /// Decided from the text alone, so it is the same on every node at every time. Never throws.
+        /// Decided from the text alone, so it is the same on every node at every time. Throws only where a fault of this node leaves
+        /// no answer (<see cref="FactsOf"/>).
         /// </summary>
         public static bool ContractCodeIsTimeless(string? body) => NotTimelessBecause(body) == null;
 
         /// <summary>
         /// <see cref="ContractCodeIsTimeless(string?)"/> for a caller that keeps what it makes of the answer: with a <paramref name="fault"/> of
-        /// this node while it read the text (its disk, its memory) the "no" says nothing of the code, and is not to be kept.
+        /// this node while it read the text for itself (its disk, its memory) the "no" says nothing of the code, and is not to be kept.
         /// </summary>
         internal static bool ContractCodeIsTimeless(string? body, out Exception? fault)
         {
@@ -1396,7 +1397,7 @@ namespace VerifiedXCore.Services
         /// </summary>
         internal static string? NotTimelessBecauseReadAgain(string body, out Exception? fault)
         {
-            var facts = FactsOf(body);
+            var facts = FactsOrFault(body);
             fault = facts.Fault;
             for (var more = 2; more > 0 && facts.NotTimeless == CannotBeRead; more--)
             {
@@ -1504,7 +1505,24 @@ namespace VerifiedXCore.Services
             catch { return true; }
         }
 
+        /// <summary>
+        /// The facts of a body, for a caller that takes them as what the code is or costs. A fault of this node while it read the text
+        /// (<see cref="BodyFacts.Fault"/>) leaves none. The text is then read again, three times in all, and where a transaction is judged
+        /// or a block applied a fault that lasts is thrown (NodeStateFaultException): nothing is judged or stored by it, and it is asked
+        /// again. A read this node makes for itself is answered "it cannot be read", and nothing is kept of that.
+        /// </summary>
         private static BodyFacts FactsOf(string body, string? digest = null)
+        {
+            digest ??= BodyDigest(body);
+            var facts = FactsOrFault(body, digest);
+            if (facts.Fault == null || VerifiedXCore.Trillium.ContractReadScope.ReadsForItself) return facts;
+            for (var more = 2; more > 0 && facts.Fault != null; more--) facts = FactsOrFault(body, digest);
+            return facts.Fault is not { } fault ? facts
+                : throw new VerifiedXCore.Data.NodeStateFaultException($"This node could not read a contract's code: {fault.Message}", fault);
+        }
+
+        /// <summary><see cref="FactsOf"/> after one read of the text, for a caller that looks for the fault itself.</summary>
+        private static BodyFacts FactsOrFault(string body, string? digest = null)
         {
             digest ??= BodyDigest(body);
             if (_bodyFacts.TryGet(digest, out var kept)) return kept;
@@ -1560,9 +1578,12 @@ namespace VerifiedXCore.Services
             }
             catch (Exception ex)
             {
-                return All(CannotBeRead) with { Fault = ex is not System.IO.EndOfStreamException && VerifiedXCore.Data.StateData.IsNodeLocalFault(ex) ? ex : null };
+                return All(CannotBeRead) with { Fault = TextFaultIsThisNodes(ex) ? ex : null };
             }
         }
+
+        /// <summary>Whether reading a body's text (unpacking and parsing it) failed for a reason of this node, its disk or its memory, not of the text.</summary>
+        private static bool TextFaultIsThisNodes(Exception ex) => ex is not System.IO.EndOfStreamException && VerifiedXCore.Data.StateData.IsNodeLocalFault(ex);
 
         /// <summary>
         /// Whether a decompiled contract is a vault as every node will read it at every time: it carries the
@@ -1599,7 +1620,7 @@ namespace VerifiedXCore.Services
                 return VerifiedXCore.Bitcoin.Attestation.BtcCanonicalWithdrawal.TryDestinationScript(feature?.DepositAddress, out var script)
                     ? script : null;
             }
-            catch { return null; }
+            catch (Exception ex) when (ex is not VerifiedXCore.Data.NodeStateFaultException) { return null; }
         }
 
         // ── NEW-29: contract code must be deterministic and must terminate ──────────────────────────────────────
@@ -1725,7 +1746,7 @@ namespace VerifiedXCore.Services
                     packed = Convert.FromBase64String(body);
                     unpacked = limits ? SmartContractUtility.DecompressAtMost(packed, 2 * MaxContractBodyChars) : SmartContractUtility.Decompress(packed);
                 }
-                catch // not a contract body: nothing ever runs it, but every reader unpacks it as far as this did
+                catch (Exception ex) when (!TextFaultIsThisNodes(ex)) // not a contract body: nothing ever runs it, but every reader unpacks it as far as this did
                 {
                     counted.AddText(VerifiedXCore.Trillium.ContractReadWork.UnpackUnits(packed, 2 * MaxContractBodyChars));
                     if (OverRoom() is { } unpackedOverRoom) return unpackedOverRoom;
@@ -1741,7 +1762,8 @@ namespace VerifiedXCore.Services
                 counted.AddText(VerifiedXCore.Trillium.ContractReadWork.TextUnits(text));
                 if (OverRoom() is { } textOverRoom) return textOverRoom;
                 // A parser fault is a refusal, as in NotTimelessBecause: thrown, it left VerifyTX as an exception (which
-                // already made a block carrying it invalid, so validity is unchanged).
+                // already made a block carrying it invalid, so validity is unchanged). A fault of this node is none, here and
+                // where the body is unpacked: it is passed on, and VerifyTX gives no verdict for it.
                 var parsed = false;
                 try
                 {
@@ -1838,7 +1860,7 @@ namespace VerifiedXCore.Services
                         return badIcon;
                     if (OverRoom() is { } readOverRoom) return readOverRoom;
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (!TextFaultIsThisNodes(ex))
                 {
                     if (!parsed) counted.AddText(FaultedParseUnits(text));
                     ErrorLogUtility.LogError($"Contract body of {tx?.Hash} could not be read: {ex.Message}", "LedgerIntegrityRules.ContractBodyAllowed()");
@@ -3257,8 +3279,13 @@ namespace VerifiedXCore.Services
                 if (tx.Data != null && !VerifiedXCore.Privacy.PrivateTransactionTypes.IsPrivateTransaction(tx.TransactionType))
                 {
                     using var work = VerifiedXCore.Trillium.ContractReadWork.Begin();
-                    ContractBodyAllowed(tx, height, inBlock: true);
-                    units = work.Units;
+                    try
+                    {
+                        ContractBodyAllowed(tx, height, inBlock: true);
+                        units = work.Units;
+                    }
+                    // What it costs is not known here now: left for a later block, as with stored code that cannot be read (StoredReadUnitsAsJudged).
+                    catch (Exception ex) when (TextFaultIsThisNodes(ex)) { units = long.MaxValue; }
                 }
                 // The stored bodies its judgment reads count too (StoredBodyReadCountHeight).
                 if (height >= Globals.StoredBodyReadCountHeight && tx.Data != null && !VerifiedXCore.Privacy.PrivateTransactionTypes.IsPrivateTransaction(tx.TransactionType))

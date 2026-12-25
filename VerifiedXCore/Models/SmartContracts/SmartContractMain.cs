@@ -645,7 +645,7 @@ namespace VerifiedXCore.Models.SmartContracts
             try
             {
                 var read = ReadInMemory(scText, budget);
-                readUnits = VerifiedXCore.Trillium.ContractReadUnits.Of(budget, VerifiedXCore.Services.LedgerIntegrityRules.BodyTextUnits(scText));
+                readUnits = VerifiedXCore.Trillium.ContractReadUnits.Of(budget, budget.BodyText); // what the read itself counted: the text is not read again for it
                 VerifiedXCore.Trillium.CraftReads.Keep(craftKey, new(read, null, readUnits, VerifiedXCore.Services.ContractClock.HeightHandedSince(heightMark) != null));
                 return read;
             }
