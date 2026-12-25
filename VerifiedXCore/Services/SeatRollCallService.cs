@@ -243,8 +243,77 @@ namespace VerifiedXCore.Services
             return sends.Count;
         }
 
+        // ── Votes blocks held back ──────────────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// For how many of the last <see cref="Finality.RegularVoteTargets"/> checkpoints a committee must have held votes back. One
+        /// that lets checkpoints be justified and none become final does it for about every second one.
+        /// </summary>
+        internal const int HeldBackNeeded = 3;
+
+        private sealed record Judged(string At, string? Proof);
+        private static Judged? _judged;
+        private static readonly object JudgeLock = new();
+
+        /// <summary>
+        /// This node's proof that the committee in office keeps finality standing still while checkpoints go on being justified, or
+        /// null. A checkpoint is final once the next one is justified from it, so carrying enough votes for every second
+        /// checkpoint only, or enough for some too late for the next, justifies checkpoints without end and makes none final. The proof:
+        /// nothing became final for Globals.FinalityCensorshipEpochs epochs, and for <see cref="HeldBackNeeded"/> of the last
+        /// checkpoints this node heard in time votes that would have justified it, had blocks not held them back
+        /// (<see cref="Finality.HeldBack"/>). An honest committee is not blamed:
+        /// <list type="bullet">
+        /// <item>In an outage the votes are too few, and those there are get carried: nothing is held back.</item>
+        /// <item>Only checkpoints whose votes the seats were passing on to the committee count (<see cref="RelayOnceAsync"/>), so
+        /// votes shown to everyone but the committee do not count against it.</item>
+        /// <item>Only checkpoints voted for in the term of the committee that made the tip count, none of the one before it.</item>
+        /// <item>A voter known to have signed two votes for a checkpoint does not count: blocks may hold the other one.</item>
+        /// </list>
+        /// Read from blocks below the tip and from votes whose time is over, so it stays as it is while the chain stands still.
+        /// </summary>
+        internal static string? CommitteeHoldsBackVotes(long tipHeight)
+        {
+            if (!SeatRollCall.Active(tipHeight + 1) || Finality.LastFinal() is not { } final) return null;
+            if (FinalityVote.EpochOf(tipHeight) - final.Epoch < Globals.FinalityCensorshipEpochs) return null;
+            // Every member's probe asks, several times a block: judged once a tip.
+            var at = $"{tipHeight}|{Globals.LastBlock?.Hash}|{final.Epoch}";
+            lock (JudgeLock)
+            {
+                if (_judged is { } known && known.At == at) return known.Proof;
+                var proof = JudgeCommittee(tipHeight, final.Epoch);
+                _judged = new Judged(at, proof);
+                return proof;
+            }
+        }
+
+        private static string? JudgeCommittee(long tipHeight, long final)
+        {
+            if (VreeElection.TermStartAt(tipHeight) is not long term) return null;
+            var newest = Finality.NewestDueTarget(tipHeight);
+            var countable = new Countable();
+            var heldBack = new List<long>();
+            for (var target = newest; target > newest - Finality.RegularVoteTargets; target--)
+            {
+                if (Finality.VotingLook.OpensAt(target) < term || !PassedOn(target, final)) break;
+                if (!ListenedTo(target)) continue;
+                var heard = Votes.Where(v => v.Key.Target == target && v.Value.Length == 1 && v.Value[0].AtTip <= HeardInTimeThrough(target))
+                    .Select(v => v.Value[0].Vote).Where(countable.Counts).ToList();
+                if (Finality.HeldBack(target, heard, tipHeight + 1)) heldBack.Add(target);
+            }
+            return heldBack.Count < HeldBackNeeded ? null
+                : $"nothing became final since epoch {final}, and blocks held back votes this node heard in time that would have justified epochs {string.Join(", ", heldBack)}";
+        }
+
+        /// <summary>Whether the seats passed the votes for a checkpoint on to the committee (<see cref="RelayOnceAsync"/>), <paramref name="final"/> being the last final one.</summary>
+        private static bool PassedOn(long target, long final)
+        {
+            var tip = HeardInTimeThrough(target) + 1;
+            return SeatRollCall.Active(tip + 1) && FinalityVote.EpochOf(tip) - final >= StalledEpochs;
+        }
+
         internal static void ResetForTests()
         {
+            _judged = null;
             Votes.Clear();
             LifeSeen.Clear();
             Missed.Clear();

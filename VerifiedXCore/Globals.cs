@@ -2296,7 +2296,7 @@ namespace VerifiedXCore
         public const int FinalityTxMaxChars = 32_768;
         /// <summary>Epochs a node keeps the votes it receives: the proof a censoring committee is replaced on.</summary>
         public const int FinalityVoteKeepEpochs = 6;
-        /// <summary>Epochs with no new justified checkpoint, votes for one held, before electors may replace the committee.</summary>
+        /// <summary>Epochs with no new justified checkpoint, votes for one held, or with no new final one, votes held back meanwhile, before electors may replace the committee.</summary>
         public const int FinalityCensorshipEpochs = 6;
         /// <summary>Epochs finality must have stalled before seats with no vote counted are suspended at the next change point.</summary>
         public const int FinalityOutageEpochs = 24;

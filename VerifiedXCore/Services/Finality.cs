@@ -377,7 +377,9 @@ namespace VerifiedXCore.Services
         /// justified source, enough countable votes for a newer checkpoint of this chain to justify it, every one committing
         /// to this node's own state there. Votes exist and agree, and no block carries them. An outage (too few votes) or a
         /// split state (votes for other states) is no proof. With it a validator stops acknowledging the committee, which
-        /// then stands down, and the electors may replace it (VreeService, VreeElection rule 3).
+        /// then stands down, and the electors may replace it (VreeService, VreeElection rule 3). A committee that lets
+        /// checkpoints be justified and none become final is proven by the votes it held back meanwhile
+        /// (SeatRollCallService.CommitteeHoldsBackVotes, from Globals.SeatRollCallHeight).
         /// </summary>
         public static string? CommitteeCensorsVotes(long tipHeight, LiteDatabase? db = null)
         {
@@ -402,20 +404,49 @@ namespace VerifiedXCore.Services
                 var block = BlockchainData.GetBlockByHeight(targetHeight);
                 if (mine == null || block == null) continue;
                 // A held vote counts only while nothing of its voter for this target is carried: a voter whose other vote
-                // is in a block can add nothing, and the votes the link already counted are added from state.
+                // is in a block can add nothing, and the votes the link already counted are added from state. One known to have
+                // signed two votes for the target adds nothing either: the committee may hold only the other one.
                 var uncarried = held.Count(r => string.Equals(r.Vote.TargetHash, block.Hash, StringComparison.OrdinalIgnoreCase)
                     && string.Equals(r.Vote.TargetCommitment, mine, StringComparison.Ordinal)
+                    && FinalityVotePool.Held(r.Vote.Voter, target).Count == 1
                     && Votes(db).FindById($"{target}|{r.Vote.Voter}") == null
                     && Countable(r.Vote.Voter, voters, targetHeight, db));
                 var counted = Votes(db).Find(x => x.TargetEpoch == target && x.SourceEpoch == source.Epoch && x.Counted).ToList()
                     .Count(x => Countable(x.Voter, voters, targetHeight, db));
                 if (uncarried == 0 || uncarried + counted < need) { QuorumSeen.TryRemove(target, out _); continue; }
-                // The committee is given time to carry a quorum that has just formed (after an outage, say).
+                // The committee is given time to carry a quorum that has just formed (after an outage, say), and a new committee
+                // time of its own to carry one the last left out.
                 var since = QuorumSeen.GetOrAdd(target, tipHeight);
                 if (!stalled || tipHeight - since < CensorshipGraceBlocks) continue;
+                if (VreeElection.TermStartAt(tipHeight) is { } term && tipHeight - term < CensorshipGraceBlocks) continue;
                 return $"no checkpoint justified since epoch {source.Epoch}, and for {tipHeight - since} blocks this node has held {uncarried} votes that with the {counted} carried would justify epoch {target}, which no block carries";
             }
-            return null;
+            return SeatRollCallService.CommitteeHoldsBackVotes(tipHeight);
+        }
+
+        /// <summary>
+        /// Whether blocks held back votes that would have justified checkpoint <paramref name="target"/>: from one source, those
+        /// carried before voting for the next checkpoint began are fewer than needed, and those of <paramref name="heard"/> (votes
+        /// that count on this chain) carried later or not at all make up the difference. A voter with another vote carried for the
+        /// checkpoint adds nothing: a block takes one of each. Where every vote heard was carried nothing was held back, whatever
+        /// the count needed is by now (<paramref name="atHeight"/>): seats suspended since lower it.
+        /// </summary>
+        internal static bool HeldBack(long target, IEnumerable<FinalityVote> heard, long atHeight, LiteDatabase? db = null)
+        {
+            var targetHeight = FinalityVote.HeightOf(target);
+            var rows = Votes(db).Find(x => x.TargetEpoch == target).ToDictionary(x => x.Voter, StringComparer.Ordinal);
+            foreach (var link in heard.GroupBy(v => v.SourceEpoch))
+            {
+                bool OnLink(FinalityVoteRow r) => r.Counted && r.SourceEpoch == link.Key;
+                var inTime = rows.Values.Where(r => OnLink(r) && r.IncludedAtHeight <= VotingLook.OpensAt(target + 1)).Select(r => r.Voter).ToHashSet(StringComparer.Ordinal);
+                var others = link.Select(v => v.Voter).Where(a => !inTime.Contains(a) && (!rows.TryGetValue(a, out var row) || OnLink(row))).ToHashSet(StringComparer.Ordinal);
+                if (others.Count == 0) continue;                                                  // before any seat is read
+                var voters = VotersFor(link.Key, db, atHeight);
+                var need = Need(voters.Count);
+                var carried = inTime.Count(a => Countable(a, voters, targetHeight, db));
+                if (carried < need && carried + others.Count(a => Countable(a, voters, targetHeight, db)) >= need) return true;
+            }
+            return false;
         }
 
         /// <summary>Blocks a quorum this node holds is given to be carried before its absence is taken as censorship: two checkpoints.</summary>
