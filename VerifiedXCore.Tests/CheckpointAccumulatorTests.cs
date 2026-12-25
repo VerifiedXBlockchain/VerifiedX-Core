@@ -1665,6 +1665,68 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The names the set hash meets, in the spellings a store can hold: their sort keys under the attestation store's
+        /// collation are equal exactly when the collation compares them as equal, so a long name's stored id (a digest of its
+        /// sort key) is one for the spellings the store takes as one id when kept as they are, and two for others.
+        /// </summary>
+        [Fact]
+        public void LongNames_AreOneStoredIdExactlyWhenTheCollationTakesThemAsOne()
+        {
+            var own = DbContext.DB_BtcAttest.Collation;
+            var spellings = new[]
+            {
+                "ccc", "CCC", "cCc", "ccd",
+                "\u00e9t\u00e9", "e\u0301te\u0301", "\u00c9T\u00c9", "ete",
+                "\u65e5\u672c", "\u65e5\u5932",
+                "\"q\\\"", "\"Q\\\"", "q", "\\\\",
+                "Stra\u00dfe", "STRASSE", "a\u0001b", "ab",
+            };
+            byte[] SortKey(string x) => own.Culture.CompareInfo.GetSortKey(x, own.SortOptions).KeyData;
+            foreach (var a in spellings)
+                foreach (var b in spellings)
+                {
+                    var same = own.Compare(a, b) == 0;
+                    Assert.True(same == SortKey(a).AsSpan().SequenceEqual(SortKey(b)), $"{a} and {b}: the sort keys disagree with the comparison");
+                    var (longA, longB) = (new string('k', CheckpointAccumulator.LongestStoredName) + a, new string('k', CheckpointAccumulator.LongestStoredName) + b);
+                    Assert.True(same == (CheckpointAccumulator.ElementId("scstate", longA) == CheckpointAccumulator.ElementId("scstate", longB)), $"{a} and {b}: one stored id is not the same as one name");
+                }
+        }
+
+        /// <summary>
+        /// A contract whose UID is in capitals, kept, then in one epoch the same UID in small letters: the first burnt and the
+        /// second made, or the second made beside the first. The collation takes the two as one key, so they are one element
+        /// whatever their length: a short name as it is, a long one by its digest, which is the same for every spelling the
+        /// collation takes as one. Every checkpoint is the one built whole, and no fold or checkpoint fails.
+        /// </summary>
+        [Theory]
+        [InlineData(40, true)]
+        [InlineData(990, true)]
+        [InlineData(991, true)]
+        [InlineData(1_021, true)]
+        [InlineData(40, false)]
+        [InlineData(990, false)]
+        [InlineData(991, false)]
+        [InlineData(1_021, false)]
+        public void AKeyInTwoSpellings_IsOneElement_WhateverItsLength(int chars, bool burnFirst)
+        {
+            var (big, small) = (new string('C', chars), new string('c', chars));
+            SmartContractStateTrei Contract(string uid) => new() { SmartContractUID = uid, OwnerAddress = "xA001", MinterAddress = "xA001" };
+            At(Gate - 40, () => SmartContractStateTrei.GetSCST().InsertSafe(Contract(big)));
+            Checkpoint(Gate);
+            Start(Gate + 2);
+            At(Gate + 2, () =>
+            {
+                if (burnFirst) SmartContractStateTrei.DeleteSmartContract(Contract(big));
+                SmartContractStateTrei.GetSCST().InsertSafe(Contract(small));
+            });
+            for (var b = 3; b <= 10; b++) Start(Gate + b);
+            Checkpoint(Gate + 10);                                                               // the one built whole
+            At(Gate + 12, () => { var c = SmartContractStateTrei.GetSCST().FindOne(x => x.SmartContractUID == small); c.OwnerAddress = "xA002"; SmartContractStateTrei.GetSCST().UpdateSafe(c); });
+            for (var b = 13; b <= 20; b++) Start(Gate + b);
+            Checkpoint(Gate + 20);
+        }
+
+        /// <summary>
         /// A store whose folds' order index was made by an earlier build, from the expression for number ids, on a collection
         /// with text ids: when the stores are opened it is made again from this collection's own order, and a row with an id
         /// near the store's limit is then taken.

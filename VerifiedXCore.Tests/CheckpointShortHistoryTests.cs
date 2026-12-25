@@ -351,7 +351,9 @@ namespace VerifiedXCore.Tests
             var restarts = Environment.GetEnvironmentVariable("CHECKPOINT_HISTORY_RESTARTS") != "0";
             var random = new Random(seed);
             CheckpointAccumulator.FoldForTests = fold ? null : false;
-            var keys = new[] { ("a", "xL0"), ("a", "xL1"), ("a", "xS0"), ("c", "uid-L"), ("c", "uid-0"), ("c", "uid-n1"), ("c", "uid-n2") };
+            // With a long key of each kind: its name is kept as a digest, and v/V make its other spelling.
+            var keys = new[] { ("a", "xL0"), ("a", "xL1"), ("a", "xS0"), ("c", "uid-L"), ("c", "uid-0"), ("c", "uid-n1"), ("c", "uid-n2"),
+                ("a", "x" + new string('l', 1_009)), ("c", "uid-" + new string('l', 1_006)) };
             for (var e = 0; e < epochs; e++)
             {
                 var script = new List<string>();

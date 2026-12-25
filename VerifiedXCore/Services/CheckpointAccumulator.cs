@@ -155,20 +155,29 @@ namespace VerifiedXCore.Services
         /// A later entry's name: the row's collection, its id and its key. A store gives a deleted row's id again once it is opened
         /// anew, so an id alone could name another key's row; with the key, a row under another key is another entry.
         /// </summary>
-        private static string LaterId(string tag, BsonValue rowId, BsonValue key) =>
-            Stored(tag, tag + "\u0001" + CheckpointCommitment.Canonical(rowId) + "\u0001" + CheckpointCommitment.Canonical(key));
+        private static string LaterId(string tag, BsonValue rowId, BsonValue key, Collation own) =>
+            Stored(tag, tag + "\u0001" + CheckpointCommitment.Canonical(rowId) + "\u0001" + CheckpointCommitment.Canonical(key), own);
 
-        /// <summary>The longest name, in bytes, the set hash's own collections keep as it is (the store refuses a key over 1,023).</summary>
-        private const int LongestStoredName = 1_000;
+        /// <summary>The longest name, in bytes, the set hash's own collections keep as it is (an index key must be under 1,023 bytes).</summary>
+        internal const int LongestStoredName = 1_000;
 
         /// <summary>
         /// A name as an id of the set hash's own collections: as it is, or, when longer than <see cref="LongestStoredName"/>
-        /// bytes, the collection, "\u0001#" and the name's SHA-256 in hex (a name as it is never has "#" there), so that no
-        /// key a row's store takes gives an id this store refuses.
+        /// bytes, the collection, "\u0001#" and the SHA-256 in hex of the name's sort key under <paramref name="own"/>, the
+        /// collation of the store that keeps it (a name as it is never has "#" there). So no key a row's store takes gives an
+        /// id this store refuses, and the spellings the collation takes as one name, which that store finds as one id when
+        /// kept as they are, give one id when long too (equal sort keys are names the collation compares as equal). Where the
+        /// platform gives no sort keys, of the name in capitals, as a comparison that ignores case without them takes it.
+        /// The stored name is not hashed into the value: an element's hash is of its collection, key and rows.
         /// </summary>
-        private static string Stored(string tag, string name) =>
-            Encoding.UTF8.GetByteCount(name) <= LongestStoredName ? name
-                : tag + "\u0001#" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(name)));
+        private static string Stored(string tag, string name, Collation own)
+        {
+            if (Encoding.UTF8.GetByteCount(name) <= LongestStoredName) return name;
+            byte[] sortKey;
+            try { sortKey = own.Culture.CompareInfo.GetSortKey(name, own.SortOptions).KeyData; }
+            catch (Exception ex) when (ex is PlatformNotSupportedException or NotSupportedException) { sortKey = Encoding.UTF8.GetBytes(name.ToUpperInvariant()); }
+            return tag + "\u0001#" + Convert.ToHexString(SHA256.HashData(sortKey));
+        }
 
         /// <summary>Whether a later entry's row is among <paramref name="rows"/> (its key's, just read), and still larger than <see cref="LargeRowWork"/>.</summary>
         private static bool StillLarge(IReadOnlyList<BsonDocument> rows, BsonDocument entry) =>
@@ -363,7 +372,9 @@ namespace VerifiedXCore.Services
         private static string Digest(BigInteger value) =>
             Convert.ToHexString(SHA256.HashData(value.ToByteArray(isUnsigned: true, isBigEndian: false))).ToLowerInvariant();
 
-        internal static string ElementId(string tag, BsonValue key) => Stored(tag, tag + "\u0001" + CheckpointCommitment.Canonical(key));
+        internal static string ElementId(string tag, BsonValue key, Collation own) => Stored(tag, tag + "\u0001" + CheckpointCommitment.Canonical(key), own);
+        /// <summary>For tests: an element's id in the attestation store.</summary>
+        internal static string ElementId(string tag, BsonValue key) => ElementId(tag, key, BtcAttestStore.Db!.Collation);
 
         internal static int BucketOf(string elementId) =>
             BitConverter.ToUInt16(SHA256.HashData(Encoding.UTF8.GetBytes(elementId)), 0) % Buckets;
@@ -423,7 +434,7 @@ namespace VerifiedXCore.Services
             var n = keys.Count;
             var keyCollation = sdb.Collation;                        // built anew each time it is asked for: asked once
             var idCollation = d.Collation;
-            var ids = keys.Select(k => (BsonValue)ElementId(tag, k)).ToArray();
+            var ids = keys.Select(k => (BsonValue)ElementId(tag, k, idCollation)).ToArray();
             var read = keys.Select(k => k.IsString).ToArray();
             List<int> InOrder(Func<int, BsonValue> of, Collation collation)
             {
@@ -604,7 +615,7 @@ namespace VerifiedXCore.Services
                     value = MulMod(value, Widen(element));
                     count++;
                     if (keep == null) continue;
-                    var id = ElementId(tag, key);
+                    var id = ElementId(tag, key, keep.Collation);
                     batch.Add(new BsonDocument { ["_id"] = id, ["Hash"] = element, ["Bucket"] = BucketOf(id), ["Tag"] = tag, ["Key"] = key });
                     if (batch.Count >= 5_000) Flush();
                 }
@@ -667,6 +678,7 @@ namespace VerifiedXCore.Services
         public static (string Digest, long Count) BringTo(long checkpoint, LiteDatabase? db = null)
         {
             var d = db ?? BtcAttestStore.Db ?? throw new NodeStateFaultException("the attestation database is not open");
+            var own = d.Collation;                                              // the set hash's own store's, asked once
             var meta = Meta(d).FindById(1);
             if ((_rebuildNext ? "the state was taken back since it was kept" : NotUsable(meta, checkpoint)) is { } why)
             {
@@ -723,7 +735,7 @@ namespace VerifiedXCore.Services
                 Flush();
                 var rows = RowsUnder(coll, tag, key);
                 var spelt = spell ? SpelledAs(tag, key, rows, defaults) : key;
-                var id = ElementId(tag, spelt);
+                var id = ElementId(tag, spelt, own);
                 var kept = elements.FindById(id);
                 Apply(tag, spelt, id, kept?["Hash"].AsBinary, ElementOf(tag, spelt, rows, defaults), healing);
                 return rows;
@@ -800,7 +812,7 @@ namespace VerifiedXCore.Services
                         if (read[i])
                         {
                             KeyReadStepForTests?.Invoke();
-                            Apply(tag, spelt[i], ElementId(tag, spelt[i]), olds[i], nows[i], healing: false, held: true);
+                            Apply(tag, spelt[i], ElementId(tag, spelt[i], own), olds[i], nows[i], healing: false, held: true);
                         }
                         else
                         {
@@ -1150,6 +1162,7 @@ namespace VerifiedXCore.Services
             {
                 var d = db ?? BtcAttestStore.Db;
                 if (d == null) return;
+                var own = d.Collation;                                          // the set hash's own store's, asked once
                 // Only a state applied in full through the block: an incomplete one is not folded, and a fold then never stands
                 // above the applied height, so every taking back below it reaches StateTakenBackTo.
                 if (StateData.StateAppliedThrough < height) return;
@@ -1227,8 +1240,8 @@ namespace VerifiedXCore.Services
                             var atKey = at.TryGetValue("k", out var listedKey) ? listedKey : at["id"];
                             // Passed on its place: a row with an entry, or one whose key this epoch's folds folded already (a row
                             // written again in every block is so folded once an epoch where it is met, whatever its size).
-                            if (later.FindById(LaterId(sources[s].Tag, at["id"], atKey)) != null
-                                || keptElements.FindById(ElementId(sources[s].Tag, atKey)) is { } e && e.TryGetValue("Folded", out var f) && f.IsInt64 && f.AsInt64 == through
+                            if (later.FindById(LaterId(sources[s].Tag, at["id"], atKey, own)) != null
+                                || keptElements.FindById(ElementId(sources[s].Tag, atKey, own)) is { } e && e.TryGetValue("Folded", out var f) && f.IsInt64 && f.AsInt64 == through
                                     && e.TryGetValue("W", out var foldedWork) && foldedWork.IsInt64 && foldedWork.AsInt64 > FoldWhereMetWork)
                             {
                                 rowWork = 1;
@@ -1312,7 +1325,7 @@ namespace VerifiedXCore.Services
                 // With budget left, the Pending entries in their order (Queued), read through its index a page at a time: as many
                 // as what is left could fold were each row still large, the next page from after the last entry read, while budget
                 // is left. A key folded so and written again is Pending again. Not those passed in this block.
-                var passedNow = passed.Select(p => LaterId(sources[p.Source].Tag, p.RowId, p.Key!)).ToHashSet(StringComparer.Ordinal);
+                var passedNow = passed.Select(p => LaterId(sources[p.Source].Tag, p.RowId, p.Key!, own)).ToHashSet(StringComparer.Ordinal);
                 var readAfter = "";
                 List<BsonDocument> NextPending()
                 {
@@ -1347,7 +1360,7 @@ namespace VerifiedXCore.Services
                         lastRows = rows;
                         var rowsWork = rows.Sum(WorkOf);
                         var key = SpelledAs(tag, taken, rows, defaults);
-                        var id = ElementId(tag, key);
+                        var id = ElementId(tag, key, own);
                         var kept = elements.FindById(id);
                         var old = kept?["Hash"].AsBinary;
                         var now = ElementOf(tag, key, rows, defaults);
@@ -1419,7 +1432,7 @@ namespace VerifiedXCore.Services
                     }
                     foreach (var (s, rowId, key) in passed)
                     {
-                        var id = LaterId(sources[s].Tag, rowId, key!);
+                        var id = LaterId(sources[s].Tag, rowId, key!, own);
                         var was = later.FindById(id);
                         var state = was?["State"].AsInt32 ?? LaterState.Idle;
                         if (state is LaterState.Pending or LaterState.PendingAgain) continue;          // Pending already
