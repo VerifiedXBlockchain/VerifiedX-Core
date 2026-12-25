@@ -1619,5 +1619,27 @@ namespace VerifiedXCore.Tests
                 Assert.InRange(TextReads.ParsesForTests - parsed, 1, 3);
             }
         }
+
+        /// <summary>
+        /// Payments with dense Data of 28 KB, older and more than the payments lane's time can check at 250 ms each, beside five
+        /// honest payments: a payment with at most MempoolSizeUtility.ShortDataChars of Data goes before longer ones, so the five are
+        /// proposed; the long ones keep at least a quarter of the lane's time, so some of them are proposed too.
+        /// </summary>
+        [Fact]
+        public async Task DensePaymentsAhead_DoNotShutOutShortOnes_AndKeepAQuarterOfTheLane()
+        {
+            using var slow = SlowRemovalsAndChecks(precheckMs: 1, fullCheckMs: 250, removalMs: 1);
+            var now = TimeUtil.GetTime();
+            var dense = Enumerable.Range(0, 120).Select(i => Paying(Funded(), now - 3000 + i, 28_000)).ToList();
+            foreach (var tx in dense) { Pooled(tx); CandidateFacts.Note(tx); }
+            var honest = Enumerable.Range(0, 5).Select(i => OtherSend(i)).ToList();
+            foreach (var p in honest) Assert.True(await PeerTakes(p));
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+
+            var chosen = await TransactionData.ProcessTxPool();
+
+            Assert.All(honest, h => Assert.Contains(chosen, c => c.Hash == h.Hash));
+            Assert.Contains(chosen, c => dense.Any(d => d.Hash == c.Hash));
+        }
     }
 }

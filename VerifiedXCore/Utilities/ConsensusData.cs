@@ -409,7 +409,7 @@ namespace VerifiedXCore.Utilities
 
     /// <summary>
     /// One read of a transaction's Data for many readers: inside <see cref="Once{T}"/> (the block producer's facts of a row,
-    /// Data.CandidateFacts) each way of reading that text (<see cref="Mode"/>) reads it once, and every reader that reads it the
+    /// Data.CandidateFacts, and its full check of a candidate) each way of reading that text (<see cref="Mode"/>) reads it once, and every reader that reads it the
     /// same way gets that result, a value or the exception it threw. Outside it, each reads the text itself, as before. The
     /// readers given a shared result only read it.
     /// </summary>
@@ -424,7 +424,9 @@ namespace VerifiedXCore.Utilities
             public Dictionary<Mode, (object? Value, Exception? Error)> Reads { get; } = new();
         }
 
-        [ThreadStatic] private static Memo? _memo;
+        // Flows with the work across awaits (a full check is asynchronous), and is put back as each scope ends.
+        private static readonly System.Threading.AsyncLocal<Memo?> _current = new();
+        private static Memo? _memo { get => _current.Value; set => _current.Value = value; }
 
         /// <summary>Runs <paramref name="read"/> with <paramref name="text"/> read once for each way it is read.</summary>
         public static T Once<T>(string? text, Func<T> read)
@@ -459,22 +461,25 @@ namespace VerifiedXCore.Utilities
             var memo = _memo;
             System.Threading.Interlocked.Increment(ref _askedForTests);
             if (memo == null || !ReferenceEquals(memo.Text, text)) { System.Threading.Interlocked.Increment(ref _parsesForTests); return parse(text); }
-            if (memo.Reads.TryGetValue(mode, out var read))
+            lock (memo)
             {
-                if (read.Error != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(read.Error).Throw();
-                return (T)read.Value!;
-            }
-            try
-            {
-                System.Threading.Interlocked.Increment(ref _parsesForTests);
-                var value = parse(text);
-                memo.Reads[mode] = (value, null);
-                return value;
-            }
-            catch (Exception ex)
-            {
-                memo.Reads[mode] = (null, ex);
-                throw;
+                if (memo.Reads.TryGetValue(mode, out var read))
+                {
+                    if (read.Error != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(read.Error).Throw();
+                    return (T)read.Value!;
+                }
+                try
+                {
+                    System.Threading.Interlocked.Increment(ref _parsesForTests);
+                    var value = parse(text);
+                    memo.Reads[mode] = (value, null);
+                    return value;
+                }
+                catch (Exception ex)
+                {
+                    memo.Reads[mode] = (null, ex);
+                    throw;
+                }
             }
         }
 

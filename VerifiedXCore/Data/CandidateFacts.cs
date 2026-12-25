@@ -46,6 +46,8 @@ namespace VerifiedXCore.Data
         public LedgerIntegrityRules.NftStepText? NftStep { get; }
         /// <summary>The stored contract whose body it would read (LedgerIntegrityRules.StoredBodyNamedBy), or null.</summary>
         public string? StoredBody { get; }
+        /// <summary>How many characters its Data has.</summary>
+        public int DataChars { get; }
         /// <summary>The bytes a block counts for it (MempoolSizeUtility.CandidateBytes).</summary>
         public long Bytes { get; }
         /// <summary>The name or shop address a registration claims (TransactionData.NameClaimOf), null for any other.</summary>
@@ -86,6 +88,7 @@ namespace VerifiedXCore.Data
             SiblingKey = Safe(() => TransactionData.ContractSiblingKey(tx), (null, false, false));
             NftStep = Safe(() => LedgerIntegrityRules.NftStepTextOf(tx, height), null);
             StoredBody = Safe(() => LedgerIntegrityRules.StoredBodyNamedBy(tx, height), null);
+            DataChars = tx.Data?.Length ?? 0;
             Bytes = MempoolSizeUtility.CandidateBytes(tx);
             NameClaim = Safe(() => TransactionData.NameClaimOf(tx), null);
             Evidence = tx.TransactionType == TransactionType.VALIDATOR_EVIDENCE ? Safe(() => SlashingEvidence.PendingOf(tx), null) : null;

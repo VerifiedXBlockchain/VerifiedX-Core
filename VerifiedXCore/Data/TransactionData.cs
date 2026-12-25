@@ -1174,11 +1174,35 @@ namespace VerifiedXCore.Data
             var readBudget = proposedHeight >= Globals.ContractBlockReadBudgetHeight;
             var mayRead = new Dictionary<Transaction, bool>(ReferenceEqualityComparer.Instance);
             var readers = new List<Transaction>();
+            HashSet<Transaction>? longPayments = null; // the payments with more than ShortDataChars of Data, read once a proposal
             // The readers' order, made once a proposal (and again only when the lane found more readers since), in the lane's time.
             List<Transaction>? readersOrder = null;
             var readersOrdered = -1;
             IEnumerable<(Transaction Tx, bool ReadersTurn)> OrderOf(MempoolSizeUtility.Lane lane)
             {
+                if (lane == MempoolSizeUtility.Lane.Payments)
+                {
+                    // Once the short payments used ShortPaymentsTimeQuarters of the lane's time, those still to come wait behind the
+                    // long ones left, so that dense payments keep a quarter of it and neither shuts out the other.
+                    var order = cut.Order(lane);
+                    longPayments ??= new HashSet<Transaction>(order.Where(x => CandidateFacts.Of(x).DataChars > MempoolSizeUtility.ShortDataChars), ReferenceEqualityComparer.Instance);
+                    var longLeft = order.Count(x => longPayments.Contains(x) && cut.IsOpen(x));
+                    var deferred = new List<Transaction>();
+                    foreach (var tx in order)
+                    {
+                        var isLong = longPayments.Contains(tx);
+                        if (isLong) longLeft--;
+                        else if (longLeft > 0 && budget.Ms(lane) >= MempoolSizeUtility.PartOf(MempoolSizeUtility.ProposalTimeMs, lane) * MempoolSizeUtility.ShortPaymentsTimeQuarters / 4)
+                        {
+                            deferred.Add(tx);
+                            continue;
+                        }
+                        yield return (tx, false);
+                    }
+                    foreach (var tx in deferred)
+                        yield return (tx, false);
+                    yield break;
+                }
                 foreach (var tx in cut.Order(lane))
                     yield return (tx, false);
                 if (lane != MempoolSizeUtility.Lane.Rest || !readBudget)
@@ -1836,7 +1860,9 @@ namespace VerifiedXCore.Data
                                     }
                                     using var reading = contractReads.Begin(tx); // settled at the end of this turn, by whether it was taken
                                     // One already in a block, or spent twice, is deleted below whatever its code says.
-                                    (bool, string) txVerify = reading.ReadsCode && (dblspndChk || isCraftedIntoBlock) ? (false, "") : await TransactionValidatorService.VerifyTX(tx);
+                                    (bool, string) txVerify;
+                                    using (TextReads.Holding(tx.Data)) // the full check reads the candidate's text once for each way it is read
+                                        txVerify = reading.ReadsCode && (dblspndChk || isCraftedIntoBlock) ? (false, "") : await TransactionValidatorService.VerifyTX(tx);
                                     if (!reading.Fits(ref txVerify))
                                     {
                                         Interlocked.Increment(ref _leftForReadsForTests);
