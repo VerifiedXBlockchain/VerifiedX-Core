@@ -32,6 +32,7 @@ namespace VerifiedXCore.Tests
         private readonly Action<int> _priorEnd = NodeShutdown.EndProcess;
         private readonly TimeSpan _priorPatience = StoreCheckpoint.Patience;
         private readonly long _priorWaiting = StoreCheckpoint.MostWaiting;
+        private readonly (long Soon, long Most) _priorLengths = (StoreCheckpoint.SoonPages, StoreCheckpoint.MostPages);
         private readonly (long Due, long Long, TimeSpan Step, TimeSpan Durable, TimeSpan Again, TimeSpan Dead) _prior =
             (StoreCheckpoint.DuePages, StoreCheckpoint.LongPages, StoreCheckpoint.StepWait, StoreCheckpoint.DurableWait, StoreCheckpoint.AgainAfter, StoreCheckpoint.WriterDeadAfter);
         private readonly Func<string, long> _priorFree = StoreCheckpoint.FreeDiskBytes;
@@ -56,6 +57,7 @@ namespace VerifiedXCore.Tests
             (StoreCheckpoint.DuePages, StoreCheckpoint.LongPages, StoreCheckpoint.StepWait, StoreCheckpoint.DurableWait, StoreCheckpoint.AgainAfter, StoreCheckpoint.WriterDeadAfter) = _prior;
             StoreCheckpoint.Patience = _priorPatience;
             StoreCheckpoint.MostWaiting = _priorWaiting;
+            (StoreCheckpoint.SoonPages, StoreCheckpoint.MostPages) = _priorLengths;
             StoreCheckpoint.FreeDiskBytes = _priorFree;
             StateData.ApplyStepForTests = null;
             NodeShutdownTests.LetTheExitEnd();
@@ -278,6 +280,101 @@ namespace VerifiedXCore.Tests
             StoreCheckpoint.Tick();
             Assert.Equal(0, LogPages(file));
             Assert.Equal(1, BlockValidatorService.ValidateBlockSemaphore.CurrentCount);
+        }
+
+        /// <summary>A log that grows fast does not wait for the timer's next step: the lengths are looked at in between, and one of some length is moved. A shorter one stays, as before.</summary>
+        [Fact]
+        public async Task BetweenTwoSteps_ALogOfSomeLengthIsMoved_ButNotBesideABlock()
+        {
+            var (db, file) = (DbContext.DB_DNR, FileOf(DbContext.RSRV_DB_DNR));
+            Assert.Null(StoreCheckpoint.Try(db));
+            (StoreCheckpoint.DuePages, StoreCheckpoint.SoonPages) = (10, 200);
+            Commits(db, 30);
+            Assert.Null(StoreCheckpoint.OnDisk(db));
+            StoreCheckpoint.Look();
+            Assert.InRange(LogPages(file), 30, 199);
+            Commits(db, 200);
+            Assert.Null(StoreCheckpoint.OnDisk(db));
+            await BlockValidatorService.ValidateBlockSemaphore.WaitAsync();
+            StoreCheckpoint.Look();
+            Assert.True(LogPages(file) >= 200);
+            BlockValidatorService.ValidateBlockSemaphore.Release();
+            StoreCheckpoint.Look();
+            Assert.Equal(0, LogPages(file));
+            Assert.Equal(1, BlockValidatorService.ValidateBlockSemaphore.CurrentCount);
+        }
+
+        /// <summary>The timer waits for a slow log writer with nothing held: a block that comes meanwhile does not wait with it.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task WhileTheTimerWaitsForAWriter_ABlockDoesNotWait(bool farBehind)
+        {
+            var (db, file) = (DbContext.DB_DNR, FileOf(DbContext.RSRV_DB_DNR));
+            (StoreCheckpoint.DuePages, StoreCheckpoint.LongPages, StoreCheckpoint.MostWaiting) = (10, 40, farBehind ? 40 : StoreCheckpoint.MostWaiting);
+            StoreCheckpoint.Patience = TimeSpan.FromSeconds(5);
+            StoreCheckpoint.All();                                   // no other store has a step to make
+            var end = SlowDisk.Under(db, TimeSpan.FromMilliseconds(800), farBehind ? TimeSpan.FromMilliseconds(8) : TimeSpan.Zero);
+            Commits(db, 60);
+            var timer = Task.Run(StoreCheckpoint.Tick);
+            await Task.Delay(100);                                   // it is at it: a block in hand would have ended it
+            Assert.False(timer.IsCompleted);
+            var waited = TimeSpan.Zero;
+            while (!timer.IsCompleted)
+            {
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                await BlockValidatorService.ValidateBlockSemaphore.WaitAsync();
+                if (clock.Elapsed > waited) waited = clock.Elapsed;
+                BlockValidatorService.ValidateBlockSemaphore.Release();
+                await Task.Delay(5);
+            }
+            await timer;
+            _output.WriteLine($"a block waited {waited.TotalMilliseconds:0} ms at the most");
+            end();
+            Assert.True(waited < TimeSpan.FromMilliseconds(farBehind ? 900 : 300), $"{waited.TotalMilliseconds:0} ms");
+            StoreCheckpoint.Tick();
+            Assert.Equal(0, LogPages(file));
+        }
+
+        /// <summary>
+        /// A read that does not end keeps a log from being moved, whatever is tried. From a length on its store takes nothing more
+        /// from those who can send it again, and does once the log is moved, by a step or otherwise.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void ALogThatCannotBeMoved_IsAddedToOnlyUpToALength(bool byAStep)
+        {
+            var db = DbContext.DB_DNR;
+            Assert.Null(StoreCheckpoint.Try(db));
+            (StoreCheckpoint.DuePages, StoreCheckpoint.SoonPages, StoreCheckpoint.MostPages) = (10, 20, 300);
+            Commits(db, 1);
+            var end = HoldAReadOf(db);
+            Commits(db, 40);
+            StoreCheckpoint.Look();
+            Assert.False(StoreCheckpoint.IsFarBehind(db));
+            Commits(db, 300);
+            StoreCheckpoint.Look();
+            Assert.True(StoreCheckpoint.IsFarBehind(db));
+            end();
+            if (byAStep) StoreCheckpoint.Look(); else Assert.Null(StoreCheckpoint.Try(db));
+            Assert.False(StoreCheckpoint.IsFarBehind(db));
+        }
+
+        /// <summary>A store whose writer was behind is not taken for one after its log was moved by something other than a step.</summary>
+        [Fact]
+        public void AStoreThatWasFarBehind_IsNotForGood()
+        {
+            var db = DbContext.DB_DNR;
+            (StoreCheckpoint.DuePages, StoreCheckpoint.SoonPages, StoreCheckpoint.MostWaiting) = (10, 20, 40);
+            var release = HoldTheLogWriter(db);
+            Commits(db, 60);
+            StoreCheckpoint.Look();
+            release();
+            Assert.Null(StoreCheckpoint.Try(db));
+            Assert.True(StoreCheckpoint.IsFarBehind(db));            // as the look left it
+            StoreCheckpoint.Look();
+            Assert.False(StoreCheckpoint.IsFarBehind(db));
         }
 
         /// <summary>Another thread's read of each store, begun and not ended, until the returned action.</summary>
@@ -845,8 +942,8 @@ namespace VerifiedXCore.Tests
             StoreCheckpoint.Tick();
             Assert.False(NodeShutdown.Stopping);
             await Task.Delay(500);
-            StoreCheckpoint.Tick();
-            Assert.True(SpinWait.SpinUntil(() => NodeShutdown.Stopping || _ended.Task.IsCompleted, 5_000));
+            // The last page may have reached the file only after the first look: its time is then counted from the next.
+            Assert.True(SpinWait.SpinUntil(() => { StoreCheckpoint.Tick(); Thread.Sleep(50); return NodeShutdown.Stopping || _ended.Task.IsCompleted; }, 5_000));
             Assert.Equal(NodeShutdown.StayDownCode, await Ended());
             end();
         }

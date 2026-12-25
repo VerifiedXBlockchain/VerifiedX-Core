@@ -29,6 +29,14 @@ namespace VerifiedXCore.Data
         internal static long DuePages = 1_000;
         /// <summary>A log this long is reported, its checkpoint is tried more than once in a step, and its writer is waited for (<see cref="Patience"/>).</summary>
         internal static long LongPages = 10_000;
+        /// <summary>The timer looks at the logs' lengths every <see cref="LookEvery"/>, and moves one of this length at once: commits that follow one another without a pause write a hundred megabytes in a few seconds, and a block may be long in coming.</summary>
+        internal static long SoonPages = 5_000;
+        internal static TimeSpan LookEvery = TimeSpan.FromSeconds(1);
+        /// <summary>
+        /// How long a log may get before those who write to the store at others' asking are refused (<see cref="IsFarBehind"/>). Reads
+        /// that overlap without a gap keep a log from being moved for as long as they go on, and nothing else ends its growth then.
+        /// </summary>
+        internal static long MostPages = 40_000;
         /// <summary>How long a store is held up at a time: while its lock is waited for, and while its writer finishes under it.</summary>
         internal static TimeSpan HoldUp = TimeSpan.FromMilliseconds(20);
         /// <summary>
@@ -434,8 +442,23 @@ namespace VerifiedXCore.Data
         /// </summary>
         internal static void Step(LiteDatabase? db) => StepTook(db);
 
-        /// <summary>Whether a step waits for the store's writer until it has caught up (see <see cref="MostWaiting"/>).</summary>
-        internal static bool IsFarBehind(LiteDatabase db) => Of(db).Behind || InsideOf(db, Of(db)).Waiting >= MostWaiting;
+        /// <summary>
+        /// Whether the store takes no more for now from those who do not have to write: its writer is behind (see
+        /// <see cref="MostWaiting"/>), or its log could not be moved for so long that it holds <see cref="MostPages"/>. What is
+        /// refused for it is sent again by its sender. A block's own writes are never refused: they go at the disk's pace.
+        /// </summary>
+        internal static bool IsFarBehind(LiteDatabase? db)
+        {
+            if (db == null) return false;
+            var inside = InsideOf(db, Of(db));
+            return Of(db).Behind || inside.Waiting >= MostWaiting || HasAsMuchAsItMay(db);
+        }
+
+        /// <summary>The second of the two alone, for a write whose sender is answered only once it is on disk: one such cannot put the writer behind.</summary>
+        internal static bool HasAsMuchAsItMay(LiteDatabase? db) => db != null && InsideOf(db, Of(db)).LogBytes / PageBytes >= MostPages;
+
+        /// <summary>What the sender of something that was refused for it is told.</summary>
+        internal const string FarBehind = "the disk of this node does not keep up with what it is sent; send it again later";
 
         private static DateTime _patientAgain;
         private static DateTime _longHoldUpAgain;
@@ -450,16 +473,24 @@ namespace VerifiedXCore.Data
             return why;
         }
 
+        /// <summary>How long the store's log is. The file does not show what still waits in memory.</summary>
+        private static long PagesOf(Known store, Inside inside) => Math.Max(store.LogFileBytes, inside.LogBytes) / PageBytes;
+
         /// <summary>The step, and the time it cost without a checkpoint to show for it: all of it, or what was waited before one.</summary>
-        private static TimeSpan StepTook(LiteDatabase? db)
+        /// <param name="ofTimer">
+        /// The timer's: it waited for the writer before it took the block lock, so it needs no rest. It holds a store up for half of
+        /// <see cref="LongHoldUp"/> at the most, and one whose writer is behind at every step: commits that never wait for the disk
+        /// would else keep it behind for as long as they follow one another.
+        /// </param>
+        private static TimeSpan StepTook(LiteDatabase? db, bool ofTimer = false)
         {
             var clock = System.Diagnostics.Stopwatch.StartNew();
             try
             {
                 if (db == null || !Stores.TryGetValue(db, out var store) || store.Path == null || store.Lost) return default;
                 var inside = InsideOf(db, store);
-                var pages = Math.Max(store.LogFileBytes, inside.LogBytes) / PageBytes;      // the file does not show what still waits in memory
-                if (pages < DuePages) { store.SaidLongAt = 0; return default; }
+                var pages = PagesOf(store, inside);
+                if (pages < DuePages) { (store.SaidLongAt, store.Behind) = (0, false); return default; }
                 if (pages >= LongPages && pages >= 2 * store.SaidLongAt)
                 {
                     store.SaidLongAt = pages;
@@ -467,7 +498,7 @@ namespace VerifiedXCore.Data
                 }
                 store.Behind |= inside.Waiting >= MostWaiting;
                 var isLong = pages >= LongPages;
-                if (!store.Behind)
+                if (!store.Behind && !ofTimer)
                 {
                     if (DateTime.UtcNow < store.NotBefore) return default;
                     if (isLong && DateTime.UtcNow < _patientAgain) return default;   // at a later step
@@ -481,17 +512,20 @@ namespace VerifiedXCore.Data
                 if (writers != null && !Monitor.TryEnter(writers, HoldUp)) return clock.Elapsed;
                 try
                 {
-                    if (store.Behind && OnDisk(db, MostPatience) != null) return clock.Elapsed;      // the next step waits on
+                    var behind = store.Behind && ofTimer;
+                    if (store.Behind && !ofTimer && OnDisk(db, MostPatience) != null) return clock.Elapsed;      // the next step waits on
                     store.Behind = false;
                     var waited = clock.Elapsed;
                     var wait = isLong ? StepWait : TimeSpan.Zero;
                     var hold = HoldUp;
                     if (isLong && store.LongStayed && DateTime.UtcNow >= _longHoldUpAgain)
                     {
-                        hold = LongHoldUp;
+                        hold = ofTimer ? LongHoldUp / 2 : LongHoldUp;
                         _longHoldUpAgain = DateTime.UtcNow + LongHoldUpEvery;
                     }
+                    if (behind) hold = LongHoldUp / 2;
                     var why = Try(db, wait, wait, out _, hold);
+                    store.Behind = behind && why != null && OnDisk(db, TimeSpan.Zero) != null;
                     store.LongStayed = isLong && why != null;
                     store.NotBefore = why == null ? default : DateTime.UtcNow + AgainAfter;
                     if (why != null && DateTime.UtcNow - store.SaidAt > TimeSpan.FromMinutes(10))
@@ -567,28 +601,53 @@ namespace VerifiedXCore.Data
         private static Timer? _timer;
         private static int _ticking;
 
-        internal static void StartTimer() => _timer ??= new Timer(_ => Tick(), null, TimerEvery, TimerEvery);
+        internal static void StartTimer() => _timer ??= new Timer(_ => { if (DateTime.UtcNow >= _tickAt) Tick(); else Look(); }, null, LookEvery, LookEvery);
+        private static DateTime _tickAt;
 
         /// <summary>Looks after every log writer and, when no block, rebuild or restore is under way, does the step of a block.</summary>
         internal static void Tick()
         {
+            _tickAt = DateTime.UtcNow + TimerEvery;
+            Beat(watch: true, DuePages);
+        }
+
+        /// <summary>Between two ticks: only what cannot wait for the next, a log of <see cref="SoonPages"/> or a store whose writer was behind. It reads lengths, and takes no lock unless there is one.</summary>
+        internal static void Look() => Beat(watch: false, SoonPages);
+
+        private static void Beat(bool watch, long from)
+        {
             if (Interlocked.Exchange(ref _ticking, 1) == 1) return;
             try
             {
+                if (!watch && !DbContext.Stores().Any(x => IsDue(x.Db, from))) return;
                 DbBackgroundWork.Run(() =>
                 {
                     foreach (var store in DbContext.Stores())
                     {
-                        try { WatchWriter(store.Db); }
+                        try { if (watch) WatchWriter(store.Db); }
                         catch (Exception ex) { ErrorLogUtility.LogError($"The log writer of {store.Name} could not be looked at: {ex.Message}", "StoreCheckpoint.Tick()"); }
                     }
-                    if (!BlockValidatorService.ValidateBlockSemaphore.Wait(0)) return;               // a block is in hand: it does the step itself
-                    try { lock (TimerStep) if (!NodeShutdown.StateWorkUnderWay && !NodeShutdown.Stopping) StepAll(); }
-                    finally { BlockValidatorService.ValidateBlockSemaphore.Release(); }
+                    foreach (var store in DbContext.Stores()) StepBetweenBlocks(store.Db, from);
                 });
             }
             catch (Exception ex) { ErrorLogUtility.LogError($"The checkpoint timer failed: {ex.Message}", "StoreCheckpoint.Tick()"); }
             finally { Volatile.Write(ref _ticking, 0); }
+        }
+
+        private static bool IsDue(LiteDatabase db, long from) =>
+            Stores.TryGetValue(db, out var store) && store.Path != null && !store.Lost && (store.Behind || PagesOf(store, InsideOf(db, store)) >= from);
+
+        /// <summary>
+        /// The timer's step of one store. Its writer is waited for first, with nothing held; the block lock is taken for this store
+        /// alone, so a block that comes meanwhile waits for one short try, or for one log to be moved.
+        /// </summary>
+        private static void StepBetweenBlocks(LiteDatabase db, long from)
+        {
+            if (!IsDue(db, from)) return;
+            OnDisk(db, LookEvery);                                                           // not caught up: tried all the same, under the lock nothing is added
+            if (!BlockValidatorService.ValidateBlockSemaphore.Wait(0)) return;               // a block is in hand: it does the step itself
+            try { lock (TimerStep) if (!NodeShutdown.StateWorkUnderWay && !NodeShutdown.Stopping) StepTook(db, ofTimer: true); }
+            finally { BlockValidatorService.ValidateBlockSemaphore.Release(); }
         }
 
         // ── Closing ─────────────────────────────────────────────────────────────────────────────
