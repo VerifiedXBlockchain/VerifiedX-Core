@@ -71,13 +71,8 @@ namespace VerifiedXCore.Data
                 return created;
             // A bridge transaction whose Allocations the block's guard cannot read, or that names a lock it does not draw on, is
             // evicted by the producer's own loop before any claim (TransactionData.ProcessTxPool).
-            if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.AppliesTo(tx.TransactionType))
-            {
-                if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.UnreadableAllocationsRefusal(tx) is { } unreadable)
-                    return unreadable;
-                if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.NamesLockItDoesNotDrawRefusal(tx) is { } namesLock)
-                    return namesLock;
-            }
+            if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.AppliesTo(tx.TransactionType) && (facts.BridgeUnreadable ?? facts.BridgeNamesLockNotDrawn) is { } bridge)
+                return bridge;
             return null;
         }
 
@@ -87,7 +82,7 @@ namespace VerifiedXCore.Data
             // Keyed by what the rule reads besides the state: the contract, the kind of creation and its sender.
             var key = $"{uid}\u001d{tx.TransactionType}\u001d{facts.ScFunction}\u001d{tx.FromAddress}";
             if (!_creations.TryGetValue(key, out var refusal))
-                _creations[key] = refusal = LedgerIntegrityRules.CreationRefusedByState(tx, _height);
+                _creations[key] = refusal = LedgerIntegrityRules.CreationRefusedByState(tx, _height, uid, () => facts.ScFunction);
             return refusal;
         }
 

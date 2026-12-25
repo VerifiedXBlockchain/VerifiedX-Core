@@ -834,10 +834,13 @@ namespace VerifiedXCore.Services
         private const string VaultCreatedBefore = "This vBTC V2 vault was created before; a vault's UID is never created twice.";
 
         /// <summary>From Globals.PathAuditRulesHeight nothing is created under a UID a Burn() retired (RetiredContractUid).</summary>
-        public static string? CreatedUidWasNeverBurned(Transaction tx, long height)
+        public static string? CreatedUidWasNeverBurned(Transaction tx, long height) =>
+            height < Globals.PathAuditRulesHeight ? null : CreatedUidWasNeverBurned(height, CreatedContractUid(tx, height));
+
+        /// <summary><see cref="CreatedUidWasNeverBurned(Transaction, long)"/> for the UID the creation names (read once by the caller).</summary>
+        internal static string? CreatedUidWasNeverBurned(long height, string? uid)
         {
             if (height < Globals.PathAuditRulesHeight) return null;
-            var uid = CreatedContractUid(tx, height);
             return uid != null && RetiredContractUid.IsRetired(uid)
                 ? $"Contract UID {uid} was burned; a burned contract's UID is never created again."
                 : null;
@@ -848,10 +851,13 @@ namespace VerifiedXCore.Services
         /// for another address (FrostDkgAttestation.IsBoundUidForm): a UID seen in an owner's key ceremony, taken first by
         /// any creation, would make the owner's vault creation fail. Null when the rule passes.
         /// </summary>
-        public static string? CreatedUidIsNotAnothersVault(Transaction tx, long height)
+        public static string? CreatedUidIsNotAnothersVault(Transaction tx, long height) =>
+            height < Globals.VaultUidBoundHeight ? null : CreatedUidIsNotAnothersVault(tx, height, CreatedContractUid(tx, height));
+
+        /// <summary><see cref="CreatedUidIsNotAnothersVault(Transaction, long)"/> for the UID the creation names (read once by the caller).</summary>
+        internal static string? CreatedUidIsNotAnothersVault(Transaction tx, long height, string? uid)
         {
             if (height < Globals.VaultUidBoundHeight) return null;
-            var uid = CreatedContractUid(tx, height);
             return uid != null && VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.IsBoundUidForm(uid)
                    && !VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.UidBoundTo(uid, tx.FromAddress)
                 ? "This UID is a vBTC V2 vault UID made for another address; only that address creates a contract under it."
@@ -863,9 +869,11 @@ namespace VerifiedXCore.Services
         /// coins and its withdrawals are kept under that UID and are never deleted. Any creation, at any height (only
         /// these rules write a watched script). Null when the rule passes.
         /// </summary>
-        public static string? CreatedUidWasNeverWatched(Transaction tx, long height)
+        public static string? CreatedUidWasNeverWatched(Transaction tx, long height) => CreatedUidWasNeverWatched(CreatedContractUid(tx, height));
+
+        /// <summary><see cref="CreatedUidWasNeverWatched(Transaction, long)"/> for the UID the creation names (read once by the caller).</summary>
+        internal static string? CreatedUidWasNeverWatched(string? uid)
         {
-            var uid = CreatedContractUid(tx, height);
             if (uid == null) return null;
             if (VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.ScriptRowForVault(uid) != null) return VaultCreatedBefore;
             // Nor under the UID the chain fixed for a due key's successor (plan 8.8): an S3C vault made in seconds by a
@@ -885,14 +893,20 @@ namespace VerifiedXCore.Services
         /// block it is asked before the body is read, so a creation overtaken by another of the same UID costs no read. Null for
         /// none, and for any other transaction.
         /// </summary>
-        public static string? CreationRefusedByState(Transaction tx, long height)
+        public static string? CreationRefusedByState(Transaction tx, long height) =>
+            CreatedContractUid(tx, height) is { } uid ? CreationRefusedByState(tx, height, uid, () => TransactionUtility.GetSCTXFunctionAndUID(tx).Item4) : null;
+
+        /// <summary>
+        /// <see cref="CreationRefusedByState(Transaction, long)"/> for the UID the creation names and its function, read once by the
+        /// caller from the text (the block producer's facts, CandidateFacts): the state is read, the text is not.
+        /// </summary>
+        internal static string? CreationRefusedByState(Transaction tx, long height, string uid, Func<string?> function)
         {
-            if (CreatedContractUid(tx, height) is not { } uid) return null;
-            if ((CreatedUidWasNeverWatched(tx, height) ?? CreatedUidIsNotAnothersVault(tx, height) ?? CreatedUidWasNeverBurned(tx, height)) is { } taken) return taken;
+            if ((CreatedUidWasNeverWatched(uid) ?? CreatedUidIsNotAnothersVault(tx, height, uid) ?? CreatedUidWasNeverBurned(height, uid)) is { } taken) return taken;
             var vault = tx.TransactionType == TransactionType.VBTC_V2_CONTRACT_CREATE;
             if ((!vault && !VerifiedContractCallTypes.Contains(tx.TransactionType)) || SmartContractStateTrei.GetSmartContractHeader(uid) == null) return null;
             return vault ? VaultAlreadyMinted
-                : TransactionUtility.GetSCTXFunctionAndUID(tx).Item4 == "TokenDeploy()" ? ContractAlreadyDeployed : ContractAlreadyMinted;
+                : function() == "TokenDeploy()" ? ContractAlreadyDeployed : ContractAlreadyMinted;
         }
 
         public const string ContractAlreadyMinted = "This smart contract has already been minted.";
@@ -3183,12 +3197,30 @@ namespace VerifiedXCore.Services
         internal static bool ReadsOnlyCountedBodies(Transaction tx, long height)
         {
             if (height < Globals.StoredReadOncePerBlockHeight || tx?.Data == null || tx.TransactionType == TransactionType.NFT_SALE) return false;
+            try { return ReadsOnlyCountedBodies(height, StoredBodyNamedBy(tx, height)); }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// The stored contract whose body <paramref name="tx"/> would read, from its text alone, for <see cref="ReadsOnlyCountedBodies(Transaction, long)"/>:
+        /// null when it carries a body, rewrites or evolves a contract, or names none.
+        /// </summary>
+        internal static string? StoredBodyNamedBy(Transaction tx, long height)
+        {
+            if (tx?.Data == null || tx.TransactionType == TransactionType.NFT_SALE) return null;
+            if (CarriedContractBodies(tx.Data).Any()) return null;
+            var payload = SmartContractDeployBinding.ReadPayload(tx.Data, height);
+            if (payload.Function != null && (ContractRewritingFunctions.Contains(payload.Function) || EvolutionFunctions.Contains(payload.Function))) return null;
+            return string.IsNullOrEmpty(payload.ContractUID) ? null : payload.ContractUID;
+        }
+
+        /// <summary><see cref="ReadsOnlyCountedBodies(Transaction, long)"/> for the stored contract its text names (<see cref="StoredBodyNamedBy"/>).</summary>
+        internal static bool ReadsOnlyCountedBodies(long height, string? storedUid)
+        {
+            if (height < Globals.StoredReadOncePerBlockHeight || storedUid == null) return false;
             try
             {
-                if (CarriedContractBodies(tx.Data).Any()) return false;
-                var payload = SmartContractDeployBinding.ReadPayload(tx.Data, height);
-                if (payload.Function != null && (ContractRewritingFunctions.Contains(payload.Function) || EvolutionFunctions.Contains(payload.Function))) return false;
-                return !string.IsNullOrEmpty(payload.ContractUID) && SmartContractStateTrei.GetSmartContractHeader(payload.ContractUID) is { ContractData: { Length: > 0 } body }
+                return SmartContractStateTrei.GetSmartContractHeader(storedUid) is { ContractData: { Length: > 0 } body }
                     && BodyDigest(body) is var digest
                     && (VerifiedXCore.Trillium.ContractReadWork.IsCounted(V1ReadKey(digest)) || VerifiedXCore.Trillium.ContractReadWork.IsCounted(ParsedKey(digest)));
             }
@@ -3320,7 +3352,24 @@ namespace VerifiedXCore.Services
         /// transfer or burn needs the contract unlocked, and a sale's completion or cancel needs it locked.
         /// With <paramref name="register"/> false it is only asked: <paramref name="state"/> stays as it is.
         /// </summary>
-        public static string? RegisterNftStepInBlock(Transaction tx, NftStepState state, long height, bool register = true)
+        public static string? RegisterNftStepInBlock(Transaction tx, NftStepState state, long height, bool register = true) =>
+            RegisterNftStepInBlock(tx, state, height, register, NftStepTextOf(tx, height));
+
+        /// <summary>What <see cref="RegisterNftStepInBlock(Transaction, NftStepState, long, bool)"/> reads of a transaction's text, read once.</summary>
+        internal sealed record NftStepText(string? VoteKey, (string? Function, string? ContractUID) Dispatched, bool ScRead, string? ScUid, string? ScFunction);
+
+        /// <summary>Reads <see cref="NftStepText"/> from <paramref name="tx"/>'s Data at <paramref name="height"/>.</summary>
+        internal static NftStepText NftStepTextOf(Transaction tx, long height)
+        {
+            var voteKey = height >= Globals.VoteTopicRulesHeight ? TokenVoteKey(tx, height) : null;
+            var dispatched = height >= Globals.TokenMintRulesHeight && ContractFunctionTypes.Contains(tx.TransactionType) ? DispatchedCall(tx.Data, height) : (null, null);
+            var (ok, _, uid, function, _) = height >= Globals.PathAuditRulesHeight || height >= Globals.OneMovePerContractHeight
+                ? TransactionUtility.GetSCTXFunctionAndUID(tx) : (false, false, null, null, null);
+            return new NftStepText(voteKey, dispatched, ok, uid, function);
+        }
+
+        /// <summary><see cref="RegisterNftStepInBlock(Transaction, NftStepState, long, bool)"/> from its text read once (<see cref="NftStepTextOf"/>).</summary>
+        internal static string? RegisterNftStepInBlock(Transaction tx, NftStepState state, long height, bool register, NftStepText text)
         {
             bool First(HashSet<string> taken, string key) => register ? taken.Add(key) : !taken.Contains(key);
             // From CsReportV3RulesHeight one registration or heartbeat per sender in a block: each is judged against the
@@ -3332,17 +3381,17 @@ namespace VerifiedXCore.Services
             // From VoteTopicRulesHeight one TokenVoteTopicCast() per (holder, topic) in a block: each was judged against
             // the votes stored before the block, and the apply counts every one, so two raised the tally by two while one
             // vote row was kept.
-            if (height >= Globals.VoteTopicRulesHeight && TokenVoteKey(tx, height) is { } voteKey)
+            if (height >= Globals.VoteTopicRulesHeight && text.VoteKey is { } voteKey)
                 return First(state.TokenVotes, voteKey) ? null : $"{TokenVotedTwiceInBlock}: {voteKey.Replace('\u001d', '/')}";
             // From TokenMintRulesHeight one TokenMint() per contract in a block: each is judged against the supply and
             // balance before the block, so a second could overflow at apply after the first (balance written, supply not).
             if (height >= Globals.TokenMintRulesHeight && ContractFunctionTypes.Contains(tx.TransactionType)
-                && DispatchedCall(tx.Data, height) is { Function: "TokenMint()", ContractUID: { Length: > 0 } mintedUid })
+                && text.Dispatched is { Function: "TokenMint()", ContractUID: { Length: > 0 } mintedUid })
                 return First(state.TokenMints, mintedUid) ? null : $"{TokenMintedTwiceInBlock}: {mintedUid}";
             var moveOrSale = height >= Globals.PathAuditRulesHeight;
             var oneMove = height >= Globals.OneMovePerContractHeight;
             if (!moveOrSale && !oneMove) return null;
-            var (ok, _, uid, function, _) = TransactionUtility.GetSCTXFunctionAndUID(tx);
+            var (ok, uid, function) = (text.ScRead, text.ScUid, text.ScFunction);
             if (!ok) return null;
             // A sale, like a move, is one the chain runs: an NFT_SALE carrying another function does nothing, and
             // registering it let anyone crowd an owner's transfer or burn out of a block.

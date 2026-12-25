@@ -1488,5 +1488,60 @@ namespace VerifiedXCore.Tests
         }
 
         private static string SourceFile([System.Runtime.CompilerServices.CallerFilePath] string path = "") => path;
+
+        /// <summary>
+        /// A pool with a row of every type, its facts read as the mempool took it: a proposal reads no row's text outside the
+        /// full checks and the closing passes over what it took (Transaction.TextReadForTests, counted where
+        /// TransactionData.ProposingOutsideTheChecks). Also with the contract read rules in force (the readers' order) and a
+        /// block after the one the facts were read in.
+        /// </summary>
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        public async Task AProposal_ReadsNoRowsTextOutsideItsChecks(bool readRules, bool aBlockLater)
+        {
+            var prior = (Globals.ContractBlockReadBudgetHeight, Globals.StoredBodyReadCountHeight, Globals.StoredReadBudgetHeight, Globals.ContractReadLimitsHeight, Globals.ContractRunLimitsHeight);
+            if (readRules)
+                Globals.ContractBlockReadBudgetHeight = Globals.StoredBodyReadCountHeight = Globals.StoredReadBudgetHeight = Globals.ContractReadLimitsHeight = Globals.ContractRunLimitsHeight = 1;
+            try { await EveryTypeOnce(aBlockLater); }
+            finally { (Globals.ContractBlockReadBudgetHeight, Globals.StoredBodyReadCountHeight, Globals.StoredReadBudgetHeight, Globals.ContractReadLimitsHeight, Globals.ContractRunLimitsHeight) = prior; }
+        }
+
+        private async Task EveryTypeOnce(bool aBlockLater)
+        {
+            var now = TimeUtil.GetTime();
+            foreach (var type in Enum.GetValues<TransactionType>())
+                foreach (var data in new[]
+                {
+                    JsonConvert.SerializeObject(new { Function = "Recover()", RecoveryAddress = "xAddr", RecoverySigScript = "s", SignatureTime = now }),
+                    JsonConvert.SerializeObject(new[] { new { Function = "Transfer()", ContractUID = "abc:1", ToAddress = "xTo", Pad = new string('p', 3_000) } }),
+                    JsonConvert.SerializeObject(new { Function = "TokenTransfer()", ContractUID = "def:1", Amount = 1M, Pad = Enumerable.Repeat(0, 1_000) }),
+                })
+                {
+                    var r = NewReserve();
+                    var tx = Sign(new Transaction
+                    {
+                        FromAddress = type == TransactionType.RESERVE ? r.Address : Funded().Address, ToAddress = AccountData.GetHumanAddress(NewKey().Pub),
+                        Amount = 0.0M, Nonce = 0, TransactionType = type, Data = data, UnlockTime = TimeUtil.GetReserveTime(),
+                    }, r.Vault, now - 100);
+                    Pooled(tx);
+                    CandidateFacts.Of(tx);
+                }
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            var where = new List<string>();
+            Transaction.TextReadForTests = () =>
+            {
+                if (!TransactionData.ProposingOutsideTheChecks) return;
+                lock (where) where.Add(string.Join(" < ", new System.Diagnostics.StackTrace().GetFrames().Skip(2)
+                    .Select(f => f.GetMethod()).Where(m => m?.DeclaringType?.Namespace?.StartsWith("VerifiedXCore") == true && m.DeclaringType.Namespace != "VerifiedXCore.Tests")
+                    .Take(9).Select(m => $"{m!.DeclaringType!.Name}.{m.Name}")));
+            };
+            if (aBlockLater) Globals.LastBlock = new Block { Height = Globals.LastBlock.Height + 1, Hash = "a block later" };
+            try { await TransactionData.ProcessTxPool(); }
+            finally { Transaction.TextReadForTests = null; }
+
+            Assert.True(where.Count == 0, $"{where.Count} reads: " + string.Join(" | ", where.GroupBy(w => w).OrderByDescending(g => g.Count()).Select(g => $"{g.Count()} x {g.Key}")));
+        }
     }
 }

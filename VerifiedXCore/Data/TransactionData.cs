@@ -777,10 +777,12 @@ namespace VerifiedXCore.Data
         /// node saw first; later ones for it stay in the pool and wait for a later block. Everything else passes as it is.
         /// Producer-local: no block's validity changes.
         /// </summary>
-        internal static List<Transaction> EarliestRegistrationPerName(List<Transaction> pool)
+        /// <summary>
+        /// What a registration claims, first come: a name (ADNR) or a shop address (DSTR), keyed by kind; null for any other
+        /// transaction, and for one whose Data does not read.
+        /// </summary>
+        internal static string? NameClaimOf(Transaction t)
         {
-            static string? NameOf(Transaction t)
-            {
                 if (string.IsNullOrEmpty(t.Data)) return null;
                 try
                 {
@@ -792,7 +794,13 @@ namespace VerifiedXCore.Data
                     return null;
                 }
                 catch (Exception ex) when (ex is Newtonsoft.Json.JsonException || ex is InvalidCastException || ex is ArgumentException || ex is InvalidOperationException) { return null; }
-            }
+        }
+
+        internal static List<Transaction> EarliestRegistrationPerName(List<Transaction> pool)
+        {
+            // A row of the pool's claim is in its facts (read once from its text).
+            static string? NameOf(Transaction t) => t.TransactionType is TransactionType.ADNR or TransactionType.DSTR
+                ? (CandidateFacts.Known(t) is { } facts ? facts.NameClaim : NameClaimOf(t)) : null;
             var earliest = new Dictionary<string, Transaction>(StringComparer.Ordinal);
             foreach (var t in pool)
                 if (NameOf(t) is { Length: > 0 } name
@@ -864,8 +872,31 @@ namespace VerifiedXCore.Data
         internal static long LeftForReadsForTests => Interlocked.Read(ref _leftForReadsForTests);
         private static long _leftForReadsForTests;
 
+        /// <summary>
+        /// Whether this flow is in a block proposal (ProcessTxPool) outside a candidate's full check and the closing passes over
+        /// what it took: where no row's text is read (tests count it through Transaction.TextReadForTests).
+        /// </summary>
+        internal static bool ProposingOutsideTheChecks => _proposing.Value && !_checking.Value;
+        private static readonly AsyncLocal<bool> _proposing = new(), _checking = new();
+
+        /// <summary>Sets <paramref name="flag"/> for this flow until disposed, then puts back what it was.</summary>
+        private static IDisposable Holding(AsyncLocal<bool> flag)
+        {
+            var prior = flag.Value;
+            flag.Value = true;
+            return new PutBack(() => flag.Value = prior);
+        }
+
+        private sealed class PutBack : IDisposable
+        {
+            private readonly Action _undo;
+            public PutBack(Action undo) => _undo = undo;
+            public void Dispose() => _undo();
+        }
+
         public static async Task<List<Transaction>> ProcessTxPool()
         {
+            using var proposing = Holding(_proposing);
             // Block proposal: an owner debit whose Bitcoin deposit no Electrum server can confirm is left out of this
             // block but kept in the mempool (below), instead of being deleted as invalid.
             using var electrumScope = VerifiedXCore.Bitcoin.Services.ElectrumCheckScope.Enter(VerifiedXCore.Bitcoin.Services.ElectrumCheckMode.BlockProposal);
@@ -1051,7 +1082,7 @@ namespace VerifiedXCore.Data
                     if (Globals.LastBlock.Height > Globals.TXHeightRule4)
                         foreach (var replaced in approvedMemPoolList.Where(a => a.FromAddress == tx.FromAddress && a.Nonce == tx.Nonce && tx.Fee > a.Fee))
                             VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.Release(replaced, probe);
-                    var fits = VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, probe, proposedHeight).Ok;
+                    var fits = VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, probe, proposedHeight, CandidateFacts.Of(tx).BridgeData).Ok;
                     poolBridgeState.CommittedLockedSats ??= probe.CommittedLockedSats; // read once for the block
                     if (!fits)
                         return ProposalPrecheck.Verdict.Held; // what it claims, the block claimed already
@@ -1204,7 +1235,7 @@ namespace VerifiedXCore.Data
                     {
                         case ProposalPrecheck.Verdict.Dead:
                             deadRows.Add((tx, lastDeadReason)); // removed when the lanes are done (RemoveDead)
-                            if (SameBlockDebitGuard.IsReserveRecover(tx) && tx.FromAddress != null)
+                            if (CandidateFacts.Of(tx).Clock.IsRecover && tx.FromAddress != null)
                                 cut.Release(tx.FromAddress); // its reserve's other transactions are candidates again
                             break;
                         case ProposalPrecheck.Verdict.Held:
@@ -1221,18 +1252,19 @@ namespace VerifiedXCore.Data
                         continue;
                     }
                     budget.Checked(lane);
+                    var facts = CandidateFacts.Of(tx); // kept: a row its full check fails leaves the pool, and its facts with it
                     yield return tx;
                     if (Approved(tx))
                     {
                         // Only a type that creates a contract counts as its creation here, once approved; one of another type that a
                         // block reads as a creation (below Globals.TypeDefinedFieldsHeight) holds only others of its kind back.
-                        if (LedgerIntegrityRules.CreatedContractUid(tx, proposedHeight) is { } uid)
+                        if (facts.CreatedAt(tx, proposedHeight) is { } uid)
                         {
                             (LedgerIntegrityRules.ContractFunctionTypes.Contains(tx.TransactionType) ? created : readAsCreated).Add(uid);
                             createdBy[tx.Hash] = uid;
                         }
-                        if (SameBlockDebitGuard.IsReserveRecover(tx))
-                            leaving.AddLeaving(RecoveryTokens.Leaving(tx, proposedHeight));
+                        if (facts.Clock.IsRecover)
+                            leaving.AddLeaving(facts.Leaving);
                     }
                     else
                     {
@@ -1242,7 +1274,7 @@ namespace VerifiedXCore.Data
                         else if (sender != null && !collection.Exists(t => t.Hash == tx.Hash))
                         {
                             CountLeftOut(sender); // failed its check and left the pool
-                            if (SameBlockDebitGuard.IsReserveRecover(tx))
+                            if (facts.Clock.IsRecover)
                                 cut.Release(sender); // its reserve's other transactions are candidates again
                         }
                     }
@@ -1262,7 +1294,7 @@ namespace VerifiedXCore.Data
                     if (round >= MempoolSizeUtility.MaxRefillRoundsPerBlock)
                         yield break;
                     bool freed;
-                    try { freed = Settle(); }
+                    try { using (Holding(_checking)) freed = Settle(); }
                     catch (Exception ex)
                     {
                         // The block keeps what it has: closing passes that cannot be read here are read once more at the end.
@@ -1278,6 +1310,7 @@ namespace VerifiedXCore.Data
             {
                 foreach (var tx in Candidates())
                 {
+                    using var checking = Holding(_checking);
                     FullCheckingForTests?.Invoke(tx);
                     try
                     {
@@ -2017,8 +2050,12 @@ namespace VerifiedXCore.Data
             // NEW-07: likewise for debits that together overspend a holder's balance on one contract.
             // ... and for a Transfer() or Burn() that shares its contract with another of the sender's contract
             // transactions in the block, which block validation refuses whatever their order.
-            var chosen = Closed();
-            contractReads.Settle(chosen);
+            List<Transaction> chosen;
+            using (Holding(_checking))
+            {
+                chosen = Closed();
+                contractReads.Settle(chosen);
+            }
             RemoveDead();
             return chosen;
         }

@@ -58,7 +58,7 @@ namespace VerifiedXCore.Utilities
             foreach (var tx in eligible.Where(x => x.TransactionType == TransactionType.VALIDATOR_EVIDENCE).OrderBy(x => x.Timestamp))
             {
                 if (taken.Count >= MaxEvidencePerBlock) break;
-                if (VerifiedXCore.Services.SlashingEvidence.PendingOf(tx) is not { } pending || !offences.Add(pending.Key)) continue;
+                if ((Data.CandidateFacts.Known(tx) is { } facts ? facts.Evidence : VerifiedXCore.Services.SlashingEvidence.PendingOf(tx)) is not { } pending || !offences.Add(pending.Key)) continue;
                 var size = JsonConvert.SerializeObject(tx).Length;
                 if (bytes + size > room) continue;
                 taken.Add(tx);
@@ -78,13 +78,18 @@ namespace VerifiedXCore.Utilities
         /// <summary>A stalled report's place among the others: the signers it brings with no credit yet, and its report hash.</summary>
         private static (int Fresh, string Hash) StalledOrder(Transaction tx, long height)
         {
-            if (!VerifiedXCore.Bitcoin.Attestation.BtcReport.TryParse(tx.Data, out var report, out _) || report == null) return (0, "");
+            // A row of the pool's report is in its facts, read once from its text; the signers' credit is read from the state.
+            var report = Data.CandidateFacts.Known(tx) is { } facts ? facts.StalledReport
+                : VerifiedXCore.Bitcoin.Attestation.BtcReport.TryParse(tx.Data, out var read, out _) ? read : null;
+            if (report == null) return (0, "");
             try { return (VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.FreshSignerCount(report, height), report.Hash()); }
             catch (Exception) { return (0, report.Hash()); }
         }
 
+        /// <summary>Whether a RESERVE row is a Recover(): for a row of the pool from its facts, otherwise from its text.</summary>
         private static bool IsRecover(Transaction tx)
         {
+            if (Data.CandidateFacts.Known(tx) is { } facts) return facts.Clock.IsRecover;
             if (string.IsNullOrEmpty(tx.Data)) return false;
             try { return (string?)Newtonsoft.Json.Linq.JObject.Parse(tx.Data)["Function"] == "Recover()"; }
             catch (JsonException) { return false; }
@@ -516,7 +521,7 @@ namespace VerifiedXCore.Utilities
             public long SizeOf(Transaction tx)
             {
                 if (!_sizes.TryGetValue(tx, out var size))
-                    _sizes[tx] = size = CandidateBytes(tx);
+                    _sizes[tx] = size = Data.CandidateFacts.Known(tx)?.Bytes ?? CandidateBytes(tx);
                 return size;
             }
 

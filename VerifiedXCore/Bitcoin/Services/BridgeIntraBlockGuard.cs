@@ -106,19 +106,23 @@ namespace VerifiedXCore.Bitcoin.Services
         /// reason) when the block has already claimed any of them. Non-bridge transactions and
         /// unparseable data pass through untouched.
         /// </summary>
-        public static (bool Ok, string Reason) TryRegister(Transaction tx, State state, long? height = null)
+        public static (bool Ok, string Reason) TryRegister(Transaction tx, State state, long? height = null) => TryRegister(tx, state, height, null);
+
+        /// <summary>
+        /// <see cref="TryRegister(Transaction, State, long?)"/> with the Data read already as it reads it (<see cref="ReadData"/>,
+        /// null when it does not read): the text is not read again. Null for <paramref name="read"/> reads it.
+        /// </summary>
+        internal static (bool Ok, string Reason) TryRegister(Transaction tx, State state, long? height, Read? read)
         {
             if (tx == null || state == null || !AppliesTo(tx.TransactionType)) return (true, "");
-            if (string.IsNullOrWhiteSpace(tx.Data)) return (true, "");
+            if (read == null && string.IsNullOrWhiteSpace(tx.Data)) return (true, "");
 
             var at = height ?? ((Globals.LastBlock?.Height ?? -1) + 1);
 
             // From Globals.CanonicalReadsHeight Data is read with every string kept as written, as the transaction's own
             // rules read it: JObject.Parse turned a date-shaped lock id into a date in this node's time zone, so the locks a
             // block claimed, and whether two of them were one, depended on where the node ran.
-            JObject jobj;
-            try { jobj = at >= Globals.CanonicalReadsHeight ? ConsensusData.ParseObjectNoDates(tx.Data) : JObject.Parse(tx.Data); }
-            catch { return (true, ""); }
+            if ((read != null ? read.Data : ReadData(tx, at)) is not { } jobj) return (true, "");
 
             // Bridge locks claim room under the ceiling: the block's locks together stay under it (BridgeLockCeiling, from
             // Globals.SeatRolesHeight). From Globals.BridgeLockIdClaimHeight they also claim the id they are stored under,
@@ -279,6 +283,20 @@ namespace VerifiedXCore.Bitcoin.Services
         /// refuses whatever else the block holds; null otherwise. A bridge refund or unlock does not read Allocations, so its
         /// own rules let such a transaction into the pool, where it waited unmined and was checked again for every block.
         /// </summary>
+        /// <summary>A bridge transaction's Data read once (<see cref="ReadData"/>): null when it does not read.</summary>
+        internal sealed record Read(JObject? Data);
+
+        /// <summary>
+        /// A bridge transaction's Data as <see cref="TryRegister(Transaction, State, long?)"/> reads it at <paramref name="height"/> (from
+        /// Globals.CanonicalReadsHeight every string kept as written), or null when it does not read.
+        /// </summary>
+        internal static JObject? ReadData(Transaction tx, long height)
+        {
+            if (tx == null || !AppliesTo(tx.TransactionType) || string.IsNullOrWhiteSpace(tx.Data)) return null;
+            try { return height >= Globals.CanonicalReadsHeight ? ConsensusData.ParseObjectNoDates(tx.Data) : JObject.Parse(tx.Data); }
+            catch { return null; }
+        }
+
         public static string? UnreadableAllocationsRefusal(Transaction tx, long? height = null)
         {
             if (tx == null || !AppliesTo(tx.TransactionType) || string.IsNullOrWhiteSpace(tx.Data)) return null;

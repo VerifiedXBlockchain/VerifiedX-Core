@@ -38,6 +38,28 @@ namespace VerifiedXCore.Data
         public SameBlockDebitGuard.DebitKey? TokenCredit { get; }
         /// <summary>Why a mempool and a proposal do not take it in its form or size (BtcAttestTxValidator.FormRefusal, SameBlockDebitGuard.RecoverOverItsSize).</summary>
         public string? FormRefusal { get; }
+        /// <summary>The token entries a Recover() names to leave their rows (RecoveryTokens.Leaving), empty for any other.</summary>
+        public List<SameBlockDebitGuard.DebitKey> Leaving { get; }
+        /// <summary>The key, and whether it moves or calls, block validation's Transfer()/Burn() sibling rule reads (TransactionData.ContractSiblingKey).</summary>
+        public (string? Key, bool Moves, bool Call) SiblingKey { get; }
+        /// <summary>What the block's one-step-a-contract rules read of it (LedgerIntegrityRules.NftStepTextOf).</summary>
+        public LedgerIntegrityRules.NftStepText? NftStep { get; }
+        /// <summary>The stored contract whose body it would read (LedgerIntegrityRules.StoredBodyNamedBy), or null.</summary>
+        public string? StoredBody { get; }
+        /// <summary>The bytes a block counts for it (MempoolSizeUtility.CandidateBytes).</summary>
+        public long Bytes { get; }
+        /// <summary>The name or shop address a registration claims (TransactionData.NameClaimOf), null for any other.</summary>
+        public string? NameClaim { get; }
+        /// <summary>The offence a piece of evidence records (SlashingEvidence.PendingOf), null for any other.</summary>
+        public SlashingEvidence.Pending? Evidence { get; }
+        /// <summary>A stalled report as it reads (BtcReport.TryParse), null for any other.</summary>
+        public VerifiedXCore.Bitcoin.Attestation.BtcReport? StalledReport { get; }
+        /// <summary>A bridge transaction's Data as the block's bridge guard reads it (BridgeIntraBlockGuard.ReadData), null for any other.</summary>
+        public VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.Read? BridgeData { get; }
+        /// <summary>Why the bridge guard cannot read its Allocations (BridgeIntraBlockGuard.UnreadableAllocationsRefusal), or null.</summary>
+        public string? BridgeUnreadable { get; }
+        /// <summary>Why it names a lock it does not draw on (BridgeIntraBlockGuard.NamesLockItDoesNotDrawRefusal), or null.</summary>
+        public string? BridgeNamesLockNotDrawn { get; }
         /// <summary>The tip at which a proposal last found it waiting: it is then offered behind its lane's others.</summary>
         public string? WaitedAt { get; set; }
 
@@ -58,6 +80,22 @@ namespace VerifiedXCore.Data
             FormRefusal = VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType)
                 ? Safe(() => VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.FormRefusal(tx, height), null)
                 : Safe(() => SameBlockDebitGuard.RecoverOverItsSize(tx), null);
+            Leaving = Clock.IsRecover ? Safe(() => RecoveryTokens.Leaving(tx, height), new List<SameBlockDebitGuard.DebitKey>()) : new List<SameBlockDebitGuard.DebitKey>();
+            SiblingKey = Safe(() => TransactionData.ContractSiblingKey(tx), (null, false, false));
+            NftStep = Safe(() => LedgerIntegrityRules.NftStepTextOf(tx, height), null);
+            StoredBody = Safe(() => LedgerIntegrityRules.StoredBodyNamedBy(tx, height), null);
+            Bytes = MempoolSizeUtility.CandidateBytes(tx);
+            NameClaim = Safe(() => TransactionData.NameClaimOf(tx), null);
+            Evidence = tx.TransactionType == TransactionType.VALIDATOR_EVIDENCE ? Safe(() => SlashingEvidence.PendingOf(tx), null) : null;
+            StalledReport = tx.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT
+                && VerifiedXCore.Bitcoin.Attestation.BtcReport.TryParse(tx.Data, out var report, out _) ? report : null;
+            if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.AppliesTo(tx.TransactionType))
+            {
+                BridgeData = new VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.Read(string.IsNullOrWhiteSpace(tx.Data) ? null
+                    : Safe(() => VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.ReadData(tx, height), null));
+                BridgeUnreadable = Safe(() => VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.UnreadableAllocationsRefusal(tx, height), null);
+                BridgeNamesLockNotDrawn = Safe(() => VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.NamesLockItDoesNotDrawRefusal(tx), null);
+            }
         }
 
         private static T Safe<T>(Func<T> read, T otherwise)
@@ -94,6 +132,13 @@ namespace VerifiedXCore.Data
             ByHash[tx.Hash] = again;
             return again;
         }
+
+        /// <summary>
+        /// The facts of <paramref name="tx"/> when this node holds them (a row of its pool), read again if a rule's height was
+        /// passed; null for one it holds none of, whose text the caller reads itself.
+        /// </summary>
+        public static CandidateFacts? Known(Transaction tx) =>
+            !string.IsNullOrEmpty(tx?.Hash) && ByHash.ContainsKey(tx.Hash) ? Of(tx) : null;
 
         /// <summary>The activation heights, sorted: read from Globals when a proposal starts (<see cref="KeepOnly"/>) and on first use.</summary>
         private static long[]? _ruleHeights;
