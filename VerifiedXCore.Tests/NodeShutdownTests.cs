@@ -885,8 +885,7 @@ namespace VerifiedXCore.Tests
             Assert.True(clock.Elapsed < TimeSpan.FromSeconds(20), $"an ordinary stop took {clock.Elapsed}");
 
             NodeShutdown.ResetForTests();
-            DbContext.CloseDB();
-            DbContext.Initialize();
+            KeyRowsTests.Restart(_filesAtTheEnd);                // as they were when the process ended, nothing closed after that
             var rec = Settings.GetSettings()!;
             Assert.True(rec.CorrectShutdown);
             rec.LastShutdown = DateTime.Now.AddMinutes(-5);      // not started again at once (the start waits then)

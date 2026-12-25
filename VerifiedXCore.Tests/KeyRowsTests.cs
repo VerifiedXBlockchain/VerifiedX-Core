@@ -204,7 +204,7 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>The node starts again on these files, and knows nothing but what is in them.</summary>
-        private static void Restart(string files)
+        internal static void Restart(string files)
         {
             DbContext.CloseDB();
             var folder = GetPathUtility.GetDatabasePath();

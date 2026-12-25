@@ -206,23 +206,26 @@ namespace VerifiedXCore.Tests
             Globals.LastBlock = new Block { Height = heights.DefaultIfEmpty(0).Max() };
             var expected = AsOneRead(long.MinValue, long.MaxValue);
             var applied = Applied();
-            await BlockRollbackUtility.ResetTreis();
+            Assert.True(await BlockRollbackUtility.ResetTreis());
             Assert.Equal(expected, applied);
         }
 
-        [Fact]
-        public async Task ARestore_AppliesTheBlocksAboveItsSlot_InTheOrderOfOneRead()
+        /// <summary>With a height missing from the store, or stored twice, the restore says that it failed.</summary>
+        [Theory]
+        [InlineData(new long[] { 46, 47, 48, 49, 50, 51 }, true)]
+        [InlineData(new long[] { 47, 48, 48, 50, 51 }, false)]
+        public async Task ARestore_AppliesTheBlocksAboveItsSlot_InTheOrderOfOneRead(long[] above, bool whole)
         {
             Store(Heights(1, 45));
             Globals.LastBlock = BlockchainData.GetBlocks().FindAll().MaxBy(b => b.Height)!;
             StateTreiStatusService.SetSynced(45);
             await StateSnapshotService.UpdateCycleAsync(45, Globals.LastBlock.Hash);
-            Store(new long[] { 47, 48, 48, 50, 51 });
+            Store(above);
             Globals.LastBlock = BlockchainData.GetBlocks().FindAll().MaxBy(b => b.Height)!;
             var expected = AsOneRead(45, 50);
-            Assert.Equal(8, expected.Count);
+            Assert.Equal(2 * (above.Length - 1), expected.Count);     // all but the last, which is above the target
             var applied = Applied();
-            await SnapshotRestoreUtility.TryRestoreAsync(50);
+            Assert.Equal(whole, await SnapshotRestoreUtility.TryRestoreAsync(50));
             Assert.Equal(expected, applied);
         }
     }
