@@ -253,7 +253,7 @@ namespace VerifiedXCore.Tests
             var owner = NewKey();
             Holds(owner.Address, 10M);
             using var chain = new Miner(owner.Address);
-            var (last, dropped, priorTime) = (signedAttempts ?? FrostMPCService.MaxDkgAttempts, new List<Transaction>(), Globals.BlockTime);
+            var (last, dropped, priorTime) = (signedAttempts ?? FrostMPCService.MaxDkgAttempts(5), new List<Transaction>(), Globals.BlockTime);
             Globals.BlockTime = 1;                                                              // no block comes, and is waited for a moment: the fee counts to the end
             try
             {

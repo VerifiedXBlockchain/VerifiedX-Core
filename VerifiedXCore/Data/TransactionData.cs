@@ -1612,6 +1612,12 @@ namespace VerifiedXCore.Data
                             }
                         }
                     }
+                    catch (NodeStateFaultException ex)
+                    {
+                        // No verdict: a fault of this node while it judged it. It stays in the pool and is judged again for the next
+                        // block; the 60-minute timestamp rule removes it if the fault lasts.
+                        LogUtility.Log($"[ProcessTxPool] Skipping {tx.Hash} for this block: {ex.Message}", "TransactionData.ProcessTxPool()");
+                    }
                     catch (Exception ex)
                     {
                         var txToDelete = collection.FindOne(t => t.Hash == tx.Hash);
@@ -1809,8 +1815,14 @@ namespace VerifiedXCore.Data
                 var nextHeight = (Globals.LastBlock?.Height ?? 0) + 1;
                 // Likewise a transfer or burn and a sale of one NFT: an owner who lists an NFT and then sends it has both
                 // admitted; the later one waits for the next block instead of making every producer's block refused.
-                var duplicate = LedgerIntegrityRules.RegisterCreationInBlock(tx, created, nextHeight)
+                string? duplicate;
+                try
+                {
+                    duplicate = LedgerIntegrityRules.RegisterCreationInBlock(tx, created, nextHeight)
                                 ?? LedgerIntegrityRules.RegisterNftStepInBlock(tx, nftSteps, nextHeight);
+                }
+                // This node cannot read the contract's code now: the creation waits for a later block, and does not cost this one.
+                catch (NodeStateFaultException ex) { duplicate = ex.Message; }
                 if (duplicate != null)
                 {
                     if (sender != null) blockedSenders.Add(sender);
