@@ -27,12 +27,21 @@ namespace VerifiedXCore.Data
         private const int PageBytes = 8192;
         /// <summary>A log is moved into its data file from this many pages on (what LiteDB's own setting was).</summary>
         internal static long DuePages = 1_000;
-        /// <summary>A log this long is reported, and its checkpoint is tried more than once in a step.</summary>
+        /// <summary>A log this long is reported, its checkpoint is tried more than once in a step, and its writer is waited for (<see cref="Patience"/>).</summary>
         internal static long LongPages = 10_000;
         /// <summary>How long a store is held up at a time: while its lock is waited for, and while its writer finishes under it.</summary>
         internal static TimeSpan HoldUp = TimeSpan.FromMilliseconds(20);
         /// <summary>What all stores together may cost a block without a checkpoint to show for it, and how long a long log is tried for.</summary>
         internal static TimeSpan StepWait = TimeSpan.FromMilliseconds(60);
+        /// <summary>
+        /// How long a step waits for the writer of a log of <see cref="LongPages"/>, and as long again for each such length more, up
+        /// to <see cref="MostPatience"/>. The step comes right after a block's commits: a disk that takes longer to flush them than
+        /// the short waits would never let a log be moved while blocks follow one another. No read or commit is held up by it.
+        /// </summary>
+        internal static TimeSpan Patience = TimeSpan.FromMilliseconds(250);
+        internal static TimeSpan MostPatience = TimeSpan.FromSeconds(5);
+        /// <summary>After such a wait (longer than <see cref="HoldUp"/>) none follows, for any store, for this many times as long: together they cost blocks a tenth of the time at most.</summary>
+        private const int PatienceRest = 9;
         /// <summary>How long a caller that needs its write on disk waits for the writer.</summary>
         internal static TimeSpan DurableWait = TimeSpan.FromSeconds(5);
         /// <summary>A step that did not get through is tried again after this.</summary>
@@ -370,6 +379,18 @@ namespace VerifiedXCore.Data
         /// </summary>
         internal static void Step(LiteDatabase? db) => StepTook(db);
 
+        private static DateTime _patientAgain;
+
+        /// <summary>Waits for the writer of a long log. Null when it has caught up.</summary>
+        private static string? WaitForWriter(LiteDatabase db, long pages)
+        {
+            var most = Patience * ((double)pages / Math.Max(1, LongPages));
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            var why = OnDisk(db, most < MostPatience ? most : MostPatience);
+            if (clock.Elapsed > HoldUp) _patientAgain = DateTime.UtcNow + clock.Elapsed * PatienceRest;
+            return why;
+        }
+
         /// <summary>The step, and the time it took when nothing came of it.</summary>
         private static TimeSpan StepTook(LiteDatabase? db)
         {
@@ -385,11 +406,18 @@ namespace VerifiedXCore.Data
                     ErrorLogUtility.LogError($"The log of {store.Name} holds {pages:N0} pages ({pages * PageBytes >> 20:N0} MB) that could not be moved into its data file yet. Nothing is lost; reads and the next start after a crash get slower.", "StoreCheckpoint.Step()");
                 }
                 if (DateTime.UtcNow < store.NotBefore) return default;
+                var isLong = pages >= LongPages;
+                if (isLong && DateTime.UtcNow < _patientAgain) return default;   // at a later step
+                if (isLong && WaitForWriter(db, pages) != null)
+                {
+                    store.NotBefore = DateTime.UtcNow + AgainAfter;
+                    return clock.Elapsed;
+                }
                 var writers = WritersLock(db);
                 if (writers != null && !Monitor.TryEnter(writers, HoldUp)) return clock.Elapsed;
                 try
                 {
-                    var wait = pages >= LongPages ? StepWait : TimeSpan.Zero;
+                    var wait = isLong ? StepWait : TimeSpan.Zero;
                     var why = Try(db, wait, wait, out _);
                     store.NotBefore = why == null ? default : DateTime.UtcNow + AgainAfter;
                     if (why != null && DateTime.UtcNow - store.SaidAt > TimeSpan.FromMinutes(10))
@@ -407,18 +435,31 @@ namespace VerifiedXCore.Data
         /// <summary>
         /// Between two blocks, for every store: after a block's state is applied and recorded, with the block lock (or a
         /// rebuild's or a restore's hold on the state) still held, so nothing writes to the state's stores. Stores that are
-        /// busy cost the block <see cref="StepWait"/> together, not each.
+        /// busy cost the block <see cref="StepWait"/> together, not each: the next step begins with the store behind the one that
+        /// used that up. A log that is long because the disk is slow costs one block <see cref="MostPatience"/> at the most.
         /// </summary>
         internal static void StepAll()
         {
             try
             {
                 var lost = TimeSpan.Zero;
-                foreach (var store in DbContext.Stores())
-                    if ((lost += StepTook(store.Db)) >= StepWait) return;    // the others have their turn at the next step
+                var stores = DbContext.Stores();
+                var first = _firstStore;
+                for (var i = 0; i < stores.Count; i++)
+                {
+                    var at = (first + i) % stores.Count;
+                    if ((lost += StepTook(stores[at].Db)) < StepWait) continue;
+                    _firstStore = at + 1;
+                    return;
+                }
             }
             catch (Exception ex) { ErrorLogUtility.LogError($"A checkpoint step failed: {ex.Message}", "StoreCheckpoint.StepAll()"); }
         }
+
+        private static int _firstStore;
+
+        /// <summary>Tests: as before any step was made.</summary>
+        internal static void ResetStepsForTests() => (_firstStore, _patientAgain) = (0, default);
 
         /// <summary>Every open store, whatever the length of its log (at the start, and after a restore).</summary>
         internal static void All()

@@ -30,6 +30,7 @@ namespace VerifiedXCore.Tests
         private readonly bool _priorTimers = Globals.StopAllTimers;
         private readonly bool _priorWarden = Globals.IsWardenMonitoring;
         private readonly Action<int> _priorEnd = NodeShutdown.EndProcess;
+        private readonly TimeSpan _priorPatience = StoreCheckpoint.Patience;
         private readonly (long Due, long Long, TimeSpan Step, TimeSpan Durable, TimeSpan Again, TimeSpan Dead) _prior =
             (StoreCheckpoint.DuePages, StoreCheckpoint.LongPages, StoreCheckpoint.StepWait, StoreCheckpoint.DurableWait, StoreCheckpoint.AgainAfter, StoreCheckpoint.WriterDeadAfter);
         private readonly Func<string, long> _priorFree = StoreCheckpoint.FreeDiskBytes;
@@ -45,12 +46,14 @@ namespace VerifiedXCore.Tests
             NodeShutdown.EndProcess = code => { _filesAtTheEnd = CopyOfTheFiles(); _ended.TrySetResult(code); };
             Assert.True(Settings.RecordStartAsync().GetAwaiter().GetResult());
             StoreCheckpoint.DurableWait = TimeSpan.FromSeconds(1);
+            StoreCheckpoint.ResetStepsForTests();
         }
 
         public override void Dispose()
         {
             StoreCheckpoint.BeforeCheckpointForTests = null;
             (StoreCheckpoint.DuePages, StoreCheckpoint.LongPages, StoreCheckpoint.StepWait, StoreCheckpoint.DurableWait, StoreCheckpoint.AgainAfter, StoreCheckpoint.WriterDeadAfter) = _prior;
+            StoreCheckpoint.Patience = _priorPatience;
             StoreCheckpoint.FreeDiskBytes = _priorFree;
             StateData.ApplyStepForTests = null;
             NodeShutdown.EndProcess = _priorEnd;
@@ -347,13 +350,91 @@ namespace VerifiedXCore.Tests
             Assert.False(StateTreiStatusService.NeedsRepair());
             Assert.Equal(1M, Received());
 
-            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null)), false));
+            for (var i = 0; i < 10 && stores.Any(x => LogPages(FileOf(x.Item2)) >= 10); i++)
+                Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null)), false));
             foreach (var (db, name) in stores)
             {
                 Assert.True(LogPages(FileOf(name)) < 10, name);
                 Assert.Equal(50, Rows(db).Count());
             }
             Assert.False(_ended.Task.IsCompleted);
+        }
+
+        /// <summary>A store's log file, on a disk that takes this much longer for every flush.</summary>
+        private sealed class SlowDisk : Stream
+        {
+            private readonly Stream _file;
+            private readonly TimeSpan _slower;
+            public SlowDisk(Stream file, TimeSpan slower) => (_file, _slower) = (file, slower);
+            public override void Flush() { Thread.Sleep(_slower); _file.Flush(); }
+            public override void Write(byte[] buffer, int offset, int count) => _file.Write(buffer, offset, count);
+            public override int Read(byte[] buffer, int offset, int count) => _file.Read(buffer, offset, count);
+            public override long Seek(long offset, SeekOrigin origin) => _file.Seek(offset, origin);
+            public override void SetLength(long value) => _file.SetLength(value);
+            public override long Position { get => _file.Position; set => _file.Position = value; }
+            public override long Length => _file.Length;
+            public override bool CanRead => _file.CanRead;
+            public override bool CanSeek => _file.CanSeek;
+            public override bool CanWrite => _file.CanWrite;
+
+            /// <summary>The store writes its log to one from here on, until the returned action.</summary>
+            public static Action Under(LiteDatabase db, TimeSpan slower)
+            {
+                Assert.Null(StoreCheckpoint.OnDisk(db));
+                var queue = Get(Disk(db), "Queue");
+                var stream = queue.GetType().GetField("_stream", Any)!;
+                var file = (Stream)stream.GetValue(queue)!;
+                stream.SetValue(queue, new SlowDisk(file, slower));
+                return () => { Assert.Null(StoreCheckpoint.OnDisk(db)); stream.SetValue(queue, file); };
+            }
+        }
+
+        /// <summary>Blocks one after another, as when a node catches up: with the disk's flush far slower than the short waits, the log is still moved.</summary>
+        [Theory]
+        [InlineData(100)]
+        [InlineData(200)]
+        public void OnASlowDisk_ALogStaysShort_WhileBlocksFollowOneAnother(int slowerByMs)
+        {
+            var (db, file) = (DbContext.DB_DNR, FileOf(DbContext.RSRV_DB_DNR));
+            (StoreCheckpoint.DuePages, StoreCheckpoint.LongPages, StoreCheckpoint.AgainAfter) = (100, 1_000, TimeSpan.FromSeconds(1));   // a tenth of the node's
+            var end = SlowDisk.Under(db, TimeSpan.FromMilliseconds(slowerByMs));
+            var (written, longest, moved, slowest, last) = (0, 0L, 0, TimeSpan.Zero, 0L);
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            while (clock.Elapsed < TimeSpan.FromSeconds(12))
+            {
+                Commits(db, 10);                                     // a block's writes
+                written += 10;
+                var step = System.Diagnostics.Stopwatch.StartNew();
+                StoreCheckpoint.StepAll();
+                if (step.Elapsed > slowest) slowest = step.Elapsed;
+                var now = LogPages(file);
+                if (now < last) moved++;
+                (last, longest) = (now, Math.Max(longest, now));
+                Thread.Sleep(10);
+            }
+            end();
+            var figures = $"{written} commits, moved {moved} times, longest log {longest} pages, slowest step {slowest.TotalMilliseconds:0} ms";
+            _output.WriteLine(figures);
+            Assert.True(written > 3 * longest && moved >= 3 && longest < 3_000 && slowest < TimeSpan.FromSeconds(2), figures);
+            Assert.Equal(10, Rows(db).Count());
+        }
+
+        /// <summary>A store whose log cannot be moved uses up a step's time. The step after it begins with the next store.</summary>
+        [Fact]
+        public void AStoreThatIsHeld_DoesNotTakeTheTurnOfTheOthers()
+        {
+            (StoreCheckpoint.DuePages, StoreCheckpoint.LongPages, StoreCheckpoint.AgainAfter) = (10, 40, TimeSpan.Zero);
+            var stores = DbContext.Stores().Where(x => !ReferenceEquals(x.Db, DbContext.DB_Mempool) && !ReferenceEquals(x.Db, DbContext.DB_Snapshot)).ToList();
+            var (held, behind) = (stores[0].Db, stores.Skip(1).Select(x => x.Db).ToList());
+            stores.ForEach(x => { Commits(x.Db, 1); });
+            var end = HoldAReadOf(held);
+            stores.ForEach(x => { Commits(x.Db, 60); Assert.Null(StoreCheckpoint.OnDisk(x.Db)); });
+            string LogFileOf(LiteDatabase db) => (string)Get(Get(Get(db, "_engine"), "_settings"), "Filename");
+            for (var i = 0; i < 4; i++) { StoreCheckpoint.StepAll(); Thread.Sleep(100); }
+            var left = behind.Where(x => LogPages(LogFileOf(x)) > 0).Select(LogFileOf).ToList();
+            Assert.True(LogPages(LogFileOf(held)) > 0);
+            end();
+            Assert.True(left.Count == 0, string.Join(", ", left));
         }
 
         /// <summary>Short reads that overlap, so that the store is never without one: the log is still moved.</summary>
