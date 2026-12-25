@@ -649,9 +649,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (row.IsBridgeExit)
             {
-                // From Globals.CoinsInValueOrderHeight it shares what the pass keeps, dropped before it writes (TryPinExit).
-                if (vfxHeight < Globals.CoinsInValueOrderHeight) EndRowReads(); // an exit writes as it is tried
-                else if (!FirstTryOfExit(row)) return false;
+                if (vfxHeight < Globals.CoinsInValueOrderHeight) return TryPinExitUnlessInVain(row, vfxHeight, db);
+                // From that height it shares what the pass keeps, dropped before it writes (TryPinExit).
+                if (!FirstTryOfExit(row)) return false;
                 return TryPinExit(row, vfxHeight, db); // with the exit's other vaults, or not at all
             }
             if (row.State != VaultWithdrawalState.Waiting || string.IsNullOrEmpty(row.DestinationScriptHex)) return false;
