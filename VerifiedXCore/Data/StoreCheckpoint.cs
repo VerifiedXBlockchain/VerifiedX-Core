@@ -658,15 +658,12 @@ namespace VerifiedXCore.Data
         private static Timer? _timer;
         private static int _ticking;
 
-        internal static void StartTimer() => _timer ??= new Timer(_ => { if (DateTime.UtcNow >= _tickAt) Tick(); else Look(); }, null, LookEvery, LookEvery);
+        internal static void StartTimer() => _timer ??= new Timer(_ => OnTimer(), null, LookEvery, LookEvery);
+        internal static void OnTimer() { if (DateTime.UtcNow >= _tickAt) Tick(); else Look(); }
         private static DateTime _tickAt;
 
         /// <summary>Looks after every log writer and, when no block, rebuild or restore is under way, does the step of a block.</summary>
-        internal static void Tick()
-        {
-            _tickAt = DateTime.UtcNow + TimerEvery;
-            Beat(watch: true, DuePages);
-        }
+        internal static void Tick() => Beat(watch: true, DuePages);
 
         /// <summary>Between two ticks: only what cannot wait for the next, a log of <see cref="SoonPages"/> or a store whose writer was behind. It reads lengths, and takes no lock unless there is one.</summary>
         internal static void Look() => Beat(watch: false, SoonPages);
@@ -676,6 +673,8 @@ namespace VerifiedXCore.Data
             if (Interlocked.Exchange(ref _ticking, 1) == 1) return;
             try
             {
+                // Only now: one that finds a look under way is made up for a second later, not half a minute.
+                if (watch) _tickAt = DateTime.UtcNow + TimerEvery;
                 if (!watch && !DbContext.Stores().Any(x => IsDue(x.Db, from))) return;
                 DbBackgroundWork.Run(() =>
                 {

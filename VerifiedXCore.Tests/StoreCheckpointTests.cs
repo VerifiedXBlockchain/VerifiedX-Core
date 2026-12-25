@@ -1179,6 +1179,36 @@ namespace VerifiedXCore.Tests
             release();
         }
 
+        /// <summary>
+        /// Every store that hangs makes a look a second longer, so the next tick often falls into one. It is made up for at the next
+        /// second: left out for half a minute, a node with more stores that hang would end later, not sooner.
+        /// </summary>
+        [Fact]
+        public async Task ATickThatFindsALookUnderWay_IsMadeUpForAtOnce()
+        {
+            var tickAt = typeof(StoreCheckpoint).GetField("_tickAt", BindingFlags.Static | BindingFlags.NonPublic)!;
+            var ticking = typeof(StoreCheckpoint).GetField("_ticking", BindingFlags.Static | BindingFlags.NonPublic)!;
+            var stores = new[] { DbContext.DB_DNR, DbContext.DB_Peers };
+            foreach (var db in stores) { Commits(db, 5); Assert.Null(StoreCheckpoint.Try(db)); }
+            var release = stores.Select(HoldTheLogWriter).ToList();
+            foreach (var db in stores) Commits(db, 5);
+            (StoreCheckpoint.WriterDeadAfter, StoreCheckpoint.SoonPages) = (TimeSpan.FromMilliseconds(300), 1);
+            tickAt.SetValue(null, DateTime.MinValue);
+            StoreCheckpoint.OnTimer();                                                  // the first tick: both stand still from here on
+            Assert.False(NodeShutdown.Stopping);
+
+            var look = Task.Run(StoreCheckpoint.OnTimer);
+            Assert.True(SpinWait.SpinUntil(() => (int)ticking.GetValue(null)! == 1, 5_000));
+            tickAt.SetValue(null, DateTime.MinValue);                                   // the half minute is over
+            StoreCheckpoint.OnTimer();
+            Assert.False(look.IsCompleted);
+            await look;
+            Assert.False(NodeShutdown.Stopping);
+            StoreCheckpoint.OnTimer();                                                  // a second later
+            Assert.Equal(NodeShutdown.StayDownCode, await Ended());
+            foreach (var end in release) end();
+        }
+
         /// <summary>Also one that wrote its last page and whose flush does not end: no page waits, and nothing is known to be on disk any more.</summary>
         [Fact]
         public async Task AFlushThatDoesNotEnd_EndsTheNode()
