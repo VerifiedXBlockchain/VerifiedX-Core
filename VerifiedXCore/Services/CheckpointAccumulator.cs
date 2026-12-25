@@ -90,12 +90,12 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// The work of a key's rows up to which a fold folds a row where it meets it though its key was folded already in the
         /// epoch (above it the row is passed for a small row's work and its key folded once later): a small row and a half.
-        /// Derived from the budget: a full block of 380 transfers over 25 vaults each writes 19,000 ledger rows and 380 payers'
-        /// accounts (19,380 small rows), taken first, and the contract rows of up to 9,500 vaults again; what the budget leaves
-        /// for each of those vault rows is 26 units. Vault rows written again that cost more than that and are folded where they
-        /// are met use up the budget in every block, on the same keys; passed (16 units) they do not. So the line is under 26,
-        /// with a margin: vault rows of up to 3 validators (20 units) are folded where they are met, larger ones passed. An
-        /// account of more than a few tokens written again is passed too, and its key folded with what the budget leaves.
+        /// It keeps the starts cheap: rows blocks write again in numbers and that cost more are not folded again at each start,
+        /// only once with budget to spare or at the checkpoint. Vault rows of up to 3 validators (20 units) are folded where
+        /// they are met: beside the 19,000 ledger rows and 380 payers' accounts of a full block of transfers the budget leaves
+        /// 26 units for each of up to 9,500 vaults. A higher line leaves fewer keys in most mixes of large rows, but starts cost
+        /// more, and the epochs that leave the checkpoint the most work (contracts of many vote topics written anew beside
+        /// vaults written again) leave it more. The ledger rows do not depend on it: a fold takes them before the contracts.
         /// </summary>
         internal static int FoldWhereMetWork = 24;
         /// <summary>The seeks one read transaction of the rows' store serves (<see cref="ReadKeys"/>).</summary>
@@ -327,14 +327,13 @@ namespace VerifiedXCore.Services
         /// beyond 8 (its fields and the items of its arrays, at every depth), every 1,024 of the first 8,192 characters of its
         /// text and every 4,096 after them, every 1,024 characters hashed dearer (a quote or a backslash, escaped; each UTF-8
         /// byte of a character beyond the first; a byte of binary, hashed as two hex digits), and every 64 characters of its key
-        /// beyond 64. Measured (CPU, Release, new and written again, each beside ledger rows, each look-up in a read of its own;
-        /// with many in one (<see cref="ReadTransactions"/>) a ledger row takes about 0.1 ms less, half its time, and a unit of
-        /// the other rows between 0.9 and 1.3 times one of a ledger row): a value costs about 0.0026 ms;
-        /// plain text about a ledger row for every 78,000 characters, a little more in rows of 5,000 to 20,000; escaped or wide
-        /// text and binary two to four times that; a long key about half a small row more for every thousand characters. So no
-        /// measured row costs less here than its time in ledger rows: vaults of 3, 20, 50, 160 and 512 validators cost 1.1, 1.4,
-        /// 1.7, 2.7 and 6.1 and are priced 1.25, 1.62, 1.94, 3.19 and 7.06 small rows; 100,000 quotes 5.0 (8.9), wide
-        /// characters 5.1 (15.1), 100 KB of binary 3.6 (7.1), accounts of 60 and 190 tokens 3.3 (4.9) and 8.8 (13.3).
+        /// beyond 64. The prices were measured (CPU, Release, new and written again, each beside ledger rows) with each look-up in
+        /// a read of its own, a ledger row 0.2 to 0.3 ms: a value costs about 0.0026 ms; plain text about a ledger row for every
+        /// 78,000 characters, a little more in rows of 5,000 to 20,000; escaped or wide text and binary two to four times that; a
+        /// long key about half a small row more for every thousand characters. With many look-ups in one read
+        /// (<see cref="ReadTransactions"/>) every row takes about 0.1 ms less, so a ledger row about half, and a row of many
+        /// values or much text costs up to 1.3 times its price in ledger rows. The budget holds a start's time all the same: a
+        /// unit of any row measured takes no longer than a unit of a ledger row did, about 0.009 ms against 0.013 on one machine.
         /// </summary>
         internal static long WorkOf(BsonDocument row)
         {
@@ -929,7 +928,7 @@ namespace VerifiedXCore.Services
                             LaterTakenInForTests++;
                             reads.Next(ldb);
                             var rowsNow = Refresh(ls.Tag, Source(ldb, ls.Coll, ls.Tag), e["Key"], CheckpointCommitment.DefaultFields(ls.Tag, ldb), healing: false, spell: spelling);
-                            reads.Took(ldb, rowsNow.Sum(WorkOf));
+                            reads.Took(rowsNow.Sum(WorkOf));
                             takenLater[named] = stillLarge = LargeIds(rowsNow);
                         }
                         keep = stillLarge.Contains(CheckpointCommitment.Canonical(e["RowId"]));
@@ -961,7 +960,7 @@ namespace VerifiedXCore.Services
                 {
                     if (!sources.TryGetValue(e["Tag"].AsString, out var s) || s.Db() is not { } sdb) continue;
                     reads.Next(sdb);
-                    reads.Took(sdb, Refresh(s.Tag, Source(sdb, s.Coll, s.Tag), e["Key"], CheckpointCommitment.DefaultFields(s.Tag, sdb), healing: true, spell: spelling).Sum(WorkOf));
+                    reads.Took(Refresh(s.Tag, Source(sdb, s.Coll, s.Tag), e["Key"], CheckpointCommitment.DefaultFields(s.Tag, sdb), healing: true, spell: spelling).Sum(WorkOf));
                 }
                 Flush();
                 if (inTransaction) d.Commit();
@@ -1220,32 +1219,32 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Many single reads of stores in one read transaction a store (as <see cref="ReadKeys"/>): a read that opens its own
-        /// costs about twice as much. A transaction keeps the pages it read until it ends, so it is ended and begun again after
-        /// <see cref="SeeksPerReadTransaction"/> reads or as many small rows' work read (<see cref="Took"/>), whichever is first.
-        /// A store already in a transaction of this thread is read in that one.
+        /// costs about twice as much. A transaction keeps the pages it read, and its store's log from being moved into its file,
+        /// until it ends. So all are ended after <see cref="SeeksPerReadTransaction"/> reads, or as many small rows' work read
+        /// (<see cref="Took"/>), of all stores together: none stays open while only another store is read. A store already in a
+        /// transaction of this thread is read in that one, so with what that one wrote.
         /// </summary>
         private sealed class ReadTransactions : IDisposable
         {
-            private readonly Dictionary<LiteDatabase, (bool Began, long Reads)> _open = new();
+            private readonly Dictionary<LiteDatabase, bool> _begun = new();
+            private long _reads;
 
-            /// <summary>Before each read of a store, with no read of it still going on.</summary>
+            /// <summary>Before each read of a store, with no read before it still going on.</summary>
             public void Next(LiteDatabase db)
             {
-                if (_open.TryGetValue(db, out var now) && (!now.Began || now.Reads < SeeksPerReadTransaction))
-                {
-                    _open[db] = (now.Began, now.Reads + 1);
-                    return;
-                }
-                if (now.Began) db.Rollback();
-                _open[db] = (db.BeginTrans(), 1);
+                if (_reads >= SeeksPerReadTransaction) Dispose();
+                _reads++;
+                if (!_begun.ContainsKey(db)) _begun[db] = db.BeginTrans();
             }
 
             /// <summary>After rows of this work were read whole (<see cref="WorkOf"/>): counted as the small rows they are worth.</summary>
-            public void Took(LiteDatabase db, long work) => _open[db] = (_open[db].Began, _open[db].Reads + work / RowUnit);
+            public void Took(long work) => _reads += work / RowUnit;
 
             public void Dispose()
             {
-                foreach (var (db, now) in _open) if (now.Began) db.Rollback();
+                foreach (var (db, begun) in _begun) if (begun) db.Rollback();
+                _begun.Clear();
+                _reads = 0;
             }
         }
 
@@ -1389,7 +1388,7 @@ namespace VerifiedXCore.Services
                                 RowsChosenFromForTests++;
                                 if (row == null) continue;
                                 var full = WorkOf(row);
-                                reads.Took(sdb, full);
+                                reads.Took(full);
                                 if (full > LargeRowWork)
                                 {
                                     rowWork = full / 8 + RowUnit;
@@ -1499,7 +1498,7 @@ namespace VerifiedXCore.Services
                         RowsFoldReadForTests += rows.Count;
                         lastRows = rows;
                         var rowsWork = rows.Sum(WorkOf);
-                        rowReads.Took(sources[source].Db()!, rowsWork);
+                        rowReads.Took(rowsWork);
                         var key = SpelledAs(tag, taken, rows, defaults);
                         var id = ElementId(tag, key, own);
                         var kept = elements.FindById(id);

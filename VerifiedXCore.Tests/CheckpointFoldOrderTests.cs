@@ -113,6 +113,93 @@ namespace VerifiedXCore.Tests
             Assert.InRange(last.Listed, 0, contracts + vaults.Count);
         }
 
+        /// <summary>
+        /// A large contract whose entry waits, then a small row under the same id: a start folds the key where it meets the small
+        /// row, and once more from the entry, after 2,500 other contracts. The second fold finds the element the first wrote,
+        /// though look-ups share a transaction, and counts nothing twice: the commitment is the one built whole.
+        /// </summary>
+        [Fact]
+        public async Task AKeyFoldedTwiceInOneStart_IsReadAsTheFirstFoldLeftIt()
+        {
+            CheckpointAccumulator.LargeRowWork = 2 * CheckpointAccumulator.RowUnit;
+            CheckpointAccumulator.FoldBudget = 16;                                                   // one small row: nothing to spare
+            await Apply(Gate + 1);
+            await Apply(Gate + 2);
+            var scs = SmartContractStateTrei.GetSCST();
+            SmartContractStateTrei Twice(string owner, int chars) => new() { SmartContractUID = Uid("twice"), OwnerAddress = Address(owner), MinterAddress = Address("minter"), ContractData = new string('c', chars) };
+            At(Gate + 2, () => scs.InsertSafe(Twice("large", 200_000)));
+            await Apply(Gate + 3);
+            var later = DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.LaterCollection);
+            Assert.Equal(1, Assert.Single(later.FindAll())["State"].AsInt32);                        // Pending
+            At(Gate + 3, () => { scs.InsertSafe(Twice("small", 100)); scs.InsertBulkSafe(Contracts(Address("owner"), 2_500)); });
+            CheckpointAccumulator.FoldBudget = 10_000 * CheckpointAccumulator.RowUnit;
+            var (folded, spare) = (CheckpointAccumulator.KeysFoldedForTests, CheckpointAccumulator.LaterFoldedForTests);
+            await Apply(Gate + 4);
+            Assert.Equal(1, CheckpointAccumulator.LaterFoldedForTests - spare);
+            Assert.Equal(2_502, CheckpointAccumulator.KeysFoldedForTests - folded);                  // the key twice, each other contract once
+            Assert.Equal(2, Assert.Single(later.FindAll())["State"].AsInt32);                        // Folded: the entry written in that start
+            for (var h = Gate + 5; h <= Gate + Epoch; h++) await Apply(h);
+            await ApplyCheckpoint(Gate + Epoch);
+        }
+
+        /// <summary>
+        /// A start that folds 6,000 rows does not keep a store's log from being moved into its file: other threads' checkpoints
+        /// of the contracts' store and of the accounts', asked for while the start folds contracts, are through before it ends,
+        /// though it reads no more accounts. And after a start, one that stopped part way too, nothing is open in any store.
+        /// </summary>
+        [Fact]
+        public async Task AStart_LetsAStoresLogBeMovedWhileItReads_AndLeavesNothingOpen()
+        {
+            void NothingOpen()
+            {
+                foreach (var db in CheckpointAccumulator.KeptSources.Select(s => s.Db()!).Distinct())
+                {
+                    Assert.True(db.BeginTrans());                                                    // none left on this thread
+                    db.Rollback();
+                    Assert.True(Task.Run(db.Checkpoint).Wait(TimeSpan.FromSeconds(20)), "a checkpoint of a store waits for something left open");
+                }
+            }
+            await Apply(Gate + 1);
+            await Apply(Gate + 2);
+            At(Gate + 2, () => SmartContractStateTrei.GetSCST().InsertBulkSafe(Contracts(Address("owner"), 6_000)));
+            NothingOpen();
+
+            var steps = 0;
+            CheckpointAccumulator.FoldStepForTests = () => { if (++steps == 3_000) throw new InvalidOperationException("stopped"); };
+            try { CheckpointAccumulator.FoldTo(Gate + 2); }
+            finally { CheckpointAccumulator.FoldStepForTests = null; }
+            Assert.Equal(3_000, steps);
+            NothingOpen();
+
+            At(Gate + 2, () =>                                                                       // something in both logs to move
+            {
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = Address("one more"), Balance = 1M });
+                SmartContractStateTrei.GetSCST().InsertBulkSafe(new[] { new SmartContractStateTrei { SmartContractUID = Uid("one more"), OwnerAddress = Address("owner"), MinterAddress = Address("minter"), ContractData = "c" } });
+            });
+            Task? moved = null;
+            var (step, movedAt) = (0, 0);
+            CheckpointAccumulator.FoldStepForTests = () =>
+            {
+                step++;
+                if (step == 100)
+                {
+                    var both = new[] { DbContext.DB_SmartContractStateTrei, DbContext.DB_AccountStateTrei }.Select(db => (Task)Task.Run(db.Checkpoint)).ToArray();
+                    Assert.Equal(-1, Task.WaitAny(both, 300));                                       // they wait for the reads under way
+                    moved = Task.WhenAll(both);
+                }
+                else if (movedAt == 0 && moved is { IsCompleted: true }) movedAt = step;
+            };
+            try { await Apply(Gate + 3); }
+            finally { CheckpointAccumulator.FoldStepForTests = null; }
+            Out.WriteLine($"asked for at key 100, through by key {movedAt:N0} of {step:N0}");
+            Assert.Equal(6_002, step);
+            Assert.InRange(movedAt, 101, 4_000);
+            await moved!;
+            NothingOpen();
+            for (var h = Gate + 4; h <= Gate + Epoch; h++) await Apply(h);
+            await ApplyCheckpoint(Gate + Epoch);
+        }
+
         private static List<SmartContractStateTrei> Contracts(string owner, int count) => Enumerable.Range(0, count).Select(i => new SmartContractStateTrei
         {
             SmartContractUID = Uid($"nft {i}"), OwnerAddress = owner, MinterAddress = Address("minter"), ContractData = VbtcTestContracts.PlainNftContractData,
