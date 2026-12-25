@@ -182,7 +182,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 .OrderBy(w => w.IsBridgeExit ? 0 : 1).ThenBy(w => w.RequestVfxHeight).ThenBy(w => w.Ref, StringComparer.Ordinal).ToList();
             var own = OwnScriptsOf(chosen, db);
             var turn = KeptPaymentsCache.TurnSet(chosen, vfxHeight - BtcAttestRules.RememberedPaymentBlocks,
-                rows.Select(w => w.DestinationScriptHex!).Distinct(StringComparer.OrdinalIgnoreCase).ToList(), own, db);
+                // Not an address of the vault's own: its change is the vault's (a row asking for one is never paid by it).
+                rows.Select(w => w.DestinationScriptHex!).Where(d => !own.Contains(d)).Distinct(StringComparer.OrdinalIgnoreCase).ToList(), own, db);
             var keys = KeyRowsOf(chosen, db);
             // The vault's figures read once, and again after each settlement (it moves them): what a row is matched and marked on. Its key
             // scripts held for the whole turn while no key is written (as a settlement holds them), not read again for each row's match.

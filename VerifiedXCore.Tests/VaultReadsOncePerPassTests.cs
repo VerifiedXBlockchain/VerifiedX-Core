@@ -156,7 +156,10 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>The proof of the key ceremony the vault's own validators run for its next key.</summary>
-        private string Ceremony(VaultDepositScriptRow replaced, string vault)
+        private string Ceremony(VaultDepositScriptRow replaced, string vault) => CeremonyWithAddress(replaced, vault).Proof;
+
+        /// <summary>A re-key's ceremony proof for the pool, and the address of the key it makes (known before the re-key is mined).</summary>
+        private (string Proof, string Address) CeremonyWithAddress(VaultDepositScriptRow replaced, string vault)
         {
             var keyUid = BtcVaultKeys.NewKeyUid(replaced);
             var threshold = FrostDkgAttestation.RekeyThreshold(_pool.Count);
@@ -171,8 +174,8 @@ namespace VerifiedXCore.Tests
             var round1 = _pool.Select((p, i) => (p.Address, Proof: FrostDkgAttestation.SignPossession(
                     JsonConvert.SerializeObject(new { coefficients = new[] { Convert.ToHexString(secrets[i]).ToLowerInvariant() } }), keyUid, Minter.Address, groupKey)!))
                 .ToDictionary(x => x.Address, x => x.Proof, StringComparer.Ordinal);
-            return FrostDkgAttestation.BuildProof(keyUid, groupKey, address, Minter.Address, threshold, canonical,
-                _pool.Select(p => new FrostDkgAttestation.Attestation { ValidatorAddress = p.Address, Signature = VerifiedXCore.Services.SignatureService.CreateSignature(message, p.Key, p.Pub) }), package, round1);
+            return (FrostDkgAttestation.BuildProof(keyUid, groupKey, address, Minter.Address, threshold, canonical,
+                _pool.Select(p => new FrostDkgAttestation.Attestation { ValidatorAddress = p.Address, Signature = VerifiedXCore.Services.SignatureService.CreateSignature(message, p.Key, p.Pub) }), package, round1), address);
         }
 
         /// <summary>A self-custody vault that has had <paramref name="keys"/> keys: its owner's move and the re-key, each accepted by block validation.</summary>

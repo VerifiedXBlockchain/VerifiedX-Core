@@ -414,7 +414,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     total += output.Sats;
                     var atLeastDust = output.Sats >= BtcCanonicalWithdrawal.DustSats;
-                    if (atLeastDust && output.ScriptHex != null && tokens.TryGetValue(output.ScriptHex, out var token))
+                    // An address of the vault's own first: its change is the vault's whoever else asks for it (a row asking for an address
+                    // that has since become the vault's key is never paid by it, PaysOwnVault). Kept under a token, it counted as paid
+                    // to nobody, and every other row's payment seemed to take more out of the vault than it did.
+                    if (output.ScriptHex != null && ownScripts.Contains(output.ScriptHex)) toOwn += output.Sats;
+                    else if (atLeastDust && output.ScriptHex != null && tokens.TryGetValue(output.ScriptHex, out var token))
                     {
                         outputs.Add(new BtcTxOutput { ScriptHex = token, Sats = output.Sats });
                         places.Add(place);
@@ -422,7 +426,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         if (!byDestination.TryGetValue(output.ScriptHex, out var to)) byDestination[output.ScriptHex] = to = new List<PackedPayment>();
                         if (!touched.Contains(to)) touched.Add(to);
                     }
-                    else if (output.ScriptHex != null && ownScripts.Contains(output.ScriptHex)) toOwn += output.Sats;
                     if (atLeastDust) place++;
                 }
                 if (toOwn != 0)
