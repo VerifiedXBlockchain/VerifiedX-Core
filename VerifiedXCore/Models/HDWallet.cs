@@ -2,6 +2,7 @@
 using VerifiedXCore.Data;
 using VerifiedXCore.BIP39;
 using VerifiedXCore.BIP32;
+using VerifiedXCore.Services;
 using VerifiedXCore.Utilities;
 using System.Text;
 
@@ -28,6 +29,7 @@ namespace VerifiedXCore.Models
 
             public static (bool,string) CreateHDWallet(int amount, BIP39Wordlist wordList, string password = "")
             {
+                using var held = WalletEncryptionService.HoldForKeySave();
                 if (Globals.IsWalletEncrypted)
                     return (false, EncryptedWalletRefusal);
                 var hd = GetHDWalletData();
@@ -127,9 +129,12 @@ namespace VerifiedXCore.Models
                     WalletSeed = myMnemonicSeed
                 };
 
-                SaveNew(hd, hdw);
-
-                Globals.HDWallet = true;
+                using (WalletEncryptionService.HoldForKeySave())
+                {
+                    if (Globals.IsWalletEncrypted) return EncryptedWalletRefusal;      // since the look above
+                    SaveNew(hd, hdw);
+                    Globals.HDWallet = true;
+                }
 
                 // Gap-limit scan: previously used addresses are not recoverable from the seed alone,
                 // so probe derivation indices against chain state and restore every active one.

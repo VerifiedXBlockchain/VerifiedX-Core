@@ -279,7 +279,7 @@ namespace VerifiedXCore.Tests
             var accounts = Enumerable.Range(0, 5).Select(_ => AccountData.CreateNewAccount()!).Select(x => (x.Address, Key: x.GetKey)).ToList();
             var api = new V1Controller();
             using (WalletEncryptionService.HoldPassword())
-                Assert.Contains("try again", (string)JObject.Parse(await api.GetEncryptWallet("right"))["Message"]!);
+                Assert.Contains("Try again", (string)JObject.Parse(await api.GetEncryptWallet("right"))["Message"]!);
             Assert.False(Globals.IsWalletEncrypted);
 
             var encryption = Task.Run(() => api.GetEncryptWallet("right"));
@@ -307,6 +307,54 @@ namespace VerifiedXCore.Tests
             });
             Assert.Equal("Success", (string)JObject.Parse(await api.GetEncryptLock())["Result"]!);
             Assert.Equal("Success", (string)JObject.Parse(await api.GetDecryptWallet("right"))["Result"]!);
+        }
+
+        /// <summary>
+        /// While the wallet is being encrypted no key is taken in, and the caller is told so. An account that is there all the
+        /// same once the new keys are made is sealed with the others, and a balance written meanwhile, before the accounts are
+        /// sealed or by one that read its row before and wrote it after, is kept, with the key sealed.
+        /// </summary>
+        [Fact]
+        public async Task AccountsMadeOrChangedDuringAnEncryption_AreKept_AndSealed()
+        {
+            var accounts = Enumerable.Range(0, 3).Select(_ => AccountData.CreateNewAccount()!).Select(x => (x.Address, Key: x.GetKey)).ToList();
+            var rows = AccountData.GetAccounts();
+            StoreCheckpoint.DurableWait = TimeSpan.FromSeconds(60);
+            var (records, wallet) = (NodeShutdownTests.HoldTheLogWriter(DbContext.DB_Keystore), NodeShutdownTests.HoldTheLogWriter(DbContext.DB_Wallet));
+            var encryption = Task.Run(() => new V1Controller().GetEncryptWallet("right"));
+            bool Runs() { using var held = WalletEncryptionService.HoldPassword(); return held == null; }
+            Assert.True(System.Threading.SpinWait.SpinUntil(Runs, 60_000));
+
+            var late = AccountData.CreateNewAccount(skipSave: true)!;
+            accounts.Add((late.Address, late.PrivateKey));
+            rows.Insert(late);                                       // as by a caller that does not ask
+            foreach (var way in new[] { "V1 new address", "V1 import", "BTC new address", "BTC import", "HD wallet" }) Assert.Null(await Make(way));
+            Assert.Contains("is being encrypted", await new V1Controller().GetNewAddress());
+            Assert.Equal(4, rows.Count());
+            Assert.Null(HDWallet.HDWalletData.GetHDWallet());
+
+            Account Row(int i) => rows.FindAll().Single(x => x.Address == accounts[i].Address);
+            var stale = Row(1);
+            Assert.True(System.Threading.SpinWait.SpinUntil(() => Keystore.GetKeystore()!.Count() > 0, 60_000));      // the accounts were read
+            var changed = Row(0);
+            changed.Balance = 7M;
+            Assert.True(rows.Update(changed));
+            records();
+            Assert.True(System.Threading.SpinWait.SpinUntil(() => !WalletEncryptionService.IsPlainKey(Row(1).PrivateKey), 60_000));
+            stale.Balance = 8M;
+            Assert.True(rows.Update(stale));
+            wallet();
+            Assert.Equal("Success", (string)JObject.Parse(await encryption)["Result"]!);
+
+            Restart(NodeShutdownTests.CopyOfTheFiles());
+            Assert.Equal("Success", (string)JObject.Parse(await new V1Controller().GetDecryptWallet("right"))["Result"]!);
+            Assert.Equal(new[] { 7M, 8M, 0M, 0M }, accounts.Select(x => AccountData.GetSingleAccount(x.Address)!.Balance));
+            Assert.All(accounts, x =>
+            {
+                Assert.False(WalletEncryptionService.IsPlainKey(AccountData.GetSingleAccount(x.Address)!.PrivateKey));
+                Assert.Equal(x.Key, AccountData.GetSingleAccount(x.Address)!.GetKey);
+            });
+            Assert.NotNull(await Make("V1 import"));
         }
 
         /// <summary>One key that is not sealed ends the encryption before anything is written.</summary>

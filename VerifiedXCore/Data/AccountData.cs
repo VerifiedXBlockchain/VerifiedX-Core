@@ -28,6 +28,7 @@ namespace VerifiedXCore.Data
 		/// </summary>
 		public static Account? CreateNewAccount(bool skipSave = false)
         {
+			using var held = skipSave ? null : WalletEncryptionService.HoldForKeySave();
 			Account account = new Account();
 			var accountMade = false;
 			var refused = false;
@@ -237,6 +238,7 @@ namespace VerifiedXCore.Data
 
             if(!skipSave)
             {
+                using var held = WalletEncryptionService.HoldForKeySave();
                 var accountCheck = AccountData.GetSingleAccount(account.Address);
                 if (accountCheck != null)
                 {

@@ -109,6 +109,7 @@ namespace VerifiedXCore.Bitcoin.Models
         /// </summary>
         public static bool SaveBitcoinAddress(BitcoinAccount btcAddr)
         {
+            using var held = VerifiedXCore.Services.WalletEncryptionService.HoldForKeySave();
             var bitcoin = GetBitcoin();
             if (bitcoin == null)
             {

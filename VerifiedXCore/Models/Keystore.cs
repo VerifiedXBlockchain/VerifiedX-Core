@@ -145,10 +145,9 @@ namespace VerifiedXCore.Models
                 ?? throw new KeyNotSavedException($"the key of {account.Address} was not sealed.");
 
             List<Keystore> keystoreList = new List<Keystore>();
-            var converted = new List<(Account Account, string Sealed)>();
+            var converted = new List<(long Id, string Sealed)>();
 
             var accounts = AccountData.GetAccounts();
-            var accountList = accounts.FindAll().ToList();
             var amount = 1000;
             var progress = 0.00M;
             //Create 1000 keystore addresses
@@ -172,6 +171,8 @@ namespace VerifiedXCore.Models
 
                         if (convertCurrentAddr)
                         {
+                            // Read only now: the new keys took seconds, and an account may have come meanwhile.
+                            var accountList = accounts.FindAll().ToList();
                             var accountListCount = accountList.Count();
                             double incr = 100 / accountListCount;
                             //Update current accounts to have private keys encrypted.
@@ -180,7 +181,7 @@ namespace VerifiedXCore.Models
                                 var keystore = await Seal(account);
                                 keystore.IsUsed = true;
                                 keystoreList.Add(keystore);
-                                converted.Add((account, keystore.PrivateKey));
+                                converted.Add((account.Id, keystore.PrivateKey));
                                 task2.Increment(incr);
                             }
                             task2.Increment(100);
@@ -213,8 +214,21 @@ namespace VerifiedXCore.Models
                 catch { DbContext.DB_Keystore.Rollback(); throw; }
             }, undo: !convertCurrentAddr ? null : () => { if (!AnyAccountSealed()) records.DeleteAll(); });      // all are this try's
             if (!convertCurrentAddr) return;
-            foreach (var (account, sealedKey) in converted) account.PrivateKey = sealedKey;
-            KeyRows.SaveInside(DbContext.DB_Wallet, () => accounts.Update(converted.Select(x => x.Account)));      // one transaction: all are sealed, or none
+            // The key alone: what else is in the row, a balance for one, may have changed since it was read. One transaction: all
+            // are sealed, or none.
+            void SealAccounts()
+            {
+                DbContext.DB_Wallet.BeginTrans();
+                try
+                {
+                    foreach (var (id, sealedKey) in converted) accounts.UpdateMany(x => new Account { PrivateKey = sealedKey }, x => x.Id == id);
+                    DbContext.DB_Wallet.Commit();
+                }
+                catch { DbContext.DB_Wallet.Rollback(); throw; }
+            }
+            KeyRows.SaveInside(DbContext.DB_Wallet, SealAccounts);
+            // A change that had read its row before and wrote it back after has put the plain key there again.
+            if (accounts.FindAll().Any(x => WalletEncryptionService.IsPlainKey(x.PrivateKey))) KeyRows.SaveInside(DbContext.DB_Wallet, SealAccounts);
         }
 
         #endregion

@@ -71,6 +71,13 @@ namespace VerifiedXCore.Services
 			}
 		}
 
+		/// <summary>
+		/// The same for a call that saves a key, from the look at whether the wallet is encrypted until the key is stored: none
+		/// is stored in plain text behind the encryption's back. Throws while the wallet is being encrypted.
+		/// </summary>
+		internal static IDisposable HoldForKeySave() =>
+			HoldPassword() ?? throw new KeyNotSavedException("the wallet is being encrypted. Try again once that is done.");
+
 		private sealed class PasswordHold : IDisposable
 		{
 			private bool _gone;
@@ -93,12 +100,13 @@ namespace VerifiedXCore.Services
 			lock (PasswordGate)
 			{
 				if (_encrypting) return (false, BeingEncrypted);
-				if (_passwordHolders > 0) return (false, "The wallet is being unlocked or locked by another call. It is not encrypted; try again.");
+				if (_passwordHolders > 0) return (false, "The wallet is not encrypted: another call is saving a key, or unlocking or locking the wallet. Try again.");
 				_encrypting = true;
 			}
 			try
 			{
 				if (Globals.IsWalletEncrypted || Keystore.AnyAccountSealed()) return (false, already);
+				if (HDWallet.HDWalletData.GetHDWallet() != null) return (false, "HD wallet cannot be encrypted at this time.");      // made since the caller looked
 				string? notOnDisk = null;
 				try { await Keystore.GenerateKeystoreAddresses(password.ToUnsecureString()); }
 				catch (Exception ex) when (MayBeSealed())

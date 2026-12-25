@@ -114,7 +114,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (db == null) return 0;
                 foreach (var a in db.FindAll().Where(x => !x.IsEncrypted).ToList())
                 {
-                    if (TrySeal(a)) { db.UpdateSafe(a); n++; }
+                    if (!TrySeal(a)) continue;
+                    var sealedKey = a.PrivateKey;      // the key's fields alone: a balance may have changed since the row was read
+                    db.UpdateManySafe(x => new BitcoinAccount { PrivateKey = sealedKey, WifKey = "", IsEncrypted = true }, x => x.Address == a.Address);
+                    n++;
                 }
                 if (n > 0)
                     LogUtility.Log($"VX-13: sealed {n} plaintext Bitcoin key(s) under the wallet password.", "BitcoinKeystore.SealPlaintextAccountsIfUnlocked()");
