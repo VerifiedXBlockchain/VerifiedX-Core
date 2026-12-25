@@ -81,21 +81,21 @@ namespace VerifiedXCore.Services
         /// <summary>At most about how much work of rows a fold holds read from one collection ahead of what it takes (<see cref="WorkOf"/>).</summary>
         internal const int PartWork = 4_096 * RowUnit;
         /// <summary>
-        /// The work above which a fold does not fold a row where it meets it (<see cref="LaterCollection"/>): an account holding
-        /// about 4,000 values, a contract with a few long vote topics. The rows a block writes in numbers (payments, ledger
-        /// entries) are far below it.
+        /// The work above which a fold does not fold a row where it meets it (<see cref="LaterCollection"/>): 32 small rows' work,
+        /// an account holding about 470 tokens or a contract with about 120 long vote topics. The rows a block writes in numbers
+        /// (payments, ledger entries, vaults) are far below it.
         /// </summary>
-        internal static int LargeRowWork = 64 * RowUnit;
+        internal static int LargeRowWork = 32 * RowUnit;
         /// <summary>
         /// The work of a key's rows up to which a fold folds a row where it meets it though its key was folded already in the
-        /// epoch (above it the row is passed for one unit and its key folded once later). Passing costs a unit more than
-        /// folding a cheap row again. A full block of payments writes about 3,512 account rows (two each of 1,756 transfers in
-        /// a block's bytes), and that many rows of seven units each are about the budget (24,584 of 24,576), so a block that
-        /// writes again only rows of this work stays about within it; a full block of ledger rows (about 18,450 of one unit)
-        /// does too. Of the lines from one to sixteen units, over full blocks of rows of one to 321 units each written in two,
-        /// three or all of an epoch's blocks, this one leaves the fewest keys to the checkpoint.
+        /// epoch (above it the row is passed for a small row's work and its key folded once later): 14 small rows' work. Passing
+        /// costs a small row more than folding a cheap row again. A full block writes at most about 1,756 rows dearer than a
+        /// small one (a contract a transaction), and that many of this work are within the budget; a vault's row (20) or an
+        /// account of up to about 190 tokens written again in every block is folded where it is met. Over the searched mixes of up
+        /// to three kinds of rows, it leaves fewer of them with keys for the checkpoint than a line of ten small rows (the budget
+        /// over 3,512 accounts a block) does.
         /// </summary>
-        internal static int FoldWhereMetWork = 7 * RowUnit;
+        internal static int FoldWhereMetWork = 14 * RowUnit;
         /// <summary>The seeks one read transaction of the rows' store serves (<see cref="ReadKeys"/>).</summary>
         internal const int SeeksPerReadTransaction = 2_000;
         /// <summary>Test seam: false turns the fold off (each checkpoint then reads all its epoch's keys, as before).</summary>
