@@ -43,7 +43,7 @@ namespace VerifiedXCore.Tests
                 // Recover()'s apply (the production call site in UpdateTreis), at a height above the rule's.
                 var now = TimeUtil.GetTime();
                 var recover = typeof(StateData).GetMethod("RecoverReserveAccountTx", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
-                await (Task)recover.Invoke(null, new object?[] { recovery, reserve, "root", false, Tip + 1, now })!;
+                await (Task)recover.Invoke(null, new object?[] { recovery, reserve, "root", false, Tip + 1, now, null })!;
 
                 var after = SmartContractStateTrei.GetSmartContractState(vault.Uid)!;
                 if (!rule)
@@ -110,7 +110,7 @@ namespace VerifiedXCore.Tests
                 });
 
                 var recover = typeof(StateData).GetMethod("RecoverReserveAccountTx", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
-                await (Task)recover.Invoke(null, new object?[] { recovery, reserve, "root", false, Tip + 1, now })!;
+                await (Task)recover.Invoke(null, new object?[] { recovery, reserve, "root", false, Tip + 1, now, null })!;
 
                 var after = SmartContractStateTrei.GetSmartContractState(vault.Uid)!;
                 Assert.Equal(reserve, after.OwnerAddress);

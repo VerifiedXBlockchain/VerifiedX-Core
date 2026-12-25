@@ -341,9 +341,7 @@ namespace VerifiedXCore.Data
 			}
 
 			// Check for smart contracts where this address has a tokenization balance
-			var contractsWithBalance = scStateTrei.Query().ToEnumerable().Where(contract =>
-				VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.HasLedger(contract) &&
-				VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Names(contract, address)).Select(contract => contract.Id).ToList();
+			var contractsWithBalance = SmartContractStateTrei.WithLedgerNaming(address);
 
 			if (contractsWithBalance.Any())
 			{

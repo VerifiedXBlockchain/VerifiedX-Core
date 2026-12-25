@@ -41,6 +41,19 @@ namespace VerifiedXCore.Trillium
             "/getsignedmultisig", // the arbiter's
         };
 
+        /// <summary>
+        /// The routes that list the contracts of an address, reading no code. They come in by the same door: what counts is how many
+        /// queries of the contracts' store are open at once, theirs and those of the routes above, and a block needs some.
+        /// Held against the compiled code too.
+        /// </summary>
+        internal static readonly IReadOnlySet<string> Listings = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "SCV1.GetSmartContractsByAddress", "Wallet.GetNFTs",
+        };
+
+        /// <summary>Whether a route's requests are held back at the door from the first one on.</summary>
+        internal static bool HeldBack(Endpoint route) => NameOf(route) is { } name && (Names.Contains(name) || Listings.Contains(name));
+
         /// <summary>A route's name as <see cref="Names"/> has it.</summary>
         internal static string? NameOf(Endpoint route) => route.Metadata.GetMetadata<ControllerActionDescriptor>() is { } action
             ? $"{action.ControllerName}.{action.ActionName}" : (route as RouteEndpoint)?.RoutePattern.RawText;
