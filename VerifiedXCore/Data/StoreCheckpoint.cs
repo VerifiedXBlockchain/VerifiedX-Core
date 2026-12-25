@@ -586,8 +586,8 @@ namespace VerifiedXCore.Data
         {
             try
             {
-                // With no snapshot there is no restore: the node goes on with the state it has.
-                if (StateSnapshotService.PickSlotForRestore(Globals.LastBlock.Height) == null) return null;
+                // With no snapshot that the restore would take there is none: the node goes on with the state it has.
+                if (SnapshotRestoreUtility.SlotFor(Globals.LastBlock.Height) == null) return null;
                 var largest = new[] { DbContext.RSRV_DB_ASTATE_TREI, DbContext.RSRV_DB_SCSTATE_TREI, DbContext.RSRV_DB_VBTC, DbContext.RSRV_DB_VBTC_WITHDRAWAL_REQUESTS, DbContext.RSRV_DB_BTC_ATTEST, DbContext.RSRV_DB_PRIVACY }
                     .Select(x => new FileInfo(GetPathUtility.GetDatabasePath() + x)).Where(x => x.Exists).Select(x => x.Length).DefaultIfEmpty(0).Max();
                 var needed = Math.Min(largest, 1L << 30) + (64L << 20);

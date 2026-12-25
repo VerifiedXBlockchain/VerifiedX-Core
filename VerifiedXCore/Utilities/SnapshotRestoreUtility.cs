@@ -49,6 +49,31 @@ namespace VerifiedXCore.Utilities
         }
 
         /// <summary>
+        /// The snapshot a restore to this height would start from, or null when there is none it may use: the restore is then not
+        /// tried. Also asked at the start, before the disk space a restore needs is asked for.
+        /// </summary>
+        internal static SnapshotManifest? SlotFor(long targetHeight)
+        {
+            // Verified picker: a slot must not only sit at/below the rollback target, its recorded
+            // block hash must match the local block store at that height. This rejects snapshots
+            // taken on a fork branch that ran deeper than the detector's rollback target.
+            var slot = StateSnapshotService.PickVerifiedSlotForRestore(targetHeight);
+            // The blocks above the slot are removed and fetched again: from the finality enforce height never below the last
+            // final checkpoint (Finality.RollbackRefusal), whatever path asked for the restore.
+            if (slot != null && VerifiedXCore.Services.Finality.RollbackRefusal(slot.Height) is { } belowFinal)
+            {
+                ErrorLogUtility.LogError($"[SnapshotRestore] Refused: {belowFinal}.", "SnapshotRestoreUtility.TryRestoreAsync");
+                return null;
+            }
+            if (slot == null)
+            {
+                LogUtility.Log($"[SnapshotRestore] No usable, anchor-verified snapshot slot at or below height {targetHeight} — caller should fall back to ResetTreis.", "SnapshotRestoreUtility");
+                return null;
+            }
+            return slot;
+        }
+
+        /// <summary>
         /// Attempts a snapshot restore so that state matches the chain at <paramref name="targetHeight"/>.
         /// Blocks above the target are deleted (fork case — callers re-download the correct tip via
         /// BlockDownloadService.GetAllBlocks). For crash recovery pass the current tip height.
@@ -73,22 +98,7 @@ namespace VerifiedXCore.Utilities
                 return false;
             }
 
-            // Verified picker: a slot must not only sit at/below the rollback target, its recorded
-            // block hash must match the local block store at that height. This rejects snapshots
-            // taken on a fork branch that ran deeper than the detector's rollback target.
-            var slot = StateSnapshotService.PickVerifiedSlotForRestore(targetHeight);
-            // The blocks above the slot are removed and fetched again: from the finality enforce height never below the last
-            // final checkpoint (Finality.RollbackRefusal), whatever path asked for the restore.
-            if (slot != null && VerifiedXCore.Services.Finality.RollbackRefusal(slot.Height) is { } belowFinal)
-            {
-                ErrorLogUtility.LogError($"[SnapshotRestore] Refused: {belowFinal}.", "SnapshotRestoreUtility.TryRestoreAsync");
-                return false;
-            }
-            if (slot == null)
-            {
-                LogUtility.Log($"[SnapshotRestore] No usable, anchor-verified snapshot slot at or below height {targetHeight} — caller should fall back to ResetTreis.", "SnapshotRestoreUtility");
-                return false;
-            }
+            if (SlotFor(targetHeight) is not { } slot) return false;
 
             // The withdrawal requests this validator signed for go with the blocks above the target. They are held first
             // (SignedRequestCarry), before anything is wiped or deleted. A restore that cannot hold them, or cannot read

@@ -878,6 +878,43 @@ namespace VerifiedXCore.Tests
             finally { StoreCheckpoint.RepairWait = prior; }
         }
 
+        /// <summary>
+        /// A disk with too little room for a restore keeps the node from starting only when there is a restore: not when the
+        /// snapshot is of another branch, or the restore may not remove the blocks above it because they may be final.
+        /// </summary>
+        [Theory]
+        [InlineData("its own", true)]
+        [InlineData("of another branch", false)]
+        [InlineData("below what may be final", false)]
+        public async Task TheRoomForARestore_IsAskedFor_OnlyWhenTheRestoreWouldTakeTheSnapshot(string snapshot, bool asked)
+        {
+            await Start();
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null)), false));
+            SnapshotManifest.GetManifest()!.Upsert(new SnapshotManifest
+            {
+                SlotId = 1, Height = Tip, Status = SnapshotSlotStatus.Valid, SchemaVersion = SnapshotManifest.CurrentSchemaVersion,
+                BlockHash = snapshot == "of another branch" ? "another" : BlockchainData.GetBlockByHeight(Tip)!.Hash,
+            });
+            var prior = Globals.FinalityEnforceHeight;
+            try
+            {
+                if (snapshot == "below what may be final")
+                {
+                    Globals.FinalityEnforceHeight = 1;
+                    Finality.AcceptedFinalReadFailsForTests = true;                             // the node's mark of its last final block
+                }
+                StoreCheckpoint.FreeDiskBytes = _ => 64L << 20;                                 // enough to open the stores, not for a restore
+                Assert.Equal(asked, StoreCheckpoint.NoRoomForRestore() != null);
+                if (!asked) Assert.False(await SnapshotRestoreUtility.TryRestoreAsync(Tip));
+                Assert.False(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+            }
+            finally
+            {
+                Globals.FinalityEnforceHeight = prior;
+                Finality.AcceptedFinalReadFailsForTests = false;
+            }
+        }
+
         /// <summary>A disk that is full: the node ends before it opens a store, and writes nothing.</summary>
         [Fact]
         public void OnAFullDisk_NoStoreIsOpened()
