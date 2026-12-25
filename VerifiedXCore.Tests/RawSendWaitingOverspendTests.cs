@@ -32,7 +32,7 @@ namespace VerifiedXCore.Tests
     /// method peers call, over the same pool), then submitted through the route.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class RawSendWaitingOverspendTests : IDisposable
+    public partial class RawSendWaitingOverspendTests : IDisposable
     {
         private const string Vault = "8b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b:1790500000";
         private const string V1Vault = "8c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c:1790500001";

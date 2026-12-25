@@ -291,7 +291,7 @@ namespace VerifiedXCore.Services
         /// before a rollback, the amount must be the one that was hashed (or its "N.0" spelling, or a zero amount, below
         /// the canonical-input height).
         /// </summary>
-        private static bool HashMatchesStrictly(Transaction tx, long height)
+        internal static bool HashMatchesStrictly(Transaction tx, long height)
         {
             if (string.Equals(tx.Hash, tx.GetHash(), StringComparison.Ordinal))
                 return true;
