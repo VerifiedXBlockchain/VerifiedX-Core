@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Builder;
@@ -270,9 +269,10 @@ namespace VerifiedXCore.Trillium
         /// <summary>Works on a request once there is room for it, its reads taking places; false when it was not worked on (<see cref="Busy"/>).</summary>
         private static async Task<bool> RunAsync(HttpContext context, Func<Task> work)
         {
-            var from = context.Connection.RemoteIpAddress;
-            var own = from != null && IPAddress.IsLoopback(from.IsIPv4MappedToIPv6 ? from.MapToIPv4() : from);
-            var request = new Request { Caller = RemoteIp.Group(from) ?? "", Own = own, Route = context.GetEndpoint() };
+            var request = new Request
+            {
+                Caller = RemoteIp.Group(context.Connection.RemoteIpAddress) ?? "", Own = OperatorRoutes.NotFromThisMachine(context) == null, Route = context.GetEndpoint(),
+            };
             if (!await EnterAsync(request, context.RequestAborted)) return false;
             Current.Value = request;
             try { await work(); }

@@ -41,7 +41,7 @@ namespace VerifiedXCore.Tests
     public class ContractRequestReadsTests : MembershipChainTestBase
     {
         private readonly bool _api = Startup.APIEnabled;
-        private readonly int _nftTimeout = Globals.NFTTimeout;
+        private readonly (int, bool) _settings = (Globals.NFTTimeout, Globals.OpenAPI);
         private readonly Account? _signer = Globals.ArbiterSigningAddress;
         private readonly (long, long) _heights = (Globals.PathAuditRulesHeight, Globals.StoredReadBudgetHeight);
         private readonly (int, int, int, int, int, int) _limits = (ContractRequestReads.Places, ContractRequestReads.MostInside, ContractRequestReads.MostAtDoor, ContractRequestReads.DoorWaitMs, ContractRequestReads.GivesWayMs, ContractRequestReads.QuietMs);
@@ -81,7 +81,7 @@ namespace VerifiedXCore.Tests
             (Globals.PathAuditRulesHeight, Globals.StoredReadBudgetHeight) = _heights;
             Globals.ArbiterSigningAddress = _signer;
             Startup.APIEnabled = _api;
-            Globals.NFTTimeout = _nftTimeout;
+            (Globals.NFTTimeout, Globals.OpenAPI) = _settings;
             base.Dispose();
         }
 
@@ -138,16 +138,17 @@ namespace VerifiedXCore.Tests
             app.UseEndpoints(routes => routes.MapGet("/", route));
         }));
 
-        private static async Task<(HttpStatusCode Status, string Text)> Ask(TestServer host, string path, string? json = null, string from = "10.1.0.1")
+        private static async Task<(HttpStatusCode Status, string Text)> Ask(TestServer host, string path, string? json = null, string from = "10.1.0.1", string? named = null)
         {
             using var request = new HttpRequestMessage(json == null ? HttpMethod.Get : HttpMethod.Post, path);
             request.Headers.Add("From-Address", from);
+            if (named != null) request.Headers.Host = named;
             if (json != null) request.Content = new StringContent(json, Encoding.UTF8, "application/json");
             using var answer = await host.CreateClient().SendAsync(request);
             return (answer.StatusCode, await answer.Content.ReadAsStringAsync());
         }
 
-        private static Task<(HttpStatusCode Status, string Text)> AskFor(TestServer api, string uid, string from = "10.1.0.1") => Ask(api, "/scapi/SCV1/GetSmartContractData/" + uid, from: from);
+        private static Task<(HttpStatusCode Status, string Text)> AskFor(TestServer api, string uid, string from = "10.1.0.1", string? named = null) => Ask(api, "/scapi/SCV1/GetSmartContractData/" + uid, from: from, named: named);
 
         private static async Task Until(Func<bool> so, string what)
         {
@@ -281,7 +282,7 @@ namespace VerifiedXCore.Tests
                     break;
                 case "a contract taken from the network":
                     Stored(uid: uid);
-                    Globals.NFTTimeout = 60;
+                    Globals.NFTTimeout = 2;
                     AccountData.GetAccounts().InsertSafe(new Account { Address = Casters[0].Address, PublicKey = Casters[0].Pub, PrivateKey = "00", Balance = 0M });
                     (path, answer) = ("/scapi/SCV1/AddNFTDataFromNetwork/" + uid, "NFT Created.");
                     break;
@@ -303,7 +304,7 @@ namespace VerifiedXCore.Tests
             var asked = Ask(host, path, json);
             await Until(() => Now.Waiting == 1 || asked.IsCompleted, "the read waits");
             Globals.ClientSettings = servers;
-            await Task.Delay(200);
+            await Task.Delay(what == "a contract taken from the network" ? 2_500 : 200); // that one's time to answer in begins with its place
             Assert.False(asked.IsCompleted);
             Assert.Equal((2, 1), (Now.Reading, Now.Waiting));
             Assert.Empty(_read);
@@ -560,18 +561,20 @@ namespace VerifiedXCore.Tests
             await Until(() => Now == default, "nothing is left behind");
         }
 
-        /// <summary>The wallet of this machine is answered however many others ask, and first of those that wait.</summary>
+        /// <summary>The wallet of this machine is answered however many others ask, and first of those that wait; what a proxy on it passes on for others is not.</summary>
         [Fact]
         public async Task ThisMachinesOwnRequests_FindRoomAndAPlace()
         {
             await Start();
             using var api = Host<Startup>();
             ContractRequestReads.Places = 1;
+            Globals.OpenAPI = true;
             var held = await TakeEveryPlace(api);
             var others = Enumerable.Range(0, 5).Select(i => AskFor(api, Stored(), $"10.{2 + i}.0.1")).ToList();
             await Until(() => Now.Waiting == 5, "five others wait");
             ContractRequestReads.MostInside = ContractRequestReads.MostAtDoor = 0;
             Assert.Equal(HttpStatusCode.ServiceUnavailable, (await AskFor(api, Stored(), from: "10.9.0.1")).Status);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, (await AskFor(api, Stored(), from: "127.0.0.1", named: "node.example")).Status);
             var uid = Stored();
             var own = AskFor(api, uid, from: "127.0.0.1");
             await Until(() => Now.Waiting == 6, "its own waits");
