@@ -434,6 +434,9 @@ namespace VerifiedXCore.Data
         /// </summary>
         internal static void Step(LiteDatabase? db) => StepTook(db);
 
+        /// <summary>Whether a step waits for the store's writer until it has caught up (see <see cref="MostWaiting"/>).</summary>
+        internal static bool IsFarBehind(LiteDatabase db) => Of(db).Behind || InsideOf(db, Of(db)).Waiting >= MostWaiting;
+
         private static DateTime _patientAgain;
         private static DateTime _longHoldUpAgain;
 

@@ -174,8 +174,8 @@ namespace VerifiedXCore.Services
                 Elements(keep).InsertBulk(batch);
                 batch.Clear();
                 // All of it is written in one block's apply: the step after the block would find 80 MB of log for 100,000 accounts,
-                // and six times that for four times as many.
-                if (StoreCheckpoint.OnDisk(keep, StoreCheckpoint.Patience) == null) StoreCheckpoint.Step(keep);
+                // and six times that for four times as many. On a disk that is far behind the step waits for it.
+                if (StoreCheckpoint.OnDisk(keep, StoreCheckpoint.Patience) == null || StoreCheckpoint.IsFarBehind(keep)) StoreCheckpoint.Step(keep);
             }
             foreach (var (tag, sourceDb, collName) in KeptSources)
             {
