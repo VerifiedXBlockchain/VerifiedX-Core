@@ -339,7 +339,9 @@ namespace VerifiedXCore.Tests
             await Start();
             var vault = await VaultOfKeys(keys);
             await OwnerBalanceHeld(vault.Uid, vault.Script);
-            // Withdrawals at 1 sat/vB on coins of the current key, stopped moving.
+            // Withdrawals at 1 sat/vB on coins of the current key, stopped moving. (An owner's vault cannot be moved with a withdrawal fixed
+            // under its key, so here no stopped withdrawal is under a replaced key: with them under two replaced keys, where the plan's
+            // shared read decides, see BtcAttest21_VaultRekeyTests.ASweepPlanOfKeysWithStoppedWithdrawalsUnderEach_ReadsThePinnedWithdrawalsOnce.)
             await MineAndReport(Pay(null, Enumerable.Range(0, stuck * coinsEach).Select(_ => (vault.Script, 1_200L)).ToArray()));
             var stopped = Enumerable.Range(0, stuck).Select(_ => Request(vault.Uid, coinsEach * 1_200L, 1)).ToArray();
             await ValidThenApply(Tip + 1, stopped);

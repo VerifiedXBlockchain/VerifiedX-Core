@@ -66,6 +66,7 @@ namespace VerifiedXCore.Tests
             finally { BtcWithdrawals.ClosesStartUsedForTests = null; RestoreBudgetHeights(prior); }
         }
 
+        /// <summary>At an ordinary block's start (not a 30th): the held row past its window is matched, not fixed, and expires.</summary>
         [Fact]
         public async Task FromTheHeight_AHeldRowPastItsWindow_IsNotFixedOnCoinsAtItsTurn_ButExpires()
         {
@@ -93,6 +94,50 @@ namespace VerifiedXCore.Tests
                     Assert.NotEqual(VaultWithdrawalState.Pinned, Row(mine, vault.Uid).State);
                 }
                 Assert.Equal(VaultWithdrawalState.Expired, Row(mine, vault.Uid).State);
+            }
+            finally { BtcWithdrawals.PinBudgetStartsUsedForTests = null; RestoreBudgetHeights(prior); }
+        }
+
+        /// <summary>
+        /// At a 30th block, with coins that cover it free: the held row past its window has one last try with every waiting row, and is
+        /// fixed on them (to be paid) or expires and is refunded, never both: fixed, it is not closed after; closed, it holds no coin.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_AHeldRowPastItsWindow_AtAThirtiethBlock_IsFixedOnceOrRefunded_NeverBoth()
+        {
+            var prior = BudgetHeights();
+            try
+            {
+                await Start();
+                var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+                await OwnerBalanceHeld(vault.Uid, vault.Script);
+                await ValidThenApply(Tip + 1, TransferTo(vault.Uid, 0.01M, Signers[1]));
+                BudgetFrom(true);
+                var mine = RequestBy(Signers[1], vault.Uid, 10_000, 2);
+                // Asked for in a block whose window ends just before a 30th block; held (the budgets spent) until then, coins that cover
+                // it free meanwhile.
+                while ((Tip + 1 + VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.EXPIRY_BLOCKS + 1) % BtcAttestRules.TakeRetryBlocks != 0) await Apply(Tip + 1);
+                BtcWithdrawals.PinBudgetStartsUsedForTests = 50_000;
+                await ValidThenApply(Tip + 1, mine);
+                var row = Row(mine, vault.Uid);
+                await MineAndReport(Pay(vault.Script, 500_000));
+                while (Tip + 1 <= row.RequestVfxHeight + VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.EXPIRY_BLOCKS) await Apply(Tip + 1);
+                Assert.Equal(BtcWithdrawals.PinBudgetWaitingReason, Row(mine, vault.Uid).WaitingReason);
+                BtcWithdrawals.PinBudgetStartsUsedForTests = null;
+                Assert.Equal(0, (Tip + 1) % BtcAttestRules.TakeRetryBlocks);
+                await Apply(Tip + 1); // the first block past its window is a 30th: every waiting row tried
+                var tried = Row(mine, vault.Uid);
+                Assert.True(tried.State is VaultWithdrawalState.Pinned or VaultWithdrawalState.Expired, $"{tried.State} ({tried.WaitingReason})");
+                System.IO.File.AppendAllText(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "overdue-held.log"), $"at the 30th block: {tried.State} ({tried.WaitingReason})\n");
+                for (var b = 0; b < 5; b++) await Apply(Tip + 1);
+                var after = Row(mine, vault.Uid);
+                if (tried.State == VaultWithdrawalState.Pinned)
+                {
+                    // Fixed: paid by its transaction, never closed and refunded as well.
+                    Assert.Equal(VaultWithdrawalState.Pinned, after.State);
+                    Assert.Single(after.Pins, p => !p.Dead);
+                }
+                else Assert.Empty(after.Pins.Where(p => !p.Dead)); // refunded: no transaction fixed for it
             }
             finally { BtcWithdrawals.PinBudgetStartsUsedForTests = null; RestoreBudgetHeights(prior); }
         }
