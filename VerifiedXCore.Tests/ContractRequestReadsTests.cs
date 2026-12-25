@@ -219,7 +219,6 @@ namespace VerifiedXCore.Tests
         [Theory]
         [InlineData("a contract")]
         [InlineData("a vault the chain watches")]
-        [InlineData("a wallet's vault record")]
         [InlineData("a watched vault")]
         [InlineData("a wallet's vaults")]
         [InlineData("a wallet's V1 balances")]
@@ -247,12 +246,6 @@ namespace VerifiedXCore.Tests
                     Stored(vault, uid);
                     Watched(uid);
                     Assert.True(VBTCService.IsKnownVault(uid, Tip + 1));
-                    break;
-                case "a wallet's vault record":
-                    Stored(vault, uid);
-                    AccountData.GetAccounts().InsertSafe(new Account { Address = Casters[0].Address, PublicKey = Casters[0].Pub, PrivateKey = "00", Balance = 0M });
-                    Assert.True(VBTCService.IsVbtcV2Contract(SmartContractStateTrei.GetSmartContractState(uid))); // kept: what is read now is its record
-                    (path, answer) = ("/vbtcapi/VBTC/ResyncVBTCContracts", "\"Success\":true");
                     break;
                 case "a watched vault":
                     Stored(vault, uid);

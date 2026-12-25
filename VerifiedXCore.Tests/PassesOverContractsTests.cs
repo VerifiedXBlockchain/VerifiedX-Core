@@ -28,7 +28,7 @@ namespace VerifiedXCore.Tests
     /// a key share's key) costs this node no more than a set amount, however many contracts there are and whatever is in them. The
     /// clock is the test's: it goes on by <see cref="ReadMs"/> each time a contract's code is run, and by <see cref="RowMs"/> for each row read.
     /// </summary>
-    public class PassesOverContractsTests : MembershipChainTestBase
+    public partial class PassesOverContractsTests : MembershipChainTestBase
     {
         private const int ReadMs = 200, RowMs = 1;
         private const int OneMore = 2 * ReadMs + ChangeOrder.RowsAQuery * RowMs; // what was begun within a limit: a query, and a contract read twice (is it a vault, and which)

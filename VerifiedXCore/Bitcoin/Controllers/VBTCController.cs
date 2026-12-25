@@ -5213,7 +5213,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
         /// Re-runs the local vBTC V2 record backfill on demand (same routine that runs at startup).
         /// Creates any missing local VBTCContractV2/SmartContract records for contracts that local
         /// accounts own or hold ledger balances on. Idempotent. Skip reasons are logged to SCLog
-        /// under "VBTC-TRACE [6-Backfill]".
+        /// under "VBTC-TRACE [6-Backfill]". Complete is false when it takes longer than a request waits: it goes on
+        /// by itself, and the numbers are those so far (StateRecordsScanned: the contracts of this wallet gone over).
         /// </summary>
         [HttpGet("ResyncVBTCContracts")]
         [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
@@ -5221,11 +5222,13 @@ namespace VerifiedXCore.Bitcoin.Controllers
         {
             try
             {
-                var result = await Services.VBTCService.BackfillLocalVBTCContracts();
+                var (complete, result) = await Services.VBTCService.ResyncLocalVBTCContracts();
                 return JsonConvert.SerializeObject(new
                 {
                     Success = true,
-                    Message = "Backfill complete. Skip reasons logged under VBTC-TRACE [6-Backfill].",
+                    Message = complete ? "Backfill complete. Skip reasons logged under VBTC-TRACE [6-Backfill]."
+                        : "The contracts of this wallet are still being gone over, and that goes on by itself: the numbers are those so far. Skip reasons logged under VBTC-TRACE [6-Backfill].",
+                    Complete = complete,
                     StateRecordsScanned = result.Scanned,
                     WithLocalInvolvement = result.LocalInvolvement,
                     RecordsCreated = result.Created,

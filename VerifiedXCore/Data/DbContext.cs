@@ -220,6 +220,7 @@ namespace VerifiedXCore.Data
         public const string RSRV_SHARES = "rsrv_shares";
         public const string RSRV_VBTC_V2_VALIDATORS = "rsrv_vbtc_v2_validators";
         public const string RSRV_VBTC_V2_CONTRACTS = "rsrv_vbtc_v2_contracts";
+        public const string RSRV_VBTC_V2_LOCAL_CHECKS = "rsrv_vbtc_v2_local_checks"; // this node's own (Bitcoin.Services.LocalVaultCheck)
         public const string RSRV_VBTC_V2_CANCELLATIONS = "rsrv_vbtc_v2_cancellations";
         public const string RSRV_SNAPSHOT_MANIFEST = "snapshot_manifest";
         public const string RSRV_STATE_TOMBSTONES = "state_tombstones";
