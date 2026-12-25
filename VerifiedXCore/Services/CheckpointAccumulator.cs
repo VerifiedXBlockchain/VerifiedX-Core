@@ -166,9 +166,12 @@ namespace VerifiedXCore.Services
         /// bytes, the collection, "\u0001#" and the SHA-256 in hex of the name's sort key under <paramref name="own"/>, the
         /// collation of the store that keeps it (a name as it is never has "#" there). So no key a row's store takes gives an
         /// id this store refuses, and the spellings the collation takes as one name, which that store finds as one id when
-        /// kept as they are, give one id when long too (equal sort keys are names the collation compares as equal). Where the
-        /// platform gives no sort keys, of the name in capitals, as a comparison that ignores case without them takes it.
-        /// The stored name is not hashed into the value: an element's hash is of its collection, key and rows.
+        /// kept as they are, give one id when long too: with ICU, equal sort keys are the names the collation compares as
+        /// equal. In the invariant globalization mode some letters are an exception (U+025C and U+A7AB, for one, have equal
+        /// sort keys there but compare as different), so two such long names would share an id; no key the chain admits is
+        /// such a name. Where the platform gives no sort keys, of the name in capitals, as a comparison that ignores case
+        /// without them takes it. The stored name is not hashed into the value, nor does it set the element's bucket
+        /// (<see cref="BucketOf"/>): an element's hash is of its collection, key and rows.
         /// </summary>
         private static string Stored(string tag, string name, Collation own)
         {
