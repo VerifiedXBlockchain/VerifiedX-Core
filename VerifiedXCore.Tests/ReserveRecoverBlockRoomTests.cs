@@ -2097,6 +2097,40 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The other way round: a reconcile of the reserve's wallet has read its figures, and this node's own Recover() is sent
+        /// whole before the reconcile saves them. The reconcile's figures, read before the send, would put the fee back; it sees
+        /// the send and works the figures out again, so the fee is off once.
+        /// </summary>
+        [Fact]
+        public async Task ASendDuringAReconcile_LeavesTheFeeTakenOffOnce()
+        {
+            var state = StateData.GetSpecificAccountStateTrei(_owner.Address)!;
+            await ReserveAccount.SaveReserveAccount(new ReserveAccount { Address = _owner.Address, PublicKey = _owner.Vault.Pub, RecoveryAddress = _owner.RecoveryAddress, AvailableBalance = state.Balance, LockedBalance = state.LockedBalance });
+            var recover = Recover(_owner, 0);
+            recover.TransactionRating = TransactionRating.A;
+            recover.TransactionStatus = TransactionStatus.Pending;
+            var (read, letGo, once) = (new TaskCompletionSource(), new TaskCompletionSource(), 0);
+            var prior = TransactionData.BeforeReconcileSaveForTests;
+            TransactionData.BeforeReconcileSaveForTests = async () =>
+            {
+                if (Interlocked.Exchange(ref once, 1) == 1) return; // the first reconcile only
+                read.SetResult();
+                await letGo.Task;
+            };
+            try
+            {
+                var reconcile = Task.Run(() => TransactionData.ReconcileReserveWallet(_owner.Address));
+                await read.Task;                                    // it has read the figures
+                await TransactionData.SubmitOwnRecover(recover);    // the whole send meanwhile
+                letGo.SetResult();
+                await reconcile;
+            }
+            finally { TransactionData.BeforeReconcileSaveForTests = prior; }
+            Assert.True(InPool(recover));
+            Assert.Equal(state.Balance - recover.Fee, ReserveAccount.GetReserveAccountSingle(_owner.Address)!.AvailableBalance);
+        }
+
+        /// <summary>
         /// The deadline check of the pool's passes asks no facts of a row that is no reserve transaction: a waiting payment with no
         /// Data, handed in stripped of its other fields after a rule's height, has its facts not read again from that copy.
         /// </summary>

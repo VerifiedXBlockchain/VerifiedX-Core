@@ -481,35 +481,32 @@ namespace VerifiedXCore.Services
 
         public static async Task SendReserveTransaction(Transaction txRequest, ReserveAccount account, bool noLockUp = false)
         {
-            var seen = TransactionData.Reconciles; // a reconcile between the insert and the balance write is made good after it
             if(!string.IsNullOrEmpty(Globals.ValidatorAddress))
             {
-                await TransactionData.AddToPool(txRequest);
-                await TransactionData.AddTxToWallet(txRequest, true);
-                if (txRequest.TransactionType == TransactionType.RESERVE || noLockUp)
+                await TransactionData.OwnReserveSend(txRequest.FromAddress, async () =>
                 {
-                    ReserveAccount.UpdateOnlyBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount));
-                }
-                else
-                {
-                    ReserveAccount.UpdateLocalBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount), txRequest.Amount);
-                }
-                await TransactionData.ReconcileIfMoved(txRequest.FromAddress, seen);
+                    await TransactionData.AddToPool(txRequest);
+                    await TransactionData.AddTxToWallet(txRequest, true);
+                    if (txRequest.TransactionType == TransactionType.RESERVE || noLockUp)
+                        ReserveAccount.UpdateOnlyBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount));
+                    else
+                        ReserveAccount.UpdateLocalBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount), txRequest.Amount);
+                    return true;
+                });
                 await P2PValidatorClient.SendTXMempool(txRequest);//send directly to adjs
             }
             else
             {
-                await TransactionData.AddToPool(txRequest);
-                await TransactionData.AddTxToWallet(txRequest, true);
-                if(txRequest.TransactionType == TransactionType.RESERVE || noLockUp)
+                await TransactionData.OwnReserveSend(txRequest.FromAddress, async () =>
                 {
-                    ReserveAccount.UpdateOnlyBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount));
-                }
-                else
-                {
-                    ReserveAccount.UpdateLocalBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount), txRequest.Amount);
-                }
-                await TransactionData.ReconcileIfMoved(txRequest.FromAddress, seen);
+                    await TransactionData.AddToPool(txRequest);
+                    await TransactionData.AddTxToWallet(txRequest, true);
+                    if (txRequest.TransactionType == TransactionType.RESERVE || noLockUp)
+                        ReserveAccount.UpdateOnlyBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount));
+                    else
+                        ReserveAccount.UpdateLocalBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount), txRequest.Amount);
+                    return true;
+                });
                 await P2PClient.SendTXMempool(txRequest);//send out to mempool
             }
         }

@@ -245,27 +245,50 @@ namespace VerifiedXCore.Data
         /// </summary>
         internal static async Task ReconcileReserveWallet(string? address)
         {
-            Interlocked.Increment(ref _reconciles);
-            try { await Reconcile(address); }
-            finally { Interlocked.Increment(ref _reconciles); }
+            // Write, raise one's own counter, then read the other's (here and in OwnReserveSend): whichever of a send and a reconcile ends last sees the other.
+            for (var pass = 0; pass < 3; pass++)
+            {
+                var sends = Interlocked.Read(ref _ownSends);
+                Interlocked.Increment(ref _reconciles);
+                try { await Reconcile(address); }
+                finally { Interlocked.Increment(ref _reconciles); }
+                if (Interlocked.Read(ref _ownSends) == sends) return; // else a send ran meanwhile: once more, at most three times
+            }
         }
 
         /// <summary>
-        /// Raised as a reconcile begins and once it has written: a send of this wallet's reserve that saw it move between its
-        /// insert and its balance write works the reserve out again itself (<see cref="ReconcileIfMoved"/>), as a reconcile in
-        /// between counted the row already and its own write then took it off a second time.
+        /// Raised as a reconcile begins and once it has written (<see cref="_reconciles"/>), and as this node's own send of a
+        /// reserve begins and once it has written its balance (<see cref="_ownSends"/>): a send that saw a reconcile in between
+        /// works the reserve out again (it counted the row already, and the send's write took it off a second time), and a
+        /// reconcile that saw a send in between works it out again (its figures were read before the send's).
         /// </summary>
-        private static long _reconciles;
+        private static long _reconciles, _ownSends;
         internal static long Reconciles => Interlocked.Read(ref _reconciles);
-        internal static async Task ReconcileIfMoved(string? address, long seen)
+
+        /// <summary>
+        /// One of this node's own sends of a reserve, from its insert to its balance write (<paramref name="insertAndWrite"/>):
+        /// counted as it begins and ends, also when the insert is refused or throws, and then the reserve worked out again if a
+        /// reconcile ran meanwhile. Before the send to the peers, which a failure here does not keep from them.
+        /// </summary>
+        internal static async Task<T> OwnReserveSend<T>(string? address, Func<Task<T>> insertAndWrite)
         {
-            if (Reconciles == seen) return;
-            try { await ReconcileReserveWallet(address); }
-            catch (Exception ex) { ErrorLogUtility.LogError($"Reading reserve {address}'s wallet balance again failed: {ex.Message}", "TransactionData.ReconcileIfMoved()"); }
+            Interlocked.Increment(ref _ownSends);
+            var seen = Reconciles;
+            try { return await insertAndWrite(); }
+            finally
+            {
+                Interlocked.Increment(ref _ownSends);
+                if (Reconciles != seen)
+                {
+                    try { await ReconcileReserveWallet(address); }
+                    catch (Exception ex) { ErrorLogUtility.LogError($"Reading reserve {address}'s wallet balance again failed: {ex.Message}", "TransactionData.OwnReserveSend()"); }
+                }
+            }
         }
 
-        /// <summary>Test seam: runs in this node's own sends of a reserve between the insert and the balance write.</summary>
+        /// <summary>Test seams: in this node's own sends of a reserve between the insert and the balance write, and in a reconcile between its read and its save.</summary>
         internal static Func<Task>? BeforeOwnBalanceWriteForTests;
+        internal static Func<Task>? BeforeReconcileSaveForTests;
 
         private static async Task Reconcile(string? address)
         {
@@ -278,6 +301,7 @@ namespace VerifiedXCore.Data
             // (The wallet keeps a sent transaction's amount and fee as negative figures.)
             reserve.AvailableBalance = state.Balance - waiting.Sum(x => Math.Abs(x.Amount) + Math.Abs(x.Fee));
             reserve.LockedBalance = state.LockedBalance + waiting.Where(x => x.TransactionType != TransactionType.RESERVE).Sum(x => Math.Abs(x.Amount));
+            if (BeforeReconcileSaveForTests is { } beforeSave) await beforeSave();
             await ReserveAccount.SaveReserveAccount(reserve);
         }
 
@@ -421,13 +445,16 @@ namespace VerifiedXCore.Data
         /// </summary>
         public static async Task<string?> SubmitOwnRecover(Transaction transaction)
         {
-            var seen = Reconciles;
-            if (!await AddToPool(transaction))
+            var taken = await OwnReserveSend(transaction.FromAddress, async () =>
+            {
+                if (!await AddToPool(transaction)) return false;
+                await AddTxToWallet(transaction, true);
+                if (BeforeOwnBalanceWriteForTests is { } between) await between();
+                ReserveAccount.UpdateOnlyBalance(transaction.FromAddress, transaction.Fee + transaction.Amount);
+                return true;
+            });
+            if (!taken)
                 return "this node's mempool did not take it";
-            await AddTxToWallet(transaction, true);
-            if (BeforeOwnBalanceWriteForTests is { } between) await between();
-            ReserveAccount.UpdateOnlyBalance(transaction.FromAddress, transaction.Fee + transaction.Amount);
-            await ReconcileIfMoved(transaction.FromAddress, seen);
             return (await VerifiedXCore.P2P.P2PClient.SendTXMempoolAndHear(transaction)).NoneTookReason() is { } noneTook
                 ? $"{noneTook}. It waits in this node's mempool only"
                 : null;
