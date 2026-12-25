@@ -558,6 +558,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // The rows fixed on coins whose values are not on them yet: noted at a block's start without reading every fixed row.
             try { withdrawals.EnsureIndex(CoinsToNoteIndexName, CoinsToNoteIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal coin values index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            // The fixed exit parts and sweeps: those whose fee is raised by rule are found without every other fixed row.
+            try { withdrawals.EnsureIndex(FixedWithdrawal.RaisedByRuleIndexName, FixedWithdrawal.RaisedByRuleIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal raised-by-rule index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             // The rows still waiting, the oldest first: a block's start reads as many past their window as it closes, not all there are.
             try { withdrawals.EnsureIndex(WaitingSinceIndexName, WaitingSinceIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal waiting-since index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
@@ -1051,7 +1054,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             row.LastModifiedHeight = StateWriteContext.StampHeight;
             var col = (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals);
             var before = VaultFigures.Built(db) ? col.FindById(row.Ref) : null; // what it claimed, for the holder count (VaultClaims)
+            var stillWaits = reasonOnly && row.State == VaultWithdrawalState.Waiting; // nothing is kept in short of a waiting row
+            var inStep = !stillWaits && FixedFigures.RowChanges(row.Ref);
             col.Upsert(row);
+            if (!stillWaits) FixedFigures.RowWritten(row, inStep, db);
             VaultClaims.OnWithdrawalSaved(before, row);
             if (!(reasonOnly && row.State == VaultWithdrawalState.Waiting)) NoteWritten(keepsHeldCoins: true); // and after, as for a coin
         }
@@ -1446,6 +1452,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 foreach (var name in AllCollections)
                     d.GetCollection(name).DeleteAll();
+                d.GetCollection(FixedFigures.Collection).DeleteAll(); // this node's own, as is what follows
                 VerifiedXCore.Services.CheckpointAccumulator.Wipe(d);
             }
             finally { NoteScriptsWritten(); GiveBackLocks.Forget(); BtcReportSignatures.ForgetSignerSets(); }

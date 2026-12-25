@@ -72,10 +72,13 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// An exit part can be left, by a Bitcoin reorganisation, with transactions on the coins of two keys. Its row then names no one
-        /// key for them, and the fees kept back are those worked out from the coins themselves.
+        /// key for them, and the fees kept back are those worked out from the coins themselves. With both on the coins of one key they
+        /// are those of the newest one's coins alone.
         /// </summary>
-        [Fact]
-        public async Task TheSweepFeesKeptBack_AreTheSame_ForAnExitPartOnTheCoinsOfTwoKeys()
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task TheSweepFeesKeptBack_AreTheSame_ForAnExitPartOnTheCoinsOfTwoKeys(bool twoKeys)
         {
             var prior = (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.VaultFeesBookedHeight, Globals.VaultAccountingV3Height, Globals.SweepAndStepAgreeHeight);
             try
@@ -87,10 +90,11 @@ namespace VerifiedXCore.Tests
                 await Deposit(vault.Script, 50_000_000);
                 while (Tip % BtcAttestRules.TakeRetryBlocks is > 10 or < 1) await Apply(Tip + 1);
                 StoppedWithdrawals(vault.Uid, 1, sats: 5_000, pinnedAt: Tip, tag: "part", coins: 5);
+                var replaced = BtcAttestStore.ScriptRowForVault(vault.Uid)!.ScriptHex;
                 ReplaceTheKey(vault.Uid);
                 var part = BtcAttestStore.Withdrawal($"part-0|{vault.Uid}")!;
                 var again = new List<string>();
-                SeedCoins(vault.Uid, BtcAttestStore.ScriptRowForVault(vault.Uid)!.ScriptHex, 5, _ => 6_000, (c, _) =>
+                SeedCoins(vault.Uid, twoKeys ? BtcAttestStore.ScriptRowForVault(vault.Uid)!.ScriptHex : replaced, 5, _ => 6_000, (c, _) =>
                 {
                     (c.Status, c.FreeOf, c.PinnedToRef) = (VaultCoinStatus.Pinned, null, part.Ref);
                     again.Add(c.Outpoint);
@@ -99,12 +103,14 @@ namespace VerifiedXCore.Tests
                 part.Pins.Add(new VaultPin { Txid = new string('a', 64), Inputs = again, FeeRate = 2, FeeSats = 400, DestinationSats = 29_600, PinnedAtVfxHeight = Tip });
                 BtcAttestStore.SaveWithdrawal(part);
                 var fees = BtcWithdrawals.SweepFeesAhead(vault.Uid, null, Tip + 1);
+                // Of the vault's free coin, with those the part's newest transaction spends unless they are on the key that stays.
+                Assert.Equal(twoKeys ? BtcCanonicalWithdrawal.VSize(1) * BtcWithdrawals.SweepMaxFeeRate : BtcCanonicalWithdrawal.VSize(6) * BtcCanonicalWithdrawal.MaxFeeRate, fees);
 
                 Globals.CoinsInValueOrderHeight = 0;
                 await Apply(Tip + 1);
                 part = BtcAttestStore.Withdrawal(part.Ref)!;
                 Assert.Equal(new long[] { 5_000, 5_000, 5_000, 5_000, 5_000, 6_000, 6_000, 6_000, 6_000, 6_000 }, part.CoinSats);
-                Assert.Null(part.CoinsKeyScriptHex);
+                Assert.Equal(twoKeys ? null : replaced, part.CoinsKeyScriptHex);
                 Assert.Equal(fees, BtcWithdrawals.SweepFeesAhead(vault.Uid, null, Tip + 1));
             }
             finally
