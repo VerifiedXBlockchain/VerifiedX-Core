@@ -318,9 +318,10 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// The most addresses one V6 change names, additions and removals together: a change is carried out in one Base
-        /// transaction, and one far larger would not fit a block's gas. A starting value, well inside it.
+        /// transaction, and Base takes none with more than 16,777,216 gas. Carrying out a change that adds this many needs 12.7 million
+        /// (measured; about 97,000 each), and it is sent with a fifth more (BaseValidatorSyncService.SubmitAsync).
         /// </summary>
-        public const int MaxChangeV6 = 100;
+        public const int MaxChangeV6 = 130;
 
         /// <summary>
         /// The change that brings <paramref name="contract"/>'s list towards <paramref name="target"/>: additions and removals,

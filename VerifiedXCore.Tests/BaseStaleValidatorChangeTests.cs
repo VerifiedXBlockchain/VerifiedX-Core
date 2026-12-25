@@ -1000,10 +1000,10 @@ namespace VerifiedXCore.Tests
 
         /// <summary>The rule is off when more are due to come on and leave than one change has room for, those that the floor holds back included.</summary>
         [Theory]
-        [InlineData(50, 50, 4, true)]
-        [InlineData(51, 50, 4, false)]
-        [InlineData(50, 51, 4, false)]
-        [InlineData(50, 51, 120, false)]
+        [InlineData(65, 65, 4, true)]
+        [InlineData(66, 65, 4, false)]
+        [InlineData(65, 66, 4, false)]
+        [InlineData(65, 66, 120, false)]
         public async Task WithMoreDueThanAChangeHasRoomFor_NoneWaits(int come, int leave, int seats, bool ruled)
         {
             await Start(New(4));

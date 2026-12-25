@@ -301,7 +301,7 @@ namespace VerifiedXCore.Tests
             var target = Enumerable.Range(1_000, 120).Select(A).ToList();
             var change = BaseSignerSetPolicy.ChangeTo(1, target, contract, "seed");
             Assert.Equal(BaseSignerSetPolicy.MaxChangeV6, change.Add.Count + change.Remove.Count);
-            Assert.Equal(contract.Take(100), change.Remove);                     // removals first, in address order
+            Assert.Equal(contract.Take(BaseSignerSetPolicy.MaxChangeV6), change.Remove);                     // removals first, in address order
             Assert.Empty(change.Add);
 
             // All 100 replaced: removing them all first would leave none, so removals give way to additions.

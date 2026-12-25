@@ -60,7 +60,7 @@ else approves anything. No owner, admin or pause key. Every message is EIP-712 t
   two new validators that do sign may wait, drawn anew at every change point, until enough of the silent ones sign or another
   validator comes or goes: with those two on it the list would be no harder to block. One that has left goes off without waiting
   for the silent ones, unless the list, with those that come on in the same change, would fall under two thirds of the seats. If
-  more than 100 validators are due to come on and leave at once, all that sign go on, up to 100 in one change, and those that
+  more than 130 validators are due to come on and leave at once, all that sign go on, up to 130 in one change, and those that
   come on do not count towards the two thirds.
   While more than a third of the list is silent or refuses, nothing that needs 2/3 passes, not even taking off validators
   that count as left. It passes again once enough of them sign, or once a majority of the list has taken off those that are
@@ -85,6 +85,14 @@ The proxy, balances, used lock ids, validators and admin nonce all stay. Upgrade
   `VerifiedXCore/Bitcoin/Services/BaseBridgeService.cs`; a test keeps it equal to this build's ABI). Set that height on
   a network to a block mined after the upgrade executes there. Mints asked for between the two are refused by the
   contract and retried; none is lost.
+- **The list has to catch up with the seats.** From the V6 height the nodes bring the list to all the seats, 130 in one change.
+  More than 130 behind, the draw says who goes first, and a group with just under a third of the seats can be lucky: with it on the
+  list and enough of the others still off, it could block everything from then on, the second change too.
+  So `BaseBridgeV6Height` goes to a block at which no more than 130 are due: the seats that are not on the contract, and the
+  validators on it that have no seat. That can be counted only once the seats are kept, from `SeatPopulationHeight` on. Set the V6
+  height in a later release than that one, and count first. If both have to go into one release, estimate the number from the
+  active validators and stay well under 130. With more due, first add validators that have a seat to the list of the old contract
+  (V3 has no limit, V4 and V5 hold 50).
 - Commit the updated `.openzeppelin/<network>.json` after each upgrade.
 
 ## How V5 is governed
