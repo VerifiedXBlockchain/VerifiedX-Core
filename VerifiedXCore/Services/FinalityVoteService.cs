@@ -98,12 +98,12 @@ namespace VerifiedXCore.Services
             var json = Newtonsoft.Json.JsonConvert.SerializeObject(new FinalityVoteMessage { Text = vote.Text, Signature = signature });
             var set = ValidatorSeats.SetInForceAt(tip + 1);
             var seats = (set?.Members ?? new List<string>()).Where(a => a != self).Select(a => (Address: a, Row: ValidatorSeats.Row(a))).ToList();
-            if (set?.MemberAddresses != null) LookUpAddresses(seats.Select(s => s.Row).OfType<ValidatorSeatRow>());
             // A seat not in this node's directory, or there under another address, is sent the vote at its last address on chain
             // too: a vote heard is what keeps this seat in P when a committee leaves its messages out (SeatRollCall).
             var ips = seats
                 .SelectMany(s => new[] { Globals.NetworkValidators.TryGetValue(s.Address, out var nv) ? nv?.IPAddress : null, s.Row == null ? null : VerifiedXCore.Bitcoin.Services.BaseSignerSetPolicy.LastAddressOf(s.Row) })
                 .Where(ip => !string.IsNullOrEmpty(ip)).Select(ip => ip!.Replace("::ffff:", "")).Distinct().ToList();
+            if (set?.MemberAddresses != null) LookUpAddresses(seats.Select(s => s.Row).OfType<ValidatorSeatRow>());
             await Task.WhenAll(ips.Select(ip => Post(ip, json)));
         }
 
