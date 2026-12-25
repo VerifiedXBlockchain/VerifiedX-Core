@@ -692,8 +692,8 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Commits return after the log writer died, and are lost: the node ends and stays down. A page it could not write is
-        /// seen by the timer; a flush that failed leaves no page behind, and is seen by the next checkpoint.
+        /// Commits return after the log writer died, and are lost: the node ends and stays down. The timer sees it, whether a page
+        /// could not be written or the flush after the last page failed, which leaves no page behind.
         /// </summary>
         [Theory]
         [InlineData(false, false, 1)]
@@ -711,21 +711,32 @@ namespace VerifiedXCore.Tests
             stream.SetValue(queue, new FailingDisk { OnFlush = onFlush });
             Commits(db, 1);                                          // returns as if all were well
             Assert.True(SpinWait.SpinUntil(() => ((Task)queue.GetType().GetField("_task", Any)!.GetValue(queue)!).IsFaulted, 10_000));
-            if (onFlush) Assert.Contains("Input/output error", StoreCheckpoint.Try(db));
-            else
-            {
-                StoreCheckpoint.WriterDeadAfter = TimeSpan.FromMilliseconds(300);
-                StoreCheckpoint.Tick();
-                Assert.False(NodeShutdown.Stopping);                 // it may only be late
-                await Task.Delay(500);
-                StoreCheckpoint.Tick();
-            }
+            StoreCheckpoint.Tick();
             Assert.Equal(code, await Ended());
             Assert.False(MarkedCleanAtTheEnd());
             // The process would be gone. Here the store is closed once more, by a writer that works, and asks for no second exit.
             stream.SetValue(queue, disk);
             queue.GetType().GetField("_task", Any)!.SetValue(queue, null);
             queue.GetType().GetField("_running", Any)!.SetValue(queue, 0);
+        }
+
+        /// <summary>A writer that does not fail and writes no more is taken for dead after a while, not at once: it may only be late.</summary>
+        [Fact]
+        public async Task AWriterThatStandsStill_EndsTheNode()
+        {
+            var db = DbContext.DB_DNR;
+            Commits(db, 5);
+            Assert.Null(StoreCheckpoint.Try(db));
+            var release = HoldTheLogWriter(db);
+            Commits(db, 1);
+            StoreCheckpoint.WriterDeadAfter = TimeSpan.FromMilliseconds(300);
+            StoreCheckpoint.Tick();
+            Assert.False(NodeShutdown.Stopping);
+            await Task.Delay(500);
+            StoreCheckpoint.Tick();
+            Assert.Equal(NodeShutdown.StayDownCode, await Ended());
+            Assert.False(MarkedCleanAtTheEnd());
+            release();
         }
 
         /// <summary>A store found dead on the way out keeps the node down, though the exit was asked for with a code that starts it again.</summary>

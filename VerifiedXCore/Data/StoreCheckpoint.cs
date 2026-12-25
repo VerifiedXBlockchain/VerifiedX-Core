@@ -487,10 +487,13 @@ namespace VerifiedXCore.Data
                 if (Try(store.Db) is { } why) LogUtility.Log($"The log of {store.Name} stays for now: {why}.", "StoreCheckpoint.All()");
         }
 
-        /// <summary>Whether a store's log writer owes pages and has stopped writing: its commits return and are lost.</summary>
+        /// <summary>Whether a store's log writer failed, or owes pages and has stopped writing: its commits return and are lost.</summary>
         private static void WatchWriter(LiteDatabase db)
         {
             if (!Stores.TryGetValue(db, out var store) || store.Path == null || store.Lost) return;
+            // One that failed in the flush after its last page leaves none behind: only its task tells.
+            try { InsideOf(db, store).AllWritten(); }
+            catch (AggregateException ex) { WriterDied(store, (ex.InnerException ?? ex).Message); return; }
             var now = Read(db);
             var written = store.LogFileBytes;
             if (now.Queued == 0 && now.PagesInUse == 0 || written >= now.LogBytes) { store.Stuck = null; return; }
