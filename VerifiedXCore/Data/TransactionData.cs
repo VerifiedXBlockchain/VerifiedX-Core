@@ -913,9 +913,10 @@ namespace VerifiedXCore.Data
         /// senders choose, a few with heavy code and a small fee took the allowance of every block. One whose units this node
         /// has not counted (it restarted) comes after those, and one of a sender whose refused transactions have used a quarter
         /// of what this node reads for it (ContractAdmissionReads) after all others: it offered a fee it then did not pay.
-        /// A sender's later transactions stay behind its earlier ones, and the
-        /// priority lane keeps its place. Whether one may read code is the answer its facts keep (CandidateFacts.MayReadCode, read
-        /// again when a rule's height is passed): its text is not read here. Producer-local: no block's validity changes.
+        /// A sender's later transactions stay behind its earlier ones, whatever their type (a Recover(), a heartbeat or a
+        /// validator registration that may read code is among them, MempoolSizeUtility.BlockCut). Whether one may read code is
+        /// the answer its facts keep (CandidateFacts.MayReadCode, read again when a rule's height is passed): its text is not
+        /// read here. Producer-local: no block's validity changes.
         /// </summary>
         internal static List<Transaction> BestPaidReadsFirst(List<Transaction> txs, long height)
         {
@@ -925,7 +926,7 @@ namespace VerifiedXCore.Data
             {
                 var price = 0d;
                 var sender = tx.FromAddress ?? "";
-                if (!MempoolSizeUtility.InPriorityLane(tx) && CandidateFacts.Of(tx).MayReadCode)
+                if (CandidateFacts.Of(tx).MayReadCode)
                 {
                     const double unknown = 1e15, last = 1e18; // more than any units for any fee
                     // One whose units this node has not counted (it restarted) by its text's length for the fee, best paid first.

@@ -506,7 +506,12 @@ namespace VerifiedXCore.Utilities
                 // timestamp their sender chose.
                 var stalledOrder = rest.Where(x => x.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT)
                     .ToDictionary(x => x, x => StalledOrder(x, next), ReferenceEqualityComparer.Instance);
-                var laneOrder = rest.Where(InPriorityLane).OrderBy(x => PriorityLaneRank(x))
+                // From Globals.ContractBlockReadBudgetHeight a Recover(), a heartbeat or a validator registration whose judging may
+                // read contract code (its facts' MayReadCode, read once) takes its turn with the rest lane's readers, as a payment
+                // that may read does (below): an honest one carries no code and keeps its place here.
+                bool PriorityThatReads(Transaction x) => x.TransactionType is TransactionType.RESERVE or TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT
+                    or TransactionType.VBTC_V2_VALIDATOR_REGISTER && next >= Globals.ContractBlockReadBudgetHeight && Data.CandidateFacts.Of(x).MayReadCode;
+                var laneOrder = rest.Where(x => InPriorityLane(x) && !PriorityThatReads(x)).OrderBy(x => PriorityLaneRank(x))
                     .ThenByDescending(x => stalledOrder.TryGetValue(x, out var o) ? o.Fresh : 0)
                     .ThenBy(x => stalledOrder.TryGetValue(x, out var o) ? o.Hash : "", StringComparer.Ordinal)
                     .ThenBy(x => x.Timestamp).ToList();

@@ -29,7 +29,7 @@ namespace VerifiedXCore.Tests
     /// otherwise. Node-local: block validity is unchanged.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class ProducerBlockRoomTests : MembershipChainTestBase
+    public partial class ProducerBlockRoomTests : MembershipChainTestBase
     {
         private readonly (long, long, long, long, long, long, long, long, long, long, long, long, long, long) _prior =
             (Globals.ContractTextReadCountHeight, Globals.StoredReadOncePerBlockHeight, Globals.StoredBodyReadCountHeight, Globals.StoredReadBudgetHeight,
