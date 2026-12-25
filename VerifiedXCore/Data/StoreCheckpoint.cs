@@ -58,7 +58,7 @@ namespace VerifiedXCore.Data
 
         /// <summary>Test seam: runs once a store was seen idle, before its checkpoint, with the store's lock held.</summary>
         internal static Action<LiteDatabase>? BeforeCheckpointForTests;
-        /// <summary>Test seam: runs after a closing store's last checkpoint, before it is disposed.</summary>
+        /// <summary>Test seam: runs before a store is disposed, after its last checkpoint.</summary>
         internal static Action<LiteDatabase>? BeforeDisposeForTests;
 
         private sealed class Known
@@ -92,7 +92,7 @@ namespace VerifiedXCore.Data
             private readonly Func<int> _length;
             private readonly Func<bool> _running;
             private readonly Func<long> _logBytes;
-
+            private readonly System.Collections.IDictionary _pages;
             private readonly object _log;
             private readonly System.Reflection.FieldInfo _number;
 
@@ -119,6 +119,8 @@ namespace VerifiedXCore.Data
                 var size = disk.GetType().GetMethod("GetVirtualLength", Any)!;
                 var log = new[] { Enum.Parse(size.GetParameters()[0].ParameterType, "Log") };
                 _logBytes = () => (long)size.Invoke(disk, log)!;
+                var cache = disk.GetType().GetProperty("Cache", Any)!.GetValue(disk)!;
+                _pages = (System.Collections.IDictionary)cache.GetType().GetField("_readable", Any)!.GetValue(cache)!;
                 _ = (_task(), _length(), _running(), Read(db));       // not there: found out now, not at the first use
             }
 
@@ -145,6 +147,9 @@ namespace VerifiedXCore.Data
                 db.Checkpoint();
                 _number.SetValue(_log, (number is < 0 or > 1_000_000_000 ? 0 : number) + 200);
             }
+
+            /// <summary>Under the store's lock: every read after it takes its pages from the file, not from memory.</summary>
+            public void ForgetPages() => _pages.Clear();
 
             /// <summary>
             /// True when every page is written, false while some are not. Throws what ended the writer, if anything did. The newest
@@ -279,6 +284,7 @@ namespace VerifiedXCore.Data
                         if (!why.Contains("no pages in use", StringComparison.Ordinal) && !IndexDropped(db, before)) return why;
                         store.Lost = true;
                         lost = why;
+                        inside.ForgetPages();                            // the file has every commit; a read that waits goes on before the store is closed
                     }
                 }
                 finally { inside.Lock.ExitWriteLock(); }
@@ -376,7 +382,7 @@ namespace VerifiedXCore.Data
 
         private static void Lose(LiteDatabase db, Known store, string why)
         {
-            // At once: a commit made on the old pages would damage the file, which is whole now.
+            BeforeDisposeForTests?.Invoke(db);
             try { db.Dispose(); }
             catch (Exception ex) { ErrorLogUtility.LogError($"{store.Name} did not close: {(ex.InnerException ?? ex).Message}", "StoreCheckpoint.Lose()"); }
             NodeShutdown.EndStateUnsure($"{store.Name} read rows from before its last commits after a checkpoint failed ({why}). Its file is whole. Start the node again: it restores the state from a snapshot.", restartHelps: true);

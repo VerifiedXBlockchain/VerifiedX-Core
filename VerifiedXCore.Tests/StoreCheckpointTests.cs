@@ -708,6 +708,33 @@ namespace VerifiedXCore.Tests
             Assert.Equal(50, Rows(again).Find(Query.EQ("V", 1000)).Count());
         }
 
+        /// <summary>A read that waits for that checkpoint goes on before the store is closed: it reads the newest rows, or fails.</summary>
+        [Fact]
+        public async Task AReadThatWaitsForACheckpointThatFails_NeverSeesRowsFromBeforeTheLastCommits()
+        {
+            var db = DbContext.DB_DNR;
+            Commits(db, 50);
+            Assert.Null(StoreCheckpoint.Try(db));
+            Assert.Equal(50, Rows(db).FindAll().ToList().Count);    // the old pages are in memory
+            for (var i = 0; i < 50; i++) Rows(db).Upsert(Row(i, 1000));
+            var engineLock = (ReaderWriterLockSlim)Get(Get(Get(db, "_engine"), "_locker"), "_transaction");
+            var read = new System.Collections.Concurrent.ConcurrentBag<int>();
+            var readers = Enumerable.Range(0, 4).Select(_ => new Thread(() => { foreach (var row in Rows(db).FindAll().ToList()) read.Add(row["V"].AsInt32); })).ToList();
+            StoreCheckpoint.BeforeCheckpointForTests = x =>
+            {
+                if (!ReferenceEquals(x, db)) return;
+                HoldAWrittenPage(db);
+                readers.ForEach(r => r.Start());
+                Assert.True(SpinWait.SpinUntil(() => engineLock.WaitingReadCount == readers.Count, 10_000));
+            };
+            StoreCheckpoint.BeforeDisposeForTests = x => { if (ReferenceEquals(x, db)) readers.ForEach(r => r.Join()); };
+            try { Assert.NotNull(StoreCheckpoint.Try(db)); }
+            finally { StoreCheckpoint.BeforeDisposeForTests = null; }
+            Assert.Equal(200, read.Count);
+            Assert.All(read, v => Assert.Equal(1000, v));
+            await Ended();
+        }
+
         private sealed class FailingDisk : MemoryStream
         {
             public bool OnFlush;
