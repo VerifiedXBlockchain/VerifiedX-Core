@@ -928,6 +928,7 @@ namespace VerifiedXCore.Services
             if(pool.Count() > 0)
             {
                 var poolList = pool.FindAll().ToList();
+                poolList.ForEach(MempoolSizeUtility.ReadAhead);
                 foreach(var tx in poolList)
                 {
                     var time = tx.Timestamp;
