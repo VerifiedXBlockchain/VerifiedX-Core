@@ -654,11 +654,11 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 foreach (var start in UsedDkgStartStore.Load())
                 {
                     // Not one of a time to come, where this computer's clock was set right since: it would be kept for that much longer.
-                    var at = Math.Min(start.At, nowSeconds);
-                    if (at < nowSeconds - 2 * DKG_START_MAX_AGE_SECONDS) UsedDkgStartStore.Delete(start.Id);
-                    else if (start.RefusedSigner == null) { if (!SeenDkgStarts.ContainsKey(start.SessionId)) AddSeenDkgStart(start.SessionId, at, start.Leader, start.Id); }
-                    else if (AskedForFee(start.SessionId, start.Leader) == null)
-                        AddDkgStartAskedForFee(new StartAskedForFee(start.SessionId, start.Leader, at, start.RefusedSigner) { GivenUp = true, Row = start.Id }, start.Holds, nowSeconds);
+                    var (at, leader) = (Math.Min(start.At, nowSeconds), start.Leader ?? "");
+                    if (!IsDkgSessionId(start.SessionId) || at < nowSeconds - 2 * DKG_START_MAX_AGE_SECONDS) UsedDkgStartStore.Delete(start.Id);
+                    else if (start.RefusedSigner == null) { if (!SeenDkgStarts.ContainsKey(start.SessionId)) AddSeenDkgStart(start.SessionId, at, leader, start.Id); }
+                    else if (AskedForFee(start.SessionId, leader) == null)
+                        AddDkgStartAskedForFee(new StartAskedForFee(start.SessionId, leader, at, start.RefusedSigner) { GivenUp = true, Row = start.Id }, start.Holds, nowSeconds);
                 }
         }
 
@@ -1081,7 +1081,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         internal static void RestoreKeptDkgPlaces(long nowSeconds)
         {
             // Nor is one kept that this computer's clock, set right since, would have taken in the future: it had no end.
-            var saved = KeptDkgPlaceStore.Load().Where(p => Math.Abs(nowSeconds - p.TakenAt) <= DKG_PLACE_KEPT_SECONDS).ToList();
+            var saved = KeptDkgPlaceStore.Load().Where(p => IsDkgSessionId(p.TakenBy) && Math.Abs(nowSeconds - p.TakenAt) <= DKG_PLACE_KEPT_SECONDS).ToList();
             if (saved.Count == 0) return;
             lock (DkgPlaceGate)
             {
@@ -2281,6 +2281,13 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         
         /// <summary>Maximum session ID length</summary>
         public const int MAX_SESSION_ID_LENGTH = 100;
+
+        /// <summary>
+        /// Whether a key ceremony's session id can be one: of letters, digits and marks alone, as every coordinator makes them. The database trims
+        /// text and keeps an empty one as none, so an id with a space around it, or of spaces alone, was another one, or none, after a restart.
+        /// </summary>
+        public static bool IsDkgSessionId(string? sessionId) =>
+            sessionId is { Length: > 0 and <= MAX_SESSION_ID_LENGTH } && sessionId.All(c => c is > ' ' and <= '~');
         
         /// <summary>Maximum commitment/share data length in characters (FIND-014: bound data before FFI, scaled for 200 participants)</summary>
         public const int MAX_COMMITMENT_DATA_LENGTH = 32768;

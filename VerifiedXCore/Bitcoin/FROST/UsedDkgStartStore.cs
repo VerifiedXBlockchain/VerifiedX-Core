@@ -20,7 +20,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         {
             [BsonId] public int Id { get; set; }
             public string SessionId { get; set; } = "";
-            public string Leader { get; set; } = "";
+            /// <summary>Its leader, null where the start named none.</summary>
+            public string? Leader { get; set; }
             public long At { get; set; }
             /// <summary>The key that signed it in full, of one refused for want of the fee or of a place. Null for one taken.</summary>
             public string? RefusedSigner { get; set; }

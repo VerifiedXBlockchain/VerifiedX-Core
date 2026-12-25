@@ -193,9 +193,7 @@ namespace VerifiedXCore.Tests
             foreach (var id in FrostSessionStorage.DKGSessions.Keys.ToList()) FrostSessionStorage.DKGSessions.TryRemove(id, out _);
             FrostSessionStorage.ForgetDkgStarts();
             Assert.Empty(KeptPlaces());
-            var startedAt = TimeUtil.GetTime() + stoppedSeconds;                    // FrostServer.Start, before the first request
-            FrostSessionStorage.RestoreDkgStarts(startedAt);
-            FrostSessionStorage.RestoreKeptDkgPlaces(startedAt);
+            FrostServer.RestoreKeyCeremonyStarts(TimeUtil.GetTime() + stoppedSeconds); // by FrostServer.Start, before the first request
         }
 
         /// <summary>
@@ -429,6 +427,85 @@ namespace VerifiedXCore.Tests
             Assert.True(FrostSessionStorage.DkgStartWasSeen("ahead", "xLeader", now));
             Assert.True(FrostSessionStorage.NoteDkgStart("fourth", now - 1000 + kept + 10, "xLeader"));
             Assert.False(FrostSessionStorage.DkgStartWasSeen("ahead", "xLeader", now));
+        }
+
+        /// <summary>
+        /// The database trims text and keeps an empty one as none. A start under an id that is not the same there is refused, whether or not a place is
+        /// free, and leaves nothing to restore. The ids coordinators make are taken as before.
+        /// </summary>
+        [Theory]
+        [InlineData(" ")]
+        [InlineData("\u00a0")]
+        [InlineData("\n")]
+        [InlineData("abc ")]
+        [InlineData(" abc")]
+        [InlineData("ab\0c")]
+        [InlineData("ab\u00e9")]
+        public async Task AStartUnderAnIdTheDatabaseDoesNotKeep_IsRefused(string id)
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var owner = Signers[3];
+            using var room = new FewPlaces(owner.Address) { Paid = 0M };
+            FrostDKGStartRequest StartUnder(string sessionId)
+            {
+                var start = NextStart(false, owner).Start;
+                start.SessionId = sessionId;
+                start.LeaderSignature = SignedBy(owner, $"{start.SessionId}.{start.LeaderAddress}.{start.Timestamp}");
+                start.BodySignature = SignedBy(owner, FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(start)));
+                return start;
+            }
+            async Task IsRefused()
+            {
+                var (status, body) = await TryStart(server, StartedFrom, StartUnder(id));
+                Assert.Equal(HttpStatusCode.BadRequest, status);
+                Assert.Contains("Invalid SessionId", body);
+                Assert.Empty(UsedDkgStartStore.Load());
+            }
+            await IsRefused();
+            OthersTakeEveryFreePlace();
+            await IsRefused();
+            FrostSessionStorage.DKGSessions.Clear();
+            await Taken(server, StartUnder(Guid.NewGuid().ToString()));
+            checks.Now += 60_000;
+            FrostSessionStorage.DKGSessions.Clear();
+            await Taken(server, StartUnder(FrostDkgLeaderAuth.NewSessionId(owner.Address)));
+        }
+
+        /// <summary>
+        /// Rows this validator cannot use, a start and a kept place without an id, starts without a leader: a restart comes to its end, what else is
+        /// written down is known, and an owner's start is taken after it. Nor does what cannot be read at all keep the server from starting.
+        /// </summary>
+        [Fact]
+        public async Task ARowThatCannotBeUsed_KeepsNothingFromBeingRestored()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var owner = Signers[3];
+            using var room = new FewPlaces(owner.Address) { Paid = 0M };
+            var now = TimeUtil.GetTime();
+            Assert.NotEqual(0, UsedDkgStartStore.Add(new() { SessionId = " ", Leader = "xLeader", At = now }));
+            Assert.NotEqual(0, UsedDkgStartStore.Add(new() { SessionId = "", Leader = "xLeader", At = now, RefusedSigner = "xLeader" }));
+            Assert.NotEqual(0, UsedDkgStartStore.Add(new() { SessionId = "refused-of-no-leader", Leader = "", At = now, RefusedSigner = "xLeader" }));
+            Assert.True(FrostSessionStorage.NoteDkgStart("of-no-leader", now));
+            Assert.True(FrostSessionStorage.NoteDkgStart("of-a-leader", now, "xLeader"));
+            KeptDkgPlaceStore.Save(new() { new() { KeptFor = "xLeader", TakenBy = " ", TakenAt = now }, new() { KeptFor = "xOther", TakenBy = "last", TakenAt = now } });
+
+            FrostSessionStorage.ForgetDkgStarts();
+            FrostSessionStorage.RestoreDkgStarts(now);                              // neither throws
+            FrostSessionStorage.RestoreKeptDkgPlaces(now);
+            Assert.True(FrostSessionStorage.DkgStartWasSeen("of-no-leader"));
+            Assert.True(FrostSessionStorage.DkgStartWasSeen("of-a-leader", "xLeader"));
+            Assert.Equal(new[] { "refused-of-no-leader", "of-no-leader", "of-a-leader" }, UsedDkgStartStore.Load().Select(s => s.SessionId));
+            Assert.Equal("xOther", Assert.Single(KeptPlaces()).KeptFor);
+            await Taken(server, NextStart(false, owner).Start);
+
+            KeptDkgPlaceStore.Save(new() { null! });
+            Restart(0);                                                             // as FrostServer.Start does it
+            Assert.True(FrostSessionStorage.DkgStartWasSeen("of-a-leader", "xLeader"));
+            Assert.Empty(KeptPlaces());
         }
 
         private const long StartMaxAge = FrostSessionStorage.DKG_START_MAX_AGE_SECONDS;
