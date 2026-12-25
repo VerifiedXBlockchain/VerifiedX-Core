@@ -31,6 +31,36 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A pass's payments start at the window's first block: those last written before it (seen before it too) are not walked, and the
+        /// payments given are the same.
+        /// </summary>
+        [Fact]
+        public async Task APassesPayments_StartAtTheWindowsFirstBlock_TheSamePaymentsGiven()
+        {
+            await Start();
+            var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+            void At(long height, int n)
+            {
+                StateWriteContext.SetHeight(height);
+                try
+                {
+                    BtcAttestStore.SavePayment(new VaultPaymentRow
+                    {
+                        Txid = NBitcoin.Crypto.Hashes.DoubleSHA256(System.Text.Encoding.UTF8.GetBytes($"{vault.Uid}|window|{n}")).ToString(), SmartContractUID = vault.Uid, TxHex = "",
+                        Inputs = new List<string> { new string('c', 64) + ":" + n }, InputSats = 10_000, BitcoinHeight = 1, SeenAtVfxHeight = height,
+                        Outputs = new List<BtcTxOutput> { new() { ScriptHex = "0014" + new string('d', 40), Sats = 9_000 } },
+                    });
+                }
+                finally { StateWriteContext.Clear(); }
+            }
+            for (var n = 0; n < 40; n++) At(5 + n, n);   // before the window
+            for (var n = 40; n < 46; n++) At(60 + n, n); // in it
+            var walked = BtcAttestStore.EachPaymentChangedAfter(vault.Uid, 0, null, 50).ToList();
+            Assert.Equal(6, walked.Count);
+            Assert.All(walked, w => Assert.NotNull(w.Row));
+        }
+
+        /// <summary>
         /// The payments written since a mark, more than a mark may read: what reading them counts is the same whatever order the store holds
         /// them in (one more than the most), though how far the read went before it stopped is not.
         /// </summary>
