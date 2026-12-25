@@ -139,7 +139,7 @@ namespace VerifiedXCore.Services
                 shadow.AppendLine("}");
                 return shadow.ToString() + source;
             }
-            catch
+            catch (Exception ex) when (!LedgerIntegrityRules.TextFaultIsThisNodes(ex, source, packed: false)) // such a fault does not leave the code to this node's clock
             {
                 return source;
             }
