@@ -40,14 +40,15 @@ namespace VerifiedXCore.Tests
         private readonly ConcurrentDictionary<string, int> _reads = new();
         private readonly HashSet<string> _failing = new();
         private readonly long _applied = StateData.StateAppliedThrough;
-        private long _now = 1_000_000;
+        private long _now = 1_000_000, _shareClockReads;
 
         public PassesOverContractsTests()
         {
             (Globals.ContractTextReadCountHeight, Globals.PathAuditRulesHeight, Globals.ContractRunLimitsHeight) = (long.MaxValue, 1, 1);
             SmartContractMain.ForgetRefusedReads();
             FrostKeyShareBinding.ResetForTests();
-            VBTCChainView.PassShare.ClockMs = VaultKeyDirectory.ClockMs = VBTCService.DecompileClockMs = () => Interlocked.Read(ref _now);
+            VaultKeyDirectory.ClockMs = VBTCService.DecompileClockMs = () => Interlocked.Read(ref _now);
+            VBTCChainView.PassShare.ClockMs = () => { Interlocked.Increment(ref _shareClockReads); return Interlocked.Read(ref _now); };
             ChangeOrder.RowReadForTests = () => Interlocked.Add(ref _now, RowMs);
             SmartContractMain.DecompileForTests = body =>
             {
@@ -75,6 +76,17 @@ namespace VerifiedXCore.Tests
         private static string Key(char c) => "02" + new string(c, 64);
 
         private int Reads => _reads.Values.Sum();
+        /// <summary>
+        /// A Bitcoin server takes two seconds of the test's clock. They pass once the share that waits for it has read the clock
+        /// (PassShare.NotCounting, which has the task only after the call), however long this process holds that up.
+        /// </summary>
+        private async Task ServerTakesItsTime()
+        {
+            var before = Interlocked.Read(ref _shareClockReads);
+            for (var held = System.Diagnostics.Stopwatch.StartNew(); Interlocked.Read(ref _shareClockReads) == before; await Task.Delay(1))
+                Assert.True(held.Elapsed < TimeSpan.FromSeconds(60), "no share waits for the server");
+            Interlocked.Add(ref _now, 2_000);
+        }
         /// <summary>How far the test's clock went on while <paramref name="work"/> ran.</summary>
         private async Task<(T Result, int Ms)> Timed<T>(Func<Task<T>> work)
         {
@@ -597,7 +609,7 @@ namespace VerifiedXCore.Tests
             for (var (complete, asks) = (false, 0); !complete; Assert.True(++asks < 20)) VBTCChainView.VaultsFor(owner, out complete);
             using var server = new FakeElectrum(("a", true, 1M));
             var answer = DepositBalanceLookup.QueryServer;
-            DepositBalanceLookup.QueryServer = async (s, address) => { await Task.Delay(20); Interlocked.Add(ref _now, 2_000); return await answer(s, address); };
+            DepositBalanceLookup.QueryServer = async (s, address) => { await ServerTakesItsTime(); return await answer(s, address); };
             var balances = await Balances(owner);
             Assert.True((bool)balances["Complete"]!, (string?)balances["Message"]);
             Assert.Equal((15, 15M), (Listed(balances).Count, (decimal)balances["TotalBalance"]!));
@@ -620,7 +632,7 @@ namespace VerifiedXCore.Tests
             });
             using var server = new FakeElectrum(("a", true, 1M));
             var answer = DepositBalanceLookup.QueryServer;
-            DepositBalanceLookup.QueryServer = async (s, address) => { await Task.Delay(5); Interlocked.Add(ref _now, 2_000); return await answer(s, address); };
+            DepositBalanceLookup.QueryServer = async (s, address) => { await ServerTakesItsTime(); return await answer(s, address); };
             var first = await Balances(owner);
             Assert.Equal((10, false), (Listed(first).Count, (bool)first["Complete"]!));
             var rest = await Balances(owner, (string)first["Next"]!);
@@ -648,12 +660,12 @@ namespace VerifiedXCore.Tests
             var reads = BridgeStoreReads.Open();
             using var server = new FakeElectrum(("a", true, 1M));
             var (answer, priorLookup, ownMs) = (DepositBalanceLookup.QueryServer, CompletedWithdrawalConfirmation.LookupTransaction, 0);
-            DepositBalanceLookup.QueryServer = async (s, address) => { await Task.Delay(5); Interlocked.Add(ref _now, 2_000); return await answer(s, address); };
+            DepositBalanceLookup.QueryServer = async (s, address) => { await ServerTakesItsTime(); return await answer(s, address); };
             CompletedWithdrawalConfirmation.LookupTransaction = _ =>
             {
                 Interlocked.Add(ref _now, ownMs);                                      // this node's own work after the first answer
                 return Answer();
-                async Task<CompletedWithdrawalConfirmation.BtcTxFacts?> Answer() { await Task.Delay(5); Interlocked.Add(ref _now, 2_000); return new(); } // (not confirmed: its amount is not added back)
+                async Task<CompletedWithdrawalConfirmation.BtcTxFacts?> Answer() { await ServerTakesItsTime(); return new(); } // (not confirmed: its amount is not added back)
             };
             try
             {
