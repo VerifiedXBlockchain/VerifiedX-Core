@@ -229,6 +229,27 @@ namespace VerifiedXCore.Tests
             Assert.True(Finality.LastFinal()!.Epoch >= 90);
         }
 
+        private static FinalityVotePool.Received NoBlockTakes(FinalityVotePool.Received vote, Seat s, char other)
+        {
+            var v = vote.Vote;
+            var junk = new FinalityVote { ChainId = v.ChainId, SourceEpoch = v.SourceEpoch, SourceHash = v.SourceHash, TargetEpoch = v.TargetEpoch, Voter = v.Voter, TargetHash = new string(other, 64), TargetCommitment = new string('e', 64) };
+            return new FinalityVotePool.Received(junk, SignatureService.CreateSignature(junk.Text, s.Key, s.Pub));
+        }
+
+        /// <summary>A caster is sent a voter's vote for a block that is not this chain's, then the one blocks take: it carries that one.</summary>
+        [Fact]
+        public async Task AVoteNoBlockTakes_SentFirst_DoesNotKeepTheOtherOut()
+        {
+            await NetworkWithCommittee();
+            await RunCommittee(Opens(63), _ => _seats.Take(0), Honest);
+            var good = Vote(_seats[9], 62, 63);
+            foreach (var v in new[] { NoBlockTakes(good, _seats[9], 'd'), good }) Assert.Null(FinalityVotePool.Receive(v.Vote.Text, v.Signature));
+            var carried = Assert.Single(Finality.Includable(Globals.LastBlock.Height + 1));
+            Assert.Equal(good.Vote.Text, carried.Vote.Text);
+            await Apply(Globals.LastBlock.Height + 1, VotesTx(new List<FinalityVotePool.Received> { carried }, Globals.LastBlock.Height + 1));
+            Assert.True(Finality.VoteCarried(63, _seats[9].Address));
+        }
+
         /// <summary>
         /// Three voters sign two votes for each checkpoint: the one this node hears, and another that blocks carry instead of it, or
         /// that leaves the committee without the first while this node knows both. Neither is a proof against the committee.

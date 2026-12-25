@@ -650,15 +650,18 @@ namespace VerifiedXCore.Services
             }
         }
 
-        /// <summary>The votes this node holds that a block at <paramref name="height"/> could carry now.</summary>
+        /// <summary>
+        /// The votes this node holds that a block at <paramref name="height"/> could carry now, one a voter and target: of two
+        /// different ones the first a block takes, so one no block can carry, sent first, does not keep the other out.
+        /// </summary>
         public static List<FinalityVotePool.Received> Includable(long height, LiteDatabase? db = null)
         {
             var current = FinalityVote.EpochOf(height);
             var ready = new List<FinalityVotePool.Received>();
             var cache = new Dictionary<long, List<string>>();
             for (var epoch = current - Globals.FinalityVoteKeepEpochs; epoch <= current; epoch++)
-                foreach (var r in FinalityVotePool.ForTarget(epoch))
-                    if (VoteRefusal(new Carried(r.Vote, r.Signature), height, db, cache) == null) ready.Add(r);
+                foreach (var held in FinalityVotePool.HeldFor(epoch))
+                    if (held.FirstOrDefault(r => VoteRefusal(new Carried(r.Vote, r.Signature), height, db, cache) == null) is { } vote) ready.Add(vote);
             return ready;
         }
 
