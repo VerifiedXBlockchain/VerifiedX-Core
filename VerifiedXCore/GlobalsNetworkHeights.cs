@@ -320,6 +320,9 @@ namespace VerifiedXCore
             Globals.BaseListReferenceRuleHeight = Math.Max(Globals.BaseListReferenceRuleHeight, Globals.BaseBridgeV6Height);
             // The floor rides on the seats' attestation, which a payout needs only from the roles height.
             Globals.BaseBurnFloorHeight = Math.Max(Globals.BaseBurnFloorHeight, Globals.SeatRolesHeight);
+            // Matching counts for the block's budget, and large vaults are matched in passes, only once there is a budget and coins are
+            // read in value order: on any network.
+            Globals.WithdrawalMatchBudgetHeight = Math.Max(Globals.WithdrawalMatchBudgetHeight, Math.Max(Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight));
             // On mainnet the rules that keep a recovery's, a token credit's and every other bounded row's writes within a row's size limit start no later
             // than an incomplete apply stops the chain (it holds the slashing digest from EvidenceRecordHeight): a write that
             // failed between the two would stop it for good. (Testnet and Marigold set them together or already run both.)
