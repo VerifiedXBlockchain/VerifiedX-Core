@@ -187,10 +187,11 @@ namespace VerifiedXCore.Bitcoin.Models
 
         /// <summary>
         /// The index on every Bitcoin transaction id in <see cref="BtcTxHash"/> (one key each, as <see cref="PaidByTxids"/> parts
-        /// them). An id over 200 characters, or a text of more ids than any exit has vaults, is under '|long' (LiteDB refuses a
-        /// key over 1,023 bytes, and the record's write with it); a record with no text is under '-'.
+        /// them). An id over 200 characters, or a text of over 16,000 (a completion names at most 200 ids, BridgeTxRules.IsBtcTxIdList),
+        /// is under '|long': LiteDB refuses a key over 1,023 bytes, and the record's write with it. A record with no text is
+        /// under '-'. A changed expression needs a new name: under this one LiteDB keeps the index it has.
         /// </summary>
-        internal const string PaidByIndexExpression = "MAP(SPLIT(IIF(LENGTH($.BtcTxHash) > 0, IIF(LENGTH($.BtcTxHash) <= 8000, REPLACE(REPLACE(LOWER($.BtcTxHash), ';', ','), ' ', ','), '|long'), '-'), ',') => IIF(LENGTH(@) <= 200, TRIM(@), '|long'))";
+        internal const string PaidByIndexExpression = "MAP(SPLIT(IIF(LENGTH($.BtcTxHash) > 0, IIF(LENGTH($.BtcTxHash) <= 16000, REPLACE(REPLACE(LOWER($.BtcTxHash), ';', ','), ' ', ','), '|long'), '-'), ',') => IIF(LENGTH(@) <= 200, TRIM(@), '|long'))";
         internal const string PaidByIndexName = "PaidByBitcoinTx";
 
         /// <summary>

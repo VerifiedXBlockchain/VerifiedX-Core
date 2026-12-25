@@ -35,7 +35,7 @@ namespace VerifiedXCore.Tests
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
         }
 
-        private static string Txid(int i) => i.ToString("x").PadLeft(64, 'a');
+        private static string Txid(int i) => i.ToString("x").PadLeft(64, '0');
         private static string Many(int from, int count, string between = ",") => string.Join(between, Enumerable.Range(from, count).Select(Txid));
 
         /// <summary>What a record can hold as the Bitcoin transactions of an exit: null, nothing, one, several, separated in each way, in capitals, failed, and texts no exit has.</summary>
@@ -43,7 +43,7 @@ namespace VerifiedXCore.Tests
         {
             null, "", " ", ",", " , ; ", Txid(1), Txid(2).ToUpperInvariant(), Txid(3) + "," + Txid(4), Txid(5) + ";" + Txid(6) + " " + Txid(7), " " + Txid(8) + "\t", ",," + Txid(9) + ",",
             "FAILED:expired@9", "FAILED:" + Txid(10), "failed:" + Txid(11), "FAILED:x," + Txid(12), "x," + new string('b', 200), "y," + new string('c', 201), new string('d', 5_000) + "," + Txid(13),
-            Many(100, 60), Many(200, 200), Many(400, 40, " ; "), string.Join(",", Enumerable.Range(0, 3_000)), "%", "_", "|long", "-", "\u200b", "a\u00adb", "\u0130", "\0", "'\"\\", "@0", "|", ":",
+            Many(100, 60), Many(200, 200, ", "), Many(400, 40, " ; "), Many(600, 300), string.Join(",", Enumerable.Range(0, 5_000)), "%", "_", "|long", "-", "\u200b", "a\u00adb", "\u0130", "\0", "'\"\\", "@0", "|", ":",
             Txid(1), Txid(1) + "," + Txid(1), // named by two exits, and twice by one
         };
 
@@ -83,9 +83,12 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Asked.Where(paid.Contains).OrderBy(t => t, StringComparer.Ordinal), CompletedWithdrawalConfirmation.BridgeExitTxIds(Asked).OrderBy(t => t, StringComparer.Ordinal));
             foreach (var one in Asked)
                 Assert.True(paid.Contains(one) == CompletedWithdrawalConfirmation.BridgeExitTxIds(new[] { one }).Contains(one), one[..Math.Min(80, one.Length)]);
-            Assert.Contains(Txid(299), CompletedWithdrawalConfirmation.BridgeExitTxIds(new[] { Txid(299) })); // in a text of more ids than are keyed one by one
+            Assert.Contains(Txid(899), CompletedWithdrawalConfirmation.BridgeExitTxIds(new[] { Txid(899) })); // in a text of more ids than are keyed one by one
             // Made over the records there are, as on a node that starts with this release.
-            if (!indexed) Assert.True(exits.EnsureIndex(VBTCBridgeBtcExitState.PaidByIndexName, BsonExpression.Create(VBTCBridgeBtcExitState.PaidByIndexExpression)));
+            if (indexed) return;
+            Assert.True(exits.EnsureIndex(VBTCBridgeBtcExitState.PaidByIndexName, BsonExpression.Create(VBTCBridgeBtcExitState.PaidByIndexExpression)));
+            foreach (var one in Asked)
+                Assert.True(paid.Contains(one) == CompletedWithdrawalConfirmation.BridgeExitTxIds(new[] { one }).Contains(one), one[..Math.Min(80, one.Length)]);
         }
 
         [Theory]
@@ -105,10 +108,10 @@ namespace VerifiedXCore.Tests
             foreach (var asked in Asked.Concat(Texts.Where(t => t != null))!)
                 foreach (var by in new[] { "none", "request-10", "request-12" })
                 {
-                    var other = string.IsNullOrWhiteSpace(asked) ? null : all.FirstOrDefault(x => x.BTCTxHash!.Trim().ToLowerInvariant() == asked!.Trim().ToLowerInvariant() && x.TransactionHash != by);
-                    Assert.Equal(other != null, CompletedWithdrawalConfirmation.IsBtcTxidAlreadyUsed(asked, by, out var usedBy));
-                    Assert.Equal(other?.TransactionHash, usedBy);
-                    if (other != null) found++;
+                    var others = all.Where(x => !string.IsNullOrWhiteSpace(asked) && x.BTCTxHash!.Trim().ToLowerInvariant() == asked!.Trim().ToLowerInvariant() && x.TransactionHash != by).Select(x => x.TransactionHash).ToList();
+                    Assert.Equal(others.Count > 0, CompletedWithdrawalConfirmation.IsBtcTxidAlreadyUsed(asked, by, out var usedBy));
+                    if (others.Count > 0) Assert.Contains(usedBy, others); else Assert.Null(usedBy);
+                    if (others.Count > 0) found++;
                 }
             Assert.True(found > 60, $"{found}");
         }
@@ -120,6 +123,9 @@ namespace VerifiedXCore.Tests
             BridgeBurnLookupTests.FillThePast(500);
             var rows = VBTCWithdrawalRequest.GetVBTCWithdrawalRequestDb()!;
             rows.InsertBulk(Enumerable.Range(0, 500).Select(i => new VBTCWithdrawalRequest { RequestorAddress = "xA", OriginalUniqueId = "u" + i, SmartContractUID = "v:1", TransactionHash = "request-" + i, IsCompleted = i % 5 != 0, BTCTxHash = Txid(5_000 + i) }));
+            // As many ids as a completion may name, in their longest form: keyed one by one like any other.
+            VBTCBridgeBtcExitState.TryInsert(new VBTCBridgeBtcExitState { BaseBurnTxHash = "0x" + Txid(9), BtcTxHash = string.Join(", ", Enumerable.Range(9_000, 200).Select(i => "0x" + Txid(i))) });
+            rows.InsertBulk(Enumerable.Range(0, 100).Select(i => new VBTCWithdrawalRequest { RequestorAddress = "xB", OriginalUniqueId = "s" + i, SmartContractUID = "v:1", TransactionHash = "same-" + i, IsCompleted = true, BTCTxHash = Txid(8_000) }));
             for (var i = 0; i < 3; i++) VBTCBridgeBtcExitState.TryInsert(new VBTCBridgeBtcExitState { BaseBurnTxHash = "0x" + Txid(i), BtcTxHash = Txid(10 * i) + "," + Txid(10 * i + 1) });
             var reads = BridgeStoreReads.Open(DbContext.RSRV_VBTC_WITHDRAWAL_REQUESTS);
 
@@ -134,6 +140,9 @@ namespace VerifiedXCore.Tests
             var used = reads.During(() => Assert.True(CompletedWithdrawalConfirmation.IsBtcTxidAlreadyUsed(Txid(5_001), "another", out _)));
             Assert.Empty(BridgeStoreReads.Full(used));
             Assert.Equal(1, used.Sum(r => r.Records));
+            // Named by many: its own and the first other settle it.
+            used = reads.During(() => Assert.True(CompletedWithdrawalConfirmation.IsBtcTxidAlreadyUsed(Txid(8_000), "same-0", out _)));
+            Assert.True(used.Sum(r => r.Records) <= 2, string.Join(Environment.NewLine, used));
         }
     }
 }
