@@ -251,7 +251,10 @@ namespace VerifiedXCore.Utilities
                 : $"{Services.TransactionValidatorService.UnreadableDataPrefix}it carries text written as a date that no date can hold.";
 
         /// <summary>Whether Data reads to its end as JSON with date-shaped text treated as <paramref name="dates"/> says.</summary>
-        private static bool Reads(string data, DateParseHandling dates)
+        private static bool Reads(string data, DateParseHandling dates) =>
+            TextReads.Of(data, dates == DateParseHandling.None ? TextReads.Mode.ScanAsWritten : TextReads.Mode.ScanWithDates, d => Scans(d, dates));
+
+        private static bool Scans(string data, DateParseHandling dates)
         {
             try
             {
@@ -441,7 +444,7 @@ namespace VerifiedXCore.Utilities
     /// </summary>
     internal static class TextReads
     {
-        internal enum Mode { DeserializeArray, ObjectParse, TokenParse, ObjectNoDates, Strict }
+        internal enum Mode { DeserializeArray, ObjectParse, TokenParse, ObjectNoDates, Strict, ScanAsWritten, ScanWithDates }
 
         private sealed class Memo
         {

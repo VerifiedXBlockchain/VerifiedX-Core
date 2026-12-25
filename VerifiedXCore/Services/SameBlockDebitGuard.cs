@@ -68,7 +68,18 @@ namespace VerifiedXCore.Services
         /// transaction's own rules read it, and the answer is false when that fails or when a transaction whose kind always
         /// moves vBTC names none; without it the answer is always true, with the debits read before a failure.
         /// </summary>
-        private static bool ReadDebits(Transaction tx, long? height, bool asJudged, out List<(DebitKey Key, decimal Amount)> debits)
+        private static bool ReadDebits(Transaction tx, long? height, bool asJudged, out List<(DebitKey Key, decimal Amount)> debits) =>
+            ReadDebits(tx, height, asJudged, proposal: height == null, out debits);
+
+        /// <summary>
+        /// The debits a proposal for the block at <paramref name="height"/> reads (as admission and a proposal read them: Data as
+        /// the transaction's own rules read it), and whether they could be read: what the block producer reads once of a row for
+        /// that height (Data.CandidateFacts), which the guard of a proposal at it reads the same.
+        /// </summary>
+        internal static bool ProposalDebits(Transaction tx, long height, out List<(DebitKey Key, decimal Amount)> debits) =>
+            ReadDebits(tx, height, asJudged: true, proposal: true, out debits);
+
+        private static bool ReadDebits(Transaction tx, long? height, bool asJudged, bool proposal, out List<(DebitKey Key, decimal Amount)> debits)
         {
             // The height the transaction is judged at, never its own Height field: a sender sets that, and only block
             // validation overwrites it. A withdrawal request carrying "Height": 1 was counted as no debit at admission and
@@ -132,7 +143,7 @@ namespace VerifiedXCore.Services
                         // the height the guard is given, never the transaction's own Height field (round 17).
                         if (!Bitcoin.Models.VBTCWithdrawalRequest.EscrowAppliesTo(judged))
                             return true;
-                        foreach (var (uid, amt) in Bitcoin.Services.VBTCService.GetVbtcV2WithdrawalOutflows(tx, judged, asWritten: asJudged && height == null))
+                        foreach (var (uid, amt) in Bitcoin.Services.VBTCService.GetVbtcV2WithdrawalOutflows(tx, judged, asWritten: asJudged && proposal))
                             debits.Add((new DebitKey(LedgerKind.VbtcV2, uid, tx.FromAddress), amt));
                         return !asJudged || debits.Count > beforeData;
                     }

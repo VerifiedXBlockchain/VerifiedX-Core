@@ -65,6 +65,8 @@ namespace VerifiedXCore.Utilities
                 return true;
             if (tx.TransactionType != TransactionType.RESERVE || string.IsNullOrEmpty(tx.Data))
                 return false;
+            if (Data.CandidateFacts.Known(tx) is { } facts) // read as written, from the facts
+                return facts.Clock.Function is "CallBack()" or "Recover()";
             try
             {
                 var function = (string?)ConsensusData.ParseObjectNoDates(tx.Data)["Function"];

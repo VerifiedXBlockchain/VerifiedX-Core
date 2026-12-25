@@ -2420,6 +2420,105 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A row whose Data carries text written as a date that no date can hold, kept in the pool from before (a mempool now
+        /// refuses it): a proposal finds it dead from its facts and removes it, with no full check and no read of its text
+        /// outside the checks; the payment beside it is proposed.
+        /// </summary>
+        [Fact]
+        public async Task ARowWithDateTextNoDateCanHold_IsRemovedByAProposal_FromItsFacts()
+        {
+            var now = TimeUtil.GetTime();
+            var sender = Funded();
+            var odd = Sign(new Transaction
+            {
+                FromAddress = sender.Address, ToAddress = AccountData.GetHumanAddress(NewKey().Pub), Amount = 1M, Nonce = 0, TransactionType = TransactionType.TX,
+                Data = "{\"Note\":\"" + SameBlockReadsTests.OddText + "\"}",
+            }, (sender.Key, sender.Pub), now - 100);
+            var payment = Paying(Funded(), now - 50);
+            foreach (var tx in new[] { odd, payment }) { Pooled(tx); MempoolEvictionUtility.NoteInserted(tx); }
+            Assert.NotNull(CandidateFacts.Of(odd).DateTextRefusal);
+            Assert.Null(CandidateFacts.Of(payment).DateTextRefusal);
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            var checkedInFull = new List<string>();
+            var reads = 0;
+            var prior = (TransactionData.FullCheckingForTests, Transaction.TextReadForTests);
+            TransactionData.FullCheckingForTests = t => { lock (checkedInFull) checkedInFull.Add(t.Hash); };
+            Transaction.TextReadForTests = () => { if (TransactionData.ProposingOutsideTheChecks) Interlocked.Increment(ref reads); };
+            List<Transaction> chosen;
+            try { chosen = await TransactionData.ProcessTxPool(); }
+            finally { (TransactionData.FullCheckingForTests, Transaction.TextReadForTests) = prior; }
+            Assert.Contains(chosen, t => t.Hash == payment.Hash);
+            Assert.DoesNotContain(odd.Hash, checkedInFull);
+            Assert.False(InPool(odd));
+            Assert.Equal(0, reads);
+        }
+
+        /// <summary>
+        /// The facts hold what the guards of a proposal read, below Globals.SameBlockReadsHeight and from it: the debits as the
+        /// debit guard of a proposal reads them (SameBlockDebitGuard.DataFacts), and the bridge guard's answer from the facts'
+        /// reading as from its own, its refusal of Data that does not read included.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void TheFacts_HoldWhatTheGuardsOfAProposalRead(bool fromTheHeight)
+        {
+            var prior = (Globals.SameBlockReadsHeight, Globals.BridgeIntraBlockGuardHeight, Globals.DataDatesAsTextHeight);
+            try
+            {
+                var next = Globals.LastBlock.Height + 1;
+                (Globals.SameBlockReadsHeight, Globals.BridgeIntraBlockGuardHeight, Globals.DataDatesAsTextHeight) = (fromTheHeight ? next : long.MaxValue, 1, 1);
+                CandidateFacts.ReadRuleHeights();
+                var date = "2026-12-24T10:00:00Z";
+                var datas = new[]
+                {
+                    "{\"Function\":\"VBTCBridgeLock()\",\"ContractUID\":\"a:1\",\"Amount\":0.5,\"LockId\":\"" + date + "\",\"AmountSats\":30000}",
+                    "{\"Function\":\"VBTCBridgeLock()\",\"ContractUID\":\"" + date + "\",\"Amount\":0.5,\"LockId\":\"l1\",\"AmountSats\":30000}",
+                    "{\"Function\":\"VBTCBridgeLock()\",\"ContractUID\":\"a:1\",\"Amount\":0.5,\"LockId\":\"" + SameBlockReadsTests.OddText + "\"}",
+                    "{\"Function\":\"VBTCBridgeLock()\",\"ContractUID\":\"a:1\"",
+                    "{\"Function\":\"TokenTransfer()\",\"ContractUID\":\"" + date + "\",\"FromAddress\":\"x\",\"ToAddress\":\"y\",\"Amount\":2}",
+                    "{\"Function\":\"TransferVBTCV2()\",\"ContractUID\":\"a:1\",\"Amount\":\"" + SameBlockReadsTests.OddText + "\"}",
+                    "{\"Function\":\"VBTCWithdrawalRequest()\",\"ContractUID\":\"" + date + "\",\"Amount\":0.3,\"RequestorAddress\":\"x\"}",
+                    "[{\"Function\":\"TokenTransfer()\",\"ContractUID\":\"b:1\",\"FromAddress\":\"x\",\"Amount\":1}]",
+                };
+                var types = new[] { TransactionType.VBTC_V2_BRIDGE_LOCK, TransactionType.FTKN_TX, TransactionType.TKNZ_TX, TransactionType.VBTC_V2_TRANSFER, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, TransactionType.VBTC_V2_BRIDGE_UNLOCK, TransactionType.SC_TX };
+                var refused = 0;
+                foreach (var type in types)
+                    foreach (var data in datas)
+                    {
+                        var tx = new Transaction { Hash = Guid.NewGuid().ToString("N"), FromAddress = "xSomeSender", ToAddress = "y", Amount = 1M, Fee = 0.00001M, TransactionType = type, Data = data, Timestamp = TimeUtil.GetTime() };
+                        var facts = CandidateFacts.ReadAhead(tx)!;
+                        Assert.Equal(JsonConvert.SerializeObject(SameBlockDebitGuard.DataFacts.Of(tx, null).Debits), JsonConvert.SerializeObject(facts.Debits));
+                        if (!VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.AppliesTo(type)) continue;
+                        var own = VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, new VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.State(), next);
+                        var fromFacts = VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, new VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.State(), next, facts.BridgeData);
+                        Assert.Equal(own, fromFacts);
+                        if (own.Reason.StartsWith(TransactionValidatorService.UnreadableDataPrefix)) refused++;
+                    }
+                Assert.Equal(fromTheHeight, refused > 0); // from the height the guard refuses the Data that does not read
+            }
+            finally { (Globals.SameBlockReadsHeight, Globals.BridgeIntraBlockGuardHeight, Globals.DataDatesAsTextHeight) = prior; CandidateFacts.ReadRuleHeights(); }
+        }
+
+        /// <summary>
+        /// The pool's size and eviction passes read a waiting row's function as written, from its facts: a CallBack() and a
+        /// Recover() are deadline bound and a payment is not, with no parse of their text.
+        /// </summary>
+        [Fact]
+        public void ThePoolsPasses_ReadAWaitingRowsFunctionFromItsFacts()
+        {
+            var callBack = Sign(new Transaction { FromAddress = _owner.Address, ToAddress = "Reserve_Base", Amount = 0M, Nonce = 0, TransactionType = TransactionType.RESERVE,
+                Data = JsonConvert.SerializeObject(new { Function = "CallBack()", Hash = "ab" }) }, _owner.Vault);
+            var recover = Recover(_owner, 1);
+            var payment = Paying(Funded(), TimeUtil.GetTime());
+            foreach (var tx in new[] { callBack, recover, payment }) { Pooled(tx); MempoolEvictionUtility.NoteInserted(tx); }
+            var parses = TextReads.ParsesForTests;
+            var bound = new[] { callBack, recover, payment }.Select(MempoolEvictionUtility.IsDeadlineBound).ToArray();
+            Assert.Equal(new[] { true, true, false }, bound);
+            Assert.Equal(parses, TextReads.ParsesForTests); // no row's text parsed
+        }
+
+        /// <summary>
         /// A proposal and a background pass take over the same rows' facts read ahead at once: every row ends with facts read for
         /// the height, a row marked as one that waited keeps its mark, and no row is read more than once.
         /// </summary>

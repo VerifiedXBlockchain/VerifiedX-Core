@@ -56,6 +56,9 @@ namespace VerifiedXCore.Data
                 return facts.FormRefusal; // otherwise judged by their own rules
             if (facts.FormRefusal is { } tooLarge)
                 return tooLarge; // a Recover() larger than a wallet writes one
+            // Text written as a date that no date can hold: the full check refuses it in a mempool and a proposal at every height.
+            if (facts.DateTextRefusal is { } dateText && !VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.GoesBackAsMined(tx))
+                return dateText;
             // The producer's own first check (signature, then balance) deletes one whose sender cannot pay what it spends.
             if (!PrivateTransactionTypes.IsZkAuthorizedPrivate(tx.TransactionType) && !string.IsNullOrEmpty(tx.FromAddress)
                 && AccountStateTrei.GetAccountBalance(tx.FromAddress) < tx.Amount + tx.Fee)

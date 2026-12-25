@@ -32,8 +32,10 @@ namespace VerifiedXCore.Data
         public string? ScFunction { get; }
         /// <summary>Whether judging it may read contract code (LedgerIntegrityRules.MayReadContractCode), read at <see cref="ReadAt"/>.</summary>
         public bool MayReadCode { get; }
-        /// <summary>The ledger debits its apply writes (SameBlockDebitGuard.GetDebits), read at <see cref="ReadAt"/>.</summary>
+        /// <summary>The ledger debits its apply writes, as the debit guard of a proposal at <see cref="ReadAt"/> reads them (SameBlockDebitGuard.ProposalDebits).</summary>
         public List<(SameBlockDebitGuard.DebitKey Key, decimal Amount)> Debits { get; }
+        /// <summary>Why a mempool and a proposal refuse its Data for text written as a date that no date can hold (ConsensusData.DateTextRefusal).</summary>
+        public string? DateTextRefusal { get; }
         /// <summary>The token entry its apply credits (SameBlockDebitGuard.TokenCreditOf), read at <see cref="ReadAt"/>.</summary>
         public SameBlockDebitGuard.DebitKey? TokenCredit { get; }
         /// <summary>Why a mempool and a proposal do not take it in its form or size (BtcAttestTxValidator.FormRefusal, SameBlockDebitGuard.RecoverOverItsSize).</summary>
@@ -81,7 +83,10 @@ namespace VerifiedXCore.Data
             Dispatched = Safe(() => LedgerIntegrityRules.DispatchedCall(tx.Data, height), (null, null));
             ScFunction = Safe(() => TransactionUtility.GetSCTXFunctionAndUID(tx).Item4, null);
             MayReadCode = Safe(() => LedgerIntegrityRules.MayReadContractCode(tx, height), true);
-            Debits = Safe(() => SameBlockDebitGuard.GetDebits(tx, height), new List<(SameBlockDebitGuard.DebitKey, decimal)>());
+            // As the debit guard of a proposal at this height reads them (one whose Data it cannot read goes to its full check,
+            // and the closing passes leave it out as they would).
+            Debits = Safe(() => SameBlockDebitGuard.ProposalDebits(tx, height, out var debits) ? debits : debits, new List<(SameBlockDebitGuard.DebitKey, decimal)>());
+            DateTextRefusal = Safe(() => ConsensusData.DateTextRefusal(tx), null);
             TokenCredit = Safe(() => SameBlockDebitGuard.TokenCreditOf(tx, height), null);
             FormRefusal = VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType)
                 ? Safe(() => VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.FormRefusal(tx, height), null)

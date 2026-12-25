@@ -93,7 +93,7 @@ namespace VerifiedXCore.Utilities
         /// <summary>Whether a RESERVE row is a Recover(): for a row of the pool from its facts, otherwise from its text.</summary>
         private static bool IsRecover(Transaction tx)
         {
-            if (Data.CandidateFacts.Known(tx) is { } facts) return facts.Clock.IsRecover;
+            if (Data.CandidateFacts.Known(tx) is { } facts) return facts.Clock.Function == "Recover()"; // read as written, from the facts
             if (string.IsNullOrEmpty(tx.Data)) return false;
             try { return (string?)ConsensusData.ParseObjectNoDates(tx.Data)["Function"] == "Recover()"; }
             catch (Exception) { return false; } // Data that does not read holds up no pool pass
