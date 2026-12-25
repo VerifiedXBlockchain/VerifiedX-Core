@@ -633,7 +633,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// Most kept starts of one leader (those of the last two start ages). Their ids cannot be dropped while in date, so
         /// past this the leader's new start is refused until its oldest are past their time; no other leader's is. Nearly every
         /// ceremony is started a few times, so this is many vaults an hour. A creation that loses all its floor can spare may be
-        /// started up to 165 times and a re-key up to 516 (FrostMPCService.MaxDkgAttempts), and a leader runs one re-key at a
+        /// started up to 267 times and a re-key up to 852 (FrostMPCService.MostAttemptsWithoutAFee), and a leader runs one re-key at a
         /// time. Settable for tests only.
         /// </summary>
         internal static int MaxSeenDkgStartsPerLeader = 1_000;

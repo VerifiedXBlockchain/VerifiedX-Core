@@ -75,6 +75,94 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Before it fails slowly, each of those the floor can spare refuses two starts, one of them at a time: for want of room, or for who takes part,
+        /// or once for each. That is three attempts for each, and the starts that others refuse come on top.
+        /// </summary>
+        [Theory]
+        [InlineData(350, FrostDkgAttestation.SteppedRekeyParticipationPercent / 100.0, true, 2, 0)]
+        [InlineData(512, FrostDkgAttestation.SteppedRekeyParticipationPercent / 100.0, true, 2, 0)]
+        [InlineData(512, FrostDkgAttestation.SteppedRekeyParticipationPercent / 100.0, true, 0, 2)]
+        [InlineData(512, FrostDkgAttestation.SteppedRekeyParticipationPercent / 100.0, true, 1, 1)]
+        [InlineData(512, FrostDkgAttestation.PublicParticipationShare, false, 2, 0)]
+        [InlineData(512, FrostDkgAttestation.PublicParticipationShare, false, 0, 2)]
+        public async Task WithoutAFee_ACeremonyCompletes_WhereThoseTheFloorCanSpareRefuseTwiceFirst(int n, double share, bool rekey, int noRoom, int forWhoTakesPart)
+        {
+            var needed = FrostDkgAttestation.RequiredParticipants(n, share);
+            var all = Validators(n);
+            FrostMPCService.WaitBetweenAttempts = _ => Task.CompletedTask;
+            for (var seed = 1; seed <= 6; seed++)
+            {
+                ForgetFailures();
+                var random = new Random(seed);
+                var refused = all.Skip(needed).ToDictionary(v => v.ValidatorAddress, _ => 0, StringComparer.Ordinal);
+                FrostMPCService.AttemptRunnerForTests = (uid, _, participants, _, _) =>
+                {
+                    var attempt = new FrostMPCService.DkgAttempt { Error = "failed" };
+                    var here = participants.Select(p => p.ValidatorAddress).ToList();
+                    void NoRoom(string a) { attempt.Failed[a] = NoRoomNow; attempt.Busy.Add(a); }
+                    foreach (var a in here.Where(a => !refused.ContainsKey(a) && random.Next(1_000) == 0)) NoRoom(a);
+                    if (here.Where(a => refused.TryGetValue(a, out var times) && times < noRoom + forWhoTakesPart).OrderBy(a => refused[a]).FirstOrDefault() is { } refuses)
+                    {
+                        if (refused[refuses]++ < noRoom) NoRoom(refuses);
+                        else { attempt.Failed[refuses] = "refused the DKG start (HTTP 403)"; attempt.RefusedStart.Add(refuses); attempt.OthersCount.Add(refuses); }
+                    }
+                    if (attempt.Failed.Count > 0) return Task.FromResult(attempt);
+                    attempt.Began = true;
+                    if (here.FirstOrDefault(refused.ContainsKey) is { } fails) attempt.Failed[fails] = "did not finish the key ceremony";
+                    else attempt.Result = new FrostDKGResult { TaprootAddress = "tb1q" + uid, ParticipantAddresses = here };
+                    return Task.FromResult(attempt);
+                };
+                var run = await FrostMPCService.CoordinateDKGCeremony("k", "xLeader", all, FrostDkgAttestation.RekeyThresholdPercent, participantShortfall: k => k >= needed ? null : $"Only {k} of the {needed} needed",
+                    rekeyOf: rekey ? "vault" : null, payPriorityFee: rekey ? null : () => throw new InvalidOperationException("no fee is asked for"));
+                Assert.True(run.Result != null, $"seed {seed}: {run.Error} after {run.Attempts} attempts");
+                Assert.Equal(needed, run.Result!.ParticipantAddresses.Count);
+            }
+        }
+
+        /// <summary>Those that the ceremony cannot do without have no room twice each, one after another: each is waited for by itself, and has room then.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task TwelveThatHaveNoRoomForAMoment_OneAfterAnother_DoNotUseUpEachOthersTime(bool rekey)
+        {
+            var all = Validators(40);
+            var (pauses, ran) = (NoteThePauses(), 0);
+            FrostMPCService.AttemptRunnerForTests = (uid, _, participants, _, _) =>
+            {
+                var attempt = new FrostMPCService.DkgAttempt { Error = "failed" };
+                var full = ran++ / 2;
+                if (full < 12) { attempt.Failed[all[full].ValidatorAddress] = NoRoomNow; attempt.Busy.Add(all[full].ValidatorAddress); }
+                else { attempt.Began = true; attempt.Result = new FrostDKGResult { TaprootAddress = "tb1q" + uid, ParticipantAddresses = participants.Select(p => p.ValidatorAddress).ToList() }; }
+                return Task.FromResult(attempt);
+            };
+            var run = await FrostMPCService.CoordinateDKGCeremony("k", "xLeader", all, 67, participantShortfall: k => k >= 40 ? null : $"Only {k} of the 40 needed",
+                rekeyOf: rekey ? "vault" : null, payPriorityFee: rekey ? null : () => throw new InvalidOperationException("no fee is asked for"));
+            Assert.True(run.Result != null, $"{run.Error} after {run.Attempts} attempts and {pauses.Sum()} s");
+            Assert.Equal((25, 12 * 5.0), (run.Attempts, pauses.Sum()));
+        }
+
+        /// <summary>Seven that the ceremony cannot do without have no room for its first six starts, at the same time: a pause is waited for all of them, and counts once for each.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task SevenThatHaveNoRoomAtTheSameTime_AreWaitedForTogether(bool rekey)
+        {
+            var all = Validators(40);
+            var (pauses, ran) = (NoteThePauses(), 0);
+            FrostMPCService.AttemptRunnerForTests = (uid, _, participants, _, _) =>
+            {
+                var attempt = new FrostMPCService.DkgAttempt { Error = "failed" };
+                if (ran++ < 6) foreach (var full in all.Take(7)) { attempt.Failed[full.ValidatorAddress] = NoRoomNow; attempt.Busy.Add(full.ValidatorAddress); }
+                else { attempt.Began = true; attempt.Result = new FrostDKGResult { TaprootAddress = "tb1q" + uid, ParticipantAddresses = participants.Select(p => p.ValidatorAddress).ToList() }; }
+                return Task.FromResult(attempt);
+            };
+            var run = await FrostMPCService.CoordinateDKGCeremony("k", "xLeader", all, 67, participantShortfall: k => k >= 40 ? null : $"Only {k} of the 40 needed",
+                rekeyOf: rekey ? "vault" : null, payPriorityFee: rekey ? null : () => throw new InvalidOperationException("no fee is asked for"));
+            Assert.True(run.Result != null, $"{run.Error} after {run.Attempts} attempts and {pauses.Sum()} s");
+            Assert.Equal((7, 5.0 + 5 + 10 + 20 + 40), (run.Attempts, pauses.Sum()));
+        }
+
+        /// <summary>
         /// One the ceremony cannot do without stays full. It is asked at once the first time, then after longer and longer, two minutes in all:
         /// its owner hears within minutes that it was in vain, and which fee would have won a place, and none is paid that nobody chose.
         /// </summary>
