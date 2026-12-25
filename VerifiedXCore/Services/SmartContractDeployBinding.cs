@@ -101,7 +101,7 @@ namespace VerifiedXCore.Services
             try
             {
                 return LedgerIntegrityRules.ReadText(body ?? "", packed: true, () =>
-                    DeclaredIn(System.Text.Encoding.Unicode.GetString(Utilities.SmartContractUtility.Decompress(Convert.FromBase64String(body ?? "")))));
+                    DeclaredIn(LedgerIntegrityRules.UnpackedText(body ?? "")));
             }
             catch (Exception ex) when (ex is not Data.NodeStateFaultException) { return (null, null); }
         }

@@ -52,12 +52,16 @@ namespace VerifiedXCore.Trillium
         /// <summary>A block's scope, or one judgement's at admission: the reads of the bodies its transactions carry, by digest (<see cref="KeepCarried"/>).</summary>
         private Dictionary<string, CarriedRead>? _carried;
 
+        /// <summary>The same scopes: the bodies whose packed data was found faulty, by digest, each with the fault (<see cref="KeepFaultyPacked"/>).</summary>
+        private Dictionary<string, string>? _faultyPacked;
+
         private ContractReadWork(ContractReadWork? outer, bool block)
         {
             _outer = outer;
             if (!block) return;
             _answers = new Dictionary<string, object?>(StringComparer.Ordinal);
             _carried = new(StringComparer.Ordinal);
+            _faultyPacked = new(StringComparer.Ordinal);
         }
 
         private volatile bool _disposed;
@@ -94,6 +98,7 @@ namespace VerifiedXCore.Trillium
             var work = Open(block: false);
             work._failedChecks = new HashSet<string>(StringComparer.Ordinal);
             work._carried = new(StringComparer.Ordinal);
+            work._faultyPacked = new(StringComparer.Ordinal);
             return work;
         }
 
@@ -190,6 +195,32 @@ namespace VerifiedXCore.Trillium
                 if (!work._disposed && work._carried != null)
                     lock (work._carried) return work._carried.GetValueOrDefault(key) ?? CraftReads.Carried(key);
             return null;
+        }
+
+        /// <summary>
+        /// Keeps that the packed data of <paramref name="body"/> is faulty, and how, for the block, or the judgement at admission, open on this
+        /// flow, and for the block a producer is making (<see cref="CraftReads"/>). A fault can sit at the end of the data, and each reader of
+        /// the body unpacked all of it again to meet it. It is a fact of the data alone: nothing counts by it, and it stands whether
+        /// or not the transaction is taken into the block.
+        /// </summary>
+        internal static void KeepFaultyPacked(string body, string fault)
+        {
+            string? digest = null;
+            for (var work = Live; work != null; work = work._outer)
+                if (!work._disposed && work._faultyPacked is { } faulty)
+                    lock (faulty) faulty[digest ??= Services.LedgerIntegrityRules.BodyDigest(body)] = fault;
+            CraftReads.KeepFaultyPacked(body, fault);
+        }
+
+        /// <summary>The fault <see cref="KeepFaultyPacked"/> keeps on this flow for <paramref name="body"/>; null for none.</summary>
+        internal static string? FaultOfPacked(string body)
+        {
+            string? digest = null;
+            for (var work = Live; work != null; work = work._outer)
+                if (!work._disposed && work._faultyPacked is { } faulty)
+                    lock (faulty)
+                        if (faulty.Count > 0 && faulty.TryGetValue(digest ??= Services.LedgerIntegrityRules.BodyDigest(body), out var fault)) return fault;
+            return CraftReads.FaultOfPacked(body);
         }
 
         /// <summary>Whether the block scope open on this flow has read and counted the stored read <paramref name="key"/>.</summary>
