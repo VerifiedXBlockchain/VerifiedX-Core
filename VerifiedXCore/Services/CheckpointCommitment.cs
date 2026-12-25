@@ -95,7 +95,7 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>The lowest target epoch of the votes a commitment hashes (see ComposeV4).</summary>
-        private static long VoteFloor(long checkpoint, LiteDatabase db)
+        internal static long VoteFloor(long checkpoint, LiteDatabase db)
         {
             var floor = Finality.LiveVoteFloor(checkpoint, db);
             if (checkpoint < Globals.CheckpointFoldHeight || Globals.FinalityEpochBlocks <= 0) return floor;

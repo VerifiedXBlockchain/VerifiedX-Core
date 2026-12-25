@@ -175,7 +175,9 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The finality votes a commitment reads are those from a floor that moves with each checkpoint, in the format with the
-        /// set hash and in the one below it: each reads the votes from its own floor, and leaves nothing in memory for it.
+        /// set hash and in the one below it: each reads the votes from its own floor, and leaves nothing in memory for it. From
+        /// the fold height the floor is never below the first epoch from it (CheckpointCommitment.VoteFloor): the set hash's first
+        /// seven checkpoints here, whose kept epochs reach below it, all read from that epoch.
         /// </summary>
         [Theory]
         [InlineData(Gate)]
@@ -192,11 +194,11 @@ namespace VerifiedXCore.Tests
             await DbQueryTests.KeepsNothing(60, i =>
             {
                 var checkpoint = first + 10 * i;
-                var floor = Finality.LiveVoteFloor(checkpoint);
+                var floor = CheckpointCommitment.VoteFloor(checkpoint, db!);
                 floors.Add(floor);
                 Assert.Equal(21 + 1 + (200 - floor), CheckpointCommitment.Compute(checkpoint, "").Rows);
             });
-            Assert.Equal(63, floors.Count);
+            Assert.Equal(setHashFrom == Gate ? 63 - 6 : 63, floors.Count);
         }
 
         /// <summary>
