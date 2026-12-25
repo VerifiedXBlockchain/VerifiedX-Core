@@ -785,30 +785,32 @@ namespace VerifiedXCore.Bitcoin.Services
             (int Turn, int Times, int Since) ComesBack(string address, DkgSitsOut why, int since)
             {
                 var full = why == DkgSitsOut.StayedFull;
-                if (fewAttempts) return (Array.IndexOf(order, why), 0, full ? since : -since);
+                // One that had room for a start beside the last attempt holds a place for the next: asked with another that refused, it had to be asked again.
+                var first = full && hadRoomLast.Contains(address);
+                if (fewAttempts) return (Array.IndexOf(order, why), first ? -1 : 0, full ? since : -since);
                 // All together once two starts were refused since a wait for a place that is still not free: asked one by one between such waits, they used
                 // up the attempts before it was. Not sooner, nor after that: with them come those that fail next, and each of them costs an attempt.
-                return full && (atItsMost.Count == 0 || (refusedSinceAWait ?? 0) < 2) ? (Array.IndexOf(order, why), stayedFull.GetValueOrDefault(address), -since) : (Array.IndexOf(order, why), 0, 0);
+                return full && (atItsMost.Count == 0 || (refusedSinceAWait ?? 0) < 2) ? (Array.IndexOf(order, why), first ? -1 : stayedFull.GetValueOrDefault(address), -since) : (Array.IndexOf(order, why), first ? -1 : 0, 0);
             }
-            // Not past the time its owner's signatures are good for, nor once nothing that its owner paid counts any more: neither start would be taken.
+            // Once the fee is paid, a wait for places ends two blocks before validators stop counting it, with the starts that are left still to be sent:
+            // made after that, they are refused one after another by every validator without a free place.
+            bool FeeCountsOn() => WinsAPlace(VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.LeaderTicketAhead(ownerAddress, 2));
+            // Not past the time its owner's signatures are good for either: no validator takes a start then.
             var startsGoodUntil = StartsGoodUntil(preSignedAuths);
             var readAt = Globals.LastBlock?.Height;                            // the tip who counts was read at before the last start
             bool AskedForLongEnough(string address) => !feePaid && (waitedOn.GetValueOrDefault(address) >= VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.DKG_UNPROGRESSED_SECONDS || startsGoodUntil - 30 <= TimeUtil.GetTime());
-            double LeftToWait() => feePaid && PaidAlready() <= 0M ? 0 : Math.Min(WaitForPlacesSeconds - waited, (startsGoodUntil - 30 - TimeUtil.GetTime()) ?? double.MaxValue);
-            // It ends with the block in which the fee counts no more here: validators count it for some blocks after, and the next start is sent in these.
-            // Not one begun as the fee won no place: what the owner sent before is taken off it, so it may count for a little less than the price from
-            // the start, and a place comes free without a fee too. It goes on while anything counts.
+            double LeftToWait() => feePaid && !FeeCountsOn() ? 0 : Math.Min(WaitForPlacesSeconds - waited, (startsGoodUntil - 30 - TimeUtil.GetTime()) ?? double.MaxValue);
             async Task Wait(double seconds, bool forItsNetwork = true)
             {
                 if (forItsNetwork) waited += seconds;
                 progressCallback?.Invoke(0, 5);
-                var (tip, wonAPlace) = (Globals.LastBlock?.Height, feePaid && WinsAPlace(PaidAlready()));
+                var tip = Globals.LastBlock?.Height;
                 for (var left = seconds; left > 0 && stillWanted?.Invoke() != false; left -= 1)
                 {
                     await WaitBetweenAttempts(TimeSpan.FromSeconds(Math.Min(1, left)));
                     if (!feePaid || Globals.LastBlock?.Height == tip) continue;
                     tip = Globals.LastBlock?.Height;                           // read once a block: it goes through those that the fee counts in
-                    if (wonAPlace ? !WinsAPlace(PaidAlready()) : PaidAlready() <= 0M) return;
+                    if (!FeeCountsOn()) return;
                 }
             }
             // Few starts signed beforehand: none is spent on asking a validator again at once that said its network has too many, if it can be waited for.
@@ -975,17 +977,20 @@ namespace VerifiedXCore.Bitcoin.Services
                 // Its start is sent now, but for the wait for a place of this node's: that comes before a fee is paid, and after those above, so
                 // that none is waited for without a start to follow. Validators don't count a re-key by its network, and refuse a leader that
                 // holds too little: neither takes a creation's place. Once its fee is paid they keep the creation's places for it: it waits for none here.
+                var waitedHere = false;
                 using var place = rekeyOf != null || !MayLead(ownerAddress) ? null
                     : await PlaceFor(ownerAddress, everyone.Count > 0 && everyone.All(v => v.IsS3C), preSignedAuths is not { Count: > 0 } || feePaid ? null : async () =>
                     {
                         var left = LeftToWait();
                         if (left > 0) await Wait(Math.Min(5, left));
+                        waitedHere |= left > 0;
                         return left > 0 && stillWanted?.Invoke() != false;
                     });
                 // Cancelled: it runs no more. Run on, it held at each validator the place the owner's next ceremony, and its fee, are for.
                 if (stillWanted?.Invoke() == false) break;
-                // The floor goes by the tip, which moved on as it waited: with too few for it now, those that take part are chosen again.
-                if (ShortfallOf(participants.Count - sittingOut.Count + back.Count) != null)
+                // The floor goes by the tip, which moved on as it waited: those that take part are chosen again. There may be too few for it now, or
+                // enough without those that ask for the fee.
+                if (waitedHere || ShortfallOf(participants.Count - sittingOut.Count + back.Count) != null)
                 {
                     attempt--;                                                 // none was run
                     continue;
@@ -1748,7 +1753,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var unanswered = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(); // it was sent there: it may have been taken
             var tasks = (onlyTo == null ? validators : new List<VBTCValidator> { onlyTo }).Select(async validator =>
             {
-                var (saidBusy, sent) = (false, false);
+                var (saidBusy, unheard) = (false, 0);                         // unheard: the tries sent there that no answer came to
                 try
                 {
                     // FIND-007 Fix: Defensive IP validation before HTTP call (last resort)
@@ -1763,8 +1768,9 @@ namespace VerifiedXCore.Bitcoin.Services
                     var url = $"http://{validator.IPAddress}:{Globals.FrostValidatorPort}/frost/dkg/start";
                     // Asked again on a reset or a "busy" answer: the same start is answered the same way twice. No attempt waits for one
                     // whose place is only held (HoldPlaces): it is asked for nearly as long as a refused start may still be taken.
-                    var response = await SendRetryingBusy(_httpClient, () => new HttpRequestMessage(HttpMethod.Post, url) { Content = new ToldWhenSent(JsonContent.Create(startRequest), () => sent = true) },
-                        tries: onlyTo == null ? 3 : 12, cancel: cancel, busy: () => (saidBusy, sent) = (true, false)); // busy: not taken
+                    var response = await SendRetryingBusy(_httpClient, () => new HttpRequestMessage(HttpMethod.Post, url) { Content = new ToldWhenSent(JsonContent.Create(startRequest), () => unheard++) },
+                        tries: onlyTo == null ? 3 : 12, cancel: cancel, busy: () => (saidBusy, unheard) = (true, unheard - 1)); // busy: that try was not taken
+                    unheard--;
                     if (response.Headers.Contains(KeptDkgPlace.Header)) keepPlaces[validator.ValidatorAddress] = response.IsSuccessStatusCode;
                     if (!response.IsSuccessStatusCode)
                     {
@@ -1789,9 +1795,10 @@ namespace VerifiedXCore.Bitcoin.Services
                     LogUtility.Log($"[FROST MPC] Failed to contact validator {validator.ValidatorAddress}: {ex.Message}",
                         "FrostMPCService.BroadcastDKGStart");
                     failures[validator.ValidatorAddress] = "did not answer the DKG start";
-                    if (sent) unanswered[validator.ValidatorAddress] = true;
                     if (saidBusy) noRoom[validator.ValidatorAddress] = false; // busy, or without room, to the end of its time
                 }
+                // An earlier try may have been taken, whatever the last was answered: a validator looks at its room before it looks whether it holds the start.
+                if (unheard > 0) unanswered[validator.ValidatorAddress] = true;
             });
             await Task.WhenAll(tasks);
 

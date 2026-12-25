@@ -1352,6 +1352,31 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Below the height at which a key's leading zero bytes are all put back, no signature verifies of a key that begins with two of them: one
+        /// key in 65,536. A web wallet's creation is given another then, whose signatures verify.
+        /// </summary>
+        [Fact]
+        public void ACoordinatorsKey_IsOneWhoseSignaturesVerify()
+        {
+            var prior = Globals.CanonicalReadsHeight;
+            Globals.CanonicalReadsHeight = long.MaxValue;
+            try
+            {
+                var drawn = new Queue<EllipticCurve.PrivateKey>(new[] { 44_629, 58_165, 7 }.Select(secret => new EllipticCurve.PrivateKey("secp256k1", secret)));
+                foreach (var cannot in drawn.Take(2))
+                {
+                    var hex = "04" + Convert.ToHexString(cannot.publicKey().toString()).ToLowerInvariant();
+                    Assert.StartsWith("040000", hex);
+                    Assert.Equal("ERROR", SignatureService.CreateSignature("a start", cannot, hex));
+                }
+                var key = new FrostCoordinatorKey(drawn.Dequeue);
+                Assert.Empty(drawn);
+                Assert.True(SignatureService.VerifySignature(key.Address, "a start", key.Sign("a start")));
+            }
+            finally { Globals.CanonicalReadsHeight = prior; }
+        }
+
+        /// <summary>
         /// A control for what remains: with the coordinator's /24 count used from ten addresses, eight more fresh addresses
         /// of it, each sending one bad post naming the ceremony's key, use the ceremony's eight checks let through for the
         /// minute. Then the coordinator's first post from a new address of that /24 is refused unchecked (429) until the
