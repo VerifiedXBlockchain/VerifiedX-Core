@@ -663,7 +663,7 @@ namespace VerifiedXCore.Services
             while (true)
             {
                 if (RebuildIsStale(rebuild)) return false;
-                var page = Page(after == null ? source.Query() : source.Query().Where(Query.GT("_id", after)));
+                var page = Page(after == null ? source.Query() : source.Query().Where(DbQuery.GT("_id", after)));
                 if (page.Count == 0) return true;
                 dest.Insert(page);
                 after = page[^1]["_id"];
@@ -677,7 +677,7 @@ namespace VerifiedXCore.Services
                 if (RebuildIsStale(rebuild)) return false;
                 var ids = Page(col.Query()).Select(x => x["_id"]).ToArray();
                 if (ids.Length == 0) return true;
-                col.DeleteMany(Query.In("_id", ids));
+                col.DeleteMany(DbQuery.In("_id", ids));
             }
         }
 
@@ -780,14 +780,14 @@ namespace VerifiedXCore.Services
                     dest.DeleteMany($"$.{spec.KeyField} = @0", ts.Key);
             }
 
-            foreach (var doc in source.Find(LiteDB.Query.GT("LastModifiedHeight", sinceHeight)))
+            foreach (var doc in source.Find(DbQuery.GT("LastModifiedHeight", sinceHeight)))
                 dest.Upsert(doc);
 
             // Finality votes are pruned from below (Finality.PruneVotesBelow) with no tombstone: a vote the slot holds under
             // the lowest target the source still holds was pruned there, so it goes from the slot too. Otherwise each slot
             // kept every vote ever carried and a restore brought them back.
             if (spec.Tag == "fnvotes" && source.Query().OrderBy(nameof(FinalityVoteRow.TargetEpoch)).Limit(1).FirstOrDefault() is { } lowest)
-                dest.DeleteMany(LiteDB.Query.LT(nameof(FinalityVoteRow.TargetEpoch), lowest[nameof(FinalityVoteRow.TargetEpoch)]));
+                dest.DeleteMany(DbQuery.LT(nameof(FinalityVoteRow.TargetEpoch), lowest[nameof(FinalityVoteRow.TargetEpoch)]));
 
             if (spec.Tag == ReserveRowsTag)
                 CopyReserveStatusChanges(slotId, sinceHeight);
@@ -798,7 +798,7 @@ namespace VerifiedXCore.Services
         {
             if (DbContext.DB_Snapshot == null || ReserveStatusChange.GetChanges() == null) return;
             var changes = DbContext.DB_Snapshot.GetCollection(DbContext.RSRV_RESERVE_STATUS_CHANGES)
-                .Find(LiteDB.Query.GT("Height", sinceHeight)).ToList()
+                .Find(DbQuery.GT("Height", sinceHeight)).ToList()
                 .OrderBy(x => x["Height"].AsInt64).ThenBy(x => x["_id"].AsInt64);
             var statuses = DbContext.DB_Snapshot.GetCollection(SlotCollName(slotId, ReserveStatusTag));
             foreach (var change in changes)
