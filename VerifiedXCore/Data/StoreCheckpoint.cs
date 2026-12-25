@@ -393,7 +393,7 @@ namespace VerifiedXCore.Data
         internal static string? LeftOpen(int beganOn)
         {
             foreach (var (_, db) in DbContext.Stores())
-                if (InsideOf(db, Of(db)).OpenOnThisThread) return Of(db).Name;
+                if (Opened(db) is { Inside.OpenOnThisThread: true } store) return store.Name;
             if (beganOn == Environment.CurrentManagedThreadId) return null;
             var open = Writing();
             for (var look = 1; look < LeftOpenLooks && open.Count > 0; look++)
@@ -401,10 +401,11 @@ namespace VerifiedXCore.Data
                 Thread.Sleep(HoldUp);
                 open.IntersectWith(Writing());
             }
-            return open.Select(x => Of(x.Db).Name).FirstOrDefault();
+            return open.Select(x => x.Store.Name).FirstOrDefault();
 
-            static HashSet<(LiteDatabase Db, OpenWrite Write)> Writing() =>
-                StateSnapshotService.StateStores.SelectMany(db => InsideOf(db, Of(db)).Writing.Select(write => (db, write))).ToHashSet();
+            static Known? Opened(LiteDatabase db) => Stores.TryGetValue(db, out var store) && store.Path != null && !store.Lost ? store : null;
+            static HashSet<(Known Store, OpenWrite Write)> Writing() =>
+                StateSnapshotService.StateStores.Select(Opened).OfType<Known>().SelectMany(store => store.Inside!.Writing.Select(write => (store, write))).ToHashSet();
         }
 
         /// <summary>
