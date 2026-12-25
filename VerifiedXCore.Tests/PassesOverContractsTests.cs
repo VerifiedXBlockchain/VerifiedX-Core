@@ -1350,6 +1350,43 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A vault that a block brings after the text was read to its end, as the vaults' keys are asked for the last time, keeps its share when
+        /// its code fails; so does one of more contracts than a step reads.
+        /// </summary>
+        [Theory]
+        [InlineData(0)]
+        [InlineData(8)]
+        public async Task TheShareOfAVault_IsKept_WhenTheVaultComesAsTheLastLookIsTaken(int othersBeforeIt)
+        {
+            await Start();
+            Globals.IsResyncing = false;
+            var (owner, key, vault) = (Casters[0].Address, RealKey(), NewUid());
+            StoredNft(owner);
+            LookAtAll();
+            var body = VbtcTestContracts.VaultContractData(vault, owner, AddressOf(key), key);
+            _failing.Add(body);
+            OldShare("a session of the vault's", key);
+            OldShare("an abandoned one", RealKey());
+            VBTCChainView.PassShare.ClockMs = () => Interlocked.Add(ref _now, 100);    // three contracts a step
+            var (priorKeys, asked) = (FrostKeyShareBinding.OnChainVaultKeys, 0);
+            try
+            {
+                FrostKeyShareBinding.OnChainVaultKeys = () =>
+                {
+                    var keys = priorKeys();
+                    if (++asked != 2) return keys;
+                    for (var i = 0; i < othersBeforeIt; i++) StoredNft(owner);
+                    Stored(body, vault, owner);
+                    return keys;
+                };
+                Assert.Equal(1, await FrostKeyBackupService.DeleteAbandonedKeyPackagesAsync(TimeUtil.GetTime(), askAgainMs: 1));
+                Assert.True(asked >= 2);
+            }
+            finally { FrostKeyShareBinding.OnChainVaultKeys = priorKeys; }
+            Assert.Equal(new[] { "a session of the vault's" }, SharesLeft());
+        }
+
+        /// <summary>
         /// A day with more new contracts than one question for the vaults' keys takes in does not put the clean-up off: it asks again until
         /// they are read. A close of the stores that comes while it deletes does not wait for it.
         /// </summary>

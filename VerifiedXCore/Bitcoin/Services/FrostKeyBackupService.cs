@@ -1368,10 +1368,12 @@ namespace VerifiedXCore.Bitcoin.Services
                     named = new(abandoned.SelectMany(share => share.GroupKeys));
                 }
                 if (!named.Step()) return null;
+                var stillAbandoned = AbandonedShares(nowSeconds, out _); // asked again: a vault or a key can have come since
+                if (!named.Step()) return null; // and the text of those that came is read before anything is deleted
                 try { vaults!.SameState(); }
                 catch { named = null; throw; } // taken back or emptied meanwhile, so not every contract was read: gone over again from the first
                 var deleted = 0;
-                foreach (var share in AbandonedShares(nowSeconds, out _)) // asked again: a vault or a key can have come since
+                foreach (var share in stillAbandoned)
                 {
                     if (DbBackgroundWork.CloseRequested) break;
                     if (!share.GroupKeys.All(named.NamedByNone)) continue;
