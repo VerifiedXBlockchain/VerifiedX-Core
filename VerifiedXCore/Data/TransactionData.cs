@@ -918,6 +918,8 @@ namespace VerifiedXCore.Data
             // A vault's figures, read once per vault for the pool's transactions (VaultFigureReads), not once per transaction.
             using var vaultFigures = VerifiedXCore.Bitcoin.Attestation.VaultFigureReads.Open();
 
+            // The whole proposal's time is counted from here, loading the pool included (MempoolSizeUtility.MostProposalMs).
+            var proposalStarted = ProposalMilliseconds();
             var collection = DbContext.DB_Mempool.GetCollection<Transaction>(DbContext.RSRV_TRANSACTION_POOL);
 
             var memPoolTxList = collection.FindAll().ToList();
@@ -956,7 +958,7 @@ namespace VerifiedXCore.Data
             // the earlier one for its name waits. The rest lane's turns start from the previous block's hash.
             // Rows whose facts this node has not read yet (kept over a restart) do not compete: some are read now, for a bounded
             // share of the proposal's time, and the rest wait for the next proposal or the background read.
-            var cutStarted = ProposalMilliseconds();
+            var cutStarted = proposalStarted; // the pool's load, the facts read and the lanes' orders
             var unread = CandidateFacts.ReadMissing(memPoolTxList, MempoolSizeUtility.FactsReadMsPerProposal, ProposalMilliseconds);
             var cut = new MempoolSizeUtility.BlockCut(EarliestRegistrationPerName(unread.Count == 0 ? memPoolTxList : memPoolTxList.Where(t => !unread.Contains(t.Hash)).ToList()), Globals.LastBlock?.Hash);
             var cutMs = ProposalMilliseconds() - cutStarted; // the facts read and the lanes' orders: counted in the lanes' time below
@@ -1033,6 +1035,9 @@ namespace VerifiedXCore.Data
             // candidates fail or are left out for, whether the precheck knows the reason or not, costs no other lane its part.
             var budget = new MempoolSizeUtility.LaneBudget();
             budget.TookBeforeTheLanes(cutMs);
+            var removalsDeadline = proposalStarted + MempoolSizeUtility.MostProposalMs - MempoolSizeUtility.ClosingPassesMs;
+            var checksDeadline = removalsDeadline - MempoolSizeUtility.RemovalMsPerBlock;
+            budget.PastTheChecksDeadline = () => ProposalMilliseconds() >= checksDeadline;
             var precheck = new ProposalPrecheck(proposedHeight);
             // The token entries the approved Recover()s name to leave their rows (RecoveryTokens.Leaving): a transaction that
             // debits or credits one waits for a later block, as the closing passes would leave it out (SameBlockDebitGuard).
@@ -1162,8 +1167,9 @@ namespace VerifiedXCore.Data
                 var removalStarted = ProposalMilliseconds();
                 for (var i = 0; i < deadRows.Count && i < MempoolSizeUtility.MaxRemovalsPerBlock; i++)
                 {
-                    if (i >= MempoolSizeUtility.MinRemovalsPerBlock && ProposalMilliseconds() - removalStarted >= MempoolSizeUtility.RemovalMsPerBlock)
-                        break;
+                    var removing = ProposalMilliseconds() - removalStarted;
+                    if (removing >= MempoolSizeUtility.RemovalMsPerBlock && (i >= MempoolSizeUtility.MinRemovalsPerBlock || ProposalMilliseconds() >= removalsDeadline))
+                        break; // past the whole proposal's time only the removals' own share is used; the rest wait, their verdict kept
                     var (tx, reason) = deadRows[i];
                     try
                     {
@@ -1337,8 +1343,8 @@ namespace VerifiedXCore.Data
                         foreach (var lane in MempoolSizeUtility.Lanes)
                             foreach (var tx in Fill(lane, ownPart))
                                 yield return tx;
-                    if (round >= MempoolSizeUtility.MaxRefillRoundsPerBlock)
-                        yield break;
+                    if (round >= MempoolSizeUtility.MaxRefillRoundsPerBlock || budget.PastTheChecksDeadline?.Invoke() == true)
+                        yield break; // (the closing passes of a refill take time too: none once the checks' time is gone)
                     bool freed;
                     try { using (Holding(_checking)) freed = Settle(); }
                     catch (Exception ex)

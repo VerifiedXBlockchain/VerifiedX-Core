@@ -269,17 +269,18 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// A proposal's clock as on a slow machine: a precheck that judges whether a candidate can still be valid costs
         /// <paramref name="precheckMs"/>, removing a candidate from the pool <paramref name="removalMs"/>, and every full check,
-        /// whatever it finds, <paramref name="fullCheckMs"/>.
+        /// whatever it finds, <paramref name="fullCheckMs"/>, and reading a row's facts <paramref name="factsMs"/>.
         /// </summary>
-        private static IDisposable SlowRemovalsAndChecks(long precheckMs = 5, long fullCheckMs = 25, long removalMs = 25)
+        private static IDisposable SlowRemovalsAndChecks(long precheckMs = 5, long fullCheckMs = 25, long removalMs = 25, long factsMs = 0)
         {
-            var (priorClock, priorRemoved, priorChecking, priorPrecheck) = (TransactionData.ProposalMilliseconds, MempoolEvictionUtility.NoteRemovedForTests, TransactionData.FullCheckingForTests, TransactionData.PrecheckingForTests);
+            var (priorClock, priorRemoved, priorChecking, priorPrecheck, priorFacts) = (TransactionData.ProposalMilliseconds, MempoolEvictionUtility.NoteRemovedForTests, TransactionData.FullCheckingForTests, TransactionData.PrecheckingForTests, CandidateFacts.ReadingForTests);
             long clock = 0;
             TransactionData.ProposalMilliseconds = () => Interlocked.Read(ref clock);
             MempoolEvictionUtility.NoteRemovedForTests = () => Interlocked.Add(ref clock, removalMs);
             TransactionData.FullCheckingForTests = _ => Interlocked.Add(ref clock, fullCheckMs);
             TransactionData.PrecheckingForTests = _ => Interlocked.Add(ref clock, precheckMs);
-            return new Restore(() => (TransactionData.ProposalMilliseconds, MempoolEvictionUtility.NoteRemovedForTests, TransactionData.FullCheckingForTests, TransactionData.PrecheckingForTests) = (priorClock, priorRemoved, priorChecking, priorPrecheck));
+            if (factsMs > 0) CandidateFacts.ReadingForTests = _ => Interlocked.Add(ref clock, factsMs);
+            return new Restore(() => (TransactionData.ProposalMilliseconds, MempoolEvictionUtility.NoteRemovedForTests, TransactionData.FullCheckingForTests, TransactionData.PrecheckingForTests, CandidateFacts.ReadingForTests) = (priorClock, priorRemoved, priorChecking, priorPrecheck, priorFacts));
         }
 
         private static List<string> LaneOrder(MempoolSizeUtility.Lane lane) =>
@@ -450,14 +451,15 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Removing dead candidates has an allowance of its own at the end of the proposal: with every full check taking the whole
-        /// time, at least MinRemovalsPerBlock dead ones still leave the pool. A second proposal at the same tip does not judge
-        /// them again (their verdict is kept with their facts).
+        /// Removing dead candidates has an allowance of its own at the end of the proposal: with each full check taking a
+        /// quarter of the lanes' time, at least MinRemovalsPerBlock dead ones still leave the pool. A second proposal at the same
+        /// tip does not judge them again (their verdict is kept with their facts). (Past the whole proposal's time the removals
+        /// keep only their own share: AProposalWithEveryPartUsedUp_EndsWithinItsWholeTime.)
         /// </summary>
         [Fact]
         public async Task DeadRowsGoDownInEveryProposal_AndTheirVerdictIsKeptWhileTheTipStands()
         {
-            using var slow = SlowRemovalsAndChecks(precheckMs: 1, fullCheckMs: MempoolSizeUtility.ProposalTimeMs);
+            using var slow = SlowRemovalsAndChecks(precheckMs: 1, fullCheckMs: MempoolSizeUtility.ProposalTimeMs / 4, removalMs: 2);
             var now = TimeUtil.GetTime();
             var dead = Enumerable.Range(0, 400).Select(i => Paying(Funded(), now - Globals.MaxTxAgeSeconds - 600 + i)).ToList();
             foreach (var tx in dead) Pooled(tx);
@@ -1828,6 +1830,31 @@ namespace VerifiedXCore.Tests
                 Assert.True(false, "the marked payment was not taken");
             }
             finally { Globals.TypeDefinedFieldsHeight = prior; }
+        }
+
+        /// <summary>
+        /// Every part of a proposal used up on a slow machine's clock: facts to read for rows kept over a restart (50 ms each),
+        /// prechecks (5 ms), full checks (400 ms), removals of dead rows (25 ms), in every lane. The whole proposal, counted from its
+        /// start, takes no more than MempoolSizeUtility.MostProposalMs (8 s of the 12 s block) and the one step under way at a limit.
+        /// </summary>
+        [Fact]
+        public async Task AProposalWithEveryPartUsedUp_EndsWithinItsWholeTime()
+        {
+            var now = TimeUtil.GetTime();
+            var rows = new List<Transaction>();
+            rows.AddRange(Enumerable.Range(0, 400).Select(i => Paying(Funded(), now - Globals.MaxTxAgeSeconds - 400 + i))); // dead
+            rows.AddRange(Enumerable.Range(0, 200).Select(i => Paying(Funded(), now - 300 + i)));
+            rows.AddRange(Enumerable.Range(0, 60).Select(i => Recover(NewReserve(), 0, timestamp: now - 200 + i)));
+            rows.AddRange(Enumerable.Range(0, 60).Select(i => TokenCall(Funded(), "0123456789abcdef0123456789abcd5" + (i % 10) + ":1790600001", "xSomeone", now - 100 + i)));
+            foreach (var tx in rows) { Pooled(tx); MempoolEvictionUtility.NoteInserted(tx); } // counted, so each removal costs its time
+            foreach (var tx in rows.Where((_, i) => i % 20 == 0)) CandidateFacts.Forget(tx.Hash); // some kept over a restart: their facts to read
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            using var slow = SlowRemovalsAndChecks(precheckMs: 5, fullCheckMs: 400, removalMs: 25, factsMs: 50);
+            var start = TransactionData.ProposalMilliseconds();
+            await TransactionData.ProcessTxPool();
+            var took = TransactionData.ProposalMilliseconds() - start;
+            Assert.True(took <= MempoolSizeUtility.MostProposalMs + 400, $"{took} ms");
+            Assert.Equal(Globals.BlockTime * 2 / 3, MempoolSizeUtility.MostProposalMs);
         }
     }
 }

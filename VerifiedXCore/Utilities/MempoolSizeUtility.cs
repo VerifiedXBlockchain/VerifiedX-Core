@@ -112,6 +112,21 @@ namespace VerifiedXCore.Utilities
         public static long ProposalTimeMs => Globals.BlockTime / 3;
 
         /// <summary>
+        /// The most a whole proposal takes (TransactionData.ProcessTxPool), all of it counted from its start on its clock: two thirds
+        /// of the block time (8 s of 12 s). Its parts, each with a limit of its own: loading the pool, reading the facts of rows
+        /// it holds none of (at most <see cref="FactsReadMsPerProposal"/>) and ordering the lanes, counted in the lanes' time; the
+        /// lanes' checks (their parts of <see cref="ProposalTimeMs"/>); the removal of dead rows (<see cref="RemovalMsPerBlock"/>);
+        /// and the closing passes over what was taken (<see cref="ClosingPassesMs"/>, the block's own rows). Whatever each part
+        /// used, no candidate is looked at once <see cref="MostProposalMs"/> less the removals' and the closing passes' time has
+        /// gone, and past that less the closing passes' time the removals take only their own share: so only the step under way
+        /// when the checks' limit is reached (one full check) may run past it.
+        /// </summary>
+        public static long MostProposalMs => Globals.BlockTime * 2 / 3;
+
+        /// <summary>The time the proposal keeps for its closing passes at the end (<see cref="MostProposalMs"/>).</summary>
+        public const long ClosingPassesMs = 500;
+
+        /// <summary>
         /// The allowance one proposal has for removing the candidates its prechecks found dead, at its end, which nothing else
         /// uses: at least <see cref="MinRemovalsPerBlock"/> rows, then up to <see cref="MaxRemovalsPerBlock"/> rows or
         /// <see cref="RemovalMsPerBlock"/> ms. Node-local.
@@ -339,9 +354,13 @@ namespace VerifiedXCore.Utilities
             public long Checks(Lane lane) => _checks[(int)lane];
 
             /// <summary>Whether a lane may look at no more candidates: in its own part, or (<paramref name="ownPart"/> false) in what all lanes left.</summary>
+            /// <summary>Whether the whole proposal's time for looking at candidates is gone (<see cref="MostProposalMs"/>); set by the proposal.</summary>
+            public Func<bool>? PastTheChecksDeadline { get; set; }
+
             public bool Spent(Lane lane, bool ownPart)
             {
                 var i = (int)lane;
+                if (PastTheChecksDeadline?.Invoke() == true) return true;
                 return ownPart
                     ? _checks[i] >= PartOf(MaxCandidatesCheckedPerBlock, lane) || _rows[i] >= PartOf(MaxRowsLookedAtPerBlock, lane) || _ms[i] >= PartOf(ProposalTimeMs, lane)
                     : _checks.Sum() >= MaxCandidatesCheckedPerBlock || _rows.Sum() >= MaxRowsLookedAtPerBlock || _ms.Sum() >= ProposalTimeMs;
