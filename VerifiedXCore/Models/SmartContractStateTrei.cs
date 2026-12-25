@@ -237,12 +237,20 @@ namespace VerifiedXCore.Models
             var txContracts = allContracts.Where(contract => VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Names(contract, address));
 
             // Combine and return results
-            var result = ownerContracts.Union(txContracts).Distinct();
-            if (result.Any())
-                return result;
-
-            return null;
+            var result = ownerContracts.Concat(txContracts).Select(contract => contract.Id).Distinct().ToList();
+            return result.Count > 0 ? OneByOne(result) : null;
         }
+
+        /// <summary>
+        /// The contracts with these ids, each read as it is asked for. For who reads their code, or waits, between them: a query of the
+        /// state left open meanwhile holds up a block that waits for all of them (DbContext.CheckPoint), and a store has a limited number.
+        /// </summary>
+        internal static IEnumerable<SmartContractStateTrei> OneByOne(IEnumerable<long> ids) =>
+            ids.Select(id => GetSCST()?.FindById(id)).Where(contract => contract != null).Select(contract => contract!);
+
+        /// <summary>Every contract, by <see cref="OneByOne"/>.</summary>
+        internal static IEnumerable<SmartContractStateTrei> All() =>
+            OneByOne(GetSCST()?.Query().Select(x => new { x.Id }).ToEnumerable().Select(x => x.Id).ToList() ?? new List<long>());
 
         public static void SaveSmartContract(SmartContractStateTrei scMain)
         {

@@ -306,6 +306,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 case TransactionType.FINALITY_VOTES:
                 {
                     var votes = VerifiedXCore.Services.Finality.Parse(tx.Data, height);
+                    // As a vote posted alone (FinalityVotePool.Receive): no signature is this long, and checking one takes longer the longer it is.
+                    if (admission && votes?.Any(v => v.Signature.Length > VerifiedXCore.Services.BlockStaging.MaxAttestationSignatureChars) == true)
+                        return (false, "Finality votes refused: a vote's signature is too long.");
                     // A vote already held is refused before any vote is checked, as a report's copy is: a held
                     // transaction's votes wrapped anew, or some of them, carried a signature check each.
                     if (admission && votes != null && FinalityVotesInMempool(votes, tx.Hash))

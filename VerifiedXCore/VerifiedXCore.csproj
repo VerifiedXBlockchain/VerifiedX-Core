@@ -54,6 +54,9 @@
     <PackageReference Include="Microsoft.AspNetCore.Mvc.Versioning" Version="5.0.0" />
     <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="6.0.14" />
     <PackageReference Include="Microsoft.Extensions.Hosting" Version="6.0.1" />
+    <!-- Checks and makes the node's signatures. All nodes must judge a signature alike, so its version is named here, exactly,
+         and does not follow the package that also brings it in (Nethereum). Compare the two checks (Ecdsa) before changing it. -->
+    <PackageReference Include="NBitcoin.Secp256k1" Version="[3.1.1]" />
     <PackageReference Include="Nethereum.Web3" Version="4.21.4" />
     <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
     <PackageReference Include="Spectre.Console" Version="0.46.0" />
