@@ -1033,7 +1033,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static void SaveWithdrawal(VaultWithdrawalRow row, LiteDatabase? db, bool reasonOnly)
         {
             if (!reasonOnly) BtcWithdrawals.DropNote(row.Ref);
-            BtcWithdrawals.RowSaved(row.Ref);
+            BtcWithdrawals.RowSaved(row);
             // No figure of a vault's held coins reads a withdrawal row (HeldCoinsVersion).
             if (!(reasonOnly && row.State == VaultWithdrawalState.Waiting)) NoteWritten(keepsHeldCoins: true);
             // What is noted of its coins goes when it is no longer fixed on them, and is noted again when it is again.

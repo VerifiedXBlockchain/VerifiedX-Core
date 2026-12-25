@@ -11,8 +11,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// after it is saved.
         /// Kept are only these answers, copied as the row is read, never the row: a caller that changes a row reads it for
         /// itself. They are what reading the store now would give: a row's saving drops its answers (<see cref="RowSaved"/>),
-        /// and a write by any other thread drops them all. So the same rows are settled, voided and freed in the same order.
-        /// They live in memory, within one step of a block's apply, on its thread.
+        /// and a write by any other thread drops them all (but for why a waiting row waits, which none of them says). So the same
+        /// rows are settled, voided and freed in the same order. They live in memory, within one step of a block's apply, on its thread.
         /// </summary>
         private sealed class RowReads
         {
@@ -23,6 +23,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public readonly Dictionary<string, HashSet<string>?> Holds = new(StringComparer.Ordinal);
             /// <summary>By vault and transaction, the rows with a pin of it.</summary>
             public readonly Dictionary<(string Vault, string Txid), List<PinnedByRead>> PinnedBy = new();
+            /// <summary>How the database compares references.</summary>
+            public Collation Collation => _collation ??= (Db ?? BtcAttestStore.Db).Collation;
+            private Collation? _collation;
         }
 
         /// <summary>A row with a pin of a transaction, as <see cref="BtcAttestStore.WithdrawalsPinnedBy"/> gave it.</summary>
@@ -35,6 +38,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>As many rows' coins are kept at once: no step needs more together, and past it they are only read again.</summary>
         private const int MostRowReadsKept = 1_000;
+        /// <summary>And as many transactions' rows: a report goes through its transactions one after the other.</summary>
+        private const int MostPinnedByKept = 16;
 
         [ThreadStatic] private static RowReads? _rowReads;
 
@@ -70,14 +75,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
-        /// A withdrawal's row is being saved (<see cref="BtcAttestStore.SaveWithdrawal(VaultWithdrawalRow, LiteDatabase?)"/>): what was read of it is read again. A row whose coins
-        /// were not kept under this very reference may be kept under one the database takes for the same: then all are.
+        /// A withdrawal's row is being saved (<see cref="BtcAttestStore.SaveWithdrawal(VaultWithdrawalRow, LiteDatabase?)"/>): what was
+        /// read of it is read again. A row whose coins were not kept under this very reference may be kept under one the database
+        /// takes for the same: then all are. Of the transactions, those it has, and those it had under such a reference.
         /// </summary>
-        internal static void RowSaved(string reference)
+        internal static void RowSaved(VaultWithdrawalRow row)
         {
             if (_rowReads is not { } reads) return;
-            if (!reads.Holds.Remove(reference)) reads.Holds.Clear();
-            reads.PinnedBy.Clear();
+            if (!reads.Holds.Remove(row.Ref)) reads.Holds.Clear();
+            foreach (var (key, rows) in reads.PinnedBy)
+                if (row.Pins.Any(p => p.Txid == key.Txid) || rows.Any(r => reads.Collation.Compare(r.Ref, row.Ref) == 0))
+                    reads.PinnedBy.Remove(key);
         }
 
         /// <summary>Rows were saved together (<see cref="BtcAttestStore.SaveWaitingReasons"/>): all are read again.</summary>
@@ -128,11 +136,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 .Select(r => new PinnedByRead(r.Ref, r.State, r.SettledTxid,
                     r.Pins.Where(p => !p.IsRelease && p.Txid == txid).Select(p => p.Inputs.ToHashSet(StringComparer.Ordinal)).ToList()))
                 .OrderBy(r => r.Ref, StringComparer.Ordinal).ToList();
-            if (reads != null) reads.PinnedBy[(vault, txid)] = rows;
+            if (reads == null) return rows;
+            if (reads.PinnedBy.Count >= MostPinnedByKept) reads.PinnedBy.Clear();
+            reads.PinnedBy[(vault, txid)] = rows;
             return rows;
         }
 
-        /// <summary>Whether these rows still stand as they were read: nothing kept was dropped since.</summary>
+        /// <summary>Whether these rows still stand as they were read: this very list is still the one kept for the transaction.</summary>
         private static bool StillStand(List<PinnedByRead> rows, string vault, string txid, LiteDatabase? db) =>
             RowReadsOf(db) is { } reads && reads.PinnedBy.TryGetValue((vault, txid), out var kept) && ReferenceEquals(kept, rows);
     }

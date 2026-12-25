@@ -4,6 +4,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using NBitcoin;
 using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Bitcoin.Models;
 using Xunit;
 using BtcTx = NBitcoin.Transaction;
 
@@ -55,7 +56,7 @@ namespace VerifiedXCore.Tests
         /// release. Others hold some of the same coins: they lose their transactions and, with the last, are closed, and their coins go
         /// to whoever else still holds them, or are free. One of those holders loses a transaction earlier in the block, and one is
         /// closed later in it: each coin ends as the withdrawals' rows say at the end. Each row is read a few times, not
-        /// again for each of its coins, and the vault's totals are not read for each coin that is freed.
+        /// again for each of its coins or for each other one closed, and the vault's totals are not read for each coin that is freed.
         /// </summary>
         [Fact]
         public async Task AReportOfManyCoins_LeavesEveryCoinWithWhoeverStillHoldsIt_AndReadsEachRowAFewTimes()
@@ -85,6 +86,7 @@ namespace VerifiedXCore.Tests
                 var closed = AlsoFixedOn(paid, "closed", Of(raised, 7).Concat(Own(0, 16)).Concat(Own(17, 79)).ToArray());
                 var closedLater = AlsoFixedOn(paid, "closed-later", Of(released, 5).Concat(Own(0, 10)).ToArray());
                 var stays = AlsoFixedOn(paid, "stays", Own(10, 15).Concat(Own(79, 80)).ToArray());
+                var ofOneCoin = Enumerable.Range(10, 40).Select(i => AlsoFixedOn(paid, $"of-one-coin-{i}", Of(paid, i))).ToList();
 
                 var height = _btc.Mine(new[] { paid.Pins[0], raised.Pins[1], released.Pins[1] }.Select(p => BtcTx.Parse(p.TxHex, Network.Main)).ToArray());
                 _btc.MineEmpty(BtcAttestRules.Depth);
@@ -105,7 +107,7 @@ namespace VerifiedXCore.Tests
                 Assert.Equal((VaultWithdrawalState.Settled, paid.Pins[0].Txid), (Row(asks[0], vault.Uid).State, Row(asks[0], vault.Uid).SettledTxid));
                 Assert.Equal((VaultWithdrawalState.Settled, raised.Pins[1].Txid), (Row(asks[1], vault.Uid).State, Row(asks[1], vault.Uid).SettledTxid));
                 Assert.Equal(VaultWithdrawalState.Released, Row(asks[2], vault.Uid).State);
-                foreach (var reference in new[] { allTheSame, closed, closedLater }) Assert.Equal(VaultWithdrawalState.Void, BtcAttestStore.Withdrawal(reference)!.State);
+                foreach (var reference in ofOneCoin.Append(allTheSame).Append(closed).Append(closedLater)) Assert.Equal(VaultWithdrawalState.Void, BtcAttestStore.Withdrawal(reference)!.State);
                 Assert.Equal(new[] { true, false }, BtcAttestStore.Withdrawal(losesOne)!.Pins.Select(p => p.Dead));
                 Assert.Equal((VaultWithdrawalState.Pinned, VaultWithdrawalState.Pinned), (BtcAttestStore.Withdrawal(losesOne)!.State, BtcAttestStore.Withdrawal(stays)!.State));
 
@@ -136,7 +138,7 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(free.Concat(fixedOn).Where(c => c.BacksNothing).Sum(c => c.ValueSats), total.UnbackedSats);
                 Assert.Equal(2 * 10_100, total.UnbackedSats);
 
-                Assert.InRange(read.Rows - plain.Rows, 8, 100);                                             // was eight for each coin after a withdrawal's first, and more for a shared one
+                Assert.InRange(read.Rows - plain.Rows, 8, 75);                                             // was eight for each coin after a withdrawal's first, and more for a shared one
                 Assert.InRange(read.Totals - plain.Totals, 3 * coins, 3 * coins + 30);                      // the spent coins', one by one; was one more for each coin freed
             }
             finally { (Globals.ReplacementRealSizeHeight, Globals.SharedCoinReplacementHeight) = prior; }
@@ -144,36 +146,100 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A withdrawal of fifty coins is closed by another spend of one of them, Bitcoin drops that spend, and the withdrawal's own
-        /// transaction confirms: paid, though nothing was owed any more. That is written on it once, and its row is
-        /// not read again for each coin.
+        /// transaction confirms: paid, though nothing was owed any more. That is written on it once, the payment is not kept for a
+        /// later request, and the row is not read again for each coin.
         /// </summary>
         [Fact]
         public async Task AClosedWithdrawalOfManyCoinsPaidAfterAll_IsWrittenDownOnce_AndReadAFewTimes()
         {
-            await Start();
+            var prior = Globals.VreeActivationHeight;
+            Globals.VreeActivationHeight = 1;                                                               // a payment nothing answers to is kept for a request
+            try
+            {
+                await Start();
+                var (vault, asked, pin) = await FixedOnManyCoins();
+                var elsewhere = pin.Inputs[20];
+                var at = await MineAndReport(Pay(new[] { new OutPoint(uint256.Parse(elsewhere[..64]), uint.Parse(elsewhere[65..])) }, (new Key().PubKey.WitHash.ScriptPubKey, 9_000L)));
+                Assert.Equal(VaultWithdrawalState.Void, Row(asked, vault).State);
+                await Reorganise(at - 1);
+                Assert.Equal(VaultWithdrawalState.Void, Row(asked, vault).State);
+                Assert.All(pin.Inputs, o => Assert.Equal((VaultCoinStatus.Unspent, null), (BtcAttestStore.Coin(o)!.Status, BtcAttestStore.Coin(o)!.PinnedToRef)));
+
+                var counts = CountedAttestStore.Install();
+                await Confirm(pin);
+                var row = Row(asked, vault);
+                Assert.Equal(VaultWithdrawalState.Void, row.State);
+                Assert.Equal(new[] { pin.Txid }, row.UnowedPaymentTxids);
+                Assert.Null(BtcAttestStore.Payment(pin.Txid, vault));
+                Assert.All(pin.Inputs, o => Assert.Equal(VaultCoinStatus.Spent, BtcAttestStore.Coin(o)!.Status));
+                Assert.InRange(counts.Documents(BtcAttestStore.Withdrawals), 1, 20);                        // was eight for each coin
+            }
+            finally { Globals.VreeActivationHeight = prior; }
+        }
+
+        /// <summary>
+        /// A closed withdrawal and an open one have the same transaction and hold none of its fifty coins. Bitcoin confirms it: it pays
+        /// the open one, whichever was written first, and so the closed one was not paid for nothing.
+        /// </summary>
+        [Theory]
+        [InlineData("closed", "open")]
+        [InlineData("open", "closed")]
+        public async Task ATransactionOfWithdrawalsThatHoldNoneOfItsCoins_PaysTheOpenOne_AndIsNotUnowedToTheClosedOne(string writtenFirst, string writtenNext)
+        {
+            var prior = (Globals.SharedCoinReplacementHeight, Globals.VreeActivationHeight);
+            Globals.SharedCoinReplacementHeight = 0;
+            Globals.VreeActivationHeight = 1;
+            try
+            {
+                await Start();
+                var (vault, asked, pin) = await FixedOnManyCoins();
+                var like = Row(asked, vault);
+                like.State = VaultWithdrawalState.Void;
+                BtcAttestStore.SaveWithdrawal(like);
+                foreach (var name in new[] { writtenFirst, writtenNext })
+                {
+                    VBTCWithdrawalRequest.Save(new VBTCWithdrawalRequest
+                    {
+                        RequestorAddress = Minter.Address, OriginalRequestTime = 1, OriginalSignature = name, OriginalUniqueId = name, Timestamp = 1, SmartContractUID = vault, Amount = 0.005M,
+                        BTCDestination = BtcDest, FeeRate = 1, TransactionHash = name, Status = VBTCWithdrawalStatus.Requested,
+                    }, true);
+                    BtcAttestStore.SaveWithdrawal(new VaultWithdrawalRow
+                    {
+                        Ref = $"{name}|{vault}", RequestHash = name, SmartContractUID = vault, AmountSats = like.AmountSats, FeeRate = 1, RequestVfxHeight = 1,
+                        State = name == "open" ? VaultWithdrawalState.Waiting : VaultWithdrawalState.Void,
+                        DestinationScriptHex = like.DestinationScriptHex, Requester = like.Requester,
+                        Pins = new List<VaultPin> { new() { Txid = pin.Txid, TxHex = pin.TxHex, Inputs = pin.Inputs.ToList(), FeeRate = 1, FeeSats = pin.FeeSats, DestinationSats = pin.DestinationSats, PinnedAtVfxHeight = 1, Dead = true } },
+                    });
+                }
+                foreach (var outpoint in pin.Inputs)
+                {
+                    var (free, was) = (BtcAttestStore.Coin(outpoint)!, BtcAttestStore.Coin(outpoint)!);
+                    (free.Status, free.PinnedToRef) = (VaultCoinStatus.Unspent, null);
+                    BtcAttestStore.SaveCoin(free, was);
+                }
+
+                await Confirm(pin);
+                var (open, closed) = (BtcAttestStore.Withdrawal($"open|{vault}")!, BtcAttestStore.Withdrawal($"closed|{vault}")!);
+                Assert.Equal((VaultWithdrawalState.Settled, pin.Txid), (open.State, open.SettledTxid));
+                Assert.Equal((VaultWithdrawalState.Void, VaultWithdrawalState.Void), (closed.State, Row(asked, vault).State));
+                Assert.All(new[] { open, closed, Row(asked, vault) }, r => Assert.Null(r.UnowedPaymentTxids));
+                Assert.Null(BtcAttestStore.Payment(pin.Txid, vault));
+            }
+            finally { (Globals.SharedCoinReplacementHeight, Globals.VreeActivationHeight) = prior; }
+        }
+
+        /// <summary>A withdrawal fixed on fifty small coins, in a vault whose only large coin another one holds.</summary>
+        private async Task<(string Vault, VerifiedXCore.Models.Transaction Asked, VaultPin Pin)> FixedOnManyCoins()
+        {
             const int coins = 50;
             var vault = await CreateVault(H1 + 1, keyHolders: Signers);
             await Deposit(vault.Script, 500_000_000);
-            await Mine(Request(vault.Uid, 0.001M, feeRate: 100));                                           // holds the only large coin
+            await Mine(Request(vault.Uid, 0.001M, feeRate: 100));
             AddCoins(vault.Uid, coins, "asked");
             var asked = await Mine(Request(vault.Uid, 0.005M, feeRate: 1));
             var pin = Row(asked, vault.Uid).Pins.Single();
             Assert.Equal(coins, pin.Inputs.Count);
-
-            var elsewhere = pin.Inputs[20];
-            var at = await MineAndReport(Pay(new[] { new OutPoint(uint256.Parse(elsewhere[..64]), uint.Parse(elsewhere[65..])) }, (new Key().PubKey.WitHash.ScriptPubKey, 9_000L)));
-            Assert.Equal(VaultWithdrawalState.Void, Row(asked, vault.Uid).State);
-            await Reorganise(at - 1);
-            Assert.Equal(VaultWithdrawalState.Void, Row(asked, vault.Uid).State);
-            Assert.All(pin.Inputs, o => Assert.Equal((VaultCoinStatus.Unspent, null), (BtcAttestStore.Coin(o)!.Status, BtcAttestStore.Coin(o)!.PinnedToRef)));
-
-            var counts = CountedAttestStore.Install();
-            await Confirm(pin);
-            var row = Row(asked, vault.Uid);
-            Assert.Equal(VaultWithdrawalState.Void, row.State);
-            Assert.Equal(new[] { pin.Txid }, row.UnowedPaymentTxids);
-            Assert.All(pin.Inputs, o => Assert.Equal(VaultCoinStatus.Spent, BtcAttestStore.Coin(o)!.Status));
-            Assert.InRange(counts.Documents(BtcAttestStore.Withdrawals), 1, 60);                            // was eight for each coin
+            return (vault.Uid, asked, pin);
         }
     }
 }
