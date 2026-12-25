@@ -291,6 +291,38 @@ namespace VerifiedXCore.Tests
             Assert.Equal(0M, (await Check()).NotCounted);
         }
 
+        /// <summary>
+        /// The servers take longer to refuse the history, or to send one that is too long, than a pass that fills a block waits. The next pass does not
+        /// ask for it again and gets on without. One that did not answer at all is asked again.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task WithoutAHistory_ASlowRefusalIsHeardOnce(bool tooLong)
+        {
+            (_server.NoHistory, _server.HistoryDelayMs, LookupAllowance.MostMsOfAFill) = (true, 700, 600);
+            if (tooLong) _server.LongHistory = new string('0', 10_600_000);
+            Completed(Withdrawal(3, 100));
+            var passes = 0;
+            for (decimal? found = null; found == null; passes++)
+            {
+                Assert.True(passes < 10, "it does not get on");
+                _server.Settings.CooldownUntilUtc = DateTime.MinValue; // (a history that is too long puts the server aside for a moment)
+                using (ElectrumCheckScope.Enter(ElectrumCheckMode.BlockProposal))
+                    found = await NotYetCountedAmountAsync(_vault, Height);
+                Assert.Equal((found == null ? null : 0M, 1), (found, _server.Histories));
+                if (passes == 0) Assert.Equal((null, 0), (found, _server.Asked.Count));
+            }
+
+            DepositBalanceLookup.ClearCache();
+            _server.Settings.CooldownUntilUtc = DateTime.MinValue;
+            (_server.Silent, _server.HistoryDelayMs) = (true, 0);
+            Assert.Null(await DepositBalanceLookup.GetHistoryAsync(Vault.ToString()));
+            _server.Settings.CooldownUntilUtc = DateTime.MinValue;
+            (_server.Silent, _server.NoHistory) = (false, false);
+            Assert.NotEmpty((await DepositBalanceLookup.GetHistoryAsync(Vault.ToString()))!.Heights);
+        }
+
         /// <summary>One check of the vault in each pass that fills a block, until it has an answer.</summary>
         private async Task Fill(decimal until, int passes)
         {
@@ -735,7 +767,12 @@ namespace VerifiedXCore.Tests
             public long Balance { get; set; }
             public bool NoBalance { get; set; }
             public bool NoHistory { get; set; }
+            /// <summary>Given in place of the refusal when there is no history.</summary>
+            public string? LongHistory { get; set; }
             public int DelayMs { get; set; }
+            public int HistoryDelayMs { get; set; }
+            /// <summary>Hangs up in place of any answer.</summary>
+            public bool Silent { get; set; }
             /// <summary>Left out of the histories.</summary>
             public string? Hidden { get; set; }
             /// <summary>What was just mined is listed as waiting too, before its block (true) or after it.</summary>
@@ -760,7 +797,7 @@ namespace VerifiedXCore.Tests
                                 || t.Value.Tx.Inputs.Any(i => _transactions.TryGetValue(i.PrevOut.Hash.ToString(), out var spent) && Its(spent.Tx.Outputs[(int)i.PrevOut.N]))))
                             .Select(t => new JObject { ["tx_hash"] = t.Key, ["height"] = t.Value.Confirmations < 1 ? 0 : Tip - t.Value.Confirmations + 1 }).ToList();
                         var waiting = listed.Where(t => ListsTwice != null && (int)t["height"]! == Tip).Select(t => new JObject { ["tx_hash"] = t["tx_hash"], ["height"] = 0 }).ToList();
-                        return NoHistory ? null : new JArray(ListsTwice == true ? waiting.Concat(listed) : listed.Concat(waiting));
+                        return NoHistory ? LongHistory : new JArray(ListsTwice == true ? waiting.Concat(listed) : listed.Concat(waiting));
                     case "blockchain.transaction.get":
                         var (txid, verbose) = ((string)p[0]!, p.Count > 1 && (bool)p[1]!);
                         Asked.Enqueue((txid, verbose));
@@ -785,7 +822,9 @@ namespace VerifiedXCore.Tests
                         var reply = new JObject { ["jsonrpc"] = "2.0", ["id"] = request["id"] };
                         if (Answer((string?)request["method"], (JArray)request["params"]!) is { } result) reply["result"] = result;
                         else reply["error"] = new JObject { ["code"] = 2, ["message"] = "not found" };
+                        if (Silent) return;
                         if (DelayMs > 0) await Task.Delay(DelayMs);
+                        if (HistoryDelayMs > 0 && (string?)request["method"] == "blockchain.scripthash.get_history") await Task.Delay(HistoryDelayMs);
                         var bytes = Encoding.UTF8.GetBytes(reply.ToString(Newtonsoft.Json.Formatting.None) + "\n");
                         Interlocked.Add(ref _bytesGiven, bytes.Length);
                         await ssl.WriteAsync(bytes);

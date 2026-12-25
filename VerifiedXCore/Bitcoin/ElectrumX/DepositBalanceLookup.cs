@@ -93,6 +93,14 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         internal static int HistoriesForTests { get { lock (_histories) return _histories.Count; } }
 
         /// <summary>
+        /// How long a server that refused an address's history is not asked for it again. A refusal can take as long as a pass may wait, and a
+        /// pass that begins with one each time would never get to what is asked without a history.
+        /// </summary>
+        private static readonly TimeSpan RefusedTtl = TimeSpan.FromMinutes(10);
+        private const int MostRefusals = 1_000;
+        private static readonly Dictionary<(string Address, string Server), DateTime> _refused = new();
+
+        /// <summary>
         /// The transactions of an address from the best server that gives them, remembered as long as a balance is. Null when none does:
         /// a server gives no history that is longer than it allows (500 transactions with some, 10,000 or more with most).
         /// </summary>
@@ -109,6 +117,10 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                     if (_histories.TryGetValue(address, out var kept) && DateTime.UtcNow - kept.AtUtc < CacheTtl && candidates.Any(s => s.Label == kept.Server))
                         return kept;
 
+            lock (_histories)
+                candidates.RemoveAll(s => _refused.TryGetValue((address, s.Label), out var at) && DateTime.UtcNow - at < RefusedTtl);
+            if (candidates.Count == 0)
+                return null;
             if (allowance is { Another: false })
                 return DepositHistory.NotAsked;
             var destination = VerifiedXCore.Utilities.BoundedDecode.BitcoinAddress(address, Globals.BTCNetwork);
@@ -117,6 +129,8 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             {
                 var rows = await c.GetHistory(destination);
                 if (c.LastCallSucceeded) Interlocked.Add(ref bytes, c.LastAnswerBytes);
+                // It said no, or began one that is longer than is read here. (One that did not answer may the next time.)
+                else if (c.LastCallAnswered || c.LastAnswerBytes > Client.MaxResponseSize) Refused(address, s.Label);
                 return rows;
             }));
             allowance?.TookAHistory(Interlocked.Read(ref bytes), Environment.TickCount64 - from);
@@ -140,6 +154,18 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                 _histories[address] = history;
             }
             return history;
+        }
+
+        private static void Refused(string address, string server)
+        {
+            lock (_histories)
+            {
+                foreach (var old in _refused.Where(r => DateTime.UtcNow - r.Value >= RefusedTtl).Select(r => r.Key).ToList())
+                    _refused.Remove(old);
+                if (_refused.Count >= MostRefusals)
+                    _refused.Clear();
+                _refused[(address, server)] = DateTime.UtcNow;
+            }
         }
 
         /// <summary>
@@ -186,7 +212,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         internal static void ClearCache()
         {
             _cache.Clear();
-            lock (_histories) _histories.Clear();
+            lock (_histories) { _histories.Clear(); _refused.Clear(); }
         }
 
         private static Task<(bool Ok, decimal Btc)> QueryElectrumAsync(ClientSettings server, string address)

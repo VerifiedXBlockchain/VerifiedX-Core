@@ -22,7 +22,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         protected readonly string? CertSha256;
         protected TcpClient? TcpClient;
         protected Stream? Stream;
-        private const int MaxResponseSize = 10 * 1024 * 1024; // 10 MB max response size
+        internal const int MaxResponseSize = 10 * 1024 * 1024; // 10 MB max response size
         public static Version CurrentVersion;
         protected bool IsConnected;
         protected static NBitcoin.Network Network;
