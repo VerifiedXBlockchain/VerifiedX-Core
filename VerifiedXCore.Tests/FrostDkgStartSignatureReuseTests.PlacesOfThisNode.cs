@@ -524,14 +524,15 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The priority fee is paid, and then a validator says that this network has as many ceremonies there as it may. The creation waits as
-        /// long as the fee counts at the validators, and no longer: they would ask for it again. Nor does the last of a web wallet's few starts wait
-        /// to the end of the time then: the fee counts for some blocks only.
+        /// long as the fee counts at the validators, and no longer: they would ask for it again. Smaller fees, of anything else the owner sent, win no
+        /// place and don't make it wait. Nor does the last of a web wallet's few starts wait to the end of the time then: the fee counts for some blocks only.
         /// </summary>
         [Theory]
         [InlineData(true, false)]
         [InlineData(false, false)]
+        [InlineData(false, false, 0.5)]
         [InlineData(true, true)]
-        public async Task AfterTheFeeIsPaid_ACreationWaitsOnlyWhileItCounts(bool counts, bool fewStarts)
+        public async Task AfterTheFeeIsPaid_ACreationWaitsOnlyWhileItCounts(bool counts, bool fewStarts, double otherFees = 0)
         {
             using var waits = new Waits();
             var owner = FundedKey();
@@ -546,7 +547,7 @@ namespace VerifiedXCore.Tests
             });
             var uid = FrostDkgAttestation.NewContractUid(owner.Address);
             var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, all, 51, participantShortfall: AllOfFour,
-                payPriorityFee: () => { paid++; if (counts) room.Paid = FrostSessionStorage.DkgPriorityFeePerPlace; return Task.FromResult(true); },
+                payPriorityFee: () => { paid++; room.Paid = counts ? FrostSessionStorage.DkgPriorityFeePerPlace : (decimal)otherFees; return Task.FromResult(true); },
                 preSignedAuths: fewStarts ? SignedBeforehand(owner, uid, CoordinatorKeyFor(uid)).Take(3).ToList() : null);
             Assert.Equal((1, counts, counts), (paid, run.Result != null, waits.Seconds > 0));
             Assert.InRange(waits.Seconds, 0, 1.25 * FrostSessionStorage.DKG_UNPROGRESSED_SECONDS);
@@ -639,13 +640,15 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A wait begun while the fee counts ends with the block in which it counts no more: the next start is sent while validators
-        /// count it still. That is looked up once a block. A wait whose fee counts on goes to its end, and so does one before any is paid.
+        /// count it still. That is looked up once a block. Smaller fees of the owner's may count on: they win no place. A wait whose fee counts on goes
+        /// to its end, and so does one before any is paid.
         /// </summary>
         [Theory]
         [InlineData(true)]
         [InlineData(false)]
+        [InlineData(false, 0.5)]
         [InlineData(null)]
-        public async Task AWaitOnceTheFeeIsPaid_EndsWithTheBlockInWhichItCountsNoMore(bool? countsOn)
+        public async Task AWaitOnceTheFeeIsPaid_EndsWithTheBlockInWhichItCountsNoMore(bool? countsOn, double otherFees = 0)
         {
             var owner = FundedKey();
             using var room = new FewPlaces(owner.Address);
@@ -658,7 +661,7 @@ namespace VerifiedXCore.Tests
                 if (reads - readsBefore != (countsOn == null ? 0 : ((int)Math.Ceiling(seconds) - 1) / 10)) readsWrong++;
                 if (seconds % 10 != 0) return;
                 Globals.LastBlock = new VerifiedXCore.Models.Block { Height = Globals.LastBlock.Height + 1 };
-                if (seconds == 20 && countsOn == false) paid = 0M;
+                if (seconds == 20 && countsOn == false) paid = (decimal)otherFees;
             });
             var all = Enumerable.Range(0, 6).Select(i => new VBTCValidator { ValidatorAddress = $"xW{i}", IPAddress = "127.0.0.1" }).ToList();
             try

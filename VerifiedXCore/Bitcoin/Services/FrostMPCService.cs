@@ -731,6 +731,8 @@ namespace VerifiedXCore.Bitcoin.Services
             int? refusedSinceAWait = null;                                   // starts refused since the first wait for a place there; none once one began
             // What the owner paid that validators still count once a fee sent now is mined, and what they count with that fee.
             decimal PaidAlready() => VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.LeaderTicketAhead(ownerAddress, DkgPriorityFee.MinedWithinBlocks);
+            // Less than a place's price may count still, of anything else the owner sent: it wins no place.
+            bool WinsAPlace(decimal paid) => paid >= VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.DkgPriorityFeePerPlace;
             decimal PaidWithTheFee() => ownerChoseMore ? Math.Max(PaidAlready(), fee) : PaidAlready() + fee;
             var sendWholeSet = false;
             var feeAsked = payPriorityFee == null;                         // the fee is asked of the owner once, whether it could be paid or not
@@ -760,7 +762,7 @@ namespace VerifiedXCore.Bitcoin.Services
             }
             // Not past the time its owner's signatures are good for, nor once the fee it paid counts no more: neither start would be taken.
             var startsGoodUntil = StartsGoodUntil(preSignedAuths);
-            double LeftToWait() => feePaid && PaidAlready() <= 0M ? 0 : Math.Min(WaitForPlacesSeconds - waited, (startsGoodUntil - 30 - TimeUtil.GetTime()) ?? double.MaxValue);
+            double LeftToWait() => feePaid && !WinsAPlace(PaidAlready()) ? 0 : Math.Min(WaitForPlacesSeconds - waited, (startsGoodUntil - 30 - TimeUtil.GetTime()) ?? double.MaxValue);
             // It ends with the block in which the fee counts no more here: validators count it for some blocks after, and the next start is sent in these.
             async Task Wait(double seconds)
             {
@@ -772,7 +774,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     await WaitBetweenAttempts(TimeSpan.FromSeconds(Math.Min(1, left)));
                     if (!feePaid || Globals.LastBlock?.Height == tip) continue;
                     tip = Globals.LastBlock?.Height;                           // read once a block: it goes through those that the fee counts in
-                    if (PaidAlready() <= 0M) return;
+                    if (!WinsAPlace(PaidAlready())) return;
                 }
             }
             // Few starts signed beforehand: none is spent on asking a validator again at once that said its network has too many, if it can be waited for.
@@ -999,8 +1001,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 // One that names a higher fee than was paid is asked again too: a place comes free there for this one as ceremonies end.
                 var askAgain = feePaid && !outcome.Began && attempt - paidBefore < Math.Min(12, (attempts - 1 - spare) / 2) && ShortfallOf(participants.Count(v => keepPlaces.Contains(v.ValidatorAddress) && !CountsAsLost(v.ValidatorAddress))) == null;
                 var paidNow = feePaid || feeThatWins.Count > 0 ? PaidAlready() : 0M;
-                // Less than a place's price may count still: the fees of anything else the owner sent.
-                var feeLapsed = feePaid && paidNow < VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.DkgPriorityFeePerPlace;
+                var feeLapsed = feePaid && !WinsAPlace(paidNow);
                 foreach (var address in running.Select(v => v.ValidatorAddress))
                 {
                     var named = outcome.FeeThatWins.TryGetValue(address, out var wins);
@@ -1084,7 +1085,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 var named = FeeThatCompletes(paidAlready);
                 var withThoseThatAsk = FeeThatCompletes(paidAlready, withThoseThatAsk: true);
                 var enough = withThoseThatAsk ?? FeeThatCompletes(paidAlready, withThoseThatAsk: true, withPlacesGivenAway: true);
-                var aFeeCounts = paidAlready >= VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.DkgPriorityFeePerPlace;    // less may be of anything else the owner sent
+                var aFeeCounts = WinsAPlace(paidAlready);
                 // The most was paid, and it needs some that gave the place away. One that only asks for a fee did not refuse the most: that counts no more.
                 var paidTheMost = feeAsked && fee >= DkgPriorityFee.Most && withThoseThatAsk == null;
                 var refusedTheMost = paidTheMost && FeeThatCompletes(paidAlready, withPlacesGivenAway: true) == 0M;
