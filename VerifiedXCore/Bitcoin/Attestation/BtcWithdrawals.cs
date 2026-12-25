@@ -60,7 +60,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     case TransactionType.VBTC_V2_WITHDRAWAL_REQUEST:
                     {
-                        var outflows = VBTCService.GetVbtcV2WithdrawalOutflows(tx).Where(o => BtcAttestBalance.IsAttestedVault(Stored(o.ScUid))).ToList();
+                        var outflows = VBTCService.GetVbtcV2WithdrawalOutflows(tx, atHeight).Where(o => BtcAttestBalance.IsAttestedVault(Stored(o.ScUid))).ToList();
                         var watched = outflows.Select(o => o.ScUid).ToList();
                         if (watched.Count == 0) return null;
                         // A request is mined once. Mined again (a producer putting it in a block after the recent-blocks

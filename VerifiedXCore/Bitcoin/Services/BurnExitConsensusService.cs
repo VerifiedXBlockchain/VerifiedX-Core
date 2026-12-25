@@ -317,7 +317,8 @@ namespace VerifiedXCore.Bitcoin.Services
                         {
                             try
                             {
-                                var txObj = Newtonsoft.Json.Linq.JObject.Parse(tx.Data ?? "{}");
+                                // As written: a refund carries the destination text its burner named, whatever that says.
+                                var txObj = ConsensusData.ParseObjectNoDates(tx.Data ?? "{}");
                                 var burnTxHash = txObj["ExitBurnTxHash"]?.ToString() ??
                                                 txObj["BaseBurnTxHash"]?.ToString() ?? "";
                                 if (string.IsNullOrEmpty(burnTxHash)) continue;
