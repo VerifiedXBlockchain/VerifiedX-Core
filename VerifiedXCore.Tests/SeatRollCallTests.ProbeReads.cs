@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using VerifiedXCore.Controllers;
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
@@ -124,6 +125,71 @@ namespace VerifiedXCore.Tests
                 Assert.True(again.Rows.Sum(r => r.Records) <= Office.Count, string.Join("; ", again.Rows));
                 Assert.DoesNotContain(again.Rows, r => r.Collection is ValidatorSeats.Collection or Finality.VotesCollection or Finality.CheckpointsCollection);
             }
+        }
+
+        /// <summary>
+        /// The stalled tip's election, the electorate as of the last hundredth block and a caster's reach set are each computed from every
+        /// seat's bond. Asked for in turn, each is computed once.
+        /// </summary>
+        [Theory]
+        [InlineData(10)]
+        [InlineData(40)]
+        public async Task AnElectionAndTheElectorateAskedForInTurn_ReadNoSeatAgain(int seats)
+        {
+            var prior = Globals.SlashBurnHeight;
+            Globals.SlashBurnHeight = 1;
+            try
+            {
+                await StalledSince62(Heard.EveryVote, seats);
+                var count = Counting();
+                var tip = Globals.LastBlock;
+                var office = Office.Select(s => s.Address).ToHashSet(StringComparer.Ordinal);
+                Elect();
+                VreeElection.ClearCachesForTests();
+                async Task<List<Cost>> InTurn(string when) => new()
+                {
+                    await count($"{seats} seats, {when}, signature", () => { Assert.NotEmpty(Answered<VreeSignatureAnswer>(Api().GetElectionSignature(tip.Height, 0)).Signature); return Task.CompletedTask; }),
+                    await count($"{seats} seats, {when}, electorate", () => { Assert.Equal(seats - Office.Count, (int)JObject.Parse(Answered<object>(Api().GetElectorate()).ToString()!)["Electors"]!); return Task.CompletedTask; }),
+                    await count($"{seats} seats, {when}, reach set", () => { Assert.Equal(seats - Office.Count, VreeElection.ReachSetFor(tip.Height, tip.Hash, office)!.Electors.Count); return Task.CompletedTask; }),
+                };
+                static int Bonds(Cost cost) => cost.Rows.Where(r => r.Collection == ValidatorBond.Collection).Sum(r => r.Records);
+                Assert.All(await InTurn("first"), cost => Assert.True(Bonds(cost) >= seats - Office.Count));
+                foreach (var cost in (await InTurn("again")).Concat(await InTurn("and again")))
+                    Assert.True(Bonds(cost) <= 2 * Office.Count, string.Join("; ", cost.Rows)); // the signature looks at the committee it signs
+            }
+            finally { Globals.SlashBurnHeight = prior; }
+        }
+
+        /// <summary>
+        /// The electorate is asked for when a block is the tip and its state is not applied yet, and again after it. The block slashes a
+        /// seat: that seat is no elector in the second answer.
+        /// </summary>
+        [Fact]
+        public async Task AnElectorateReadBeforeTheTipsState_IsNotTheOneAfterIt()
+        {
+            var prior = Globals.SlashBurnHeight;
+            Globals.SlashBurnHeight = 1;
+            try
+            {
+                await NetworkWithCommittee();
+                await Through(699);
+                var slashed = _seats[^1].Address;
+                string[] Electors() => JObject.Parse(Answered<object>(Api().GetElectorate()).ToString()!)["Addresses"]!.Select(a => (string)a!).ToArray();
+                var block = new Block { Height = 700, Hash = Hex(700), PrevHash = Hex(699), StateRoot = "root700", Timestamp = 1_800_000_700L, Transactions = new List<Transaction>() };
+                BlockchainData.GetBlocks().Insert(block);
+                Globals.LastBlock = block;
+                Assert.Contains(slashed, Electors());
+                StateData.ApplyStepForTests = _ =>
+                {
+                    var bonds = DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection);
+                    var bond = ValidatorBond.Row(slashed)!;
+                    bond.SlashedAtHeight = 700;
+                    Assert.True(bonds.Update(bond));
+                };
+                Assert.True(await BlockValidatorService.ApplyStateAsync(block));
+                Assert.DoesNotContain(slashed, Electors());
+            }
+            finally { (Globals.SlashBurnHeight, StateData.ApplyStepForTests) = (prior, null); }
         }
 
         /// <summary>Many ask at once as a block comes in: one of them judges, and the others are given its answer.</summary>
