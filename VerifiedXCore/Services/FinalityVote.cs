@@ -232,13 +232,16 @@ namespace VerifiedXCore.Services
             // Verified before anything is kept: a refused vote leaves no entry behind.
             if (!SignatureService.VerifySignature(vote.Voter, vote.Text, signature)) return "the signature is not the voter's";
             var held = Votes.GetOrAdd(key, _ => new List<Received>());
+            bool second;
             lock (held)
             {
                 if (held.Any(r => r.Vote.Text == vote.Text)) return "known";
                 if (held.Count >= 2) return "two votes of this voter for this target are held already";
                 held.Add(new Received(vote, signature));
+                second = held.Count > 1;
             }
             SeatRollCallService.NoteVote(vote);
+            if (second) SeatRollCallService.NoteTakenBack();                                      // neither of them adds to a proof any more
             // Node-local: the evidence watcher keeps it beyond the epochs kept here, for a double or surround within the window.
             EvidenceWatcher.SawFinalityVote(vote, signature);
             return null;

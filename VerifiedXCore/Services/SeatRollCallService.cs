@@ -43,6 +43,9 @@ namespace VerifiedXCore.Services
         /// passed on is forgotten. The committee is then judged again, though the tip is the same.
         /// </summary>
         private static long _takenBack;
+        /// <summary>How often something a proof may stand on was taken back: who keeps an answer judges again when it moves.</summary>
+        internal static long TakenBack => Interlocked.Read(ref _takenBack);
+        internal static void NoteTakenBack() => Interlocked.Increment(ref _takenBack);
         /// <summary>The votes for <see cref="_relayTarget"/> still to pass on, those begun first; null before they are chosen.</summary>
         private static List<Passing>? _toRelay;
 
@@ -131,7 +134,7 @@ namespace VerifiedXCore.Services
                 if (!_targets.TryGetValue(v.TargetEpoch, out var target))
                 {
                     var height = FinalityVote.HeightOf(v.TargetEpoch);
-                    _targets[v.TargetEpoch] = target = (BlockchainData.GetBlockByHeight(height)?.Hash, CheckpointCommitment.At(height)?.Commitment);
+                    _targets[v.TargetEpoch] = target = (BlockchainData.GetBlockHashByHeight(height), CheckpointCommitment.At(height)?.Commitment);
                 }
                 if (!_sources.TryGetValue(v.SourceEpoch, out var source))
                     _sources[v.SourceEpoch] = source = Finality.Checkpoint(v.SourceEpoch) is { Justified: true } row ? row.Hash : null;
@@ -299,10 +302,6 @@ namespace VerifiedXCore.Services
         /// </summary>
         internal static long CarriedWithinSeconds => Math.Max(30, Globals.FinalityEpochBlocks);
 
-        private sealed record Judged(string At, string? Proof);
-        private static Judged? _judged;
-        private static readonly object JudgeLock = new();
-
         /// <summary>
         /// This node's proof that the committee in office keeps finality standing still while checkpoints go on being justified, or
         /// null. A checkpoint is final once the next one is justified from it, so carrying enough votes for every second
@@ -320,25 +319,12 @@ namespace VerifiedXCore.Services
         /// <item>A voter known to have signed two votes for a checkpoint does not count, nor one whose bond is gone by now: the
         /// committee may hold only votes no block can carry.</item>
         /// </list>
-        /// Read from blocks below the tip and from votes whose time is over, so while the chain stands still it changes only when something it stands on is taken back.
+        /// Judged at every call: <see cref="Finality.CommitteeCensorsVotes"/>, which asks, keeps the answer and knows when it no longer stands.
         /// </summary>
         internal static string? CommitteeHoldsBackVotes(long tipHeight)
         {
             if (!SeatRollCall.Active(tipHeight + 1) || Finality.LastFinal() is not { } final) return null;
             if (FinalityVote.EpochOf(tipHeight) - final.Epoch < Globals.FinalityCensorshipEpochs) return null;
-            // Every member's probe asks, several times a block: judged once a tip, and again when something it stands on is taken back.
-            var at = $"{tipHeight}|{Globals.LastBlock?.Hash}|{final.Epoch}|{Interlocked.Read(ref _takenBack)}";
-            lock (JudgeLock)
-            {
-                if (_judged is { } known && known.At == at) return known.Proof;
-                var proof = JudgeCommittee(tipHeight, final.Epoch);
-                _judged = new Judged(at, proof);
-                return proof;
-            }
-        }
-
-        private static string? JudgeCommittee(long tipHeight, long final)
-        {
             if (VreeElection.TermStartAt(tipHeight) is not long term) return null;
             var countable = new Countable();
             var look = new Finality.VotingLook(Finality.NewestDueTarget(tipHeight));
@@ -351,7 +337,7 @@ namespace VerifiedXCore.Services
                 if (Finality.HeldBack(target, heard, voter => WasPassedOn(voter, target), tipHeight + 1, voters)) heldBack.Add(target);
             }
             return heldBack.Count < HeldBackNeeded ? null
-                : $"nothing became final since epoch {final}, and blocks held back votes this node heard in time that would have justified epochs {string.Join(", ", heldBack)}";
+                : $"nothing became final since epoch {final.Epoch}, and blocks held back votes this node heard in time that would have justified epochs {string.Join(", ", heldBack)}";
         }
 
         /// <summary>
@@ -367,7 +353,7 @@ namespace VerifiedXCore.Services
 
         internal static void ResetForTests()
         {
-            _judged = null;
+            NoteTakenBack();
             Votes.Clear();
             LifeSeen.Clear();
             Missed.Clear();
