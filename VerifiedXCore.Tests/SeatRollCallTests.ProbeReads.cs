@@ -256,19 +256,78 @@ namespace VerifiedXCore.Tests
             Assert.Equal(!rollCall, (await Probe(Office)).Ack);
         }
 
-        /// <summary>The record of a committee in office since the tip reaches this node only now: it is not blamed at the same tip for what the last one left out.</summary>
-        [Fact]
-        public async Task ANewCommitteesRecordHeardLater_IsReadAtTheSameTip()
+        /// <summary>
+        /// The record of a committee in office since the tip reaches this node only now: it is not blamed at the same tip for what the
+        /// last one left out, whether that let no checkpoint be justified or every other one.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ANewCommitteesRecordHeardLater_IsReadAtTheSameTip(bool everyOtherJustified)
         {
-            await StalledSince62(Heard.EveryVote);
+            if (everyOtherJustified) await EveryOtherJustified();
+            else await StalledSince62(Heard.EveryVote);
             var tip = Globals.LastBlock.Height;
-            Assert.False((await Probe(Office)).Ack);
+            Assert.StartsWith(everyOtherJustified ? "finality: nothing became final" : "finality: no checkpoint justified", (await Probe(Office)).Reason);
             var next = _seats.Skip(5).ToList();
             var me = _seats[0];
             (Globals.ValidatorAddress, VreeService.LocalKey) = (me.Address, () => (me.Address, me.Key, me.Pub));
             PutInOffice(next, 1, tip, VreeElection.EmergencyElectionChangeType);
             NotBlamed(tip);
             var answer = await Probe(next);
+            Assert.True(answer.Ack, answer.Reason);
+        }
+
+        /// <summary>The network at a tip where the committee is proven to let every other checkpoint be justified and none become final.</summary>
+        private async Task EveryOtherJustified()
+        {
+            await NetworkWithCommittee();
+            await RunCommittee(Opens(75), _ => _seats, Dishonest(Carrying.EveryOther));
+            Assert.Equal(61, Finality.LastFinal()!.Epoch);
+        }
+
+        /// <summary>That proof too is read once for a tip, however often the tip is probed.</summary>
+        [Fact]
+        public async Task ACommitteeThatLetsNoneBecomeFinal_IsReadOnceForATip()
+        {
+            await EveryOtherJustified();
+            var count = Counting();
+            Task<Cost> Probed(string what) => count(what, async () =>
+                Assert.StartsWith("finality: nothing became final", Answered<VreeProbeAnswer>(await Api().ProbeTip(ProbeOf(Office, Globals.LastBlock))).Reason));
+            await Apply(Globals.LastBlock.Height + 1);
+            Assert.NotEmpty((await Probed("first probe")).Rows);
+            var again = await Probed("the same again");
+            Assert.Empty(again.Rows);
+            Assert.Empty(again.Blocks);
+        }
+
+        /// <summary>
+        /// The committee is asked about when a block is the tip and its state is not applied yet, and again after it. The block slashes four
+        /// of the ten voters: the votes they cast can be carried no more, and what is left justifies nothing.
+        /// </summary>
+        [Fact]
+        public async Task VotersTheTipSlashes_AreNoProofOnceItsStateIsApplied()
+        {
+            await EveryOtherJustified();
+            var h = Globals.LastBlock.Height + 1;
+            var block = new Block { Height = h, Hash = Hex(h), PrevHash = Hex(h - 1), StateRoot = "root" + h, Timestamp = 1_800_000_000L + h, Transactions = new List<Transaction>() };
+            BlockchainData.GetBlocks().Insert(block);
+            Globals.LastBlock = block;
+            Assert.StartsWith("finality: nothing became final", (await Probe(Office)).Reason);
+            StateData.ApplyStepForTests = _ =>
+            {
+                var bonds = DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection);
+                foreach (var seat in _seats.Skip(6))
+                {
+                    var bond = ValidatorBond.Row(seat.Address)!;
+                    bond.SlashedAtHeight = h;
+                    Assert.True(bonds.Update(bond));
+                }
+            };
+            try { Assert.True(await BlockValidatorService.ApplyStateAsync(block)); }
+            finally { StateData.ApplyStepForTests = null; }
+            NotBlamed(h);
+            var answer = await Probe(Office);
             Assert.True(answer.Ack, answer.Reason);
         }
 
