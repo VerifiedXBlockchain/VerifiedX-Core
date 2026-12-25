@@ -28,6 +28,10 @@ namespace VerifiedXCore.Tests
             SomeLate,
             /// <summary>For every checkpoint all votes needed but one in time, and the last once voting for the next has begun: each is justified, from the last but one.</summary>
             LastVoteLate,
+            /// <summary>The votes for every second checkpoint, in time, and those for the others in the last block that takes them: finality goes on, far behind.</summary>
+            EveryOtherInTheLastBlock,
+            /// <summary>Of eight checkpoints none for the second, fourth and sixth, and all in time for the others: two in a row become final, then none for six.</summary>
+            StopAndGo,
         }
 
         /// <summary>The votes a committee carries of those cast for a checkpoint at a tip, each with the block that carries it.</summary>
@@ -44,6 +48,8 @@ namespace VerifiedXCore.Tests
             {
                 Carrying.EveryOther => target % 2 == 0 ? votes.Select(v => (v, inTime)) : votes.Take(0).Select(v => (v, 0L)),
                 Carrying.EveryOtherAndOneShort => votes.Take(target % 2 == 0 ? votes.Count : 6).Select(v => (v, inTime)),
+                Carrying.EveryOtherInTheLastBlock => votes.Select(v => (v, target % 2 == 0 ? inTime : FinalityVote.HeightOf(target + Globals.FinalityVoteKeepEpochs + 1) - 1)),
+                Carrying.StopAndGo => votes.Take((target - 61) % 8 is 2 or 4 or 6 ? 0 : votes.Count).Select(v => (v, inTime)),
                 Carrying.SomeLate => (target % 3) switch { 0 => votes.Select(v => (v, inTime)), 1 => votes.Take(0).Select(v => (v, 0L)), _ => votes.Select(v => (v, late)) },
                 _ => votes.Take(7).Select((v, i) => (v, i < 6 ? inTime : late)),
             };
@@ -174,6 +180,29 @@ namespace VerifiedXCore.Tests
             // A node that was not there to hear the votes blames nobody.
             SeatRollCallService.ResetForTests();
             NotBlamed(Globals.LastBlock.Height);
+        }
+
+        /// <summary>
+        /// The committee lets a checkpoint become final now and then, so that finality goes on far behind the tip. A validator holds the proof
+        /// once votes it passed on were held back for three checkpoints, whichever became final since: it acknowledges the committee
+        /// no more, and signs the election of another.
+        /// </summary>
+        [Theory]
+        [InlineData(Carrying.EveryOtherInTheLastBlock, 70, 78, 70)]
+        [InlineData(Carrying.StopAndGo, 74, 77, 69)]
+        public async Task ACommitteeThatKeepsFinalityFarBehind_IsReplaced(Carrying how, long provenAfter, long until, long lastFinal)
+        {
+            await NetworkWithCommittee();
+            long? first = null;
+            await RunCommittee(Opens(until) - 1, _ => _seats, Dishonest(how), tip => first ??= Finality.CommitteeCensorsVotes(tip) != null ? tip : null);
+            Assert.Equal(Opens(provenAfter) + 1, first);
+            Assert.Equal(lastFinal, Finality.LastFinal()!.Epoch);                                 // it was 61 when the committee began
+
+            var answer = await Probe(Office);
+            Assert.False(answer.Ack);
+            Assert.StartsWith("finality:", answer.Reason);
+            var signed = Elect();
+            Assert.True(signed.Signature.Length > 0, signed.Refusal);
         }
 
         /// <summary>

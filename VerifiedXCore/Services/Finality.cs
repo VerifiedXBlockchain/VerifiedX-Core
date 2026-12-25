@@ -235,7 +235,8 @@ namespace VerifiedXCore.Services
         /// The checkpoints a seat's voting is judged over in an outage from Globals.SeatRollCallHeight, the last ones whose votes
         /// were due, and how many of them it must have voted for in time: two thirds. One vote now and then does not keep a
         /// seat: finality needs two thirds of the voters at two checkpoints in a row, so voters who each miss no more than a
-        /// third cannot hold it up unless they are half of all voters.
+        /// third cannot hold it up by that alone unless they are half of all voters. If the committee is theirs too, a little over a
+        /// third is enough: votes blocks leave out for a checkpoint or two are no proof (SeatRollCallService.HeldBackNeeded).
         /// </summary>
         public const int RegularVoteTargets = Globals.FinalityOutageEpochs / 2;
         public const int RegularVotesNeeded = RegularVoteTargets * 2 / 3;
