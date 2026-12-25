@@ -103,6 +103,7 @@ namespace VerifiedXCore.Tests
             }
             AppliedBlocks.Clear();
             SeedAccounts();
+            GiveBackLocksOracle.Watch();
         }
 
         /// <summary>The balances the fixture starts from (state that no block of the test creates; seeded again before a replay).</summary>
@@ -119,6 +120,7 @@ namespace VerifiedXCore.Tests
 
         public virtual void Dispose()
         {
+            var keptWrong = GiveBackLocksOracle.StopAndTell();
             try { DbContext.CloseDB(); } catch { }
             StateWriteContext.Clear();
             BtcChainRules.OverrideForTests = null;
@@ -144,6 +146,7 @@ namespace VerifiedXCore.Tests
             Globals.LastBlock = _priorLastBlock;
             Globals.CustomPath = _priorCustomPath;
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
+            Assert.True(keptWrong.Count == 0, string.Join(Environment.NewLine, keptWrong));
         }
 
         protected static V NewKey()

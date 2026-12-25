@@ -53,11 +53,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static readonly long MinExitPartSats = BtcCanonicalWithdrawal.VSize(1) * ExitFeeRate * (1L << ExitPartBearsDoublings) + BtcCanonicalWithdrawal.DustSats;
 
+        /// <summary>How the id of an exit's part begins, and no other withdrawal's.</summary>
+        internal const string ExitRefStart = "exit:";
+
         /// <summary>
         /// The id of one vault's part of an exit. Keyed by the exit transaction and its block, so an exit made again
         /// after a failure has parts of its own (even if its transaction were to hash the same).
         /// </summary>
-        public static string ExitRefOf(string exitTxHash, long exitVfxHeight, string scUID) => $"exit:{exitTxHash}@{exitVfxHeight}|{scUID}";
+        public static string ExitRefOf(string exitTxHash, long exitVfxHeight, string scUID) => $"{ExitRefStart}{exitTxHash}@{exitVfxHeight}|{scUID}";
 
         public static string ExitRefOf(VBTCBridgeBtcExitState exit, string scUID) => ExitRefOf(exit.ExitTxHash, exit.ExitVfxHeight, scUID);
 

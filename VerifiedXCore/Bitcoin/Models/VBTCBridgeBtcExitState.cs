@@ -109,6 +109,7 @@ namespace VerifiedXCore.Bitcoin.Models
             if (existing == null || !existing.IsFailedRecord) return false;
             try
             {
+                Attestation.GiveBackLocks.ExitWritten(existing.BaseBurnTxHash);
                 var deleted = GetCollection().Delete(existing.BaseBurnTxHash);
                 // The snapshot's copy of the row goes with it (a diff copy reads only the rows that remain).
                 if (deleted) VerifiedXCore.Models.StateTombstone.Record(VerifiedXCore.Models.StateTombstone.COLL_BRIDGE_EXITS, existing.BaseBurnTxHash);
@@ -164,6 +165,7 @@ namespace VerifiedXCore.Bitcoin.Models
                 if (GetByBurnHash(rec.BaseBurnTxHash) != null)
                     return false;
                 rec.LastModifiedHeight = StateWriteContext.StampHeight;
+                Attestation.GiveBackLocks.ExitWritten(rec.BaseBurnTxHash);
                 GetCollection().Insert(rec);
                 return true;
             }
@@ -185,6 +187,7 @@ namespace VerifiedXCore.Bitcoin.Models
             try
             {
                 rec.LastModifiedHeight = StateWriteContext.StampHeight;
+                Attestation.GiveBackLocks.ExitWritten(rec.BaseBurnTxHash);
                 return GetCollection().Update(rec);
             }
             catch (Exception ex)
@@ -205,6 +208,7 @@ namespace VerifiedXCore.Bitcoin.Models
                 r.IsComplete = true;
                 r.BtcTxHash = btcTxHash;
                 r.LastModifiedHeight = StateWriteContext.StampHeight;
+                Attestation.GiveBackLocks.ExitWritten(r.BaseBurnTxHash);
                 c.Update(r);
             }
             catch (Exception ex)
