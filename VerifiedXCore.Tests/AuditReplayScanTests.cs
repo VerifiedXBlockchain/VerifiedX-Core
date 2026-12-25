@@ -98,6 +98,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void ScanChain_OnePass_InHeightOrder_StopsAtTheTip()
         {
             // Blocks stored out of height order (a rollback re-inserts them) are still walked in height order, and blocks

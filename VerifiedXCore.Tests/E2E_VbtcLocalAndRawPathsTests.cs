@@ -171,8 +171,13 @@ namespace VerifiedXCore.Tests
             var answer = JObject.Parse(built);
             Assert.True((bool)answer["Success"]!, (string?)answer["Message"]);
             var hash = (string)answer["Hash"]!;
-            var sent = JObject.Parse(await send(new RawVBTCTxSubmission { Hash = hash, Signature = VerifiedXCore.Services.SignatureService.CreateSignature(hash, signer.Key, signer.Pub), PublicKey = signer.Pub }));
+            var signed = new RawVBTCTxSubmission { Hash = hash, Signature = VerifiedXCore.Services.SignatureService.CreateSignature(hash, signer.Key, signer.Pub), PublicKey = signer.Pub };
+            var sent = JObject.Parse(await send(signed));
             Assert.True((bool)sent["Success"]!, (string?)sent["Message"]);
+            // Answered as sent, it waits in the node's mempool, once, and its build is used up.
+            Assert.Equal(1, TransactionData.GetPool().Count(x => x.Hash == hash));
+            Assert.NotNull(TransactionData.GetTxByHash(hash));
+            Assert.False((bool)JObject.Parse(await send(signed))["Success"]!);
             return sent;
         }
 

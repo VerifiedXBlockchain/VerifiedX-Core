@@ -48,7 +48,7 @@ namespace VerifiedXCore.Tests
         /// </summary>
         [Theory]
         [InlineData(40, 64)]
-        [InlineData(512, 165)]
+        [InlineData(512, 216)]
         public async Task AWebWallet_SignsAsManyAttemptsAsItsCreationMayNeed(int validators, int attempts)
         {
             using var reachable = new Reachable();
@@ -108,6 +108,50 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(2 * (validators - needed) + 1, ran.Count);
                 Assert.Equal((ran.Count, ran.Count, ran.Count), (ran.Select(r => r.Uid).Distinct().Count(), ran.Select(r => r.Session).Distinct().Count(), ran.Select(r => r.Use.Delegation).Distinct().Count()));
                 Assert.All(ran, r => Assert.Equal((string)prepared["CoordinatorAddress"]!, r.Use.Coordinator));
+            }
+            finally { (FrostMPCService.AttemptRunnerForTests, FrostSessionStorage.CeremonyValidatorsForTests, (Globals.CeremonyStartSignedHeight, Globals.VbtcV2DkgAttestationHeight)) = (null, null, prior); }
+        }
+
+        /// <summary>
+        /// The fee that a web wallet's owner signed beforehand is good for some minutes yet as the creation begins, prepared and executed as that wallet
+        /// calls it. Two of forty validators ask for it, one of the others fails, and the fee is sent then, not left to lapse as attempts remain.
+        /// Where it is good for long, the creation goes on without those two.
+        /// </summary>
+        [Theory]
+        [InlineData(45 * 60, true)]
+        [InlineData(60, false)]
+        public async Task ASignedFeeThatLapsesSoon_IsSentOnceAnAttemptWithoutItFailed(int signedAgo, bool isSent)
+        {
+            using var reachable = new Reachable();
+            ValidatorsUpTo(40);
+            await Start();
+            FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
+            var prior = (Globals.CeremonyStartSignedHeight, Globals.VbtcV2DkgAttestationHeight);
+            Globals.CeremonyStartSignedHeight = Globals.VbtcV2DkgAttestationHeight = Globals.LastBlock.Height + 1;
+            var owner = NewKey();
+            Holds(owner.Address, 100M);
+            using var chain = new Miner(owner.Address);
+            var (ran, asking) = (new List<int>(), new HashSet<string>(StringComparer.Ordinal));
+            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth, _) =>
+            {
+                var attempt = new FrostMPCService.DkgAttempt { Error = "failed" };
+                var here = participants.Select(p => p.ValidatorAddress).ToList();
+                ran.Add(here.Count);
+                if (ran.Count == 1)
+                {
+                    asking.UnionWith(here.Take(2));
+                    foreach (var address in asking) { attempt.Failed[address] = FrostMPCService.PriorityFeeNeededFailure; attempt.Busy.Add(address); }
+                }
+                else if (ran.Count == 2) (attempt.Began, attempt.Failed[here[0]]) = (true, "did not finish the key ceremony");
+                else attempt.Result = new FrostDKGResult { TaprootAddress = "tb1q", ParticipantAddresses = here };
+                return Task.FromResult(attempt);
+            };
+            try
+            {
+                var begun = await FrostDkgStartSignatureReuseTests.CreateFromAWebWallet(owner.Key, owner.Pub, owner.Address, signedAgo);
+                Assert.True((bool)begun["Success"]!, begun.ToString());
+                await chain.Until(Ended((string)begun["CeremonyId"]!));
+                Assert.Equal((isSent ? "40 38 39" : "40 38 37", isSent ? 1M : 0M), (string.Join(" ", ran), chain.Paid));
             }
             finally { (FrostMPCService.AttemptRunnerForTests, FrostSessionStorage.CeremonyValidatorsForTests, (Globals.CeremonyStartSignedHeight, Globals.VbtcV2DkgAttestationHeight)) = (null, null, prior); }
         }

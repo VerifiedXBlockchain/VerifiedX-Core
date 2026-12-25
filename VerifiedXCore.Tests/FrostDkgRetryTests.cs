@@ -897,6 +897,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void ValidatorShareHandler_ReportsBadSenders_AndDoesNotFinalizeOnThem()
         {
             // No live FROST host in the test suite: pin the endpoint wiring (the checks themselves are tested above).

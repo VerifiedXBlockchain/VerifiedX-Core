@@ -415,6 +415,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>Every copy of a coin row carries every field: a field one of them leaves out is lost the first time the coin changes.</summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void EveryCopyOfACoinRow_CarriesEveryField()
         {
             var original = new VaultCoinRow

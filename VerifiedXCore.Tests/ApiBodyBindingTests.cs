@@ -22,6 +22,7 @@ namespace VerifiedXCore.Tests
     public class ApiBodyBindingTests
     {
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void NoAction_TakesANewtonsoftObject()
         {
             var parameters = typeof(ValidatorController).Assembly.GetTypes()

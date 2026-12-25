@@ -84,6 +84,8 @@ namespace VerifiedXCore.Tests
             BaseValidatorSyncService.PendingChangeForTests = null;
             ForgetReads();
             BaseValidatorSyncService.ForgetLeftOutAnswers();
+            BaseValidatorSyncService.ForgetSeatsAhead();
+            BaseValidatorSyncService.SeatsAheadKept = _priorKept;
             BaseValidatorSyncService.Clock = _priorClock;
             Globals.HttpClientFactory = _priorFactory;
             (BaseBridgeService.ContractAddress, BaseBridgeService.BaseChainId) = _priorContract;
@@ -96,6 +98,8 @@ namespace VerifiedXCore.Tests
             Globals.CustomPath = _priorPath;
             try { Directory.Delete(_root, recursive: true); } catch { }
         }
+
+        private readonly int _priorKept = BaseValidatorSyncService.SeatsAheadKept;
 
         private static void ForgetReads()
         {
@@ -424,20 +428,23 @@ namespace VerifiedXCore.Tests
                 Assert.Equal((honest.Count + group.Count, 0), (_contract.Validators.Count, _contract.Add.Count));
             }
 
-            // The group's validator asks for its own new one alone, then for all three.
-            async Task<(string? Signature, string Reason)> Asked(params string[] add)
+            // The group's validator asks for its own new one alone, then for all three, first without what shows that they are there.
+            async Task<(string? Signature, string Reason)> Asked(IEnumerable<V> add, bool here = false)
             {
+                var sorted = add.OrderBy(v => v.Base, StringComparer.Ordinal).ToArray();
                 Globals.ValidatorAddress = group[0].Vfx;
-                var request = BaseValidatorSyncService.SignedRequest("CHANGE", add, Array.Empty<string>(), ValidatorSeats.ChangePointAtOrBelow(Tip), _contract.Nonce.ToString());
+                var request = BaseValidatorSyncService.SignedRequest("CHANGE", sorted.Select(v => v.Base).ToArray(), Array.Empty<string>(), ValidatorSeats.ChangePointAtOrBelow(Tip), _contract.Nonce.ToString(),
+                    here: here ? sorted.Select(v => HereOf(v)).ToArray() : null);
                 Globals.ValidatorAddress = honest[0].Vfx;
                 return await BaseValidatorSyncService.SignValidatorUpdateAsync(request);
             }
-            Assert.Equal((null, BaseValidatorSyncService.AdditionsWaitReason), await Asked(theirNew.Base));
-            Assert.NotNull((await Asked(Bases(late).ToArray())).Signature);
+            Assert.Equal((null, BaseValidatorSyncService.AdditionsWaitReason), await Asked(new[] { theirNew }));
+            Assert.Equal((null, BaseValidatorSyncService.AdditionsWaitReason), await Asked(late));
+            Assert.NotNull((await Asked(late, here: true)).Signature);
             // A contract on which a new validator signs the whole change does without the rule.
             _seatSignatures = false;
             ForgetReads();
-            Assert.NotNull((await Asked(theirNew.Base)).Signature);
+            Assert.NotNull((await Asked(new[] { theirNew })).Signature);
             _seatSignatures = true;
             ForgetReads();
 
@@ -529,6 +536,551 @@ namespace VerifiedXCore.Tests
             Assert.Equal(new[] { true, false, false, true, false }, asks);
             Assert.True(handed > 0);
             Assert.Empty(_contract.Calls);
+        }
+
+        // ── New seats that are away ─────────────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// Four validators, one of them a group's, and six new seats, two of them the group's. Of the four others that are new, so many are
+        /// away at the change point, and they signed for their seats while they ran. All that are there go on, and of those away as many as
+        /// bring the list to nine: the group's three could block one of six, and not one of nine, once the others are back.
+        /// </summary>
+        [Theory]
+        [InlineData(2)]
+        [InlineData(3)]
+        [InlineData(4)]
+        public async Task NewSeatsAwayAtOneChangePoint_LeaveNoGroupTheBlock(int silent)
+        {
+            var (honest, group, late) = (New(3), New(1), New(6));
+            await Start(honest.Concat(group).ToList(), late);
+            var (away, ours, theirs) = (late.Take(silent).ToList(), late.Take(4).ToList(), group.Concat(late.Skip(4)).ToList());
+            for (var day = 0; day < 6; day++) await NextChangePoint(_all.Except(late.Skip(day + 1)));
+            await Loops(away, hours: 0);
+            Down(away);
+            var there = Bases(late.Except(away)).ToArray();
+            await Loops(honest, hours: 1.2);
+            Assert.Equal(new[] { "proposeValidatorChange" }, _contract.Calls);
+            Assert.Empty(there.Except(_contract.Add));
+            Assert.Equal(5, _contract.Add.Count);
+            _contract.Execute();
+            Assert.True(Independent(theirs));
+
+            // They are back, and the last of them goes on.
+            for (var day = 0; day < 4; day++) await NewSeatsDay(_all, honest.Concat(ours), theirs, theirs);
+            Assert.Equal(Bases(_all), _contract.Validators.OrderBy(a => a, StringComparer.Ordinal));
+        }
+
+        /// <summary>
+        /// Ten validators, three of them a group's. Two of the others leave, one a day, and still sign; the two new seats that take their place do not
+        /// answer for five days, and never signed ahead of time. The second one that left stays on until they do: eight are blocked by the
+        /// group's three, and nine are not.
+        /// </summary>
+        [Fact]
+        public async Task RemovalsWhileNewSeatsDoNotAnswer_LeaveNoGroupTheBlock()
+        {
+            var (honest, group, late) = (New(7), New(3), New(2));
+            await Start(honest.Concat(group).ToList(), late);
+            for (var day = 0; day < 16; day++)
+            {
+                if (day < 2) await Apply(Tip + 10, new[] { Tx(honest[day], TransactionType.VBTC_V2_VALIDATOR_EXIT) });
+                await NewSeatsDay(honest.Skip(Math.Min(day + 1, 2)).Concat(group).Concat(late.Take(day + 1)), honest.Skip(Math.Min(day + 1, 2)), group.Concat(day < 5 ? late : new List<V>()), group);
+            }
+            Assert.Equal(Bases(honest.Skip(2).Concat(group).Concat(late)), _contract.Validators.OrderBy(a => a, StringComparer.Ordinal));
+        }
+
+        /// <summary>
+        /// The same by the group's own hand: of seven validators two are its, one of which leaves on the day three of the others' new seats are
+        /// away and two of its own are there. The change takes one of the three along: nine with three of the group's, and not eight.
+        /// </summary>
+        [Fact]
+        public async Task AGroupsOwnThatLeaves_WhileNewSeatsAreAway_LeavesItNoBlock()
+        {
+            var (honest, group, late) = (New(5), New(2), New(5));
+            await Start(honest.Concat(group).ToList(), late);
+            var (away, theirs) = (late.Take(3).ToList(), group.Concat(late.Skip(3)).ToList());
+            for (var day = 0; day < 5; day++) await NextChangePoint(_all.Except(late.Skip(day + 1)));
+            await Loops(away, hours: 0);
+            await Apply(Tip + 10, new[] { Tx(group[0], TransactionType.VBTC_V2_VALIDATOR_EXIT) });
+            await NextChangePoint(_all.Except(group.Take(1)));
+            Down(away);
+            await Loops(honest, hours: 1.2);
+            Assert.Equal((3, 1), (_contract.Add.Count, _contract.Remove.Count));
+            Assert.Single(_contract.Add.Intersect(Bases(away)));
+            _contract.Execute();
+            Assert.True(Independent(theirs));
+        }
+
+        /// <summary>
+        /// Of two new seats that are away and signed ahead of time as many go on as the list needs, no more, whoever asks: eight that sign
+        /// for it now would need the away ones' signatures for nothing.
+        /// </summary>
+        [Theory]
+        [InlineData(1, 1)]                                              // eight of ten could be blocked by a group's three, nine could not
+        [InlineData(2, 0)]                                              // nine of eleven hold without them
+        public async Task NewSeatsThatAreAway_GoOnOnlyWhereTheListNeedsThem(int there, int needed)
+        {
+            var (listed, late) = (New(7), New(2 + there));
+            await Start(listed, late);
+            for (var day = 0; day < late.Count; day++) await NextChangePoint(listed.Concat(late.Take(day + 1)));
+            var (away, here) = (late.Take(2).ToList(), late.Skip(2).ToList());
+            await Loops(away, hours: 0);
+            Down(away);
+            // A validator on the list asks for more of them, for fewer, and says that one is there which is not.
+            async Task<string?> Refused(IEnumerable<V> add, Func<V, string>? proof = null)
+            {
+                var sorted = add.OrderBy(v => v.Base, StringComparer.Ordinal).ToArray();
+                Globals.ValidatorAddress = listed[1].Vfx;
+                var request = BaseValidatorSyncService.SignedRequest("CHANGE", sorted.Select(v => v.Base).ToArray(), Array.Empty<string>(), ValidatorSeats.ChangePointAtOrBelow(Tip), _contract.Nonce.ToString(),
+                    here: proof == null ? null : sorted.Select(proof).ToArray());
+                Globals.ValidatorAddress = listed[0].Vfx;
+                var (signature, reason) = await BaseValidatorSyncService.SignValidatorUpdateAsync(request);
+                return signature == null ? reason : null;
+            }
+            var goes = here.Concat(InDrawOrder(away).Take(needed)).ToList();
+            Assert.Equal(BaseValidatorSyncService.AdditionsWaitReason, await Refused(late));
+            if (needed > 0) Assert.StartsWith(BaseValidatorSyncService.LeftOutSignsReason, await Refused(here));
+            if (needed > 0) Assert.NotNull(await Refused(here.Append(InDrawOrder(away)[1])));     // the draw says which of them
+            var at = ValidatorSeats.ChangePointAtOrBelow(Tip);
+            foreach (var proof in new Func<V, string>[]
+            {
+                v => HereOf(v, changePoint: at - Day), v => HereOf(v, nonce: _contract.Nonce - 1), _ => HereOf(here[0]), _ => HereOf(listed[1]), _ => "", _ => "0x00", _ => new string('f', 5_000),
+                v => SignedWith(v, VbtcbTypedData.AcceptSeatDigest(v.Base, at, _contract.Nonce, BaseBridgeService.BaseChainId, Address)),
+            })
+                Assert.Equal(BaseValidatorSyncService.AdditionsWaitReason, await Refused(late, v => away.Contains(v) ? proof(v) : HereOf(v)));
+            Assert.Null(await Refused(goes));
+            Assert.Null(await Refused(goes, v => away.Contains(v) ? "" : HereOf(v)));
+            // The one that is there showed it to the sender alone: the validator that cannot reach it takes the sender's word for nothing, and the proof for it.
+            // By its word alone all of them count as away, and the draw says which two the list takes.
+            BaseValidatorSyncService.ForgetLeftOutAnswers();
+            Down(late);
+            Assert.Equal(InDrawOrder(late).Take(2).ToHashSet().SetEquals(here), await Refused(here) == null);
+            Assert.Null(await Refused(goes, v => away.Contains(v) ? "" : HereOf(v)));
+            Assert.Null(await Refused(late, v => HereOf(v)));
+            // A wrong one ends it, and one that held does not hold for another nonce.
+            Assert.Equal(BaseValidatorSyncService.AdditionsWaitReason, await Refused(late, v => v.Base == Bases(late).First() ? "0x00" : HereOf(v)));
+            var held = late.ToDictionary(v => v, v => HereOf(v));
+            _contract.Nonce++; ForgetReads();
+            Assert.Equal(BaseValidatorSyncService.AdditionsWaitReason, await Refused(late, v => held[v]));
+            _contract.Nonce--; ForgetReads();
+
+            BaseValidatorSyncService.ForgetLeftOutAnswers();
+            Down(away);
+            await Loops(listed, hours: 1.2);
+            Assert.Equal(Bases(goes), _contract.Add);
+        }
+
+        /// <summary>
+        /// A new seat that signs for its seat and does not show that it is there, as the release before does not, counts like one that is
+        /// away: it goes on where the list needs it and waits where it does not.
+        /// </summary>
+        [Theory]
+        [InlineData(1, 0)]
+        [InlineData(3, 2)]
+        public async Task ANewSeatThatDoesNotShowThatItIsThere_CountsAsAway(int come, int go)
+        {
+            var (listed, late) = (New(7), New(come));
+            await Start(listed, late);
+            for (var day = 0; day < come; day++) await NextChangePoint(listed.Concat(late.Take(day + 1)));
+            Down(Array.Empty<V>());
+            foreach (var v in late) _network.Older.Add(v.Ip);
+            await Loops(listed, hours: 1.2);
+            Assert.Equal(go, _contract.Add.Count);
+        }
+
+        /// <summary>
+        /// The sender did not get what two new seats that are away signed ahead of time, and the validators did; or the sender alone did. They go on,
+        /// with the one that is there.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task WhatWasSignedAheadOfTime_Counts_WhoeverHasIt(bool onlyTheSender)
+        {
+            var (honest, late) = (New(6), New(4));
+            await Start(honest, late);
+            for (var day = 0; day < 4; day++) await NextChangePoint(honest.Concat(late.Take(day + 1)));
+            var sender = SenderOf(honest);
+            Down(onlyTheSender ? honest.Where(v => v != sender) : new[] { sender });
+            await Loops(late.Take(2), hours: 0);
+            Down(late.Take(2));
+            var drawn = InDrawOrder(late.Take(2))[0];
+            await Loops(new[] { sender }, hours: 0);
+            Assert.Equal(new[] { "proposeValidatorChange" }, _contract.Calls);
+            Assert.Equal(Bases(late.Skip(2).Append(drawn)), _contract.Add);
+        }
+
+        /// <summary>
+        /// Two new seats are there, one of them for the validators that check but not for the sender, and the list holds without it. It goes on
+        /// all the same: they hand back that it is there, not only what it signed for its seat.
+        /// </summary>
+        [Fact]
+        public async Task ANewSeatThatIsThereForTheCheckersAlone_GoesOn()
+        {
+            var (honest, late) = (New(7), New(2));
+            await Start(honest, late);
+            for (var day = 0; day < 2; day++) await NextChangePoint(honest.Concat(late.Take(day + 1)));
+            Down(Array.Empty<V>());
+            _network.Refuses = (ip, _) => ip == late[0].Ip && !BaseSignerSetTests.ValidatorNetwork.AskedWhileAnswering;
+            await Loops(new[] { SenderOf(honest) }, hours: 0);
+            Assert.Equal(new[] { "proposeValidatorChange" }, _contract.Calls);
+            Assert.Equal(Bases(late), _contract.Add);
+        }
+
+        /// <summary>
+        /// Two new seats are there, but the validator in turn reaches neither, and the list holds without them. It asks the validators that check, whether
+        /// it holds what they signed ahead of time or nothing, and those that reach them hand back what it lacks: also one that signs what it is asked.
+        /// </summary>
+        [Theory]
+        [InlineData(true, 5)]
+        [InlineData(true, 1)]
+        [InlineData(false, 5)]
+        [InlineData(false, 1)]
+        public async Task NewSeatsThatTheSenderDoesNotReach_GoOn_WhereOthersReachThem(bool signedAhead, int reachedBy)
+        {
+            var (listed, late) = (New(7), New(2));
+            await Start(listed, late);
+            for (var day = 0; day < 2; day++) await NextChangePoint(listed.Concat(late.Take(day + 1)));
+            var sender = SenderOf(listed);
+            var others = listed.Where(v => v != sender).ToList();
+            Down(others.Skip(5));       // the contract needs five: a sixth would still be answering, as the process's one ValidatorAddress, when the sender goes on
+            if (signedAhead) await Loops(late, hours: 0);
+            var reach = others.Take(reachedBy).Select(v => v.Vfx).ToHashSet();
+            _network.Refuses = (ip, _) => late.Any(v => v.Ip == ip) && !(BaseSignerSetTests.ValidatorNetwork.AskedWhileAnsweringBy is { } by && reach.Contains(by));
+            await Loops(new[] { sender }, hours: 0);
+            Assert.Equal(new[] { "proposeValidatorChange" }, _contract.Calls);
+            Assert.Equal(Bases(late), _contract.Add);
+        }
+
+        /// <summary>
+        /// Of two new seats the validator in turn reaches one, and so do all but one of those that check. They sign the change with that one alone, as
+        /// many as the contract needs, but the last one hands back that the other is there: the change goes with both. When the validators
+        /// do not sign that any more, the one they signed goes.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ANewSeatHandedBackBesideASignedChange_GoesOnWithIt(bool signedAgain)
+        {
+            var (listed, late) = (New(7), New(2));
+            await Start(listed, late);
+            for (var day = 0; day < 2; day++) await NextChangePoint(listed.Concat(late.Take(day + 1)));
+            var sender = SenderOf(listed);
+            var others = listed.Where(v => v != sender).OrderBy(v => v.Base, StringComparer.Ordinal).ToList();    // the order they are asked and answer in
+            Down(others.Skip(5));
+            var asked = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
+            _network.Refuses = (ip, _) =>
+            {
+                if (ip == late[1].Ip) return BaseSignerSetTests.ValidatorNetwork.AskedWhileAnsweringBy != others[0].Vfx;
+                return others.Any(v => v.Ip == ip) && asked.AddOrUpdate(ip, 1, (_, n) => n + 1) > 1 && !signedAgain;
+            };
+            await Loops(new[] { sender }, hours: 0);
+            Assert.Equal(new[] { "proposeValidatorChange" }, _contract.Calls);
+            Assert.Equal(signedAgain ? Bases(late) : new[] { late[0].Base }, _contract.Add);
+            Assert.All(others.Take(5), v => Assert.Equal(2, asked[v.Ip]));
+        }
+
+        /// <summary>
+        /// Four validators, and four new seats: two of the others' that signed ahead of time and are away until they are suspended, and two of a
+        /// group's that answer nobody until one of the four leaves. Then the two go on, as the floor needs them, and the one that left stays:
+        /// a list of five is blocked by the group's two, one of six is not and needs as many signatures.
+        /// </summary>
+        [Fact]
+        public async Task OneThatLeft_StaysBesideNewOnes_WhereTheListIsHarderToBlockWithIt()
+        {
+            var (honest, late) = (New(4), New(4));
+            var (away, theirs) = (late.Take(2).ToList(), late.Skip(2).ToList());
+            await Start(honest, late);
+            await NextChangePoint(honest.Concat(away));
+            await Loops(away, hours: 0);
+            for (var day = 1; day < 12; day++)
+            {
+                if (day == 4) await Apply(Tip + 10, new[] { Tx(honest[0], TransactionType.VBTC_V2_VALIDATOR_EXIT) });
+                var back = day >= 6 ? away : new List<V>();
+                await NewSeatsDay(honest.Skip(day >= 4 ? 1 : 0).Concat(theirs.Take(Math.Clamp(day - 2, 0, 2))).Concat(back), honest.Concat(back), away.Except(back).Concat(day == 4 ? new List<V>() : theirs), theirs);
+                if (day == 4) Assert.Equal((2, 0), (_contract.Add.Count, _contract.Remove.Count));
+            }
+            Assert.Equal(Bases(honest.Skip(1).Concat(late)), _contract.Validators.OrderBy(a => a, StringComparer.Ordinal));
+        }
+
+        /// <summary>
+        /// The V6 height finds a list of four, one of them a group's, and 22 seats, seven of them the group's. Some of the others' are down
+        /// when it comes and at the change point after it, and up for a while in between. Nobody changes the list before that change point, so they have
+        /// signed ahead of time by then, and the first change leaves the group no block.
+        /// </summary>
+        [Theory]
+        [InlineData(2, false)]                                          // the height in the middle of a day
+        [InlineData(2, true)]                                           // and at a change point
+        [InlineData(4, true)]
+        public async Task TheListIsFirstChanged_AtTheChangePointAfterTheV6Height(int down, bool atAChangePoint)
+        {
+            var (honest, group) = (New(15), New(7));
+            await Start(honest.Concat(group).ToList());
+            var height = ValidatorSeats.ChangePointAtOrBelow(Tip) + (atAChangePoint ? 2 * Day : 3 * Day / 2);
+            Set("BaseBridgeV6Height", height); Set("BaseListReferenceRuleHeight", height);
+            var (listed, away) = (honest.Take(3).Concat(group.Take(1)).ToList(), honest.TakeLast(down).ToList());
+            _contract.Validators = Bases(listed).ToList();
+            await NextChangePoint(_all);
+            if (atAChangePoint) await NextChangePoint(_all); else await Apply(height);
+            Down(away);
+            var asked = 0;
+            _network.Refuses = (_, _) => { System.Threading.Interlocked.Increment(ref asked); return false; };
+            await Loops(listed, hours: 1.2);
+            Assert.Empty(_contract.Calls);
+            Assert.Equal(0, asked);
+            var due = Due().Add.Except(Bases(away)).ToArray();
+            Globals.ValidatorAddress = listed[1].Vfx;
+            var request = BaseValidatorSyncService.SignedRequest("CHANGE", due, Array.Empty<string>(), ValidatorSeats.ChangePointAtOrBelow(Tip), _contract.Nonce.ToString());
+            Globals.ValidatorAddress = listed[0].Vfx;
+            Assert.Equal((null, "The list is first changed at the change point after the V6 height"), await BaseValidatorSyncService.SignValidatorUpdateAsync(request));
+
+            Down(Array.Empty<V>());
+            await Loops(away, hours: 0);
+            await NextChangePoint(_all);
+            Down(away);
+            await Loops(listed, hours: 1.2);
+            Assert.Equal(new[] { "proposeValidatorChange" }, _contract.Calls);
+            _contract.Execute();
+            Assert.True(Independent(group));
+            for (var day = 0; day < 4; day++) await NewSeatsDay(_all, honest, group, group);
+            Assert.Equal(Bases(_all), _contract.Validators.OrderBy(a => a, StringComparer.Ordinal));
+        }
+
+        /// <summary>
+        /// The validator in turn holds nothing of the new seats' (it was down when they signed ahead of time), and one of them at most is there now. The
+        /// validators that check hand it what they hold, those that go first: with more than fit in one answer it still gets on.
+        /// </summary>
+        [Theory]
+        [InlineData(4, 0, 3)]
+        [InlineData(70, 1, 69)]
+        public async Task ASenderThatHoldsNothingOfTheNewSeats_IsGivenItByTheOthers(int away, int there, int goes)
+        {
+            var (listed, late) = (New(6), New(away + there));
+            await Start(listed.Concat(late).ToList());
+            _contract.Validators = Bases(listed).ToList();
+            await NextChangePoint(_all);
+            var sender = SenderOf(listed);
+            Down(new[] { sender });
+            await Loops(late.Take(away), hours: 0);
+            Down(late.Take(away));
+            await Loops(new[] { sender }, hours: 0);
+            Assert.Equal(new[] { "proposeValidatorChange" }, _contract.Calls);
+            Assert.Equal(goes, _contract.Add.Count);
+        }
+
+        /// <summary>Only a validator on the list has the others look into who of the new ones is there: for anybody else's request no seat is asked.</summary>
+        [Fact]
+        public async Task ARequestOfNoValidatorOnTheList_AsksNoNewSeat()
+        {
+            var (listed, late) = (New(7), New(2));
+            await Start(listed, late);
+            for (var day = 0; day < 2; day++) await NextChangePoint(listed.Concat(late.Take(day + 1)));
+            var asked = 0;
+            _network.Refuses = (_, _) => { System.Threading.Interlocked.Increment(ref asked); return false; };
+            async Task<string?> Refused(V by, Action<BaseValidatorSyncService.ValidatorUpdateSignRequest>? with = null)
+            {
+                Globals.ValidatorAddress = by.Vfx;
+                var request = BaseValidatorSyncService.SignedRequest("CHANGE", Bases(late).ToArray(), Array.Empty<string>(), ValidatorSeats.ChangePointAtOrBelow(Tip), _contract.Nonce.ToString());
+                with?.Invoke(request);
+                Globals.ValidatorAddress = listed[0].Vfx;
+                var (signature, reason) = await BaseValidatorSyncService.SignValidatorUpdateAsync(request);
+                return signature == null ? reason : null;
+            }
+            Assert.NotNull(await Refused(late[0]));
+            Assert.NotNull(await Refused(listed[1], r => r.RequesterSignature = ""));
+            Assert.Equal(0, asked);
+            Assert.Null(await Refused(listed[1]));
+            Assert.Equal(2, asked);
+        }
+
+        /// <summary>Of four new seats two signed ahead of time and are away, and the list needs one of them. The one the draw takes first was ejected by evidence since: the other goes on.</summary>
+        [Fact]
+        public async Task ANewSeatThatWasEjected_DoesNotGoOnByWhatItSignedBefore()
+        {
+            Set("SlashBurnHeight", Seats);
+            var (honest, late) = (New(6), New(4));
+            await Start(honest, late);
+            for (var day = 0; day < 4; day++) await NextChangePoint(honest.Concat(late.Take(day + 1)));
+            var away = late.Take(2).ToList();
+            await Loops(away, hours: 0);
+            Down(away);
+            var (first, other) = (InDrawOrder(away)[0], InDrawOrder(away)[1]);
+            var bond = ValidatorBond.Row(first.Vfx)!;
+            bond.SlashedAtHeight = Tip;
+            ValidatorBond.PutBack(bond, null);
+            await Apply(Tip + 1);
+            BaseSignerSetPolicy.ForgetEjections();
+            Assert.Contains(first.Base, BaseSignerSetPolicy.EjectionsAt(Tip).Keys);
+            await Loops(honest, hours: 0);
+            Assert.Equal(Bases(late.Skip(2).Append(other)), _contract.Add);
+        }
+
+        /// <summary>What a new seat signed ahead of time no longer counts once it has asked to leave, though it is due to come on until the next change point.</summary>
+        [Fact]
+        public async Task ANewSeatThatAskedToLeave_DoesNotGoOnByWhatItSignedBefore()
+        {
+            var (honest, late) = (New(6), New(4));
+            await Start(honest, late);
+            for (var day = 0; day < 4; day++) await NextChangePoint(honest.Concat(late.Take(day + 1)));
+            await Loops(late.Take(2), hours: 0);
+            Down(late.Take(2));
+            var first = InDrawOrder(late.Take(2))[0];
+            await Apply(Tip + 10, new[] { Tx(first, TransactionType.VBTC_V2_VALIDATOR_EXIT) });
+            Assert.Contains(first.Base, Due().Add);
+            await Loops(honest, hours: 0);
+            Assert.Equal(Bases(late.Except(new[] { first })), _contract.Add);
+        }
+
+        /// <summary>
+        /// Ten validators, three of them a group's. One of the others leaves while one new seat is silent, and goes. The next day a second one leaves
+        /// and another seat is new. Taken off by hand it would leave eight with three of the group's: no operator signs that, and no node leaves it
+        /// to run, unless its operator names the validator as not signing.
+        /// </summary>
+        [Fact]
+        public async Task ARemovalByHand_ThatWouldGiveAGroupTheBlock_IsNotSigned_AndIsCancelled()
+        {
+            var (honest, group, late) = (New(7), New(3), New(2));
+            await Start(honest.Concat(group).ToList(), late);
+            for (var day = 0; day < 4 && _contract.Validators.Count == 10; day++)
+            {
+                if (day == 0) await Apply(Tip + 10, new[] { Tx(honest[0], TransactionType.VBTC_V2_VALIDATOR_EXIT) });
+                await NewSeatsDay(_all.Except(honest.Take(1)).Except(late.Skip(1)), honest.Skip(1), group.Concat(late), group);
+            }
+            Assert.Equal(9, _contract.Validators.Count);
+            var leaves = honest[1];
+            var there = honest.Skip(2).ToList();
+            await Apply(Tip + 10, new[] { Tx(leaves, TransactionType.VBTC_V2_VALIDATOR_EXIT) });
+            await NextChangePoint(there.Concat(group).Concat(late));
+            Assert.Contains("could block", await TakeOff(there, leaves.Base));
+
+            async Task<bool> Given(V v, bool named)
+            {
+                Globals.ValidatorAddress = v.Vfx;
+                return (await BaseAdminSigningService.SignAsync(new BaseAdminSigningService.Request
+                {
+                    Action = BaseAdminSigningService.ProposeRemoval, Validators = new[] { leaves.Base }, VfxBlockHeight = Tip, NotSigningOnBase = named ? new[] { leaves.Base } : null
+                })).Success;
+            }
+            // One is pending all the same: whoever's operator did not sign it takes part in the veto.
+            (_contract.Removal, _contract.RemovalHeight) = ((new List<string> { leaves.Base }, TimeUtil.GetTime() + V6Contract.Delay), Tip);
+            _contract.Nonce++;
+            ForgetReads();
+            Down(group);
+            for (var sent = 0; sent < 2; sent++) await Loops(there, hours: 1.2);     // and then the loops' own change, with the two new seats
+            Assert.Equal(new[] { "cancelled 4", "proposeValidatorChange" }, _contract.Calls.TakeLast(2));
+            Assert.Null(_contract.Removal);
+            Assert.Equal((2, 1), (_contract.Add.Count, _contract.Remove.Count));
+            Assert.Equal(new[] { false, true }, new[] { await Given(there[0], named: false), await Given(there[0], named: true) });
+        }
+
+        /// <summary>
+        /// A new validator gives its signatures to every validator on the list by itself, again after half an hour and at once when the
+        /// contract's nonce has moved or it has been restarted. One that left gives none.
+        /// </summary>
+        [Fact]
+        public async Task ANewValidator_GivesItsSignatures_ToEveryoneOnTheList()
+        {
+            var (listed, late) = (New(4), New(2));
+            await Start(listed, late);
+            await NextChangePoint(_all);
+            var given = new System.Collections.Concurrent.ConcurrentQueue<string>();
+            _network.Refuses = (ip, _) => { given.Enqueue(ip); return false; };
+            async Task<IEnumerable<string>> GivenBy(V v)
+            {
+                given.Clear();
+                await Loops(new[] { v }, hours: 0);                       // ten minutes go by after it
+                return given.OrderBy(ip => ip, StringComparer.Ordinal).ToList();
+            }
+            var all = listed.Select(v => v.Ip).OrderBy(ip => ip, StringComparer.Ordinal);
+            Assert.Equal(all, await GivenBy(late[1]));
+            Assert.Empty(await GivenBy(late[1]));
+            Assert.Empty(await GivenBy(late[1]));
+            Assert.Equal(all, await GivenBy(late[1]));
+            _contract.Nonce++;
+            Assert.Equal(all, await GivenBy(late[1]));
+            Assert.Equal(all, await GivenBy(late[0]));
+            BaseValidatorSyncService.ForgetSeatsAhead();                  // a restart
+            Assert.Equal(all, await GivenBy(late[0]));
+            await Apply(Tip + 10, new[] { Tx(late[1], TransactionType.VBTC_V2_VALIDATOR_EXIT) });
+            _contract.Nonce++;
+            Assert.Empty(await GivenBy(late[1]));
+        }
+
+        /// <summary>
+        /// Kept for five change points and ten nonces, no longer. Only what the validator itself gave is kept, for the change point that is, and
+        /// never in place of something newer; past the limit only for one that has its seat.
+        /// </summary>
+        [Fact]
+        public async Task WhatIsKeptOfASeatSignedAheadOfTime()
+        {
+            var (listed, late, stranger) = (New(7), New(3), NewV());
+            await Start(listed, late);
+            for (var day = 0; day < 2; day++) await NextChangePoint(listed.Concat(late.Take(day + 1)));
+            BaseValidatorSyncService.ValidatorUpdateSignRequest By(V v, long nonce, long? changePoint = null, string? signatures = null)
+            {
+                Globals.ValidatorAddress = v.Vfx;
+                var from = changePoint ?? ValidatorSeats.ChangePointAtOrBelow(Tip);
+                var all = string.Concat(Enumerable.Range(0, 5).SelectMany(c => Enumerable.Range(0, 10).Select(n => SignedWith(v,
+                    VbtcbTypedData.AcceptSeatDigest(v.Base, from + c * Day, nonce + n, BaseBridgeService.BaseChainId, Address))[2..])));
+                return BaseValidatorSyncService.SignedRequest(BaseValidatorSyncService.SeatAhead, Array.Empty<string>(), null, from, nonce.ToString(), signatures ?? all);
+            }
+            async Task<string?> Given(BaseValidatorSyncService.ValidatorUpdateSignRequest request)
+            {
+                Globals.ValidatorAddress = listed[0].Vfx;
+                var (taken, reason) = await BaseValidatorSyncService.SignValidatorUpdateAsync(request);
+                return taken == null ? reason : null;
+            }
+            // Whether the first validator holds one that is good now.
+            bool Holds(V v)
+            {
+                Globals.ValidatorAddress = listed[0].Vfx;
+                var changePoint = ValidatorSeats.ChangePointAtOrBelow(Tip);
+                return BaseValidatorSyncService.SignedAhead(v.Base, changePoint, _contract.Nonce, VbtcbTypedData.AcceptSeatDigest(v.Base, changePoint, _contract.Nonce, BaseBridgeService.BaseChainId, Address)) != null;
+            }
+
+            var now = (long)_contract.Nonce;
+            Assert.Null(await Given(By(late[0], now)));
+            Assert.True(Holds(late[0]));
+            Assert.Contains("Older", await Given(By(late[0], now - 1)));
+            Assert.Contains("current change point", await Given(By(late[0], now, ValidatorSeats.ChangePointAtOrBelow(Tip) - Day)));
+            Assert.Contains("one signature for each", await Given(By(late[0], now, signatures: new string('0', 130))));
+            Assert.Contains("No seat", await Given(By(stranger, now)));
+            var altered = By(late[1], now);
+            altered.AdminNonce = (now + 1).ToString();
+            Assert.Contains("Not signed by the validator", await Given(altered));
+            var copied = By(late[0], now);                               // another validator's signatures under its own name: not good for its seat
+            Assert.Null(await Given(By(late[1], now, signatures: copied.SeatSignatures)));
+            Assert.False(Holds(late[1]));
+            Assert.True(Holds(late[0]));
+
+            _contract.Nonce += 9;
+            Assert.True(Holds(late[0]));
+            _contract.Nonce += 1;
+            Assert.False(Holds(late[0]));
+            _contract.Nonce = now;
+            for (var day = 0; day < 4; day++) await NextChangePoint(listed.Concat(late.Take(2)));
+            Assert.True(Holds(late[0]));
+            _contract.Nonce += 10;
+            Assert.False(Holds(late[0]));
+            _contract.Nonce = now;
+            await NextChangePoint(listed.Concat(late.Take(2)));
+            Assert.False(Holds(late[0]));
+            Assert.Equal(2, BaseValidatorSyncService.SeatsAheadHeld);
+            Assert.Null(await Given(By(late[1], now)));
+            Assert.Equal(1, BaseValidatorSyncService.SeatsAheadHeld);
+
+            BaseValidatorSyncService.SeatsAheadKept = 0;
+            Assert.Contains("No room", await Given(By(late[2], now)));     // aged, and not in yet
+            Assert.Null(await Given(By(late[1], now)));
+            Assert.True(Holds(late[1]));
+        }
+
+        private static string SignedWith(V v, byte[] digest) => ValidatorEthKeyService.SignDigestHex(digest, Convert.FromHexString(v.Key.secret.ToString("x").PadLeft(64, '0')[^64..]));
+
+        /// <summary>What a new seat signs to show that it is there, for the change point and the contract's nonce now unless given.</summary>
+        private string HereOf(V v, long? changePoint = null, BigInteger? nonce = null)
+        {
+            var at = changePoint ?? ValidatorSeats.ChangePointAtOrBelow(Tip);
+            return SignedWith(v, BaseValidatorSyncService.SeatHereDigest(v.Base, at, BaseSignerSetPolicy.DrawSeedV6(at, nonce ?? _contract.Nonce)!));
         }
 
         /// <summary>The validator whose turn to send comes first at the change point.</summary>
@@ -634,7 +1186,7 @@ namespace VerifiedXCore.Tests
             var sign = late.Skip(3).OrderBy(v => BaseSignerSetPolicy.RankOf(seed, v.Base), StringComparer.Ordinal).ToList();
             Down(late.Take(3));
             Assert.True(await AllSign(there[0], there.Skip(1), sign[0]));
-            var held = (System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime At, string? Signature, long Epoch)>)typeof(BaseValidatorSyncService)
+            var held = (System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime At, string? Signature, long Epoch, string? Here)>)typeof(BaseValidatorSyncService)
                 .GetField("_leftOutAnswers", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetValue(null)!;
             foreach (var (key, answer) in held.ToArray()) held[key] = answer with { At = answer.At.AddMinutes(-2) };
             Down(late.Except(sign.Take(1)));
@@ -998,12 +1550,12 @@ namespace VerifiedXCore.Tests
             }
         }
 
-        /// <summary>The rule is off when more are due to come on and leave than one change has room for, those that the floor holds back included.</summary>
+        /// <summary>Two wait of those that sign, and none when more are due to come on and leave than one change has room for, those that the floor holds back included.</summary>
         [Theory]
-        [InlineData(50, 50, 4, true)]
-        [InlineData(51, 50, 4, false)]
-        [InlineData(50, 51, 4, false)]
-        [InlineData(50, 51, 120, false)]
+        [InlineData(65, 65, 4, true)]
+        [InlineData(66, 65, 4, false)]
+        [InlineData(65, 66, 4, false)]
+        [InlineData(65, 66, 120, false)]
         public async Task WithMoreDueThanAChangeHasRoomFor_NoneWaits(int come, int leave, int seats, bool ruled)
         {
             await Start(New(4));
@@ -1016,7 +1568,10 @@ namespace VerifiedXCore.Tests
             sets.Update(set);
             var change = BaseSignerSetPolicy.ChangeTo(changePoint, target, on, "seed");
             Assert.Equal((leave, Math.Min(leave, on.Count - (2 * seats + 2) / 3)), (change.Leavers.Count, change.Remove.Count));
-            Assert.Equal(ruled, BaseSignerSetPolicy.BySignaturesV6.Of(change, target, on, "seed", null, BaseSignerSetPolicy.SeatContactsV6(Tip)) != null);
+            var rule = BaseSignerSetPolicy.BySignaturesV6.Of(change, target, on, "seed", null, BaseSignerSetPolicy.SeatContactsV6(Tip))!;
+            var sign = Enumerable.Range(1, change.Add.Count - 3).Last(n => (on.Count - change.Remove.Count + n) % 3 == 2);
+            var goes = rule.Goes(change.Add.Take(sign).ToList());
+            Assert.Equal((ruled ? sign - 2 : sign, change.Remove.Count), (goes.Add.Length, goes.Remove.Length));
         }
 
         /// <summary>A seat suspended for its silence and past its exit clock is not in the number of seats nor due to come on: it is not missing.</summary>
@@ -1107,13 +1662,18 @@ namespace VerifiedXCore.Tests
 
         private static string Numbered(char kind, int i) => $"0x{kind}{i:x39}";
 
-        /// <summary>The rule for a list of <paramref name="listed"/> validators of which <paramref name="leavers"/> are due to leave, and what goes when <paramref name="signed"/> new seats sign.</summary>
-        private static Func<IEnumerable<int>, (string[] Add, string[] Remove)> RuleFor(int floor, int listed, int leavers, int signed, int silent, string seed)
+        private delegate (string[] Add, string[] Remove) What(IEnumerable<int> here, IEnumerable<int>? ahead = null);
+
+        /// <summary>
+        /// The rule for a list of <paramref name="listed"/> validators of which <paramref name="leavers"/> are due to leave: what goes when these of
+        /// <paramref name="signed"/> new seats are there, and those signed ahead of time.
+        /// </summary>
+        private static What RuleFor(int floor, int listed, int leavers, int signed, int silent, string seed)
         {
             var on = Enumerable.Range(0, listed).Select(i => Numbered('a', i)).ToList();
             var seats = on.Skip(leavers).Concat(Enumerable.Range(0, signed).Select(i => Numbered('b', i))).Concat(Enumerable.Range(0, silent).Select(i => i % 2 == 0 ? Numbered('c', i) : ""));
             var rule = new BaseSignerSetPolicy.BySignaturesV6(floor, seed, on.Select(a => a.Replace('a', 'A')), on.Take(leavers).ToList(), null, seats);     // the contract's addresses come in mixed case
-            return who => rule.Goes(who.Select(i => Numbered('b', i)).ToList());
+            return (here, ahead) => rule.Goes(here.Select(i => Numbered('b', i)).ToList(), ahead?.Select(i => Numbered('b', i)));
         }
 
         /// <summary>
@@ -1146,7 +1706,11 @@ namespace VerifiedXCore.Tests
                                 Assert.True(add.All(a => rest.All(i => string.CompareOrdinal(BaseSignerSetPolicy.RankOf(seed, a), BaseSignerSetPolicy.RankOf(seed, Numbered('b', i))) < 0)), $"{at}; not the drawn ones");
                                 Assert.True(rest.Count <= (silent <= 1 ? 0 : 2), at);
                                 if (remove.Length > 0) Assert.True(listed - remove.Length + add.Length >= floor, at);
-                                if (remove.Length < leavers) Assert.True(listed - remove.Length - 1 + signed < floor, at);
+                                // One that left stays for the floor, or where the list does not hold and with it needs no more signatures and is harder to block.
+                                var after = listed - remove.Length + add.Length;
+                                var holds = BaseSignerSetPolicy.HoldsWithout(after, signed + silent - add.Length);
+                                if (remove.Length < leavers) Assert.True(after - add.Length - 1 + signed < floor || (after % 3 == 0 && !BaseSignerSetPolicy.HoldsWithout(after - 1, signed + silent - add.Length)), at);
+                                if (remove.Length > 0 && !holds) Assert.False(after % 3 == 2, at);
                                 if (leavers > 0 && signed > 0) Assert.True(add.Length + remove.Length > 0, at);
                                 // All go where that makes the list no harder to block only if nobody would go otherwise.
                                 if (remove.Length == 0 && signed > 0 && rest.Count == 0 && !BaseSignerSetPolicy.HoldsWithout(listed + signed, silent) && (listed + signed) % 3 != 0)
@@ -1156,23 +1720,67 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The same with seats that signed ahead of time and are away. Those that are there all go wherever the list then holds. Those that are away go only
+        /// where it does not without them, and no more than make it hold. What goes stays the same whichever of the others show that they
+        /// are there, sign, or do neither for one validator: that is what the validators agree by.
+        /// </summary>
+        [Fact]
+        public void WhatGoesOfAChange_WithSeatsThatAreAway_IsAgreedOn_AndTakesNoMoreOfThemThanItNeeds()
+        {
+            var draw = new Random(11);
+            var (needed, together) = (0, 0);
+            for (var listed = 3; listed <= 9; listed++)
+                foreach (var leavers in new[] { 0, 1, 2 })
+                    for (var here = 0; here <= 4; here++)
+                        for (var away = 1; away <= 4; away++)
+                            for (var silent = 0; silent <= 3; silent++)
+                                foreach (var floor in new[] { 3, listed, listed + 3 })
+                                {
+                                    var seed = $"seed|{draw.Next()}";
+                                    var goes = RuleFor(floor, listed, leavers, here + away, silent, seed);
+                                    var (there, ahead) = (Enumerable.Range(0, here).ToList(), Enumerable.Range(here, away).ToList());
+                                    var (add, remove) = goes(there, ahead);
+                                    bool Goes(int i) => add.Contains(Numbered('b', i));
+                                    var (theirs, stay) = (ahead.Count(Goes), listed - remove.Length);
+                                    var at = $"{listed} on, {leavers} leave, {here} there, {away} away, {silent} silent, floor {floor}: +{add.Length} ({theirs} away) -{remove.Length}";
+                                    var holds = BaseSignerSetPolicy.HoldsWithout(stay + add.Length, here + away + silent - add.Length);
+                                    if (theirs > 0) Assert.All(there, i => Assert.True(Goes(i), at));
+                                    Assert.True(there.Count(i => !Goes(i)) <= (holds ? 0 : 2), at);
+                                    if (theirs > 0 && holds && (remove.Length == 0 || stay + add.Length > floor))
+                                        Assert.False(BaseSignerSetPolicy.HoldsWithout(stay + add.Length - 1, here + away + silent - add.Length + 1), at + "; one more than it needs");
+                                    if (theirs > 0) needed++;
+                                    if (theirs > 1) together++;
+                                    for (var turn = 0; turn < 6; turn++)
+                                    {
+                                        // Of those that do not go: one that is there may count as away or as silent, one that is away as silent.
+                                        var state = Enumerable.Range(0, here + away).ToDictionary(i => i, i => Goes(i) ? (i < here ? 2 : 1) : draw.Next(i < here ? 3 : 2));
+                                        var part = goes(there.Where(i => state[i] == 2), Enumerable.Range(0, here + away).Where(i => state[i] == 1));
+                                        Assert.True(add.SequenceEqual(part.Add) && remove.SequenceEqual(part.Remove), $"{at}; to another +{part.Add.Length} -{part.Remove.Length}");
+                                    }
+                                }
+            Assert.True(needed > 100 && together > 100, $"{needed} {together}");
+        }
+
+        /// <summary>
         /// Ten change points of a small network, every way a group can play them: which seat enters and which leaves, which of its new seats sign,
         /// whom the draw takes. It has less than a third of the seats at every one. With at most <paramref name="silent"/> of the others' new
-        /// seats not answering at a time it never has enough of the list to block it.
+        /// seats not answering at a time, and besides them up to <paramref name="away"/> that signed ahead of time, it never has enough of the list to
+        /// block it once those are back.
         /// </summary>
         [Theory]
-        [InlineData(0, 2, 1)]
-        [InlineData(1, 1, 1)]
-        public void NoGroupUnderAThird_GetsTheBlock_WhateverItDoes(int silent, int theyLeave, int othersLeave)
+        [InlineData(0, 0, 2, 1)]
+        [InlineData(1, 0, 1, 1)]
+        [InlineData(0, 9, 1, 1)]
+        public void NoGroupUnderAThird_GetsTheBlock_WhateverItDoes(int silent, int away, int theyLeave, int othersLeave)
         {
-            var known = new Dictionary<(int, int, int, int, int), (int Add, int Remove)>();
-            (int Add, int Remove) Goes(int floor, int listed, int leavers, int signed, int missing)
+            var known = new Dictionary<(int, int, int, int, int, int), (int Add, int Remove)>();
+            (int Add, int Remove) Goes(int floor, int listed, int leavers, int here, int ahead, int missing)
             {
-                if (known.TryGetValue((floor, listed, leavers, signed, missing), out var g)) return g;
-                var (add, remove) = RuleFor(floor, listed, leavers, signed, missing, "seed|0")(Enumerable.Range(0, signed));
-                return known[(floor, listed, leavers, signed, missing)] = (add.Length, remove.Length);
+                if (known.TryGetValue((floor, listed, leavers, here, ahead, missing), out var g)) return g;
+                var (add, remove) = RuleFor(floor, listed, leavers, here + ahead, missing, "seed|0")(Enumerable.Range(0, here), Enumerable.Range(here, ahead));
+                return known[(floor, listed, leavers, here, ahead, missing)] = (add.Length, remove.Length);
             }
-            for (var n = 4; n <= 8; n++)
+            for (var n = 4; n <= (away > 0 ? 7 : 8); n++)
                 for (var b = 0; 3 * b < n; b++)
                 {
                     // The others' and the group's: on the list, on it but no longer seats, new seats; the reference; a change on its way; who may still leave.
@@ -1201,13 +1809,18 @@ namespace VerifiedXCore.Tests
                                     if (due.Days > 1) { next.Add((h, g, offH, offG, newH, newG, reference, due with { Days = due.Days - 1 }, mayH, mayG)); continue; }
                                     var floor = Math.Max(3, (2 * reference + 2) / 3);
                                     for (var down = 0; down <= Math.Min(silent, newH); down++)
-                                        for (var sign = 0; sign <= newG; sign++)
-                                        {
-                                            var (add, remove) = Goes(floor, listed, offH + offG, newH - down + sign, down + newG - sign);
-                                            for (var on = Math.Max(0, add - (newH - down)); on <= Math.Min(add, sign); on++)
-                                                for (var off = Math.Max(0, remove - offH); off <= Math.Min(remove, offG); off++)
-                                                    next.Add((h, g, offH, offG, newH, newG, reference, add + remove == 0 ? default : (add - on, on, remove - off, off, 2), mayH, mayG));
-                                        }
+                                        for (var gone = 0; gone <= Math.Min(away, newH - down); gone++)
+                                            for (var sign = 0; sign <= newG; sign++)
+                                                for (var early = 0; early <= (away > 0 ? newG - sign : 0); early++)
+                                                {
+                                                    var there = newH - down - gone + sign;
+                                                    var (add, remove) = Goes(floor, listed, offH + offG, there, gone + early, down + newG - sign - early);
+                                                    var (first, then) = (Math.Min(add, there), Math.Max(0, add - there));
+                                                    for (var on = Math.Max(0, first - (there - sign)); on <= Math.Min(first, sign); on++)
+                                                        for (var with = Math.Max(0, then - gone); with <= Math.Min(then, early); with++)
+                                                            for (var off = Math.Max(0, remove - offH); off <= Math.Min(remove, offG); off++)
+                                                                next.Add((h, g, offH, offG, newH, newG, reference, add + remove == 0 ? default : (add - on - with, on + with, remove - off, off, 2), mayH, mayG));
+                                                }
                                 }
                         days = next;
                     }

@@ -518,12 +518,16 @@ namespace VerifiedXCore.Tests
             /// separate processes would answer it at once. Such asks take their own turn, one at a time.
             /// </summary>
             private readonly System.Threading.SemaphoreSlim _oneAskedWhileAnswering = new(1, 1);
-            private static readonly System.Threading.AsyncLocal<bool> _answering = new();
+            private static readonly System.Threading.AsyncLocal<string?> _answering = new();
             /// <summary>In <see cref="Refuses"/>: a node asks while it answers another, not of its own accord.</summary>
-            public static bool AskedWhileAnswering => _answering.Value;
+            public static bool AskedWhileAnswering => _answering.Value != null;
+            /// <summary>In <see cref="Refuses"/>: the VFX address of the node that asks while it answers another, else null.</summary>
+            public static string? AskedWhileAnsweringBy => _answering.Value;
             private static int _answeringCount;
             /// <summary>How many requests the nodes of any such network are still answering.</summary>
             public static int Answering => System.Threading.Volatile.Read(ref _answeringCount);
+            /// <summary>By IP: nodes of the release before new seats showed that they are there: their answers lack it.</summary>
+            public readonly HashSet<string> Older = new();
             /// <summary>By IP: the form (VbtcbSignatureForms) the node there hands its signatures back in.</summary>
             public readonly Dictionary<string, string> Reencode = new();
             public ValidatorNetwork(Dictionary<string, string> at) : this(ip => at.TryGetValue(ip, out var a) ? a : null) { }
@@ -540,9 +544,9 @@ namespace VerifiedXCore.Tests
                     if (_net.Silent.Contains(ip)) await Task.Delay(System.Threading.Timeout.Infinite, ct);
                     if (_net.Refuses?.Invoke(ip, Globals.ValidatorAddress) == true) throw new System.Net.Http.HttpRequestException("refused");
                     var body = await request.Content!.ReadAsStringAsync(ct);
-                    var turn = _answering.Value ? _net._oneAskedWhileAnswering : _net._oneAnswering;
+                    var turn = AskedWhileAnswering ? _net._oneAskedWhileAnswering : _net._oneAnswering;
                     await turn.WaitAsync(ct);
-                    _answering.Value = true;
+                    _answering.Value = address;
                     System.Threading.Interlocked.Increment(ref _answeringCount);
                     var caller = Globals.ValidatorAddress;
                     Globals.ValidatorAddress = address;                           // the node at that IP answers
@@ -558,6 +562,12 @@ namespace VerifiedXCore.Tests
                         });
                         using var reader = new StreamReader(ctx.Response.Body);
                         var text = await reader.ReadToEndAsync();
+                        if (_net.Older.Contains(ip))
+                        {
+                            var answer = JObject.Parse(text.TrimStart().StartsWith("\"") ? JsonConvert.DeserializeObject<string>(text)! : text);
+                            answer.Remove("Here");
+                            text = answer.ToString(Formatting.None);
+                        }
                         if (_net.Reencode.TryGetValue(ip, out var form))
                         {
                             var answer = JObject.Parse(text.TrimStart().StartsWith("\"") ? JsonConvert.DeserializeObject<string>(text)! : text);
@@ -2071,6 +2081,7 @@ namespace VerifiedXCore.Tests
         /// racing for seconds meet it rarely, and a test that fails one run in thousands shows nothing either way.
         /// </summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void WhatThePolicyKeepsBetweenCalls_IsReadAndReplacedAsOneReference()
         {
             var kept = typeof(BaseSignerSetPolicy)

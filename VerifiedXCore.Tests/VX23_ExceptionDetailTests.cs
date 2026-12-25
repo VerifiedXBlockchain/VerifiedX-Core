@@ -93,6 +93,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
+        [Trait("Category", "CodeRules")]
         [InlineData("Arbiter/ArbiterStartup.cs")]
         [InlineData("Bitcoin/FROST/FrostStartup.cs")]
         public void VX23_FollowUp_NetworkHostsReturnNoExceptionText(string relative)

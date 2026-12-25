@@ -53,6 +53,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void EveryAllowlistEntry_NamesARealAction()
         {
             var all = AllApiActions();
@@ -82,6 +83,7 @@ namespace VerifiedXCore.Tests
         /// elsewhere with 401 on every locked node (the S3C vault move's four were).
         /// </summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void EveryExternallySignedRoute_IsAllowedWhileLocked()
         {
             var raw = AllApiActions().Where(a =>
@@ -94,6 +96,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void KeyBearingActions_AreNeverAllowedWhileLocked()
         {
             var all = AllApiActions();

@@ -307,6 +307,397 @@ namespace VerifiedXCore.Tests
             finally { FrostSessionStorage.MaxSeenDkgStarts = prior; }
         }
 
+        /// <summary>
+        /// An S3C vault's owner leads its move whatever its account holds. A start of it that did not arrive here, or was refused, and that it ended, is not
+        /// taken when a copy comes later; its next start is. Of a leader that has no move of that vault open, and may lead nothing else, nothing is kept.
+        /// </summary>
+        [Theory]
+        [InlineData(0, false)]
+        [InlineData(0, true)]
+        [InlineData(1000, false)]
+        public async Task AnS3COwnersEndedStart_IsNotTakenLater_WhateverItsAccountHolds(int balance, bool refusedForRoom)
+        {
+            await InAnS3CMovesRekeyRoom(async (vault, key, pool, client) =>
+            {
+                AccountHolds(Minter.Address, balance);
+                Assert.Equal(balance == 0, FrostSessionStorage.LeaderBalanceRefusal(Minter.Address) != null);
+                var others = refusedForRoom ? OthersHoldTheRekeyPlaces(pool, null) : new List<DKGSession>();
+                var ended = RekeyStartOf(key, vault, Minter, pool, secondsAgo: 5);
+                if (refusedForRoom) Assert.Equal(HttpStatusCode.TooManyRequests, (await Send(client, "start", ended)).Status);
+                Assert.Equal(HttpStatusCode.OK, (await Send(client, "abort", End(ended, Minter, vault))).Status);
+                foreach (var s in others) FrostSessionStorage.AbortDkg(s);
+                var (status, body) = await Send(client, "start", ended);
+                Assert.Equal(HttpStatusCode.TooManyRequests, status);
+                Assert.Contains(FrostSessionStorage.DkgStartUsedReason, body);
+                var next = await Send(client, "start", RekeyStartOf(key, vault, Minter, pool));
+                Assert.True(next.Status == HttpStatusCode.OK, next.Body);
+
+                // Somebody else, whose account holds nothing: the vault is not its own, or it names none.
+                var stranger = NewKey();
+                AccountHolds(stranger.Address, 0);
+                foreach (var of in new[] { vault, vault.ToUpperInvariant(), "no-such-vault", "", null })
+                    Assert.Equal(HttpStatusCode.NotFound, (await Send(client, "abort", End(RekeyStartOf(key, vault, stranger, pool), stranger, of))).Status);
+            });
+        }
+
+        private static void AccountHolds(string address, decimal balance)
+        {
+            var states = VerifiedXCore.Data.StateData.GetAccountStateTrei();
+            var account = VerifiedXCore.Data.StateData.GetSpecificAccountStateTrei(address);
+            if (account == null) states.Insert(new VerifiedXCore.Models.AccountStateTrei { Key = address, Balance = balance });
+            else { account.Balance = balance; states.Update(account); }
+            FrostSessionStorage.ForgetLeaderBalances();
+        }
+
+        private static FrostDKGAbortRequest End(FrostDKGStartRequest start, V leader, string? of) { var end = EndOf(start, leader); end.RekeyOf = of; return end; }
+
+        /// <summary>
+        /// A leader's second start under the id of its first: one key is kept here for an id. Where the first has every share, or its key, it is that one's, and
+        /// the second is refused and leaves everything as it was. Where it has not, the first is ended, and takes no share after that.
+        /// </summary>
+        [Theory]
+        [InlineData("no share", true)]
+        [InlineData("all but one", true)]
+        [InlineData("all, not marked yet", false)]
+        [InlineData("all", false)]
+        [InlineData("its key", false)]
+        [InlineData("all, and it could not finish", true)]
+        [InlineData("all, and it reported one", true)]
+        public async Task ASecondStartUnderOneId_LeavesACeremonyThatHasItsShares(string has, bool isTaken)
+        {
+            await InAnS3CMovesRekeyRoom(async (vault, key, pool, client) =>
+            {
+                var (a, b) = TwoStartsUnderOneId(key, vault, pool);
+                Assert.Equal(HttpStatusCode.OK, (await Send(client, "start", a)).Status);
+                var first = FrostSessionStorage.DKGSessions[a.SessionId];
+                var dealers = pool.Where(p => p != Globals.ValidatorAddress).ToList();
+                foreach (var d in dealers.Skip(has == "no share" ? dealers.Count : has == "all but one" ? 1 : 0)) Assert.True(FrostSessionStorage.TakeDkgShare(first, d, "share"));
+                if (has is "all" or "its key") FrostSessionStorage.MarkDkgStage(first, FrostSessionStorage.DkgStage.SharesIn);
+                if (has == "its key") { Assert.True(FrostSessionStorage.FinishDkg(first)); FrostSessionStorage.KeepOnlyTheResult(first, Globals.ValidatorAddress); }
+                (first.CouldNotFinish, first.Reported) = (has.EndsWith("finish"), has.EndsWith("one") && has.StartsWith("all, and"));
+                var (places, shares) = (RekeysUnderWay(), first.ReceivedSharesJson.Count);
+
+                var (status, body) = await Send(client, "start", b);
+                Assert.True(status == (isTaken ? HttpStatusCode.OK : HttpStatusCode.Conflict), body);
+                Assert.Equal((!isTaken, isTaken), (FrostSessionStorage.DKGSessions.ContainsKey(a.SessionId), FrostSessionStorage.DKGSessions.ContainsKey(b.SessionId)));
+                Assert.Equal((isTaken, isTaken ? 0 : shares), (first.IsAborted, first.ReceivedSharesJson.Count));
+                Assert.Equal(places, RekeysUnderWay());
+                if (isTaken)
+                {
+                    Assert.False(FrostSessionStorage.TakeDkgShare(first, "late", "share"));
+                    Assert.False(FrostSessionStorage.FinishDkg(first));
+                    return;
+                }
+                Assert.Contains("needs a UID of its own", body);
+                Assert.False(FrostSessionStorage.DkgStartWasSeen(b.SessionId));                  // nothing is kept of it
+                var other = await Send(client, "start", RekeyStartOf(key, vault, Minter, pool)); // under an id of its own
+                Assert.True(other.Status == HttpStatusCode.OK, other.Body);
+                Assert.True(FrostSessionStorage.DKGSessions.ContainsKey(a.SessionId));
+            });
+        }
+
+        private (FrostDKGStartRequest First, FrostDKGStartRequest Second) TwoStartsUnderOneId(VaultDepositScriptRow key, string vault, List<string> pool)
+        {
+            var (first, second) = (RekeyStartOf(key, vault, Minter, pool, secondsAgo: 40), RekeyStartOf(key, vault, Minter, pool));
+            second.SmartContractUID = first.SmartContractUID;
+            second.BodySignature = SignatureService.CreateSignature(FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(second)), Minter.Key, Minter.Pub);
+            return (first, second);
+        }
+
+        /// <summary>
+        /// The first one's last share comes while the second start is settled: it finishes, and the second is refused. Given up at that moment, it is not put
+        /// back. One that a copy without the leader's full signature opened gives way whatever shares it has: they may be of anybody's making.
+        /// </summary>
+        [Theory]
+        [InlineData("its last share comes", true)]
+        [InlineData("it is given up", true)]
+        [InlineData("it has its shares", false)]
+        public async Task ACeremonyThatChanges_WhileAStartUnderItsIdIsSettled_IsJudgedAsItIsThen(string meanwhile, bool signedInFull)
+        {
+            await InAnS3CMovesRekeyRoom((vault, key, pool, client) =>
+            {
+                var now = TimeUtil.GetTime();
+                DKGSession Of(bool signed) => new()
+                {
+                    SessionId = Guid.NewGuid().ToString(), SmartContractUID = "rk-one", RekeyOf = vault, LeaderAddress = Minter.Address, LeaderSigned = signed, ParticipantAddresses = pool.ToList(),
+                    RequiredThreshold = FrostDkgAttestation.RekeyThresholdPercent, StartTimestamp = now, LastProgressTimestamp = now, Round1SecretPackage = "secret", Round2Secret = "secret",
+                };
+                var (first, second) = (Of(signedInFull), Of(true));
+                Assert.True(FrostSessionStorage.DKGSessions.TryAdd(first.SessionId, first));
+                var dealers = pool.Where(p => p != Globals.ValidatorAddress).ToList();
+                foreach (var d in dealers.Skip(meanwhile == "it has its shares" ? 0 : 1)) Assert.True(FrostSessionStorage.TakeDkgShare(first, d, "share"));
+                var outcome = FrostSessionStorage.KeepDkgStart(second, _ =>
+                {
+                    if (meanwhile == "its last share comes") Assert.True(FrostSessionStorage.TakeDkgShare(first, dealers[0], "share"));
+                    if (meanwhile == "it is given up") Assert.True(FrostSessionStorage.AbortDkg(first));
+                    return meanwhile != "it is given up";                                          // refused for room then
+                }, now, out var superseded);
+                var expected = meanwhile switch
+                {
+                    "its last share comes" => (FrostSessionStorage.DkgKeep.EarlierOneFinishes, true, false, 0),
+                    "it is given up" => (FrostSessionStorage.DkgKeep.RoomFull, false, true, 0),
+                    _ => (FrostSessionStorage.DkgKeep.Kept, false, true, 1),
+                };
+                Assert.Equal(expected, (outcome, FrostSessionStorage.DKGSessions.ContainsKey(first.SessionId), first.IsAborted, superseded));
+                Assert.Equal(outcome == FrostSessionStorage.DkgKeep.Kept, FrostSessionStorage.DKGSessions.ContainsKey(second.SessionId));
+                Assert.Equal(first.IsAborted, !FrostSessionStorage.FinishDkg(first));
+                return Task.CompletedTask;
+            });
+        }
+
+        /// <summary>
+        /// A ceremony over an hour old is dropped when the next start comes: ended with it, though it has its shares, it cannot finish and keep its key under the
+        /// id that the next one runs under.
+        /// </summary>
+        [Fact]
+        public async Task ACeremonyOverAnHourOld_IsEndedWhenItIsDropped()
+        {
+            await InAnS3CMovesRekeyRoom(async (vault, key, pool, client) =>
+            {
+                var (a, b) = TwoStartsUnderOneId(key, vault, pool);
+                Assert.Equal(HttpStatusCode.OK, (await Send(client, "start", a)).Status);
+                var first = FrostSessionStorage.DKGSessions[a.SessionId];
+                foreach (var d in pool.Where(p => p != Globals.ValidatorAddress)) Assert.True(FrostSessionStorage.TakeDkgShare(first, d, "share"));
+                FrostSessionStorage.MarkDkgStage(first, FrostSessionStorage.DkgStage.SharesIn);
+                first.StartTimestamp = TimeUtil.GetTime() - 3601;
+                var next = await Send(client, "start", b);
+                Assert.True(next.Status == HttpStatusCode.OK, next.Body);
+                Assert.Equal((false, true, true), (FrostSessionStorage.DKGSessions.ContainsKey(a.SessionId), FrostSessionStorage.DKGSessions.ContainsKey(b.SessionId), first.IsAborted));
+                Assert.False(FrostSessionStorage.FinishDkg(first));
+            });
+        }
+
+        /// <summary>
+        /// A start takes the place of its leader's other attempt at the vault, and its id is that of an earlier one, which holds no place any more and gets its last
+        /// share just then. The start is refused, and both are left as they were. Without that share both are ended.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AStartRefusedAtTheEnd_LeavesItsLeadersOtherAttempt(bool itsLastShareComes)
+        {
+            await InAnS3CMovesRekeyRoom((vault, key, pool, client) =>
+            {
+                var now = TimeUtil.GetTime();
+                DKGSession Of(string uid, int secondsAgo) => new()
+                {
+                    SessionId = Guid.NewGuid().ToString(), SmartContractUID = uid, RekeyOf = vault, LeaderAddress = Minter.Address, LeaderSigned = true, LeaderSignedTime = now - secondsAgo, StartNamesTime = now - secondsAgo,
+                    ParticipantAddresses = pool.ToList(), RequiredThreshold = FrostDkgAttestation.RekeyThresholdPercent, StartTimestamp = now - secondsAgo, LastProgressTimestamp = now - secondsAgo,
+                    Round1SecretPackage = "secret", Round2Secret = "secret",
+                };
+                var (ofItsId, other, start) = (Of("rk-one", 300), Of("rk-two", 40), Of("rk-one", 0));
+                foreach (var s in new[] { ofItsId, other }) Assert.True(FrostSessionStorage.DKGSessions.TryAdd(s.SessionId, s));
+                for (var i = 0; FrostSessionStorage.DkgPlaces(rekey: true) > RekeysUnderWay(); i++)
+                {
+                    var theirs = Of("theirs-" + i, 5);
+                    (theirs.LeaderAddress, theirs.RekeyOf) = ("xFill" + i, "ended-fill-" + i);
+                    Assert.True(FrostSessionStorage.DKGSessions.TryAdd(theirs.SessionId, theirs));
+                }
+                var dealers = pool.Where(p => p != Globals.ValidatorAddress).ToList();
+                foreach (var d in dealers.Skip(1)) Assert.True(FrostSessionStorage.TakeDkgShare(ofItsId, d, "share"));
+                var outcome = FrostSessionStorage.KeepDkgStart(start, _ => !itsLastShareComes || FrostSessionStorage.TakeDkgShare(ofItsId, dealers[0], "share"), now, out var superseded);
+                Assert.Equal(itsLastShareComes ? (FrostSessionStorage.DkgKeep.EarlierOneFinishes, 0) : (FrostSessionStorage.DkgKeep.Kept, 2), (outcome, superseded));
+                foreach (var earlier in new[] { ofItsId, other })
+                    Assert.Equal((itsLastShareComes, !itsLastShareComes), (FrostSessionStorage.DKGSessions.ContainsKey(earlier.SessionId), earlier.IsAborted));
+                Assert.Equal((!itsLastShareComes, itsLastShareComes), (FrostSessionStorage.DKGSessions.ContainsKey(start.SessionId), start.IsAborted));
+                return Task.CompletedTask;
+            });
+        }
+
+        /// <summary>
+        /// A start takes another leader's place in a full room, and is refused after that: an earlier ceremony of its id gets its last share just then, or a read it is
+        /// judged by fails. The other leader's ceremony goes on, and so does the place kept for it. Where the start is kept, both are gone.
+        /// </summary>
+        [Theory]
+        [InlineData("its last share comes")]
+        [InlineData("a read fails")]
+        [InlineData("")]
+        public async Task AStartRefusedAtTheEnd_LeavesTheOtherLeadersPlace(string meanwhile)
+        {
+            await InAnS3CMovesRekeyRoom((vault, key, pool, client) =>
+            {
+                var now = TimeUtil.GetTime();
+                DKGSession Of(string leader, string uid, string rekeyOf, int secondsAgo) => new()
+                {
+                    SessionId = Guid.NewGuid().ToString(), SmartContractUID = uid, RekeyOf = rekeyOf, LeaderAddress = leader, LeaderSigned = true, LeaderSignedTime = now - secondsAgo, StartNamesTime = now - secondsAgo,
+                    ParticipantAddresses = pool.ToList(), RequiredThreshold = FrostDkgAttestation.RekeyThresholdPercent, StartTimestamp = now - secondsAgo, LastProgressTimestamp = now - secondsAgo,
+                    Round1SecretPackage = "secret", Round2Secret = "secret",
+                };
+                var theirs = Of("xOther", "rk-theirs", "ended-fill-0", 10);
+                (theirs.TurnSince, theirs.RekeyFloor) = (1, FrostDkgAttestation.RekeyParticipationShare);
+                Assert.Equal(FrostSessionStorage.DkgKeep.Kept, FrostSessionStorage.KeepDkgStart(theirs, _ => true, now, out _));
+                KeptDkgPlace? Kept() => FrostSessionStorage.DkgPlaceHolders().OfType<KeptDkgPlace>().SingleOrDefault(p => p.KeptFor == "xOther");
+                Assert.Equal(theirs.SessionId, Kept()?.TakenBy);
+                var (ofItsId, start) = (Of(Minter.Address, "rk-one", vault, 300), Of(Minter.Address, "rk-one", vault, 0));   // the first holds no place any more
+                Assert.True(FrostSessionStorage.DKGSessions.TryAdd(ofItsId.SessionId, ofItsId));
+                for (var i = 1; FrostSessionStorage.DkgPlaces(rekey: true) > RekeysUnderWay(); i++)
+                {
+                    var filler = Of("xFill" + i, "theirs-" + i, "ended-fill-" + i, 5);
+                    Assert.True(FrostSessionStorage.DKGSessions.TryAdd(filler.SessionId, filler));
+                }
+                var (places, dealers) = (RekeysUnderWay(), pool.Where(p => p != Globals.ValidatorAddress).ToList());
+                foreach (var d in dealers.Skip(1)) Assert.True(FrostSessionStorage.TakeDkgShare(ofItsId, d, "share"));
+
+                DKGSession? gaveUp = null;
+                FrostSessionStorage.DkgKeep Keep() => FrostSessionStorage.KeepDkgStart(start, s =>
+                {
+                    var settled = FrostSessionStorage.SettleDkgPlace(theirs, s, now, out gaveUp);
+                    if (meanwhile == "a read fails") throw new InvalidOperationException(meanwhile);
+                    if (meanwhile == "its last share comes") Assert.True(FrostSessionStorage.TakeDkgShare(ofItsId, dealers[0], "share"));
+                    return settled;
+                }, now, out _);
+                if (meanwhile == "a read fails") Assert.Throws<InvalidOperationException>(() => Keep());
+                else Assert.Equal(meanwhile == "" ? FrostSessionStorage.DkgKeep.Kept : FrostSessionStorage.DkgKeep.EarlierOneFinishes, Keep());
+
+                Assert.Same(theirs, gaveUp);
+                var refused = meanwhile != "";
+                foreach (var earlier in new[] { theirs, ofItsId })
+                    Assert.Equal((refused, !refused), (FrostSessionStorage.DKGSessions.ContainsKey(earlier.SessionId), earlier.IsAborted));
+                Assert.Equal((!refused, refused), (FrostSessionStorage.DKGSessions.ContainsKey(start.SessionId), start.IsAborted));
+                Assert.Equal(refused ? theirs.SessionId : null, Kept()?.TakenBy);
+                Assert.Equal(places, RekeysUnderWay());
+                if (refused) Assert.True(FrostSessionStorage.TakeDkgShare(theirs, dealers[0], "share"));
+                return Task.CompletedTask;
+            });
+        }
+
+        /// <summary>The number of validators cannot be read while a start is settled: the start is gone, and its leader's earlier ceremony of the same id goes on.</summary>
+        [Fact]
+        public async Task AStartWhosePlacesCannotBeCounted_LeavesTheEarlierOneOfItsId()
+        {
+            await InAnS3CMovesRekeyRoom((vault, key, pool, client) =>
+            {
+                var now = TimeUtil.GetTime();
+                DKGSession Of(int secondsAgo) => new()
+                {
+                    SessionId = Guid.NewGuid().ToString(), SmartContractUID = "rk-one", RekeyOf = vault, LeaderAddress = Minter.Address, LeaderSigned = true, LeaderSignedTime = now - secondsAgo, StartNamesTime = now - secondsAgo,
+                    ParticipantAddresses = pool.ToList(), RequiredThreshold = FrostDkgAttestation.RekeyThresholdPercent, StartTimestamp = now - secondsAgo, LastProgressTimestamp = now - secondsAgo,
+                };
+                var (first, other, start) = (Of(40), Of(20), Of(0));
+                other.SmartContractUID = "rk-two";
+                foreach (var s in new[] { first, other }) Assert.True(FrostSessionStorage.DKGSessions.TryAdd(s.SessionId, s));
+                FrostSessionStorage.CeremonyValidatorsForTests = () => throw new InvalidOperationException("the store is full");
+                Assert.Throws<InvalidOperationException>(() => FrostSessionStorage.KeepDkgStart(start, _ => true, now, out _));
+                Assert.Equal((true, false), (FrostSessionStorage.DKGSessions.ContainsKey(first.SessionId), first.IsAborted));
+                Assert.Equal((false, true), (FrostSessionStorage.DKGSessions.ContainsKey(start.SessionId), start.IsAborted));
+                return Task.CompletedTask;
+            });
+        }
+
+        /// <summary>
+        /// The clean-up comes to a ceremony over an hour old at the moment that it finishes, or takes its last step without finishing, and a second start under
+        /// its id is settled then: the start finds it, and is kept only where it did not finish.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ACeremonyThatFinishes_AsTheCleanUpDropsIt_IsNeverLeftBesideALaterStart(bool finishes)
+        {
+            await InAnS3CMovesRekeyRoom((vault, key, pool, client) =>
+            {
+                var now = TimeUtil.GetTime();
+                DKGSession Of(long startedAt) => new()
+                {
+                    SessionId = Guid.NewGuid().ToString(), SmartContractUID = "sc-one", LeaderAddress = "xLeader", LeaderSigned = true, ParticipantAddresses = pool.ToList(), StartTimestamp = startedAt, LastProgressTimestamp = startedAt,
+                };
+                var (old, next, outcome) = (Of(now - 3700), Of(now), FrostSessionStorage.DkgKeep.HeldAlready);
+                Assert.True(FrostSessionStorage.DKGSessions.TryAdd(old.SessionId, old));
+                var cleanUp = new System.Threading.Thread(FrostSessionStorage.CleanupOldSessions) { IsBackground = true };
+                var start = new System.Threading.Thread(() => outcome = FrostSessionStorage.KeepDkgStart(next, _ => true, now, out _)) { IsBackground = true };
+                void RunUntilItWaitsOrEnds(System.Threading.Thread thread)
+                {
+                    thread.Start();
+                    Assert.True(System.Threading.SpinWait.SpinUntil(() => !thread.IsAlive || thread.ThreadState.HasFlag(System.Threading.ThreadState.WaitSleepJoin), TimeSpan.FromSeconds(10)));
+                }
+                lock (old.StageGate)                                                                  // its step lock, as while it takes its last step
+                {
+                    RunUntilItWaitsOrEnds(cleanUp);
+                    RunUntilItWaitsOrEnds(start);
+                    if (finishes) Assert.True(FrostSessionStorage.FinishDkg(old));
+                }
+                Assert.True(cleanUp.Join(TimeSpan.FromSeconds(10)) && start.Join(TimeSpan.FromSeconds(10)));
+                Assert.Equal(finishes ? FrostSessionStorage.DkgKeep.EarlierOneFinishes : FrostSessionStorage.DkgKeep.Kept, outcome);
+                Assert.Equal((finishes, !finishes), (old.IsCompleted, old.IsAborted));
+                Assert.Equal((!finishes, finishes), (FrostSessionStorage.DKGSessions.ContainsKey(next.SessionId), next.IsAborted));
+                FrostSessionStorage.CleanupOldSessions();
+                Assert.False(FrostSessionStorage.DKGSessions.ContainsKey(old.SessionId));
+                return Task.CompletedTask;
+            });
+        }
+
+        /// <summary>
+        /// A ceremony finishes at any moment while a second start under its id is settled: the second is never kept beside it, as its key is the one kept for the id.
+        /// Many other sessions are held, so that the moment falls between the steps often.
+        /// </summary>
+        [Fact]
+        public async Task ACeremonyThatFinishes_WhileAStartUnderItsIdIsSettled_IsNeverHeldBesideIt()
+        {
+            await InAnS3CMovesRekeyRoom((vault, key, pool, client) =>
+            {
+                var now = TimeUtil.GetTime();
+                DKGSession Of(string leader, string uid) => new()
+                {
+                    SessionId = Guid.NewGuid().ToString(), SmartContractUID = uid, LeaderAddress = leader, LeaderSigned = true, ParticipantAddresses = pool.ToList(), StartTimestamp = now, LastProgressTimestamp = now,
+                };
+                for (var i = 0; i < 3000; i++)
+                {
+                    var ended = Of("xEnded" + i, "ended-" + i);
+                    ended.IsCompleted = true;
+                    Assert.True(FrostSessionStorage.DKGSessions.TryAdd(ended.SessionId, ended));
+                }
+                var (finished, givenUp, beside, longest, random, time) = (0, 0, 0, 0L, new Random(1), System.Diagnostics.Stopwatch.StartNew());
+                while (time.ElapsedMilliseconds < 4000)
+                {
+                    var (first, second, wait) = (Of("xLeader", "sc-one"), Of("xLeader", "sc-one"), (long)(random.NextDouble() * longest));
+                    Assert.True(FrostSessionStorage.DKGSessions.TryAdd(first.SessionId, first));
+                    using var go = new System.Threading.Barrier(2);
+                    var finishes = Task.Run(() =>
+                    {
+                        go.SignalAndWait();
+                        var since = System.Diagnostics.Stopwatch.GetTimestamp();
+                        while (System.Diagnostics.Stopwatch.GetTimestamp() - since < wait) System.Threading.Thread.SpinWait(1);
+                        return FrostSessionStorage.FinishDkg(first);
+                    });
+                    go.SignalAndWait();
+                    var began = System.Diagnostics.Stopwatch.GetTimestamp();
+                    var kept = FrostSessionStorage.KeepDkgStart(second, _ => true, now, out _) == FrostSessionStorage.DkgKeep.Kept;
+                    longest = System.Diagnostics.Stopwatch.GetTimestamp() - began;                // the next one finishes at some moment of as long a time
+                    var itsKey = finishes.Result;
+                    if (itsKey) finished++; else givenUp++;
+                    if (itsKey && kept) beside++;
+                    foreach (var s in new[] { first, second }) FrostSessionStorage.DKGSessions.TryRemove(s.SessionId, out _);
+                    FrostSessionStorage.ForgetDkgStarts();
+                }
+                Assert.True(beside == 0, $"{beside} times of {finished + givenUp} a start was kept beside a finished ceremony of its id");
+                Assert.True(finished > 0 && givenUp > 0, $"{finished} finished, {givenUp} were ended");
+                return Task.CompletedTask;
+            });
+        }
+
+        /// <summary>
+        /// The room for ended and refused starts is full, and those of another leader fill it, which holds what a leader needs once for all of them: they are
+        /// forgotten first, not the one that an S3C vault's owner ended, though its account holds nothing.
+        /// </summary>
+        [Fact]
+        public async Task AnS3COwnersEndedStart_IsNotForgottenFirst_WhereItsAccountHoldsNothing()
+        {
+            await InAnS3CMovesRekeyRoom(async (vault, key, pool, client) =>
+            {
+                var prior = FrostSessionStorage.MaxDkgStartsAskedForFee;
+                try
+                {
+                    FrostSessionStorage.MaxDkgStartsAskedForFee = 3;
+                    AccountHolds(Minter.Address, 0);
+                    var start = RekeyStartOf(key, vault, Minter, pool);
+                    Assert.Equal(HttpStatusCode.OK, (await Send(client, "abort", End(start, Minter, vault))).Status);
+                    for (var i = 0; i < 6; i++) FrostSessionStorage.NoteDkgStartAskedForFee("other-" + i, TimeUtil.GetTime() + 1, "xOther", "xOther", holds: FrostSessionStorage.MinDkgLeaderBalance, givenUp: true, unknown: true);
+                    Assert.True(FrostSessionStorage.GaveUpDkgStart(start.SessionId, Minter.Address, Minter.Address));
+                    Assert.NotEqual(HttpStatusCode.OK, (await Send(client, "start", start)).Status);
+                }
+                finally { FrostSessionStorage.MaxDkgStartsAskedForFee = prior; }
+            });
+        }
+
         private async Task InAnS3CMovesRekeyRoom(Func<string, VaultDepositScriptRow, List<string>, HttpClient, Task> run)
         {
             var (priorMove, priorSynced, priorValidator) = (Globals.S3CVaultMoveHeight, Globals.IsChainSynced, Globals.ValidatorAddress);

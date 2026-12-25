@@ -942,12 +942,16 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         public static long WithdrawalFeeSats(int inputCount, long feeRate) => (int)(57.5 * inputCount + 43 * 2 + 10.5) * feeRate;
 
-        public static async Task<TxConfirmationLookup> GetTransactionConfirmationsResilient(string txHash)
+        /// <param name="allowance">What the caller may still read; when it is used up nothing is asked and the answer is unknown.</param>
+        /// <param name="enough">The confirmations with which no further server is asked. When none says as many, the most that one said counts.</param>
+        public static async Task<TxConfirmationLookup> GetTransactionConfirmationsResilient(string txHash, LookupAllowance? allowance = null, int enough = 1)
         {
             var answers = new List<int>();
             var details = new List<string>();
             int serversTried = 0;
 
+            if (allowance is { Another: false })
+                return new TxConfirmationLookup(null, 0, "not asked");
             var candidates = GetElectrumServerCandidates();
             if (!candidates.Any())
                 ErrorLogUtility.LogError("No Electrum server available", "BitcoinTransactionService.GetTransactionConfirmationsResilient()");
@@ -960,20 +964,16 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 // AttemptAsync records server health: a server that answers "unknown transaction" is up (it used to
                 // be penalized like a dead one, which could cool down the whole pool over one conflicted-away tx).
-                var (ok, answer) = await ElectrumServerPool.AttemptAsync(server, c => c.GetConfirms(txHash));
+                var (ok, answer) = await LookupAllowance.AskAsync(allowance, server, c => c.GetConfirms(txHash));
                 var confirms = ok ? answer : -1; // -1 = no answer, never 0 (0 means "known, unconfirmed")
                 answers.Add(confirms);
 
-                if (confirms >= 1)
-                {
-                    details.Add($"{server.Label}={confirms}");
-                    return new TxConfirmationLookup(confirms, serversTried, string.Join(", ", details));
-                }
-
-                details.Add($"{server.Label}={(confirms == 0 ? "0 (mempool)" : "no-answer")}");
+                details.Add($"{server.Label}={(confirms >= 1 ? confirms : confirms == 0 ? "0 (mempool)" : "no-answer")}");
+                if (confirms >= enough)
+                    break;
             }
 
-            return new TxConfirmationLookup(CombineConfirmationAnswers(answers), serversTried,
+            return new TxConfirmationLookup(CombineConfirmationAnswers(answers.OrderByDescending(a => a).ToList()), serversTried,
                 details.Any() ? string.Join(", ", details) : "no servers tried");
         }
 
