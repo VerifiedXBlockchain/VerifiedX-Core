@@ -83,6 +83,39 @@ namespace VerifiedXCore.Services
         internal static string? ReserveFloorRefusal(Transaction tx, decimal balance) => balance - (tx.Fee + tx.Amount) < 0.5M
             ? "This transaction will make the balance too low. Must maintain a balance above 0.5 VFX with a Reserve Account." : null;
 
+        /// <summary>
+        /// Why an AdnrCreate() of <paramref name="name"/> is refused for a name the state holds already, or null. The state's
+        /// lists compare names without regard to case, so the name in any case finds the same rows. The block producer's
+        /// precheck asks it too (Data.ProposalPrecheck), so the two cannot differ.
+        /// </summary>
+        internal static string? AdnrNameTakenRefusal(LiteDB.ILiteCollection<Adnr> names, string name, long height)
+        {
+            var nameRBX = name.ToLower() + ".vfx";
+            if (names.FindOne(x => x.Name == name || x.Name == nameRBX) != null)
+                return "Name has already been taken.";
+            // A name registered before V4Height is stored "label.rbx", and "label.vfx" was free to
+            // take: one label then had two owners. From the height the legacy spelling holds the label.
+            var legacyName = name.ToLower() + ".rbx";
+            if (height >= Globals.LegacyNameReservedHeight && names.FindOne(x => x.Name == legacyName) != null)
+                return "Name has already been taken.";
+            return null;
+        }
+
+        /// <summary>Why a BTCAdnrCreate() of <paramref name="name"/> is refused for a name the state holds already, or null (as <see cref="AdnrNameTakenRefusal"/>).</summary>
+        internal static string? BtcNameTakenRefusal(LiteDB.ILiteCollection<BitcoinAdnr> names, string name)
+        {
+            var nameRBX = name.ToLower() + ".btc";
+            return names.FindOne(x => x.Name == name || x.Name == nameRBX) != null ? "Name has already been taken." : null;
+        }
+
+        /// <summary>Why a BTC name create or transfer to <paramref name="btcAddress"/> is refused for an address a name of the state names already, or null (as <see cref="AdnrNameTakenRefusal"/>).</summary>
+        internal static string? BtcAddressNamedRefusal(LiteDB.ILiteCollection<BitcoinAdnr> names, string btcAddress) =>
+            names.FindOne(x => x.BTCAddress == btcAddress) != null ? "Address is already associated with an active DNR" : null;
+
+        /// <summary>Why a shop of <paramref name="url"/> is refused for a URL a shop of the state has already, or null (as <see cref="AdnrNameTakenRefusal"/>).</summary>
+        internal static string? ShopUrlTakenRefusal(string url) =>
+            DecShop.ValidStateTreiURL(url) ? null : "The URL in this TX has already been used. URLs must be unique.";
+
         /// <summary>Why a transaction from an address with no account is refused.</summary>
         public const string NewAccountNoBalanceReason = "This is a new account with no balance, or your wallet does not have all the blocks in the chain.";
 
@@ -2552,23 +2585,8 @@ namespace VerifiedXCore.Services
                                 var adnrList = Adnr.GetAdnr();
                                 if (adnrList != null)
                                 {
-                                    if(!string.IsNullOrEmpty(name))
-                                    {
-                                        var nameRBX = name.ToLower() + ".vfx";
-                                        var nameCheck = adnrList.FindOne(x => x.Name == name || x.Name == nameRBX);
-                                        if (nameCheck != null)
-                                        {
-                                            return (txResult, "Name has already been taken.");
-                                        }
-                                        // A name registered before V4Height is stored "label.rbx", and "label.vfx" was free to
-                                        // take: one label then had two owners. From the height the legacy spelling holds the label.
-                                        var legacyName = name.ToLower() + ".rbx";
-                                        if ((blockHeight ?? (Globals.LastBlock?.Height ?? 0) + 1) >= Globals.LegacyNameReservedHeight
-                                            && adnrList.FindOne(x => x.Name == legacyName) != null)
-                                        {
-                                            return (txResult, "Name has already been taken.");
-                                        }
-                                    }
+                                    if (!string.IsNullOrEmpty(name) && AdnrNameTakenRefusal(adnrList, name, blockHeight ?? (Globals.LastBlock?.Height ?? 0) + 1) is { } nameTaken)
+                                        return (txResult, nameTaken);
                                     
                                     var addressCheck = adnrList.FindOne(x => x.Address == txRequest.FromAddress);
                                     if (addressCheck != null)
@@ -2645,23 +2663,16 @@ namespace VerifiedXCore.Services
                                 {
                                     if (!string.IsNullOrEmpty(name))
                                     {
-                                        var nameRBX = name.ToLower() + ".btc";
-                                        var nameCheck = adnrList.FindOne(x => x.Name == name || x.Name == nameRBX);
-                                        if (nameCheck != null)
-                                        {
-                                            return (txResult, "Name has already been taken.");
-                                        }
+                                        if (BtcNameTakenRefusal(adnrList, name) is { } nameTaken)
+                                            return (txResult, nameTaken);
                                     }
                                     else
                                     {
                                         return (txResult, "Name may not be blank or empty.");
                                     }
 
-                                    var addressCheck = adnrList.FindOne(x => x.BTCAddress == btcAddress);
-                                    if (addressCheck != null)
-                                    {
-                                        return (txResult, "Address is already associated with an active DNR");
-                                    }
+                                    if (BtcAddressNamedRefusal(adnrList, btcAddress) is { } addressNamed)
+                                        return (txResult, addressNamed);
 
                                     if (txRequest.ToAddress != "Adnr_Base")
                                     {
@@ -2721,11 +2732,8 @@ namespace VerifiedXCore.Services
                                         return (txResult, "Address is not associated with an active DNR");
                                     }
 
-                                    var toAddressCheck = adnrList.FindOne(x => x.BTCAddress == BTCToAddress);
-                                    if (toAddressCheck != null)
-                                    {
-                                        return (txResult, "Address is already associated with an active DNR");
-                                    }
+                                    if (BtcAddressNamedRefusal(adnrList, BTCToAddress) is { } addressNamed)
+                                        return (txResult, addressNamed);
 
                                     //From BtcNameSignerOwnsAddressHeight the receiving Bitcoin key accepts the name for the new owner.
                                     if ((blockHeight ?? (Globals.LastBlock?.Height ?? 0) + 1) >= Globals.BtcNameSignerOwnsAddressHeight)
@@ -3106,9 +3114,8 @@ namespace VerifiedXCore.Services
                                         if (txRequest.Amount < Globals.DecShopRequiredRBX)
                                             return (txResult, $"There must be at least {Globals.DecShopRequiredRBX} VFX to create a Auction House.");
 
-                                        var urlValid = DecShop.ValidStateTreiURL(decshop.DecShopURL);
-                                        if (!urlValid)
-                                            return (txResult, "The URL in this TX has already been used. URLs must be unique.");
+                                        if (ShopUrlTakenRefusal(decshop.DecShopURL) is { } urlTaken)
+                                            return (txResult, urlTaken);
                                         var recExist = DecShop.GetDecShopStateTreiLeaf(decshop.UniqueId);
                                         if (recExist != null)
                                             return (txResult, "This record has already been inserted to trei. Rejecting.");
@@ -3138,9 +3145,8 @@ namespace VerifiedXCore.Services
                                             }
                                             if (decshop.DecShopURL.ToLower() != treiRec.DecShopURL.ToLower())
                                             {
-                                                var urlValid = DecShop.ValidStateTreiURL(decshop.DecShopURL);
-                                                if (!urlValid)
-                                                    return (txResult, "The URL in this TX has already been used. URLs must be unique.");
+                                                if (ShopUrlTakenRefusal(decshop.DecShopURL) is { } urlTaken)
+                                                    return (txResult, urlTaken);
                                             }
 
                                             if (treiRec.OwnerAddress != txRequest.FromAddress)

@@ -9,6 +9,7 @@ using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.SignalR;
 using Moq;
 using Newtonsoft.Json;
+using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Data;
 using VerifiedXCore.EllipticCurve;
 using VerifiedXCore.Extensions;
@@ -2207,16 +2208,153 @@ namespace VerifiedXCore.Tests
         /// </summary>
         [Theory]
         [InlineData("a reserve's send left under its floor")]
+        [InlineData("a name another's registration took")]
+        [InlineData("a name another's registration took, in other capitals")]
+        [InlineData("a BTC name another's registration took")]
+        [InlineData("a Bitcoin address another's BTC name names")]
+        [InlineData("a Bitcoin address a transfer gives a name to, that another's BTC name names")]
+        [InlineData("a shop URL another's shop has")]
+        [InlineData("a shop URL another's shop has, in other capitals")]
         public async Task ARowTheStateMadeInvalid_IsFoundDeadByThePrecheck_AsItsFullCheckFindsIt(string shape)
         {
-            var tx = shape switch
+            var prior = Globals.AdnrNameGrammarHeight;
+            Globals.AdnrNameGrammarHeight = long.MaxValue; // a name in capitals, as before the grammar's height
+            try
             {
-                "a reserve's send left under its floor" => AReserveSendLeftUnderItsFloor(TimeUtil.GetTime() - 30),
-                _ => throw new ArgumentOutOfRangeException(nameof(shape)),
-            };
-            var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
-            Assert.False(ok);
-            Assert.Equal(why, new ProposalPrecheck(Globals.LastBlock.Height + 1).DeadReason(tx));
+                var at = TimeUtil.GetTime() - 30;
+                var tx = shape switch
+                {
+                    "a reserve's send left under its floor" => AReserveSendLeftUnderItsFloor(at),
+                    "a name another's registration took" => ANameClaim(at, "alpha", stored: "alpha.vfx"),
+                    "a name another's registration took, in other capitals" => ANameClaim(at, "Alpha", stored: "alpha"),
+                    "a BTC name another's registration took" => ABtcNameClaim(at, "alpha", "bc1qfree", storedName: "alpha.btc", storedAddress: "bc1qother"),
+                    "a Bitcoin address another's BTC name names" => ABtcNameClaim(at, "alpha", "bc1qtaken", storedName: "other.btc", storedAddress: "bc1qtaken"),
+                    "a Bitcoin address a transfer gives a name to, that another's BTC name names" => ABtcNameTransfer(at, "bc1qtaken"),
+                    "a shop URL another's shop has" => AShopClaim(at, "vfx://alpha", stored: "vfx://alpha"),
+                    "a shop URL another's shop has, in other capitals" => AShopClaim(at, "vfx://Alpha", stored: "vfx://alpha"),
+                    _ => throw new ArgumentOutOfRangeException(nameof(shape)),
+                };
+                var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
+                Assert.False(ok);
+                Assert.Equal(why, new ProposalPrecheck(Globals.LastBlock.Height + 1).DeadReason(tx));
+            }
+            finally { Globals.AdnrNameGrammarHeight = prior; }
+        }
+
+        /// <summary>A registration of a funded sender of its own: <paramref name="data"/> of <paramref name="type"/>, paying <paramref name="amount"/>.</summary>
+        private static Transaction Registration(TransactionType type, object data, long at, decimal amount, string to)
+        {
+            var from = Funded();
+            return Sign(new Transaction
+            {
+                FromAddress = from.Address, ToAddress = to, Amount = amount.ToNormalizeDecimal(), Nonce = 0, TransactionType = type,
+                Data = JsonConvert.SerializeObject(data),
+            }, (from.Key, from.Pub), at);
+        }
+
+        /// <summary>An AdnrCreate() of <paramref name="name"/>; with <paramref name="stored"/>, a name another's registration holds in the state.</summary>
+        private static Transaction ANameClaim(long at, string name, string? stored = null)
+        {
+            if (stored != null)
+                Adnr.GetAdnr()!.InsertSafe(new Adnr { Name = stored, Address = AccountData.GetHumanAddress(NewKey().Pub), TxHash = Guid.NewGuid().ToString("N"), Timestamp = 1 });
+            return Registration(TransactionType.ADNR, new { Function = "AdnrCreate()", Name = name }, at, Globals.ADNRRequiredRBX, "Adnr_Base");
+        }
+
+        /// <summary>A BTCAdnrCreate() of <paramref name="name"/> for <paramref name="btcAddress"/>, and a BTC name of another's in the state.</summary>
+        private static Transaction ABtcNameClaim(long at, string name, string btcAddress, string storedName, string storedAddress)
+        {
+            BitcoinAdnr.GetBitcoinAdnr()!.InsertSafe(new BitcoinAdnr { Name = storedName, BTCAddress = storedAddress, RBXAddress = AccountData.GetHumanAddress(NewKey().Pub), TxHash = Guid.NewGuid().ToString("N"), Timestamp = 1 });
+            return Registration(TransactionType.ADNR, new { Function = "BTCAdnrCreate()", Name = name, BTCAddress = btcAddress, Message = "m", Signature = "s" }, at, Globals.ADNRRequiredRBX, "Adnr_Base");
+        }
+
+        /// <summary>A BTCAdnrTransfer() of the sender's BTC name to <paramref name="btcToAddress"/>, which a BTC name of another's in the state names.</summary>
+        private static Transaction ABtcNameTransfer(long at, string btcToAddress)
+        {
+            var tx = Registration(TransactionType.ADNR, new { Function = "BTCAdnrTransfer()", BTCFromAddress = "bc1qmine", BTCToAddress = btcToAddress }, at, Globals.ADNRTransferRequiredRBX,
+                AccountData.GetHumanAddress(NewKey().Pub));
+            var names = BitcoinAdnr.GetBitcoinAdnr()!;
+            names.InsertSafe(new BitcoinAdnr { Name = "mine.btc", BTCAddress = "bc1qmine", RBXAddress = tx.FromAddress, TxHash = Guid.NewGuid().ToString("N"), Timestamp = 1 });
+            names.InsertSafe(new BitcoinAdnr { Name = "theirs.btc", BTCAddress = btcToAddress, RBXAddress = AccountData.GetHumanAddress(NewKey().Pub), TxHash = Guid.NewGuid().ToString("N"), Timestamp = 1 });
+            return tx;
+        }
+
+        /// <summary>A DecShopCreate() of a shop at <paramref name="url"/>; with <paramref name="stored"/>, another's shop in the state has that URL.</summary>
+        private static Transaction AShopClaim(long at, string url, string? stored = null)
+        {
+            if (stored != null)
+                DecShop.DecShopTreiDb()!.InsertSafe(new DecShop { UniqueId = Guid.NewGuid().ToString("N"), Name = "theirs", DecShopURL = stored, Description = "d", OwnerAddress = AccountData.GetHumanAddress(NewKey().Pub), IP = "", });
+            var from = Funded();
+            return Sign(new Transaction
+            {
+                FromAddress = from.Address, ToAddress = "DecShop_Base", Amount = Globals.DecShopRequiredRBX.ToNormalizeDecimal(), Nonce = 0, TransactionType = TransactionType.DSTR,
+                Data = JsonConvert.SerializeObject(new
+                {
+                    Function = "DecShopCreate()",
+                    DecShop = new { UniqueId = Guid.NewGuid().ToString("N"), Name = "mine", DecShopURL = url, Description = "a shop", OwnerAddress = from.Address, IP = "" },
+                }),
+            }, (from.Key, from.Pub), at);
+        }
+
+        /// <summary>
+        /// Claims of names, Bitcoin addresses and shop URLs that registrations mined meanwhile took (40 senders, 40 names and URLs
+        /// held in the state), older than five honest registrations, with room for ten full checks: the precheck removes the
+        /// claims unchecked and the honest registrations are proposed at once.
+        /// </summary>
+        [Theory]
+        [InlineData(TransactionType.ADNR)]
+        [InlineData(TransactionType.DSTR)]
+        public async Task ClaimsOfWhatAMinedRegistrationTook_AreRemovedUnchecked_AndHonestRegistrationsGoIn(TransactionType type)
+        {
+            var prior = MempoolSizeUtility.MaxCandidatesCheckedPerBlock;
+            MempoolSizeUtility.MaxCandidatesCheckedPerBlock = 10;
+            var seam = TransactionData.FullCheckingForTests;
+            try
+            {
+                var now = TimeUtil.GetTime();
+                var dead = Enumerable.Range(0, 40).Select(i => type == TransactionType.ADNR
+                    ? (i % 2 == 0 ? ANameClaim(now - 300 + i, $"taken{i}", stored: $"taken{i}.vfx") : ABtcNameClaim(now - 300 + i, $"free{i}", $"bc1qtaken{i}", storedName: $"other{i}.btc", storedAddress: $"bc1qtaken{i}"))
+                    : AShopClaim(now - 300 + i, $"vfx://taken{i}", stored: $"vfx://taken{i}")).ToList();
+                var honest = Enumerable.Range(0, 5).Select(i => type == TransactionType.ADNR ? ANameClaim(now - 10 + i, $"honest{i}") : AShopClaim(now - 10 + i, $"vfx://honest{i}")).ToList();
+                foreach (var tx in dead.Concat(honest)) { Pooled(tx); MempoolEvictionUtility.NoteInserted(tx); }
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+                var checkedInFull = new HashSet<string>();
+                TransactionData.FullCheckingForTests = t => { seam?.Invoke(t); lock (checkedInFull) checkedInFull.Add(t.Hash); };
+                var chosen = (await TransactionData.ProcessTxPool()).Select(t => t.Hash).ToHashSet();
+                Assert.All(honest, h => Assert.Contains(h.Hash, chosen));
+                Assert.All(dead, d => Assert.DoesNotContain(d.Hash, checkedInFull));
+                Assert.All(dead, d => Assert.False(InPool(d)));
+            }
+            finally { (MempoolSizeUtility.MaxCandidatesCheckedPerBlock, TransactionData.FullCheckingForTests) = (prior, seam); }
+        }
+
+        /// <summary>
+        /// Forty senders' claims of one name, that name then mined: the pool offers a proposal one claim of a name at a time
+        /// (TransactionData.EarliestRegistrationPerName), and each proposal removes the claim it is offered unchecked, while
+        /// the honest registrations go in at the first.
+        /// </summary>
+        [Fact]
+        public async Task ClaimsOfOneNameThatWasMined_AreRemovedUnchecked_OneAProposal()
+        {
+            var seam = TransactionData.FullCheckingForTests;
+            try
+            {
+                var now = TimeUtil.GetTime();
+                var dead = Enumerable.Range(0, 40).Select(i => ANameClaim(now - 300 + i, "alpha")).ToList();
+                Adnr.GetAdnr()!.InsertSafe(new Adnr { Name = "alpha.vfx", Address = AccountData.GetHumanAddress(NewKey().Pub), TxHash = Guid.NewGuid().ToString("N"), Timestamp = 1 });
+                var honest = Enumerable.Range(0, 5).Select(i => ANameClaim(now - 10 + i, $"honest{i}")).ToList();
+                foreach (var tx in dead.Concat(honest)) { Pooled(tx); MempoolEvictionUtility.NoteInserted(tx); }
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+                var checkedInFull = new HashSet<string>();
+                TransactionData.FullCheckingForTests = t => { seam?.Invoke(t); lock (checkedInFull) checkedInFull.Add(t.Hash); };
+                var chosen = (await TransactionData.ProcessTxPool()).Select(t => t.Hash).ToHashSet();
+                Assert.All(honest, h => Assert.Contains(h.Hash, chosen));
+                Assert.Equal(39, dead.Count(InPool));
+                for (var proposal = 2; proposal <= 40; proposal++)
+                    await TransactionData.ProcessTxPool();
+                Assert.All(dead, d => Assert.DoesNotContain(d.Hash, checkedInFull));
+                Assert.All(dead, d => Assert.False(InPool(d)));
+            }
+            finally { TransactionData.FullCheckingForTests = seam; }
         }
 
         /// <summary>
