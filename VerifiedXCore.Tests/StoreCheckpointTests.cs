@@ -721,14 +721,19 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>A writer that does not fail and writes no more is taken for dead after a while, not at once: it may only be late.</summary>
-        [Fact]
-        public async Task AWriterThatStandsStill_EndsTheNode()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AWriterThatStandsStill_EndsTheNode(bool logOfFourGigabytes)
         {
             var db = DbContext.DB_DNR;
             Commits(db, 5);
             Assert.Null(StoreCheckpoint.Try(db));
             var release = HoldTheLogWriter(db);
             Commits(db, 1);
+            var length = Disk(db).GetType().GetField("_logLength", Any)!;
+            var was = (long)length.GetValue(Disk(db))!;
+            if (logOfFourGigabytes) length.SetValue(Disk(db), (4L << 30) - 8192);     // a page less than its length
             StoreCheckpoint.WriterDeadAfter = TimeSpan.FromMilliseconds(300);
             StoreCheckpoint.Tick();
             Assert.False(NodeShutdown.Stopping);
@@ -736,7 +741,26 @@ namespace VerifiedXCore.Tests
             StoreCheckpoint.Tick();
             Assert.Equal(NodeShutdown.StayDownCode, await Ended());
             Assert.False(MarkedCleanAtTheEnd());
+            length.SetValue(Disk(db), was);
             release();
+        }
+
+        /// <summary>
+        /// A writer that gave its place up and took a page after all is still writing it, though the task that came after it has
+        /// ended and no page waits.
+        /// </summary>
+        [Fact]
+        public void AStoreWhoseEarlierWriterStillWrites_IsNotOnDisk()
+        {
+            var db = DbContext.DB_DNR;
+            Commits(db, 5);
+            Assert.Null(StoreCheckpoint.OnDisk(db));
+            var queue = Get(Disk(db), "Queue");
+            var running = queue.GetType().GetField("_running", Any)!;
+            running.SetValue(queue, 1);
+            Assert.NotNull(StoreCheckpoint.OnDisk(db, TimeSpan.FromMilliseconds(100)));
+            running.SetValue(queue, 0);
+            Assert.Null(StoreCheckpoint.OnDisk(db));
         }
 
         /// <summary>A store found dead on the way out keeps the node down, though the exit was asked for with a code that starts it again.</summary>

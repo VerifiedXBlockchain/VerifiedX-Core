@@ -78,7 +78,7 @@ namespace VerifiedXCore.Data
         }
 
         /// <summary>
-        /// Two parts of a store that LiteDB keeps to itself. Its lock: a read or a commit holds it shared from its beginning
+        /// The parts of a store that LiteDB keeps to itself. Its lock: a read or a commit holds it shared from its beginning
         /// until its pages are queued and given back, a checkpoint holds it alone. Its log writer: a queue of pages and the
         /// task that empties it; under the lock the writer is started under, an ended task and an empty queue mean that every
         /// page of every commit made so far is in the log file and flushed. The names are those of the LiteDB shipped with
@@ -90,6 +90,8 @@ namespace VerifiedXCore.Data
             private readonly object _queue;
             private readonly Func<Task?> _task;
             private readonly Func<int> _length;
+            private readonly Func<bool> _running;
+            private readonly Func<long> _logBytes;
 
             private readonly object _log;
             private readonly System.Reflection.FieldInfo _number;
@@ -112,7 +114,20 @@ namespace VerifiedXCore.Data
                 _queue = type.GetField("_queue", Any)!.GetValue(writer)!;
                 _task = () => (Task?)task.GetValue(writer);
                 _length = () => (int)length.GetValue(writer)!;
-                _ = (_task(), _length());                             // not there: found out now, not at the first use
+                var running = type.GetField("_running", Any)!;
+                _running = () => (int)running.GetValue(writer)! != 0;
+                var size = disk.GetType().GetMethod("GetVirtualLength", Any)!;
+                var log = new[] { Enum.Parse(size.GetParameters()[0].ParameterType, "Log") };
+                _logBytes = () => (long)size.Invoke(disk, log)!;
+                _ = (_task(), _length(), _running(), Read(db));       // not there: found out now, not at the first use
+            }
+
+            /// <summary>What LiteDB says of itself, and how long its log is with what waits to be written (it reports that in 32 bits).</summary>
+            public Reading Read(LiteDatabase db)
+            {
+                static int Figure(BsonValue from, string name) => from.IsDocument && from[name] is { IsInt32: true } figure ? figure.AsInt32 : throw new InvalidOperationException($"this LiteDB does not report {name}");
+                var info = db.GetCollection("$database").FindAll().First();
+                return new Reading(Figure(info, "asyncQueueLength"), Figure(info["cache"], "pagesInUse"), _logBytes(), Figure(info, "currentReadVersion"));
             }
 
             /// <summary>
@@ -131,14 +146,17 @@ namespace VerifiedXCore.Data
                 _number.SetValue(_log, (number is < 0 or > 1_000_000_000 ? 0 : number) + 200);
             }
 
-            /// <summary>True when every page is written, false while some are not. Throws what ended the writer, if anything did.</summary>
+            /// <summary>
+            /// True when every page is written, false while some are not. Throws what ended the writer, if anything did. The newest
+            /// task may have ended while the one before it goes on: it looks at the queue once more after it gave its place up.
+            /// </summary>
             public bool AllWritten()
             {
                 lock (_queue)
                 {
                     var task = _task();
                     if (task is { IsFaulted: true }) throw task.Exception!;
-                    return _length() == 0 && task is null or { IsCompleted: true };
+                    return _length() == 0 && !_running() && task is null or { IsCompleted: true };
                 }
             }
         }
@@ -186,11 +204,7 @@ namespace VerifiedXCore.Data
 
         private readonly record struct Reading(long Queued, long PagesInUse, long LogBytes, int ReadVersion);
 
-        private static Reading Read(LiteDatabase db)
-        {
-            var info = db.GetCollection("$database").FindAll().First();
-            return new Reading(info["asyncQueueLength"].AsInt32, info["cache"]["pagesInUse"].AsInt32, (uint)info["logFileSize"].AsInt32, info["currentReadVersion"].AsInt32);
-        }
+        private static Reading Read(LiteDatabase db) => InsideOf(db, Of(db)).Read(db);
 
         private static bool SeenIdle(Inside inside, TimeSpan wait)
         {
