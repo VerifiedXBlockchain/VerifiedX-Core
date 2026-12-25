@@ -1061,8 +1061,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     continue;
                 }
                 // A validator that takes a start while the fee counts keeps the place for the starts after it (KeptDkgPlace); one that sits
-                // out until the floor needs it would come when the fee counts no more, and be refused for want of it.
-                var holdPlaceAt = feePaid ? participants.Where(v => sittingOut.ContainsKey(v.ValidatorAddress)).ToList() : new List<VBTCValidator>();
+                // out until the floor needs it would come when the fee counts no more, and be refused for want of it. So with a re-key's turn.
+                var holdPlaceAt = feePaid || (rekeyOf != null && participants.All(v => !v.IsS3C)) ? participants.Where(v => sittingOut.ContainsKey(v.ValidatorAddress)).ToList() : new List<VBTCValidator>();
 
                 var (attemptsToSpare, feeIsDue) = (!NoneToSpare(), FeeIsDue());
                 (run.Attempts, waitedLast) = (attempt, false);
@@ -1489,7 +1489,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 // Start: FROST DKG needs every participant from here on.
                 await BroadcastDKGStart(sessionId, contractUid, leaderAddress, validators, threshold, preSignedAuth, attempt.Failed, rekeyOf, attempt.Busy, attempt);
-                if (holdPlaceAt is { Count: > 0 }) letGo = HoldPlaces(sessionId, contractUid, leaderAddress, validators, holdPlaceAt, threshold, preSignedAuth, attempt);
+                if (holdPlaceAt is { Count: > 0 }) letGo = HoldPlaces(sessionId, contractUid, leaderAddress, validators, holdPlaceAt, threshold, preSignedAuth, attempt, rekeyOf);
                 if (attempt.Failed.Count > 0)
                 {
                     attempt.Error = $"{attempt.Failed.Count} of {validators.Count} validators did not join the key ceremony.";
@@ -1571,7 +1571,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     progressCallback?.Invoke(3, 100);
                     // The places kept for a next attempt are free: nobody waits for the validators to hear it.
-                    if (rekeyOf == null) _ = AbortDkgAttempt(sessionId, leaderAddress, validators.Where(v => attempt.KeepPlaces.Contains(v.ValidatorAddress)), preSignedAuth, finished: true);
+                    _ = AbortDkgAttempt(sessionId, leaderAddress, validators.Where(v => attempt.KeepPlaces.Contains(v.ValidatorAddress)), preSignedAuth, finished: true);
                 }
                 return attempt;
             }
@@ -1794,14 +1794,14 @@ namespace VerifiedXCore.Bitcoin.Services
         private static readonly TimeSpan HoldPlacesAtLeast = TimeSpan.FromSeconds(5);
 
         /// <summary>
-        /// Takes a place for the creation at each of <paramref name="holdPlaceAt"/>, which sit this attempt out: a start of its own, under the
+        /// Takes a place for the creation, or re-key, at each of <paramref name="holdPlaceAt"/>, which sit this attempt out: a start of its own, under the
         /// attempt's session, that names it beside the attempt's participants. None of its rounds follows, so the attempt neither waits for
         /// them nor fails by them; a validator that keeps places (<see cref="KeptDkgPlace"/>) has one for the creation when it is needed.
         /// Called once the attempt's participants have answered its own start: before, one of these could send its start on to them.
         /// What is returned gives those starts up, or, told that the creation has its key, the places. Whoever took one is among
         /// <see cref="DkgAttempt.TookPlace"/> and <see cref="DkgAttempt.HadRoom"/> of <paramref name="attempt"/> before that is done.
         /// </summary>
-        internal static Func<bool, Task> HoldPlaces(string sessionId, string contractUid, string leaderAddress, List<VBTCValidator> validators, List<VBTCValidator> holdPlaceAt, int threshold, PreSignedLeaderAuth? preSignedAuth, DkgAttempt attempt)
+        internal static Func<bool, Task> HoldPlaces(string sessionId, string contractUid, string leaderAddress, List<VBTCValidator> validators, List<VBTCValidator> holdPlaceAt, int threshold, PreSignedLeaderAuth? preSignedAuth, DkgAttempt attempt, string? rekeyOf = null)
         {
             var (over, held, since) = (new CancellationTokenSource(), new DkgAttempt(), System.Diagnostics.Stopwatch.StartNew());
             var asked = Task.WhenAll(holdPlaceAt.Select(async v =>
@@ -1813,7 +1813,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 for (var again = true; again; )
                 {
                     var answer = new DkgAttempt();
-                    await BroadcastDKGStart(sessionId, contractUid, leaderAddress, validators.Append(v).ToList(), threshold, preSignedAuth, answer.Failed, attempt: answer, onlyTo: v, cancel: over.Token);
+                    await BroadcastDKGStart(sessionId, contractUid, leaderAddress, validators.Append(v).ToList(), threshold, preSignedAuth, answer.Failed, rekeyOf, attempt: answer, onlyTo: v, cancel: over.Token);
                     lock (held)
                     {
                         held.KeepPlaces.UnionWith(answer.KeepPlaces);

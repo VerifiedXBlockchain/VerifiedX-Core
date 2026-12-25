@@ -135,6 +135,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return key.MoveRequestedAtVfxHeight > 0 ? key.MoveRequestedBy : TurnHolder(key, tip, eligible ?? Eligible(tip));
         }
 
+        /// <summary>
+        /// The block in which the turn that <paramref name="leader"/> holds for a public vault's due key at <paramref name="tip"/> began
+        /// (<see cref="HoldsTurn"/>), or null when it holds none. Null for an S3C vault's move, whose turn does not pass on.
+        /// </summary>
+        public static long? TurnHeldSince(string? vaultUid, string? leader, long tip)
+        {
+            var key = string.IsNullOrEmpty(vaultUid) || string.IsNullOrEmpty(leader) ? null : BtcAttestStore.ScriptRowForVault(vaultUid);
+            if (key == null || key.RetiredAtVfxHeight != 0 || key.MoveRequestedAtVfxHeight > 0 || !string.Equals(TurnHolder(key, tip, Eligible(tip)), leader, StringComparison.Ordinal)) return null;
+            return tip - (tip - key.RekeyDueSinceVfxHeight) % TurnBlocks;
+        }
+
         /// <summary>The validator holding the turn for a due key at <paramref name="tip"/>, among <paramref name="eligible"/>.</summary>
         public static string? TurnHolder(VaultDepositScriptRow key, long tip, IReadOnlyCollection<string> eligible)
         {

@@ -6,7 +6,7 @@ using VerifiedXCore.Utilities;
 namespace VerifiedXCore.Bitcoin.FROST
 {
     /// <summary>
-    /// The places this validator keeps for creations that paid the priority fee (<see cref="Models.KeptDkgPlace"/>), in its own database: a
+    /// The places this validator keeps for creations that paid the priority fee, and for re-keys (<see cref="Models.KeptDkgPlace"/>), in its own database: a
     /// validator that restarted knew nothing of them, others filled its places meanwhile, and once the fee counted no more it asked for it
     /// again. The creation pays once, so it went on without that validator, and ended where it had none to spare. They are few
     /// (Models.FrostSessionStorage.DkgPlaces) and last ten minutes, so they are one row, written as a whole. Local to the node: nothing on chain reads it.
@@ -25,6 +25,8 @@ namespace VerifiedXCore.Bitcoin.FROST
             public long PaidAt { get; set; }
             public string? SourceIp { get; set; }
             public string? ContentSigner { get; set; }
+            public string? RekeyOf { get; set; }
+            public long? TurnSince { get; set; }
         }
 
         public sealed class Row
