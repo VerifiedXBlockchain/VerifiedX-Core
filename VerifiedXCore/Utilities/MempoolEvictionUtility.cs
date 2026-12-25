@@ -388,10 +388,16 @@ namespace VerifiedXCore.Utilities
             TryAdmitAndInsert(tx, mempool, out _);
 
         /// <param name="reason">Why the transaction was not admitted; empty when it was.</param>
-        public static bool TryAdmitAndInsert(Transaction tx, LiteDB.ILiteCollection<Transaction> mempool, out string reason)
-        {
+        public static bool TryAdmitAndInsert(Transaction tx, LiteDB.ILiteCollection<Transaction> mempool, out string reason) =>
             // What the producer reads of its text, read before the lock: a dense row holds up no other admission meanwhile.
-            var facts = Data.CandidateFacts.Holds(tx?.Hash) ? null : Data.CandidateFacts.ReadAhead(tx!);
+            TryAdmitAndInsert(tx, mempool, out reason, FactsToKeep(tx));
+
+        /// <summary>The facts of <paramref name="tx"/> to keep once it is taken (none when the node holds them): read before <see cref="AdmitLock"/> is taken.</summary>
+        internal static Data.CandidateFacts? FactsToKeep(Transaction tx) => Data.CandidateFacts.Holds(tx?.Hash) ? null : Data.CandidateFacts.ReadAhead(tx!);
+
+        /// <param name="facts">Its facts, read before the lock (<see cref="FactsToKeep"/>) by a caller that holds it.</param>
+        internal static bool TryAdmitAndInsert(Transaction tx, LiteDB.ILiteCollection<Transaction> mempool, out string reason, Data.CandidateFacts? facts)
+        {
             lock (AdmitLock)
             {
                 // Two deliveries of one transaction can both pass a caller's "not pooled" check before either inserts. The

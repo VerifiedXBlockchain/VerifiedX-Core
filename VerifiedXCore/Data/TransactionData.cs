@@ -2553,12 +2553,13 @@ namespace VerifiedXCore.Data
                 if (tx.TransactionRating == TransactionRating.F) return ("Transaction was rated F and cannot be added to the mempool.", false);
                 if (PendingOverspendReason(tx) is { } overspend) return (NotBroadcast(tx, overspend, pool), false);
                 BeforeSubmittedAdmittedForTests?.Invoke();
+                var facts = MempoolEvictionUtility.FactsToKeep(tx); // read before the lock, as the mempool's own admission reads them
                 lock (MempoolEvictionUtility.AdmitLock)
                 {
                     if (WasSubmitted(tx)) return (null, false);
                     if (!OthersOfItsSender(tx, pool).IsSubsetOf(beside)) continue;
                     if (IsPoolConflict(tx)) return ("Transaction conflicts with one already in the mempool.", false);
-                    return MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason) ? (null, true) : ($"Transaction was not admitted to the mempool: {reason}", false);
+                    return MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason, facts) ? (null, true) : ($"Transaction was not admitted to the mempool: {reason}", false);
                 }
             }
             return ("Not broadcast: other transactions of this address kept coming in while it was judged. Submit it again.", false);

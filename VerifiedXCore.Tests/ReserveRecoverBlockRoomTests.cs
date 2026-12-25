@@ -1797,14 +1797,24 @@ namespace VerifiedXCore.Tests
             Assert.Contains(chosen, c => dense.Any(d => d.Hash == c.Hash));
         }
 
-        /// <summary>The mempool reads a row's facts before it takes its admission lock, so a dense row holds up no other admission.</summary>
-        [Fact]
-        public async Task AdmissionReadsARowsFacts_OutsideItsLock()
+        /// <summary>
+        /// The mempool reads a row's facts before it takes its admission lock, so a dense row holds up no other admission: one a
+        /// peer relays, and one submitted raw to this node (TransactionData.AdmitSubmitted, the raw routes' way in).
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AdmissionReadsARowsFacts_OutsideItsLock(bool raw)
         {
             var underLock = new List<bool>();
             var prior = CandidateFacts.ReadingForTests;
             CandidateFacts.ReadingForTests = _ => { lock (underLock) underLock.Add(System.Threading.Monitor.IsEntered(MempoolEvictionUtility.AdmitLock)); };
-            try { Assert.True(await PeerTakes(Paying(Funded(), TimeUtil.GetTime() - 10, 20_000))); }
+            var tx = Paying(Funded(), TimeUtil.GetTime() - 10, 20_000);
+            try
+            {
+                if (raw) Assert.True((await TransactionData.AdmitSubmitted(tx, async () => (await TransactionValidatorService.VerifyTX(tx)) is (false, var why) ? why : null)).Added);
+                else Assert.True(await PeerTakes(tx));
+            }
             finally { CandidateFacts.ReadingForTests = prior; }
             Assert.NotEmpty(underLock);
             Assert.DoesNotContain(true, underLock);
@@ -2264,6 +2274,26 @@ namespace VerifiedXCore.Tests
 
             Assert.True(InPool(second));
             Assert.Equal(0M, ReserveAccount.GetReserveAccountSingle(_owner.Address)!.AvailableBalance);
+        }
+
+        /// <summary>
+        /// A raw vBTC transfer of a reserve of this wallet, waiting in the pool: a reconcile of the reserve runs between its record in
+        /// the wallet and its balance write. The reconcile counts the recorded row, and the write would take its fee off a second
+        /// time; the send sees the reconcile and works the figures out again, so the fee is off once.
+        /// </summary>
+        [Fact]
+        public async Task AReconcileDuringARawVbtcSend_LeavesTheFeeTakenOffOnce()
+        {
+            var state = StateData.GetSpecificAccountStateTrei(_owner.Address)!;
+            await ReserveAccount.SaveReserveAccount(new ReserveAccount { Address = _owner.Address, PublicKey = _owner.Vault.Pub, RecoveryAddress = _owner.RecoveryAddress, AvailableBalance = state.Balance, LockedBalance = state.LockedBalance });
+            var transfer = Sign(new Transaction { FromAddress = _owner.Address, ToAddress = _otherAddress, Amount = 0M, Nonce = 0, TransactionType = TransactionType.VBTC_V2_TRANSFER,
+                Data = "{\"Function\":\"TransferVBTCV2()\",\"ContractUID\":\"a:1\",\"Amount\":0.1}", UnlockTime = TimeUtil.GetReserveTime() }, _owner.Vault);
+            Pooled(transfer);
+            var prior = TransactionData.BeforeOwnBalanceWriteForTests;
+            TransactionData.BeforeOwnBalanceWriteForTests = () => TransactionData.ReconcileReserveWallet(_owner.Address);
+            try { await VerifiedXCore.Bitcoin.Controllers.VBTCController.SendRawVbtc(transfer, keepsReserveBalance: true); }
+            finally { TransactionData.BeforeOwnBalanceWriteForTests = prior; }
+            Assert.Equal(state.Balance - transfer.Fee, ReserveAccount.GetReserveAccountSingle(_owner.Address)!.AvailableBalance);
         }
 
         /// <summary>
