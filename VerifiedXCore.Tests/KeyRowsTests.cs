@@ -272,6 +272,26 @@ namespace VerifiedXCore.Tests
             Assert.Equal(key, AccountData.GetSingleAccount(account.Address)!.GetKey);      // the password in memory is the wallet's still
         }
 
+        /// <summary>A key whose account was saved and whose record could not be marked used does not keep the others from being given out.</summary>
+        [Fact]
+        public async Task ANewAddress_PassesOverARecordThatWasGivenOutBefore()
+        {
+            Keystore Of(string address) => new() { Address = address, PrivateKey = "sealed " + address, PublicKey = "pub", Key = "key" };
+            foreach (var address in new[] { "xA", "xB", "xC" }) Keystore.SaveKeystore(Of(address));
+            StoreCheckpoint.DurableWait = TimeSpan.FromMilliseconds(300);
+            var release = NodeShutdownTests.HoldTheLogWriter(DbContext.DB_Wallet);
+            await Assert.ThrowsAsync<KeyNotSavedException>(async () => await Keystore.GetNextKeystore()!);
+            release();
+            StoreCheckpoint.DurableWait = _priorWait;
+            Assert.NotNull(AccountData.GetSingleAccount("xA"));
+            Assert.Equal(3, await Keystore.KeystoreCheck());
+
+            Assert.Equal("xB", (await Keystore.GetNextKeystore()!).Address);
+            Assert.Equal("xC", (await Keystore.GetNextKeystore()!).Address);
+            Assert.Equal(0, await Keystore.KeystoreCheck());
+            Assert.Null(await Keystore.GetNextKeystore()!);
+        }
+
         [Fact]
         public async Task AnEncryptedWallet_OpensTheKeysItHadBefore()
         {

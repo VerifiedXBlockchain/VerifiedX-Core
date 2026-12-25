@@ -45,11 +45,10 @@ namespace VerifiedXCore.Models
         public static async Task<Account>? GetNextKeystore()
         {
             var keystores = GetKeystore();
-            if(keystores != null)
+            var accounts = AccountData.GetAccounts();
+            if(keystores != null && accounts != null)
             {
-                var keystore = keystores.FindOne(x => x.IsUsed == false);
-                var accounts = AccountData.GetAccounts();
-                if(accounts != null)
+                while (keystores.FindOne(x => x.IsUsed == false) is { } keystore)
                 {
                     var check = accounts.FindOne(x => x.Address == keystore.Address);
                     if(check == null)
@@ -67,6 +66,10 @@ namespace VerifiedXCore.Models
 
                         return account;
                     }
+
+                    // Given out before, by a call that could not mark it: the next one is taken.
+                    keystore.IsUsed = true;
+                    KeyRows.SaveChange(DbContext.DB_Keystore, () => keystores.Update(keystore));
                 }
             }
 
