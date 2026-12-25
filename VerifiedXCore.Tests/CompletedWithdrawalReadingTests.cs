@@ -45,7 +45,7 @@ namespace VerifiedXCore.Tests
         private readonly Network? _priorNetwork = Globals.BTCNetwork;
         private readonly List<ClientSettings>? _priorServers = Globals.ClientSettings;
         private readonly Func<string, string?> _priorResolve = ResolveDepositAddress;
-        private readonly (long, long, long, int, TimeSpan, int, TimeSpan) _priorLimits = (LookupAllowance.MostOfACheck, LookupAllowance.LeastOfARequest, LookupAllowance.MostMsOfAFill, MostRowsKept, SeenTtl, DepositBalanceLookup.MostHistoryRows, DepositBalanceLookup.SteadyFor);
+        private readonly (long, long, long, int, TimeSpan, int, TimeSpan, TimeSpan) _priorLimits = (LookupAllowance.MostOfACheck, LookupAllowance.LeastOfARequest, LookupAllowance.MostMsOfAFill, MostRowsKept, SeenTtl, DepositBalanceLookup.MostHistoryRows, DepositBalanceLookup.SteadyFor, FoundTtl);
         private readonly BitcoinServer _server = new();
         private readonly string _vault = "vault:" + Guid.NewGuid().ToString("N");
         private long _clock = 1_700_000_000;
@@ -66,7 +66,7 @@ namespace VerifiedXCore.Tests
         public void Dispose()
         {
             _server.Dispose();
-            (LookupAllowance.MostOfACheck, LookupAllowance.LeastOfARequest, LookupAllowance.MostMsOfAFill, MostRowsKept, SeenTtl, DepositBalanceLookup.MostHistoryRows, DepositBalanceLookup.SteadyFor) = _priorLimits;
+            (LookupAllowance.MostOfACheck, LookupAllowance.LeastOfARequest, LookupAllowance.MostMsOfAFill, MostRowsKept, SeenTtl, DepositBalanceLookup.MostHistoryRows, DepositBalanceLookup.SteadyFor, FoundTtl) = _priorLimits;
             ResolveDepositAddress = _priorResolve;
             ResetForTests();
             DepositBalanceLookup.ClearCache();

@@ -227,6 +227,14 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             return history;
         }
 
+        /// <summary>For a server that was put back to an earlier state: the histories it gave before are not of the blocks it has.</summary>
+        internal static void ForgetHistoriesOf(string server)
+        {
+            lock (_histories)
+                foreach (var address in _histories.Where(h => h.Value.Server == server).Select(h => h.Key).ToList())
+                    _histories.Remove(address);
+        }
+
         private static void Refused(string address, string server)
         {
             lock (_histories)

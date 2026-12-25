@@ -194,6 +194,9 @@ namespace VerifiedXCore.Tests
             }
             (_server.Tip, _server.Balance, _server.Hidden) = (1_000, 90_000_000, null);
             DepositBalanceLookup.ClearCache();
+            var check = await OwnerNeeds(0.9M, _vault);
+            Assert.True(check == Left || check == NotVerified, $"{check}"); // (what it said is taken until its next block is heard of, and is no shortfall)
+            await Probe(_server);
             Assert.Equal(Left, await OwnerNeeds(0.95M, _vault));
         }
 
@@ -220,25 +223,145 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
         }
 
-        /// <summary>A server that had the withdrawal, and is put back to a state from before it, is not taken by what it had.</summary>
+        /// <summary>A server that had the withdrawal, and is put back to a state from before it, is not taken by what it had. Its own height tells, also when no other does.</summary>
         [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public async Task OneThatFellBack_IsAskedAgain(bool histories)
+        [InlineData(true, "for a moment")]
+        [InlineData(false, "for a moment")]
+        [InlineData(true, "is dead")]
+        [InlineData(false, "is dead")]
+        [InlineData(true, "is not there")]
+        [InlineData(false, "is not there")]
+        public async Task OneThatFellBack_IsAskedAgain(bool histories, string theOther)
         {
             var withdrawal = Withdrawal(10, 10);
             Completed(withdrawal);
             (_server.Balance, _server.NoHistory) = (90_000_000, !histories);
             using var other = new BitcoinServer(_server) { NoHistory = !histories };
-            Use(_server, other);
+            var all = theOther == "is not there" ? new[] { _server } : new[] { _server, other };
+            Use(all);
+            await Probe(all);
             Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
             (_server.Tip, _server.Balance) = (980, 100_000_000);
             _server.Confirm(withdrawal.Txid, 0);
-            await Probe(_server, other);
-            ElectrumServerPool.ReportFailure(other.Settings, "for a moment");
+            if (theOther == "is dead") other.Dispose();
+            await Probe(all);
+            if (theOther == "for a moment") ElectrumServerPool.ReportFailure(other.Settings, theOther);
             DepositBalanceLookup.ClearCache();
             Assert.Equal(NotVerified, await OwnerNeeds(0.95M, _vault));
             Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
+        }
+
+        /// <summary>
+        /// The history it gave before it was put back is remembered for a while. It vouches for none of its balances from then on, also not when a check in that while had it.
+        /// </summary>
+        [Theory]
+        [InlineData(true, true)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        [InlineData(false, false)]
+        public async Task AHistoryFromBeforeItWasPutBack_DoesNotVouchForIt(bool alone, bool checkedInBetween)
+        {
+            var withdrawal = Withdrawal(10, 10);
+            Completed(withdrawal);
+            _server.Balance = 90_000_000;
+            using var other = new BitcoinServer(_server);
+            var all = alone ? new[] { _server } : new[] { _server, other };
+            Use(all);
+            await Probe(all);
+            Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
+            var look = new VaultHistory(Vault.ToString());         // (a pass that is under way goes on with it)
+            Assert.NotNull(await look.GetAsync());
+            (_server.Tip, _server.Balance) = (980, 100_000_000);
+            _server.Confirm(withdrawal.Txid, 0);
+            await Probe(all);
+            HalfAMinuteLater();
+            if (!alone) ElectrumServerPool.ReportFailure(other.Settings, "for a while");
+            if (checkedInBetween) _ = await NotYetCountedAmountAsync(_vault, Height, Vault.ToString(), history: look);
+            for (var i = 0; i < 2; i++)
+            {
+                Assert.Equal(NotVerified, await OwnerNeeds(0.95M, _vault));
+                Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
+                DepositBalanceLookup.ClearCache();
+            }
+        }
+
+        /// <summary>One look serves several transactions. When a withdrawal is found gone in between, the balance it has from before that is asked for again.</summary>
+        [Fact]
+        public async Task ABalanceOfTheSameLook_FromBeforeTheWithdrawalWasFound_IsAskedForAgain()
+        {
+            var look = new VaultHistory(Vault.ToString());
+            _server.Balance = 100_000_000;
+            foreach (var (btc, asked) in new[] { (1M, 1), (1M, 1), (0.9M, 2) })
+            {
+                if (asked == 2) _server.Balance = 90_000_000;
+                look.Of = new Dictionary<string, DateTime> { [_server.Settings.Label] = asked == 1 ? DateTime.MinValue : DateTime.UtcNow };
+                Assert.Equal((btc, asked), ((await look.BalanceAsync(null, null)).ConfirmedBtc, _server.Balances));
+            }
+        }
+
+        /// <summary>That it was put back is first noticed when it is asked about a later withdrawal: what it had until then does not count either.</summary>
+        [Fact]
+        public async Task OneThatFellBack_IsNoticedWhenItIsAsked()
+        {
+            var first = Withdrawal(10, 10);
+            Completed(first);
+            (_server.Balance, _server.NoHistory) = (90_000_000, true);
+            Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
+            var later = Withdrawal(1, 100);
+            Completed(later);
+            (_server.Tip, _server.Balance) = (980, 99_000_000);
+            _server.Confirm(first.Txid, 0);
+            for (var i = 0; i < 3; i++)
+            {
+                DepositBalanceLookup.ClearCache();
+                Assert.Equal(NotVerified, await OwnerNeeds(0.95M, _vault));
+            }
+            Assert.Equal(new OwnerDepositCheck(OwnerDepositStatus.Checked, 0.89M), await OwnerNeeds(0.89M, _vault));
+        }
+
+        /// <summary>It gave its balance while it was put back, and by now it has caught up again: that balance has the coin in it all the same.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ABalanceFromWhileItWasPutBack_IsNotTakenWithTheWithdrawal(bool histories)
+        {
+            var withdrawal = Withdrawal(10, 10);
+            Completed(withdrawal);
+            (_server.Balance, _server.NoHistory) = (90_000_000, !histories);
+            await Probe(_server);
+            Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
+            (_server.Tip, _server.Balance) = (980, 100_000_000);
+            await Probe(_server);
+            DepositBalanceLookup.ClearCache();
+            Assert.Equal(1M, (await DepositBalanceLookup.GetConfirmedBalanceAsync(Vault.ToString())).ConfirmedBtc);
+            (_server.Tip, _server.Balance) = (1_000, 90_000_000);
+            await Probe(_server);
+            Assert.Equal(Left, await OwnerNeeds(0.95M, _vault));
+        }
+
+        /// <summary>In one of the last blocks a withdrawal can go out of it again: that it was there is taken until the next block, and for ten minutes at most.</summary>
+        [Theory]
+        [InlineData(true, true)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        [InlineData(false, false)]
+        public async Task OneThatIsNotDeepThere_IsAskedAboutAgain(bool histories, bool aBlockLater)
+        {
+            var withdrawal = Withdrawal(10, 10);
+            Completed(withdrawal);
+            (_server.Balance, _server.NoHistory) = (90_000_000, !histories);
+            Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
+            using var second = new BitcoinServer(_server, 7, 90_000_000) { NoHistory = !histories }; // (three confirmations there)
+            Use(second);
+            Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
+            second.Balance = 100_000_000;
+            second.Confirm(withdrawal.Txid, 0);
+            if (aBlockLater) second.Tip++;
+            else Later(TimeSpan.FromMinutes(11));
+            await Probe(second);
+            DepositBalanceLookup.ClearCache();
+            Assert.Equal(NotVerified, await OwnerNeeds(0.95M, _vault));
+            Assert.Equal(Left, await OwnerNeeds(0.9M, _vault)); // (the coin is in the vault there, and counts as such)
         }
 
         /// <summary>
@@ -321,7 +444,7 @@ namespace VerifiedXCore.Tests
                 {
                     var before = (behind.Asked.Count + too.Asked.Count, behind.Balances + too.Balances);
                     Assert.Empty(await TransactionData.ProcessTxPool());
-                    Assert.InRange(behind.Asked.Count + too.Asked.Count - before.Item1, 1, 3); // the first look's two, and the second's
+                    Assert.InRange(behind.Asked.Count + too.Asked.Count - before.Item1, pass == 0 ? 1 : 0, 2); // each is asked once, and the next block takes what they said
                     Assert.InRange(behind.Balances + too.Balances - before.Item2, 1, 2);
                     Assert.Equal(25, TransactionData.GetPool().Count());
                 }
@@ -389,6 +512,204 @@ namespace VerifiedXCore.Tests
                     else Assert.Equal(tx.Hash, Assert.Single(block).Hash);
                 }
             });
+        }
+
+        // ── How far a check gets ──────────────────────────────────────────────────────────────────────────
+
+        /// <summary>A server that is up and has none of the withdrawals in a block as far as it says: it gives no confirmations, or its index is behind.</summary>
+        private BitcoinServer WithNone(IEnumerable<string> txids)
+        {
+            var server = new BitcoinServer(_server) { NoHistory = true };
+            foreach (var txid in txids) server.Confirm(txid, 0);
+            return server;
+        }
+
+        /// <summary>So much time goes by for what was found in the servers' blocks.</summary>
+        private static void Later(TimeSpan by)
+        {
+            var hidden = BindingFlags.Static | BindingFlags.NonPublic;
+            foreach (var blocks in ((System.Collections.IDictionary)typeof(CompletedWithdrawalConfirmation).GetField("_blocksOf", hidden)!.GetValue(null)!).Values)
+            {
+                var found = (ConcurrentDictionary<uint256, (DateTime AtUtc, int Confirmations)>)blocks!.GetType().GetField("Withdrawals")!.GetValue(blocks)!;
+                foreach (var (withdrawal, was) in found) found[withdrawal] = (was.AtUtc - by, was.Confirmations);
+            }
+        }
+
+        private static void HalfAMinuteLater() =>
+            ((System.Collections.IDictionary)typeof(DepositBalanceLookup).GetField("_cache", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!).Clear();
+
+        /// <summary>
+        /// The fastest server has none of the vault's withdrawals, and a check may not ask about all of them at once. What was heard is kept, also that one is not there: each check
+        /// gets further than the last, and an owner who has the coins has an answer after a few.
+        /// </summary>
+        [Theory]
+        [InlineData(62, true)]
+        [InlineData(20, true)]
+        [InlineData(10, false)]
+        public async Task AServerWithoutThem_KeepsNoOwnerWaiting(int count, bool fillsABlock)
+        {
+            if (!fillsABlock) LookupAllowance.MostOfACheck = 10 * LookupAllowance.LeastOfARequest;
+            var withdrawals = Enumerable.Range(0, count).Select(_ => Withdrawal(1, 100)).ToList();
+            withdrawals.ForEach(w => Completed(w));
+            (_server.Balance, _server.NoHistory) = (90_000_000, true);
+            using var none = WithNone(withdrawals.Select(w => w.Txid));
+            for (var looks = 1; ; looks++)
+            {
+                Use(none, _server);
+                HalfAMinuteLater();
+                using var pass = fillsABlock ? ElectrumCheckScope.Enter(ElectrumCheckMode.BlockProposal) : null;
+                if (await OwnerNeeds(0.9M, _vault) == Left) break;
+                Assert.True(looks < 30, $"asked {none.Asked.Count} and {_server.Asked.Count}, {_server.Places}");
+            }
+        }
+
+        /// <summary>
+        /// The one server that is left has none of them, for as long as the others are away. What it said holds until it has another block, so also a check that takes some
+        /// minutes to get through comes to its end, and does not begin anew each minute. The owner has what there is in any case.
+        /// </summary>
+        [Fact]
+        public async Task TheOnlyOneLeft_IsAskedOnceForEachOfItsBlocks()
+        {
+            var withdrawals = Enumerable.Range(0, 150).Select(_ => Withdrawal(1, 100)).ToList();
+            withdrawals.ForEach(w => Completed(w));
+            _server.Balance = 300_000_000;
+            for (var i = 0; i < 5 && (await Check()).NotCounted == null; i++) { }
+            using var none = WithNone(withdrawals.Select(w => w.Txid));
+            Use(none);
+            await Probe(none);
+            for (var looks = 1; ; looks++)
+            {
+                HalfAMinuteLater();
+                Later(TimeSpan.FromMinutes(2));
+                using var pass = ElectrumCheckScope.Enter(ElectrumCheckMode.BlockProposal);
+                if (await OwnerNeeds(1.5M, _vault) == new OwnerDepositCheck(OwnerDepositStatus.Checked, 1.5M)) break;
+                Assert.True(looks < 5, $"asked {none.Asked.Count}");
+            }
+            Assert.Equal(150, none.Asked.Count);
+            none.Tip++;
+            await Probe(none);
+            _ = await OwnerNeeds(1.5M, _vault);
+            Assert.Equal(300, none.Asked.Count);
+        }
+
+        /// <summary>No server that answers has all of the withdrawals. The balance is of the one that has the most, whichever is the fastest: with it the least is unknown.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task WhenNoneHasThemAll_ItIsTheOneWithTheMost(bool theFirstIsMissing)
+        {
+            var withdrawals = Enumerable.Range(0, 20).Select(_ => Withdrawal(1, 100)).ToList();
+            withdrawals.ForEach(w => Completed(w));
+            _server.Balance = 90_000_000;
+            Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
+            using var none = WithNone(withdrawals.Select(w => w.Txid));
+            using var most = new BitcoinServer(_server) { NoHistory = true, Balance = 91_000_000 };
+            most.Confirm(withdrawals[theFirstIsMissing ? 0 : 19].Txid, 0);
+            Use(none, most);
+            DepositBalanceLookup.ClearCache();
+            Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
+            Assert.InRange(none.Asked.Count, 1, 2); // (it is left as soon as another can have more)
+        }
+
+        /// <summary>
+        /// A transaction that waits for a block, with servers that take their time. The fastest has none of the withdrawals, and says so after 150 ms or 1.3 seconds, which is
+        /// more than a vault may take of a block. The transaction is in one of the next blocks all the same.
+        /// </summary>
+        [Theory]
+        [InlineData(9, 150)]
+        [InlineData(1, 1_300)]
+        public async Task ASlowServerWithoutThem_KeepsNobodyOutOfABlock(int count, int delayMs)
+        {
+            await InAPool(async () =>
+            {
+                var withdrawals = Enumerable.Range(0, count).Select(_ => Withdrawal(1, 100)).ToArray();
+                _server.Balance = 90_000_000;
+                var (uid, tx) = Pending(1, 0.9M, address: Vault, withdrawn: withdrawals);
+                Assert.Equal(Left, await OwnerNeeds(0.9M, uid));
+                using var none = WithNone(withdrawals.Select(w => w.Txid));
+                none.AfterAnswer = method => { if (method == "blockchain.transaction.get") System.Threading.Thread.Sleep(delayMs); };
+                using var good = new BitcoinServer(_server) { NoHistory = true, DelayMs = 250 };
+                DepositBalanceLookup.ClearCache();
+                for (var blocks = 1; ; blocks++)
+                {
+                    Use(none, good);
+                    HalfAMinuteLater();
+                    if ((await TransactionData.ProcessTxPool()).Any(t => t.Hash == tx.Hash)) break;
+                    Assert.True(blocks < 10, $"in none; asked {none.Asked.Count} and {good.Asked.Count}, {good.Places}");
+                }
+            });
+        }
+
+        /// <summary>
+        /// Both have all the withdrawals, and the one that was the faster gets slow while it is asked about them. The next block goes on with the other, and not at the slow one's
+        /// pace with one withdrawal a block.
+        /// </summary>
+        [Fact]
+        public async Task OneThatGetsSlow_IsLeftForTheOther()
+        {
+            await InAPool(async () =>
+            {
+                var withdrawals = Enumerable.Range(0, 12).Select(_ => Withdrawal(1, 100)).ToArray();
+                _server.Balance = 90_000_000;
+                var (uid, tx) = Pending(1, 0.9M, address: Vault, withdrawn: withdrawals);
+                Assert.Equal(Left, await OwnerNeeds(0.9M, uid));
+                using var slow = new BitcoinServer(_server) { NoHistory = true, DelayMs = 700 };
+                using var good = new BitcoinServer(_server) { NoHistory = true, DelayMs = 50 };
+                Use(slow, good);
+                await DepositBalanceLookup.GetHistoryAsync(Vault.ToString(), bypassCache: true); // (both have refused it)
+                Use(slow, good);
+                (slow.Settings.LastLatencyMs, good.Settings.LastLatencyMs) = (40, 70);           // from here on as it is measured
+                for (var blocks = 1; ; blocks++)
+                {
+                    HalfAMinuteLater();
+                    if ((await TransactionData.ProcessTxPool()).Any(t => t.Hash == tx.Hash)) break;
+                    Assert.True(blocks < 6, $"in none; asked {slow.Asked.Count} and {good.Asked.Count}");
+                }
+            });
+        }
+
+        /// <summary>The one that is in step is away, and the one behind it has all the withdrawals. What was found in its blocks before still holds, so it answers at once.</summary>
+        [Fact]
+        public async Task TheOneBehind_ThatHasThemAll_IsNotAskedAgain()
+        {
+            for (var i = 0; i < 40; i++) Completed(Withdrawal(1, 100));
+            (_server.Balance, _server.NoHistory) = (90_000_000, true);
+            using var behind = new BitcoinServer(_server, 10, 90_000_000) { NoHistory = true };
+            Use(_server, behind);
+            await Probe(_server, behind);
+            Assert.True(behind.Settings.IsLagging);
+            Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
+            FoundTtl = TimeSpan.Zero;
+            ElectrumServerPool.ReportFailure(_server.Settings, "for a while");
+            for (var i = 0; i < 2; i++)
+            {
+                HalfAMinuteLater();
+                Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
+                Assert.Equal((40, 40), (behind.Asked.Count, behind.Places));
+            }
+        }
+
+        /// <summary>Sends of more than is left are refused, or wait, for a few questions each and not some for each of the vault's withdrawals.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ASendOfMoreThanIsLeft_CostsAFewQuestions(bool isBehind)
+        {
+            var withdrawals = Enumerable.Range(0, 20).Select(_ => Withdrawal(1, 100)).ToList();
+            withdrawals.ForEach(w => Completed(w));
+            (_server.Balance, _server.NoHistory) = (90_000_000, true);
+            using var second = isBehind ? new BitcoinServer(_server, 10, 90_000_000) { NoHistory = true } : WithNone(withdrawals.Select(w => w.Txid));
+            await Probe(_server);
+            for (var i = 0; i < 4; i++)
+            {
+                Use(_server, second);
+                var before = Questions();
+                var check = await OwnerNeeds(0.95M, _vault);
+                Assert.True(check == Left || check == NotVerified, $"{check}");
+                if (i > 0) Assert.InRange(Questions() - before, 0, 4);
+            }
+
+            int Questions() => new[] { _server, second }.Sum(s => s.Asked.Count + s.Places + s.Balances + s.Histories);
         }
 
         // ── Which of the servers is behind ─────────────────────────────────────────────────────────────────

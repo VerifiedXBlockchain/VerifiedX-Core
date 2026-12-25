@@ -110,9 +110,6 @@ namespace VerifiedXCore.Bitcoin.Services
             return true;
         }
 
-        /// <summary>Without a history: what one server said of each of these withdrawals, and those it has in its blocks. One look asks once.</summary>
-        internal (string Server, IReadOnlyCollection<string> AskedOf, IReadOnlySet<string> Has, DateTime AtUtc)? Said { get; set; }
-
         /// <summary>The servers this look may ask, best first.</summary>
         internal List<ClientSettings> Servers() => ElectrumServerPool.GetCandidates().Where(s => !_exclude.Contains(s.Label)).ToList();
 

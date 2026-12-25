@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Bitcoin.ElectrumX.Results;
+using VerifiedXCore.Bitcoin.Services;
 using VerifiedXCore.Utilities;
 
 namespace VerifiedXCore.Bitcoin.ElectrumX
@@ -249,6 +250,8 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                     s.TipHeight = tip?.Height;
                 ApplyTipLag(servers, highestIsShown);
             }
+            foreach (var (s, tip) in tips)
+                if (tip != null) CompletedWithdrawalConfirmation.SaidLastBlock(s.Label, tip.Height);
 
             if (servers.Any(s => s.FailCount == 0 && s.LastSuccessUtc != null))
             {
