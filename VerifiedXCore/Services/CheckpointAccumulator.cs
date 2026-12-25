@@ -168,7 +168,15 @@ namespace VerifiedXCore.Services
             var value = BigInteger.One;
             long count = 0;
             var batch = new List<BsonDocument>();
-            void Flush() { if (keep != null && batch.Count > 0) { Elements(keep).InsertBulk(batch); batch.Clear(); } }
+            void Flush()
+            {
+                if (keep == null || batch.Count == 0) return;
+                Elements(keep).InsertBulk(batch);
+                batch.Clear();
+                // All of it is written in one block's apply: the step after the block would find 80 MB of log for 100,000 accounts,
+                // and six times that for four times as many.
+                if (StoreCheckpoint.OnDisk(keep, StoreCheckpoint.Patience) == null) StoreCheckpoint.Step(keep);
+            }
             foreach (var (tag, sourceDb, collName) in KeptSources)
             {
                 var db = sourceDb() ?? throw new NodeStateFaultException($"the state database of '{tag}' is not open, so the checkpoint commitment cannot be built");

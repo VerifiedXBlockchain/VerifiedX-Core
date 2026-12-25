@@ -198,6 +198,34 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A whole build runs inside one block's apply. What it writes is moved into the data file as it goes, not left in the log
+        /// for the step after the block.
+        /// </summary>
+        [Fact]
+        public void AWholeBuild_KeepsTheLogShort()
+        {
+            var prior = (StoreCheckpoint.DuePages, StoreCheckpoint.Patience, StoreCheckpoint.AgainAfter);
+            try
+            {
+                StateData.GetAccountStateTrei().InsertBulk(Enumerable.Range(0, 20_000)
+                    .Select(i => new AccountStateTrei { Key = $"xMany{i:D6}", Balance = 1M + i, LastModifiedHeight = Gate - 20 }));
+                Assert.Null(StoreCheckpoint.Try(DbContext.DB_BtcAttest));
+                (StoreCheckpoint.DuePages, StoreCheckpoint.Patience, StoreCheckpoint.AgainAfter) = (100, TimeSpan.FromSeconds(30), TimeSpan.Zero);
+                var log = new FileInfo(VerifiedXCore.Utilities.GetPathUtility.GetDatabasePath() + DbContext.RSRV_DB_BTC_ATTEST.Replace(".db", "-log.db"));
+                long longest = 0;
+                StoreCheckpoint.BeforeCheckpointForTests = _ => { log.Refresh(); longest = Math.Max(longest, log.Exists ? log.Length : 0); };
+                Checkpoint(Gate);
+                Assert.Null(StoreCheckpoint.Try(DbContext.DB_BtcAttest));
+                Assert.InRange(longest, 1, 5 << 20);                        // about twice that when all of it waits for the end
+            }
+            finally
+            {
+                StoreCheckpoint.BeforeCheckpointForTests = null;
+                (StoreCheckpoint.DuePages, StoreCheckpoint.Patience, StoreCheckpoint.AgainAfter) = prior;
+            }
+        }
+
+        /// <summary>
         /// The index takes keys that differ only in case as one and may give them in any order. Each is still an element of its
         /// own, with every row under exactly that key, and the value is the one a scan of the rows in store order gave.
         /// </summary>
