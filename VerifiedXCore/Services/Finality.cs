@@ -199,7 +199,7 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// The oldest target epoch of a vote some rule can still read after checkpoint <paramref name="checkpoint"/>: one in
         /// the epochs kept for counting, or one after the last final checkpoint (the outage readers, VotedSince and
-        /// SomeVoteCountedSince, read those however old). Below it a vote is read by nothing. Both bounds only rise.
+        /// SomeVoteCountedSince, read those however old). Below it no rule reads a vote. Both bounds only rise.
         /// </summary>
         public static long LiveVoteFloor(long checkpoint, LiteDatabase? db = null)
         {
@@ -209,7 +209,16 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// Deletes the votes no rule reads any more (<see cref="LiveVoteFloor"/>). Not a rule: from CommitmentFormatV3Height the
+        /// The oldest target epoch of a vote this node keeps after checkpoint <paramref name="checkpoint"/>: those some rule can
+        /// still read, and those of the checkpoints its own proof against a committee looks back on
+        /// (SeatRollCallService.CommitteeHoldsBackVotes), also at or below the last final one. To that proof a vote deleted is a
+        /// vote no block carried, and an honest committee would be blamed for it.
+        /// </summary>
+        public static long KeptVoteFloor(long checkpoint, LiteDatabase? db = null) =>
+            Math.Min(LiveVoteFloor(checkpoint, db), FinalityVote.EpochOf(checkpoint) - RegularVoteTargets - 3);
+
+        /// <summary>
+        /// Deletes the votes nothing reads any more (<see cref="KeptVoteFloor"/>). Not a rule: from CommitmentFormatV3Height the
         /// commitment hashes live votes only, so whether a node still holds the others changes nothing another node sees.
         /// </summary>
         internal static void PruneVotesBelow(long floor, LiteDatabase? db = null) => Votes(db).DeleteMany(x => x.TargetEpoch < floor);

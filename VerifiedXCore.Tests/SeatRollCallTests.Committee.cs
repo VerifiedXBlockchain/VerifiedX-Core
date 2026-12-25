@@ -75,6 +75,7 @@ namespace VerifiedXCore.Tests
         {
             await Network(seats, Start);
             (Globals.VreeActivationHeight, Globals.VrfSeedHeight, Globals.CertEnforceHeight) = (1, Start + Globals.VrfAnchorLagBlocks, 1); // an election's seed is block Start's
+            Globals.CommitmentFormatV3Height = Start;                                             // a node deletes the votes no rule reads any more
             CasterMembershipStore.InvalidateCache();
             VreeService.ResetForTests();
             PutInOffice(Office, 0, Start, "Genesis");
@@ -194,6 +195,24 @@ namespace VerifiedXCore.Tests
             await RunCommittee(Opens(98), _ => _seats, Honest, NotBlamed);
             Assert.True(Finality.LastFinal()!.Epoch >= 96);
             Assert.True((await Probe(Office)).Ack);
+        }
+
+        /// <summary>
+        /// In an outage enough seats vote at every second checkpoint only. All are back for a few checkpoints and finality goes on,
+        /// then four go again. The committee carried every vote it got, also those for the checkpoints before the last final one,
+        /// which no rule reads any more: it is not blamed for them, at any block of the second outage.
+        /// </summary>
+        [Theory]
+        [InlineData(2)]
+        [InlineData(3)]
+        [InlineData(4)]
+        public async Task AnHonestCommittee_IsNotReplaced_InASecondOutageSoonAfterTheFirst(int checkpointsBetween)
+        {
+            await NetworkWithCommittee();
+            await RunCommittee(Opens(100), t => (t < 78 && t % 2 == 1) || t >= 78 + checkpointsBetween ? _seats.Take(6) : _seats, Honest, NotBlamed);
+            Assert.Equal(76 + checkpointsBetween, Finality.LastFinal()!.Epoch);
+            var answer = await Probe(Office);
+            Assert.True(answer.Ack, answer.Reason);
         }
 
         /// <summary>
