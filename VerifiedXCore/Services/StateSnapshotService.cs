@@ -853,7 +853,12 @@ namespace VerifiedXCore.Services
         public static bool RestoreSlotToLive(int slotId)
         {
             if (DbContext.DB_Snapshot == null) return false;
-            try { return CopySlotToLive(slotId); }
+            try
+            {
+                if (!CopySlotToLive(slotId)) return false;
+                VerifiedXCore.Bitcoin.Attestation.FixedFigures.WorkOutAll(DbContext.DB_BtcAttest); // kept beside the rows, in no slot
+                return true;
+            }
             finally
             {
                 VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.NoteScriptsWritten(); // the vault keys are among the rows copied

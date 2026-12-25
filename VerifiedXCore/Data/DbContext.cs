@@ -276,6 +276,7 @@ namespace VerifiedXCore.Data
 
             PrivacyDbContext.EnsurePrivacyIndexes(DB_Privacy);
             VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.EnsureIndexes(DB_BtcAttest);
+            VerifiedXCore.Bitcoin.Attestation.FixedFigures.WorkOutAll(DB_BtcAttest); // whatever release wrote the rows last
 
             var blocks = DB.GetCollection<Block>(RSRV_BLOCKS);
             blocks.EnsureIndexSafe(x => x.Height);
@@ -673,6 +674,7 @@ namespace VerifiedXCore.Data
 
             PrivacyDbContext.EnsurePrivacyIndexes(DB_Privacy);
             VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.EnsureIndexes(DB_BtcAttest);
+            VerifiedXCore.Bitcoin.Attestation.FixedFigures.WorkOutAll(DB_BtcAttest); // whatever release wrote the rows last
 
             // The preserved secret-bearing files still contain OLD-chain consensus state — clear
             // only those collections (secrets stay): vBTC V2 contracts/cancellations/validators
