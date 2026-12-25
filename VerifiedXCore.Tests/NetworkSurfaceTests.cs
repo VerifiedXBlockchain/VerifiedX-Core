@@ -150,6 +150,7 @@ namespace VerifiedXCore.Tests
         /// and a host that maps marked routes without the guard in its pipeline fails here.
         /// </summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public async Task Every_operator_route_refuses_a_request_from_this_machine_that_is_not_the_operators()
         {
             var marked = new List<string>();
@@ -204,6 +205,7 @@ namespace VerifiedXCore.Tests
         /// this list still makes a new hub method a moment to ask what a caller the node does know can make it do.
         /// </summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void Every_hub_method_is_one_the_baseline_knows()
         {
             var methods = typeof(Globals).Assembly.GetTypes()

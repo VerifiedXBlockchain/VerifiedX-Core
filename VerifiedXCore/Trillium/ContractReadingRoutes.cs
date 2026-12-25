@@ -22,7 +22,7 @@ namespace VerifiedXCore.Trillium
             "SCV1.GetAllSmartContracts", "SCV1.GetMintedSmartContracts", "SCV1.GetSingleSmartContract", "SCV1.GetSmartContractData",
             "SCV1.MintSmartContract", "SCV1.TestDynamicNFT", "SCV1.TestRemove", "SCV1.TransferNFT", "SCV1.TransferSale",
             "TXV1.CreateBeaconUploadRequest", "TXV1.GetNFTEvolveData", "TXV1.GetNFTMintData", "TXV1.GetNFTTransferData", "TXV1.GetSCMintDeployData",
-            "V1.CreateSignatureFromPrivateKey", "V1.GetNewAddress", "V1.GetRestoreHDWallet", "V1.ImportPrivateKey",
+            "V1.GetNewAddress", "V1.GetRestoreHDWallet", "V1.ImportPrivateKey",
             "VBTC.BridgeToBase", "VBTC.CompleteWithdrawal", "VBTC.CompleteWithdrawalMulti", "VBTC.CreateVBTCContract", "VBTC.CreateVBTCContractRaw",
             "VBTC.ExecuteCompleteWithdrawalRaw", "VBTC.ExecuteS3CVaultMoveRaw", "VBTC.ExitValidator", "VBTC.GetAllVBTCBalances",
             "VBTC.GetCancellationStatus", "VBTC.GetContractDetails", "VBTC.GetContractHealth", "VBTC.GetContractList", "VBTC.GetMPCDepositAddress",
@@ -40,6 +40,20 @@ namespace VerifiedXCore.Trillium
             "Wallet.VBTCWithdrawComplete", "Wallet.VBTCWithdrawRequest", "Wallet.VBTCWithdrawStatus",
             "/getsignedmultisig", // the arbiter's
         };
+
+        /// <summary>
+        /// The routes that list the contracts of an address, reading no code. They come in by the same door: what counts is how many
+        /// queries of the contracts' store are open at once, theirs and those of the routes above, and a block needs some.
+        /// Held against the compiled code too.
+        /// </summary>
+        internal static readonly IReadOnlySet<string> Listings = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "SCV1.GetSmartContractsByAddress", "Wallet.GetNFTs",
+        };
+
+        /// <summary>Whether a route's requests are held back at the door from the first one on.</summary>
+        internal static bool HeldBack(Endpoint route) => NameOf(route) is { } name && (Names.Contains(name) || Listings.Contains(name))
+            && (name != "V1.GetNewAddress" || Globals.HDWallet); // (in an HD wallet a new address's contracts are looked for)
 
         /// <summary>A route's name as <see cref="Names"/> has it.</summary>
         internal static string? NameOf(Endpoint route) => route.Metadata.GetMetadata<ControllerActionDescriptor>() is { } action

@@ -12,6 +12,6 @@ namespace VerifiedXCore.Tests
     internal static class TestPassClocks
     {
         [ModuleInitializer]
-        internal static void StandStill() => VBTCChainView.PassShare.ClockMs = VaultKeyDirectory.ClockMs = () => 0;
+        internal static void StandStill() => VBTCChainView.PassShare.ClockMs = VaultKeyDirectory.ClockMs = VBTCService.BackfillClockMs = () => 0;
     }
 }

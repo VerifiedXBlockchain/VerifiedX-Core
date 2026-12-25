@@ -24,6 +24,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>So that the next vBTC V2 type added to the enum cannot be forgotten the same way.</summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public async Task EveryVbtcV2TransactionType_HasARating()
         {
             var types = Enum.GetValues<TransactionType>().Where(t => t.ToString().StartsWith("VBTC_V2_", StringComparison.Ordinal)).ToList();

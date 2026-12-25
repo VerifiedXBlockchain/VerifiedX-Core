@@ -479,6 +479,7 @@ namespace VerifiedXCore.Tests
                     },
                 },
             });
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = bad.Address, Balance = 5_000M, Nonce = 0 });
             Globals.IsChainSynced = true;
             VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.InvalidateCache();
             var validators = VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidators();
@@ -554,6 +555,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void NEW26_FollowUp_CeremonySelectionTakesFundedValidatorsOnly()
         {
             var sybils = Enumerable.Range(0, 2).Select(_ => NewKey()).ToList();
@@ -626,6 +628,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void NEW26_FollowUp_WalletChecksAreWiredIntoEveryCeremonyPath()
         {
             var root = Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!;
@@ -673,6 +676,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void NEW26_CeremonyIdIsTheContractUid_AndTheCoordinatorBuildsTheAttestedProof()
         {
             Assert.Null(LedgerIntegrityRules.ContractUids(new Transaction

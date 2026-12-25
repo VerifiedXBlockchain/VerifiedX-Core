@@ -94,6 +94,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void Both_agreement_rounds_judge_an_answer_by_its_shape_before_reading_it()
         {
             var source = File.ReadAllText(Path.Combine(RepoRoot(), "VerifiedXCore", "Nodes", "BlockcasterNode.cs"));

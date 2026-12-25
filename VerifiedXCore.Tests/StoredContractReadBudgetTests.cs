@@ -797,6 +797,7 @@ namespace VerifiedXCore.Tests
         /// flow's scope is suspended (each transaction's judgment opens its own), so a stopped request scope stops nothing.
         /// </summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void BlockValidationAndApply_SuspendTheFlowsReadScope_AtTheirEntry()
         {
             var grown = Grown(NewUid(), 8, fromDate: null);

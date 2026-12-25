@@ -126,6 +126,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void TheFilesThatJudgeAndApplyBlocks_ReadTheMembershipRecordAndCasterListsOnlyWhereListed()
         {
             var problems = new List<string>();

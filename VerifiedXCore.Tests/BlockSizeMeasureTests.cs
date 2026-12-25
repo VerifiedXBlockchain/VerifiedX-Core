@@ -121,6 +121,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void QueueCost_CountsEveryTextOfABlock()
         {
             const int chars = 10_000;

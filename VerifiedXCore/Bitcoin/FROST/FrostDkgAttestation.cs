@@ -528,6 +528,31 @@ namespace VerifiedXCore.Bitcoin.FROST
         public static List<VBTCValidator> EligibleAtTip() =>
             VerifiedXCore.Services.ValidatorBond.CeremonyEligible(Services.VBTCValidatorRegistry.GetActiveValidatorsAt(Globals.LastBlock?.Height ?? -1), (Globals.LastBlock?.Height ?? -1) + 1);
 
+        /// <summary>What a validator says of a participant that is not in its registry, when it refuses a ceremony's start.</summary>
+        public const string NotActiveRefusal = "is not a registered active vBTC validator";
+        /// <summary>What it says of one that is, and that the chain does not count (<see cref="EligibleAtTip"/>).</summary>
+        public const string NotCountedRefusal = "is not a vBTC validator that counts for a key ceremony";
+        /// <summary>What it says of one of the other class (<see cref="ParticipantClassRefusal"/>), in each of its forms.</summary>
+        private const string OtherClassRefusal = "validators only.";
+
+        /// <summary>
+        /// Whether a validator refused a start for who takes part in it, by its own chain: somebody named there counts no more, or its tip is
+        /// a block apart from the coordinator's. Every validator refuses that start, and none of them fails anything.
+        /// </summary>
+        public static bool RefusesWhoTakesPart(string answer) =>
+            new[] { NotActiveRefusal, NotCountedRefusal, OtherClassRefusal }.Any(says => answer.Contains(says, StringComparison.Ordinal));
+
+        /// <summary>
+        /// The participants of a finished ceremony that the chain counts for it no more, judged for the next block as <see cref="CeremonyResultError"/>
+        /// judges it: with one of them, its key is refused. None where this node sees none of them counted: its own chain is not ready then.
+        /// </summary>
+        public static List<string> CountedNoMore(IReadOnlyCollection<string> participants, bool isS3C, string? rekeyOf)
+        {
+            if (!RequiredForNextBlock && rekeyOf == null) return new List<string>();
+            var counted = EligibleSet(isS3C, (Globals.LastBlock?.Height ?? -1) + 1, EligibleAtTip);
+            return participants.Any(counted.Contains) ? participants.Where(p => !counted.Contains(p)).ToList() : new List<string>();
+        }
+
         /// <summary>The validators a signing node's holders' room is for, by the class of key they hold (node-local).</summary>
         /// <param name="PublicHolders">Who may lead there for a public key (and a re-key's key) it holds.</param>
         /// <param name="S3CHolders">Who may lead there for an S3C vault's key it holds.</param>

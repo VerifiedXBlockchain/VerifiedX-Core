@@ -285,13 +285,14 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A validator that was waited for, and is busy for another reason when it is asked again (too many signatures to check, say), is asked
-        /// once more; and if it is busy then too, it is dropped. With many attempts or the few that an owner signed.
+        /// once more at once, and after a while if it is busy then too. With many attempts or the few that an owner signed.
         /// </summary>
         [Theory]
         [InlineData(1, false)]
         [InlineData(1, true)]
+        [InlineData(2, false)]
         [InlineData(2, true)]
-        public async Task OneThatWasWaitedFor_AndIsThenBusyOnce_IsAskedOnceMore(int timesBusy, bool fewStarts)
+        public async Task OneThatWasWaitedFor_AndIsThenBusy_IsAskedAgain(int timesBusy, bool fewStarts)
         {
             using var waits = new Waits();
             var busy = 0;
@@ -302,8 +303,8 @@ namespace VerifiedXCore.Tests
             var uid = FrostDkgAttestation.NewContractUid(owner.Address);
             var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, AllFour(), 51, participantShortfall: AllOfFour, payPriorityFee: () => Task.FromResult(false),
                 preSignedAuths: fewStarts ? SignedBeforehand(owner, uid, null) : null);
-            Assert.True(run.Result != null == (timesBusy == 1), run.Error);
-            Assert.Equal(full + 2, attempts.Asked.Count);
+            Assert.True(run.Result != null, run.Error);
+            Assert.Equal(full + timesBusy + 1, attempts.Asked.Count);
         }
 
         /// <summary>
