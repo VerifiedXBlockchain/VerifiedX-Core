@@ -84,11 +84,22 @@ namespace VerifiedXCore.Utilities
             catch (Exception) { return (0, report.Hash()); }
         }
 
+        /// <summary>The calls <see cref="ReserveCallOf"/> tells apart, read once from each reserve transaction.</summary>
+        internal static readonly WaitingDataReads ReserveCalls = new(static data =>
+            ConsensusData.TextOf(data, "Function") switch { "Recover()" => "Recover()", "CallBack()" => "CallBack()", _ => "" });
+
+        /// <summary>
+        /// Which of a reserve's calls that stop being valid at a deadline a transaction makes, "Recover()" or "CallBack()"; empty
+        /// for any other transaction, and for Data that does not read, which holds up no pool pass. For the passes over the pool.
+        /// </summary>
+        internal static string ReserveCallOf(Transaction tx)
+        {
+            return tx.TransactionType == TransactionType.RESERVE && !string.IsNullOrEmpty(tx.Data) ? ReserveCalls.Of(tx.Data) : "";
+        }
+
         private static bool IsRecover(Transaction tx)
         {
-            if (string.IsNullOrEmpty(tx.Data)) return false;
-            try { return (string?)ConsensusData.ParseObjectNoDates(tx.Data)["Function"] == "Recover()"; }
-            catch (Exception) { return false; } // Data that does not read holds up no pool pass
+            return ReserveCallOf(tx) == "Recover()";
         }
 
         public static List<Transaction> SizeMempoolDown(List<Transaction> mempoolTxs)
