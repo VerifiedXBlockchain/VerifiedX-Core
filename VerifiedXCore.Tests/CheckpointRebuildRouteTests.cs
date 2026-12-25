@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using LiteDB;
+using Newtonsoft.Json;
 using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Data;
 using VerifiedXCore.Extensions;
@@ -20,7 +21,8 @@ namespace VerifiedXCore.Tests
     /// (BlockRollbackUtility.ResetTreis, at startup, before its last block is loaded), and by one that restored a snapshot slot
     /// and replayed the blocks above it (SnapshotRestoreUtility.TryRestoreAsync): the same rows of the committed collections,
     /// with the same write heights where every block was replayed, and the same commitment at every checkpoint, there and in the
-    /// blocks that follow. The chain has a delayed reserve payment that falls due between two checkpoints. Checkpoints every
+    /// blocks that follow. The chain has three delayed sends of a reserve account, a payment, a contract's transfer and a vBTC
+    /// transfer, that fall due between two checkpoints. Checkpoints every
     /// 5 blocks, the set hash and its folds from 105, with a budget so small that folds stop inside heights.
     /// </summary>
     [Collection("DbContextSequential")]
@@ -36,6 +38,8 @@ namespace VerifiedXCore.Tests
         private readonly long _began = TimeUtil.GetTime() - 3 * Day;
         private readonly V _reserve = NewReserveKey();
         private readonly V _receiver = NewKey();
+        /// <summary>A contract the reserve account owns, and one in which it holds vBTC.</summary>
+        private const string Owned = "0fa1c9d2e4b84f55a5f0a4b1c2d3e4f5:1700000001", HeldIn = "1fa1c9d2e4b84f55a5f0a4b1c2d3e4f5:1700000002";
         private readonly Dictionary<string, long> _nonces = new();
         /// <summary>Accounts written by hand beside the fixture's, as the chain started from them.</summary>
         private readonly List<AccountStateTrei> _more = new();
@@ -66,13 +70,13 @@ namespace VerifiedXCore.Tests
         /// <summary>Ten seconds a block, and a day more from the block at which the reserve payment is due.</summary>
         private long TimeOf(long height) => _began + 10 * (height - H1) + (height >= DueAt ? Day + Hour : 0);
 
-        private VfxTx Signed(V from, string to, decimal amount, long at, long? unlock = null)
+        private VfxTx Signed(V from, string to, decimal amount, long at, long? unlock = null, TransactionType type = TransactionType.TX, object? data = null)
         {
             var nonce = _nonces[from.Address] = _nonces.TryGetValue(from.Address, out var last) ? last + 1 : 0;
             var tx = new VfxTx
             {
                 Timestamp = TimeOf(at), FromAddress = from.Address, ToAddress = to, Amount = amount, Fee = 0, Nonce = nonce,
-                TransactionType = TransactionType.TX, UnlockTime = unlock,
+                TransactionType = type, UnlockTime = unlock, Data = data == null ? null : JsonConvert.SerializeObject(data),
             };
             tx.Fee = FeeCalcService.CalculateTXFee(tx);
             tx.Build();
@@ -104,6 +108,12 @@ namespace VerifiedXCore.Tests
         {
             foreach (var row in _more)
                 StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = row.Key, Balance = row.Balance, Nonce = row.Nonce, RecoveryAccount = row.RecoveryAccount });
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = Owned, ContractData = VbtcTestContracts.VbtcV2ContractData, MinterAddress = _reserve.Address, OwnerAddress = _reserve.Address });
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+            {
+                SmartContractUID = HeldIn, ContractData = VbtcTestContracts.VbtcV2ContractData, MinterAddress = Minter.Address, OwnerAddress = Minter.Address,
+                SCStateTreiTokenizationTXes = new List<SmartContractStateTreiTokenizationTX> { new() { FromAddress = "+", ToAddress = _reserve.Address, Amount = 5M } },
+            });
         }
 
         /// <summary>The chain up to block 101, every block of it stored and applied, then the gates.</summary>
@@ -127,7 +137,7 @@ namespace VerifiedXCore.Tests
             StateTreiStatusService.SetSynced(Tip);
         }
 
-        /// <summary>Blocks through <paramref name="height"/>, each made, relayed and validated as a node takes it: payments to new accounts, and the reserve payment.</summary>
+        /// <summary>Blocks through <paramref name="height"/>, each made, relayed and validated as a node takes it: payments to new accounts, and the reserve account's three sends.</summary>
         private async Task<List<VfxBlock>> BlocksThrough(long height)
         {
             var made = new List<VfxBlock>();
@@ -135,7 +145,15 @@ namespace VerifiedXCore.Tests
             {
                 var h = Tip + 1;
                 var txs = Enumerable.Range(0, 3).Select(i => Signed(Casters[(int)((h + i) % 4)], NewKey().Address, 0.1M, h)).ToList();
-                if (h == SentAt) txs.Add(Signed(_reserve, _receiver.Address, 50.0M, h, unlock: TimeOf(h) + Day));
+                if (h == SentAt)
+                {
+                    var (to, unlock) = (_receiver.Address, TimeOf(h) + Day);
+                    txs.Add(Signed(_reserve, to, 50.0M, h, unlock));
+                    txs.Add(Signed(_reserve, to, 0.0M, h, unlock, TransactionType.TKNZ_TX,
+                        new[] { new { Function = "Transfer()", ContractUID = Owned, ToAddress = to, Data = VbtcTestContracts.VbtcV2ContractData, MD5List = "NA" } }));
+                    txs.Add(Signed(_reserve, to, 0.0M, h, unlock, TransactionType.VBTC_V2_TRANSFER,
+                        new { Function = "TransferVBTCV2()", ContractUID = HeldIn, FromAddress = _reserve.Address, ToAddress = to, Amount = 2.0M }));
+                }
                 made.Add(Made(txs.ToArray()));
                 await Take(made[^1]);
             }
@@ -195,6 +213,17 @@ namespace VerifiedXCore.Tests
             CheckpointAccumulator.BuildAtStart();
         }
 
+        /// <summary>All three sends took effect, each written with the height of the block after the one that made it due.</summary>
+        private void AssertSettled(List<(string Row, string Content, long Stamp)>? rows = null)
+        {
+            Assert.Equal(50M, StateData.GetSpecificAccountStateTrei(_receiver.Address)!.Balance);
+            Assert.Equal(_receiver.Address, SmartContractStateTrei.GetSmartContractState(Owned)!.OwnerAddress);
+            Assert.Equal(2M, VaultLedgerStore.Balance(SmartContractStateTrei.GetSmartContractState(HeldIn)!, _receiver.Address));
+            if (rows == null) return;
+            foreach (var row in new[] { $"astate \"{_receiver.Address}\"", $"scstate \"{Owned}\"", $"scstate \"{HeldIn}\"" })
+                Assert.Equal((row, DueAt + 1), (row, rows.Single(r => r.Row == row).Stamp));
+        }
+
         // ── Tests ────────────────────────────────────────────────────────────────────────────────
 
         [Fact]
@@ -203,9 +232,8 @@ namespace VerifiedXCore.Tests
             await StartTheChain();
             var unstamped = StateWriteContext.UnstampedWrites;
             await BlocksThrough(122);
-            Assert.Equal(50M, StateData.GetSpecificAccountStateTrei(_receiver.Address)!.Balance);      // settled after block 112
             var (rows, commitments) = (Rows(), Commitments(Tip));
-            Assert.Equal(DueAt + 1, rows.Single(r => r.Row == $"astate \"{_receiver.Address}\"").Stamp);  // the block after, as a live node stamps it
+            AssertSettled(rows);
             Assert.Equal(new[] { "105", "110", "115", "120" }, commitments.Select(c => c.Split(' ')[0]));
             var later = await BlocksThrough(127);
             var (rowsLater, commitmentsLater) = (Rows(), Commitments(Tip));
@@ -231,8 +259,8 @@ namespace VerifiedXCore.Tests
             await BlocksThrough(109);
             await StateSnapshotService.UpdateCycleAsync(Tip, Globals.LastBlock.Hash);
             await BlocksThrough(122);
-            Assert.Equal(50M, StateData.GetSpecificAccountStateTrei(_receiver.Address)!.Balance);
             var (rows, commitments) = (Rows(), Commitments(Tip));
+            AssertSettled(rows);
             var later = await BlocksThrough(127);
             var (rowsLater, commitmentsLater) = (Rows(), Commitments(Tip));
 
@@ -294,7 +322,7 @@ namespace VerifiedXCore.Tests
             Assert.Contains(DueAt, replayed);
             Assert.Equal(120, replayed[^1]);
             Assert.True(below.Count == 0, string.Join("\n", below));
-            Assert.Equal(50M, StateData.GetSpecificAccountStateTrei(_receiver.Address)!.Balance);
+            AssertSettled();
         }
 
         // ── Keys that differ only in case ───────────────────────────────────────────────────────
@@ -488,6 +516,109 @@ namespace VerifiedXCore.Tests
             KeepBlocksThrough(tip);
             await RebuildAtStartup();
             await SameAsLive();
+        }
+
+        /// <summary>
+        /// A slot taken after a checkpoint that read kept elements again holds the place it stopped at: a node restored from it
+        /// goes on from there, reading the same keys at the same checkpoints as the node that never stopped. Where the rows hold
+        /// no place (taken out here), both begin from the first element.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ASlotTakenAfterACheckpoint_HoldsThePlaceTheReReadStoppedAt(bool placeKept)
+        {
+            await StartTheChain();
+            CheckpointAccumulator.ReadAgainBudget = 7 * CheckpointAccumulator.RowUnit;
+            const long slot = 117, end = 131;
+            while (Tip < slot) await ApplyStored(Paying(Tip + 1, (NewKey().Address, 0.01M)));
+            static byte[]? Place() => CheckpointCommitment.At(115)!.ReadAgainTo;
+            Assert.NotNull(Place());
+            if (!placeKept)
+                foreach (var row in BtcAttestStore.Db!.GetCollection(CheckpointCommitment.Collection).FindAll().ToList())
+                {
+                    row.Remove("ReadAgainTo");
+                    BtcAttestStore.Db!.GetCollection(CheckpointCommitment.Collection).Update(row);
+                }
+            var place = Place();
+            Assert.Equal(placeKept, place != null);
+            await StateSnapshotService.UpdateCycleAsync(Tip, Globals.LastBlock.Hash);
+
+            var blocks = new List<VfxBlock>();
+            async Task<List<string>> ReadThrough()
+            {
+                var read = new List<string>();
+                CheckpointAccumulator.ReadAgainStepForTests = (tag, key) => read.Add($"{Tip} {tag} {CheckpointCommitment.Canonical(key)}");
+                try
+                {
+                    for (var i = 0; Tip < end; i++)
+                    {
+                        if (i == blocks.Count) blocks.Add(Paying(Tip + 1, (NewKey().Address, 0.01M)));
+                        await ApplyStored(blocks[i]);
+                    }
+                }
+                finally { CheckpointAccumulator.ReadAgainStepForTests = null; }
+                return read;
+            }
+            var (readLive, live) = (await ReadThrough(), Commitments(end));
+            Assert.Equal(new[] { "120", "125", "130" }, readLive.Select(k => k.Split(' ')[0]).Distinct());
+
+            Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(slot));
+            Assert.Equal(slot, Tip);
+            Assert.Null(CheckpointCommitment.At(120));
+            Assert.Equal(place, Place());                                                            // from the slot: no block was replayed
+            CheckpointAccumulator.BuildAtStart();
+            Assert.Equal(readLive, await ReadThrough());
+            Assert.Equal(live, Commitments(end));
+        }
+
+        /// <summary>
+        /// An address written with the case of a letter changed fails its own checksum, so a payment to it is refused on the
+        /// whole way to the state: at admission, by a producer that finds it in its pool, and by a node that gets a block with
+        /// it. The same payment to the address as it is goes through, and there is one row.
+        /// </summary>
+        [Fact]
+        public async Task APaymentToAnAddressInAnotherCase_IsRefusedAtAdmission_ByTheProducer_AndInABlock()
+        {
+            await StartTheChain();
+            var address = NewKey().Address;
+            var at = Enumerable.Range(1, address.Length - 1).First(i => char.IsLetter(address[i]) && !"iIoOlL".Contains(address[i]));
+            var other = address[..at] + (char.IsUpper(address[at]) ? char.ToLowerInvariant(address[at]) : char.ToUpperInvariant(address[at])) + address[(at + 1)..];
+            Assert.True(address != other && address.Equals(other, StringComparison.OrdinalIgnoreCase));
+            Assert.Equal((true, false), (AddressValidateUtility.ValidateRBXAddress(address), AddressValidateUtility.ValidateRBXAddress(other)));
+            const string why = "VFX can only be sent to a VFX address";
+            var pool = TransactionData.GetPool();
+            VfxTx Payment(string to)
+            {
+                _nonces.Clear();                                                                    // the sender's first, each time
+                var tx = Signed(Casters[0], to, 0.5M, Tip + 1);
+                (tx.Timestamp, tx.TransactionRating) = (TimeUtil.GetTime(), TransactionRating.A);
+                tx.Build();
+                tx.Signature = SignatureService.CreateSignature(tx.Hash, Casters[0].Key, Casters[0].Pub);
+                return tx;
+            }
+
+            var refused = Payment(other);
+            var (ok, reason) = await TransactionValidatorService.VerifyTX(refused);
+            Assert.False(ok);
+            Assert.StartsWith(why, reason);
+            pool.InsertSafe(refused);
+            Assert.DoesNotContain(refused.Hash, (await TransactionData.ProcessTxPool()).Select(t => t.Hash));
+            var before = Rows();
+            var since = DateTime.UtcNow;
+            Assert.False(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, refused)), false));
+            Assert.Contains(why, Refusals(since));
+            AssertSame(before, Rows());
+
+            pool.DeleteAllSafe();
+            var taken = Payment(address);
+            (ok, reason) = await TransactionValidatorService.VerifyTX(taken);
+            Assert.True(ok, reason);
+            pool.InsertSafe(taken);
+            Assert.Contains(taken.Hash, (await TransactionData.ProcessTxPool()).Select(t => t.Hash));
+            await Take(NextBlock(null, null, taken));
+            var row = Assert.Single(StateData.GetAccountStateTrei().FindAll().Where(a => a.Key.Equals(address, StringComparison.OrdinalIgnoreCase)));
+            Assert.Equal((address, 0.5M), (row.Key, row.Balance));
         }
     }
 }

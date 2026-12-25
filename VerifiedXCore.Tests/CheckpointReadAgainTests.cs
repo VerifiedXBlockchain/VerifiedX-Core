@@ -205,7 +205,9 @@ namespace VerifiedXCore.Tests
             var least = int.MaxValue;
             for (var c = Gate; seen.Count < 27; c += 10)
             {
+                Assert.True(c < Gate + 10 * 27, $"only {seen.Count} of 27 elements read again after {c}");
                 var read = ReadAgainAt(c);
+                Assert.True(read.Count > 0, $"checkpoint {c} read no element again");
                 var before = read.Take(read.Count - 1).Sum(k => work.TryGetValue(k, out var w) ? w : Accumulator.RowUnit);
                 Assert.True(before < Accumulator.ReadAgainBudget, $"checkpoint {c} went on after {before}");   // it stops with the key that uses it up
                 least = Math.Min(least, read.Count);
