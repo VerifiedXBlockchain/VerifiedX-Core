@@ -284,7 +284,8 @@ namespace VerifiedXCore.Tests
             var start = await Apply(Gate + 3);
             (listed, chosen) = (CheckpointAccumulator.PlacesListedForTests - listed, CheckpointAccumulator.RowsChosenFromForTests - chosen);
             Out.WriteLine($"{accounts:N0} accounts beside {uids.Count} contracts of {WorkOfContract(uids[0]):N0} units: {start.Folded:N0} keys folded, {chosen:N0} rows read to choose them, {listed:N0} places listed");
-            Assert.True(start.Folded < accounts + uids.Count, "the budget was not reached");
+            Assert.InRange(start.Folded, accounts / 2, accounts + uids.Count - 1);                  // a real fold, and the budget reached
+            Assert.InRange(chosen, start.Folded, start.Folded + uids.Count + 1_024);
             Assert.InRange(listed, chosen, 2 * chosen + 1_024);
             for (var h = Gate + 4; h <= Gate + Epoch; h++) await Apply(h);
             await ApplyCheckpoint(Gate + Epoch);
