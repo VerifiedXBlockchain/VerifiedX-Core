@@ -43,7 +43,7 @@ namespace VerifiedXCore.Tests
             ["Models/DST/Bid.cs"] = 3,
             ["Models/DecShop.cs"] = 5,
             ["Models/HDWallet.cs"] = 4,
-            ["Models/ReserveAccount.cs"] = 5,
+            ["Models/ReserveAccount.cs"] = 7, // two are SaveKey: the local wallet's own row, not committed state, so there is no height to stamp
             ["Models/SmartContractStateTrei.cs"] = 4,
             ["Models/SmartContracts/SmartContractMain.cs"] = 3,
             ["Models/TopicTrei.cs"] = 2,
