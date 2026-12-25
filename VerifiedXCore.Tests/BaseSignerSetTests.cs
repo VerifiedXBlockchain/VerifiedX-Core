@@ -519,6 +519,8 @@ namespace VerifiedXCore.Tests
             /// </summary>
             private readonly System.Threading.SemaphoreSlim _oneAskedWhileAnswering = new(1, 1);
             private static readonly System.Threading.AsyncLocal<bool> _answering = new();
+            /// <summary>In <see cref="Refuses"/>: a node asks while it answers another, not of its own accord.</summary>
+            public static bool AskedWhileAnswering => _answering.Value;
             private static int _answeringCount;
             /// <summary>How many requests the nodes of any such network are still answering.</summary>
             public static int Answering => System.Threading.Volatile.Read(ref _answeringCount);
