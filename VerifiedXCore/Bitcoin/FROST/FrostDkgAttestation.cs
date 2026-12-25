@@ -523,10 +523,26 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         /// <summary>
         /// The validators consensus counts for a key ceremony judged in the next block: active at the tip, holding the
-        /// validator balance and, from the bond height, with a stake locked for two days (ValidatorBond.CeremonyEligible).
+        /// validator balance and, from the bond height, with a stake locked for two days (ValidatorBond.CeremonyEligible). From
+        /// the seats' roles height a seat no recent block carries a heartbeat of is one of them (<see cref="UnlistedSeats"/>).
         /// </summary>
-        public static List<VBTCValidator> EligibleAtTip() =>
-            VerifiedXCore.Services.ValidatorBond.CeremonyEligible(Services.VBTCValidatorRegistry.GetActiveValidatorsAt(Globals.LastBlock?.Height ?? -1), (Globals.LastBlock?.Height ?? -1) + 1);
+        public static List<VBTCValidator> EligibleAtTip() => EligibleAt(Globals.LastBlock?.Height ?? -1);
+
+        /// <summary><see cref="EligibleAtTip"/> for the block after <paramref name="tip"/>.</summary>
+        public static List<VBTCValidator> EligibleAt(long tip) =>
+            VerifiedXCore.Services.ValidatorBond.CeremonyEligible(Services.VBTCValidatorRegistry.GetActiveValidatorsAt(tip), tip + 1).Concat(UnlistedSeats.At(tip).Values).ToList();
+
+        /// <summary>
+        /// The public validators the leader of a key ceremony asks to take part: those of <see cref="EligibleAtTip"/>, each with the
+        /// address it is asked at. S3C validators are in no public vault's ceremony. Nobody while the node is not synced.
+        /// </summary>
+        public static List<VBTCValidator> PublicAtTip()
+        {
+            if (!Globals.IsChainSynced) return new List<VBTCValidator>();
+            var tip = Globals.LastBlock?.Height ?? 0;
+            return VerifiedXCore.Services.ValidatorBond.CeremonyEligible(Services.VBTCValidatorRegistry.GetPublicValidators(), tip + 1)
+                .Concat(UnlistedSeats.WithAddresses(tip)).DistinctBy(v => v.ValidatorAddress, StringComparer.Ordinal).ToList();
+        }
 
         /// <summary>The validators a signing node's holders' room is for, by the class of key they hold (node-local).</summary>
         /// <param name="PublicHolders">Who may lead there for a public key (and a re-key's key) it holds.</param>

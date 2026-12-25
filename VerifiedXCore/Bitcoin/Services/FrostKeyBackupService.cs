@@ -1208,7 +1208,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (!Globals.IsFrostValidator || string.IsNullOrEmpty(me)) return 0;
             var ids = RebroadcastIds(nowSeconds ?? TimeUtil.GetTime());
             if (ids.Count == 0) return 0;
-            var validators = VBTCValidatorRegistry.GetActiveValidators();
+            var validators = VerifiedXCore.Bitcoin.FROST.UnlistedSeats.WithListed();
             if (validators == null || validators.Count <= 1) return 0;
             LogUtility.Log($"[FROST Backup] Periodic re-broadcast: key packages of {ids.Count} contracts to {validators.Count} peers",
                 "FrostKeyBackupService.PeriodicRebroadcastLoop");
@@ -1308,7 +1308,7 @@ namespace VerifiedXCore.Bitcoin.Services
             }
             if (cameOnChain.Count == 0) return 0;
 
-            var validators = VBTCValidatorRegistry.GetActiveValidators();
+            var validators = VerifiedXCore.Bitcoin.FROST.UnlistedSeats.WithListed();
             if (validators == null || validators.Count <= 1) return 0;
             var sent = 0;
             foreach (var uid in cameOnChain)
@@ -1411,7 +1411,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         if (deleted > 0)
                             LogUtility.Log($"[FROST Backup] Deleted the shares of {deleted} ceremonies never recorded on chain (made over {AbandonedShareDays} days ago)",
                                 "FrostKeyBackupService.StaleBackupCleanupLoop");
-                        var validators = VBTCValidatorRegistry.GetActiveValidators();
+                        var validators = VerifiedXCore.Bitcoin.FROST.UnlistedSeats.WithListed();
                         if (validators != null && validators.Count > 0)
                         {
                             // A holder of a recorded key that still holds coins keeps its backups after it stops validating.

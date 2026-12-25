@@ -744,7 +744,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             var participantKeys = new Dictionary<string, string>(StringComparer.Ordinal);
                             foreach (var participantAddr in request.ParticipantAddresses)
                             {
-                                var participantValidator = Services.VBTCValidatorRegistry.GetValidator(participantAddr);
+                                var participantValidator = UnlistedSeats.Find(participantAddr);
                                 if (participantValidator == null || !participantValidator.IsActive)
                                 {
                                     context.Response.StatusCode = StatusCodes.Status403Forbidden;
@@ -3825,7 +3825,7 @@ namespace VerifiedXCore.Bitcoin.FROST
 
                             // Verify owner is a registered active validator, or holds a share of a recorded key that still
                             // holds coins (a holder that has stopped validating must still keep its share backed up).
-                            var ownerValidator = Services.VBTCValidatorRegistry.GetValidator(ownerAddress);
+                            var ownerValidator = UnlistedSeats.Find(ownerAddress);
                             if ((ownerValidator == null || !ownerValidator.IsActive) && !FrostHolderIdentity.HoldsLiveKey(ownerAddress))
                             {
                                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
@@ -4001,7 +4001,7 @@ namespace VerifiedXCore.Bitcoin.FROST
 
                             // Verify requester is a registered active validator, or a holder of a recorded key that still
                             // holds coins (it must be able to get its share back after it has stopped validating).
-                            var requesterValidator = Services.VBTCValidatorRegistry.GetValidator(requesterAddress);
+                            var requesterValidator = UnlistedSeats.Find(requesterAddress);
                             if ((requesterValidator == null || !requesterValidator.IsActive) && !FrostHolderIdentity.HoldsLiveKey(requesterAddress))
                             {
                                 context.Response.StatusCode = StatusCodes.Status403Forbidden;

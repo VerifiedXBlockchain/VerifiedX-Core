@@ -104,13 +104,15 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         /// <summary>
         /// Where to ask each of <paramref name="holders"/> that is not in <paramref name="active"/>: the address the
-        /// in-memory validator list still has for it, otherwise the one last noted here.
+        /// in-memory validator list still has for it, otherwise the one last noted here, or for a seat the one it keeps on chain.
         /// </summary>
         public static List<VBTCValidator> OfInactive(IEnumerable<string> holders, IReadOnlyCollection<VBTCValidator> active)
         {
             var found = new List<VBTCValidator>();
             var rows = Rows();
-            foreach (var holder in holders.Where(a => active.All(r => r.ValidatorAddress != a)).OrderBy(a => a, StringComparer.Ordinal))
+            var inactive = holders.Where(a => active.All(r => r.ValidatorAddress != a)).OrderBy(a => a, StringComparer.Ordinal).ToList();
+            var onChain = new Lazy<Dictionary<string, string>>(() => UnlistedSeats.AddressesOnChain(inactive, Globals.LastBlock?.Height ?? -1));
+            foreach (var holder in inactive)
             {
                 // Where the holder itself said it is comes first: it is said after the holder left, and the node list
                 // still holds where it validated.
@@ -118,7 +120,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 var ip = row is { AnnouncedAt: > 0 } ? row.IPAddress
                     : Globals.NetworkValidators.TryGetValue(holder, out var known) && !string.IsNullOrEmpty(known.IPAddress)
                     ? known.IPAddress
-                    : row?.IPAddress;
+                    : row?.IPAddress ?? onChain.Value.GetValueOrDefault(holder);
                 if (!string.IsNullOrEmpty(ip))
                     found.Add(new VBTCValidator { ValidatorAddress = holder, IPAddress = ip, IsActive = true });
             }
@@ -286,7 +288,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (DateTime.UtcNow - _keptFoundAt < AnnounceEvery) return;
             try
             {
-                var peers = VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidators()
+                var peers = UnlistedSeats.WithListed()
                     .Where(v => v.ValidatorAddress != me && !string.IsNullOrEmpty(v.IPAddress)).ToList();
                 if (peers.Count == 0) return;   // not synced, or alone: asked again on the next pass
                 _keptFoundAt = DateTime.UtcNow;

@@ -245,6 +245,24 @@ namespace VerifiedXCore.Bitcoin.Services
             }
         }
 
+        /// <summary>The own key of each of <paramref name="rows"/> whose last sign of life gives one (<see cref="FindOwnKeys"/>: one block for each, read once).</summary>
+        internal static Dictionary<string, string> OwnKeysOf(IReadOnlyCollection<VerifiedXCore.Services.ValidatorSeatRow> rows)
+        {
+            FindOwnKeys(rows);
+            var keys = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var row in rows)
+                if (_ownKeys.TryGetValue(row.Address, out var key)) keys[row.Address] = key;
+            return keys;
+        }
+
+        /// <summary>
+        /// The address each of <paramref name="rows"/> named last, for seats with no registration or heartbeat from <paramref name="from"/> on, as
+        /// <see cref="ContactsBefore"/> finds it: in the blocks below that only while no row keeps one yet, and then once for each seat.
+        /// </summary>
+        internal static Dictionary<string, string> AddressesOf(IEnumerable<VerifiedXCore.Services.ValidatorSeatRow> rows, long from, long tip) =>
+            ContactsBefore(rows.ToList(), new Dictionary<string, string>(), from, tip).Where(c => c.Contact.IPAddress.Length > 0)
+                .ToDictionary(c => c.Address, c => c.Contact.IPAddress, StringComparer.Ordinal);
+
         /// <summary>The key <paramref name="signature"/> was made with, as it names it, when <paramref name="address"/> is that key's; else null.</summary>
         private static string? OwnKeyOf(string? signature, string address)
         {
