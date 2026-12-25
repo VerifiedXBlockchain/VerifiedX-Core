@@ -34,7 +34,7 @@ namespace VerifiedXCore.Tests
             ["Bitcoin/Controllers/BTCV2Controller.cs|contract-state"] = 1,
             ["Bitcoin/Controllers/VBTCController.cs|contract-state"] = 9,
             ["Bitcoin/Controllers/VBTCController.cs|json-parse"] = 3,
-            ["Bitcoin/ElectrumX/Client.cs|json-parse"] = 2,
+            ["Bitcoin/ElectrumX/Client.cs|json-parse"] = 1,
             ["Bitcoin/ElectrumX/Subscriber.cs|json-parse"] = 2,
             ["Bitcoin/FROST/FrostConnectionLimits.cs|loopback-check"] = 1,
             ["Bitcoin/FROST/FrostDkgAttestation.cs|base64"] = 1,
