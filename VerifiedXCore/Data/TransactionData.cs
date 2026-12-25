@@ -250,8 +250,11 @@ namespace VerifiedXCore.Data
             {
                 var sends = Interlocked.Read(ref _ownSends);
                 Interlocked.Increment(ref _reconciles);
+                // One reconcile at a time, from its read of the state to its save: else one that read before a block's credit saved
+                // after the block's own reconcile, and its older figures stood. Nothing called inside reconciles again.
+                await _reconciling.WaitAsync();
                 try { await Reconcile(address); }
-                finally { Interlocked.Increment(ref _reconciles); }
+                finally { _reconciling.Release(); Interlocked.Increment(ref _reconciles); }
                 if (Interlocked.Read(ref _ownSends) == sends) return; // else a send ran meanwhile: once more, at most three times
             }
         }
@@ -263,6 +266,7 @@ namespace VerifiedXCore.Data
         /// reconcile that saw a send in between works it out again (its figures were read before the send's).
         /// </summary>
         private static long _reconciles, _ownSends;
+        private static readonly SemaphoreSlim _reconciling = new(1, 1);
         internal static long Reconciles => Interlocked.Read(ref _reconciles);
 
         /// <summary>

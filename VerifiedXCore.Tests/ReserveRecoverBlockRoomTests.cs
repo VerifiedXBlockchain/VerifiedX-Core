@@ -2168,6 +2168,40 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Two reconciles of one reserve at once: the first has read the state and is held before its save, a block credits the
+        /// reserve and its own reconcile runs, and the first is let go last. They run one at a time, so the second reads the
+        /// state after the first has saved, and the credited balance stands.
+        /// </summary>
+        [Fact]
+        public async Task TwoReconcilesAtOnce_LeaveTheNewerBalance()
+        {
+            var state = StateData.GetSpecificAccountStateTrei(_owner.Address)!;
+            await ReserveAccount.SaveReserveAccount(new ReserveAccount { Address = _owner.Address, PublicKey = _owner.Vault.Pub, RecoveryAddress = _owner.RecoveryAddress, AvailableBalance = state.Balance, LockedBalance = state.LockedBalance });
+            var (read, letGo, once) = (new TaskCompletionSource(), new TaskCompletionSource(), 0);
+            var prior = TransactionData.BeforeReconcileSaveForTests;
+            TransactionData.BeforeReconcileSaveForTests = async () =>
+            {
+                if (Interlocked.Exchange(ref once, 1) == 1) return; // the first reconcile only
+                read.SetResult();
+                await letGo.Task;
+            };
+            try
+            {
+                var first = Task.Run(() => TransactionData.ReconcileReserveWallet(_owner.Address));
+                await read.Task;                                    // it has read the state
+                state.Balance += 5M;                                // a block credits the reserve
+                StateData.GetAccountStateTrei().UpdateSafe(state);
+                var second = Task.Run(() => TransactionData.ReconcileReserveWallet(_owner.Address)); // the block's own reconcile
+                await Task.WhenAny(second, Task.Delay(1_000));      // run alone, it would save now
+                letGo.SetResult();                                  // the first is let go last
+                await first;
+                await second;
+            }
+            finally { TransactionData.BeforeReconcileSaveForTests = prior; }
+            Assert.Equal(state.Balance, ReserveAccount.GetReserveAccountSingle(_owner.Address)!.AvailableBalance);
+        }
+
+        /// <summary>
         /// The deadline check of the pool's passes asks no facts of a row that is no reserve transaction: a waiting payment with no
         /// Data, handed in stripped of its other fields after a rule's height, has its facts not read again from that copy.
         /// </summary>
