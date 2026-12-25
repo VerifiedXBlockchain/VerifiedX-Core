@@ -156,6 +156,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(below, await CountedInABlock(height, now, padding));                                       // as if it were the short one
 
             Globals.ContractTextReadCountHeight = height;
+            CandidateFacts.ForgetAllForTests(); CandidateFacts.ReadRuleHeights(); // a node's rule heights are set before it reads its pool: the facts read under the old height go
             var plainUnits = await CountedInABlock(height, now, plain);
             var paddedUnits = await CountedInABlock(height, now, padding);
             Assert.True(paddedUnits > plainUnits + Reads * 1_000_000, $"{paddedUnits} against {plainUnits}");       // its line breaks, for each of its reads

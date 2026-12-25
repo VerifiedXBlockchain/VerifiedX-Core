@@ -669,6 +669,7 @@ namespace VerifiedXCore.Tests
                 using (var alone = VerifiedXCore.Trillium.ContractReadWork.Begin()) { Assert.True((await Admit(rewrites[0])).Item1); each = alone.Units; }
 
                 Globals.ContractBlockReadBudgetHeight = Gate;
+                CandidateFacts.ForgetAllForTests(); CandidateFacts.ReadRuleHeights(); // a node's rule heights are set before it reads its pool: the facts read under the old height go
                 Globals.MaxBlockContractReadWork = (each + each / 2) * 10 / 9;                 // room for one and a half
                 // A plain payment from another sender, after them in the pool: it reads no contract code and is still taken.
                 var payment = new Transaction { FromAddress = _stranger.Address, ToAddress = _minter.Address, Amount = 0.5M, Fee = 0M, Nonce = 0, Timestamp = TimeUtil.GetTime() + 1, TransactionType = TransactionType.TX };

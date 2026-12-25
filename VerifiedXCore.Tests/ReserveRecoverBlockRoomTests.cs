@@ -1050,6 +1050,34 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// When this node's record of a reserve's own transaction goes stale (UpdateWalletTXTask marks it failed), the reserve's
+        /// wallet balance is worked out again: the state's, less what its transactions still waiting in the pool use.
+        /// </summary>
+        [Fact]
+        public async Task AReservesOwnTransactionGoneStale_HasItsWalletBalanceWorkedOutAgain()
+        {
+            await ReserveAccount.SaveReserveAccount(new ReserveAccount { Address = _owner.Address, PublicKey = _owner.Vault.Pub, RecoveryAddress = _owner.RecoveryAddress, AvailableBalance = 1M });
+            Transaction Sent(string name, decimal amount, decimal fee, long timestamp) => new()
+            {
+                Hash = name + Guid.NewGuid().ToString("N"), FromAddress = _owner.Address, ToAddress = _otherAddress, Amount = -amount, Fee = -fee,
+                TransactionType = TransactionType.TX, Timestamp = timestamp, TransactionStatus = TransactionStatus.Pending,
+            };
+            var stale = Sent("stale", 10M, 0.5M, TimeUtil.GetTime() - Globals.MaxTxAgeSeconds - 60);
+            var waiting = Sent("waiting", 5M, 0.25M, TimeUtil.GetTime());
+            TransactionData.GetAll().InsertSafe(stale);
+            TransactionData.GetAll().InsertSafe(waiting);
+            TransactionData.GetPool().InsertSafe(JsonConvert.DeserializeObject<Transaction>(JsonConvert.SerializeObject(waiting))!);
+
+            await TransactionData.UpdateWalletTXTask();
+
+            Assert.Equal(TransactionStatus.Failed, TransactionData.GetAll().FindOne(x => x.Hash == stale.Hash)!.TransactionStatus);
+            var state = StateData.GetSpecificAccountStateTrei(_owner.Address)!;
+            var reserve = ReserveAccount.GetReserveAccountSingle(_owner.Address)!;
+            Assert.Equal(state.Balance - 5.25M, reserve.AvailableBalance);
+            Assert.Equal(state.LockedBalance + 5M, reserve.LockedBalance);
+        }
+
+        /// <summary>
         /// A reserve's Recover() that passes the precheck and fails its full check (a recovery signature of another key) leaves
         /// the pool, and its reserve's CallBack(), withheld beside it, is proposed in the same block.
         /// </summary>
@@ -1354,6 +1382,24 @@ namespace VerifiedXCore.Tests
             var order = MempoolSizeUtility.SizeMempoolDown(backlog.Append(single).ToList()).Select(x => x.Hash).ToList();
 
             Assert.Equal(new[] { backlog[0].Hash, single.Hash, backlog[1].Hash, backlog[2].Hash }, order);
+        }
+
+        /// <summary>
+        /// A sender's place among the others is kept by the first of its rows this node saw: a lower nonce of its that came later
+        /// takes the sender's first turn, but does not move the sender behind one seen in between.
+        /// </summary>
+        [Fact]
+        public void ASendersPlace_IsKeptByItsFirstRowSeen_NotMovedByALowerNonceThatCameLater()
+        {
+            var now = TimeUtil.GetTime();
+            var sender = Funded();
+            var seenFirst = BadlySigned(sender, 1, now - 100, 0);
+            var between = BadlySigned(Funded(), 0, now - 50, 0);
+            var lowerLater = BadlySigned(sender, 0, now - 10, 0);
+
+            var order = MempoolSizeUtility.InPlaces(new List<Transaction> { lowerLater, between, seenFirst }, t => t.FromAddress, "a tip", byNonce: true).Select(t => t.Hash).ToList();
+
+            Assert.Equal(new[] { lowerLater.Hash, between.Hash, seenFirst.Hash }, order);
         }
 
         private Transaction ReserveCreationRow(long nonce, string uid) => Sign(new Transaction
@@ -1842,26 +1888,106 @@ namespace VerifiedXCore.Tests
         /// Every part of a proposal used up on a slow machine's clock: facts to read for rows kept over a restart (50 ms each),
         /// prechecks (5 ms), full checks (400 ms), removals of dead rows (25 ms), in every lane. The whole proposal, counted from its
         /// start, takes no more than MempoolSizeUtility.MostProposalMs (8 s of the 12 s block) and the one step under way at a limit.
+        /// With a load of the pool that takes 6 s, the lanes still have half their time when the checks' deadline comes, and the
+        /// deadline ends them. With bridge locks naming one lock id beside the payments, all held but one, the clock also counts
+        /// the time that passes, so the closing passes and the held rows offered again take theirs.
+        /// </summary>
+        [Theory]
+        [InlineData(0, 0)]
+        [InlineData(6_000, 0)]
+        [InlineData(0, 300)]
+        public async Task AProposalWithEveryPartUsedUp_EndsWithinItsWholeTime(long loadMs, int heldLocks)
+        {
+            var (priorClaim, priorLoaded) = (Globals.BridgeLockIdClaimHeight, TransactionData.LoadedForTests);
+            try
+            {
+                var now = TimeUtil.GetTime();
+                var rows = new List<Transaction>();
+                rows.AddRange(Enumerable.Range(0, 400).Select(i => Paying(Funded(), now - Globals.MaxTxAgeSeconds - 400 + i))); // dead
+                rows.AddRange(Enumerable.Range(0, 200).Select(i => Paying(Funded(), now - 300 + i)));
+                rows.AddRange(Enumerable.Range(0, 60).Select(i => Recover(NewReserve(), 0, timestamp: now - 200 + i)));
+                if (heldLocks > 0)
+                {
+                    Globals.BridgeLockIdClaimHeight = 1;
+                    var locks = LocksOfOneId(heldLocks + 1, now - 250);
+                    var (lockOk, lockWhy) = await TransactionValidatorService.VerifyTX(locks[0]);
+                    Assert.True(lockOk, lockWhy); // each alone a valid lock
+                    rows.AddRange(locks); // seen before the token calls: the rest lane's first turn is the vault's
+                }
+                rows.AddRange(Enumerable.Range(0, 60).Select(i => TokenCall(Funded(), "0123456789abcdef0123456789abcd5" + (i % 10) + ":1790600001", "xSomeone", now - 100 + i)));
+                foreach (var tx in rows) { Pooled(tx); MempoolEvictionUtility.NoteInserted(tx); } // counted, so each removal costs its time
+                foreach (var tx in rows.Where((_, i) => i % 20 == 0)) CandidateFacts.Forget(tx.Hash); // some kept over a restart: their facts to read
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+                using var slow = SlowRemovalsAndChecks(precheckMs: 5, fullCheckMs: 400, removalMs: 25, factsMs: 50);
+                var slowClock = TransactionData.ProposalMilliseconds;
+                var loaded = 0L;
+                var passing = System.Diagnostics.Stopwatch.StartNew();
+                TransactionData.ProposalMilliseconds = () => slowClock() + Interlocked.Read(ref loaded) + (heldLocks > 0 ? passing.ElapsedMilliseconds : 0);
+                TransactionData.LoadedForTests = () => Interlocked.Add(ref loaded, loadMs);
+                var start = TransactionData.ProposalMilliseconds();
+                var chosen = await TransactionData.ProcessTxPool();
+                var took = TransactionData.ProposalMilliseconds() - start;
+                Assert.NotEmpty(chosen); // within the bound, something is still proposed
+                Assert.True(took <= MempoolSizeUtility.MostProposalMs + 400, $"{took} ms");
+                Assert.Equal(Globals.BlockTime * 2 / 3, MempoolSizeUtility.MostProposalMs);
+                if (heldLocks > 0)
+                    Assert.Single(chosen, t => t.TransactionType == TransactionType.VBTC_V2_BRIDGE_LOCK); // one lock of the id; the others held
+            }
+            finally { (Globals.BridgeLockIdClaimHeight, TransactionData.LoadedForTests) = (priorClaim, priorLoaded); }
+        }
+
+        /// <summary>Signed bridge locks of <paramref name="count"/> holders of one vault's vBTC, each naming the same lock id.</summary>
+        private static List<Transaction> LocksOfOneId(int count, long timestamp)
+        {
+            const string vault = "wholetime:1";
+            var contract = new SmartContractStateTrei
+            {
+                SmartContractUID = vault, OwnerAddress = "xContractOwnerNotAHolder000000001", ContractData = VbtcTestContracts.VbtcV2ContractData,
+                SCStateTreiTokenizationTXes = new List<SmartContractStateTreiTokenizationTX>(),
+            };
+            var locks = new List<Transaction>();
+            for (var i = 0; i < count; i++)
+            {
+                var holder = Funded(100M);
+                contract.SCStateTreiTokenizationTXes.Add(new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = holder.Address, Amount = 1.0M });
+                var tx = new Transaction
+                {
+                    Timestamp = timestamp + i, FromAddress = holder.Address, ToAddress = holder.Address, Amount = 0.0M, Fee = 0.00001M, Nonce = 0,
+                    TransactionType = TransactionType.VBTC_V2_BRIDGE_LOCK,
+                    Data = JsonConvert.SerializeObject(new
+                    {
+                        Function = "VBTCBridgeLock()", ContractUID = vault, LockId = "one-lock-id", Amount = 0.0003M, AmountSats = 30_000,
+                        EvmDestination = "0x" + new string('1', 40),
+                    }),
+                };
+                tx.Build();
+                tx.Signature = SignatureService.CreateSignature(tx.Hash, holder.Key, holder.Pub);
+                locks.Add(tx);
+            }
+            SmartContractStateTrei.SaveSmartContract(contract);
+            return locks;
+        }
+
+        /// <summary>
+        /// Rows marked as ones that waited are reached in the order this node saw them: with time for one look at the marked rows,
+        /// the one seen first is taken and the one seen after it waits, though its earlier date puts it ahead in the lane's order.
         /// </summary>
         [Fact]
-        public async Task AProposalWithEveryPartUsedUp_EndsWithinItsWholeTime()
+        public async Task MarkedRows_AreReachedInTheOrderThisNodeSawThem()
         {
             var now = TimeUtil.GetTime();
-            var rows = new List<Transaction>();
-            rows.AddRange(Enumerable.Range(0, 400).Select(i => Paying(Funded(), now - Globals.MaxTxAgeSeconds - 400 + i))); // dead
-            rows.AddRange(Enumerable.Range(0, 200).Select(i => Paying(Funded(), now - 300 + i)));
-            rows.AddRange(Enumerable.Range(0, 60).Select(i => Recover(NewReserve(), 0, timestamp: now - 200 + i)));
-            rows.AddRange(Enumerable.Range(0, 60).Select(i => TokenCall(Funded(), "0123456789abcdef0123456789abcd5" + (i % 10) + ":1790600001", "xSomeone", now - 100 + i)));
-            foreach (var tx in rows) { Pooled(tx); MempoolEvictionUtility.NoteInserted(tx); } // counted, so each removal costs its time
-            foreach (var tx in rows.Where((_, i) => i % 20 == 0)) CandidateFacts.Forget(tx.Hash); // some kept over a restart: their facts to read
+            var fresh = Enumerable.Range(0, 40).Select(i => Paying(Funded(), now - 100 + i)).ToList();
+            var seenFirst = Paying(Funded(), now - 200);
+            var seenAfter = Paying(Funded(), now - 300); // dated earlier
+            foreach (var tx in fresh.Append(seenFirst).Append(seenAfter)) { Pooled(tx); CandidateFacts.Note(tx); }
+            foreach (var tx in new[] { seenFirst, seenAfter }) CandidateFacts.Of(tx).WaitedAt = "an earlier tip";
             MempoolEvictionUtility.InvalidateAdmissionStats();
-            using var slow = SlowRemovalsAndChecks(precheckMs: 5, fullCheckMs: 400, removalMs: 25, factsMs: 50);
-            var start = TransactionData.ProposalMilliseconds();
-            var chosen = await TransactionData.ProcessTxPool();
-            var took = TransactionData.ProposalMilliseconds() - start;
-            Assert.NotEmpty(chosen); // within the bound, something is still proposed
-            Assert.True(took <= MempoolSizeUtility.MostProposalMs + 400, $"{took} ms");
-            Assert.Equal(Globals.BlockTime * 2 / 3, MempoolSizeUtility.MostProposalMs);
+            var order = new MempoolSizeUtility.BlockCut(TransactionData.GetPool().FindAll().ToList(), Globals.LastBlock?.Hash).Order(MempoolSizeUtility.Lane.Payments).Select(t => t.Hash).ToList();
+            Assert.True(order.IndexOf(seenAfter.Hash) < order.IndexOf(seenFirst.Hash)); // the lane's order puts the one seen after ahead
+            using var slow = SlowRemovalsAndChecks(precheckMs: 1, fullCheckMs: MempoolSizeUtility.ProposalTimeMs / 10, removalMs: 1); // about ten checks
+            var chosen = (await TransactionData.ProcessTxPool()).Select(t => t.Hash).ToList();
+            Assert.Contains(seenFirst.Hash, chosen);
+            Assert.DoesNotContain(seenAfter.Hash, chosen);
         }
 
         /// <summary>
@@ -2054,6 +2180,45 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(rows.Count, CandidateFacts.CountForTests);
                 GC.KeepAlive(rows);
             }
+            LargestRecoverKeepsEveryEntry(now);
+        }
+
+        /// <summary>
+        /// The largest honest Recover(), with the token-entry rules on: 100 tokens to take and 100 to leave, each id of 128
+        /// characters (RecoveryTokens.MaxNames, MaxIdLength). Its facts keep all 200 entries, and so more than the few kilobytes of
+        /// any other row: 200 ids of 128 characters are 51 KB of text alone in .NET's two bytes a character, and with each entry's
+        /// record and its holder's address the facts stay under MostRecoverFactsBytes.
+        /// </summary>
+        private void LargestRecoverKeepsEveryEntry(long now)
+        {
+            const long MostRecoverFactsBytes = 96 * 1024;
+            var prior = (Globals.RecoveryTokensNamedHeight, Globals.CsReportV3RulesHeight, Globals.TokenEntryBoundHeight);
+            (Globals.RecoveryTokensNamedHeight, Globals.CsReportV3RulesHeight, Globals.TokenEntryBoundHeight) = (1, 1, 1);
+            try
+            {
+                string Id(string list, int i) => $"{list}{i:d3}".PadRight(RecoveryTokens.MaxIdLength - 2, 'a') + ":1";
+                var named = new RecoveryTokens(Enumerable.Range(0, RecoveryTokens.MaxNames).Select(i => Id("take", i)), Enumerable.Range(0, RecoveryTokens.MaxNames).Select(i => Id("leave", i)));
+                Assert.All(named.Take.Concat(named.Leave), id => Assert.Equal(RecoveryTokens.MaxIdLength, id.Length));
+                var rows = Enumerable.Range(0, 40).Select(_ =>
+                {
+                    var r = NewReserve();
+                    var sigTime = now - 60;
+                    var sig = SignatureService.CreateSignature(RecoveryTokens.SignedMessage(sigTime, r.RecoveryAddress, r.Address, named), r.Recovery.Key, r.Recovery.Pub);
+                    return Sign(new Transaction
+                    {
+                        FromAddress = r.Address, ToAddress = "Reserve_Base", Amount = 0M, Nonce = 0, TransactionType = TransactionType.RESERVE,
+                        Data = JsonConvert.SerializeObject(new { Function = "Recover()", r.RecoveryAddress, RecoverySigScript = sig, SignatureTime = sigTime, Tokens = new { named.Take, named.Leave } }),
+                    }, r.Vault, now - 60);
+                }).ToList();
+                CandidateFacts.ForgetAllForTests();
+                var before = GC.GetTotalMemory(true);
+                foreach (var tx in rows) CandidateFacts.Note(tx);
+                var kept = (GC.GetTotalMemory(true) - before) / rows.Count;
+                Assert.All(rows, tx => Assert.Equal(2 * RecoveryTokens.MaxNames, CandidateFacts.Of(tx).Leaving.Count)); // every entry kept
+                Assert.True(kept <= MostRecoverFactsBytes, $"the largest Recover(): {kept} bytes kept a row");
+                GC.KeepAlive(rows);
+            }
+            finally { (Globals.RecoveryTokensNamedHeight, Globals.CsReportV3RulesHeight, Globals.TokenEntryBoundHeight) = prior; CandidateFacts.ForgetAllForTests(); }
         }
 
         /// <summary>
@@ -2096,15 +2261,34 @@ namespace VerifiedXCore.Tests
             Assert.Equal(0, reads);
         }
 
-        /// <summary>A stalled report's facts are read by many at once: hashing it (BtcReport.Hash) never takes its signatures from the others.</summary>
+        /// <summary>
+        /// A stalled report's facts are read by many at once: the lanes' order of many proposals (and the operator's API beside
+        /// them) hashing the report for its place (MempoolSizeUtility.BlockCut) never takes its signatures from the others.
+        /// </summary>
         [Fact]
         public void AStalledReportsFacts_KeepTheirSignatures_WhileManyHashIt()
         {
-            var report = new VerifiedXCore.Bitcoin.Attestation.BtcReport { Signatures = new List<VerifiedXCore.Bitcoin.Attestation.BtcReportSignature>() };
+            var report = new VerifiedXCore.Bitcoin.Attestation.BtcReport
+            {
+                Signatures = new List<VerifiedXCore.Bitcoin.Attestation.BtcReportSignature> { new() { ValidatorAddress = "xSigner", Signature = "a signature" } },
+            };
+            var tx = VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.Create(TransactionType.VBTC_V2_BTC_STALLED_REPORT, report.ToCanonicalJson());
+            tx.TransactionRating = TransactionRating.A; // as the pool rates it: the lanes' order takes rated rows only
+            CandidateFacts.Note(tx);
+            var shared = CandidateFacts.Of(tx).StalledReport;
+            Assert.NotNull(shared);
+            Assert.Contains(tx, new MempoolSizeUtility.BlockCut(new List<Transaction> { tx }, "a tip").Order(MempoolSizeUtility.Lane.Priority)); // ordered among the stalled reports
             var seen = 0;
-            System.Threading.Tasks.Parallel.For(0, 8, _ => { for (var i = 0; i < 200; i++) { report.Copy().Hash(); if (report.Signatures == null) Interlocked.Increment(ref seen); } });
+            System.Threading.Tasks.Parallel.For(0, 8, thread =>
+            {
+                for (var i = 0; i < 200; i++)
+                {
+                    _ = new MempoolSizeUtility.BlockCut(new List<Transaction> { tx }, "a tip");
+                    if (shared!.Signatures == null) Interlocked.Increment(ref seen);
+                }
+            });
             Assert.Equal(0, seen);
-            Assert.NotNull(report.Signatures);
+            Assert.Single(shared!.Signatures!);
         }
 
         /// <summary>
