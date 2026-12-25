@@ -36,6 +36,8 @@ namespace VerifiedXCore.Tests
         };
 
         private readonly List<Read> _reads = new();
+        /// <summary>Runs before a counted query is made, where another thread could come in between two of them.</summary>
+        internal Action<Read>? BeforeQuery;
         /// <summary>The collections counted; null for all.</summary>
         private string[]? _counted = Stores;
 
@@ -126,6 +128,7 @@ namespace VerifiedXCore.Tests
                     }
                 query.ExplainPlan = false;
                 lock (_owner._reads) _owner._reads.Add(read);
+                _owner.BeforeQuery?.Invoke(read);
                 return new Reader(_inner.Query(collection, query), read);
             }
 

@@ -120,6 +120,84 @@ namespace VerifiedXCore.Tests
             Assert.Equal(_anchor.RecordHash, MembershipChain.RecordFor(carrier.Height)!.RecordHash);
         }
 
+        /// <summary>The chain starts with the next block, which carries the anchor; the demotion after it.</summary>
+        private async Task<(CasterMembershipRecord Anchor, CasterMembershipRecord Demotion)> StartAtTheAnchor()
+        {
+            await Start();
+            var anchor = Record(3, 50, "prev", Casters.Take(4), "Promotion", Casters[3].Address);
+            (Globals.MembershipChainHeight, Globals.MembershipAnchorRecordHash) = (Tip + 1, anchor.RecordHash);
+            After("anchor", anchor);
+            return (anchor, Record(4, Tip + 1, anchor.RecordHash, Casters.Take(3), "Demotion", Casters[3].Address));
+        }
+
+        /// <summary>The next block with its row, stored and made the tip as BlockchainData.AddBlock does, and nothing asked about it.</summary>
+        private static Block After(string hash, CasterMembershipRecord? carried, bool tip = true)
+        {
+            var rows = DbContext.DB.GetCollection<MembershipChain.ChainRow>("rsrv_membership_chain");
+            var block = new Block { Height = Tip + 1, Hash = hash, PrevHash = Globals.LastBlock.Hash, Transactions = new List<Transaction>() };
+            if (carried == null) rows.Delete(block.Height);
+            else rows.Upsert(new MembershipChain.ChainRow { Id = block.Height, BlockHash = hash, IsRun = true, Records = new List<CasterMembershipRecord> { carried } });
+            BlockchainData.GetBlocks().Insert(block);
+            if (tip) Globals.LastBlock = block;
+            return block;
+        }
+
+        private static string InForce(long height) => MembershipChain.RecordFor(height)!.RecordHash;
+
+        /// <summary>
+        /// Somebody asks while the next block is stored and not the tip yet, and is answered with its record once it is. That block is
+        /// rolled back: the same question is answered from the blocks that are left.
+        /// </summary>
+        [Fact]
+        public async Task AnAnswerFinishedAfterTheNextBlock_IsNotKeptForTheTipBeforeIt()
+        {
+            var (anchor, demotion) = await StartAtTheAnchor();
+            var reads = BridgeStoreReads.OpenBlocks();
+            var next = After("carrier", demotion, tip: false);
+            reads.BeforeQuery = _ =>
+            {
+                reads.BeforeQuery = null;
+                Globals.LastBlock = next;
+                MembershipChain.WriteRow(new Block { Height = 9_000_000 }); // forgets the answers kept, as the end of AddBlock does
+            };
+            MembershipChain.RecordFor(5_000_000);
+            Assert.Null(reads.BeforeQuery);
+            Assert.Equal(demotion.RecordHash, InForce(5_000_000));
+
+            BlockchainData.GetBlocks().DeleteMany(b => b.Height == next.Height);
+            BlockRollbackUtility.RefreshInMemoryTip(next.Height - 1);
+            Assert.Equal(anchor.RecordHash, InForce(5_000_000));
+        }
+
+        /// <summary>
+        /// Somebody asks while two blocks are being removed and has read that the first is gone when both are back, the very same ones,
+        /// and the next block is there. What that reading found is not what later blocks build on.
+        /// </summary>
+        [Fact]
+        public async Task ARowReadWhileItsBlockWasGone_IsNotLeftOutOnceItIsBack()
+        {
+            var (_, demotion) = await StartAtTheAnchor();
+            var first = After("first", demotion);
+            var second = Record(5, Tip + 1, demotion.RecordHash, Casters.Take(4), "Promotion", Casters[3].Address);
+            After("second", second);
+            var reads = BridgeStoreReads.OpenBlocks();
+            BlockchainData.GetBlocks().DeleteMany(b => b.Height >= first.Height);
+            var asked = 0;
+            reads.BeforeQuery = _ =>
+            {
+                if (++asked < 3) return;                                    // the anchor's block and the first are read; the second is next
+                reads.BeforeQuery = null;
+                BlockRollbackUtility.RefreshInMemoryTip(first.Height - 1);
+                After("first", demotion);
+                After("second", second);
+                Assert.Equal(3, MembershipChain.ChainAt(Tip + 1)!.Count);
+            };
+            Assert.Equal(2, MembershipChain.ChainAt(5_000_000)!.Count);    // what the late reading saw
+            Assert.Null(reads.BeforeQuery);
+            After("third", null);
+            Assert.Equal(3, MembershipChain.ChainAt(5_000_001)!.Count);
+        }
+
         /// <summary>
         /// Rows read for one tip are not taken for another that nobody asked about in between: not when the block after it stands on another
         /// block of that height, and not when the same block is the tip once more and the rows were read while it was gone from the store.
@@ -129,22 +207,8 @@ namespace VerifiedXCore.Tests
         [InlineData(true)]
         public async Task RowsReadForOneTip_AreNotTakenForAnother(bool theSameBlock)
         {
-            await Start();
-            var anchor = Record(3, 50, "prev", Casters.Take(4), "Promotion", Casters[3].Address);
-            var demotion = Record(4, Tip + 2, anchor.RecordHash, Casters.Take(3), "Demotion", Casters[3].Address);
-            (Globals.MembershipChainHeight, Globals.MembershipAnchorRecordHash) = (Tip + 1, anchor.RecordHash);
-            var rows = DbContext.DB.GetCollection<MembershipChain.ChainRow>("rsrv_membership_chain");
-            Block After(string hash, CasterMembershipRecord? carried)
-            {
-                var block = new Block { Height = Tip + 1, Hash = hash, PrevHash = Globals.LastBlock.Hash, Transactions = new List<Transaction>() };
-                if (carried == null) rows.Delete(block.Height);
-                else rows.Upsert(new MembershipChain.ChainRow { Id = block.Height, BlockHash = hash, IsRun = true, Records = new List<CasterMembershipRecord> { carried } });
-                BlockchainData.GetBlocks().Insert(block);
-                return Globals.LastBlock = block;
-            }
-            After("anchor", anchor);
+            var (anchor, demotion) = await StartAtTheAnchor();
             var carrier = After("carrier", demotion);
-            string InForce(long height) => MembershipChain.RecordFor(height)!.RecordHash;
             if (!theSameBlock) Assert.Equal(demotion.RecordHash, InForce(5_000_000));
 
             BlockchainData.GetBlocks().DeleteMany(b => b.Height == carrier.Height);

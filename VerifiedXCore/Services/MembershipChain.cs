@@ -192,11 +192,14 @@ namespace VerifiedXCore.Services
         private static List<CasterMembershipRecord>? Cached(long height, bool carriedAtHeight)
         {
             if (!Configured || height <= Globals.MembershipChainHeight) return null;
-            var key = $"{height}|{carriedAtHeight}|{Globals.LastBlock?.Height}|{Globals.LastBlock?.Hash}";
+            var tip = Globals.LastBlock;
+            var key = $"{height}|{carriedAtHeight}|{tip?.Height}|{tip?.Hash}";
             if (_cache.TryGetValue(key, out var known)) return known;
             var result = Compute(carriedAtHeight ? height : height - 1, height);
             if (_cache.Count >= CacheSize) _cache.Clear();
             _cache[key] = result;
+            // Read as the next block came in, it may hold that block's records: not kept for this tip, which a rollback can bring back.
+            if (!ReferenceEquals(Globals.LastBlock, tip)) _cache.TryRemove(key, out _);
             return result;
         }
 
@@ -243,6 +246,7 @@ namespace VerifiedXCore.Services
         /// The believed rows up to <paramref name="tip"/>. Its hash names every block below it, so they stay the same while it
         /// is the tip, and the next block adds only its own. The tip is known by the block itself, not by its hash: a rollback
         /// reads the new tip from the store, so what was read while blocks were being removed is not used once they are back.
+        /// Rows are kept only in place of the ones this reading began with: a late reading replaces no newer one.
         /// </summary>
         private static List<ChainRow> RowsUpTo(Block tip, long height)
         {
@@ -253,7 +257,7 @@ namespace VerifiedXCore.Services
                 rows = ReadRows(height, height) is { Count: > 0 } added ? kept.Rows.Concat(added).ToList() : kept.Rows;
             else
                 rows = ReadRows(0, height);
-            if (ReferenceEquals(Globals.LastBlock, tip)) _rowsAtTip = new RowsAtTip(tip, height, rows);
+            if (ReferenceEquals(Globals.LastBlock, tip)) Interlocked.CompareExchange(ref _rowsAtTip, new RowsAtTip(tip, height, rows), kept);
             return rows;
         }
 
