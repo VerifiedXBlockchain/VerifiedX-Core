@@ -679,6 +679,25 @@ namespace VerifiedXCore.Tests
             Assert.True(InPool(live));
         }
 
+        /// <summary>
+        /// The pool's periodic cleanup (MempoolEvictionUtility.CleanupMempool) removes by the same deadline rule as the start-up
+        /// pass: a Recover() past its signature's ten minutes and a CallBack() of a settled payment go, a live CallBack() stays.
+        /// </summary>
+        [Fact]
+        public void ThePoolsCleanup_RemovesARecoverAndACallBackPastTheirDeadlines()
+        {
+            var dead = Recover(NewReserve(), 0, signedAt: TimeUtil.GetTime() - 700);
+            var settled = CallBackOfAPaymentSettlingAt(TimeUtil.GetTime() - 5);
+            var live = CallBackOfAPaymentSettlingAt(TimeUtil.GetTime() + 600, nonce: 1);
+            foreach (var tx in new[] { dead, settled, live }) Pooled(tx);
+
+            MempoolEvictionUtility.CleanupMempool();
+
+            Assert.False(InPool(dead));
+            Assert.False(InPool(settled));
+            Assert.True(InPool(live));
+        }
+
         /// <summary>A CallBack() whose payment settled before the upkeep ran (its row Confirmed, no longer Pending) goes too.</summary>
         [Theory]
         [InlineData(ReserveTransactionStatus.Confirmed)]

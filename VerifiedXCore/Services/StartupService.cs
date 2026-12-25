@@ -946,8 +946,7 @@ namespace VerifiedXCore.Services
                     // A reserve's Recover() whose recovery signature is past its ten minutes, or a CallBack() of a payment that
                     // has settled: this node takes neither into a pool or a proposal. (A block may still carry such a Recover()
                     // for a while: from Globals.PathAuditRulesHeight a block judges its age with a 300-second margin.)
-                    if ((SameBlockDebitGuard.IsReserveRecover(tx) && SameBlockDebitGuard.RecoverSignatureTime(tx) is { } signed && currentTime - 600 > signed)
-                        || MempoolEvictionUtility.CallBackDeadline(tx) is { } settles && settles <= currentTime)
+                    if (MempoolEvictionUtility.PastItsDeadline(tx, currentTime))
                     {
                         // A reserve's transaction: the reserve's wallet balance, which counted its fee if this node sent it, is
                         // worked out again below (TransactionData.ReconcileReserveWallets), as an ordinary account's is.

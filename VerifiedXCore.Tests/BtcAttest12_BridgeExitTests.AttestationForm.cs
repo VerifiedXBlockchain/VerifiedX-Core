@@ -325,10 +325,20 @@ namespace VerifiedXCore.Tests
             SeatTheCommittee();
             using var seats = new SeatsInForce(Signers, rolesHeight: Tip + 1);
             var claim = new BurnAttestations.Claim { BurnHash = NewBurn(), BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = BtcDest, Burner = SeatBurner };
-            var written = BurnAttestations.Parse(Attested(claim, Signers.Take(3)).Data, Tip + 1)!;
-            var withSlashed = written.Signatures.Append(new BurnAttestations.SeatSignature { Signer = Signers[3].Address, Signature = new string('x', 4_000) }).ToList();
-            var tx = BtcAttestTxValidator.Create(TransactionType.VBTC_V2_BURN_ATTESTATION, BurnAttestations.ToData(written.Claim, written.Epoch, withSlashed));
-            Assert.NotNull(BtcAttestTxValidator.FormRefusal(tx, Tip + 1));
+            var priorBurn = Globals.SlashBurnHeight;
+            try
+            {
+                Globals.SlashBurnHeight = 1;
+                DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection)
+                    .Upsert(new ValidatorBondRow { Address = Signers[3].Address, BondedAtHeight = 1, SlashedAtHeight = Tip });
+                Assert.Contains(Signers[3].Address, ValidatorBond.SlashedAmong(new[] { Signers[3].Address }, Tip + 1)); // the fourth seat is slashed
+                var written = BurnAttestations.Parse(Attested(claim, Signers.Take(3)).Data, Tip + 1)!;
+                var withSlashed = written.Signatures.Append(new BurnAttestations.SeatSignature { Signer = Signers[3].Address, Signature = "not.spelled" }).ToList();
+                var tx = BtcAttestTxValidator.Create(TransactionType.VBTC_V2_BURN_ATTESTATION, BurnAttestations.ToData(written.Claim, written.Epoch, withSlashed));
+                Assert.True(tx.Data!.Length <= BtcAttestTxValidator.MostDataChars(tx), "within its size"); // refused for its spelling alone
+                Assert.Equal($"A {TransactionType.VBTC_V2_BURN_ATTESTATION} transaction is taken only with each signature in its one spelling.", BtcAttestTxValidator.FormRefusal(tx, Tip + 1));
+            }
+            finally { Globals.SlashBurnHeight = priorBurn; }
         }
     }
 }

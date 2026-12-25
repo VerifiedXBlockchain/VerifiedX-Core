@@ -216,6 +216,15 @@ namespace VerifiedXCore.Utilities
             return string.IsNullOrEmpty(hash) ? null : CallBackDeadlineOf(hash);
         }
 
+        /// <summary>
+        /// Whether <paramref name="tx"/> can no longer be valid by its own deadline at <paramref name="now"/>: a reserve's Recover()
+        /// whose recovery signature is past its ten minutes, or a CallBack() of a payment that has settled. The pool's upkeep
+        /// removes such a row (StartupService.ClearStaleMempool and <see cref="CleanupMempool"/>).
+        /// </summary>
+        internal static bool PastItsDeadline(Transaction tx, long now) =>
+            (VerifiedXCore.Services.SameBlockDebitGuard.IsReserveRecover(tx) && VerifiedXCore.Services.SameBlockDebitGuard.RecoverSignatureTime(tx) is { } signed && now - 600 > signed)
+            || CallBackDeadline(tx) is { } settles && settles <= now;
+
         /// <summary>When the reserve payment <paramref name="paymentHash"/> settles (<see cref="CallBackDeadline"/>), read from its row.</summary>
         internal static long? CallBackDeadlineOf(string paymentHash)
         {
@@ -957,7 +966,7 @@ namespace VerifiedXCore.Utilities
                 // Remove stale transactions (already handled by existing timestamp validation)
                 foreach (var tx in allTxs)
                 {
-                    var isTxStale = TransactionData.IsTxTimestampStale(tx).GetAwaiter().GetResult();
+                    var isTxStale = TransactionData.IsTxTimestampStale(tx).GetAwaiter().GetResult() || PastItsDeadline(tx, currentTime);
                     if (isTxStale)
                     {
                         try
