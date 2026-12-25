@@ -17,7 +17,9 @@ namespace VerifiedXCore.Bitcoin.FROST
     /// out: the Bitcoin transaction stays payable whatever this chain does, so the request must stand on the chain the
     /// node ends up on, or its escrow is given back as if nothing had been paid. The request is the requester's own
     /// signed transaction; it is put back in the mempool, as a node does with what a replaced block held, and mined
-    /// again by the ordinary rules. A validator's rule, not a block's: a node that gave no share holds nothing.
+    /// again by the ordinary rules. A validator's rule, not a block's: a node that gave no share holds nothing. Where the
+    /// removed block carried the booking of its payment instead (<see cref="TransactionType.VBTC_V2_PAYMENT_BOOKED"/>), the
+    /// request the booking carries is held, and its payment is booked again.
     /// A vault's re-key goes the same way on every validator: Bitcoin may already have been paid to the key it made (a
     /// sweep, a fee bump's change, a released coin), and only a chain that records that key can move it again.
     /// </summary>
@@ -100,9 +102,32 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>
-        /// Holds the withdrawal requests in <paramref name="removed"/> that this validator gave a share for, before the
-        /// blocks go. Returns how many were held. Throws when a request cannot be saved or the evidence cannot be read:
-        /// the caller must not remove the blocks then, or a signed-for request would be lost with them.
+        /// What is held when <paramref name="tx"/> goes with its block, and how the log names it; null when nothing is. A
+        /// withdrawal request this validator gave a share for, the same request when what goes is the booking of its payment
+        /// (once booked it is held no longer, and a booking is made from the held request alone), and a vault's re-key.
+        /// </summary>
+        private static (Transaction Kept, string Name)? KeptOf(Transaction? tx)
+        {
+            if (tx == null || string.IsNullOrEmpty(tx.Hash)) return null;
+            switch (tx.TransactionType)
+            {
+                case TransactionType.VBTC_V2_VAULT_REKEY:
+                    return !string.IsNullOrEmpty(Globals.ValidatorAddress) ? (tx, $"Vault re-key {tx.Hash}") : null;
+                case TransactionType.VBTC_V2_WITHDRAWAL_REQUEST:
+                    return SignedFor(tx.Hash) ? (tx, $"Withdrawal request {tx.Hash}, which this validator signed for,") : null;
+                case TransactionType.VBTC_V2_PAYMENT_BOOKED:
+                    return VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.TryParse(tx.Data, out var booking, out _)
+                        && VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.RequestOf(booking!) is { } request && !string.IsNullOrEmpty(request.Hash) && SignedFor(request.Hash)
+                        ? (request, $"The booking of withdrawal request {request.Hash}, which this validator signed for,") : null;
+                default:
+                    return null;
+            }
+        }
+
+        /// <summary>
+        /// Holds what <see cref="KeptOf"/> names in <paramref name="removed"/>, before the blocks go: from now on for its whole
+        /// time, also what is held from before. Returns how many were held. Throws when one cannot be saved or the evidence
+        /// cannot be read: the caller must not remove the blocks then, or a signed-for request would be lost with them.
         /// </summary>
         public static int Hold(IEnumerable<Block> removed)
         {
@@ -112,24 +137,15 @@ namespace VerifiedXCore.Bitcoin.FROST
             {
                 foreach (var tx in block.Transactions ?? new List<Transaction>())
                 {
-                    if (tx?.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY && !string.IsNullOrEmpty(tx.Hash) && !string.IsNullOrEmpty(Globals.ValidatorAddress))
-                    {
-                        var kept = c.FindOne(x => x.TxHash == tx.Hash) ?? new Carried { TxHash = tx.Hash, HeldAt = TimeUtil.GetTime() };
-                        kept.TxJson = JsonConvert.SerializeObject(tx);
-                        kept.RemovedAtHeight = block.Height;
-                        if (kept.Id == 0) c.Insert(kept); else c.Update(kept);
-                        held++;
-                        LogUtility.Log($"Vault re-key {tx.Hash} in block {block.Height} goes with the block; it is held to be put back in the mempool.", "SignedRequestCarry.Hold()");
-                        continue;
-                    }
-                    if (tx?.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_REQUEST || string.IsNullOrEmpty(tx.Hash)) continue;
-                    if (!SignedFor(tx.Hash)) continue;
-                    var row = c.FindOne(x => x.TxHash == tx.Hash) ?? new Carried { TxHash = tx.Hash, HeldAt = TimeUtil.GetTime() };
-                    row.TxJson = JsonConvert.SerializeObject(tx);
+                    if (KeptOf(tx) is not { } keep) continue;
+                    var hash = keep.Kept.Hash;
+                    var row = c.FindOne(x => x.TxHash == hash) ?? new Carried { TxHash = hash };
+                    row.TxJson = JsonConvert.SerializeObject(keep.Kept);
                     row.RemovedAtHeight = block.Height;
+                    row.HeldAt = TimeUtil.GetTime();
                     if (row.Id == 0) c.Insert(row); else c.Update(row);
                     held++;
-                    var line = $"Withdrawal request {tx.Hash} in block {block.Height}, which this validator signed for, goes with the block; it is held to be put back in the mempool.";
+                    var line = $"{keep.Name} in block {block.Height} goes with the block; it is held to be put back.";
                     LogUtility.Log(line, "SignedRequestCarry.Hold()");
                     ConsoleWriterService.Output(line);
                 }
@@ -175,9 +191,9 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         /// <summary>
         /// One pass over the held requests: one not on this chain is put back in the mempool and sent on; one that stands
-        /// on this chain again is let go; one the chain can no longer take (before Globals.VreeActivationHeight, its
-        /// timestamp past the age a block accepts; after it, held for <see cref="GiveUpSeconds"/> without being mined) is
-        /// let go with the loss named, for the operator. Returns the hashes put back this pass.
+        /// on this chain again is let go; one the chain can no longer take (its timestamp past the age a block accepts, while
+        /// payments are not booked yet, or held for <see cref="GiveUpSeconds"/> without being mined or booked) is let go with
+        /// the loss named, for the operator. Returns the hashes put back this pass.
         /// </summary>
         public static async Task<List<string>> ResubmitDueAsync()
         {
@@ -254,7 +270,11 @@ namespace VerifiedXCore.Bitcoin.FROST
                 LogUtility.Log($"Withdrawal request {tx.Hash} (removed with block {row.RemovedAtHeight}) is back in the mempool.", "SignedRequestCarry.ResubmitDueAsync()");
                 return;
             }
-            if (heldTooLong || await TransactionData.IsTxTimestampStale(tx))
+            // Its age alone ends the hold only while payments are not booked yet: from then a request no block takes is booked
+            // once its payment is reported, which a branch may still have to do. And never while a booking of it waits.
+            var bookable = VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.Active(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight);
+            if ((heldTooLong || (!bookable && await TransactionData.IsTxTimestampStale(tx)))
+                && !vaults.Any(v => VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.BookingOfRequestInMempool(tx.Hash, v)))
             {
                 c.Delete(row.Id);
                 var paid = string.Join(", ", FrostSignedWithdrawalEvidence.AllFor(tx.Hash).Select(e => $"{e.ScUID}: Bitcoin {e.BtcTxId}"));
