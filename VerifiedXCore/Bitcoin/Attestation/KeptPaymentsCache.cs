@@ -320,7 +320,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // with when none pays it): matching a row reads no other, so no other is made a view of.
                 var lastOpen = LastOpenOf(set);
                 var payers = PayersOf(set, asked, destination);
-                if (lastOpen >= 0 && payers.BinarySearch(lastOpen) < 0) payers.Insert(~payers.BinarySearch(lastOpen), lastOpen);
+                if (lastOpen >= 0 && payers.BinarySearch(lastOpen) < 0) { payers.Add(lastOpen); payers.Sort(); }
                 var views = new List<VaultPaymentRow>(payers.Count);
                 foreach (var at in payers)
                 {
