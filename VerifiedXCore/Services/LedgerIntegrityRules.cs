@@ -1547,12 +1547,12 @@ namespace VerifiedXCore.Services
         /// The text <paramref name="body"/> unpacks to, for each of its readers after the contract-body rule. Data found faulty before in the
         /// block, or the judgement at admission, open on this flow is not unpacked again (ContractReadWork.KeepFaultyPacked): it fails
         /// as it did. The rule itself does not ask: it goes no further than a body's most characters, and data that is longer and faulty past
-        /// that is refused by it, not passed over.
+        /// that is refused by it, not passed over. <paramref name="packed"/>: the packed data, from a reader that has decoded it.
         /// </summary>
-        internal static string UnpackedText(string body)
+        internal static string UnpackedText(string body, byte[]? packed = null)
         {
             if (VerifiedXCore.Trillium.ContractReadWork.FaultOfPacked(body) is { } fault) throw new System.IO.InvalidDataException(fault);
-            try { return System.Text.Encoding.Unicode.GetString(SmartContractUtility.Decompress(Convert.FromBase64String(body))); }
+            try { return System.Text.Encoding.Unicode.GetString(SmartContractUtility.Decompress(packed ?? Convert.FromBase64String(body))); }
             catch (System.IO.InvalidDataException ex)
             {
                 VerifiedXCore.Trillium.ContractReadWork.KeepFaultyPacked(body, ex.Message);
@@ -1594,7 +1594,7 @@ namespace VerifiedXCore.Services
             {
                 ParseFactsForTests?.Invoke(body);
                 packed = Convert.FromBase64String(body);
-                var text = again ? System.Text.Encoding.Unicode.GetString(SmartContractUtility.Decompress(packed)) : UnpackedText(body);
+                var text = again ? System.Text.Encoding.Unicode.GetString(SmartContractUtility.Decompress(packed)) : UnpackedText(body, packed);
                 var length = VerifiedXCore.Trillium.ContractReadWork.TextUnits(text);
                 textUnits = length;
                 if (text.TrimStart().StartsWith("#", StringComparison.Ordinal)) return All("it is a console command, not code");
