@@ -948,9 +948,13 @@ namespace VerifiedXCore.Services
                     if ((SameBlockDebitGuard.IsReserveRecover(tx) && SameBlockDebitGuard.RecoverSignatureTime(tx) is { } signed && currentTime - 600 > signed)
                         || MempoolEvictionUtility.CallBackDeadline(tx) is { } settles && settles <= currentTime)
                     {
-                        // A reserve's transaction: no ordinary account's wallet balance counted it, so none is reset for it. The
-                        // wallet is left as a pool drop leaves it (UpdateWalletTXTask, and the reserve balances at startup).
-                        removed |= pool.DeleteManySafe(x => x.Hash == tx.Hash) > 0;
+                        // A reserve's transaction: the reserve's wallet balance, which counted its fee if this node sent it, is read
+                        // again from the state (TransactionData.ReconcileReserveWallet), as an ordinary account's is.
+                        if (pool.DeleteManySafe(x => x.Hash == tx.Hash) > 0)
+                        {
+                            removed = true;
+                            await TransactionData.ReconcileReserveWallet(tx.FromAddress);
+                        }
                     }
 
                     if(tx.TransactionRating == TransactionRating.F)

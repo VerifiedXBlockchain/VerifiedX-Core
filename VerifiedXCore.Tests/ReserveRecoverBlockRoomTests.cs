@@ -1015,11 +1015,12 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// This node's own Recover(), sent by its wallet (TransactionData.SubmitOwnRecover), runs past its ten minutes unmined:
-        /// the pool's upkeep removes it and leaves the wallet as a pool drop leaves it (its record pending until
-        /// UpdateWalletTXTask finds it past its hour; the reserve's balance read again at startup).
+        /// the pool's upkeep removes it and gives its fee back to the reserve's wallet balance, read from the state as an
+        /// ordinary account's is, once (a second pass changes nothing). Its record stays pending until UpdateWalletTXTask finds
+        /// it past its hour.
         /// </summary>
         [Fact]
-        public async Task ThisNodesOwnExpiredRecover_IsRemoved_AndTheWalletIsLeftAsAPoolDropLeavesIt()
+        public async Task ThisNodesOwnExpiredRecover_IsRemoved_AndItsFeeGoesBackToTheReserveOnce()
         {
             await ReserveAccount.SaveReserveAccount(new ReserveAccount { Address = _owner.Address, PublicKey = _owner.Vault.Pub, RecoveryAddress = _owner.RecoveryAddress, AvailableBalance = 1000M });
             var recover = Recover(_owner, 0, signedAt: TimeUtil.GetTime() - 597);
@@ -1033,7 +1034,10 @@ namespace VerifiedXCore.Tests
             await StartupService.ClearStaleMempool();
 
             Assert.False(InPool(recover));
-            Assert.Equal(1000M - recover.Fee, ReserveAccount.GetReserveAccountSingle(_owner.Address)!.AvailableBalance);
+            var held = StateData.GetSpecificAccountStateTrei(_owner.Address)!.Balance;
+            Assert.Equal(held, ReserveAccount.GetReserveAccountSingle(_owner.Address)!.AvailableBalance); // the fee is back
+            await StartupService.ClearStaleMempool();
+            Assert.Equal(held, ReserveAccount.GetReserveAccountSingle(_owner.Address)!.AvailableBalance); // once
             Assert.Equal(TransactionStatus.Pending, TransactionData.GetAll().FindOne(x => x.Hash == recover.Hash)!.TransactionStatus);
         }
 

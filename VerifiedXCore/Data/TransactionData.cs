@@ -235,6 +235,20 @@ namespace VerifiedXCore.Data
 
         }
 
+        /// <summary>
+        /// A reserve account of this node's wallet whose transaction failed or left the pool unmined: its available and locked
+        /// balance are read again from the state, as an ordinary account's balance is, so the fee its wallet took off is given
+        /// back once (reading the state again changes nothing). Nothing for an address that is not one of its reserves.
+        /// </summary>
+        internal static async Task ReconcileReserveWallet(string? address)
+        {
+            if (string.IsNullOrEmpty(address) || ReserveAccount.GetReserveAccountSingle(address) is not { } reserve) return;
+            if (StateData.GetSpecificAccountStateTrei(address) is not { } state) return;
+            reserve.AvailableBalance = state.Balance;
+            reserve.LockedBalance = state.LockedBalance;
+            await ReserveAccount.SaveReserveAccount(reserve);
+        }
+
         public static async Task UpdateWalletTXTask()
         {
             var txs = GetAll();
@@ -256,6 +270,7 @@ namespace VerifiedXCore.Data
                         {
                             tx.TransactionStatus = TransactionStatus.Failed;
                             await txs.UpdateSafeAsync(tx);
+                            await ReconcileReserveWallet(tx.FromAddress); // a reserve's own: its wallet balance read again too
                             var account = AccountData.GetSingleAccount(tx.FromAddress);
                             if (account != null)
                             {
