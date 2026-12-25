@@ -629,6 +629,8 @@ namespace VerifiedXCore.Services
             // While the file may still say that the last run ended cleanly, a crash of this one would go unseen at the next start.
             if (settings == null || !await Settings.RecordStartAsync())
             {
+                // Stopped while it starts: that exit is under way, and nothing is wrong with the disk.
+                if (DbBackgroundWork.CloseRequested) { await NodeShutdown.ExitAsync(0, "stopped while starting"); return; }
                 const string message = "The start of this run could not be written to the settings database, so the node does not start. Check that the disk is not full and that the database folder can be written to, then start it again.";
                 ErrorLogUtility.LogError(message, "StartupService.RunSettingChecks");
                 Console.WriteLine(message);

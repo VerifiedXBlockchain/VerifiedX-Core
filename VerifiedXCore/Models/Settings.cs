@@ -63,19 +63,27 @@ namespace VerifiedXCore.Models
         /// its own to set when it ends.
         /// </summary>
         internal static bool StartRecorded;
+        /// <summary>Tests: the cleared mark is on disk, and not yet noted as this process's own.</summary>
+        internal static Action? StartWrittenForTests;
 
         /// <summary>
         /// Clears the clean-shutdown mark for the run that begins, and reads it back from the file before it answers: a commit
         /// alone is still in memory, and a process that ended before it was written would leave the mark of the run before,
         /// so that the next start took a state it should check. False when that was not achieved in several tries: the node
-        /// must then not run (StartupService.RunSettingChecks).
+        /// must then not run (StartupService.RunSettingChecks). Each try is held against the close of the stores
+        /// (<see cref="DbBackgroundWork"/>): an exit asked for between the write and the flag waits for the flag and sets the
+        /// mark, and one that came first leaves the mark of the run before, with nothing recorded after it.
         /// </summary>
         internal static async Task<bool> RecordStartAsync()
         {
             string? failed = null;
             for (var attempt = 1; attempt <= 5; attempt++)
             {
-                if ((failed = TryRecordStart()) == null) return StartRecorded = true;
+                using (var unit = DbBackgroundWork.Enter())
+                {
+                    if (!unit.Entered) return false;                 // the node is ending
+                    if ((failed = TryRecordStart()) == null) return StartRecorded = true;
+                }
                 await Task.Delay(500);
             }
             ErrorLogUtility.LogError($"The start of this run could not be recorded: {failed}.", "Settings.RecordStartAsync()");
@@ -93,6 +101,7 @@ namespace VerifiedXCore.Models
                 settingRec.CorrectShutdown = false;
                 var found = false;
                 if (DbContext.SaveOnDisk(DbContext.DB_Settings, () => found = GetSettingsDb()!.Update(settingRec)) is { } failed) return failed;
+                StartWrittenForTests?.Invoke();
                 if (!found) return "the settings record was not found";
                 return MarkOnDisk() == false ? null : "the file does not hold the change";
             }

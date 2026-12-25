@@ -64,6 +64,7 @@ namespace VerifiedXCore.Tests
             NodeShutdown.EndProcessNow = _priorEndNow;
             ValidatorService.BroadcastDeparture = _priorDeparture;
             StoreCheckpoint.BeforeDisposeForTests = null;
+            Settings.StartWrittenForTests = null;
             NodeShutdown.BeforeTheMarkForTests = null;
             (Registered.Value, Announced.Value) = _priorNotice;
             VBTCWithdrawalStoreRebuildService.BlockScannedForTests = null;
@@ -789,6 +790,37 @@ namespace VerifiedXCore.Tests
             await NodeShutdown.ExitAsync(0, "test");
             await Ended();
             Assert.False(_markAtTheEnd);
+        }
+
+        /// <summary>The start's own write has cleared the mark, and the process does not know it yet: the stop waits for that and sets it.</summary>
+        [Fact]
+        public async Task AStopWhileTheStartIsBeingRecorded_IsMarkedClean()
+        {
+            TheRunBeforeEndedCleanly();
+            var exit = Task.CompletedTask;
+            Settings.StartWrittenForTests = () =>
+            {
+                exit = NodeShutdown.ExitAsync(0, "a signal");
+                Assert.True(SpinWait.SpinUntil(() => DbBackgroundWork.CloseRequested, 60_000));
+                _ended.Task.Wait(2_000);                         // the time an exit that does not wait would end in
+            };
+            await StartupService.RunSettingChecks();
+            await exit;
+            Assert.Equal(0, await Ended());
+            Assert.True(_markAtTheEnd);
+        }
+
+        /// <summary>A start that comes to its record once the stores close writes nothing: the mark of the run before is still right.</summary>
+        [Fact]
+        public async Task AStopBeforeTheStartIsRecorded_LeavesTheMark_AndNothingIsRecordedAfterIt()
+        {
+            TheRunBeforeEndedCleanly();
+            await NodeShutdown.ExitAsync(0, "a signal");
+            await StartupService.RunSettingChecks();
+            Assert.Equal(0, await Ended());
+            Assert.True(_markAtTheEnd);
+            Assert.False(Settings.StartRecorded);
+            Assert.True(MarkedCleanOnDiskNow());
         }
 
         [Fact]
