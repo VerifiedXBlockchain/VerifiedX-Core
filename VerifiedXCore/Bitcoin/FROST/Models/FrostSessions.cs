@@ -399,7 +399,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
     {
         /// <summary>In a validator's answers to a start, a refusal too: it keeps places so (one of an older version does not).</summary>
         internal const string Header = "X-Frost-Keeps-Places";
-        /// <summary>In its answer to the leader that says no start follows (<see cref="FrostSessionStorage.GiveBackDkgPlace"/>): a place was kept, and is free now.</summary>
+        /// <summary>In its answers to the leader that says no start follows (<see cref="FrostSessionStorage.GiveBackDkgPlace"/>): "1" where a place was kept and is free now, else "0" (one of an older version says neither).</summary>
         internal const string FreedHeader = "X-Frost-Freed-Place";
 
         /// <summary>The leader it is kept for. Not <see cref="DKGSession.LeaderAddress"/>: it counts toward no leader's cap.</summary>
@@ -833,7 +833,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// </remarks>
         public static void NoteDkgStartAskedForFee(string sessionId, long nowSeconds, string leaderAddress, string contentSigner, decimal? holds = null, bool givenUp = false, bool unknown = false)
         {
-            var balance = holds ?? LeaderBalanceNow(leaderAddress, nowSeconds);
+            // One that may lead by its seat, or by a move it has open, whatever its account holds, counts as one that holds the least a leader needs.
+            var balance = holds ?? Math.Max(MinDkgLeaderBalance, LeaderBalanceNow(leaderAddress, nowSeconds));
             lock (SeenDkgStartsGate)
             {
                 if (AskedForFee(sessionId, leaderAddress).FirstOrDefault(s => s.Signer == contentSigner) is { } known) { known.GivenUp |= givenUp; return; }

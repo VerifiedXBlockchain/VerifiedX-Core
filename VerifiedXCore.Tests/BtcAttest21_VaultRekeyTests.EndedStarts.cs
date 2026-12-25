@@ -319,18 +319,8 @@ namespace VerifiedXCore.Tests
         {
             await InAnS3CMovesRekeyRoom(async (vault, key, pool, client) =>
             {
-                void Holds(string address)
-                {
-                    var states = VerifiedXCore.Data.StateData.GetAccountStateTrei();
-                    var account = VerifiedXCore.Data.StateData.GetSpecificAccountStateTrei(address);
-                    if (account == null) states.Insert(new VerifiedXCore.Models.AccountStateTrei { Key = address, Balance = balance });
-                    else { account.Balance = balance; states.Update(account); }
-                    FrostSessionStorage.ForgetLeaderBalances();
-                }
-                Holds(Minter.Address);
+                AccountHolds(Minter.Address, balance);
                 Assert.Equal(balance == 0, FrostSessionStorage.LeaderBalanceRefusal(Minter.Address) != null);
-                FrostDKGAbortRequest End(FrostDKGStartRequest start, V leader, string? of) { var end = EndOf(start, leader); end.RekeyOf = of; return end; }
-
                 var others = refusedForRoom ? OthersHoldTheRekeyPlaces(pool, null) : new List<DKGSession>();
                 var ended = RekeyStartOf(key, vault, Minter, pool, secondsAgo: 5);
                 if (refusedForRoom) Assert.Equal(HttpStatusCode.TooManyRequests, (await Send(client, "start", ended)).Status);
@@ -344,12 +334,22 @@ namespace VerifiedXCore.Tests
 
                 // Somebody else, whose account holds nothing: the vault is not its own, or it names none.
                 var stranger = NewKey();
-                balance = 0;
-                Holds(stranger.Address);
+                AccountHolds(stranger.Address, 0);
                 foreach (var of in new[] { vault, vault.ToUpperInvariant(), "no-such-vault", "", null })
                     Assert.Equal(HttpStatusCode.NotFound, (await Send(client, "abort", End(RekeyStartOf(key, vault, stranger, pool), stranger, of))).Status);
             });
         }
+
+        private static void AccountHolds(string address, decimal balance)
+        {
+            var states = VerifiedXCore.Data.StateData.GetAccountStateTrei();
+            var account = VerifiedXCore.Data.StateData.GetSpecificAccountStateTrei(address);
+            if (account == null) states.Insert(new VerifiedXCore.Models.AccountStateTrei { Key = address, Balance = balance });
+            else { account.Balance = balance; states.Update(account); }
+            FrostSessionStorage.ForgetLeaderBalances();
+        }
+
+        private static FrostDKGAbortRequest End(FrostDKGStartRequest start, V leader, string? of) { var end = EndOf(start, leader); end.RekeyOf = of; return end; }
 
         /// <summary>
         /// A leader's second start under the id of its first: one key is kept here for an id. Where the first has every share, or its key, it is that one's, and
@@ -501,6 +501,30 @@ namespace VerifiedXCore.Tests
                     Assert.Equal((itsLastShareComes, !itsLastShareComes), (FrostSessionStorage.DKGSessions.ContainsKey(earlier.SessionId), earlier.IsAborted));
                 Assert.Equal((!itsLastShareComes, itsLastShareComes), (FrostSessionStorage.DKGSessions.ContainsKey(start.SessionId), start.IsAborted));
                 return Task.CompletedTask;
+            });
+        }
+
+        /// <summary>
+        /// The room for ended and refused starts is full, and those of another leader fill it, which holds what a leader needs once for all of them: they are
+        /// forgotten first, not the one that an S3C vault's owner ended, though its account holds nothing.
+        /// </summary>
+        [Fact]
+        public async Task AnS3COwnersEndedStart_IsNotForgottenFirst_WhereItsAccountHoldsNothing()
+        {
+            await InAnS3CMovesRekeyRoom(async (vault, key, pool, client) =>
+            {
+                var prior = FrostSessionStorage.MaxDkgStartsAskedForFee;
+                try
+                {
+                    FrostSessionStorage.MaxDkgStartsAskedForFee = 3;
+                    AccountHolds(Minter.Address, 0);
+                    var start = RekeyStartOf(key, vault, Minter, pool);
+                    Assert.Equal(HttpStatusCode.OK, (await Send(client, "abort", End(start, Minter, vault))).Status);
+                    for (var i = 0; i < 6; i++) FrostSessionStorage.NoteDkgStartAskedForFee("other-" + i, TimeUtil.GetTime() + 1, "xOther", "xOther", holds: FrostSessionStorage.MinDkgLeaderBalance, givenUp: true, unknown: true);
+                    Assert.True(FrostSessionStorage.GaveUpDkgStart(start.SessionId, Minter.Address, Minter.Address));
+                    Assert.NotEqual(HttpStatusCode.OK, (await Send(client, "start", start)).Status);
+                }
+                finally { FrostSessionStorage.MaxDkgStartsAskedForFee = prior; }
             });
         }
 

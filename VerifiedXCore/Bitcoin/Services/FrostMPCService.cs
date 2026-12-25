@@ -771,7 +771,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var refusedLast = new HashSet<string>(StringComparer.Ordinal); // had no room for a start in the last attempt
             var waitedOn = new Dictionary<string, double>(StringComparer.Ordinal); // with no fee paid: how long each of those was waited for before it was asked again, in seconds, since it last took a start
             var keepPlaces = new HashSet<string>(StringComparer.Ordinal);  // said that a place the fee was paid for stays the ceremony's when it counts no more
-            // The last start of a failed attempt that each of those took, and any sent there since that it gave no answer to, the newest last.
+            // The last start of a failed attempt that each of those took, and any sent there since that it gave no answer to, in their order.
             var tookPlace = new Dictionary<string, List<(string SessionId, PreSignedLeaderAuth? Auth)>>(StringComparer.Ordinal);
             var (feeWanted, feeNotPaid) = (false, false);                  // validators it wins a place at were met; it was asked, and could not be paid
             var stayedFull = new Dictionary<string, int>(StringComparer.Ordinal); // how often each had no room once the fee was paid and it was asked again
@@ -911,14 +911,17 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (!tookPlace.TryGetValue(address, out var starts)) tookPlace[address] = starts = new();
                 starts.Add((sessionId, auth));
             }
-            // No start of this ceremony follows the last one that each of these took: the place it keeps for one is free. Which one that is, a validator that
-            // left a start unanswered says itself: it is told for the newest first, and for the one before only while none has freed a place.
+            // No start of this ceremony follows the last one that each of these took: the place it keeps for one is free. Where starts were left unanswered since,
+            // only the validator knows which of them has it: it is told of the next one only once it says that it freed none. A second place that it frees would
+            // be another creation's of the leader. Once they lapse nothing is left to free.
             void TellPlacesAreFree(IEnumerable<string> addresses)
             {
                 async Task Tell(VBTCValidator validator, List<(string SessionId, PreSignedLeaderAuth? Auth)> starts)
                 {
-                    for (var last = starts.Count - 1; last >= 0; last--)
-                        if (await AbortDkgAttempt(starts[last].SessionId, leaderAddress, new[] { validator }, starts[last].Auth, finished: true, rekeyOf)) return;
+                    var since = System.Diagnostics.Stopwatch.StartNew();
+                    foreach (var (sessionId, auth) in starts)
+                        if (await AbortDkgAttempt(sessionId, leaderAddress, new[] { validator }, auth, finished: true, rekeyOf) != false
+                            || since.Elapsed.TotalSeconds > VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.DKG_PLACE_KEPT_SECONDS) return;
                 }
                 foreach (var validator in addresses.Select(address => validators.FirstOrDefault(v => v.ValidatorAddress == address)))
                     if (validator != null) _ = Tell(validator, tookPlace[validator.ValidatorAddress]);
@@ -1448,6 +1451,22 @@ namespace VerifiedXCore.Bitcoin.Services
             }
         }
 
+        /// <summary>The tries of one request (<see cref="SendRetryingBusy"/>): whether one of them was sent and got no answer. The other side may have acted on it, whatever it says to the next.</summary>
+        private sealed class AnswersLost
+        {
+            /// <summary>The last try was sent, and is not answered yet or never was.</summary>
+            public bool LastWasSent { get; private set; }
+            /// <summary>One before it was sent, and is asked again without an answer.</summary>
+            public bool OneWasLost { get; private set; }
+            public HttpRequestMessage Next(string url, HttpContent body)
+            {
+                (OneWasLost, LastWasSent) = (OneWasLost || LastWasSent, false);
+                return new HttpRequestMessage(HttpMethod.Post, url) { Content = new ToldWhenSent(body, () => LastWasSent = true) };
+            }
+            /// <summary>The last try was answered, and is asked again.</summary>
+            public void Answered() => LastWasSent = false;
+        }
+
         /// <summary>
         /// The hash of the public key package the holders of a key attested when they made it, when the chain has it. For
         /// the key a vault was created with (named by the vault's UID) the vault's proof names it, whether or not the vault
@@ -1635,15 +1654,15 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Gives up a failed attempt's sessions on its participants, so they hold no place there while later attempts
         /// run (each under a new session). Only a leader whose key is on this node signs one; a web wallet's attempt
         /// (pre-signed) is left to give its places back on its own, two minutes after it last went on. Best effort. Of an
-        /// attempt that all of them <paramref name="finished"/>, it frees the places they keep for the next one, and is true when one of them
-        /// says that it did (<see cref="KeptDkgPlace.FreedHeader"/>).
+        /// attempt that all of them <paramref name="finished"/>, it frees the places they keep for the next one. Told to one of them, whether that one
+        /// freed a place (<see cref="KeptDkgPlace.FreedHeader"/>); null where it does not say, or may have before, in an answer that was lost.
         /// </summary>
-        internal static async Task<bool> AbortDkgAttempt(string sessionId, string leaderAddress, IEnumerable<VBTCValidator> validators, PreSignedLeaderAuth? preSignedAuth, bool finished = false, string? rekeyOf = null)
+        internal static async Task<bool?> AbortDkgAttempt(string sessionId, string leaderAddress, IEnumerable<VBTCValidator> validators, PreSignedLeaderAuth? preSignedAuth, bool finished = false, string? rekeyOf = null)
         {
             // A web wallet's attempt is given up by the coordinator key its owner delegated it to; one signed by its owner alone
             // is left to give its places back on its own.
-            if (preSignedAuth != null && preSignedAuth.Coordinator == null) return false;
-            var freed = 0;
+            if (preSignedAuth != null && preSignedAuth.Coordinator == null) return null;
+            bool? freed = null;
             try
             {
                 var timestamp = TimeUtil.GetTime();
@@ -1660,7 +1679,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         };
                 }
                 var givesUp = finished ? null : Signed(null);
-                if (!finished && givesUp == null) return false;
+                if (!finished && givesUp == null) return null;
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
                 await Task.WhenAll(validators.Where(v => InputValidationHelper.ValidateValidatorIPAddress(v.IPAddress, out _)).Select(async v =>
                 {
@@ -1668,10 +1687,11 @@ namespace VerifiedXCore.Bitcoin.Services
                     var request = givesUp ?? Signed(v.ValidatorAddress);
                     if (request == null) return;
                     // Asked again on a reset or a "busy" answer, within the same ten seconds.
+                    var way = new AnswersLost();
                     try
                     {
-                        using var answer = await SendRetryingBusy(_httpClient, () => new HttpRequestMessage(HttpMethod.Post, $"http://{v.IPAddress}:{Globals.FrostValidatorPort}/frost/dkg/abort") { Content = JsonContent.Create(request) }, cancel: cts.Token);
-                        if (answer.Headers.Contains(KeptDkgPlace.FreedHeader)) Interlocked.Increment(ref freed);
+                        using var answer = await SendRetryingBusy(_httpClient, () => way.Next($"http://{v.IPAddress}:{Globals.FrostValidatorPort}/frost/dkg/abort", JsonContent.Create(request)), cancel: cts.Token, busy: way.Answered);
+                        if (answer.Headers.TryGetValues(KeptDkgPlace.FreedHeader, out var said)) freed = said.Contains("1") ? true : way.OneWasLost ? null : false;
                     }
                     catch { }
                 }));
@@ -1680,7 +1700,7 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 LogUtility.Log($"[FROST MPC] Could not give up DKG session {sessionId}: {ex.Message}", "FrostMPCService.AbortDkgAttempt");
             }
-            return freed > 0;
+            return freed;
         }
 
         /// <summary>
@@ -1771,7 +1791,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var unanswered = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(); // it was sent there: it may have been taken
             var tasks = (onlyTo == null ? validators : new List<VBTCValidator> { onlyTo }).Select(async validator =>
             {
-                var (saidBusy, sent) = (false, false);
+                var (saidBusy, way) = (false, new AnswersLost());
                 try
                 {
                     // FIND-007 Fix: Defensive IP validation before HTTP call (last resort)
@@ -1786,8 +1806,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     var url = $"http://{validator.IPAddress}:{Globals.FrostValidatorPort}/frost/dkg/start";
                     // Asked again on a reset or a "busy" answer: the same start is answered the same way twice. No attempt waits for one
                     // whose place is only held (HoldPlaces): it is asked for nearly as long as a refused start may still be taken.
-                    var response = await SendRetryingBusy(_httpClient, () => new HttpRequestMessage(HttpMethod.Post, url) { Content = new ToldWhenSent(JsonContent.Create(startRequest), () => sent = true) },
-                        tries: onlyTo == null ? 3 : 12, cancel: cancel, busy: () => (saidBusy, sent) = (true, false)); // busy: not taken
+                    var response = await SendRetryingBusy(_httpClient, () => way.Next(url, JsonContent.Create(startRequest)),
+                        tries: onlyTo == null ? 3 : 12, cancel: cancel, busy: () => { saidBusy = true; way.Answered(); }); // busy: not taken
                     if (response.Headers.Contains(KeptDkgPlace.Header)) keepPlaces[validator.ValidatorAddress] = response.IsSuccessStatusCode;
                     if (!response.IsSuccessStatusCode)
                     {
@@ -1796,6 +1816,7 @@ namespace VerifiedXCore.Bitcoin.Services
                             "FrostMPCService.BroadcastDKGStart");
                         // Its places full and this leader not paying for one: answered by the owner's priority fee, if held
                         // (CoordinateDKGCeremony), not by leaving the validator out.
+                        if (way.OneWasLost) unanswered[validator.ValidatorAddress] = true;    // it may have taken the start before it had no room for it
                         failures[validator.ValidatorAddress] = errorBody.Contains(VerifiedXCore.Bitcoin.FROST.DkgPriorityFee.Marker, StringComparison.Ordinal)
                             ? PriorityFeeNeededFailure : $"refused the DKG start (HTTP {(int)response.StatusCode})";
                         if (HadNoRoom(response.StatusCode, started: false))
@@ -1812,7 +1833,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     LogUtility.Log($"[FROST MPC] Failed to contact validator {validator.ValidatorAddress}: {ex.Message}",
                         "FrostMPCService.BroadcastDKGStart");
                     failures[validator.ValidatorAddress] = "did not answer the DKG start";
-                    if (sent) unanswered[validator.ValidatorAddress] = true;
+                    if (way.LastWasSent || way.OneWasLost) unanswered[validator.ValidatorAddress] = true;
                     if (saidBusy) noRoom[validator.ValidatorAddress] = false; // busy, or without room, to the end of its time
                 }
             });

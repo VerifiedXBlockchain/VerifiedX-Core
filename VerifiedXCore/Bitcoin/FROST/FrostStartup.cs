@@ -2310,6 +2310,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "SessionId, LeaderAddress and LeaderSignature are required" }));
                             return;
                         }
+                        if (request.Finished) context.Response.Headers[KeptDkgPlace.FreedHeader] = "0";
                         // A start this validator refused for want of the priority fee holds nothing here, and is given up all the same:
                         // its coordinator comes back with a new one once the fee is paid, and no copy of this one is taken after that. So is
                         // one it still works on: looked for before the session, which is held by the time that ends.
