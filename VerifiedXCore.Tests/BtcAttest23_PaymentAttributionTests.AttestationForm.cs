@@ -43,5 +43,33 @@ namespace VerifiedXCore.Tests
             }
             finally { (Globals.OrphanedPaymentBookingHeight, Globals.CanonicalReadsHeight, Globals.CanonicalSignatureHeight) = prior; }
         }
+
+        /// <summary>
+        /// A booking may carry an attestation of an address that holds none of the vault's key, whose signature its own rule
+        /// passes over (BtcPaymentBookingAttest.Refusal): a mempool and a proposal hold that signature to its one spelling too,
+        /// so beside enough holders' attestations it cannot carry any text.
+        /// </summary>
+        [Fact]
+        public async Task ANonHoldersSignature_IsHeldToItsOneSpellingToo()
+        {
+            var prior = Globals.OrphanedPaymentBookingHeight;
+            try
+            {
+                var (vault, request, txid) = await APaymentForARequestTheRequesterNoLongerAffords();
+                Globals.OrphanedPaymentBookingHeight = Tip + 1;
+                await Mine(Transfer(vault, 0.0004M));
+                var written = BtcPaymentBooking.Create(request, vault, txid, Vouch(vault, txid, request.Hash, Signers.Take(3)));
+                Assert.True((await TransactionValidatorService.VerifyTX(written)).Item1);
+                Assert.True(BtcPaymentBooking.TryParse(written.Data, out var booking, out _));
+                booking!.Attestations.Add(new BtcPaymentBooking.Attestation { ValidatorAddress = "RBdwbhyqwJCTnoNe1n7vTXPJqi5HKc6NTH", Signature = "not.spelled" });
+                var tx = BtcAttestTxValidator.Create(TransactionType.VBTC_V2_PAYMENT_BOOKED, booking.ToCanonicalJson());
+                var unspelled = $"A {TransactionType.VBTC_V2_PAYMENT_BOOKED} transaction is taken only with each signature in its one spelling.";
+                Assert.Equal(unspelled, BtcAttestTxValidator.FormRefusal(tx, Tip + 1));
+                var (taken, why) = await TransactionValidatorService.VerifyTX(tx);
+                Assert.False(taken);
+                Assert.Equal(unspelled, why);
+            }
+            finally { Globals.OrphanedPaymentBookingHeight = prior; }
+        }
     }
 }

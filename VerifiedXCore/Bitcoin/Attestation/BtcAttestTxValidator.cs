@@ -107,8 +107,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// Why a mempool or a proposal does not take an attestation transaction in the form it has, or null: its Data is not
-        /// exactly the text the kind's own writer gives for what it reads to, a signature it carries reads as one but is not in its one
-        /// spelling (SignatureSpelling.IsMisspelt), or it is over its kind's size (<see cref="MostDataChars(Transaction)"/>). The writers:
+        /// exactly the text the kind's own writer gives for what it reads to, a signature it carries is not in its one spelling
+        /// (SignatureSpelling.IsCanonical; in finality votes, one that reads as a signature, SignatureSpelling.IsMisspelt), or it
+        /// is over its kind's size (<see cref="MostDataChars(Transaction)"/>). The writers:
         /// BurnAttestations.ToData, Finality.ToData, BtcWithdrawals.ExitControlData, BtcPaymentBooking.ToCanonicalJson with its
         /// request as BtcPaymentBooking.RequestText writes it, and a re-key's proof as FrostDkgAttestation.Encode writes it
         /// (FrostDkgAttestation.RekeyProofSpellingRefusal). Each is held here whatever the height; blocks hold some of them only
@@ -124,8 +125,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static string? FormRefusal(Transaction tx, long height, List<VerifiedXCore.Services.Finality.Carried>? votes)
         {
             if (tx?.Data == null || !BtcAttestTx.IsAttestationType(tx.TransactionType)) return null;
-            // A signature that does not read as one is not in another spelling: its kind's own rules refuse it as not its signer's.
-            static bool Misspelt(string? signature) => VerifiedXCore.Services.SignatureSpelling.IsMisspelt(signature);
+            static bool Spelled(string? signature) =>
+                signature?.Split('.', 2) is { Length: 2 } halves && VerifiedXCore.Services.SignatureSpelling.IsCanonical(halves[0], halves[1]);
             int? carried = null;
             string? NotCanonical() => $"A {tx.TransactionType} transaction is taken only in the text its writer gives.";
             string? Unspelled() => $"A {tx.TransactionType} transaction is taken only with each signature in its one spelling.";
@@ -135,7 +136,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     if (VerifiedXCore.Bitcoin.Services.BurnAttestations.Parse(tx.Data, height) is { } a)
                     {
                         if (!string.Equals(VerifiedXCore.Bitcoin.Services.BurnAttestations.ToData(a.Claim, a.Epoch, a.Signatures), tx.Data, StringComparison.Ordinal)) return NotCanonical();
-                        if (a.Signatures.Any(x => Misspelt(x.Signature))) return Unspelled();
+                        // Every signature, whatever its seat: the attestation's own rule passes over a slashed seat's signature unchecked.
+                        if (a.Signatures.Any(x => !Spelled(x.Signature))) return Unspelled();
                         carried = a.Signatures.Count;
                     }
                     break;
@@ -150,7 +152,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                             Votes = votes.OrderBy(v => v.Vote.TargetEpoch).ThenBy(v => v.Vote.Voter, StringComparer.Ordinal).Select(v => new { v.Vote.Text, v.Signature }).ToList(),
                         });
                         if (!string.Equals(written, tx.Data, StringComparison.Ordinal)) return NotCanonical();
-                        if (votes.Any(v => Misspelt(v.Signature))) return Unspelled();
+                        // Every vote's signature is checked by the votes' own rule, so only one that reads as a signature but is
+                        // written otherwise is refused here; one that does not read is refused there as not the voter's.
+                        if (votes.Any(v => VerifiedXCore.Services.SignatureSpelling.IsMisspelt(v.Signature))) return Unspelled();
                     }
                     break;
                 case TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL:
@@ -168,7 +172,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                             if (request != null && !string.Equals(BtcPaymentBooking.RequestText(request), booking.Request, StringComparison.Ordinal))
                                 return "Payment booking refused: the booked request is not in its canonical form"; // as a block says it from Globals.CanonicalReadsHeight
                         }
-                        if (booking.Attestations.Any(x => Misspelt(x.Signature))) return Unspelled();
+                        // Every attestation, whatever its address: the booking's own rule passes over one of an address that holds no key.
+                        if (booking.Attestations.Any(x => !Spelled(x.Signature))) return Unspelled();
                     }
                     break;
                 case TransactionType.VBTC_V2_VAULT_REKEY:
