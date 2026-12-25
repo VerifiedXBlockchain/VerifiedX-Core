@@ -108,8 +108,13 @@ namespace VerifiedXCore.Tests
                 VaultWithdrawalRow? PartOf(AskedExit e, string vault) =>
                     VBTCBridgeBtcExitState.GetByBurnHash(e.Burn) is { } record ? BtcAttestStore.Withdrawal(BtcWithdrawals.ExitRefOf(record, vault)) : null;
 
-                static long FloorOf(VaultWithdrawalRow part) =>
-                    part.Pins.Where(p => !p.IsRelease && p.DestinationSats > 0).Select(p => p.DestinationSats).DefaultIfEmpty(0).Min();
+                static long FloorOf(IEnumerable<VaultPin> pins) =>
+                    pins.Where(p => !p.IsRelease && p.DestinationSats > 0).Select(p => p.DestinationSats).DefaultIfEmpty(0).Min();
+                // The floor where the block's report reads it: the part's own fixed transactions before the block, and the one the block's
+                // start may have fixed it on (its first new pin). Read before the block alone, a part fixed at that start was counted as
+                // paid by a payment below its new transaction's, which by rule settles nothing.
+                static long FloorAtTheReport(VaultWithdrawalRow before, VaultWithdrawalRow? after) =>
+                    FloorOf(before.Pins.Concat(after?.Pins.Skip(before.Pins.Count).Take(1) ?? Enumerable.Empty<VaultPin>()));
 
                 void Check(string after)
                 {
@@ -223,7 +228,7 @@ namespace VerifiedXCore.Tests
                         await InABlock(() => Report(minedAt), spent, overBudget);
                         // Counted as its payment only when it pays at least what the part's own fixed transactions pay it (the chain's floor):
                         // one below that is a key holder giving Bitcoin away, which settles nothing.
-                        if (paidSats >= FloorOf(pick.Row!))
+                        if (paidSats >= FloorAtTheReport(pick.Row!, BtcAttestStore.Withdrawal(pick.Row!.Ref)))
                         {
                             pick.Exit.Paid[pick.Part.Vault] = (Tip, pay.GetHash().ToString());
                             pick.Exit.PaidInBitcoinBlock[pick.Part.Vault] = minedAt;
@@ -279,7 +284,7 @@ namespace VerifiedXCore.Tests
                         await InABlock(() => Report(minedAt), true, true);
                         // Counted as its payment only when it pays at least what the part's own fixed transactions pay it (the chain's floor):
                         // one below that is a key holder giving Bitcoin away, which settles nothing.
-                        if (paidSats >= FloorOf(pick.Row!))
+                        if (paidSats >= FloorAtTheReport(pick.Row!, BtcAttestStore.Withdrawal(pick.Row!.Ref)))
                         {
                             pick.Exit.Paid[pick.Part.Vault] = (Tip, pay.GetHash().ToString());
                             pick.Exit.PaidInBitcoinBlock[pick.Part.Vault] = minedAt;

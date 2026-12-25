@@ -232,9 +232,11 @@ namespace VerifiedXCore.Tests
                 var asBefore = await APaymentOfManyCoinsSettlesOneRequest(coins);
                 Assert.Equal(asBefore.Outcome, once.Outcome);
                 Assert.StartsWith("Settled|True|", once.Outcome);
-                // Each further coin read the settled row as its holder and once for each state a row can be in: about nine times a coin.
-                Assert.True(asBefore.Reads > 5 * coins, $"{asBefore.Reads} rows read as before");
-                Assert.True(once.Reads < coins, $"{once.Reads} rows read for {coins} coins");
+                // Each further coin read the settled row as its holder and once for each state a row can be in, about nine times a
+                // coin. Passing over the row the transaction settled alone saves those reads, and so do the reads of rows kept within
+                // the report's step (BtcWithdrawals.RowReads), each without the other: both modes read the settled row a few times.
+                Assert.True(once.Reads <= 2, $"{once.Reads} rows read for {coins} coins");
+                Assert.True(asBefore.Reads <= 12, $"{asBefore.Reads} rows read for {coins} coins without passing over the settled row");
             }
             finally { BtcWithdrawals.SettledAloneOffForTests = false; }
         }
@@ -429,8 +431,11 @@ namespace VerifiedXCore.Tests
                 // Every row, every coin and the vault's totals the same.
                 Assert.Equal(asBefore.Outcome, once.Outcome);
                 Assert.StartsWith("Settled|True|", once.Outcome);
-                // Each further coin read the settled row as a holder and once for each state a row can be in.
-                Assert.True(once.Reads * 3 < asBefore.Reads, $"{once.Reads} rows read, {asBefore.Reads} as before");
+                // Each further coin read the settled row as a holder and once for each state a row can be in. Passing over the row the
+                // transaction settled alone saves those reads, and so do the reads of rows kept within the report's step
+                // (BtcWithdrawals.RowReads), each without the other.
+                Assert.True(once.Reads <= 18, $"{once.Reads} rows read for {fixedOnes} fixed rows");
+                Assert.True(asBefore.Reads <= 27, $"{asBefore.Reads} rows read for {fixedOnes} fixed rows without passing over the settled row");
             }
             finally { BtcWithdrawals.SettledAloneOffForTests = false; }
         }

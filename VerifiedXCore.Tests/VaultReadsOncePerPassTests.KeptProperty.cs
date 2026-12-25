@@ -103,8 +103,13 @@ namespace VerifiedXCore.Tests
                             if (coin != null) await MineAndReport(Spending(coin, (Elsewhere(), 5_000L), (vault.Script, coin.ValueSats - 6_000)));
                         }
 
-                static long FloorOf(VaultWithdrawalRow row) =>
-                    row.Pins.Where(p => !p.IsRelease && p.DestinationSats > 0).Select(p => p.DestinationSats).DefaultIfEmpty(0).Min();
+                static long FloorOf(IEnumerable<VaultPin> pins) =>
+                    pins.Where(p => !p.IsRelease && p.DestinationSats > 0).Select(p => p.DestinationSats).DefaultIfEmpty(0).Min();
+                // The floor where the block's report reads it: the row's own fixed transactions before the block, and the one the block's
+                // start may have fixed it on (its first new pin). Read before the block alone, a row fixed at that start was counted as
+                // paid by a payment below its new transaction's, which by rule settles nothing.
+                static long FloorAtTheReport(VaultWithdrawalRow before, VaultWithdrawalRow? after) =>
+                    FloorOf(before.Pins.Concat(after?.Pins.Skip(before.Pins.Count).Take(1) ?? Enumerable.Empty<VaultPin>()));
 
                 void Check(string after)
                 {
@@ -191,9 +196,9 @@ namespace VerifiedXCore.Tests
                         if (overBudget) BtcWithdrawals.ReportBudgetForTests = 0;
                         try { await InABlock(() => MineAndReport(pay), spent); }
                         finally { BtcWithdrawals.ReportBudgetForTests = null; }
-                        // Counted as its payment only when it pays at least what the row's own fixed transactions pay it (the chain's floor, from
-                        // TakeoverPayoutBoundHeight): one below that is a key holder giving Bitcoin away, which settles nothing.
-                        if (paid >= FloorOf(before)) (a.PaidTxid, a.PaidAtVfxHeight) = (pay.GetHash().ToString(), Tip);
+                        // Counted as its payment only when it pays at least what the row's own fixed transactions pay it where the report reads
+                        // them (the chain's floor, from TakeoverPayoutBoundHeight): one below that is a key holder giving Bitcoin away, which settles nothing.
+                        if (paid >= FloorAtTheReport(before, BtcAttestStore.Withdrawal(before.Ref))) (a.PaidTxid, a.PaidAtVfxHeight) = (pay.GetHash().ToString(), Tip);
                         log.Add($"{Tip}: payment of {a.Hash[..8]} on {vault.Uid[..6]}{(overBudget ? " (report over its budget)" : "")}{(spent ? " (block's budget spent)" : "")}");
                     }
                     else if (kind < 55)
