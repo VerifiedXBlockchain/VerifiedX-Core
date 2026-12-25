@@ -10,13 +10,14 @@ namespace VerifiedXCore.Tests
     /// <summary>
     /// A large vault's pass in many small parts gives what one part of no limit gives: the same rows settled by the same payments, the
     /// same rows marked, the same payments claimed. Random vaults: kept payments at random heights, some paying a row (one each), others
-    /// to its address out of its range, others elsewhere; new payments come while the pass runs; one run restarts the node halfway.
+    /// to its address out of its range, others elsewhere; new payments come while the pass runs; one run restarts the node halfway, one
+    /// has a part's writes taken back halfway.
     /// </summary>
     public partial class VaultReadsOncePerPassTests
     {
         public static IEnumerable<object[]> PassOutcomeSeeds() => Enumerable.Range(1, 12).Select(s => new object[] { s });
 
-        private async Task<string> PassOutcome(int seed, long? units, long? work, int restartAt)
+        private async Task<string> PassOutcome(int seed, long? units, long? work, int restartAt, int rollbackAt = -1)
         {
             (Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight, Globals.WithdrawalMatchBudgetHeight) = (1, 1, 1);
             (BtcWithdrawals.LargeVaultUnitsForTests, BtcWithdrawals.TurnUnitsForTests, BtcWithdrawals.TurnWorkForTests, BtcWithdrawals.PassRowsForTests) = (1, units, work, 8);
@@ -66,6 +67,13 @@ namespace VerifiedXCore.Tests
             for (var block = 0; block < 150; block++)
             {
                 if (block == 3) foreach (var row in late) Kept(Tip, (row.DestinationScriptHex!, row.AmountSats - 1_100));
+                if (block == rollbackAt)
+                {
+                    // A part's writes taken back before its block is applied (as a block that fails is): the pass goes on as if it never ran.
+                    BtcAttestStore.Db.BeginTrans();
+                    BtcWithdrawals.RunLargeVaultTurn(Tip + 1, null);
+                    VerifiedXCore.Data.DbContext.Rollback("test", "a part's writes taken back");
+                }
                 if (block == restartAt)
                 {
                     // A node restarted: nothing it kept in memory, its sums of the kept payments built again.
@@ -87,7 +95,7 @@ namespace VerifiedXCore.Tests
 
         [Theory]
         [MemberData(nameof(PassOutcomeSeeds))]
-        public async Task APassInSmallParts_EndsAsOnePartOfNoLimit_AlsoWithANodeRestartedHalfway(int seed)
+        public async Task APassInSmallParts_EndsAsOnePartOfNoLimit_AlsoRestartedOrRolledBackHalfway(int seed)
         {
             var prior = DevnetMatchHeights();
             (Globals.VaultShortfallSharedFromStartHeight, Globals.TakeoverPayoutBoundHeight) = (1, 1);
@@ -97,9 +105,11 @@ namespace VerifiedXCore.Tests
                 var whole = await PassOutcome(seed, long.MaxValue / 4, long.MaxValue / 4, -1);
                 var parts = await PassOutcome(seed, 4, 30, -1);
                 var restarted = await PassOutcome(seed, 4, 30, 2);
+                var rolledBack = await PassOutcome(seed, 4, 30, -1, rollbackAt: 2);
                 Assert.Contains("Settled", whole);
                 Assert.Equal(whole, parts);
                 Assert.Equal(whole, restarted);
+                Assert.Equal(whole, rolledBack);
             }
             finally
             {
