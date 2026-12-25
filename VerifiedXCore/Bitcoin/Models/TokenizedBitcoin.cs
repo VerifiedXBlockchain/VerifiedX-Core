@@ -163,6 +163,64 @@ namespace VerifiedXCore.Bitcoin.Models
             return null;
         }
 
+        /// <summary>The most characters of a token's name, and of its description, a record keeps (as a copy kept without texts does).</summary>
+        internal const int MaxRecordedNameChars = 128;
+
+        /// <summary>
+        /// A V1 record of a contract, every text with a bound: an address longer than any address can be
+        /// (VBTCContractV2.MaxRecordedText) is not kept, and the name and description are cut to
+        /// <see cref="MaxRecordedNameChars"/>. A V1 contract's code can compute any of them.
+        /// </summary>
+        internal static TokenizedBitcoin NewRecord(SmartContractMain scMain, TokenizationFeature tknz, string? vfxAddress) => new TokenizedBitcoin
+        {
+            DepositAddress = VBTCContractV2.RecordedText(tknz.DepositAddress),
+            IsPublished = false,
+            RBXAddress = VBTCContractV2.RecordedText(vfxAddress ?? scMain.MinterAddress),
+            SmartContractMainId = scMain.Id,
+            SmartContractUID = scMain.SmartContractUID,
+            TokenDescription = Cut(scMain.Description),
+            TokenName = Cut(scMain.Name),
+        };
+
+        private static string? Cut(string? text) => text is { Length: > MaxRecordedNameChars } ? text[..MaxRecordedNameChars] : text;
+
+        /// <summary>Whether a record's texts are already in the form <see cref="NewRecord"/> gives them.</summary>
+        internal static bool IsBounded(TokenizedBitcoin record) =>
+            VBTCContractV2.RecordedText(record.DepositAddress) == record.DepositAddress && VBTCContractV2.RecordedText(record.RBXAddress) == record.RBXAddress
+            && Cut(record.TokenName) == record.TokenName && Cut(record.TokenDescription) == record.TokenDescription;
+
+        /// <summary>
+        /// Brings the record under the store id <paramref name="id"/>, written by an earlier build, to <see cref="NewRecord"/>'s form
+        /// (the start pass, once). Only its four texts are written, which nothing changes after a record's insert; its balance,
+        /// solvency and published flag, which other work writes meanwhile, are left as the store has them. The write holds only
+        /// where a text is still over its bound.
+        /// </summary>
+        internal static void KeepBounded(long id)
+        {
+            try
+            {
+                var scs = GetDb();
+                if (scs.FindById(id) is not { } record || IsBounded(record)) return;
+                var deposit = VBTCContractV2.RecordedText(record.DepositAddress);
+                var holder = VBTCContractV2.RecordedText(record.RBXAddress);
+                var name = Cut(record.TokenName);
+                var description = Cut(record.TokenDescription);
+                const int most = VBTCContractV2.MaxRecordedText;
+                const int nameMost = MaxRecordedNameChars;
+                UpdateFields(scs, x => new TokenizedBitcoin { DepositAddress = deposit, RBXAddress = holder!, TokenName = name!, TokenDescription = description! },
+                    x => x.Id == id && ((x.DepositAddress != null && x.DepositAddress.Length > most) || (x.RBXAddress != null && x.RBXAddress.Length > most)
+                        || (x.TokenName != null && x.TokenName.Length > nameMost) || (x.TokenDescription != null && x.TokenDescription.Length > nameMost)));
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError(ex.ToString(), "TokenizedBitcoin.KeepBounded()");
+            }
+        }
+
+        /// <summary>The one partial update of records: the fields <paramref name="set"/> names, where <paramref name="where"/> holds as the store writes.</summary>
+        private static int UpdateFields(LiteDB.ILiteCollection<TokenizedBitcoin> scs, System.Linq.Expressions.Expression<Func<TokenizedBitcoin, TokenizedBitcoin>> set,
+            System.Linq.Expressions.Expression<Func<TokenizedBitcoin, bool>> where) => scs.UpdateManySafe(set, where);
+
         public static async Task SaveSmartContract(SmartContractMain scMain, string? scText = null, string? vfxAddress = null)
         {
             var scs = GetDb();
@@ -179,17 +237,7 @@ namespace VerifiedXCore.Bitcoin.Models
                         var tknz = (TokenizationFeature)tknzFeature;
                         if(tknz != null)
                         {
-                            TokenizedBitcoin tokenizedBitcoin = new TokenizedBitcoin
-                            {
-                                DepositAddress = tknz.DepositAddress,
-                                IsPublished = false,
-                                RBXAddress = vfxAddress == null ? scMain.MinterAddress : vfxAddress,
-                                SmartContractMainId = scMain.Id,
-                                SmartContractUID = scMain.SmartContractUID,
-                                TokenDescription = scMain.Description,
-                                TokenName = scMain.Name,
-                            };
-                            scs.InsertSafe(tokenizedBitcoin);
+                            scs.InsertSafe(NewRecord(scMain, tknz, vfxAddress));
                         }
                         else
                         {
@@ -228,17 +276,7 @@ namespace VerifiedXCore.Bitcoin.Models
                         var tknz = (TokenizationFeature)tknzFeature;
                         if (tknz != null)
                         {
-                            TokenizedBitcoin tokenizedBitcoin = new TokenizedBitcoin
-                            {
-                                DepositAddress = tknz.DepositAddress,
-                                IsPublished = false,
-                                RBXAddress = vfxAddress == null ? scMain.MinterAddress : vfxAddress,
-                                SmartContractMainId = scMain.Id,
-                                SmartContractUID = scMain.SmartContractUID,
-                                TokenDescription = scMain.Description,
-                                TokenName = scMain.Name,
-                            };
-                            scs.InsertSafe(tokenizedBitcoin);
+                            scs.InsertSafe(NewRecord(scMain, tknz, vfxAddress));
                         }
                         else
                         {
@@ -261,13 +299,25 @@ namespace VerifiedXCore.Bitcoin.Models
             }
 
         }
-        public static void DeleteSmartContract(string scUID)
+        /// <summary>
+        /// Whether this wallet still makes a V1 record for a contract it receives or restores: not from Globals.VbtcV1RetirementHeight
+        /// (V1 vBTC is retired; a record would only hold a received contract's texts outside every bound). Records the wallet
+        /// already has stay.
+        /// </summary>
+        public static bool RecordsReceivedContracts => (Globals.LastBlock?.Height ?? 0) + 1 < Globals.VbtcV1RetirementHeight;
+
+        public static void DeleteSmartContract(string scUID) => DeleteRecords(x => x.SmartContractUID == scUID);
+
+        /// <summary>The records under the store ids <paramref name="ids"/> (the start pass's removal of ids no contract can have).</summary>
+        public static void DeleteRecordsById(IEnumerable<long> ids) { foreach (var id in ids) DeleteRecords(x => x.Id == id); }
+
+        private static void DeleteRecords(System.Linq.Expressions.Expression<Func<TokenizedBitcoin, bool>> which)
         {
             try
             {
                 var scs = GetDb();
 
-                scs.DeleteManySafe(x => x.SmartContractUID == scUID);
+                scs.DeleteManySafe(which);
             }
             catch (Exception ex)
             {
@@ -282,8 +332,8 @@ namespace VerifiedXCore.Bitcoin.Models
 
             if (scMain != null)
             {
-                scMain.IsPublished = true;
-                scs.UpdateSafe(scMain);
+                var recordId = scMain.Id;
+                UpdateFields(scs, x => new TokenizedBitcoin { IsPublished = true }, x => x.Id == recordId); // its flag only
             }
         }
 

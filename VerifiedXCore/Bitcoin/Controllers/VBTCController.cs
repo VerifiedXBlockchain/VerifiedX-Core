@@ -5189,6 +5189,9 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     contract.Balance = VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.DepositBtc(contract.SmartContractUID);
                 // ... and the address to deposit to is its newest key's (round 16; not saved).
                 contract.DepositAddress = Services.VBTCService.CurrentDepositAddress(scUID, contract.DepositAddress);
+                // The record keeps no key ceremony proof (VBTCContractV2.RecordedValidators): it is the chain's vault's.
+                if (string.IsNullOrEmpty(contract.DKGProof))
+                    contract.DKGProof = Services.VBTCChainView.GetVault(scUID)?.Feature?.DKGProof;
 
                 return JsonConvert.SerializeObject(new
                 {
@@ -5353,7 +5356,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
                             if (tknzFeature is TokenizationV2Feature tknz)
                             {
-                                originalValidators = tknz.ValidatorAddressesSnapshot;
+                                originalValidators = VBTCContractV2.RecordedValidators(tknz.ValidatorAddressesSnapshot); // each name once
                                 if (requiredThreshold <= 0) requiredThreshold = tknz.RequiredThreshold;
                                 if (lastActivityBlock <= 0) lastActivityBlock = tknz.ProofBlockHeight;
                                 if (string.IsNullOrEmpty(depositAddress)) depositAddress = tknz.DepositAddress;
@@ -5559,14 +5562,14 @@ namespace VerifiedXCore.Bitcoin.Controllers
                         kind.Frozen,
                         kind.CustodyModel,
                         Balance = kind.Attested ? VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.DepositBtc(v.SmartContractUID) : c?.Balance ?? 0M,
-                        v.Feature.ValidatorAddressesSnapshot,
+                        ValidatorAddressesSnapshot = VBTCContractV2.RecordedValidators(v.Feature.ValidatorAddressesSnapshot), // each name once
                         v.Feature.FrostGroupPublicKey,
                         FrostPubkeyPackage = c?.FrostPubkeyPackage,
                         v.Feature.RequiredThreshold,
                         v.Feature.DKGProof,
                         v.Feature.ProofBlockHeight,
                         LastValidatorActivityBlock = c?.LastValidatorActivityBlock ?? 0,
-                        TotalRegisteredValidators = c?.TotalRegisteredValidators ?? (v.Feature.ValidatorAddressesSnapshot?.Count ?? 0),
+                        TotalRegisteredValidators = c?.TotalRegisteredValidators ?? VBTCContractV2.RecordedValidators(v.Feature.ValidatorAddressesSnapshot).Count,
                         OriginalThreshold = c?.OriginalThreshold ?? v.Feature.RequiredThreshold,
                         WithdrawalStatus = Services.VBTCChainView.WithdrawalStatus(v.SmartContractUID),
                         ActiveWithdrawalBTCDestination = active?.BTCDestination,

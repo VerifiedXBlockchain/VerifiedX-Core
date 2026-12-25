@@ -193,12 +193,22 @@ namespace VerifiedXCore.Services
                         missing.Add(uid);
                         // Sent here by a reserve account and not final yet: the state's owner is still the sender.
                         if (state.NextOwner == address)
-                            SmartContractMain.SmartContractData.SaveSmartContract(AccountData.ReadForRestore(state.SmartContractUID, state.ContractData), null);
+                            SmartContractMain.SmartContractData.SaveReadCopy(AccountData.ReadForRestore(state.SmartContractUID, state.ContractData), uid, state.ContractData);
                     }
                     else if (held.Features?.Exists(f => f.FeatureName == FeatureName.Evolving) == true)
                     {
+                        var sizeBefore = SmartContractMain.SmartContractData.StoredLength(held);
                         held.Features = AccountData.ReadForRestore(state.SmartContractUID, state.ContractData).Features;
-                        SmartContractMain.SmartContractData.UpdateSmartContract(held);
+                        // Within the size of a copy of this code, or no larger than the copy was. Past that the copy keeps no texts
+                        // rather than states the chain no longer has: it stays listed, and its transfer carries the chain's code.
+                        if (SmartContractMain.SmartContractData.StoredLength(held) <= sizeBefore
+                            || SmartContractMain.SmartContractData.FitReadCopy(held, uid, state.ContractData) is not { } why)
+                            SmartContractMain.SmartContractData.UpdateSmartContract(held);
+                        else
+                        {
+                            SmartContractMain.SmartContractData.KeepWithoutTexts(held);
+                            SCLogUtility.Log($"The wallet's copy of contract {uid} keeps no texts, its new evolve states are past its size: {why}.", "WalletContractWork.BringInLineAsync()");
+                        }
                     }
                 }
                 catch (Exception ex)
@@ -226,17 +236,28 @@ namespace VerifiedXCore.Services
                 if (VBTCContractV2.GetContract(uid) != null || VBTCContractV2.HasLocalClaim(uid) != true) return;
                 if (SmartContractStateTrei.GetSmartContractHeader(uid) is not { } state) return;
                 var held = SmartContractMain.SmartContractData.GetSmartContract(uid);
-                var contract = held ?? AccountData.ReadForRestore(state.SmartContractUID, state.ContractData);
-                if (contract?.Features?.Exists(f => f.FeatureName == FeatureName.TokenizationV2) == true)
+                // Whether it is a vault is asked of the chain, not of the copy, which can keep no texts or lack the feature; the
+                // record is filled from the vault as the chain has it.
+                if (VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(uid, state.ContractData) is { } chainVault)
                 {
-                    // Filled from the vault as the chain has it, not from this wallet's copy (held), which can be of another
-                    // contract whose code gave this id.
-                    if (VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(uid, state.ContractData) is not { } chainVault) return;
-                    if (held == null) SmartContractMain.SmartContractData.SaveSmartContract(contract, null);
+                    if (held == null) SmartContractMain.SmartContractData.SaveReadCopy(AccountData.ReadForRestore(state.SmartContractUID, state.ContractData), uid, state.ContractData);
                     await VBTCContractV2.SaveSmartContract(chainVault, null, state.OwnerAddress).ConfigureAwait(false);
+                    return;
                 }
-                else if (state.NextOwner == address && contract?.Features?.Exists(f => f.FeatureName == FeatureName.Tokenization) == true)
+                var contract = held ?? AccountData.ReadForRestore(state.SmartContractUID, state.ContractData);
+                if (state.NextOwner == address && TokenizedBitcoin.RecordsReceivedContracts && contract?.Features?.Exists(f => f.FeatureName == FeatureName.Tokenization) == true)
+                {
+                    // The V1 record takes the copy's id and texts: from a fresh read, under the chain's id and within the size of
+                    // a copy of this code, as a copy is kept.
+                    if (held == null)
+                    {
+                        // Kept as a copy is; one that keeps no texts gets no V1 record, which would hold them.
+                        if (SmartContractMain.SmartContractData.SaveReadCopy(contract, uid, state.ContractData) is not { TextsOnChain: false } kept) return;
+                        contract = kept;
+                    }
+                    else if (held.TextsOnChain) return;
                     await TokenizedBitcoin.SaveSmartContract(contract, null, address).ConfigureAwait(false);
+                }
             }
             catch (Exception ex)
             {
