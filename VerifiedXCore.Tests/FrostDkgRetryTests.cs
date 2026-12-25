@@ -598,7 +598,7 @@ namespace VerifiedXCore.Tests
             };
             var coordinator = delegated ? VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.NewFor(Guid.NewGuid().ToString()) : null;
             var auths = Enumerable.Range(0, FrostMPCService.PreSignedAttemptsFor(delegated))
-                .Select(i => new PreSignedLeaderAuth { SessionId = Guid.NewGuid().ToString(), StartSignature = "s" + i, StartTimestamp = 1, Coordinator = coordinator }).ToList();
+                .Select(i => new PreSignedLeaderAuth { SessionId = Guid.NewGuid().ToString(), StartSignature = "s" + i, StartTimestamp = VerifiedXCore.Utilities.TimeUtil.GetTime(), Coordinator = coordinator }).ToList();
             var run = await FrostMPCService.CoordinateDKGCeremony("c", "ROwner", validators, 51, preSignedAuths: auths,
                 participantShortfall: n => n >= 146 ? null : $"Only {n} validator(s) are reachable");
             if (delegated) Assert.NotNull(run.Result);
@@ -756,7 +756,7 @@ namespace VerifiedXCore.Tests
             };
             var coordinator = VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.NewFor(Guid.NewGuid().ToString());
             var auths = Enumerable.Range(0, FrostMPCService.PreSignedAttemptsFor(delegated: true))
-                .Select(i => new PreSignedLeaderAuth { SessionId = Guid.NewGuid().ToString(), StartSignature = "s" + i, StartTimestamp = 1, Coordinator = coordinator }).ToList();
+                .Select(i => new PreSignedLeaderAuth { SessionId = Guid.NewGuid().ToString(), StartSignature = "s" + i, StartTimestamp = VerifiedXCore.Utilities.TimeUtil.GetTime(), Coordinator = coordinator }).ToList();
             var run = await FrostMPCService.CoordinateDKGCeremony("c", "ROwner", validators, 51, preSignedAuths: auths,
                 participantShortfall: n => n >= 461 ? null : $"Only {n} validator(s) are reachable");
             Assert.NotNull(run.Result);
