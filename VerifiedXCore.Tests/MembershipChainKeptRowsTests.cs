@@ -160,7 +160,7 @@ namespace VerifiedXCore.Tests
                 Globals.LastBlock = next;
                 MembershipChain.WriteRow(new Block { Height = 9_000_000 }); // forgets the answers kept, as the end of AddBlock does
             };
-            MembershipChain.RecordFor(5_000_000);
+            Assert.Equal(demotion.RecordHash, InForce(5_000_000));
             Assert.Null(reads.BeforeQuery);
             Assert.Equal(demotion.RecordHash, InForce(5_000_000));
 
@@ -171,10 +171,13 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Somebody asks while two blocks are being removed and has read that the first is gone when both are back, the very same ones,
-        /// and the next block is there. What that reading found is not what later blocks build on.
+        /// and the next block is there. What that reading found is not what later blocks build on, nor when it had looked at the tip before
+        /// any of that happened and keeps its rows only after it.
         /// </summary>
-        [Fact]
-        public async Task ARowReadWhileItsBlockWasGone_IsNotLeftOutOnceItIsBack()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ARowReadWhileItsBlockWasGone_IsNotLeftOutOnceItIsBack(bool lookedAtTheTipBefore)
         {
             var (_, demotion) = await StartAtTheAnchor();
             var first = After("first", demotion);
@@ -182,7 +185,7 @@ namespace VerifiedXCore.Tests
             After("second", second);
             var reads = BridgeStoreReads.OpenBlocks();
             BlockchainData.GetBlocks().DeleteMany(b => b.Height >= first.Height);
-            var asked = 0;
+            var (asked, before, back) = (0, Globals.LastBlock, Globals.LastBlock);
             reads.BeforeQuery = _ =>
             {
                 if (++asked < 3) return;                                    // the anchor's block and the first are read; the second is next
@@ -191,9 +194,12 @@ namespace VerifiedXCore.Tests
                 After("first", demotion);
                 After("second", second);
                 Assert.Equal(3, MembershipChain.ChainAt(Tip + 1)!.Count);
+                back = Globals.LastBlock;
+                if (lookedAtTheTipBefore) Globals.LastBlock = before;       // the tip as that reading saw it
             };
             Assert.Equal(2, MembershipChain.ChainAt(5_000_000)!.Count);    // what the late reading saw
             Assert.Null(reads.BeforeQuery);
+            Globals.LastBlock = back;
             After("third", null);
             Assert.Equal(3, MembershipChain.ChainAt(5_000_001)!.Count);
         }
