@@ -478,8 +478,8 @@ namespace VerifiedXCore.Utilities
             if (ReferenceEquals(_waitingRecoversOf, DbContext.DB_Mempool)) return;
             WaitingRecovers.Clear();
             foreach (var row in TransactionData.WaitingRows(mempool, x => x.TransactionType == TransactionType.RESERVE))
-                if (mempool.FindById(row.Id) is { } reserve && VerifiedXCore.Services.SameBlockDebitGuard.IsReserveRecover(reserve))
-                    NoteRecover(reserve);
+                if (VerifiedXCore.Services.SameBlockDebitGuard.WaitingReserveCalls.Of(row, mempool).Contains("Recover()"))
+                    NoteRecover(row.WithoutData());
             _waitingRecoversOf = DbContext.DB_Mempool;
         }
 
