@@ -31,6 +31,7 @@ namespace VerifiedXCore.Tests
         private readonly bool _priorWarden = Globals.IsWardenMonitoring;
         private readonly Action<int> _priorEnd = NodeShutdown.EndProcess;
         private readonly TimeSpan _priorPatience = StoreCheckpoint.Patience;
+        private readonly long _priorWaiting = StoreCheckpoint.MostWaiting;
         private readonly (long Due, long Long, TimeSpan Step, TimeSpan Durable, TimeSpan Again, TimeSpan Dead) _prior =
             (StoreCheckpoint.DuePages, StoreCheckpoint.LongPages, StoreCheckpoint.StepWait, StoreCheckpoint.DurableWait, StoreCheckpoint.AgainAfter, StoreCheckpoint.WriterDeadAfter);
         private readonly Func<string, long> _priorFree = StoreCheckpoint.FreeDiskBytes;
@@ -54,6 +55,7 @@ namespace VerifiedXCore.Tests
             StoreCheckpoint.BeforeCheckpointForTests = null;
             (StoreCheckpoint.DuePages, StoreCheckpoint.LongPages, StoreCheckpoint.StepWait, StoreCheckpoint.DurableWait, StoreCheckpoint.AgainAfter, StoreCheckpoint.WriterDeadAfter) = _prior;
             StoreCheckpoint.Patience = _priorPatience;
+            StoreCheckpoint.MostWaiting = _priorWaiting;
             StoreCheckpoint.FreeDiskBytes = _priorFree;
             StateData.ApplyStepForTests = null;
             NodeShutdownTests.LetTheExitEnd();
@@ -420,6 +422,39 @@ namespace VerifiedXCore.Tests
             _output.WriteLine(figures);
             Assert.True(written > 3 * longest && moved >= 3 && longest < 3_000 && slowest < TimeSpan.FromSeconds(2), figures);
             Assert.Equal(10, Rows(db).Count());
+        }
+
+        /// <summary>
+        /// Blocks that write faster than the disk does go at its pace: what waits in memory stays short, and the log is moved.
+        /// Beside the store the blocks write to, one that is as far behind does not cost the same block a second wait.
+        /// </summary>
+        [Fact]
+        public void OnADiskSlowerThanTheBlocks_NeitherTheLogNorWhatWaitsForItGrows()
+        {
+            var (db, other, file) = (DbContext.DB_DNR, DbContext.DB_AssetQueue, FileOf(DbContext.RSRV_DB_DNR));
+            (StoreCheckpoint.DuePages, StoreCheckpoint.LongPages, StoreCheckpoint.MostWaiting) = (100, 1_000, 200);   // a tenth of the node's
+            var ends = new[] { db, other }.Select(x => SlowDisk.Under(x, TimeSpan.Zero, TimeSpan.FromMilliseconds(2))).ToList();
+            int Waiting(LiteDatabase x) => (int)Get(Get(Disk(x), "Queue"), "Length");
+            var (blocks, longest, waiting, moved, slowest, last) = (0, 0L, 0, 0, TimeSpan.Zero, 0L);
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            while (clock.Elapsed < TimeSpan.FromSeconds(12))
+            {
+                Commits(db, 20);
+                Commits(other, 20);
+                blocks++;
+                waiting = Math.Max(waiting, Math.Max(Waiting(db), Waiting(other)));
+                var step = System.Diagnostics.Stopwatch.StartNew();
+                StoreCheckpoint.StepAll();
+                if (step.Elapsed > slowest) slowest = step.Elapsed;
+                var now = LogPages(file);
+                if (now < last) moved++;
+                (last, longest) = (now, Math.Max(longest, now));
+            }
+            ends.ForEach(x => x());
+            var figures = $"{blocks} blocks, moved {moved} times, longest log {longest} pages, most waiting {waiting}, slowest step {slowest.TotalMilliseconds:0} ms";
+            _output.WriteLine(figures);
+            Assert.True(moved >= 3 && longest < 1_000 && waiting < 800 && slowest < StoreCheckpoint.MostPatience, figures);
+            Assert.Equal(20, Rows(db).Count());
         }
 
         /// <summary>Stores whose logs cannot be moved, each tried for as long as a step may take, cost a block that time once and not each.</summary>

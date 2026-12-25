@@ -48,6 +48,12 @@ namespace VerifiedXCore.Data
         internal static TimeSpan MostPatience = TimeSpan.FromSeconds(5);
         /// <summary>After such a wait (longer than <see cref="HoldUp"/>) none follows, for any store, for this many times as long: together they cost blocks a tenth of the time at most.</summary>
         private const int PatienceRest = 9;
+        /// <summary>
+        /// The pages of one store that may wait for its writer, in memory. From here on the disk is slower than the blocks, and
+        /// the blocks go at its pace: each step waits up to <see cref="MostPatience"/>, without a rest, until the writer has
+        /// caught up and the log is moved. Else both would grow for as long as blocks follow one another.
+        /// </summary>
+        internal static long MostWaiting = 2_000;
         /// <summary>How long a caller that needs its write on disk waits for the writer.</summary>
         internal static TimeSpan DurableWait = TimeSpan.FromSeconds(5);
         /// <summary>A step that did not get through is tried again after this.</summary>
@@ -72,6 +78,7 @@ namespace VerifiedXCore.Data
             public long SaidLongAt;
             public (long File, DateTime Since)? Stuck;
             public bool LongStayed;
+            public bool Behind;
             public string LogPath => System.IO.Path.Combine(System.IO.Path.GetDirectoryName(Path!) ?? "", $"{System.IO.Path.GetFileNameWithoutExtension(Path)}-log{System.IO.Path.GetExtension(Path)}");
             public long LogFileBytes { get { var log = new FileInfo(LogPath); return log.Exists ? log.Length : 0; } }
             public Inside? Inside;
@@ -123,6 +130,12 @@ namespace VerifiedXCore.Data
                 _pages = (System.Collections.IDictionary)cache.GetType().GetField("_readable", Any)!.GetValue(cache)!;
                 _ = (_task(), _length(), _running(), Read(db));       // not there: found out now, not at the first use
             }
+
+            /// <summary>The pages that wait to be written, in memory.</summary>
+            public int Waiting => _length();
+
+            /// <summary>How long the log is with them.</summary>
+            public long LogBytes => _logBytes();
 
             /// <summary>What LiteDB says of itself, and how long its log is with what waits to be written (it reports that in 32 bits).</summary>
             public Reading Read(LiteDatabase db)
@@ -425,32 +438,40 @@ namespace VerifiedXCore.Data
             return why;
         }
 
-        /// <summary>The step, and the time it took when nothing came of it.</summary>
+        /// <summary>The step, and the time it cost without a checkpoint to show for it: all of it, or what was waited before one.</summary>
         private static TimeSpan StepTook(LiteDatabase? db)
         {
             var clock = System.Diagnostics.Stopwatch.StartNew();
             try
             {
                 if (db == null || !Stores.TryGetValue(db, out var store) || store.Path == null || store.Lost) return default;
-                var pages = store.LogFileBytes / PageBytes;
+                var inside = InsideOf(db, store);
+                var pages = Math.Max(store.LogFileBytes, inside.LogBytes) / PageBytes;      // the file does not show what still waits in memory
                 if (pages < DuePages) { store.SaidLongAt = 0; return default; }
                 if (pages >= LongPages && pages >= 2 * store.SaidLongAt)
                 {
                     store.SaidLongAt = pages;
                     ErrorLogUtility.LogError($"The log of {store.Name} holds {pages:N0} pages ({pages * PageBytes >> 20:N0} MB) that could not be moved into its data file yet. Nothing is lost; reads and the next start after a crash get slower.", "StoreCheckpoint.Step()");
                 }
-                if (DateTime.UtcNow < store.NotBefore) return default;
+                store.Behind |= inside.Waiting >= MostWaiting;
                 var isLong = pages >= LongPages;
-                if (isLong && DateTime.UtcNow < _patientAgain) return default;   // at a later step
-                if (isLong && WaitForWriter(db, pages) != null)
+                if (!store.Behind)
                 {
-                    store.NotBefore = DateTime.UtcNow + AgainAfter;
-                    return clock.Elapsed;
+                    if (DateTime.UtcNow < store.NotBefore) return default;
+                    if (isLong && DateTime.UtcNow < _patientAgain) return default;   // at a later step
+                    if (isLong && WaitForWriter(db, pages) != null)
+                    {
+                        store.NotBefore = DateTime.UtcNow + AgainAfter;
+                        return clock.Elapsed;
+                    }
                 }
                 var writers = WritersLock(db);
                 if (writers != null && !Monitor.TryEnter(writers, HoldUp)) return clock.Elapsed;
                 try
                 {
+                    if (store.Behind && OnDisk(db, MostPatience) != null) return clock.Elapsed;      // the next step waits on
+                    store.Behind = false;
+                    var waited = clock.Elapsed;
                     var wait = isLong ? StepWait : TimeSpan.Zero;
                     var hold = HoldUp;
                     if (isLong && store.LongStayed && DateTime.UtcNow >= _longHoldUpAgain)
@@ -466,7 +487,7 @@ namespace VerifiedXCore.Data
                         store.SaidAt = DateTime.UtcNow;
                         LogUtility.Log($"The log of {store.Name} ({pages:N0} pages) stays for now: {why}.", "StoreCheckpoint.Step()");
                     }
-                    return why == null ? default : clock.Elapsed;
+                    return why == null ? waited : clock.Elapsed;
                 }
                 finally { if (writers != null) Monitor.Exit(writers); }
             }
@@ -477,8 +498,8 @@ namespace VerifiedXCore.Data
         /// Between two blocks, for every store: after a block's state is applied and recorded, with the block lock (or a
         /// rebuild's or a restore's hold on the state) still held, so nothing writes to the state's stores. Stores that are
         /// busy cost the block <see cref="StepWait"/> together, not each: the next step begins with the store behind the one that
-        /// used that up. A log that is long because the disk is slow costs one block <see cref="MostPatience"/> at the most, and one
-        /// that is long because it is always read, <see cref="LongHoldUp"/>.
+        /// used that up. A disk that is slow costs one block <see cref="MostPatience"/> at the most, and a log that is long because
+        /// it is always read, <see cref="LongHoldUp"/>; the checkpoint itself comes on top.
         /// </summary>
         internal static void StepAll()
         {
