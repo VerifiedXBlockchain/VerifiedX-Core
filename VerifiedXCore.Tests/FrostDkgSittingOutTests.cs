@@ -26,18 +26,21 @@ namespace VerifiedXCore.Tests
     {
         private readonly bool _priorLibrary = Globals.FrostFFIAvailable;
         private readonly TimeSpan _priorPlaceLeftFor = FrostMPCService.PlaceLeftFor;
+        private readonly Func<TimeSpan, Task> _priorWaitBetweenAttempts = FrostMPCService.WaitBetweenAttempts;
 
         public FrostDkgSittingOutTests()
         {
             ForgetFailures();
             Globals.FrostFFIAvailable = true;
             FrostMPCService.PlaceLeftFor = TimeSpan.Zero;                          // no validator here holds a place for a start signed alone
+            FrostMPCService.WaitBetweenAttempts = _ => Task.CompletedTask;
         }
 
         public void Dispose()
         {
             Globals.FrostFFIAvailable = _priorLibrary;
             FrostMPCService.PlaceLeftFor = _priorPlaceLeftFor;
+            FrostMPCService.WaitBetweenAttempts = _priorWaitBetweenAttempts;
             FrostMPCService.AttemptRunnerForTests = null;
             ForgetFailures();
         }

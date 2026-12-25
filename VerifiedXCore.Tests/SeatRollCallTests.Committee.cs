@@ -117,19 +117,21 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>The answer of this validator to a committee member's probe with the tip, certified by three of the committee.</summary>
-        private static async Task<VreeProbeAnswer> Probe(List<Seat> committee)
+        private static Task<VreeProbeAnswer> Probe(List<Seat> committee) => VreeService.AnswerProbeAsync(ProbeOf(committee, Globals.LastBlock), null);
+
+        /// <summary>The first committee member's probe with a block, certified by three of the committee.</summary>
+        private static VreeProbe ProbeOf(List<Seat> committee, Block block)
         {
-            var tip = Globals.LastBlock;
-            var message = ConsensusMessageFormatter.FormatAttestationV1(tip.Height, tip.Hash, committee[0].Address, tip.PrevHash);
-            return await VreeService.AnswerProbeAsync(new VreeProbe
+            var message = ConsensusMessageFormatter.FormatAttestationV1(block.Height, block.Hash, committee[0].Address, block.PrevHash);
+            return new VreeProbe
             {
-                Height = tip.Height, Hash = tip.Hash, PrevHash = tip.PrevHash, Validator = committee[0].Address, Version = 4, Prober = committee[0].Address,
+                Height = block.Height, Hash = block.Hash, PrevHash = block.PrevHash, Validator = committee[0].Address, Version = 4, Prober = committee[0].Address,
                 Certificate = new ConsensusCertificate
                 {
-                    BlockHeight = tip.Height, BlockHash = tip.Hash, WinnerAddress = committee[0].Address, PrevHash = tip.PrevHash,
+                    BlockHeight = block.Height, BlockHash = block.Hash, WinnerAddress = committee[0].Address, PrevHash = block.PrevHash,
                     Attestations = committee.Take(3).Select(s => new CasterAttestation { CasterAddress = s.Address, Signature = SignatureService.CreateSignature(message, s.Key, s.Pub) }).ToList(),
                 },
-            }, null);
+            };
         }
 
         /// <summary>This validator's answer for rung 0 when the tip has stood for seven minutes and the committee still answers.</summary>

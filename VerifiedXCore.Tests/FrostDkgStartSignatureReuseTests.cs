@@ -33,15 +33,19 @@ namespace VerifiedXCore.Tests
         private readonly string _priorValidator = Globals.ValidatorAddress;
         private readonly List<string> _opened = new();
 
+        private readonly Func<TimeSpan, Task> _priorWaitBetweenAttempts = VerifiedXCore.Bitcoin.Services.FrostMPCService.WaitBetweenAttempts;
+
         public FrostDkgStartSignatureReuseTests() : base(realMainnetRules: false)
         {
             FrostSessionStorage.ForgetDkgStarts();
+            VerifiedXCore.Bitcoin.Services.FrostMPCService.WaitBetweenAttempts = _ => Task.CompletedTask;
         }
 
         public override void Dispose()
         {
             foreach (var id in _opened) FrostSessionStorage.DKGSessions.TryRemove(id, out _);
             FrostSessionStorage.ForgetDkgStarts();
+            VerifiedXCore.Bitcoin.Services.FrostMPCService.WaitBetweenAttempts = _priorWaitBetweenAttempts;
             Globals.IsChainSynced = _priorSynced;
             Globals.ValidatorAddress = _priorValidator;
             VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.InvalidateCache();

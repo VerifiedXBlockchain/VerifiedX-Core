@@ -3,6 +3,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -10,12 +13,14 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
+using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using VerifiedXCore;
 using VerifiedXCore.Data;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Models.SmartContracts;
+using VerifiedXCore.Services;
 using Xunit;
 
 namespace VerifiedXCore.Tests
@@ -23,7 +28,8 @@ namespace VerifiedXCore.Tests
     /// <summary>
     /// GetAllSmartContracts/{pageNumber}/{search} reaches the search overload. The excludeToken overload's two-segment
     /// route used to take it and fail to bind the search text as a bool (400). A contract whose code cannot be read is
-    /// listed by its id, and the lists show the wallet's other contracts beside it.
+    /// listed by its id, and the lists show the wallet's other contracts beside it. An answer has a fixed most size, whatever texts
+    /// the contracts' code computes.
     /// </summary>
     [Collection("DbContextSequential")]
     public class GetAllSmartContractsRouteTests : IDisposable
@@ -249,6 +255,357 @@ namespace VerifiedXCore.Tests
 
             Assert.Equal(unreadable.Length, (int)answer["Count"]!);
             Assert.Equal(unreadable.Reverse(), answer["Results"]!.Select(r => (string)r["SmartContractUID"]!));
+        }
+
+        private const string Control = "\u0001"; // six characters in an answer
+
+        /// <summary>
+        /// The contract's code with <paramref name="variable"/>, a text it holds, computed instead: <paramref name="filler"/> doubled
+        /// <paramref name="doublings"/> times. The rules for a contract a transaction carries take it.
+        /// </summary>
+        private static string Computing(string body, string variable, string filler, int doublings)
+        {
+            var source = NEW29_ContractCodeTests.Source(body);
+            var computing = new Regex($"(let|var) {variable} = \"[^\"]*\"").Replace(source,
+                $"var {variable} = \"{filler}\"\n" + string.Concat(Enumerable.Repeat($"{variable} = {variable} + {variable}\n", doublings))
+                + (variable.EndsWith("Properties", StringComparison.Ordinal) ? $"{variable} = \"colour:\" + {variable}\n" : ""), 1);
+            Assert.NotEqual(source, computing);
+            var stored = NEW29_ContractCodeTests.Body(computing);
+            Assert.Null(LedgerIntegrityRules.ContractBodyReadRefusal(stored, false, out _));
+            return stored;
+        }
+
+        /// <summary>A page at most: nine entries, and what an answer writes beside their texts.</summary>
+        private const int MostPageBytes = 9 * (ContractListEntry.MaxBytes + 8 * 1024);
+
+        private static async Task<(JObject Answer, int Bytes)> Measured(string path)
+        {
+            AccountData.GetAccounts().InsertSafe(new Account { Address = Owner });
+            using var server = new TestServer(new WebHostBuilder().UseStartup<Startup>());
+            var bytes = await server.CreateClient().GetByteArrayAsync("/scapi/SCV1/" + path);
+            return (JObject.Parse(Encoding.UTF8.GetString(bytes)), bytes.Length);
+        }
+
+        /// <summary>The entry has every field, of the same type, that the contract has as its code is read.</summary>
+        private static void AssertHasTheFieldsOf(JToken whole, JToken entry)
+        {
+            Assert.Equal(whole.Type, entry.Type);
+            if (whole is not JObject fields) return;
+            foreach (var field in fields.Properties().Where(f => f.Value.Type != JTokenType.Null))
+                AssertHasTheFieldsOf(field.Value, entry[field.Name]!);
+        }
+
+        /// <summary>
+        /// A page of contracts of a few hundred characters that each compute a text of two million: every list answers within a fixed
+        /// size, lists each of them with all its fields, and says that its texts are not whole.
+        /// </summary>
+        [Theory]
+        [InlineData("GetAllSmartContracts/1", null)]
+        [InlineData("GetAllSmartContracts/1/contract", null)]
+        [InlineData("GetAllSmartContracts/1/true/false", null)]
+        [InlineData("GetAllSmartContracts/1/false/false/contract", null)]
+        [InlineData("GetMintedSmartContracts/1", false)]
+        [InlineData("GetMintedSmartContracts/1/contract", false)]
+        public async Task APageOfContractsThatComputeLongTexts_AnswersWithinAFixedSize(string path, bool? dynamicPhases)
+        {
+            var uids = Enumerable.Range(1, 9).Select(i => Hold(i, false, dynamicPhases, body => Computing(body, i % 2 == 0 ? "Name" : "Description", Control, 21))).ToList();
+
+            var (answer, bytes) = await Measured(path);
+
+            Assert.True(bytes <= MostPageBytes, $"{bytes}");
+            Assert.Equal(9, (int)answer["Count"]!);
+            var results = answer["Results"]!.ToList();
+            Assert.Equal(Enumerable.Reverse(uids), results.Select(r => (string)r["SmartContractUID"]!));
+            foreach (var entry in results)
+            {
+                var whole = JObject.Parse(JsonConvert.SerializeObject(SmartContractMain.ReadStored(SmartContractStateTrei.GetSmartContractState((string)entry["SmartContractUID"]!))));
+                AssertHasTheFieldsOf(whole, entry);
+                var (longText, other) = ((string)whole["Name"]!).Length > 1_000 ? ("Name", "Description") : ("Description", "Name");
+                Assert.StartsWith((string)entry[longText]!, (string)whole[longText]!);
+                Assert.Equal(ContractListEntry.CutTextChars, ((string)entry[longText]!).Length);
+                Assert.Equal(whole[other], entry[other]);
+                Assert.True((bool)entry["TextsOnChain"]!);
+            }
+        }
+
+        /// <summary>
+        /// Whatever text of a contract its code computes, in whatever kind of feature, the entry is within the limit and the wallet's
+        /// ordinary contract beside it is listed as it reads.
+        /// </summary>
+        [Theory]
+        [InlineData("plain", "MinterName", Control)]
+        [InlineData("plain", "FileName", Control)] // the asset's name and its extension
+        [InlineData("plain", "AssetAuthorName", Control)]
+        [InlineData("plain", "Properties", Control)]
+        [InlineData("phases", "description", Control)]
+        [InlineData("phases", "assetName", Control)]
+        [InlineData("phases", "EvolveStateAProperties", Control)]
+        [InlineData("royalty", "RoyaltyPayToAddress", Control)]
+        [InlineData("assets", "fileName", Control)]
+        [InlineData("assets", "assetAuthorName", Control)]
+        [InlineData("token", "TokenName", Control)]
+        [InlineData("token", "TokenTicker", Control)]
+        [InlineData("token", "TokenImageURL", Control)]
+        [InlineData("token", "TokenImageBase", "  ")] // blank, which is no icon a wallet may not draw
+        [InlineData("V1", "proofs", Control)]
+        [InlineData("V1", "imageBase", Control)]
+        [InlineData("vault", "validators", "x,")] // half a million holders
+        [InlineData("vault", "proof", Control)]
+        [InlineData("vault", "imageBase", Control)]
+        public async Task WhateverTextTheCodeComputes_ItsEntryIsWithinTheLimit(string kind, string variable, string filler)
+        {
+            var ordinary = Hold(1, false, null, null);
+            var uid = Hold(2, false, null, _ => Computing(CodeOf(kind), variable, filler, 19));
+            var whole = JsonConvert.SerializeObject(SmartContractMain.ReadStored(SmartContractStateTrei.GetSmartContractState(uid)));
+            Assert.True(Encoding.UTF8.GetByteCount(whole) > ContractListEntry.MaxBytes, $"{whole.Length}"); // the code did compute it
+
+            var (answer, bytes) = await Measured("GetAllSmartContracts/1");
+
+            Assert.True(bytes <= ContractListEntry.MaxBytes + 16 * 1024, $"{bytes}");
+            var results = answer["Results"]!.ToList();
+            Assert.Equal(new[] { uid, ordinary }, results.Select(r => (string)r["SmartContractUID"]!));
+            Assert.True((bool)results[0]["TextsOnChain"]!);
+            Assert.Equal(JObject.Parse(whole)["Features"]?.Count(), results[0]["Features"]?.Count());
+            AssertIsAsItReads(results[1], ordinary);
+        }
+
+        /// <summary>The code of a contract of each kind, as the node writes it.</summary>
+        private static string CodeOf(string kind)
+        {
+            var uid = $"{2:x32}:1700000000";
+            string With(FeatureName name, object feature) => VbtcTestContracts.BuildContractData(uid, Owner, new() { new() { FeatureName = name, FeatureFeatures = feature } });
+            string Edited(string body, params (string Old, string New)[] edits) =>
+                NEW29_ContractCodeTests.Body(edits.Aggregate(NEW29_ContractCodeTests.Source(body), (code, edit) => { Assert.Contains(edit.Old, code); return code.Replace(edit.Old, edit.New); }));
+            var plain = VbtcTestContracts.BuildContractData(uid, Owner, null);
+            return kind switch
+            {
+                "phases" => VbtcTestContracts.BuildContractData(uid, Owner, Phases(false).Select(f => { ((JArray)f.FeatureFeatures)[0]!["Properties"] = new JObject { ["colour"] = "red" }; return f; }).ToList()),
+                "royalty" => With(FeatureName.Royalty, JObject.FromObject(new RoyaltyFeature { RoyaltyType = RoyaltyType.Flat, RoyaltyAmount = 1, RoyaltyPayToAddress = Owner })),
+                "token" => VbtcTestContracts.TokenContractData(uid, Owner, 1000, tokenImageUrl: "https://example.org/icon.png"),
+                "vault" => VbtcTestContracts.VaultContractData(uid, Owner, "tb1qfixture"),
+                // Kinds the node writes only with files or keys of its own: the same functions, by hand.
+                "assets" => Edited(plain, ("let Features = \"\"", "let Features = \"2\"\nlet MultiAssetCount = \"2\""), ("function GetNFTId()",
+                    string.Concat("AB".Select(letter => $"function MultiAsset{letter}() : string\n{{\n  var fileSize = \"3\"\n  var fileName = \"{letter}.png\"\n  var assetAuthorName = \"author\"\n  return (fileName + \"|->\" + fileSize + \"|->\" + assetAuthorName)\n}}\n")) + "function GetNFTId()")),
+                "V1" => Edited(plain, ("let Features = \"\"", "let Features = \"3\"\nlet AssetName = \"vBTC\"\nlet AssetTicker = \"vBTC\"\nlet DepositAddress = \"tb1qfixture\""), ("function GetNFTId()",
+                    "function GetPublicKeyProofs() : string\n{\n  var proofs = \"proofs\"\n  return (proofs)\n}\nfunction GetImageBase() : string\n{\n  var imageBase = \"default\"\n  return (imageBase)\n}\nfunction GetNFTId()")),
+                _ => Edited(plain, ("let AssetAuthorName", "let Properties = \"colour:red\"\nlet AssetAuthorName")),
+            };
+        }
+
+        /// <summary>The entry is what the contract's code reads as, but for the id this node gives the asset at each read and the copy's own id.</summary>
+        private static void AssertIsAsItReads(JToken entry, string uid)
+        {
+            var whole = JObject.Parse(JsonConvert.SerializeObject(SmartContractMain.ReadStored(SmartContractStateTrei.GetSmartContractState(uid))));
+            string Plain(JToken contract)
+            {
+                foreach (var id in contract.SelectTokens("..AssetId").Append(contract["Id"]!).ToList()) id.Replace(0);
+                return contract.ToString();
+            }
+            Assert.Equal(Plain(whole), Plain(JObject.Parse(entry.ToString())));
+        }
+
+        /// <summary>
+        /// Contracts whose code holds long texts as the node writes it are listed as they read: twenty-five states that share a long
+        /// description, a token with an icon, and a vault with as many holders as a transaction can carry.
+        /// </summary>
+        [Fact]
+        public async Task ContractsThatHoldLongTextsInTheirCode_AreListedAsTheyRead()
+        {
+            var phases = new List<SmartContractFeatures>
+            {
+                new()
+                {
+                    FeatureName = FeatureName.Evolving,
+                    FeatureFeatures = JArray.FromObject(Enumerable.Range(1, 25).Select(state => new EvolvingFeature
+                    {
+                        EvolutionState = state, Name = $"Phase {state}", Description = new string('d', 5_000), IsCurrentState = state == 1,
+                        Properties = new Dictionary<string, string> { ["colour"] = "red", ["size"] = $"{state}" },
+                    })),
+                },
+            };
+            var holders = Enumerable.Range(0, 420).Select(i => $"x{i:x33}").ToArray();
+            var proof = Convert.ToBase64String(Encoding.UTF8.GetBytes(string.Concat(holders.Select(h => h + Convert.ToHexString(SHA512.HashData(Encoding.UTF8.GetBytes(h))) + new string('s', 370)))));
+            var uids = new[]
+            {
+                Hold(1, false, null, _ => VbtcTestContracts.BuildContractData($"{1:x32}:1700000000", Owner, phases, description: new string('w', 20_000))),
+                Hold(2, true, null, null),
+                Hold(3, false, null, _ => VbtcTestContracts.VaultContractData($"{3:x32}:1700000000", Owner, "tb1qfixture", snapshot: holders, dkgProof: proof)),
+            };
+            Assert.True(proof.Length > 295_000, $"{proof.Length}"); // what the proof of that many holders takes
+
+            var (answer, _) = await Measured("GetAllSmartContracts/1");
+
+            var results = answer["Results"]!.ToList();
+            Assert.Equal(Enumerable.Reverse(uids), results.Select(r => (string)r["SmartContractUID"]!));
+            foreach (var entry in results) AssertIsAsItReads(entry, (string)entry["SmartContractUID"]!);
+            Assert.StartsWith("data:image/", ((string)results[1].SelectToken("Features[0].FeatureFeatures.TokenImageBase")!).Trim());
+        }
+
+        /// <summary>
+        /// Past the limit an icon is whole or not there, a short text is whole, every feature and state stays, and what is left out is
+        /// what comes last: the entry of a contract with all kinds of features, each with every text far too long.
+        /// </summary>
+        [Fact]
+        public void AnEntryPastTheLimit_KeepsItsFeatures_AndCutsNoIconOrShortText()
+        {
+            var icon = new string('i', 27_000);
+            SmartContractMain Contract() => new()
+            {
+                Name = new string('n', 500_000), Description = "short", MinterName = "", MinterAddress = Owner, SmartContractUID = "id",
+                SmartContractAsset = SmartContractAsset.GetSmartContractAsset("author", "file.png", "Asset Folder", ".png", 3),
+                Properties = Enumerable.Range(0, 100_000).ToDictionary(i => $"key {i}", i => $"value {i}"),
+                Features = new()
+                {
+                    new() { FeatureName = FeatureName.Evolving, FeatureFeatures = Enumerable.Range(1, 25).Select(state => new EvolvingFeature { EvolutionState = state, Name = $"Phase {state}", Description = new string('\u4e00', 100_000) }).ToList() },
+                    new() { FeatureName = FeatureName.Token, FeatureFeatures = new TokenFeature { TokenName = "Token", TokenTicker = "TKN", TokenImageBase = icon, TokenImageURL = new string('u', 1_000_000) } },
+                },
+            };
+            var entry = Contract();
+
+            ContractListEntry.Fit(entry);
+
+            Assert.True(entry.TextsOnChain);
+            Assert.Equal(("short", "", Owner, "file.png"), (entry.Description, entry.MinterName, entry.MinterAddress, entry.SmartContractAsset.Name));
+            var states = Assert.IsType<List<EvolvingFeature>>(entry.Features![0].FeatureFeatures);
+            Assert.Equal(Enumerable.Range(1, 25).Select(i => $"Phase {i}"), states.Select(s => s.Name));
+            Assert.All(states, s => Assert.Equal(ContractListEntry.CutTextChars, s.Description.Length));
+            var token = Assert.IsType<TokenFeature>(entry.Features[1].FeatureFeatures);
+            Assert.Equal(("Token", "TKN", icon, (string?)null), (token.TokenName, token.TokenTicker, token.TokenImageBase, token.TokenImageURL));
+            Assert.InRange(entry.Properties!.Count, 1_000, 99_999);
+            Assert.All(entry.Properties.SkipLast(1), p => Assert.Equal(p.Key.Replace("key", "value"), p.Value));
+            Assert.StartsWith("key ", entry.Properties.Last().Key); // the last may have no value left, but not another's name
+            Assert.InRange(Encoding.UTF8.GetByteCount(JsonConvert.SerializeObject(entry)), 1, ContractListEntry.MaxBytes + 8 * 1024);
+        }
+
+        /// <summary>A property whose name does not fit any more is left out: none is given under an empty name.</summary>
+        [Fact]
+        public void PropertiesPastTheLimit_KeepTheirNames()
+        {
+            var entry = new SmartContractMain { Name = "", Description = "", Properties = Enumerable.Range(0, 1_000).ToDictionary(i => $"{i:d1000}", _ => "") };
+
+            ContractListEntry.Fit(entry);
+
+            Assert.InRange(entry.Properties!.Count, 100, 999);
+            Assert.All(entry.Properties.Keys, name => Assert.Equal(1_000, name.Length));
+        }
+
+        /// <summary>
+        /// A contract that names phases and gives none is listed without that feature: the desktop wallet takes the first phase of each,
+        /// and drops the whole list where there is none. The second's code gives two lists of phases, and the texts of the first
+        /// phase's properties leave no room for the second list.
+        /// </summary>
+        [Theory]
+        [InlineData("GetAllSmartContracts/1", false)]
+        [InlineData("GetAllSmartContracts/1/true/false", false)]
+        [InlineData("GetMintedSmartContracts/1", false)]
+        [InlineData("GetAllSmartContracts/1", true)]
+        [InlineData("GetAllSmartContracts/1/true/false", true)]
+        [InlineData("GetMintedSmartContracts/1", true)]
+        public async Task AFeatureLeftWithNoPhases_IsNotListed_AndTheContractIs(string path, bool cut)
+        {
+            string Code(string body)
+            {
+                var source = NEW29_ContractCodeTests.Source(cut ? CodeOf("phases") : body);
+                if (cut) Assert.Contains("let EvolveStateAProperties = ", source);
+                var powers = Enumerable.Repeat(10, 70).Concat(Enumerable.Range(0, 10).Reverse()).Concat(new[] { 0, 0 }); // the values are 2 to the power long
+                var code = cut
+                    ? new Regex("(let|var) EvolveStateAProperties = \"[^\"]*\"").Replace(source, "var LA = \"\u0001\"\n"
+                        + string.Concat(Enumerable.Range(1, 10).Select(i => $"var L{(char)('A' + i)} = L{(char)('@' + i)} + L{(char)('@' + i)}\n")) + "var EvolveStateAProperties = \"colour:red\"\n"
+                        + string.Concat(powers.Select((power, i) => $"EvolveStateAProperties = EvolveStateAProperties + \"<|>{i}:\" + L{(char)('A' + power)}\n")), 1)
+                        .Replace("let Features = \"0\"", "let Features = \"0:0\"")
+                    : new Regex(@"(function EvolveStates\(\)[^{]*\{\s*)return[^\n]*").Replace(source, "$1return (\"0\")", 1);
+                Assert.NotEqual(source, code);
+                var stored = NEW29_ContractCodeTests.Body(code);
+                Assert.Null(LedgerIntegrityRules.ContractBodyReadRefusal(stored, false, out _));
+                return stored;
+            }
+            var ordinary = Hold(1, false, false, null);
+            var uid = Hold(2, false, false, Code);
+            var asRead = SmartContractMain.ReadStored(SmartContractStateTrei.GetSmartContractState(uid)).Features!;
+            Assert.Equal(cut ? new[] { 2, 2 } : new[] { 0 }, asRead.Select(f => ((List<EvolvingFeature>)f.FeatureFeatures).Count));
+
+            var (answer, _) = await Measured(path);
+
+            var results = answer["Results"]!.ToList();
+            Assert.Equal(new[] { uid, ordinary }, results.Select(r => (string)r["SmartContractUID"]!));
+            Assert.Equal(cut, (bool)results[0]["TextsOnChain"]!);
+            Assert.Equal(cut ? new[] { 2 } : Array.Empty<int>(), results[0]["Features"]!.Select(f => f["FeatureFeatures"]!.Count()));
+            AssertIsAsItReads(results[1], ordinary);
+        }
+
+        /// <summary>
+        /// A contract that evolves by itself is not in the minted list, nor in its count, whatever of its phases its entry has room for:
+        /// none, or only the first, which has no height of its own. The rest is taken by the address of a token's icon, which is given whole.
+        /// </summary>
+        [Theory]
+        [InlineData("GetMintedSmartContracts/1", 0)]
+        [InlineData("GetMintedSmartContracts/1/contract", 0)]
+        [InlineData("GetMintedSmartContracts/1", 1)]
+        [InlineData("GetMintedSmartContracts/1/contract", 1)]
+        public async Task AContractThatEvolvesByItself_IsNotInTheMintedList_WhereItsPhasesAreCut(string path, int phasesLeft)
+        {
+            var phases = Phases(true);
+            var first = ((JArray)phases[0].FeatureFeatures)[0]!;
+            (first["IsDynamic"], first["EvolveBlockHeight"]) = (false, null);
+            var token = new SmartContractFeatures { FeatureName = FeatureName.Token, FeatureFeatures = new TokenFeature { TokenName = "Token", TokenTicker = "TKN", TokenSupply = 1, TokenImageURL = "https://example.org/icon.png" } };
+            var ordinary = Hold(1, false, false, null);
+            var uid = Hold(2, false, true, _ => Computing(VbtcTestContracts.BuildContractData($"{2:x32}:1700000000", Owner, phases.Prepend(token).ToList()), "TokenImageURL", new string('u', phasesLeft == 0 ? 6_379 : 6_370), 6));
+            var entry = SmartContractMain.ReadStored(SmartContractStateTrei.GetSmartContractState(uid));
+            Assert.Equal(new[] { false, true }, Assert.IsType<List<EvolvingFeature>>(entry.Features![1].FeatureFeatures).Select(p => p.IsDynamic));
+            ContractListEntry.Fit(entry);
+            Assert.Equal(phasesLeft, entry.Features!.Select(f => f.FeatureFeatures).OfType<List<EvolvingFeature>>().Sum(left => left.Count));
+
+            var (answer, _) = await Measured(path);
+
+            Assert.Equal(1, (int)answer["Count"]!);
+            AssertIsAsItReads(Assert.Single(answer["Results"]!), ordinary);
+        }
+
+        /// <summary>
+        /// Every text a contract as read can hold is one the entry counts: each settable text, list and dictionary of texts of the
+        /// contract, its asset and each kind of feature is made too long in turn, found by its type, so a new one that is not cut fails here.
+        /// </summary>
+        [Fact]
+        public void EveryTextAContractCanHold_IsCountedAndCut()
+        {
+            var kinds = new (FeatureName Name, Func<object> New)[]
+            {
+                (FeatureName.Evolving, () => new List<EvolvingFeature> { new() { SmartContractAsset = new(), Properties = new() } }),
+                (FeatureName.MultiAsset, () => new List<MultiAssetFeature> { new() }),
+                (FeatureName.Royalty, () => new RoyaltyFeature()),
+                (FeatureName.Token, () => new TokenFeature()),
+                (FeatureName.Tokenization, () => new TokenizationFeature()),
+                (FeatureName.TokenizationV2, () => new TokenizationV2Feature { ValidatorAddressesSnapshot = new() }),
+            };
+            SmartContractMain New() => new() { SmartContractAsset = new(), Properties = new(), Features = kinds.Select(k => new SmartContractFeatures { FeatureName = k.Name, FeatureFeatures = k.New() }).ToList() };
+            // The setters of every text below a contract, in an order that is the same for each new one.
+            static IEnumerable<(string Name, Action Fill)> Texts(object holder)
+            {
+                foreach (var p in holder.GetType().GetProperties().Where(p => p.GetIndexParameters().Length == 0 && p.CanWrite))
+                {
+                    var name = $"{holder.GetType().Name}.{p.Name}";
+                    if (name == "SmartContractMain.SmartContractUID") continue; // the chain's, set by the list
+                    if (p.PropertyType == typeof(string)) yield return (name, () => p.SetValue(holder, new string('t', 1_000_000)));
+                    else if (p.PropertyType == typeof(List<string>)) yield return (name, () => p.SetValue(holder, Enumerable.Repeat("holder", 200_000).ToList()));
+                    else if (p.PropertyType == typeof(Dictionary<string, string>)) yield return (name, () => p.SetValue(holder, Enumerable.Range(0, 100_000).ToDictionary(i => $"{i}", _ => "value")));
+                    else if (p.GetValue(holder) is System.Collections.IList list) { foreach (var item in list.Cast<object>()) foreach (var text in Texts(item)) yield return text; }
+                    else if (p.GetValue(holder) is { } inner && inner.GetType().Namespace!.StartsWith("VerifiedXCore", StringComparison.Ordinal) && inner.GetType().IsClass) foreach (var text in Texts(inner)) yield return text;
+                }
+            }
+            var names = Texts(New()).Select(t => t.Name).ToList();
+            Assert.True(names.Count >= 39, string.Join(", ", names)); // each kind's were found
+
+            for (var i = 0; i < names.Count; i++)
+            {
+                var contract = New();
+                Texts(contract).ElementAt(i).Fill();
+                Assert.True(JsonConvert.SerializeObject(contract).Length > ContractListEntry.MaxBytes, names[i]);
+
+                ContractListEntry.Fit(contract);
+
+                Assert.True(contract.TextsOnChain, $"{names[i]} is not counted");
+                Assert.True(JsonConvert.SerializeObject(contract).Length <= ContractListEntry.MaxBytes + 8 * 1024, $"{names[i]} is not cut");
+            }
         }
     }
 }
