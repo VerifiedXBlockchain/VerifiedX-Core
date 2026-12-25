@@ -261,6 +261,7 @@ namespace VerifiedXCore.Tests
         /// place that does is one of these. A new one fails here.
         /// </summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void OnlyBlocksAreReadWithoutTheLimits()
         {
             Assert.Equal(new[]
@@ -281,6 +282,7 @@ namespace VerifiedXCore.Tests
         /// another way is one of these. A new one fails here.
         /// </summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void AContractInState_IsReadAsWhatItIs()
         {
             Assert.Equal(new[]

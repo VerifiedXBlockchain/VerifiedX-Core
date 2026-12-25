@@ -64,11 +64,37 @@ namespace VerifiedXCore.Bitcoin.Models
             return DbContext.DB_vBTC.GetCollection<BridgeLockRecord>(COLLECTION_NAME);
         }
 
-        public static BridgeLockRecord? GetByLockId(string lockId)
+        /// <summary>
+        /// The index on <see cref="LockId"/>. An id over 200 characters is under '|long': LiteDB refuses a key over 1,023 bytes, and
+        /// the record's write with it, and a lock mined before ids were bounded can have such an id. A changed expression needs a
+        /// new name: under this one LiteDB keeps the index it has.
+        /// </summary>
+        internal const string LockIdIndexExpression = "IIF(LENGTH($.LockId) <= 200, $.LockId, '|long')";
+        internal const string LockIdIndexName = "LockIdShort";
+
+        /// <summary>Indexes the store wherever its database is opened, over the records it already holds.</summary>
+        internal static void EnsureIndexes(LiteDatabase db)
         {
-            var col = GetCollection();
-            return col.FindOne(x => x.LockId == lockId);
+            try { db.GetCollection(COLLECTION_NAME).EnsureIndex(LockIdIndexName, BsonExpression.Create(LockIdIndexExpression)); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Bridge lock id index: {ex.Message}", "BridgeLockRecord.EnsureIndexes()"); }
         }
+
+        /// <summary>
+        /// The record of a lock, its id compared as the database compares it; of several, the first by <see cref="Id"/>. Every
+        /// look-up by lock id goes through here: a block asks once for each lock it makes or draws on, and this node's own locks
+        /// are kept for good, so they are not all read for each. The answer is the same on a node that could not make the index.
+        /// </summary>
+        private static BridgeLockRecord? ByLockId(ILiteCollection<BridgeLockRecord> col, string? lockId)
+        {
+            if (lockId == null) return null;
+            var collation = DbContext.DB_vBTC.Collation;
+            return col.Find(DbQuery.In(LockIdIndexExpression, new BsonValue[] { lockId, "|long" }))
+                .Where(x => x.LockId != null && collation.Compare(x.LockId, lockId) == 0)
+                .OrderBy(x => x.Id)
+                .FirstOrDefault();
+        }
+
+        public static BridgeLockRecord? GetByLockId(string lockId) => ByLockId(GetCollection(), lockId);
 
         public static List<BridgeLockRecord> GetBySmartContract(string scUID)
         {
@@ -123,7 +149,7 @@ namespace VerifiedXCore.Bitcoin.Models
             try
             {
                 var col = GetCollection();
-                var r = col.FindOne(x => x.LockId == lockId.Trim());
+                var r = ByLockId(col, lockId.Trim());
                 if (r == null) return false;
                 if (!string.IsNullOrEmpty(r.VfxLockTxHash) && !string.Equals(r.VfxLockTxHash, vfxTxHash, StringComparison.OrdinalIgnoreCase))
                     return false;
@@ -160,7 +186,7 @@ namespace VerifiedXCore.Bitcoin.Models
             try
             {
                 var col = GetCollection();
-                var stored = string.IsNullOrEmpty(record.LockId) ? null : col.FindOne(x => x.LockId == record.LockId);
+                var stored = string.IsNullOrEmpty(record.LockId) ? null : ByLockId(col, record.LockId);
                 if (stored != null)
                 {
                     record.MintTxNonce = stored.MintTxNonce;
@@ -185,7 +211,7 @@ namespace VerifiedXCore.Bitcoin.Models
             try
             {
                 var col = GetCollection();
-                var record = col.FindOne(x => x.LockId == lockId);
+                var record = ByLockId(col, lockId);
                 if (record == null) return false;
 
                 record.Status = newStatus;
@@ -213,7 +239,7 @@ namespace VerifiedXCore.Bitcoin.Models
             try
             {
                 var col = GetCollection();
-                var record = col.FindOne(x => x.LockId == lockId);
+                var record = ByLockId(col, lockId);
                 if (record == null) return false;
                 change(record);
                 return col.Update(record);
@@ -256,7 +282,7 @@ namespace VerifiedXCore.Bitcoin.Models
             try
             {
                 var col = GetCollection();
-                var record = col.FindOne(x => x.LockId == lockId.Trim());
+                var record = ByLockId(col, lockId.Trim());
                 if (record == null || (record.Status != BridgeLockStatus.Minted && record.Status != BridgeLockStatus.MintedOnBase)) return false;
                 if (!string.IsNullOrEmpty(record.ExitBurnTxHash)) return false;
 
@@ -280,7 +306,7 @@ namespace VerifiedXCore.Bitcoin.Models
             try
             {
                 var col = GetCollection();
-                var record = col.FindOne(x => x.LockId == lockId.Trim());
+                var record = ByLockId(col, lockId.Trim());
                 if (record == null || record.Status != BridgeLockStatus.Redeeming) return;
 
                 record.Status = BridgeLockStatus.Unlocked;

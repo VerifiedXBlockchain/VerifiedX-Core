@@ -107,6 +107,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void The_signing_start_judges_the_share_it_chose_before_making_a_nonce()
         {
             var source = File.ReadAllText(Path.Combine(RepoRoot(), "VerifiedXCore", "Bitcoin", "FROST", "FrostStartup.cs"));

@@ -49,6 +49,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void No_code_calls_a_raw_base58_or_address_decoder()
         {
             var raw = new Regex(@"(^|[^.\w])BitcoinAddress\.Create\(|Encoders\.Base58(Check)?\.DecodeData\(|NBitcoin\.BitcoinAddress\.Create\(");

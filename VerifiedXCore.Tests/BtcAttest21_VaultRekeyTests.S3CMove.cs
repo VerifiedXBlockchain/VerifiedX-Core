@@ -974,13 +974,25 @@ namespace VerifiedXCore.Tests
             {
                 var vault = await S3CVaultAndANewPool();
                 Globals.S3CVaultMoveHeight = Tip + 1;
-                BtcAttestStore.SaveWithdrawal(new VaultWithdrawalRow
+                var pinned = new VaultWithdrawalRow
                 {
                     Ref = BtcWithdrawals.RefOf("pinned-request", vault), SmartContractUID = vault, RequestHash = "pinned-request", Requester = Minter.Address,
                     AmountSats = 10_000, State = VaultWithdrawalState.Pinned,
-                });
+                };
+                BtcAttestStore.SaveWithdrawal(pinned);
 
                 await Refused(MoveBy(Minter, vault), "A vault with a pinned withdrawal is not moved");
+
+                // Also when it was fixed before the block and its fee is raised in it; only one first fixed in the block does not count.
+                void PinnedAt(params long[] blocks)
+                {
+                    pinned.Pins = blocks.Select((at, i) => new VaultPin { Txid = $"{i:x64}", Inputs = new List<string> { "coin:0" }, FeeRate = 10, PinnedAtVfxHeight = at }).ToList();
+                    BtcAttestStore.SaveWithdrawal(pinned);
+                }
+                PinnedAt(Tip, Tip + 1);
+                await Refused(MoveBy(Minter, vault), "A vault with a pinned withdrawal is not moved");
+                PinnedAt(Tip + 1, Tip + 1);
+                Assert.Null(BtcVaultKeys.MoveRequestRefusal(MoveBy(Minter, vault), Tip + 1));
             }
             finally { Globals.S3CVaultMoveHeight = prior; }
         }

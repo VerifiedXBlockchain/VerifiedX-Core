@@ -128,10 +128,6 @@ namespace VerifiedXCore.Controllers
                 List<SmartContractStateTrei> scStateMainList = new List<SmartContractStateTrei>();
                 ConcurrentBag<SmartContractStateTrei> scStateMainBag = new ConcurrentBag<SmartContractStateTrei>();
 
-                var maxIndex = pageNumber * 9;
-                var startIndex = ((maxIndex - 9));
-                var range = 9;
-
                 if (search != "" && search != "~")
                 {
                     if (search != null)
@@ -175,16 +171,13 @@ namespace VerifiedXCore.Controllers
 
                 var scStateCount = scStateMainList.Count();
 
-                if (maxIndex > scStateCount)
-                    range = (range - (maxIndex - scStateCount));
-
-                scStateMainList = scStateMainList.GetRange(startIndex, range);
+                scStateMainList = PageOf(scStateMainList, pageNumber);
 
                 if (scStateMainList.Count > 0)
                 {
                     foreach (var scState in scStateMainList)
                     {
-                        var scMain = ReadForList(scState);
+                        var scMain = ReadForList(scState, out _);
                         scMain.SmartContractUID = scState.SmartContractUID; // the chain's id, which the code need not give
                         var scMainRec = scs.Where(x => x.SmartContractUID == scMain.SmartContractUID).FirstOrDefault();
 
@@ -264,10 +257,6 @@ namespace VerifiedXCore.Controllers
                 List<SmartContractStateTrei> scStateMainList = new List<SmartContractStateTrei>();
                 ConcurrentBag<SmartContractStateTrei> scStateMainBag = new ConcurrentBag<SmartContractStateTrei>();
 
-                var maxIndex = pageNumber * 9;
-                var startIndex = ((maxIndex - 9));
-                var range = 9;
-
                 if (search != "" && search != "~")
                 {
                     if (search != null)
@@ -294,6 +283,7 @@ namespace VerifiedXCore.Controllers
 
                 foreach (var sc in scs)
                 {
+                    if (VerifiedXCore.Trillium.ContractRequestReads.CallerGone) throw new OperationCanceledException(); // as in ReadForList
                     var scState = scStateTrei.FindOne(x => x.SmartContractUID == sc.SmartContractUID);
                     if (scState != null)
                     {
@@ -336,16 +326,13 @@ namespace VerifiedXCore.Controllers
 
                 var scStateCount = scStateMainList.Count();
 
-                if (maxIndex > scStateCount)
-                    range = (range - (maxIndex - scStateCount));
-
-                scStateMainList = scStateMainList.GetRange(startIndex, range);
+                scStateMainList = PageOf(scStateMainList, pageNumber);
 
                 if (scStateMainList.Count > 0)
                 {
                     foreach (var scState in scStateMainList)
                     {
-                        var scMain = ReadForList(scState);
+                        var scMain = ReadForList(scState, out _);
                         scMain.SmartContractUID = scState.SmartContractUID; // the chain's id, which the code need not give
                         var scMainRec = scs.Where(x => x.SmartContractUID == scMain.SmartContractUID).FirstOrDefault();
 
@@ -410,33 +397,16 @@ namespace VerifiedXCore.Controllers
                 }
 
 
-                var maxIndex = pageNumber * 9;
-                var startIndex = ((maxIndex - 9));
-                var range = 9;
-
                 foreach (var sc in scs)
                 {
                     var scStateTrei = SmartContractStateTrei.GetSmartContractState(sc.SmartContractUID);
                     if (scStateTrei != null)
                     {
-                        var scMain = ReadForList(scStateTrei);
+                        var scMain = ReadForList(scStateTrei, out var isDynamic);
                         scMain.SmartContractUID = scStateTrei.SmartContractUID; // the chain's id, which the code need not give
                         if (scMain.Features != null)
                         {
                             scMain.Id = sc.Id;
-                            var evoFeatures = scMain.Features.Where(x => x.FeatureName == FeatureName.Evolving).Select(x => x.FeatureFeatures).FirstOrDefault();
-                            var isDynamic = false;
-                            if (evoFeatures != null)
-                            {
-                                var evoFeatureList = (List<EvolvingFeature>)evoFeatures;
-                                foreach (var feature in evoFeatureList)
-                                {
-                                    var evoFeature = (EvolvingFeature)feature;
-                                    if (evoFeature.IsDynamic == true)
-                                        isDynamic = true;
-                                }
-                            }
-
                             if (!isDynamic)
                                 resultCollection.Add(scMain);
                         }
@@ -447,10 +417,7 @@ namespace VerifiedXCore.Controllers
 
                 var scscMainListCount = scMainList.Count();
 
-                if (maxIndex > scscMainListCount)
-                    range = (range - (maxIndex - scscMainListCount));
-
-                scMainList = scMainList.GetRange(startIndex, range);
+                scMainList = PageOf(scMainList, pageNumber);
 
                 if (scMainList.Count() > 0)
                 {
@@ -474,17 +441,30 @@ namespace VerifiedXCore.Controllers
             return output;
         }
 
+        /// <summary>The nine of a list's entries that are its page <paramref name="pageNumber"/>, none when it has no such page.</summary>
+        private static List<T> PageOf<T>(List<T> entries, int pageNumber) =>
+            pageNumber < 1 ? new List<T>() : entries.Skip((int)Math.Min((pageNumber - 1L) * 9, entries.Count)).Take(9).ToList();
+
         /// <summary>
         /// A contract in state as the wallet's lists show it. One whose code cannot be read is listed by its id, with a note, and
         /// does not cost the list the others. Its entry has every field a readable one has: a wallet that misses one can drop the
-        /// whole list. The note is this node's own; why a read failed can repeat a text the code made.
+        /// whole list. The note is this node's own; why a read failed can repeat a text the code made. Texts that are more than an entry
+        /// gives are cut here (<see cref="ContractListEntry"/>), so no list holds them while it reads the others.
+        /// <paramref name="isDynamic"/> says whether the contract evolves by itself. It is asked of the contract as read: the phases that
+        /// tell it can be among what is cut.
         /// </summary>
-        private static SmartContractMain ReadForList(SmartContractStateTrei scState)
+        private static SmartContractMain ReadForList(SmartContractStateTrei scState, out bool isDynamic)
         {
+            isDynamic = false;
+            if (VerifiedXCore.Trillium.ContractRequestReads.CallerGone) throw new OperationCanceledException(); // ends the list: nobody waits for it
             try
             {
                 var scMain = SmartContractMain.ReadStored(scState);
+                var evolves = scMain.Features?.FirstOrDefault(x => x.FeatureName == FeatureName.Evolving)?.FeatureFeatures is List<EvolvingFeature> phases
+                    && phases.Any(x => x.IsDynamic);
                 TokenIconFormat.BlankUndrawableIcons(scMain);
+                ContractListEntry.Fit(scMain);
+                isDynamic = evolves;
                 return scMain;
             }
             catch (Exception)

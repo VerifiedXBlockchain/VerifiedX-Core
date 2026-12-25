@@ -277,6 +277,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void No_log_utility_writes_or_measures_its_file_any_other_way()
         {
             var raw = new Regex(@"(?<![\w.])File\.(AppendAllText|AppendAllTextAsync|AppendAllLines|AppendAllLinesAsync|ReadAllBytes)\(");

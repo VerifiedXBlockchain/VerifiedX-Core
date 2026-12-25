@@ -115,12 +115,27 @@ namespace VerifiedXCore.Tests
             StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = Minter.Address, Balance = 100M, Nonce = 0 });
         }
 
+        /// <summary>What is kept in short of a fixed withdrawal (<see cref="FixedFigures"/>) is, at the end of every test, what its row says.</summary>
+        private static List<string> KeptInShortWrongly()
+        {
+            if (DbContext.DB_BtcAttest == null) return new List<string>();
+            try
+            {
+                return BtcAttestStore.Db.GetCollection<FixedFigures>(FixedFigures.Collection).FindAll().ToList()
+                    .Select(kept => (Kept: kept, Row: BtcAttestStore.Withdrawal(kept.Ref)))
+                    .Where(k => k.Row != null && (k.Row.State != VaultWithdrawalState.Pinned || JsonConvert.SerializeObject(FixedFigures.Of(k.Row)) != JsonConvert.SerializeObject(k.Kept)))
+                    .Select(k => $"{k.Kept.Ref} ({k.Row!.State}) is kept in short as {JsonConvert.SerializeObject(k.Kept)}").ToList();
+            }
+            catch (ObjectDisposedException) { return new List<string>(); } // a test that closes the databases itself
+        }
+
         /// <summary>Every block applied by this test, in order.</summary>
         protected static readonly List<VfxBlock> AppliedBlocks = new();
 
         public virtual void Dispose()
         {
             var keptWrong = GiveBackLocksOracle.StopAndTell();
+            keptWrong.AddRange(KeptInShortWrongly());
             try { DbContext.CloseDB(); } catch { }
             KeptPaymentsCache.ClearForTests(); // nothing kept in memory of this test's stores
             (KeptPaymentsCache.MaxBytesForTests, KeptPaymentsCache.BlockMaxBytesForTests) = (null, null);

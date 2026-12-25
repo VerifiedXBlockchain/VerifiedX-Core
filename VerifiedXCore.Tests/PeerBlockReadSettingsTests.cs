@@ -41,6 +41,7 @@ namespace VerifiedXCore.Tests
         };
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void EveryReadOfAPeersBlock_UsesThePeerSettings()
         {
             var root = Path.Combine(Root(), "VerifiedXCore");

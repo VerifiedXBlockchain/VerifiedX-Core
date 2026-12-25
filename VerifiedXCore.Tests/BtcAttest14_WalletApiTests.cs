@@ -514,7 +514,7 @@ namespace VerifiedXCore.Tests
             var request = await Request(vault.Uid, 0.001M);
             var holders = await Request(vault.Uid, 0.0001M, from: _holder);   // waits behind the owner's
 
-            var card = JArray.FromObject(WalletVbtcService.GetVBTCContracts(Minter.Address)).Single(c => (string)c["scUID"]! == vault.Uid);
+            var card = JArray.FromObject(WalletVbtcService.GetVBTCContracts(Minter.Address, out _)).Single(c => (string)c["scUID"]! == vault.Uid);
             Assert.True((bool)card["attested"]!);
             Assert.False((bool)card["frozen"]!);
             Assert.Equal(vault.Address, (string)card["depositAddress"]!);        // with no local record of the vault on this node
@@ -526,7 +526,7 @@ namespace VerifiedXCore.Tests
             Assert.False((bool)open["canCancel"]!);
             Assert.Equal(Row(request, vault.Uid).Pins[0].Txid, (string)open["bitcoinTxid"]!);
 
-            var theirs = Assert.Single((JArray)JArray.FromObject(WalletVbtcService.GetVBTCContracts(_holder.Address)).Single(c => (string)c["scUID"]! == vault.Uid)["openWithdrawals"]!);
+            var theirs = Assert.Single((JArray)JArray.FromObject(WalletVbtcService.GetVBTCContracts(_holder.Address, out _)).Single(c => (string)c["scUID"]! == vault.Uid)["openWithdrawals"]!);
             Assert.Equal(holders.Hash, (string)theirs["requestHash"]!);
             Assert.True((bool)theirs["canCancel"]!);
             Assert.Equal("waiting for coins", (string)theirs["state"]!);

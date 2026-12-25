@@ -312,7 +312,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var replaced = new SortedDictionary<string, long>(StringComparer.Ordinal);
             foreach (var (coin, holders) in takeable.Where(t => spends.Contains(t.Coin.Outpoint)))
                 foreach (var holder in holders)
-                    replaced[holder.Ref] = holder.Pins.Last(p => !p.Dead).FeeSats;
+                    replaced[holder.Ref] = holder.Says.NewestFeeSats;
             if (replaced.Count == 0) { reason = "the vault's free coins cover it"; return null; } // the caller builds from free coins first
             var needed = replaced.Values.Sum() + VSize(chosen.Count);
             if (tx.FeeSats < needed)
@@ -323,7 +323,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // And a higher rate than each of them by real sizes: otherwise Bitcoin keeps whichever of them it has. Each holder's
             // transactions once, at its first coin (a holder of many of the coins was checked again for each of them).
             if (NotOutbid(tx, takeable.Where(t => spends.Contains(t.Coin.Outpoint)).SelectMany(t => t.Holders).DistinctBy(h => h.Ref, StringComparer.Ordinal)
-                    .SelectMany(h => h.Pins.Where(p => !p.Dead)), vfxHeight) is { } holding)
+                    .SelectMany(h => h.Whole(db).Pins.Where(p => !p.Dead)), vfxHeight) is { } holding)
             {
                 reason = $"at {feeRate} sat/vB it pays less per byte on Bitcoin than transaction {holding.Txid}, which holds the coins";
                 return null;
@@ -363,7 +363,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <remarks><paramref name="takeableAt"/>: the coins it may take at a fee rate, as <see cref="BtcWithdrawals.TakeableCoins"/> or
         /// <see cref="BtcWithdrawals.TakeableCoinsFor"/> gives them, from a caller that has read the vault's fixed withdrawals already.</remarks>
         public static BtcCanonicalTx? BuildSweep(VaultDepositScriptRow from, VaultDepositScriptRow to, long feeRate, long vfxHeight,
-            out List<string> takenFrom, out string? reason, LiteDatabase? db = null, Func<long, List<(VaultCoinRow Coin, List<VaultWithdrawalRow> Holders)>>? takeableAt = null)
+            out List<string> takenFrom, out string? reason, LiteDatabase? db = null, Func<long, List<(VaultCoinRow Coin, List<FixedWithdrawal> Holders)>>? takeableAt = null)
         {
             reason = null;
             takenFrom = new List<string>();
@@ -400,9 +400,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     var replaced = new SortedDictionary<string, long>(StringComparer.Ordinal);
                     foreach (var (coin, holders) in takeable.Where(t => withTaken.Inputs.Contains(t.Coin.Outpoint)))
                         foreach (var holder in holders)
-                            replaced[holder.Ref] = holder.Pins.Last(p => !p.Dead).FeeSats;
+                            replaced[holder.Ref] = holder.Says.NewestFeeSats;
                     if (replaced.Count == 0 || (withTaken.FeeSats >= replaced.Values.Sum() + VSize(withTaken.Inputs.Count)
-                        && NotOutbid(withTaken, takeable.Where(t => withTaken.Inputs.Contains(t.Coin.Outpoint)).SelectMany(t => t.Holders).SelectMany(h => h.Pins.Where(p => !p.Dead)), vfxHeight) == null))
+                        && NotOutbid(withTaken, takeable.Where(t => withTaken.Inputs.Contains(t.Coin.Outpoint)).SelectMany(t => t.Holders).SelectMany(h => h.Whole(db).Pins.Where(p => !p.Dead)), vfxHeight) == null))
                     {
                         takenFrom = replaced.Keys.ToList();
                         return withTaken;
@@ -418,24 +418,25 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// when the coins are no longer held for this withdrawal or the fee leaves too little to pay.
         /// </summary>
         public static BtcCanonicalTx? BuildReplacement(string scUID, string destinationScriptHex, long amountSats, long feeRate, IReadOnlyList<string> inputs,
-            string reference, out string? reason, LiteDatabase? db = null)
+            string reference, out string? reason, LiteDatabase? db = null, Dictionary<string, VaultCoinRow>? coins = null)
         {
             reason = null;
             if (amountSats <= 0 || feeRate <= 0) { reason = "the amount and the fee rate must be positive"; return null; }
             var vault = BtcWithdrawals.CurrentKeyRead(scUID, db); // once per pass, check or block's apply
             if (vault == null) { reason = "the vault is not watched"; return null; }
-            var chosen = HeldCoins(vault, inputs, reference, out reason, db);
+            var chosen = HeldCoins(vault, inputs, reference, out reason, db, coins);
             return chosen == null ? null : Assemble(vault, destinationScriptHex, amountSats, feeRate, chosen, out reason);
         }
 
         /// <summary>The coins of a withdrawal's newest transaction, as state holds them; null when one is no longer held for it.</summary>
-        private static List<VaultCoinRow>? HeldCoins(VaultDepositScriptRow vault, IReadOnlyList<string> inputs, string reference, out string? reason, LiteDatabase? db)
+        private static List<VaultCoinRow>? HeldCoins(VaultDepositScriptRow vault, IReadOnlyList<string> inputs, string reference, out string? reason, LiteDatabase? db,
+            Dictionary<string, VaultCoinRow>? coins = null)
         {
             reason = null;
             if (inputs == null || inputs.Count == 0 || inputs.Count > MaxInputs) { reason = "the transaction it replaces has no coins"; return null; }
 
             var chosen = new List<VaultCoinRow>();
-            var coins = BtcAttestStore.CoinsAt(inputs, db); // read at once
+            coins ??= BtcAttestStore.CoinsAt(inputs, db); // read at once
             foreach (var outpoint in inputs)
             {
                 var coin = coins.GetValueOrDefault(outpoint ?? "");
@@ -490,6 +491,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             reason = $"a fee of {feeSats} sats ({inputs} input(s) at {feeRate} sat/vB) leaves less than {DustSats} sats to pay out of {amountSats}";
             return false;
         }
+
+        /// <summary>
+        /// Whether a replacement of <paramref name="inputs"/> coins at this rate can leave an output, and one of at least
+        /// <paramref name="leastSats"/>. When not, <see cref="BuildReplacement"/> gives none that does, whatever the coins are.
+        /// </summary>
+        public static bool CanPayAtLeast(long amountSats, long feeRate, int inputs, long leastSats) =>
+            BearsItsFee(amountSats, feeRate, inputs, out var feeSats, out _) && amountSats - feeSats >= leastSats;
 
         private static BtcCanonicalTx? Assemble(VaultDepositScriptRow vault, string destinationScriptHex, long amountSats, long feeRate, List<VaultCoinRow> chosen, out string? reason)
         {

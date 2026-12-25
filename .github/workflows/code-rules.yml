@@ -1,0 +1,32 @@
+# The tests that hold the node's code itself to a rule or a list (Category=CodeRules, see CodeRulesTests). Any change can
+# break one, so they run on every pull request into devnet, and on devnet itself: two changes can each be right alone.
+
+name: Code rules
+
+on:
+  push:
+    branches: [ devnet ]
+  pull_request:
+    branches: [ devnet ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: code-rules-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  code-rules:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 6
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '6.0.x'
+
+      - name: Test
+        run: dotnet test VerifiedXCore.Tests/VerifiedXCore.Tests.csproj --nologo --filter Category=CodeRules --logger "console;verbosity=normal" -p:WarningLevel=0 -- RunConfiguration.TreatNoTestsAsError=true

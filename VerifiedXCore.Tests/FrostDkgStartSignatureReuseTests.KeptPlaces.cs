@@ -634,6 +634,87 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The key store trims a contract id and does not tell large letters from small ones, and the rules for who leads a ceremony under an id do. A start
+        /// under another spelling of an owner's id is refused, so its key is never filed under that id, whoever leads it; so is one under no id.
+        /// The owner's own start under it, and a re-key's under the id of its new key, are taken as before.
+        /// </summary>
+        [Theory]
+        [InlineData("a space behind")]
+        [InlineData("a space before")]
+        [InlineData("a line break behind")]
+        [InlineData("a space that does not break")]
+        [InlineData("one large letter")]
+        [InlineData("large letters")]
+        [InlineData("another alphabet")]
+        [InlineData("empty")]
+        [InlineData("none")]
+        [InlineData("a space alone")]
+        public async Task AStartUnderAnotherSpellingOfAnOwnersId_IsRefused(string spelling)
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var (owner, other) = (Signers[3], Signers[2]);
+            using var room = new FewPlaces(owner.Address) { Paid = 0M };
+            string uid;
+            do uid = FrostDkgAttestation.NewContractUid(owner.Address); while (!uid.Any(char.IsLetter));
+            var letter = uid.First(char.IsLetter);
+            var at = uid.IndexOf(letter);
+            var spelled = spelling switch
+            {
+                "a space behind" => uid + " ",
+                "a space before" => " " + uid,
+                "a line break behind" => uid + "\n",
+                "a space that does not break" => uid + "\u00a0",
+                "one large letter" => uid[..at] + char.ToUpperInvariant(letter) + uid[(at + 1)..],
+                "large letters" => uid.ToUpperInvariant(),
+                "another alphabet" => uid + "\u0660",
+                "empty" => "",
+                "a space alone" => " ",
+                _ => null,
+            };
+            foreach (var leader in new[] { other, owner })
+            {
+                var (status, body) = await TryStart(server, StartedFrom, NetworkStart(spelled!, leader));
+                Assert.True(status == HttpStatusCode.BadRequest, $"{(int)status} {body}");
+                Assert.Contains("Invalid SmartContractUID", body);
+            }
+            Assert.Empty(FrostSessionStorage.DKGSessions);
+            await Taken(server, NetworkStart(uid, owner));
+            Assert.True(FrostSessionStorage.IsDkgContractUid(FrostDkgAttestation.NewContractUid()));
+        }
+
+        /// <summary>
+        /// No id that a start is taken under is an owner's id to the key store, but that id itself: not with one character more anywhere, a hyphen and an
+        /// apostrophe among them, nor with another in the place of one. Compared as the store of a node does it (en-US, set by Program.Main).
+        /// </summary>
+        [Fact]
+        public void NoOtherIdThatAStartIsTakenUnder_IsAnOwnersIdToTheKeyStore()
+        {
+            var asANodeDoes = new LiteDB.Collation(1033, System.Globalization.CompareOptions.IgnoreCase);
+            var owner = Signers[3].Address;
+            var taken = 0;
+            foreach (var id in new[] { FrostDkgAttestation.NewContractUid(), FrostDkgAttestation.NewContractUid(owner), FrostDkgAttestation.NewContractUid() + "123456" })   // the last as a re-key's
+                for (var at = 0; at <= id.Length; at++)
+                    for (var c = (char)1; c < 128; c++)
+                        foreach (var other in new[] { id.Insert(at, c.ToString()), at < id.Length ? id[..at] + c + id[(at + 1)..] : id })
+                        {
+                            if (other == id || !FrostSessionStorage.IsDkgContractUid(other)) continue;
+                            taken++;
+                            Assert.True(asANodeDoes.Compare(id, other) != 0, $"{other} is taken for {id}");
+                        }
+            Assert.True(taken > 20_000, $"{taken} were looked at");
+
+            // Through the store itself: a share filed first under the id with a mark in it leaves the owner's id free, and each is found under its own.
+            var (uid, validator) = (FrostDkgAttestation.NewContractUid(owner), Signers[0].Address);
+            FrostValidatorKeyStore Share(string under, string group) => new() { SmartContractUID = under, ValidatorAddress = validator, KeyPackage = "key of " + group, GroupPublicKey = group, PubkeyPackage = "{}", ParticipantOrderJson = "[]" };
+            var ids = new[] { uid.Insert(7, "-"), uid + "-", uid.Insert(7, "'"), uid + "'", uid.Insert(33, ":"), uid };
+            for (var i = 0; i < ids.Length; i++) Assert.True(FrostValidatorKeyStore.SaveKeyPackage(Share(ids[i], "group-" + i)), ids[i]);
+            for (var i = 0; i < ids.Length; i++) Assert.Equal("group-" + i, FrostValidatorKeyStore.GetKeyPackage(ids[i], validator)?.GroupPublicKey);
+            Assert.False(FrostValidatorKeyStore.SaveKeyPackage(Share(uid.ToUpperInvariant(), "group-large")));   // as a store that takes two for one answers
+        }
+
+        /// <summary>
         /// Rows this validator cannot use, a start and a kept place without an id, starts without a leader: a restart comes to its end, what else is
         /// written down is known, and an owner's start is taken after it. Nor does what cannot be read at all keep the server from starting.
         /// </summary>
@@ -1378,18 +1459,19 @@ namespace VerifiedXCore.Tests
             public readonly System.Collections.Concurrent.ConcurrentQueue<(string By, FrostDKGStartRequest? Start, FrostDKGAbortRequest? Abort)> Came = new();
 
             private readonly string _busyAt;
+            private readonly string? _rekeyOf;
             private readonly TaskCompletionSource _resultGiven = new(TaskCreationOptions.RunContinuationsAsynchronously);
             /// <summary>Where a start or an abort goes that is sent to the one that sits out.</summary>
             public Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>? Here;
 
-            public AWholeCeremony(IEnumerable<V> signers, V? sitsOut = null, string busyAt = "result")
+            public AWholeCeremony(IEnumerable<V> signers, V? sitsOut = null, string busyAt = "result", string? rekeyOf = null)
             {
-                (_sitsOut, _busyAt) = (sitsOut, busyAt);
+                (_sitsOut, _busyAt, _rekeyOf) = (sitsOut, busyAt, rekeyOf);
                 _signers = signers.OrderBy(s => s.Address, StringComparer.Ordinal).ToList();
                 Older = _signers[1].Address;
                 var addresses = _signers.Select(s => s.Address).ToList();
                 var ids = FrostStartup.BuildAddressToIdentifierMap(addresses);
-                var threshold = (ushort)FrostDkgAttestation.CeremonyThreshold(addresses.Count, 51, null);
+                var threshold = (ushort)FrostDkgAttestation.CeremonyThreshold(addresses.Count, 51, rekeyOf);
                 var secrets = new Dictionary<string, string>();
                 foreach (var a in addresses) (_commitments[a], secrets[a], _) = FrostNative.DKGRound1Generate((ushort)Convert.ToInt32(ids[a], 16), (ushort)addresses.Count, threshold);
                 string OthersOf(string a) => new Newtonsoft.Json.Linq.JObject(addresses.Where(o => o != a).Select(o => new Newtonsoft.Json.Linq.JProperty(ids[o], Newtonsoft.Json.Linq.JToken.Parse(_commitments[o])))).ToString(Formatting.None);
@@ -1435,7 +1517,7 @@ namespace VerifiedXCore.Tests
                             Attestation = new FrostDkgAttestation.Attestation
                             {
                                 ValidatorAddress = by.Address,
-                                Signature = SignedBy(by, FrostDkgAttestation.Message(_start!.SmartContractUID, _groupKey, _taproot, _start.LeaderAddress, FrostDkgAttestation.CeremonyThreshold(_signers.Count, 51, null), _commitments.Keys.ToList())),
+                                Signature = SignedBy(by, FrostDkgAttestation.Message(_start!.SmartContractUID, _groupKey, _taproot, _start.LeaderAddress, FrostDkgAttestation.CeremonyThreshold(_signers.Count, 51, _rekeyOf), _commitments.Keys.ToList(), _rekeyOf)),
                             },
                         };
                         break;
@@ -1521,6 +1603,90 @@ namespace VerifiedXCore.Tests
                 });
                 Assert.All(came.Where(c => c.By != sitsOut.Address && c.Start != null), c => Assert.DoesNotContain(sitsOut.Address, c.Start!.ParticipantAddresses));
                 Assert.True(came.IndexOf(itsOwn[1]) < came.FindIndex(c => c.Start?.SessionId == signed[2].SessionId), "given up after the next attempt began");
+            }
+            finally
+            {
+                (FrostMPCService.SigningHttpForTests, FrostMPCService.CeremonyHttpForTests) = (prior, priorCeremony);
+                (Globals.FrostFFIAvailable, Globals.BTCNetwork) = (priorLibrary, priorNetwork);
+                FrostMPCService.RecentDkgFailures.Clear();
+            }
+        }
+
+        /// <summary>
+        /// A re-key pays no fee, and has its place kept by its leader's turn: a start of it goes to the validator that sits out beside each attempt,
+        /// from the first one on, as the turn has passed on by the later ones. All of them are told once it has its key.
+        /// </summary>
+        [Fact]
+        public async Task TheCoordinator_HoldsAReKeysPlaces_AndGivesThemBackOnceItHasItsKey()
+        {
+            using var server = await ParticipantServer();                                   // the validators' registered keys
+            using var gate = Gate(atTheHeight: true);
+            var (leader, sitsOut, uid) = (Signers[3], Signers[2], FrostDkgAttestation.NewContractUid(Signers[3].Address));
+            var signed = Attempts(leader, uid, 8);
+            var (prior, priorCeremony, priorLibrary, priorNetwork) = (FrostMPCService.SigningHttpForTests, FrostMPCService.CeremonyHttpForTests, Globals.FrostFFIAvailable, Globals.BTCNetwork);
+            try
+            {
+                var ceremony = new AWholeCeremony(Signers.Where(s => s != sitsOut), sitsOut, busyAt: "never", rekeyOf: "vault");
+                (Globals.FrostFFIAvailable, Globals.BTCNetwork) = (true, FrostDkgAttestation.ConsensusNetwork);
+                FrostMPCService.RecentDkgFailures.Clear();
+                FrostMPCService.RecentDkgFailures[sitsOut.Address] = (long.MaxValue, "did not finish the key ceremony");
+                FrostMPCService.SigningHttpForTests = FrostMPCService.CeremonyHttpForTests = new HttpClient(ceremony) { Timeout = TimeSpan.FromSeconds(10) };
+                var run = await FrostMPCService.CoordinateDKGCeremony(uid, leader.Address, ceremony.Validators(), 51, preSignedAuths: signed, participantShortfall: k => k >= 3 ? null : $"Only {k}", rekeyOf: "vault");
+                Assert.True(run.Result != null, $"{run.Error} {string.Join("; ", run.Excluded.Values)}");
+                Assert.Equal((2, 3), (run.Attempts, run.Result!.ParticipantAddresses.Count));
+                Assert.All(ceremony.Came.Where(c => c.Start != null), c => Assert.Equal("vault", c.Start!.RekeyOf));
+                Assert.Equal(signed.Take(2).Select(s => s.SessionId), ceremony.Came.Where(c => c.By == sitsOut.Address && c.Start != null).Select(c => c.Start!.SessionId).Distinct()); // one that is full is asked again for a while
+                var told = ceremony.Validators().Select(v => v.ValidatorAddress).Where(a => a != ceremony.Older).OrderBy(a => a, StringComparer.Ordinal).ToList();
+                List<string> Told() => ceremony.Came.Where(c => c.Abort is { Finished: true } && c.Abort.SessionId == signed[1].SessionId).Select(c => c.By).OrderBy(a => a, StringComparer.Ordinal).ToList();
+                SpinWait.SpinUntil(() => Told().Count >= told.Count, TimeSpan.FromSeconds(10));
+                Assert.Equal(told, Told());
+            }
+            finally
+            {
+                (FrostMPCService.SigningHttpForTests, FrostMPCService.CeremonyHttpForTests) = (prior, priorCeremony);
+                (Globals.FrostFFIAvailable, Globals.BTCNetwork) = (priorLibrary, priorNetwork);
+                FrostMPCService.RecentDkgFailures.Clear();
+            }
+        }
+
+        private sealed class OneGivesNoCommitment : DelegatingHandler
+        {
+            public OneGivesNoCommitment(HttpMessageHandler inner) : base(inner) { }
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel) =>
+                request.RequestUri!.Host.EndsWith(".1", StringComparison.Ordinal) && request.RequestUri.AbsolutePath.Contains("/round1", StringComparison.Ordinal)
+                    ? Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError) { Content = new StringContent("no") }) : base.SendAsync(request, cancel);
+        }
+
+        /// <summary>
+        /// A re-key that ends without its key leaves its vault to the next leader, and its places at once to whoever needs them: all that took its last start
+        /// are told. The places of a creation that ends so stay its owner's, who may begin again with the fee it paid.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task TheCoordinator_GivesTheReKeysPlacesBack_WhenItEndsWithoutItsKey(bool rekey)
+        {
+            using var server = await ParticipantServer();                                   // the validators' registered keys
+            using var gate = Gate(atTheHeight: true);
+            var (leader, uid) = (Signers[3], FrostDkgAttestation.NewContractUid(Signers[3].Address));
+            var signed = Attempts(leader, uid, 8);
+            var (prior, priorCeremony, priorLibrary, priorNetwork) = (FrostMPCService.SigningHttpForTests, FrostMPCService.CeremonyHttpForTests, Globals.FrostFFIAvailable, Globals.BTCNetwork);
+            try
+            {
+                var ceremony = new AWholeCeremony(Signers, rekeyOf: rekey ? "vault" : null);
+                (Globals.FrostFFIAvailable, Globals.BTCNetwork) = (true, FrostDkgAttestation.ConsensusNetwork);
+                FrostMPCService.RecentDkgFailures.Clear();
+                FrostMPCService.SigningHttpForTests = FrostMPCService.CeremonyHttpForTests = new HttpClient(new OneGivesNoCommitment(ceremony)) { Timeout = TimeSpan.FromSeconds(10) };
+                var run = await FrostMPCService.CoordinateDKGCeremony(uid, leader.Address, ceremony.Validators(), 51, preSignedAuths: signed, participantShortfall: k => k >= Signers.Count ? null : $"Only {k}", rekeyOf: rekey ? "vault" : null);
+                Assert.Null(run.Result);
+                Assert.Equal(1, run.Attempts);
+                var took = rekey ? Signers.Select(s => s.Address).Where(a => a != ceremony.Older).OrderBy(a => a, StringComparer.Ordinal).ToList() : new List<string>(); // one of an older version keeps none
+                List<string> Told() => ceremony.Came.Where(c => c.Abort is { Finished: true } && c.Abort.SessionId == signed[0].SessionId).Select(c => c.By).OrderBy(a => a, StringComparer.Ordinal).ToList();
+                if (rekey) SpinWait.SpinUntil(() => Told().Count >= took.Count, TimeSpan.FromSeconds(10)); else await Task.Delay(1000);
+                Assert.Equal(took, Told());
+                Assert.Equal(Signers.Count, ceremony.Came.Count(c => c.Abort is { Finished: false }));
+                // A validator that knows nothing of the start sees by the vault whether its owner may end it.
+                Assert.All(ceremony.Came.Where(c => c.Abort != null), c => Assert.Equal(rekey ? "vault" : null, c.Abort!.RekeyOf));
             }
             finally
             {

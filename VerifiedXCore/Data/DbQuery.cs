@@ -12,6 +12,8 @@ namespace VerifiedXCore.Data
     internal static class DbQuery
     {
         public static BsonExpression EQ(string field, BsonValue value) => BsonExpression.Create(field + " = @0", value);
+        /// <summary>One of the values <paramref name="field"/> gives, an expression over a list, is <paramref name="value"/>.</summary>
+        public static BsonExpression AnyEQ(string field, BsonValue value) => BsonExpression.Create(field + " ANY = @0", value);
         public static BsonExpression GT(string field, BsonValue value) => BsonExpression.Create(field + " > @0", value);
         public static BsonExpression GTE(string field, BsonValue value) => BsonExpression.Create(field + " >= @0", value);
         public static BsonExpression LT(string field, BsonValue value) => BsonExpression.Create(field + " < @0", value);

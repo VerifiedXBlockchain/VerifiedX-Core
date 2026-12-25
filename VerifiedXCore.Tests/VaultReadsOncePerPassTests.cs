@@ -271,7 +271,7 @@ namespace VerifiedXCore.Tests
             // The block start judged all twenty against the vault's keys read once; judged one at a time, each read them twice.
             Assert.True(keyRows < waiting * keys, $"{keyRows} key rows read by a block start judging {waiting} kept requests");
             Assert.All(requests, r => Assert.Equal(VaultWithdrawalState.Waiting, Row(r, vault.Uid).State));
-            var pinned = BtcAttestStore.WithdrawalsOf(vault.Uid, VaultWithdrawalState.Pinned);
+            var pinned = FixedWithdrawal.OfVault(vault.Uid);
             Assert.All(requests, r => Assert.True(BtcWithdrawals.KeptForTakeoverUntil(Row(r, vault.Uid), pinned, height + 1) > height + 1));
         }
 

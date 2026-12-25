@@ -206,6 +206,44 @@ namespace VerifiedXCore.Tests
             finally { SignatureService.BeforeVerifyForTests = prior; }
         }
 
+        /// <summary>
+        /// Whether the committee keeps votes out of blocks, asked by every probe of the tip. With no vote held for a newer checkpoint not
+        /// one seat is read; with a vote held the voters are read once for the tip; asked again nothing is.
+        /// </summary>
+        [Theory]
+        [InlineData(4, false)]
+        [InlineData(512, false)]
+        [InlineData(4, true)]
+        [InlineData(512, true)]
+        public async Task WhetherTheCommitteeCensors_IsReadOnceForATip_HoweverManySeats(int seats, bool voteHeld)
+        {
+            var prior = Globals.FinalityEnforceHeight;
+            try
+            {
+                Globals.FinalityEnforceHeight = 600;
+                Finality.ResetCensorshipForTests();
+                await ApplyThrough(661);
+                Grown(seats, 1);
+                CheckpointRows.Update(new FinalityCheckpointRow { Epoch = 60, Hash = Hex(600), Justified = true, JustifiedBySource = 60, Final = true });
+                Assert.Equal(seats, Finality.VotersFor(60).Count);
+                if (voteHeld) Hold(Vote(_seats[0], 60, 65));
+                var (reads, blocks) = (BridgeStoreReads.OpenAttestation(), BridgeStoreReads.OpenBlocks());
+                List<BridgeStoreReads.Read> ofBlocks = null!;
+                List<BridgeStoreReads.Read> Asked() => reads.During(() => ofBlocks = blocks.During(() => Assert.Null(Finality.CommitteeCensorsVotes(661))));
+                var first = Asked();
+                if (voteHeld) Assert.InRange(first.Count(r => r.Collection == ValidatorSeats.Collection), seats, seats + 1);
+                else Assert.DoesNotContain(first, r => r.Collection == ValidatorSeats.Collection);
+                Assert.Equal(voteHeld ? 1 : 0, ofBlocks.Count);
+                Assert.All(ofBlocks, b => Assert.Equal("Hash,Height", b.Fields));
+                for (var again = 0; again < 3; again++)
+                {
+                    Assert.Empty(Asked());
+                    Assert.Empty(ofBlocks);
+                }
+            }
+            finally { Globals.FinalityEnforceHeight = prior; }
+        }
+
         [Fact]
         public void TheNewestCheckpoints_AreOneRowEach_HoweverManyThereAre()
         {

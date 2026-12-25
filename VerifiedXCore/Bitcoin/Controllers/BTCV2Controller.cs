@@ -958,29 +958,36 @@ namespace VerifiedXCore.Bitcoin.Controllers
         }
 
         /// <summary>
-        /// Get ALL vbtc balances and Contract IDs
+        /// Get ALL vbtc balances and Contract IDs. One answer goes over as many contracts as it can in a set time: when more are left it says
+        /// Complete = false, and the same call with after = its Next goes on from there (TotalBalance is that of the contracts it lists).
         /// </summary>
         /// <param name="address"></param>
+        /// <param name="after">Optional: the Next of the answer before</param>
         /// <returns></returns>
         [HttpGet("GetAllvBTCBalances/{address}")]
         [ProducesResponseType(typeof(SwaggerResponse), StatusCodes.Status200OK)]
-        public async Task<string> GetvBTCBalance(string address)
+        public async Task<string> GetvBTCBalance(string address, [FromQuery] long after = 0)
         {
-            var scs = SmartContractStateTrei.GetvBTCSmartContracts(address);
-            if(scs == null)
-                return JsonConvert.SerializeObject(new { Success = true, Message = $"", TotalBalance = 0.0M, SmartContractList = new List<object>() });
-
+            var share = VerifiedXCore.Bitcoin.Services.VBTCChainView.PassShare.OfItsVaults(inParts: true);
+            var last = after;
+            long? next = null;
             decimal totalBalance = 0.0M;
-            var contractBalanceList = new List<object>();
+            var (contractBalanceList, held) = (new List<object>(), new List<object>()); // the address's own come first
             var processedContractUIDs = new HashSet<string>(); // Track processed contracts
 
-            var client = await Bitcoin.ElectrumXClient();
+            Client? client = null;
 
-            if(client == null)
-                return JsonConvert.SerializeObject(new { Success = false, Message = $"Could not connect to bitcoin network. Please ensure you are not blocking connections to the BTC Network.", TotalBalance = 0.0M, SmartContractList = new List<object>() });
-
-            foreach (var scState in scs)
+            foreach (var (id, scState) in SmartContractStateTrei.GetvBTCSmartContracts(address, after))
             {
+                if (!share.Another()) { next = last; break; }
+                last = id;
+                if (scState == null) continue;
+
+                client ??= await share.NotCounting(Bitcoin.ElectrumXClient());
+
+                if(client == null)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = $"Could not connect to bitcoin network. Please ensure you are not blocking connections to the BTC Network.", TotalBalance = 0.0M, SmartContractList = new List<object>() });
+
                 try
                 {
                     string scUID = scState.SmartContractUID;
@@ -997,9 +1004,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     // Calculate balance from transactions
                     if (VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.HasLedger(scState))
                     {
-                        var transactions = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Rows(scState)
-                            .Where(x => x.FromAddress == address || x.ToAddress == address)
-                            .ToList();
+                        var transactions = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.RowsNaming(scState, address);
 
                         if (transactions.Any())
                         {
@@ -1026,7 +1031,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                                 {
                                     if (client != null)
                                     {
-                                        var btcChainBalance = await client.GetBalance(tknz.DepositAddress, false);
+                                        var btcChainBalance = await share.NotCounting(client.GetBalance(tknz.DepositAddress, false));
                                         if (btcChainBalance != null)
                                         {
                                             balance += btcChainBalance.Confirmed / 100_000_000M;
@@ -1037,7 +1042,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                         }
 
                         totalBalance += balance;
-                        contractBalanceList.Add(new
+                        (isOwner ? contractBalanceList : held).Add(new
                         {
                             SmartContractUID = scUID,
                             Balance = balance,
@@ -1047,7 +1052,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 }
                 catch(Exception ex)
                 {
-                    contractBalanceList.Add(new
+                    (address == scState.OwnerAddress ? contractBalanceList : held).Add(new
                     {
                         SmartContractUID = scState.SmartContractUID,
                         Balance = 0.0M,
@@ -1059,9 +1064,11 @@ namespace VerifiedXCore.Bitcoin.Controllers
             return JsonConvert.SerializeObject(new
             {
                 Success = true,
-                Message = "",
+                Message = next == null ? "" : $"There are more: ask again with after={next}",
                 TotalBalance = totalBalance,
-                SmartContractList = contractBalanceList
+                SmartContractList = contractBalanceList.Concat(held),
+                Complete = next == null,
+                Next = next
             });
         }
 

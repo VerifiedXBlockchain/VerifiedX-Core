@@ -72,6 +72,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
+        [Trait("Category", "CodeRules")]
         [InlineData("Program.cs", "Globals.Nodes.Values")]
         [InlineData("Services/ValidatorService.cs", "Globals.ValidatorNodes.Values")]
         public void Lag_eviction_measures_against_the_network_height(string file, string peers)
@@ -83,6 +84,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void The_startup_sync_waits_while_more_than_5_above_the_network_height()
         {
             // Whether it is synced is StartupSyncCheckTests'; both it and the ahead-of-the-network wait read the network height.
