@@ -99,6 +99,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             public long AllKeys;
             public long SeenFrom;
+            /// <summary>Of a large vault's payments since a mark (<see cref="HoldChanged"/>): the payment writes they were read under.</summary>
+            public long Writes;
             public KeptSet Set = new();
             public long Bytes;
             public LinkedListNode<string> Use = null!;
@@ -150,13 +152,62 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static long WritesVersion { get { lock (Gate) return _writes; } }
 
         /// <summary>
-        /// The block's apply ended (StateData.UpdateTreis): what it read of each vault's payments, held for its matching only, is let go.
+        /// The block's apply ended (StateData.UpdateTreis): what it read of each vault's payments, held for its matching only, is let go,
+        /// and so are the views of the last destination each kept vault was asked for (<see cref="Reduced"/>), which no limit counts.
         /// What is kept from block to block, packed, stays.
         /// </summary>
         public static void BlockEnded()
         {
-            lock (Gate) ClearBlock();
+            lock (Gate)
+            {
+                ClearBlock();
+                foreach (var set in _withViews) set.Last = null;
+                _withViews.Clear();
+            }
         }
+
+        /// <summary>The sets holding the views of their last destination (<see cref="KeptSet.Last"/>), let go when the block ends.</summary>
+        private static readonly List<KeptSet> _withViews = new();
+
+        /// <summary>Tests only: how many sets hold the views of their last destination.</summary>
+        internal static int SetsWithViewsForTests { get { lock (Gate) return _withViews.Count(s => s.Last != null); } }
+
+        /// <summary>
+        /// A large vault's payments written since a mark (BtcWithdrawals.ChangedForMark), held for the block <paramref name="vfxHeight"/> under
+        /// <paramref name="key"/> while no payment is written: with the block's reads, within <see cref="BlockMaxBytes"/>, the least recently
+        /// used let go first and none held that alone is more. Let go when the block ends. Null when not held: it is read again, the same.
+        /// </summary>
+        internal static KeptSet? ChangedHeld(string key, long vfxHeight)
+        {
+            lock (Gate)
+            {
+                if (vfxHeight != _blockHeight || !_thisBlock.TryGetValue(ChangedKey(key), out var held)) return null;
+                if (held.Writes != _writes) { RemoveBlock(ChangedKey(key)); return null; }
+                _blockUses.Remove(held.Use);
+                _blockUses.AddLast(held.Use);
+                return held.Set;
+            }
+        }
+
+        /// <summary>Holds a large vault's payments since a mark for its block (<see cref="ChangedHeld"/>), read while <paramref name="writes"/> was <see cref="WritesVersion"/>.</summary>
+        internal static void HoldChanged(string key, long vfxHeight, long writes, KeptSet set)
+        {
+            lock (Gate)
+            {
+                if (vfxHeight != _blockHeight) { var height = vfxHeight; ClearBlock(); _blockHeight = height; }
+                if (writes != _writes) return;
+                var bytes = EntryBytes + set.Payments.Sum(p => BytesOf(p) + p.Outputs.Bytes);
+                RemoveBlock(ChangedKey(key));
+                while (_blockBytes + bytes > BlockLimit && _blockUses.First is { } least) RemoveBlock(least.Value);
+                if (bytes > BlockLimit) return;
+                _thisBlock[ChangedKey(key)] = new BlockEntry { Writes = writes, Set = set, Bytes = bytes, Use = _blockUses.AddLast(ChangedKey(key)) };
+                _blockBytes += bytes;
+                BlockPeakBytesForTests = Math.Max(BlockPeakBytesForTests, _blockBytes);
+            }
+        }
+
+        /// <summary>Where a large vault's payments since a mark are held among the block's reads: never a vault's key (those are the store's collation keys).</summary>
+        private static string ChangedKey(string key) => "changed|" + key;
 
         private static void ClearBlock() { _thisBlock.Clear(); _blockUses.Clear(); _blockBytes = 0; _blockHeight = long.MinValue; }
 
@@ -374,6 +425,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         PackedOrigin = payment,
                     });
                 }
+                if (set.Last == null) _withViews.Add(set);
                 set.Last = (destination, ownScripts, _writes, views);
                 return views;
             }
@@ -671,7 +723,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Nothing is kept: a store is opened or closed (BtcAttestStore.EnsureIndexes, DbContext.CloseDB), and in tests.</summary>
         internal static void ForgetAll()
         {
-            lock (Gate) { _byVault.Clear(); _byTxid.Clear(); _uses.Clear(); ClearBlock(); BlockPeakBytesForTests = 0; TurnPeakBytesForTests = 0; _bytes = 0; _writes++; _indexBytes = 0; }
+            lock (Gate) { _byVault.Clear(); _byTxid.Clear(); _uses.Clear(); ClearBlock(); BlockPeakBytesForTests = 0; TurnPeakBytesForTests = 0; _bytes = 0; _writes++; _indexBytes = 0; foreach (var set in _withViews) set.Last = null; _withViews.Clear(); }
         }
 
         /// <summary>Tests only: nothing is kept (<see cref="ForgetAll"/>).</summary>

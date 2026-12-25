@@ -96,7 +96,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return shortSats <= mark.ShortSats && figure.BackingSats >= mark.BackingSats;
         }
 
-        [ThreadStatic] private static Dictionary<string, (long Version, KeptPaymentsCache.KeptSet? Set, long Units)>? _changedReads;
+        /// <summary>
+        /// What reading a mark's payments since found, while no payment is written: how much was read, and whether it was too much. The
+        /// payments themselves are held for the block with its other reads (KeptPaymentsCache.HoldChanged), within its limit.
+        /// </summary>
+        [ThreadStatic] private static Dictionary<string, (long Version, bool TooMany, long Units)>? _changedReads;
 
         /// <summary>
         /// A large vault's row with a standing mark: the payments written since its mark's block (that block included: a report in it
@@ -116,17 +120,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var mark = row.MatchMark!;
             var seenFrom = vfxHeight - BtcAttestRules.RememberedPaymentBlocks;
             readKey = $"{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(db ?? BtcAttestStore.Db)}|{vfxHeight}|{seenFrom}|{mark.Height}|{row.SmartContractUID}";
-            var reads = _changedReads ??= new Dictionary<string, (long, KeptPaymentsCache.KeptSet?, long)>(StringComparer.Ordinal);
-            if (!reads.TryGetValue(readKey, out var known) || known.Version != KeptPaymentsCache.WritesVersion)
+            var reads = _changedReads ??= new Dictionary<string, (long, bool, long)>(StringComparer.Ordinal);
+            KeptPaymentsCache.KeptSet? set = null;
+            if (!reads.TryGetValue(readKey, out var known) || known.Version != KeptPaymentsCache.WritesVersion
+                || !known.TooMany && (set = KeptPaymentsCache.ChangedHeld(readKey, vfxHeight)) == null)
             {
+                // Read, or read again when the block let go of what it held (the same payments while none is written).
                 if (reads.Count > 1_000) reads.Clear();
                 var after = LargeRuleOffForTests == "sameBlock" ? mark.Height : mark.Height - 1;
-                var set = KeptPaymentsCache.ChangedSince(row.SmartContractUID, after, seenFrom, LargeUnits, db, out var units);
-                reads[readKey] = known = (KeptPaymentsCache.WritesVersion, set, units);
+                var writes = KeptPaymentsCache.WritesVersion;
+                set = KeptPaymentsCache.ChangedSince(row.SmartContractUID, after, seenFrom, LargeUnits, db, out var units);
+                reads[readKey] = known = (writes, set == null, units);
+                if (set != null) KeptPaymentsCache.HoldChanged(readKey, vfxHeight, writes, set);
             }
             unitsRead = known.Units;
-            if (known.Set == null && LargeRuleOffForTests != "tooMany") VoidMark(row, vfxHeight, db);
-            return known.Set;
+            if (known.TooMany && LargeRuleOffForTests != "tooMany") VoidMark(row, vfxHeight, db);
+            return set;
         }
 
         /// <summary>What reading the payments written since a mark counts for the vault's share of the block's budget: as any read of payments, once a pass.</summary>
