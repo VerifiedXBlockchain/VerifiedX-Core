@@ -557,7 +557,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 var fromHeight = Math.Max(0, toHeight - RECOVERY_SCAN_BLOCKS);
 
                 var blocks = BlockchainData.GetBlocks();
-                foreach (var block in blocks.Find(LiteDB.Query.Between("Height", fromHeight, toHeight)))
+                foreach (var block in blocks.Find(DbQuery.Between("Height", fromHeight, toHeight)))
                 {
                     if (block.Transactions == null)
                         continue;

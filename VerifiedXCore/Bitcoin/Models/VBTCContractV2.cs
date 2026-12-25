@@ -162,24 +162,24 @@ namespace VerifiedXCore.Bitcoin.Models
                             VBTCContractV2 contract = new VBTCContractV2
                             {
                                 SmartContractUID = scMain.SmartContractUID,
-                                OwnerAddress = vfxAddress ?? scMain.MinterAddress,
-                                DepositAddress = tknz.DepositAddress,
+                                OwnerAddress = RecordedText(vfxAddress ?? scMain.MinterAddress),
+                                DepositAddress = RecordedText(tknz.DepositAddress),
                                 Balance = 0, // Initial balance is 0, calculated from state trei
-                                ValidatorAddressesSnapshot = tknz.ValidatorAddressesSnapshot ?? new List<string>(),
-                                FrostGroupPublicKey = tknz.FrostGroupPublicKey,
+                                ValidatorAddressesSnapshot = RecordedValidators(tknz.ValidatorAddressesSnapshot),
+                                FrostGroupPublicKey = RecordedText(tknz.FrostGroupPublicKey),
                                 RequiredThreshold = tknz.RequiredThreshold,
-                                DKGProof = tknz.DKGProof,
+                                DKGProof = null, // read from the chain's vault where it is shown (see RecordedValidators)
                                 ProofBlockHeight = tknz.ProofBlockHeight,
                                 // Phase 5: Initialize threshold tracking
                                 LastValidatorActivityBlock = tknz.ProofBlockHeight, // DKG completion is first activity
-                                TotalRegisteredValidators = tknz.ValidatorAddressesSnapshot?.Count ?? 0,
+                                TotalRegisteredValidators = RecordedValidators(tknz.ValidatorAddressesSnapshot).Count,
                                 OriginalThreshold = 51,
                                 WithdrawalStatus = VBTCWithdrawalStatus.None,
                                 WithdrawalHistory = new List<VBTCWithdrawalHistory>(),
                                 // S3C (§5.4): mirror the decoded feature so the local record
                                 // matches state-trei (drives bridge gate + disclosure on any node).
                                 IsS3C = tknz.IsS3C,
-                                LinkedContractUID = tknz.LinkedContractUID
+                                LinkedContractUID = RecordedLinkedId(tknz.LinkedContractUID)
                             };
                             contracts.InsertSafe(contract);
                         }
@@ -348,31 +348,120 @@ namespace VerifiedXCore.Bitcoin.Models
         }
 
         /// <summary>
-        /// Writes what a vault says of itself (deposit address, validators, FROST group key, threshold, proof, S3C setting, linked
-        /// contract) over those fields of its record, in place: nothing else of the record changes, so a withdrawal saved
-        /// meanwhile stays. Never over a record of a vault this node made or expects (its creating transaction or its FROST
-        /// package is there): its key is what this node expects the chain's to be, and is compared with it. The condition and
-        /// the write are one update of the store. Whether a record was written.
+        /// A vault's validator list as a record keeps it: each name once, in the order the contract names them, and at most as many
+        /// as a key ceremony can have (FrostDkgAttestation.MaxParticipants). The chain compares the list with the ceremony's
+        /// participants after dropping repeats (FrostDkgAttestation.Canonical), so an honest list is kept exactly as it is, and
+        /// one padded with repeated names cannot make the record any larger than its ceremony. A list that repeats a name is kept
+        /// in the canonical order, as the signers read such a list (FrostMPCService.ResolveAggregationOrder).
+        /// The record keeps no key ceremony proof either: no code reads it from the record, and where it is shown
+        /// (GetContractDetails) it is read from the chain's vault. A record an earlier build wrote with a proof, or with a list
+        /// that repeats names, is brought to this form by the start's backfill (<see cref="KeepBounded"/>).
         /// </summary>
-        public static bool SetVaultFieldsFrom(string smartContractUID, TokenizationV2Feature vault)
+        internal static List<string> RecordedValidators(List<string>? validators)
+        {
+            var named = (validators ?? new List<string>()).Where(a => !string.IsNullOrEmpty(a) && a.Length <= MaxRecordedText).ToList();
+            var once = named.Distinct(StringComparer.Ordinal).ToList();
+            if (once.Count != named.Count)
+                once = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.Canonical(once);
+            return once.Take(VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.MaxParticipants).ToList();
+        }
+
+        /// <summary>
+        /// The longest address, key or validator name a record keeps (characters). A vault's own are far shorter: a VFX address is
+        /// 34 characters, a Taproot address 62, a group key 64 or 66 hex digits; a validator's name is an eligible validator's
+        /// address (FrostDkgAttestation). So with RecordedValidators every text a record takes from a vault's code has a bound,
+        /// a few kilobytes in all and at most about 64 KB, whatever the code computes.
+        /// </summary>
+        internal const int MaxRecordedText = 128;
+
+        /// <summary>A vault's address or key as a record keeps it: one longer than <see cref="MaxRecordedText"/> names nothing, and is not kept.</summary>
+        internal static string? RecordedText(string? text) => text is { Length: > MaxRecordedText } ? null : text;
+
+        /// <summary>
+        /// The linked contract's id as a record keeps it: one longer than any id the chain can hold a contract under
+        /// (SmartContractData.MaxChainIdBytes) names no contract, and is not kept. Vault creation refuses such an id from
+        /// Globals.ContractTextBoundHeight; one made before it would otherwise sit in the record whole, loaded at every start.
+        /// </summary>
+        internal static string? RecordedLinkedId(string? linked) =>
+            linked != null && !SmartContractMain.SmartContractData.IdTheChainCanHold(linked) ? null : linked;
+
+        /// <summary>Whether a record is already in the form a record keeps (no proof, each name once, bounded texts, its owner too).</summary>
+        internal static bool IsBounded(VBTCContractV2 record) =>
+            VaultFieldsBounded(record) && RecordedText(record.OwnerAddress) == record.OwnerAddress;
+
+        private static bool VaultFieldsBounded(VBTCContractV2 record) =>
+            string.IsNullOrEmpty(record.DKGProof)
+            && (record.ValidatorAddressesSnapshot ?? new List<string>()).SequenceEqual(RecordedValidators(record.ValidatorAddressesSnapshot), StringComparer.Ordinal)
+            && RecordedText(record.DepositAddress) == record.DepositAddress
+            && RecordedText(record.FrostGroupPublicKey) == record.FrostGroupPublicKey
+            && RecordedLinkedId(record.LinkedContractUID) == record.LinkedContractUID;
+
+        /// <summary>
+        /// Brings a record an earlier build wrote to the form a record keeps (<see cref="IsBounded"/>), from its own fields: its proof
+        /// goes, its list keeps each name once. A record of a vault this node made is brought to it too, since nothing of its key
+        /// changes. The vault's fields it writes back are written by nothing else but the backfill that calls it (and a record's
+        /// first insert). Its owner, which a transfer of the vault changes, is not written back from this read: only an owner
+        /// longer than any address at the moment of the write is replaced, by <paramref name="chainOwner"/> (the state's owner).
+        /// Whether it was written.
+        /// </summary>
+        internal static bool KeepBounded(VBTCContractV2 record, string? chainOwner)
+        {
+            var vault = !VaultFieldsBounded(record) && SetVaultFieldsFrom(record.SmartContractUID, new TokenizationV2Feature
+            {
+                DepositAddress = record.DepositAddress, ValidatorAddressesSnapshot = record.ValidatorAddressesSnapshot,
+                FrostGroupPublicKey = record.FrostGroupPublicKey, RequiredThreshold = record.RequiredThreshold, ProofBlockHeight = record.ProofBlockHeight,
+                IsS3C = record.IsS3C, LinkedContractUID = record.LinkedContractUID,
+            }, ownRecordToo: true);
+            var owner = RecordedText(chainOwner);
+            var uid = record.SmartContractUID;
+            var ownerWritten = false;
+            try
+            {
+                ownerWritten = UpdateFields(x => new VBTCContractV2 { OwnerAddress = owner },
+                    x => x.SmartContractUID == uid && x.OwnerAddress != null && x.OwnerAddress.Length > MaxRecordedText) > 0;
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError(ex.ToString(), "VBTCContractV2.KeepBounded()");
+            }
+            return vault || ownerWritten;
+        }
+
+        /// <summary>The one partial update of records: the fields <paramref name="set"/> names, where <paramref name="where"/> holds as the store writes.</summary>
+        private static int UpdateFields(System.Linq.Expressions.Expression<Func<VBTCContractV2, VBTCContractV2>> set, System.Linq.Expressions.Expression<Func<VBTCContractV2, bool>> where) =>
+            GetDb().UpdateManySafe(set, where);
+
+        /// <summary>
+        /// Writes what a vault says of itself (deposit address, validators, FROST group key, threshold, S3C setting, linked
+        /// contract) over those fields of its record, in place and in the form a record keeps them (no proof; see
+        /// <see cref="RecordedValidators"/>): nothing else of the record changes, so a withdrawal saved meanwhile stays. Never over
+        /// a record of a vault this node made or expects (its creating transaction or its FROST package is there), unless
+        /// <paramref name="ownRecordToo"/> (<see cref="KeepBounded"/>, which writes the record's own fields): its key is what this
+        /// node expects the chain's to be, and is compared with it. The condition and the write are one update of the store.
+        /// Whether a record was written.
+        /// </summary>
+        public static bool SetVaultFieldsFrom(string smartContractUID, TokenizationV2Feature vault, bool ownRecordToo = false)
         {
             try
             {
-                var snapshot = vault.ValidatorAddressesSnapshot ?? new List<string>();
-                return GetDb().UpdateManySafe(x => new VBTCContractV2
+                var snapshot = RecordedValidators(vault.ValidatorAddressesSnapshot);
+                System.Linq.Expressions.Expression<Func<VBTCContractV2, bool>> which = ownRecordToo
+                    ? x => x.SmartContractUID == smartContractUID
+                    : x => x.SmartContractUID == smartContractUID
+                        && (x.CreateTxHash == null || x.CreateTxHash == "")
+                        && (x.FrostPubkeyPackage == null || x.FrostPubkeyPackage == "");
+                return UpdateFields(x => new VBTCContractV2
                 {
-                    DepositAddress = vault.DepositAddress,
+                    DepositAddress = RecordedText(vault.DepositAddress),
                     ValidatorAddressesSnapshot = snapshot,
-                    FrostGroupPublicKey = vault.FrostGroupPublicKey,
+                    FrostGroupPublicKey = RecordedText(vault.FrostGroupPublicKey),
                     RequiredThreshold = vault.RequiredThreshold,
-                    DKGProof = vault.DKGProof,
+                    DKGProof = null,
                     ProofBlockHeight = vault.ProofBlockHeight,
                     TotalRegisteredValidators = snapshot.Count,
                     IsS3C = vault.IsS3C,
-                    LinkedContractUID = vault.LinkedContractUID,
-                }, x => x.SmartContractUID == smartContractUID
-                    && (x.CreateTxHash == null || x.CreateTxHash == "")
-                    && (x.FrostPubkeyPackage == null || x.FrostPubkeyPackage == "")) > 0;
+                    LinkedContractUID = RecordedLinkedId(vault.LinkedContractUID),
+                }, which) > 0;
             }
             catch (Exception ex)
             {

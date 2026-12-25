@@ -111,7 +111,7 @@ namespace VerifiedXCore.Services
         private static IEnumerable<BsonDocument> RowsUnder(ILiteCollection<BsonDocument> coll, string tag, BsonValue key)
         {
             var natural = CheckpointCommitment.NaturalKeyOf(tag);
-            if (natural != null) return coll.Find(Query.EQ(natural, key)).ToList();
+            if (natural != null) return coll.Find(DbQuery.EQ(natural, key)).ToList();
             var row = coll.FindById(key);
             return row == null ? Array.Empty<BsonDocument>() : new[] { row };
         }
@@ -280,7 +280,7 @@ namespace VerifiedXCore.Services
                 var coll = sdb.GetCollection(collName);
                 var defaults = CheckpointCommitment.DefaultFields(tag, sdb);
                 var seen = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var key in coll.Find(Query.GT("LastModifiedHeight", through)).Select(doc => KeyOf(doc, tag)).ToList()) // the keys, not the rows
+                foreach (var key in coll.Find(DbQuery.GT("LastModifiedHeight", through)).Select(doc => KeyOf(doc, tag)).ToList()) // the keys, not the rows
                 {
                     if (seen.Add(CheckpointCommitment.Canonical(key))) Refresh(tag, coll, key, defaults, healing: false);
                 }
@@ -298,7 +298,7 @@ namespace VerifiedXCore.Services
             // One bucket of the kept elements read again against the state: a row changed or removed without a write height
             // is taken in on every node at this checkpoint.
             var bucket = (int)((checkpoint / Math.Max(1, Globals.FinalityEpochBlocks)) % Buckets);
-            foreach (var e in elements.Find(Query.EQ("Bucket", bucket)).ToList())
+            foreach (var e in elements.Find(DbQuery.EQ("Bucket", bucket)).ToList())
             {
                 if (!sources.TryGetValue(e["Tag"].AsString, out var s) || s.Db() is not { } sdb) continue;
                 Refresh(s.Tag, sdb.GetCollection(s.Coll), e["Key"], CheckpointCommitment.DefaultFields(s.Tag, sdb), healing: true);

@@ -205,6 +205,40 @@ namespace VerifiedXCore.Tests
             AssertListsAll(await List("/scapi/SCV1/" + path), new[] { first, last }, unreadable);
         }
 
+        /// <summary>The wallet's copy of <paramref name="uid"/> as it is kept when it keeps no texts (past its size or the budget).</summary>
+        private static long KeepWithoutTexts(string uid)
+        {
+            var copies = SmartContractMain.SmartContractData.GetSCs();
+            var copy = copies.FindOne(x => x.SmartContractUID == uid);
+            var stub = SmartContractMain.SmartContractData.Stub(copy, uid);
+            stub.Id = copy.Id;
+            Assert.True(copies.Update(stub));
+            return copy.Id;
+        }
+
+        /// <summary>
+        /// Contracts whose copies keep no texts, readable or not, are listed as the others: one that cannot be read by its id, under
+        /// its copy's own id, not dropped, and the list not failed by asking whether it is a vault.
+        /// </summary>
+        [Theory]
+        [InlineData("GetAllSmartContracts/1")]
+        [InlineData("GetAllSmartContracts/1/true")]
+        [InlineData("GetAllSmartContracts/1/false/false")]
+        [InlineData("GetAllSmartContracts/1/false/false/contract")]
+        public async Task ContractsWhoseCopiesKeepNoTexts_AreListed_ReadableOrNot(string path)
+        {
+            var first = Hold(1, false, null, null);
+            var unreadable = CannotBeRead.Select((stored, i) => Hold(2 + i, false, null, stored)).ToArray();
+            var last = Hold(9, false, null, null);
+            var ids = new[] { first, last }.Concat(unreadable).ToDictionary(uid => uid, KeepWithoutTexts);
+
+            var answer = await List("/scapi/SCV1/" + path);
+
+            AssertListsAll(answer, new[] { first, last }, unreadable);
+            foreach (var entry in answer["Results"]!)
+                Assert.Equal(ids[(string)entry["SmartContractUID"]!], (long)entry["Id"]!);
+        }
+
         /// <summary>A page that holds nothing but contracts that cannot be read lists them too.</summary>
         [Fact]
         public async Task APageOfOnlyUnreadableContracts_ListsThem()

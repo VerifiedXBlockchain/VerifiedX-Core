@@ -895,7 +895,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 {
                     var sc = SmartContractMain.SmartContractData.GetSmartContract(scUID);
 
-                    if (sc == null)
+                    if (sc == null || sc.TextsOnChain) // a copy whose texts are not whole: the chain's
                     {
                         var scMain = SmartContractMain.ReadStored(scState);
 
@@ -1010,7 +1010,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                         if (isOwner)
                         {
                             var sc = SmartContractMain.SmartContractData.GetSmartContract(scUID);
-                            if (sc == null)
+                            if (sc == null || sc.TextsOnChain) // a copy whose texts are not whole: the chain's
                             {
                                 sc = SmartContractMain.ReadStored(scState);
                             }

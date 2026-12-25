@@ -352,15 +352,15 @@ namespace VerifiedXCore.Services
                     var publicKey = !isReserveAccount ? account?.PublicKey : rAccount?.PublicKey;
                     var privateKey = !isReserveAccount ? account?.GetPrivKey : reserveAccountKey;
 
-                    var scData = SmartContractReaderService.ReadSmartContract(scMain);
-
                     var txData = "";
 
-
-                    if (!string.IsNullOrWhiteSpace(scData.Result.Item1))
+                    // A copy whose texts are not whole carries the chain's own code, and so does a vault (its transfer must carry its
+                    // stored code exactly, LedgerIntegrityRules.VaultCodeUnchanged); any other carries the code written from the copy.
+                    var chainCode = scMain.TextsOnChain || VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV2Contract(scst);
+                    var scText = chainCode ? null : (await SmartContractReaderService.ReadSmartContract(scMain)).Item1;
+                    if (chainCode || !string.IsNullOrWhiteSpace(scText))
                     {
-                        var bytes = Encoding.Unicode.GetBytes(scData.Result.Item1);
-                        var scBase64 = SmartContractUtility.Compress(bytes).ToBase64();
+                        var scBase64 = chainCode ? scst.ContractData : SmartContractUtility.Compress(Encoding.Unicode.GetBytes(scText!)).ToBase64();
                         var newSCInfo = new[]
                         {
                         new { Function = "Transfer()", ContractUID = scMain.SmartContractUID, ToAddress = toAddress, Data = scBase64,
