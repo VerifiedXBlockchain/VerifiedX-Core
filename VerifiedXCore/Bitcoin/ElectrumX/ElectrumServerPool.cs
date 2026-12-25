@@ -130,6 +130,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             }
             catch (Exception ex)
             {
+                client.Dispose(); // a call given up here would hold its connection until its own timeout, and servers count those
                 ReportFailure(server, ex.Message);
                 return (false, default!);
             }
