@@ -1453,6 +1453,28 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Rows written again after their keys were folded in the epoch, dearer than the line, are each passed for a small row's
+        /// work: a fold with ten small rows' budget passes ten of them, and the rest wait for the next.
+        /// </summary>
+        [Fact]
+        public void ARowPassedByItsMark_CostsASmallRowsWork()
+        {
+            CheckpointAccumulator.FoldWhereMetWork = 0;                                          // every row written again is passed
+            Checkpoint(Gate);
+            void Write(long height) => At(height, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, 30)
+                .Select(i => new AccountStateTrei { Key = $"xPass{i:D2}", Balance = 1M + height }).ToList()));
+            Write(Gate + 1);
+            Start(Gate + 2);                                                                     // folded where met: the budget holds them
+            At(Gate + 2, () => { var trei = StateData.GetAccountStateTrei(); foreach (var a in trei.FindAll().Where(a => a.Key.StartsWith("xPass")).ToList()) { a.Balance += 1M; trei.UpdateSafe(a); } });
+            CheckpointAccumulator.FoldBudget = (10) * CheckpointAccumulator.RowUnit;
+            var passed = CheckpointAccumulator.RowsPassedForTests;
+            Start(Gate + 3);
+            Assert.Equal(10, CheckpointAccumulator.RowsPassedForTests - passed);
+            for (var b = 4; b <= 9; b++) Start(Gate + b);
+            Checkpoint(Gate + 10);
+        }
+
+        /// <summary>
         /// The indexes the set hash reads by are there once the stores are opened, before any block is applied, on a store made the
         /// usual way and on one made anew by a change of chain reference: no block's apply builds them.
         /// </summary>
