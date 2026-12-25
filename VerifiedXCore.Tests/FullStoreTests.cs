@@ -32,19 +32,23 @@ namespace VerifiedXCore.Tests
     public partial class FullStoreTests : MembershipChainTestBase
     {
         private readonly bool _api = Startup.APIEnabled;
-        private readonly (int, int, int, int, int, int) _room = (StoreRoom.MostOfRequests, StoreRoom.MostOfRequestsInAll, StoreRoom.MostWaiting, StoreRoom.RequestWaitMs, StoreRoom.BesideABlockMs, StoreRoom.PatienceMs);
+        private readonly (int, int, int, int, int) _room = (StoreRoom.MostOfRequests, StoreRoom.MostOfRequestsInAll, StoreRoom.MostWaiting, StoreRoom.RequestWaitMs, StoreRoom.PatienceMs);
         private readonly long _startFailed = StateData.BlockStartFailedAtHeight;
         private readonly int _doorWait = ContractRequestReads.DoorWaitMs;
         private readonly (long, long, long, long) _heights = (Globals.VaultLedgerHeight, Globals.PathAuditRulesHeight, Globals.ContractBlockReadBudgetHeight, Globals.OneMovePerContractHeight);
 
         /// <summary>A store is full for good here as soon as a block's work met it so; FullStoreTests.Room.cs has those that are for a moment.</summary>
-        public FullStoreTests() => StoreRoom.PatienceMs = 50;
+        public FullStoreTests()
+        {
+            StoreRoom.PatienceMs = 50;
+            StoreRoom.CalmForTests();
+        }
 
         public override void Dispose()
         {
             CloseStores();
             StoreRoom.OpenForTests = null;
-            (StoreRoom.MostOfRequests, StoreRoom.MostOfRequestsInAll, StoreRoom.MostWaiting, StoreRoom.RequestWaitMs, StoreRoom.BesideABlockMs, StoreRoom.PatienceMs) = _room;
+            (StoreRoom.MostOfRequests, StoreRoom.MostOfRequestsInAll, StoreRoom.MostWaiting, StoreRoom.RequestWaitMs, StoreRoom.PatienceMs) = _room;
             ChangeOrder.RowReadForTests = null;
             StateData.TxApplyForTests = null;
             SignatureService.BeforeVerifyForTests = null;

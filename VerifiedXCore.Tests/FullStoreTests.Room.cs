@@ -35,10 +35,13 @@ namespace VerifiedXCore.Tests
         private readonly List<LiteDatabase> _fresh = new();
         private readonly List<Task> _full = new();
 
+        /// <summary>Waits until every store <see cref="FullFor"/> filled has all its room again: a test's own look-ups do not wait for it.</summary>
+        private void RoomAgain() => Task.WaitAll(_full.ToArray());
+
         /// <summary>A store closes once no query of it is open: those of <see cref="FullFor"/> are waited for first.</summary>
         private void CloseStores()
         {
-            Task.WaitAll(_full.ToArray());
+            RoomAgain();
             _fresh.ForEach(s => s.Dispose());
         }
 
@@ -149,12 +152,13 @@ namespace VerifiedXCore.Tests
             finally { ThreadPool.SetMinThreads(workers, io); }
         }
 
-        /// <summary>With no block at work who finds no room waits for it and is answered: a full store refused three in four of these.</summary>
+        /// <summary>Who finds no room for a moment waits for it and is answered: a full store refused three in four of these.</summary>
         [Fact]
         public async Task FourHundredRequestsAtOnce_AreAllAnswered()
         {
             await Start();
             Startup.APIEnabled = true;
+            StoreRoom.RequestWaitMs = 60_000; // however long this machine takes
             var uid = $"7e{1:x30}:1";
             SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = new string('x', 1_100_000), MinterAddress = "xA", OwnerAddress = "xA" });
             using var api = Api();
@@ -171,33 +175,76 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A request that waits for room may hold a lock a block needs. While a block is worked on, all that hold it in turn wait for
-        /// room no longer than a moment, together.
+        /// A request that waits for room may hold a lock this node needs, and the next one that gets it waits again. All together wait no
+        /// longer than a moment, whatever the node does meanwhile, and are refused at once from then on, until there was room for a while.
         /// </summary>
         [Fact]
-        public void ABlockIsNotHeldUp_ByRequestsThatWaitForRoomWithALockItNeeds()
+        public void WhoNeedsALock_IsNotHeldUp_ByRequestsThatWaitForRoomWithIt()
         {
-            var (store, rows, room) = Fresh();
-            (StoreRoom.MostOfRequests, StoreRoom.MostOfRequestsInAll) = (2, 2);
+            var (_, rows, room) = Fresh();
+            StoreRoom.MostOfRequests = StoreRoom.MostOfRequestsInAll = 1;
             using var a = new Asked("a", rows);
-            using var b = new Asked("b", rows);
             Assert.Null(a.Outcome());
-            Assert.Null(b.Outcome());
             var needed = new object();
-            var holders = Enumerable.Range(0, 20).Select(i => new Thread(() =>
+            var refused = 0;
+            var holders = Enumerable.Range(0, 40).Select(i => new Thread(() =>
             {
                 using var request = StoreRoom.ForARequest("h" + i);
-                lock (needed) { try { rows.Count(); } catch (LiteException) { } }
+                lock (needed) { try { rows.Count(); } catch (LiteException) { Interlocked.Increment(ref refused); } }
             }) { IsBackground = true }).ToList();
+            var took = Stopwatch.StartNew();
             holders.ForEach(h => h.Start());
             Until(() => room.NowForTests.Waiting == 1, "one holds the lock and waits");
-            Thread.Sleep(1_100); // no block for a while
-            Assert.Equal(1, room.NowForTests.Waiting);
-
-            var took = Stopwatch.StartNew();
-            using (StoreRoom.ForABlock())
-                lock (needed) Assert.InRange(took.ElapsedMilliseconds, 0, 2_500);
+            lock (needed) { }
             holders.ForEach(h => h.Join());
+            Assert.InRange(took.ElapsedMilliseconds, 150, 3_000); // (8 seconds, did each wait for itself)
+            Assert.Equal(40, refused);
+
+            Thread.Sleep(1_100);
+            using var b = new Asked("b", rows);
+            Until(() => room.NowForTests.Waiting == 1, "they wait again");
+            a.Dispose();
+            Assert.Null(b.Outcome());
+        }
+
+        /// <summary>The lock a validator signs under is held by requests for its health as they read its signing record.</summary>
+        [Fact]
+        public async Task AValidatorSigns_WhileRequestsTakeAllTheRoomTheyMay()
+        {
+            await Start();
+            StateTreiStatusService.SetSynced(Tip);
+            SigningRecord.UseMemoryForTests(false);
+            Hold(Signed(Record(0, 1, "GENESIS", Casters.Take(4), "Genesis"), Casters.Take(3)));
+            CasterMembershipStore.GetCurrent();
+            using var host = new TestServer(new WebHostBuilder().ConfigureServices(s => s.AddSingleton<IStartupFilter>(new FromHeader())).UseStartup<StartupP2PCaster>());
+            using var release = new ManualResetEventSlim();
+            StoreRoom.OpenForTests = c => { if (c == "rsrv_caster_membership") release.Wait(60_000); };
+            ThreadPool.GetMinThreads(out var workers, out var io);
+            ThreadPool.SetMinThreads(200, io);
+            try
+            {
+                var room = RoomIn(DbContext.DB_Config);
+                var asked = Enumerable.Range(0, 75).Select(_ => Task.Run(() => Ask(host, "/valapi/Validator/GetMembershipRecord/-1", "10.1.0.1"))).ToList();
+                try
+                {
+                    Until(() => room.NowForTests.Rooms == 75, $"{room.NowForTests}");
+                    asked.AddRange(Enumerable.Range(0, 20).Select(_ => Task.Run(() => Ask(host, "/valapi/Validator/Health", "10.1.0.1"))));
+                    Until(() => room.NowForTests.Waiting > 0, "one asks for room with the lock");
+                    var took = Stopwatch.StartNew();
+                    Assert.Null(await Task.Run(() => SigningRecord.Refusal(Tip + 1)));
+                    Assert.InRange(took.ElapsedMilliseconds, 0, 3_000);
+                }
+                finally
+                {
+                    release.Set();
+                    await Task.WhenAll(asked);
+                }
+            }
+            finally
+            {
+                ThreadPool.SetMinThreads(workers, io);
+                SigningRecord.UseMemoryForTests(true);
+            }
         }
 
         /// <summary>A look-up inside another, and a write, find room when the requests' share is taken; a write never waits for it.</summary>
@@ -240,11 +287,14 @@ namespace VerifiedXCore.Tests
                 Assert.True(store.BeginTrans());
                 Assert.False(store.BeginTrans());
                 rows.Insert(new BsonDocument { ["_id"] = 10 });
+                StoreRoom.MostOfRequests = StoreRoom.MostOfRequestsInAll = 0; // what joins it needs no room of its own
                 Assert.Equal(4, rows.Count());
+                rows.Insert(new BsonDocument { ["_id"] = 11 });
                 Assert.Equal(1, room.NowForTests.Rooms);
                 Assert.True(commit ? store.Commit() : store.Rollback());
                 Assert.Equal(0, room.NowForTests.Rooms);
-                Assert.Equal(commit ? 4 : 3, rows.Count());
+                StoreRoom.MostOfRequests = StoreRoom.MostOfRequestsInAll = 1;
+                Assert.Equal(commit ? 5 : 3, rows.Count());
             }
             Assert.Equal((0, 0), room.NowForTests);
         }
@@ -381,6 +431,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(-1, StateData.BlockStartFailedAtHeight);
             Assert.True(took.ElapsedMilliseconds >= 300, $"{took.ElapsedMilliseconds} ms");
             Assert.Equal((1, how == "write" ? 1 : how == "write of many" ? 5 : 0), (steps, given));
+            RoomAgain();
             Assert.Equal(given, SmartContractStateTrei.GetSCST().FindAll().Count(s => s.SmartContractUID.StartsWith("written:")));
         }
 
@@ -398,7 +449,51 @@ namespace VerifiedXCore.Tests
             Assert.True(await Judge(block, forTask: false));
             Assert.Equal(block.Hash, Globals.LastBlock.Hash);
             Assert.Equal(good, StateTreiStatusService.IsSynced());
-            if (good) Assert.NotNull(SmartContractStateTrei.GetSmartContractState($"9e{22:x30}:1"));
+            RoomAgain();
+            Assert.Equal(good, SmartContractStateTrei.GetSmartContractState($"9e{22:x30}:1") != null);
+        }
+
+        /// <summary>
+        /// All that is done with a block waits for a store that is full for a moment, from its first look-up on: each entry point on its own
+        /// (a restore and a rebuild: SnapshotRestoreFailureTests).
+        /// </summary>
+        [Theory]
+        [InlineData("judged")]
+        [InlineData("judged for a round")]
+        [InlineData("settled")]
+        [InlineData("taken back")]
+        public async Task WhateverIsDoneWithABlock_WaitsForAStoreThatIsFullForAMoment(string done)
+        {
+            await Start();
+            StoreRoom.PatienceMs = 20_000;
+            if (done.StartsWith("judged"))
+            {
+                var block = MintBlock(23);
+                FullFor(DbContext.DB_SmartContractStateTrei, 400);
+                Assert.True(await Judge(block, forTask: done != "judged"));
+            }
+            else if (done == "settled")
+            {
+                var row = new ReserveTransactions
+                {
+                    Id = Guid.NewGuid(), Hash = "rtx", FromAddress = "xRBXa", ToAddress = "xB", Amount = 1M, TransactionType = TransactionType.TX, ConfirmTimestamp = 1, Timestamp = 1,
+                    Height = Tip, Signature = "", ReserveTransactionStatus = ReserveTransactionStatus.Pending,
+                };
+                ReserveTransactions.GetReserveTransactionsDb()!.InsertSafe(row);
+                FullFor(DbContext.DB_Reserve, 400);
+                await StateData.UpdateTreiFromReserve(new List<ReserveTransactions> { row }, Globals.LastBlock);
+                RoomAgain();
+                Assert.NotEqual(ReserveTransactionStatus.Pending, ReserveTransactions.GetReserveTransactionsDb()!.FindById(row.Id)!.ReserveTransactionStatus);
+            }
+            else
+            {
+                Assert.True(await Judge(Relayed(NextBlock(null, null)), forTask: false));
+                var tip = Globals.LastBlock.Height;
+                FullFor(DbContext.DB, 400);
+                Assert.True(await VerifiedXCore.Utilities.BlockRollbackUtility.RollbackBlocksFast(1));
+                RoomAgain();
+                Assert.Null(BlockchainData.GetBlockByHeight(tip));
+            }
         }
 
         /// <summary>A store that stays full is waited for once, not again by each step, and is asked as before once it has room.</summary>
@@ -452,7 +547,7 @@ namespace VerifiedXCore.Tests
             StoreRoom.PatienceMs = 20_000;
             using var full = new Full(store);
             var counted = Task.Run(() => { using (StoreRoom.ForABlock()) return rows.Count(); });
-            Thread.Sleep(StoreRoom.BesideABlockMs + 200);
+            Thread.Sleep(300);
             using (StoreRoom.ForARequest("a")) Assert.IsType<StoreRoom.NoRoom>(Assert.ThrowsAny<LiteException>(() => rows.Count()));
             Assert.False(counted.IsCompleted);
             full.Dispose();

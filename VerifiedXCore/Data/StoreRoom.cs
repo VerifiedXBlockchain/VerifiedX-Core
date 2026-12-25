@@ -17,10 +17,11 @@ namespace VerifiedXCore.Data
     /// (<see cref="StateData.IsStoreFull"/>). Every store is opened through this (<see cref="DbContext"/>), so what it says holds for each
     /// route there is and each that comes:
     /// What a request to this node asks for (<see cref="UseStoreRoom"/>: its API, its validator port, its peers) has <see cref="MostOfRequests"/>
-    /// rooms, and the next waits for one, those of the caller with the fewest first. A look-up inside another, which holds a room already, and
-    /// a write, which holds its collection against all others, find up to <see cref="MostOfRequestsInAll"/>; a write never waits.
-    /// A request may hold a lock while it waits, and a block may need that lock: while a block is worked on, requests wait no longer than
-    /// <see cref="BesideABlockMs"/> from its start, all of them together, and are refused as a full store refuses them.
+    /// rooms. A look-up inside another, which holds a room already, and a write, which holds its collection against all others, find up to
+    /// <see cref="MostOfRequestsInAll"/>. The next look-up waits for a room, those of the caller with the fewest first; a write never waits.
+    /// A request may hold a lock while it waits, one this node needs to sign or to take a block, with others behind it that wait with it next.
+    /// So requests wait no longer than <see cref="RequestWaitMs"/> from when the first found no room, all of them together, and are refused
+    /// from then on as a full store refuses them, until there was room for all for a while.
     /// What judges, applies, replays or takes back a block (<see cref="ForABlock"/>) and is refused all the same asks again, for at most
     /// <see cref="PatienceMs"/>: nothing was done yet when a store refuses, and a room is free again in a moment. A store that stays full is
     /// a fault of this node, as before. Requests get no room in it meanwhile.
@@ -32,20 +33,17 @@ namespace VerifiedXCore.Data
         /// <summary>How many of a store's hundred rooms requests take. (Tests lower it.)</summary>
         internal static int MostOfRequests = 75;
 
-        /// <summary>As <see cref="MostOfRequests"/>, with their writes and their look-ups inside others, and while a block is worked on. (Tests lower it.)</summary>
+        /// <summary>As <see cref="MostOfRequests"/>, with their writes and their look-ups inside others. (Tests lower it.)</summary>
         internal static int MostOfRequestsInAll = 90;
 
         /// <summary>The most requests waiting for a room, in all stores: each holds a thread. (Tests lower it.)</summary>
         internal static int MostWaiting = 512;
 
-        /// <summary>How long a request waits for a room. (Tests lower it.)</summary>
-        internal static int RequestWaitMs = 10_000;
+        /// <summary>How long requests wait for a room, all together: from when the first found none, in any store. (Tests change it.)</summary>
+        internal static int RequestWaitMs = 200;
 
-        /// <summary>How long after a block's work began requests still wait for a room. (Tests change it.)</summary>
-        internal static int BesideABlockMs = 200;
-
-        /// <summary>Blocks that follow one another within this are one piece of work for <see cref="BesideABlockMs"/>.</summary>
-        private const int BetweenBlocksMs = 1_000;
+        /// <summary>Once none was without a room for so long, they wait again.</summary>
+        private const int CalmMs = 1_000;
 
         /// <summary>How long a block's work waits for a store that is full. (Tests lower it.)</summary>
         internal static int PatienceMs = 10_000;
@@ -75,7 +73,6 @@ namespace VerifiedXCore.Data
             {
                 (_outer, Caller) = (Live, caller);
                 Flow.Value = this;
-                if (caller == null) BlockBegins();
             }
 
             /// <summary>The one a flow does now. Work that goes on after what began it ended, on a copy of its flow, is no longer that one's.</summary>
@@ -93,7 +90,6 @@ namespace VerifiedXCore.Data
             {
                 if (Interlocked.Exchange(ref _ended, 1) == 1) return;
                 Flow.Value = _outer;
-                if (Caller == null) BlockEnds();
             }
         }
 
@@ -112,25 +108,23 @@ namespace VerifiedXCore.Data
             await next();
         });
 
-        private static readonly object Blocks = new();
-        private static int _blocks; // pieces of a block's work under way, on any flow
-        private static long _blockSince, _noneSince = -BetweenBlocksMs;
+        private static readonly object Crowd = new();
+        private static long _crowdedSince, _crowdedLast = -CalmMs;
 
-        private static void BlockBegins()
+        /// <summary>Whether a request that finds no room may wait for one, still: see <see cref="RequestWaitMs"/>.</summary>
+        private static bool RequestsMayWait()
         {
-            lock (Blocks)
-                if (_blocks++ == 0 && Environment.TickCount64 - _noneSince >= BetweenBlocksMs) Volatile.Write(ref _blockSince, Environment.TickCount64);
+            lock (Crowd)
+            {
+                var now = Environment.TickCount64;
+                if (now - _crowdedLast >= CalmMs) _crowdedSince = now;
+                _crowdedLast = now;
+                return now - _crowdedSince < RequestWaitMs;
+            }
         }
 
-        private static void BlockEnds()
-        {
-            lock (Blocks)
-                if (--_blocks == 0) _noneSince = Environment.TickCount64;
-        }
-
-        private static bool BlockAtWork => Volatile.Read(ref _blocks) > 0;
-
-        private static bool RequestsMayWait => !BlockAtWork || Environment.TickCount64 - Volatile.Read(ref _blockSince) < BesideABlockMs;
+        /// <summary>As if there had been room for all for a while (tests).</summary>
+        internal static void CalmForTests() { lock (Crowd) _crowdedLast = -CalmMs; }
 
         // ── The room requests take ───────────────────────────────────────────────────────────────
 
@@ -150,7 +144,7 @@ namespace VerifiedXCore.Data
         private readonly object _gate = new();
         private readonly Dictionary<string, int> _callers = new(StringComparer.Ordinal); // the rooms each caller's requests hold
         private readonly List<Waiting> _line = new();
-        private readonly ThreadLocal<Room?> _transaction = new(); // that of the transaction a request began on this thread
+        private readonly ThreadLocal<Room?> _transaction = new(); // that of the write or transaction a request has open on this thread
         private static int _waiting; // in every store's line
         private int _ofRequests;
         private int _blocksWaiting;
@@ -199,7 +193,7 @@ namespace VerifiedXCore.Data
             }
         }
 
-        private int Most(bool more) => Volatile.Read(ref _blocksWaiting) > 0 ? 0 : more || BlockAtWork ? MostOfRequestsInAll : MostOfRequests;
+        private int Most(bool more) => Volatile.Read(ref _blocksWaiting) > 0 ? 0 : more ? MostOfRequestsInAll : MostOfRequests;
 
         /// <summary>A room for a request's query or write. Throws what a full store throws when there is none for it, in time.</summary>
         private Room Enter(string caller, bool write)
@@ -210,7 +204,7 @@ namespace VerifiedXCore.Data
             {
                 var inner = here.Rooms > 0;
                 if (_ofRequests < Most(inner || write)) Take(caller);
-                else if (write || here.Writes > 0 || !RequestsMayWait || !MayLineUp(caller)) throw new NoRoom();
+                else if (write || here.Writes > 0 || !MayLineUp(caller) || !RequestsMayWait()) throw new NoRoom();
                 else
                 {
                     _line.Add(waiting = new Waiting { Caller = caller, Inner = inner });
@@ -232,15 +226,13 @@ namespace VerifiedXCore.Data
 
         private void WaitFor(Waiting waiting)
         {
-            var since = Environment.TickCount64;
             ContractRequestReads.Threads(1); // nothing else this node does waits for a thread because of it
             try
             {
                 while (!waiting.Turn.Task.Wait(LookMs))
                     lock (_gate)
                     {
-                        LetIn(); // (a block's work that began or ended changes how many there may be)
-                        if (waiting.Turn.Task.IsCompleted || (RequestsMayWait && Environment.TickCount64 - since < RequestWaitMs)) continue;
+                        if (waiting.Turn.Task.IsCompleted || RequestsMayWait()) continue;
                         Leave(waiting);
                         throw new NoRoom();
                     }
@@ -324,6 +316,7 @@ namespace VerifiedXCore.Data
         {
             if (Work.Live is not { } work) return Found(_store.Query(collection, query));
             if (work.Caller is not { } caller) return AskForABlock(() => _store.Query(collection, query));
+            if (_transaction.Value != null) return Found(_store.Query(collection, query)); // it joins that one, and takes no room in the store
             var room = Enter(caller, write: false);
             try
             {
@@ -342,8 +335,11 @@ namespace VerifiedXCore.Data
         {
             if (Work.Live is not { } work) return Found(write());
             if (work.Caller is not { } caller) return AskForABlock(write);
+            if (_transaction.Value != null) return Found(write());
             using var room = Enter(caller, write: true);
-            return Found(write());
+            _transaction.Value = room;
+            try { return Found(write()); }
+            finally { _transaction.Value = null; }
         }
 
         /// <summary>The rows of a request's query. The store ends the query at the last one, or as it is disposed.</summary>
@@ -374,14 +370,14 @@ namespace VerifiedXCore.Data
 
         public bool BeginTrans()
         {
-            if (Work.Live is not { Caller: { } caller }) return Write(_store.BeginTrans);
+            if (Work.Live is not { Caller: { } caller } || _transaction.Value != null) return Write(_store.BeginTrans);
             var room = Enter(caller, write: true);
             var began = false;
             try { return began = Found(_store.BeginTrans()); }
             finally
             {
-                if (began) (_transaction.Value, room) = (room, _transaction.Value);
-                room?.Dispose();
+                if (began) _transaction.Value = room;
+                else room.Dispose();
             }
         }
 

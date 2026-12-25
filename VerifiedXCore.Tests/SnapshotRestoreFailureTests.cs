@@ -134,6 +134,53 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>What a restore, a rebuild of the state and one of the withdrawal store read beside the blocks' own apply is waited for too.</summary>
+        [Theory]
+        [InlineData("restored")]
+        [InlineData("rebuilt")]
+        [InlineData("withdrawals rebuilt")]
+        public async Task WhatReplaysBlocks_WaitsForAStoreThatIsFullForAMoment(string done)
+        {
+            await ChainWithSlotAt45_ThatFailsToReplay();
+            Globals.ValidatorBondHeight = _priorBondHeight;
+            BlockchainData.GetBlocks().DeleteManySafe(x => x.Height > 45);
+            for (long h = 46; h <= 48; h++) AddBlock(h);
+            Globals.LastBlock = BlockchainData.GetLastBlock()!;
+            var patience = StoreRoom.PatienceMs;
+            StoreRoom.PatienceMs = 20_000;
+            var ended = Task.CompletedTask;
+            void FullForAMoment(LiteDB.LiteDatabase db)
+            {
+                var store = new FullStoreTests.Full(db);
+                ended = Task.Run(async () => { await Task.Delay(400); store.Dispose(); });
+            }
+            try
+            {
+                if (done == "restored")
+                {
+                    StateData.ApplyStepForTests = height => { if (height == 46) FullForAMoment(DbContext.DB_Reserve); }; // asked for what falls due, after the apply
+                    Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(48));
+                }
+                else if (done == "rebuilt")
+                {
+                    StateData.ApplyStepForTests = height => { if (height == 48) FullForAMoment(DbContext.DB_Wallet); }; // asked for the accounts, after the last block
+                    Assert.True(await BlockRollbackUtility.ResetTreis());
+                }
+                else
+                {
+                    FullForAMoment(DbContext.DB); // the blocks
+                    Assert.True((await VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.RebuildFromChainAsync("test")) is { Success: true, Errors: 0 });
+                }
+                Assert.True(StateTreiStatusService.IsSynced());
+            }
+            finally
+            {
+                StateData.ApplyStepForTests = null;
+                StoreRoom.PatienceMs = patience;
+                await ended;
+            }
+        }
+
         /// <summary>
         /// A restore brings the withdrawal store back as the slot held it: it does not clear a rebuild left unfinished
         /// (blocks stay held until a rebuild finishes).
