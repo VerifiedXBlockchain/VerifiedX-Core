@@ -534,6 +534,34 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A contract that evolves by itself is not in the minted list, nor in its count, whatever of its phases its entry has room for:
+        /// none, or only the first, which has no height of its own. The rest is taken by the address of a token's icon, which is given whole.
+        /// </summary>
+        [Theory]
+        [InlineData("GetMintedSmartContracts/1", 0)]
+        [InlineData("GetMintedSmartContracts/1/contract", 0)]
+        [InlineData("GetMintedSmartContracts/1", 1)]
+        [InlineData("GetMintedSmartContracts/1/contract", 1)]
+        public async Task AContractThatEvolvesByItself_IsNotInTheMintedList_WhereItsPhasesAreCut(string path, int phasesLeft)
+        {
+            var phases = Phases(true);
+            var first = ((JArray)phases[0].FeatureFeatures)[0]!;
+            (first["IsDynamic"], first["EvolveBlockHeight"]) = (false, null);
+            var token = new SmartContractFeatures { FeatureName = FeatureName.Token, FeatureFeatures = new TokenFeature { TokenName = "Token", TokenTicker = "TKN", TokenSupply = 1, TokenImageURL = "https://example.org/icon.png" } };
+            var ordinary = Hold(1, false, false, null);
+            var uid = Hold(2, false, true, _ => Computing(VbtcTestContracts.BuildContractData($"{2:x32}:1700000000", Owner, phases.Prepend(token).ToList()), "TokenImageURL", new string('u', phasesLeft == 0 ? 6_379 : 6_370), 6));
+            var entry = SmartContractMain.ReadStored(SmartContractStateTrei.GetSmartContractState(uid));
+            Assert.Equal(new[] { false, true }, Assert.IsType<List<EvolvingFeature>>(entry.Features![1].FeatureFeatures).Select(p => p.IsDynamic));
+            ContractListEntry.Fit(entry);
+            Assert.Equal(phasesLeft, entry.Features!.Select(f => f.FeatureFeatures).OfType<List<EvolvingFeature>>().Sum(left => left.Count));
+
+            var (answer, _) = await Measured(path);
+
+            Assert.Equal(1, (int)answer["Count"]!);
+            AssertIsAsItReads(Assert.Single(answer["Results"]!), ordinary);
+        }
+
+        /// <summary>
         /// Every text a contract as read can hold is one the entry counts: each settable text, list and dictionary of texts of the
         /// contract, its asset and each kind of feature is made too long in turn, found by its type, so a new one that is not cut fails here.
         /// </summary>

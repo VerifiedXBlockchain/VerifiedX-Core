@@ -184,7 +184,7 @@ namespace VerifiedXCore.Controllers
                 {
                     foreach (var scState in scStateMainList)
                     {
-                        var scMain = ReadForList(scState);
+                        var scMain = ReadForList(scState, out _);
                         scMain.SmartContractUID = scState.SmartContractUID; // the chain's id, which the code need not give
                         var scMainRec = scs.Where(x => x.SmartContractUID == scMain.SmartContractUID).FirstOrDefault();
 
@@ -345,7 +345,7 @@ namespace VerifiedXCore.Controllers
                 {
                     foreach (var scState in scStateMainList)
                     {
-                        var scMain = ReadForList(scState);
+                        var scMain = ReadForList(scState, out _);
                         scMain.SmartContractUID = scState.SmartContractUID; // the chain's id, which the code need not give
                         var scMainRec = scs.Where(x => x.SmartContractUID == scMain.SmartContractUID).FirstOrDefault();
 
@@ -419,24 +419,11 @@ namespace VerifiedXCore.Controllers
                     var scStateTrei = SmartContractStateTrei.GetSmartContractState(sc.SmartContractUID);
                     if (scStateTrei != null)
                     {
-                        var scMain = ReadForList(scStateTrei);
+                        var scMain = ReadForList(scStateTrei, out var isDynamic);
                         scMain.SmartContractUID = scStateTrei.SmartContractUID; // the chain's id, which the code need not give
                         if (scMain.Features != null)
                         {
                             scMain.Id = sc.Id;
-                            var evoFeatures = scMain.Features.Where(x => x.FeatureName == FeatureName.Evolving).Select(x => x.FeatureFeatures).FirstOrDefault();
-                            var isDynamic = false;
-                            if (evoFeatures != null)
-                            {
-                                var evoFeatureList = (List<EvolvingFeature>)evoFeatures;
-                                foreach (var feature in evoFeatureList)
-                                {
-                                    var evoFeature = (EvolvingFeature)feature;
-                                    if (evoFeature.IsDynamic == true)
-                                        isDynamic = true;
-                                }
-                            }
-
                             if (!isDynamic)
                                 resultCollection.Add(scMain);
                         }
@@ -479,14 +466,20 @@ namespace VerifiedXCore.Controllers
         /// does not cost the list the others. Its entry has every field a readable one has: a wallet that misses one can drop the
         /// whole list. The note is this node's own; why a read failed can repeat a text the code made. Texts that are more than an entry
         /// gives are cut here (<see cref="ContractListEntry"/>), so no list holds them while it reads the others.
+        /// <paramref name="isDynamic"/> says whether the contract evolves by itself. It is asked of the contract as read: the phases that
+        /// tell it can be among what is cut.
         /// </summary>
-        private static SmartContractMain ReadForList(SmartContractStateTrei scState)
+        private static SmartContractMain ReadForList(SmartContractStateTrei scState, out bool isDynamic)
         {
+            isDynamic = false;
             try
             {
                 var scMain = SmartContractMain.ReadStored(scState);
+                var evolves = scMain.Features?.FirstOrDefault(x => x.FeatureName == FeatureName.Evolving)?.FeatureFeatures is List<EvolvingFeature> phases
+                    && phases.Any(x => x.IsDynamic);
                 TokenIconFormat.BlankUndrawableIcons(scMain);
                 ContractListEntry.Fit(scMain);
+                isDynamic = evolves;
                 return scMain;
             }
             catch (Exception)
