@@ -563,13 +563,13 @@ namespace VerifiedXCore.Services
             if (targetHeight + Globals.FinalityVoteDelayBlocks > height) return "the target is too near this block";
             if (v.TargetEpoch < FinalityVote.EpochOf(height) - Globals.FinalityVoteKeepEpochs) return "the target is older than the epochs kept";
             if (!string.Equals(v.ChainId, ConsensusMessageFormatter.ChainIdAt(targetHeight), StringComparison.Ordinal)) return "the vote names another chain";
-            var target = BlockchainData.GetBlockByHeight(targetHeight);
-            if (target == null || !string.Equals(target.Hash, v.TargetHash, StringComparison.OrdinalIgnoreCase)) return "the target is not this chain's checkpoint";
+            if (BlockchainData.GetBlockHashByHeight(targetHeight) is not { } targetHash || !string.Equals(targetHash, v.TargetHash, StringComparison.OrdinalIgnoreCase)) return "the target is not this chain's checkpoint";
             var source = Checkpoints(db).FindById(v.SourceEpoch);
             if (source == null || !source.Justified || !string.Equals(source.Hash, v.SourceHash, StringComparison.OrdinalIgnoreCase)) return "the source is not a justified checkpoint of this chain";
-            // The voter's own row, not every voter's: the signature is not checked yet.
+            // The voter's own row, not every voter's: the signature is not checked yet. The seat before the bond: whether the bond
+            // of a seat that left long ago still holds can take a walk through every vault key.
             if (!seatsCache.TryGetValue(v.SourceEpoch, out var seats)) seatsCache[v.SourceEpoch] = seats = SeatsFor(v.SourceEpoch, db);
-            if (!Countable(v.Voter, seats, targetHeight, db) || LeftOut(v.Voter, height, db)) return "not a voter of the link with a bond held at the target";
+            if (LeftOut(v.Voter, height, db) || !Countable(v.Voter, seats, targetHeight, db)) return "not a voter of the link with a bond held at the target";
             if (Votes(db).FindById($"{v.TargetEpoch}|{v.Voter}") != null) return "this voter's vote for this target is already carried";
             if (string.IsNullOrEmpty(c.Signature) || !SignatureService.VerifySignature(v.Voter, v.Text, c.Signature)) return "the signature is not the voter's";
             return null;

@@ -12,7 +12,8 @@ namespace VerifiedXCore.Tests
     /// Puts a counting engine under the database that holds the bridge's exits, locks, redeemed burns and refunds: for each
     /// query, how the database reads its collection and how many records it gives. Counted at the database itself, so a full
     /// read is seen however the code asks for it. Opened after DbContext.Initialize; closed with the other databases.
-    /// <see cref="OpenAttestation"/> does the same for every collection of the database the seats and finality are kept in.
+    /// <see cref="OpenAttestation"/> does the same for every collection of the database the seats and finality are kept in,
+    /// <see cref="OpenBlocks"/> for the blocks.
     /// </summary>
     internal sealed class BridgeStoreReads
     {
@@ -23,6 +24,8 @@ namespace VerifiedXCore.Tests
             public string Mode = "";
             public bool Filtered;
             public int Records;
+            /// <summary>The fields it loads of each record; "$" for the whole record.</summary>
+            public string Fields = "";
             public override string ToString() => $"{Collection}: {Mode}{(Filtered ? " and a filter" : "")}, {Records} records";
         }
 
@@ -46,10 +49,22 @@ namespace VerifiedXCore.Tests
         public static BridgeStoreReads OpenAttestation()
         {
             var reads = new BridgeStoreReads { _counted = null };
-            var mapper = DbContext.DB_BtcAttest.Mapper;
-            DbContext.DB_BtcAttest.Dispose();
-            DbContext.DB_BtcAttest = new LiteDatabase(new Engine(new LiteEngine(GetDatabasePath() + DbContext.RSRV_DB_BTC_ATTEST), reads), mapper);
+            DbContext.DB_BtcAttest = reads.InPlaceOf(DbContext.DB_BtcAttest, DbContext.RSRV_DB_BTC_ATTEST);
             return reads;
+        }
+
+        public static BridgeStoreReads OpenBlocks()
+        {
+            var reads = new BridgeStoreReads { _counted = new[] { DbContext.RSRV_BLOCKS } };
+            DbContext.DB = reads.InPlaceOf(DbContext.DB, DbContext.RSRV_DB_NAME);
+            return reads;
+        }
+
+        private LiteDatabase InPlaceOf(LiteDatabase db, string file)
+        {
+            var mapper = db.Mapper;
+            db.Dispose();
+            return new LiteDatabase(new Engine(new LiteEngine(GetDatabasePath() + file), this), mapper);
         }
 
         private static string GetDatabasePath() => VerifiedXCore.Utilities.GetPathUtility.GetDatabasePath();
@@ -89,6 +104,7 @@ namespace VerifiedXCore.Tests
                     while (plan.Read()) // to its end: only there does the database close a plan's transaction
                     {
                         read.Mode = plan.Current["index"]["mode"].AsString;
+                        read.Fields = plan.Current["lookup"]["fields"] is { IsArray: true } fields ? string.Join(",", fields.AsArray.Select(f => f.AsString)) : "$";
                         read.Filtered = plan.Current["filters"].IsArray && plan.Current["filters"].AsArray.Count > 0;
                     }
                 query.ExplainPlan = false;

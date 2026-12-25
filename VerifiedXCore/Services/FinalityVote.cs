@@ -224,11 +224,13 @@ namespace VerifiedXCore.Services
                     if (known.Any(r => r.Vote.Text == vote.Text)) return "known";
                     if (known.Count >= 2) return "two votes of this voter for this target are held already";
                 }
+            // Before anything is read or decoded for it: the time and memory a signature takes grow with its length.
+            if (string.IsNullOrEmpty(signature) || signature.Length > BlockStaging.MaxAttestationSignatureChars) return "the signature is not the voter's";
             // After the look above: seats pass on votes the others hold already (SeatRollCallService.RelayOnceAsync), and this
             // reads the database.
             if (!IsVoter(vote.Voter, vote.SourceEpoch)) return "the voter is not one of its link's voters";
             // Verified before anything is kept: a refused vote leaves no entry behind.
-            if (string.IsNullOrEmpty(signature) || !SignatureService.VerifySignature(vote.Voter, vote.Text, signature)) return "the signature is not the voter's";
+            if (!SignatureService.VerifySignature(vote.Voter, vote.Text, signature)) return "the signature is not the voter's";
             var held = Votes.GetOrAdd(key, _ => new List<Received>());
             lock (held)
             {
