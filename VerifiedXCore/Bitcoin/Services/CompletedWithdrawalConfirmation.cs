@@ -552,7 +552,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var check = _check.Value ?? new Check(LookupAllowance.OfACheck(null, null), new VaultHistory(null), null, null);
             var key = KeptAs(txid, check.Vault, check.Destination);
             var history = await check.History.GetAsync(check.Allowance).ConfigureAwait(false);
-            if (ReferenceEquals(history, DepositHistory.NotAsked))
+            if (ReferenceEquals(history, DepositHistory.NoAnswer))
                 return null;
             var onlyPays = HashOf($"{txid}|{check.Vault}");
             int confirmations;

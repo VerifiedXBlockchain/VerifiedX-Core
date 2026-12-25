@@ -19,8 +19,8 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
     {
         /// <summary>Of a text that is no address on this network: nothing can pay it.</summary>
         public static readonly DepositHistory None = new(string.Empty, DateTime.MinValue, null, new Dictionary<string, int>());
-        /// <summary>No server was asked, as what may be asked is used up. It says nothing of the address.</summary>
-        public static readonly DepositHistory NotAsked = new(string.Empty, DateTime.MinValue, null, new Dictionary<string, int>());
+        /// <summary>Not every server was asked, and none of those that were gave one: it is not known whether one does.</summary>
+        public static readonly DepositHistory NoAnswer = new(string.Empty, DateTime.MinValue, null, new Dictionary<string, int>());
 
         private HashSet<ulong>? _short;
 
@@ -98,13 +98,16 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         /// </summary>
         private static readonly TimeSpan RefusedTtl = TimeSpan.FromMinutes(10);
         private const int MostRefusals = 1_000;
+        /// <summary>So many servers that do not answer make a look-up end. They are put aside, so the next begins with others.</summary>
+        private const int MostSilent = 3;
         private static readonly Dictionary<(string Address, string Server), DateTime> _refused = new();
 
         /// <summary>
         /// The transactions of an address from the best server that gives them, remembered as long as a balance is. Null when none does:
-        /// a server gives no history that is longer than it allows (500 transactions with some, 10,000 or more with most).
+        /// a server gives no history that is longer than it allows (500 transactions with some, 10,000 or more with most). One is asked
+        /// after the other: a history can be long, and of several at once all but the first would be read for nothing.
         /// </summary>
-        /// <param name="allowance">What the question counts in. When it is used up nobody is asked: <see cref="DepositHistory.NotAsked"/>.</param>
+        /// <param name="allowance">What each question counts in. When it is used up nobody else is asked: <see cref="DepositHistory.NoAnswer"/>.</param>
         /// <param name="exclude">Labels of servers not to ask.</param>
         public static async Task<DepositHistory?> GetHistoryAsync(string? address, bool bypassCache = false, LookupAllowance? allowance = null, params string[] exclude)
         {
@@ -119,32 +122,38 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
 
             lock (_histories)
                 candidates.RemoveAll(s => _refused.TryGetValue((address, s.Label), out var at) && DateTime.UtcNow - at < RefusedTtl);
-            if (candidates.Count == 0)
-                return null;
-            if (allowance is { Another: false })
-                return DepositHistory.NotAsked;
             var destination = VerifiedXCore.Utilities.BoundedDecode.BitcoinAddress(address, Globals.BTCNetwork);
-            var (bytes, from) = (0L, Environment.TickCount64);
-            var found = await ElectrumServerPool.FirstSuccessAsync(candidates, s => ElectrumServerPool.AttemptAsync(s, async c =>
+            var silent = 0;
+            foreach (var server in candidates)
             {
-                var rows = await c.GetHistory(destination);
-                if (c.LastCallSucceeded) Interlocked.Add(ref bytes, c.LastAnswerBytes);
-                // It said no, or began one that is longer than is read here. (One that did not answer may the next time.)
-                else if (c.LastCallAnswered || c.LastAnswerBytes > Client.MaxResponseSize) Refused(address, s.Label);
-                return rows;
-            }));
-            allowance?.TookAHistory(Interlocked.Read(ref bytes), Environment.TickCount64 - from);
-            if (found == null)
-                return null;
+                if (silent == MostSilent || allowance is { Another: false })
+                    return DepositHistory.NoAnswer;
+                var (bytes, heard, from) = (0, false, Environment.TickCount64);
+                var (ok, rows) = await ElectrumServerPool.AttemptAsync(server, async c =>
+                {
+                    try { return await c.GetHistory(destination); }
+                    finally { (bytes, heard) = (c.LastAnswerBytes, c.LastCallAnswered || c.LastAnswerBytes > Client.MaxResponseSize); }
+                });
+                allowance?.TookAHistory(bytes, Environment.TickCount64 - from);
+                if (ok)
+                    return Keep(address, server, rows);
+                // It said no, or began one that is longer than is read here. One that did not answer may the next time.
+                if (heard) Refused(address, server.Label);
+                else silent++;
+            }
+            return null;
+        }
 
+        private static DepositHistory Keep(string address, ClientSettings server, List<Results.BlockchainScripthashGetHistoryResult> rows)
+        {
             var heights = new Dictionary<string, int>(StringComparer.Ordinal);
-            foreach (var tx in found.Value.Value)
+            foreach (var tx in rows)
             {
                 // One mined a moment ago can be listed twice, in its block and still as waiting: it is in the block.
                 if (tx?.TxHash?.ToLowerInvariant() is { } txid)
                     heights[txid] = Math.Max(tx.Height, heights.GetValueOrDefault(txid, int.MinValue));
             }
-            var history = new DepositHistory(found.Value.Server.Label, DateTime.UtcNow, found.Value.Server.TipHeight, heights);
+            var history = new DepositHistory(server.Label, DateTime.UtcNow, server.TipHeight, heights);
             lock (_histories)
             {
                 foreach (var old in _histories.Where(h => history.AtUtc - h.Value.AtUtc >= CacheTtl).Select(h => h.Key).ToList())

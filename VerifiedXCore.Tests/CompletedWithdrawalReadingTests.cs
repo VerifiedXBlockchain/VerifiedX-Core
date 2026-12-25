@@ -323,6 +323,39 @@ namespace VerifiedXCore.Tests
             Assert.NotEmpty((await DepositBalanceLookup.GetHistoryAsync(Vault.ToString()))!.Heights);
         }
 
+        /// <summary>
+        /// One server is asked for a history after the other, and each counts with all it sent, of use or not: none sends one that nobody waits for and
+        /// nobody counted. When the allowance ends before a server gave one, that is no answer, and the next look-up goes on with the others.
+        /// </summary>
+        [Fact]
+        public async Task AHistory_IsAskedOfOneServerAfterTheOther()
+        {
+            LookupAllowance.MostOfACheck = 11_000_000;
+            Completed(Withdrawal(1, 3));
+            using var refuses = new BitcoinServer(_server) { NoHistory = true };
+            using var tooLong = new BitcoinServer(_server) { NoHistory = true, LongHistory = new string('0', 10_600_000) };
+            using var last = new BitcoinServer(_server);
+            Globals.ClientSettings = new List<ClientSettings> { refuses.Settings, tooLong.Settings, _server.Settings, last.Settings };
+            for (var i = 0; i < 4; i++) Globals.ClientSettings[i].LastLatencyMs = i;
+            (int, int, int, int) Asked() => (refuses.Histories, tooLong.Histories, _server.Histories, last.Histories);
+
+            var allowance = LookupAllowance.OfACheck(null, null);
+            LookupAllowance.MostOfACheck = 10_400_000;             // (for the next)
+            Assert.NotNull((await DepositBalanceLookup.GetHistoryAsync(Vault.ToString(), allowance: allowance))!.Heights);
+            Assert.Equal((1, 1, 1, 0), Asked());
+            Assert.True(allowance.Another);
+
+            DepositBalanceLookup.ClearCache();
+            tooLong.Settings.CooldownUntilUtc = DateTime.MinValue;
+            for (var i = 0; i < 4; i++) (Globals.ClientSettings[i].LastLatencyMs, Globals.ClientSettings[i].FailCount) = (i, 0);
+            allowance = LookupAllowance.OfACheck(null, null);
+            Assert.Same(DepositHistory.NoAnswer, await DepositBalanceLookup.GetHistoryAsync(Vault.ToString(), allowance: allowance));
+            Assert.Equal((2, 2, 1, 0), Asked());
+            Assert.False(allowance.Another);
+            Assert.Equal(0M, await NotYetCountedAmountAsync(_vault, Height));
+            Assert.Equal((2, 2, 2, 0), Asked());
+        }
+
         /// <summary>One check of the vault in each pass that fills a block, until it has an answer.</summary>
         private async Task Fill(decimal until, int passes)
         {

@@ -48,8 +48,9 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>
-        /// A vault's history was asked for. It counts for the whole pass, not in the vault's part of it: that is for what is then read, and a
-        /// vault whose history took long would get none of it.
+        /// A server was asked for a vault's history. All it sent counts, whether it was of use or not: it can be long, and that server is not
+        /// asked for it again soon. It counts for the whole pass, not in the vault's part of it: that is for what is then read, and a vault
+        /// whose history took long would get none of it.
         /// </summary>
         internal void TookAHistory(long bytes, long ms) => (_pass ?? this).Took(bytes, ms);
 
