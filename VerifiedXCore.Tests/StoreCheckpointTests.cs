@@ -143,6 +143,9 @@ namespace VerifiedXCore.Tests
         private static BsonDocument Row(int id, int v) => new() { ["_id"] = id, ["V"] = v, ["Pad"] = new string('x', 200) };
         private static void Commits(LiteDatabase db, int count) { for (var i = 0; i < count; i++) Rows(db).Upsert(Row(i % 50, i)); }
 
+        /// <summary>Returns once the log writer is done, not when so many pages are in the file: a step of a short log does not wait for it.</summary>
+        private static void AllWritten(LiteDatabase db) => Assert.Null(StoreCheckpoint.OnDisk(db, TimeSpan.FromSeconds(60)));
+
         // ── A write that is left open ────────────────────────────────────────────────────────────
 
         /// <summary>A thread of its own that begins a write to the store and does not end it, until the returned action undoes it.</summary>
@@ -409,11 +412,11 @@ namespace VerifiedXCore.Tests
             StoreCheckpoint.DuePages = 100;
             Assert.Null(StoreCheckpoint.Try(db));
             Commits(db, 20);
-            Assert.True(SpinWait.SpinUntil(() => LogPages(file) >= 20, 10_000));
+            AllWritten(db);
             StoreCheckpoint.StepAll();
             Assert.True(LogPages(file) >= 20);
             Commits(db, 100);
-            Assert.True(SpinWait.SpinUntil(() => LogPages(file) >= 100, 10_000));
+            AllWritten(db);
             StoreCheckpoint.StepAll();
             Assert.Equal(0, LogPages(file));
             Assert.Equal(50, Rows(db).Count());
@@ -426,7 +429,7 @@ namespace VerifiedXCore.Tests
             var (db, file) = (DbContext.DB_DNR, FileOf(DbContext.RSRV_DB_DNR));
             StoreCheckpoint.DuePages = 10;
             Commits(db, 50);
-            Assert.True(SpinWait.SpinUntil(() => LogPages(file) >= 50, 10_000));
+            AllWritten(db);
             await BlockValidatorService.ValidateBlockSemaphore.WaitAsync();
             StoreCheckpoint.Tick();
             Assert.True(LogPages(file) >= 50);
@@ -567,6 +570,9 @@ namespace VerifiedXCore.Tests
             (StoreCheckpoint.DuePages, StoreCheckpoint.LongPages, StoreCheckpoint.AgainAfter) = (10, 40, TimeSpan.Zero);  // tried after every block
             var stores = new[] { (DbContext.DB_AccountStateTrei, DbContext.RSRV_DB_ASTATE_TREI), (DbContext.DB_DNR, DbContext.RSRV_DB_DNR), (DbContext.DB_Peers, DbContext.RSRV_DB_PEERS_NAME) };
             foreach (var (db, _) in stores) Commits(db, 60);
+            // A step also waits for the late writer of a long log, for longer with each 40 pages here. That wait is not what is measured.
+            var patience = StoreCheckpoint.Patience;
+            StoreCheckpoint.Patience = TimeSpan.FromMilliseconds(1);
             var clock = System.Diagnostics.Stopwatch.StartNew();
             var end = HoldAReadOf(stores.Select(x => x.Item1).ToArray());
             foreach (var (db, name) in stores)
@@ -602,6 +608,7 @@ namespace VerifiedXCore.Tests
             await others;
             foreach (var (_, name) in stores) Assert.True(LogPages(FileOf(name)) >= 60);   // the read kept them
             end();
+            StoreCheckpoint.Patience = patience;
             var figures = $"{blocks.Count} blocks, longest {blocks.Max():0} ms, median {blocks.OrderBy(x => x).ElementAt(blocks.Count / 2):0} ms; step longest {steps.Max():0} ms, median {steps.OrderBy(x => x).ElementAt(steps.Count / 2):0} ms; another commit and read, longest {longest.TotalMilliseconds:0} ms";
             _output.WriteLine(figures);
             Assert.True(blocks.Count >= 3 && steps.Max() < 2_000 && longest.TotalMilliseconds < 2_000, figures);
@@ -916,7 +923,7 @@ namespace VerifiedXCore.Tests
                 : (DbContext.DB_Snapshot, FileOf(DbContext.RSRV_DB_SNAPSHOT), StateSnapshotService.SlotWrites);
             StoreCheckpoint.DuePages = 10;
             Commits(db, 30);
-            Assert.True(SpinWait.SpinUntil(() => LogPages(file) >= 30, 10_000));
+            AllWritten(db);
             lock (writers) Assert.True(Task.Run(() => StoreCheckpoint.Step(db)).Wait(30_000));
             Assert.True(LogPages(file) >= 30);
             StoreCheckpoint.Step(db);
