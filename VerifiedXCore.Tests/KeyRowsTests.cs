@@ -191,6 +191,85 @@ namespace VerifiedXCore.Tests
             Assert.Equal("Success", (string)JObject.Parse(await new V1Controller().GetEncryptWallet("another"))["Result"]!);
             Assert.NotEqual(key, AccountData.GetSingleAccount(account.Address)!.PrivateKey);
             Assert.Equal(key, AccountData.GetSingleAccount(account.Address)!.GetKey);
+
+            // The next start knows this try's password alone, and gives out keys it opens.
+            Restart(NodeShutdownTests.CopyOfTheFiles());
+            Assert.True(Globals.IsWalletEncrypted);
+            Assert.Equal("Fail", (string)JObject.Parse(await new V1Controller().GetDecryptWallet("pw"))["Result"]!);
+            Assert.Equal("Success", (string)JObject.Parse(await new V1Controller().GetDecryptWallet("another"))["Result"]!);
+            Assert.Equal(key, AccountData.GetSingleAccount(account.Address)!.GetKey);
+            Assert.All(Keystore.GetKeystore()!.FindAll().Take(20), x => Assert.True(PasswordKeyWrap.TryUnwrap(x.Key, "another", out _, out _)));
+            var next = await Keystore.GetNextKeystore()!;
+            Assert.True(WalletEncryptionService.IsPlainKey(next!.GetKey));
+        }
+
+        /// <summary>The node starts again on these files, and knows nothing but what is in them.</summary>
+        private static void Restart(string files)
+        {
+            DbContext.CloseDB();
+            var folder = GetPathUtility.GetDatabasePath();
+            foreach (var file in Directory.GetFiles(folder, "*.db")) File.Delete(file);
+            foreach (var file in Directory.GetFiles(files)) File.Move(file, Path.Combine(folder, Path.GetFileName(file)));
+            Directory.Delete(files);
+            DbContext.Initialize();
+            WalletEncryptionService.ResetPasswordChecks();
+            Globals.IsWalletEncrypted = false;
+            Globals.EncryptPassword = new System.Security.SecureString();
+            StartupService.EncryptedWalletCheck();
+        }
+
+        /// <summary>
+        /// The accounts are sealed, and that is not known to be on disk: the wallet is encrypted, the answer says so, and its
+        /// password opens it whichever way the next start finds the accounts. Another try changes nothing.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AnEncryptionWhoseAccountsAreNotKnownToBeOnDisk_CountsAsDone_AndItsPasswordOpensTheKeys(bool reachesTheDiskLater)
+        {
+            var accounts = Enumerable.Range(0, 5).Select(_ => AccountData.CreateNewAccount()!).Select(x => (x.Address, Key: x.GetKey)).ToList();
+            StoreCheckpoint.DurableWait = TimeSpan.FromMilliseconds(300);
+            var release = NodeShutdownTests.HoldTheLogWriter(DbContext.DB_Wallet);
+            var answer = JObject.Parse(await new V1Controller().GetEncryptWallet("pw"));
+            Assert.Equal("Fail", (string)answer["Result"]!);
+            Assert.Contains("is encrypted with this password", (string)answer["Message"]!);
+            Assert.True(Globals.IsWalletEncrypted);
+
+            var records = Keystore.GetKeystore()!.FindAll().Select(x => x.Key).ToList();
+            answer = JObject.Parse(await new V1Controller().GetEncryptWallet("another"));
+            Assert.Equal(("Fail", "Wallet is already encrypted."), ((string)answer["Result"]!, (string)answer["Message"]!));
+            Assert.Equal(records, Keystore.GetKeystore()!.FindAll().Select(x => x.Key));
+            Assert.All(accounts, x => Assert.Equal(x.Key, AccountData.GetSingleAccount(x.Address)!.GetKey));
+
+            var files = reachesTheDiskLater ? "" : NodeShutdownTests.CopyOfTheFiles();
+            release();
+            StoreCheckpoint.DurableWait = _priorWait;
+            if (reachesTheDiskLater)
+            {
+                Assert.Null(StoreCheckpoint.OnDisk(DbContext.DB_Wallet));
+                files = NodeShutdownTests.CopyOfTheFiles();
+            }
+            Restart(files);
+            Assert.True(Globals.IsWalletEncrypted);
+            Assert.All(accounts, x => Assert.Equal(!reachesTheDiskLater, x.Key == AccountData.GetSingleAccount(x.Address)!.PrivateKey));
+            Assert.Equal("Fail", (string)JObject.Parse(await new V1Controller().GetDecryptWallet("another"))["Result"]!);
+            Assert.Equal("Success", (string)JObject.Parse(await new V1Controller().GetDecryptWallet("pw"))["Result"]!);
+            Assert.All(accounts, x => Assert.Equal(x.Key, AccountData.GetSingleAccount(x.Address)!.GetKey));
+        }
+
+        /// <summary>A sealed key is not sealed again, whatever this process takes the wallet for, and no record goes.</summary>
+        [Fact]
+        public async Task AWalletWithASealedAccount_IsNotEncryptedAgain()
+        {
+            var account = AccountData.CreateNewAccount()!;
+            var key = account.GetKey;
+            Assert.Equal("Success", (string)JObject.Parse(await new V1Controller().GetEncryptWallet("pw"))["Result"]!);
+            var records = Keystore.GetKeystore()!.FindAll().Select(x => x.Key).ToList();
+            Globals.IsWalletEncrypted = false;
+            Assert.Equal("Wallet is already encrypted.", (string)JObject.Parse(await new V1Controller().GetEncryptWallet("another"))["Message"]!);
+            Assert.Equal(records, Keystore.GetKeystore()!.FindAll().Select(x => x.Key));
+            Globals.IsWalletEncrypted = true;
+            Assert.Equal(key, AccountData.GetSingleAccount(account.Address)!.GetKey);      // the password in memory is the wallet's still
         }
 
         [Fact]

@@ -197,18 +197,13 @@ namespace VerifiedXCore.Commands
                             {
                                 if (password.SecureStringCompare(passwordConfirmed))
                                 {
-                                    Globals.EncryptPassword = passwordConfirmed;
-                                    passwordConfirmed = new SecureString(); //clear password
                                     password = new SecureString(); //clear password
 
                                     Console.WriteLine("Encrypting Wallet. Please do not close wallet as this may take a few moments.");
-                                    await Keystore.GenerateKeystoreAddresses();
-                                    Globals.IsWalletEncrypted = true;
-                                    Bitcoin.Services.BitcoinKeystore.SealPlaintextAccountsIfUnlocked(); // VX-13
-                                    VerifiedXCore.Bitcoin.FROST.Models.FrostValidatorKeyStore.SealPlaintextSharesIfUnlocked(); // FROST key shares follow the wallet too
-                                    VerifiedXCore.Services.WalletEncryptionService.RewrapLegacyKeystoresIfUnlocked(); // VX-14: legacy keystore wraps -> KDF-based
+                                    var (done, message) = await WalletEncryptionService.EncryptAll(passwordConfirmed);
+                                    passwordConfirmed = new SecureString(); //clear password
 
-                                    Console.WriteLine("Encrypting Wallet has completed...");
+                                    Console.WriteLine(done ? "Encrypting Wallet has completed..." : message);
                                     MainMenuReturn();
                                 }
                                 else

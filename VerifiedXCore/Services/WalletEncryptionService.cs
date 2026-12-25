@@ -52,6 +52,50 @@ namespace VerifiedXCore.Services
 			return keystore;
 		}
 
+		private static readonly SemaphoreSlim Encrypting = new(1, 1);
+
+		/// <summary>
+		/// Encrypts the wallet for good: every account's key is sealed under the password, which stays in memory. Refused, with
+		/// nothing changed, when a stored key is sealed already. True when that is done and on disk.
+		///
+		/// The accounts may be sealed and not be known to be on disk. The wallet then counts as encrypted, as the next start
+		/// may find it, and the answer says that the password is needed.
+		/// </summary>
+		public static async Task<(bool Done, string Message)> EncryptAll(System.Security.SecureString password)
+		{
+			const string already = "Wallet is already encrypted.";
+			if (!await Encrypting.WaitAsync(0)) return (false, "The wallet is being encrypted.");
+			try
+			{
+				if (Globals.IsWalletEncrypted || Keystore.AnyAccountSealed()) return (false, already);
+				Globals.EncryptPassword = password;
+				string? notOnDisk = null;
+				try { await Keystore.GenerateKeystoreAddresses(); }
+				catch (Exception ex) when (MayBeSealed())
+				{
+					notOnDisk = ex.Message;
+					Utilities.ErrorLogUtility.LogError($"The wallet was encrypted, and that is not known to be on disk: {ex.Message}", "WalletEncryptionService.EncryptAll()");
+				}
+				Globals.IsWalletEncrypted = true;
+				Bitcoin.Services.BitcoinKeystore.SealPlaintextAccountsIfUnlocked(); // VX-13: Bitcoin keys follow the wallet
+				Bitcoin.FROST.Models.FrostValidatorKeyStore.SealPlaintextSharesIfUnlocked(); // FROST key shares follow the wallet too
+				RewrapLegacyKeystoresIfUnlocked(); // VX-14: legacy keystore wraps -> KDF-based
+				return notOnDisk == null ? (true, "Wallet Encrypted.")
+					: (false, $"The wallet is encrypted with this password, which you need from now on. It is not known to be on disk yet: {notOnDisk} Check the disk, and do not encrypt it again.");
+			}
+			finally { Encrypting.Release(); }
+		}
+
+		private static bool MayBeSealed()
+		{
+			try { return Keystore.AnyAccountSealed(); }
+			catch (Exception) { return true; }      // the store cannot be read: the password is kept, and asked for
+		}
+
+		/// <summary>Whether an account's stored key is the key itself, in hex. A sealed one is base64 of 80 bytes or more.</summary>
+		public static bool IsPlainKey(string storedKey) =>
+			System.Numerics.BigInteger.TryParse(storedKey, System.Globalization.NumberStyles.AllowHexSpecifier, null, out _);
+
 		/// <summary>
 		/// VX-14: re-wraps every legacy (zero-padded password) keystore record under the KDF-based format once the
 		/// wallet password is in memory. Records the password does not open, or whose data key does not decrypt the

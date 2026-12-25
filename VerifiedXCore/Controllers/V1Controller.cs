@@ -410,15 +410,9 @@ namespace VerifiedXCore.Controllers
             {
                 try
                 {
-                    Globals.EncryptPassword = password.ToSecureString();
-                    await Keystore.GenerateKeystoreAddresses();
-                    Globals.IsWalletEncrypted = true;
-                    Bitcoin.Services.BitcoinKeystore.SealPlaintextAccountsIfUnlocked(); // VX-13: Bitcoin keys follow the wallet
-                    VerifiedXCore.Bitcoin.FROST.Models.FrostValidatorKeyStore.SealPlaintextSharesIfUnlocked(); // FROST key shares follow the wallet too
-                    VerifiedXCore.Services.WalletEncryptionService.RewrapLegacyKeystoresIfUnlocked(); // VX-14: legacy keystore wraps -> KDF-based
-
+                    var (done, message) = await WalletEncryptionService.EncryptAll(password.ToSecureString());
                     password = "0";
-                    output = JsonConvert.SerializeObject(new { Result = "Success", Message = $"Wallet Encrypted." });
+                    output = JsonConvert.SerializeObject(new { Result = done ? "Success" : "Fail", Message = message });
                 }
                 catch (Exception ex)
                 {

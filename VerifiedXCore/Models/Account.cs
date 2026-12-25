@@ -127,7 +127,7 @@ namespace VerifiedXCore.Models
             if (Globals.IsWalletEncrypted == true)
             {
                 //decrypt private key for send
-                if (Globals.EncryptPassword.Length == 0)
+                if (Globals.EncryptPassword.Length == 0 || WalletEncryptionService.IsPlainKey(privkey))
                 {
                     return privkey;
                 }
