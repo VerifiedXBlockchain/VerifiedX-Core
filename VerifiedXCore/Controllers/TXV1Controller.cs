@@ -1169,7 +1169,10 @@ namespace VerifiedXCore.Controllers
                         if (waitingOverspend != null)
                         {
                             VerifiedXCore.Privacy.MempoolNullifierTracker.ReleaseClaimsIfNotPooled(transaction.Hash); // refused: claims nothing (round 27)
-                            return JsonConvert.SerializeObject(new { Result = "Fail", Message = $"Not broadcast: together with this address's transactions still waiting to be mined it would overspend ({waitingOverspend}). Submit it again once they are mined." });
+                            var notBroadcast = TransactionData.AnotherOfItsSenderWaits(transaction)
+                                ? $"Not broadcast: together with this address's transactions still waiting to be mined it would overspend ({waitingOverspend}). Submit it again once they are mined."
+                                : $"Not broadcast: by itself it would overspend ({waitingOverspend}).";
+                            return JsonConvert.SerializeObject(new { Result = "Fail", Message = notBroadcast });
                         }
 
                         if (TransactionData.IsPoolConflict(transaction))
@@ -1214,7 +1217,6 @@ namespace VerifiedXCore.Controllers
         [HttpGet("TestMempool")]
         public async Task<string> TestMempool()
         {
-            var processedTxPool = await TransactionData.ProcessTxPool();
             // VX-21: GetPool() is the live LiteDB collection handle. Serialising it walked the handle's object graph
             // (database, engine, mapper...) instead of its rows and overflowed the stack, which kills the process —
             // one unauthenticated GET took the node down. Serialise the rows.

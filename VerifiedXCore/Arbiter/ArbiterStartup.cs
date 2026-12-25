@@ -45,6 +45,7 @@ namespace VerifiedXCore.Arbiter
         {
             app.Use(VerifiedXCore.Utilities.BoundedJsonBodies.ForPaths(_ => VerifiedXCore.Utilities.BoundedJson.Arbiter, VerifiedXCore.Utilities.BoundedJson.ArbiterBodies));
             app.UseRouting();
+            VerifiedXCore.Trillium.ContractRequestReads.UseContractRequestReads(app);
             app.UseEndpoints(endpoints =>
             {
                 endpoints.MapGet("/", async context =>

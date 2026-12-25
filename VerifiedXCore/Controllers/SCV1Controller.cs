@@ -1310,7 +1310,14 @@ namespace VerifiedXCore.Controllers
             {
                 // On a task of its own: the read runs before the save's first wait, and the wait below must start at once.
                 var chainUid = scState.SmartContractUID; // the chain's spelling, not the caller's
-                var create = Task.Run(() => SmartContractMain.SmartContractData.CreateReadCopyAsync(scState.ContractData, chainUid));
+                var reads = new TaskCompletionSource();
+                var create = Task.Run(async () =>
+                {
+                    using var place = VerifiedXCore.Trillium.ContractRequestReads.Place(); // until the read ends, which can be after the answer below
+                    reads.SetResult();
+                    return await SmartContractMain.SmartContractData.CreateReadCopyAsync(scState.ContractData, chainUid);
+                });
+                await Task.WhenAny(reads.Task, create); // the time to answer in begins with the read: waiting for a place is not reading
                 if (await Task.WhenAny(create, Task.Delay(TimeSpan.FromSeconds(Globals.NFTTimeout))) != create)
                 {
                     SCLogUtility.Log("Failed to decompile smart contract for transfer in time.", "SCV1Controller.AddNFTDataFromNetwork()");
