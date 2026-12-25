@@ -1233,6 +1233,114 @@ namespace VerifiedXCore.Tests
             Assert.Equal(before + 2, Reads);                                           // what was read of the other's code is still kept
         }
 
+        // ── The shares of abandoned ceremonies, deleted once a day ─────────────────────────────────────────────
+
+        /// <summary>Files a share made forty days ago.</summary>
+        private static void OldShare(string uid, string groupKey) =>
+            DbContext.DB_vBTC.GetCollection<FrostValidatorKeyStore>("rsrv_frost_validator_keys").Insert(new FrostValidatorKeyStore
+                { SmartContractUID = uid, ValidatorAddress = Me, KeyPackage = "share", GroupPublicKey = groupKey, CreatedTimestamp = TimeUtil.GetTime() - 40 * 86_400L });
+        private static IEnumerable<string> SharesLeft() => FrostValidatorKeyStore.GetAllKeyPackages().Select(share => share.SmartContractUID).OrderBy(uid => uid, StringComparer.Ordinal);
+
+        /// <summary>A group key of a kind a ceremony makes, whose deposit address there is.</summary>
+        private static string RealKey() => new NBitcoin.Key().PubKey.TaprootInternalKey.ToString();
+        private static string AddressOf(string groupKey) => FrostDkgAttestation.DeriveTaprootAddress(groupKey, FrostDkgAttestation.ConsensusNetwork)!;
+
+        /// <summary>
+        /// A deleted share cannot be had back: one still filed under its session id is kept while a contract on chain names its key, also
+        /// when this node cannot run that contract's code now, or not within its own limits. What fails and names no key keeps nothing.
+        /// </summary>
+        [Theory]
+        [InlineData("its code fails")]
+        [InlineData("its code fails and it spells the key another way")]
+        [InlineData("its code costs more than a read of this node may")]
+        [InlineData("its code gives no key, only the deposit address")]
+        [InlineData("the chain watches it, has no key on record, and its code fails")]
+        public async Task TheShareOfAVault_IsKept_WhenItsCodeSaysNoKeyNow(string why)
+        {
+            await Start();
+            Globals.IsResyncing = false;
+            var (owner, key, vault) = (Casters[0].Address, RealKey(), NewUid());
+            var body = VbtcTestContracts.VaultContractData(vault, owner, AddressOf(key), why.Contains("no key, only") ? "" : why.Contains("another way") ? "0x02" + key.ToUpperInvariant() : key);
+            Stored(why.Contains("costs more") ? ContractOwnReadsTests.OverTheReadLimits(body) : body, vault, owner);
+            if (why.Contains("watches")) Watched(vault);
+            if (why.Contains("fails")) _failing.Add(BodyOf(vault));
+            StoredFailing(owner);
+            Junk(3, owner, 1);                                                         // (text that cannot be unpacked)
+            OldShare("a session of its", "02" + key);
+            OldShare("an abandoned one", RealKey());
+            AskUntilAllAreRead();
+            Assert.DoesNotContain(vault, FrostKeyShareBinding.VaultsCarrying(key));
+
+            Assert.Equal(1, await FrostKeyBackupService.DeleteAbandonedKeyPackagesAsync(TimeUtil.GetTime()));
+            Assert.Equal("a session of its", Assert.Single(SharesLeft()));
+            Assert.Equal(0, await FrostKeyBackupService.DeleteAbandonedKeyPackagesAsync(TimeUtil.GetTime()));
+
+            if (!why.Contains("fails")) return;
+            lock (_failing) _failing.Clear();                                          // the fault has passed: the share is there to be bound
+            Interlocked.Add(ref _now, 7_200_000);
+            Assert.Equal(vault, Assert.Single(FrostKeyShareBinding.VaultsCarrying(key)));
+            Assert.Equal(1, FrostKeyShareBinding.BindSessionShares().Bound);
+        }
+
+        /// <summary>A vault names one key. A contract that names a great many keeps the shares of the first few, not of all.</summary>
+        [Fact]
+        public async Task AContractThatNamesManyKeys_KeepsTheSharesOfAFew()
+        {
+            await Start();
+            Globals.IsResyncing = false;
+            var keys = Enumerable.Range(0, 40).Select(_ => RealKey()).ToList();
+            var uid = NewUid();
+            Stored(VbtcTestContracts.BuildContractData(uid, Casters[0].Address, null, "Picture", string.Join(" ", keys)), uid, Casters[0].Address);
+            for (var i = 0; i < keys.Count; i++) OldShare($"session {i:00}", keys[i]);
+            AskUntilAllAreRead();
+            Assert.Equal(keys.Count - KeysNamedOnChain.MostOfOneContract, await FrostKeyBackupService.DeleteAbandonedKeyPackagesAsync(TimeUtil.GetTime()));
+            Assert.Equal(Enumerable.Range(0, KeysNamedOnChain.MostOfOneContract).Select(i => $"session {i:00}"), SharesLeft());
+        }
+
+        /// <summary>
+        /// The text of the contracts is read only when there is a share to delete, some of it at a time with the stores let go of between.
+        /// Nothing is deleted before all of it was read, that of a contract made meanwhile too, nor when this node fails to read it.
+        /// </summary>
+        [Fact]
+        public async Task TheTextOfTheContracts_IsReadAStepAtATime_AndToItsEnd()
+        {
+            await Start();
+            Globals.IsResyncing = false;
+            var (owner, key) = (Casters[0].Address, RealKey());
+            OldShare("a session of a vault's", Key('7'));
+            var bound = StoredVault(owner, groupKey: Key('7'));
+            for (var i = 0; i < 6; i++) StoredNft(owner);
+            AskUntilAllAreRead();                                                      // (and the share is bound to its vault)
+            var rows = 0;
+            ChangeOrder.RowReadForTests = () => rows++;
+            Assert.Equal(0, await FrostKeyBackupService.DeleteAbandonedKeyPackagesAsync(TimeUtil.GetTime()));
+            Assert.Equal(0, rows);                                                     // no share to delete
+
+            OldShare("a session of a later vault's", key);
+            OldShare("an abandoned one", RealKey());
+            ChangeOrder.RowReadForTests = () => throw new System.IO.IOException("the disk");
+            Assert.Equal(0, await FrostKeyBackupService.DeleteAbandonedKeyPackagesAsync(TimeUtil.GetTime()));
+            Assert.Equal(3, SharesLeft().Count());
+
+            var (steps, inStep) = (0, false);
+            VBTCChainView.PassShare.ClockMs = () => Interlocked.Add(ref _now, 100);    // three contracts a step
+            ChangeOrder.RowReadForTests = () => { Assert.Equal(1, DbBackgroundWork.InsideForTests); inStep = true; };
+            var deleting = FrostKeyBackupService.DeleteAbandonedKeyPackagesAsync(TimeUtil.GetTime());
+            var vault = NewUid();
+            Assert.False(deleting.IsCompleted);                                        // its first step is over, and it rests
+            var later = VbtcTestContracts.VaultContractData(vault, owner, AddressOf(key), key);
+            lock (_failing) _failing.Add(later);
+            Stored(later, vault, owner);
+            while (!deleting.IsCompleted)
+            {
+                if (inStep && DbBackgroundWork.InsideForTests == 0) { steps++; inStep = false; }
+                await Task.Delay(5);
+            }
+            Assert.Equal(1, await deleting);
+            Assert.InRange(steps, 2, 20);
+            Assert.Equal(new[] { bound, "a session of a later vault's" }, SharesLeft());
+        }
+
         /// <summary>A share cannot be had back: a state that is wiped for a restore once the keys were read makes no vault's share an abandoned one.</summary>
         [Fact]
         public async Task TheSharesOfVaults_AreKept_WhenTheStateIsWipedWhileAbandonedOnesAreDeleted()
@@ -1241,19 +1349,16 @@ namespace VerifiedXCore.Tests
             Globals.IsResyncing = false;
             var now = TimeUtil.GetTime();
             var vault = StoredVault(Casters[0].Address, groupKey: Key('7'));
-            foreach (var (uid, key) in new[] { (vault, Key('7')), ("a session of its", Key('7')), ("an abandoned one", Key('8')) })
-                DbContext.DB_vBTC.GetCollection<FrostValidatorKeyStore>("rsrv_frost_validator_keys").Insert(new FrostValidatorKeyStore
-                    { SmartContractUID = uid, ValidatorAddress = Me, KeyPackage = "share", GroupPublicKey = key, CreatedTimestamp = now - 40 * 86_400L });
+            foreach (var (uid, key) in new[] { (vault, Key('7')), ("a session of its", Key('7')), ("an abandoned one", Key('8')) }) OldShare(uid, key);
             AskUntilAllAreRead();
             var priorKeys = FrostKeyShareBinding.OnChainVaultKeys;
             try
             {
                 FrostKeyShareBinding.OnChainVaultKeys = () => { var keys = priorKeys(); BlockRollbackUtility.WipeChainDerivedState(); return keys; };
-                Assert.Equal(1, FrostKeyBackupService.DeleteAbandonedKeyPackages(now));
+                Assert.Equal(0, await FrostKeyBackupService.DeleteAbandonedKeyPackagesAsync(now)); // not every contract could be read
             }
             finally { FrostKeyShareBinding.OnChainVaultKeys = priorKeys; }
-            Assert.All(FrostValidatorKeyStore.GetAllKeyPackages(), share => Assert.Equal(Key('7'), share.GroupPublicKey));
-            Assert.Equal(2, FrostValidatorKeyStore.GetAllKeyPackages().Count);
+            Assert.Equal(3, FrostValidatorKeyStore.GetAllKeyPackages().Count);
         }
 
         [Fact]
