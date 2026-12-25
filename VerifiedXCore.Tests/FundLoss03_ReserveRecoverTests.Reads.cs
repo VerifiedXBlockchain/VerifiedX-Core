@@ -36,7 +36,7 @@ namespace VerifiedXCore.Tests
             }
         }
 
-        /// <summary>With the ledgers in entries of their own (from Globals.VaultLedgerHeight); before that, the contracts that keep a ledger in their document are read as well.</summary>
+        /// <summary>With the ledgers in the contracts' documents, and in entries of their own (from Globals.VaultLedgerHeight).</summary>
         [Theory]
         [InlineData(true)]
         [InlineData(false)]
@@ -78,7 +78,7 @@ namespace VerifiedXCore.Tests
                 Fund(_reserve);
                 Others(400, 1);
                 Others(200, height);
-                if (ledgersMoved) OthersVaults(60, "vaultB");
+                OthersVaults(60, "vaultB");
                 foreach (var (owner, i) in new[] { "Token_Base", "Reserve_Base", "someone.vfx", "zfx_1someone", _reserve + "-", _reserve + "|" }.SelectMany(o => Enumerable.Range(0, 50).Select(i => (o, i)))) // what a transaction can hand a contract to, though no one has it
                     SmartContractStateTrei.GetSCST()!.InsertSafe(new SmartContractStateTrei { SmartContractUID = $"{owner}{i}:1", OwnerAddress = owner, ContractData = "x", Nonce = 0, TokenDetails = new TokenDetails { TokenName = "T", TokenTicker = "T", ContractOwner = owner } });
 
@@ -124,7 +124,7 @@ namespace VerifiedXCore.Tests
                 }
 
                 foreach (var (collection, index) in new[] { (DbContext.RSRV_SCSTATE_TREI, SmartContractStateTrei.OwnerIndexName), (DbContext.RSRV_SCSTATE_TREI, SmartContractStateTrei.TokenOwnerIndexName),
-                    (DbContext.RSRV_SCSTATE_TREI, SmartContractStateTrei.LedgerIndexName), (VaultLedgerStore.CollectionName, VaultLedgerStore.HolderIndexName) })
+                    (DbContext.RSRV_SCSTATE_TREI, SmartContractStateTrei.NamedIndexName), (VaultLedgerStore.CollectionName, VaultLedgerStore.HolderIndexName) })
                     Assert.True(DbContext.DB_SmartContractStateTrei.GetCollection(collection).DropIndex(index), index);
                 var (db, counted) = CountedStore.InPlaceOf(DbContext.DB_SmartContractStateTrei, DbContext.RSRV_DB_SCSTATE_TREI);
                 DbContext.DB_SmartContractStateTrei = db;
@@ -161,7 +161,7 @@ namespace VerifiedXCore.Tests
                 {
                     SmartContractUID = uid, OwnerAddress = Any()!, ContractData = "x", Nonce = 0, LastModifiedHeight = random.Next(4) * 100_000L,
                     TokenDetails = random.Next(3) == 0 ? null : new TokenDetails { TokenName = "T", TokenTicker = "T", ContractOwner = Any()! },
-                    SCStateTreiTokenizationTXes = random.Next(3) == 0 ? null : Enumerable.Range(0, random.Next(4)).Select(_ => new SmartContractStateTreiTokenizationTX
+                    SCStateTreiTokenizationTXes = random.Next(3) == 0 ? null : Enumerable.Range(0, random.Next(8) == 0 ? SmartContractStateTrei.MostRowsNamed + random.Next(-1, 3) : random.Next(4)).Select(_ => new SmartContractStateTreiTokenizationTX
                     {
                         FromAddress = random.Next(2) == 0 ? "+" : Any()!, ToAddress = random.Next(2) == 0 ? "-" : Any()!, Amount = random.Next(-3, 6) * 0.01M,
                     }).ToList(),

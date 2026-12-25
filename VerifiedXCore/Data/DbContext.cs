@@ -340,6 +340,7 @@ namespace VerifiedXCore.Data
                 scTrei.EnsureIndex(SmartContractStateTrei.OwnerIndexName, SmartContractStateTrei.OwnerIndexExpression);
                 scTrei.EnsureIndex(SmartContractStateTrei.TokenOwnerIndexName, SmartContractStateTrei.TokenOwnerIndexExpression);
                 scTrei.EnsureIndex(SmartContractStateTrei.LedgerIndexName, SmartContractStateTrei.LedgerIndexExpression);
+                scTrei.EnsureIndex(SmartContractStateTrei.NamedIndexName, SmartContractStateTrei.NamedIndexExpression);
                 vaultLedger.EnsureIndex(VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.HolderIndexName, VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.HolderIndexExpression);
             }
             catch (Exception ex) { ErrorLogUtility.LogError($"Contract owner and ledger holder indexes: {ex.Message}", "DbContext.Initialize()"); }

@@ -245,13 +245,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// The contracts, whole and in the order they were made, whose ledger names <paramref name="address"/>, without those of a moved
-        /// ledger on which it holds nothing or less. Read by the address: only the contracts that still keep a ledger in their document
-        /// (before Globals.VaultLedgerHeight those with one, afterwards a younger document of a UID that has one already) are gone over.
+        /// ledger on which it holds nothing or less. Read by the address. Of the contracts that still keep a ledger in their document
+        /// (before Globals.VaultLedgerHeight those with one, afterwards a younger document of a UID that has one already) only those with
+        /// many rows are gone over (<see cref="SmartContractStateTrei.NamedIndexExpression"/>).
         /// </summary>
         internal static List<SmartContractStateTrei> ContractsHolding(string address)
         {
             var contracts = SmartContractStateTrei.GetSCST();
-            var found = ChangeOrder.All(contracts, SmartContractStateTrei.LedgerIndexExpression, SmartContractStateTrei.WithLedger).Where(c => Names(c, address)).ToList();
+            var found = new[] { address, SmartContractStateTrei.ManyRows }
+                .SelectMany(key => ChangeOrder.Read(contracts, DbQuery.AnyEQ(SmartContractStateTrei.NamedIndexExpression, key))).Where(c => Names(c, address)).ToList();
             foreach (var entry in ChangeOrder.All(Entries(), HolderIndexExpression, address).ToList())
                 if (string.Equals(entry.Address, address, StringComparison.Ordinal) && entry is { Balance: > 0M, ContractUid: { } uid })
                     found.AddRange(contracts.Find(x => x.SmartContractUID == uid).Where(c => Moved(c) && string.Equals(c.SmartContractUID, uid, StringComparison.Ordinal)));

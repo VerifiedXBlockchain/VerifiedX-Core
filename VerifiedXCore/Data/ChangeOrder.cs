@@ -71,7 +71,7 @@ namespace VerifiedXCore.Data
         /// <summary>The rows of a text that is no address, but that the database might take for one.</summary>
         internal static IEnumerable<T> OfNoAddress<T>(ILiteCollection<T> rows, string index) => Read(rows, DbQuery.EQ(index, ""));
 
-        private static IEnumerable<T> Read<T>(ILiteCollection<T> rows, BsonExpression which)
+        internal static IEnumerable<T> Read<T>(ILiteCollection<T> rows, BsonExpression which)
         {
             foreach (var row in rows.Query().Where(which).ToEnumerable())
             {

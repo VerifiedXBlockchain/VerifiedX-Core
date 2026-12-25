@@ -131,6 +131,17 @@ namespace VerifiedXCore.Models
         internal const string LedgerIndexExpression = "IIF($.SCStateTreiTokenizationTXes = null, '', '" + WithLedger + "|' + " + ChangeOrder.HeightExpression + " + '|' + FORMAT($._id, 'D19'))";
         internal const string WithLedger = "L";
 
+        /// <summary>
+        /// The index (name and expression) of the contracts that keep a ledger in their document by the addresses its rows name. One with
+        /// more rows than <see cref="MostRowsNamed"/> has the key <see cref="ManyRows"/> instead, which is no address: a write compares each
+        /// of a contract's keys with every other. A text that is no address has no key, as in <see cref="ChangeOrder.IndexBy"/>.
+        /// </summary>
+        internal const string NamedIndexName = "NamedInLedger";
+        internal static readonly string NamedIndexExpression = $"ITEMS(IIF(COUNT($.SCStateTreiTokenizationTXes[*]) > {MostRowsNamed}, ['{ManyRows}'], ARRAY(FILTER("
+            + "CONCAT($.SCStateTreiTokenizationTXes[*].FromAddress, $.SCStateTreiTokenizationTXes[*].ToAddress) => IS_MATCH(@, '[^0-9A-Za-z]') = false AND LENGTH(@) > 0 AND LENGTH(@) <= 128))))";
+        internal const string ManyRows = "+";
+        internal const int MostRowsNamed = 16;
+
         /// <summary>The id of the contract made last, 0 when there is none.</summary>
         internal static long LastId() => GetSCST()?.Query().OrderByDescending(x => x.Id).Select(x => new { x.Id }).FirstOrDefault()?.Id ?? 0;
 
