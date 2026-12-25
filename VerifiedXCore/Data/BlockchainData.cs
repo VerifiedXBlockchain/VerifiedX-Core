@@ -625,10 +625,15 @@ namespace VerifiedXCore.Data
             return block;
         }
         /// <summary>The hash of this node's block at <paramref name="height"/>, or null when it holds none: read without the block's transactions, so it costs the same for a full block as for an empty one.</summary>
+        private static long _wholeBlockReads;
+        /// <summary>Tests only: how many whole blocks were read by height (<see cref="GetBlockByHeight"/>).</summary>
+        internal static long WholeBlockReadsForTests => System.Threading.Interlocked.Read(ref _wholeBlockReads);
+
         public static string? GetBlockHashByHeight(long height) => GetBlocks().Query().Where(x => x.Height == height).Select(x => x.Hash).FirstOrDefault();
 
         public static Block? GetBlockByHeight(long height)
         {
+            System.Threading.Interlocked.Increment(ref _wholeBlockReads);
             var blocks = GetBlocks();
             var block = blocks.Query().Where(x => x.Height == height).FirstOrDefault();
             return block;
