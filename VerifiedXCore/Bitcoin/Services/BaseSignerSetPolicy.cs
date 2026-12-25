@@ -247,6 +247,16 @@ namespace VerifiedXCore.Bitcoin.Services
             }
         }
 
+        /// <summary>The own key of each of <paramref name="rows"/> whose last sign of life gives one (<see cref="FindOwnKeys"/>: one block for each, read once).</summary>
+        internal static Dictionary<string, string> OwnKeysOf(IReadOnlyCollection<VerifiedXCore.Services.ValidatorSeatRow> rows)
+        {
+            FindOwnKeys(rows);
+            var keys = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var row in rows)
+                if (_ownKeys.TryGetValue(row.Address, out var key)) keys[row.Address] = key;
+            return keys;
+        }
+
         /// <summary>The key <paramref name="signature"/> was made with, as it names it, when <paramref name="address"/> is that key's; else null.</summary>
         private static string? OwnKeyOf(string? signature, string address)
         {
