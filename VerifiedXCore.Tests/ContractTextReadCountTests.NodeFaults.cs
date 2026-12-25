@@ -421,6 +421,44 @@ namespace VerifiedXCore.Tests
             finally { Globals.VbtcV2DkgAttestationHeight = prior; }
         }
 
+        /// <summary>
+        /// A sale runs the code of the contract sold. For code within the limits of a body a node without the memory gives no verdict. For longer
+        /// code, which may take more than any node has, it refuses the block: one that no node judged would come again and again from the same
+        /// producer, where most nodes lack the memory. A node that lacked it for a moment takes the block when it is offered again.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ASaleOfCodePastTheLimitsOfABody_StopsNoChain_WhereNodesLackTheMemoryForIt(bool pastTheLimits)
+        {
+            await Start();
+            Globals.ContractTextReadCountHeight = Globals.ContractBodyKeySpellingHeight = Globals.ContractBodyLimitsHeight = Globals.ContractReadLimitsHeight = Globals.ContractRunLimitsHeight = long.MaxValue;
+            Globals.StoredReadBudgetHeight = Globals.StoredBodyReadCountHeight = Globals.StoredReadOncePerBlockHeight = Globals.ContractBlockReadBudgetHeight = long.MaxValue;
+            var (uid, seller, buyer) = (NewUid(), Casters[0], Casters[1]);
+            var code = Padded(Plain(uid, seller), pastTheLimits ? LedgerIntegrityRules.MaxContractBodyChars : 0);
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+            {
+                SmartContractUID = uid, ContractData = code, MinterAddress = seller.Address, OwnerAddress = seller.Address, IsLocked = true, NextOwner = buyer.Address, PurchaseAmount = 5M, SaleKey = "k1",
+            });
+            var payment = Signed(new VfxTx
+            {
+                ToAddress = seller.Address, Amount = 5M, TransactionType = TransactionType.NFT_SALE, Data = Newtonsoft.Json.JsonConvert.SerializeObject(new { Function = "M_Sale_Complete()", ContractUID = uid }),
+            }, buyer);
+            var sale = Signed(new VfxTx
+            {
+                ToAddress = seller.Address, TransactionType = TransactionType.NFT_SALE,
+                Data = Newtonsoft.Json.JsonConvert.SerializeObject(new { Function = "M_Sale_Complete()", ContractUID = uid, Royalty = false, RoyaltyAmount = 0M, RoyaltyPayTo = "", Transactions = new List<VfxTx> { payment }, KeySign = "k1" }),
+            }, buyer);
+            var (tip, block, faults) = (Tip, NextBlock(null, null, sale), 0);
+            LedgerIntegrityRules.ReadTextForTests = of => { if (of == code) { faults++; throw new OutOfMemoryException(); } };
+            try { Assert.False(await BlockValidatorService.ValidateBlock(Relayed(block), false)); }
+            finally { LedgerIntegrityRules.ReadTextForTests = null; }
+            Assert.True(faults > 0);
+            Assert.Equal((tip, pastTheLimits), (Tip, BlockValidatorService.WasRefusedForItsContents(block.Height, block.Hash)));
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(block), false));
+            Assert.Equal(tip + 1, Tip);
+        }
+
         /// <summary>What a read of code counts is what it read: the text is not read once more for it, where a fault would have it cost another sum than on every other node.</summary>
         [Fact]
         public async Task WhatAReadCounts_DoesNotDependOnReadingTheTextAgain()
