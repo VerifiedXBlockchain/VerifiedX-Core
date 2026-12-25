@@ -309,6 +309,8 @@ namespace VerifiedXCore.Bitcoin.Services
             public string? Error;
             /// <summary>Every participant took the start: one that has no room after that costs the attempt minutes, not seconds.</summary>
             public bool Began;
+            /// <summary>It gave a key that the chain takes no more: a holder stopped counting while it ran, or the floor rose above its holders.</summary>
+            public bool Outdated;
             /// <summary>Some participant took the start, or may have (it was sent there, and no answer came): it holds a place for it until it is given up or lapses.</summary>
             public bool SomeTookTheStart;
             /// <summary>The hash of the start every participant opened its session with (reports are signed over it).</summary>
@@ -1210,7 +1212,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (unshown.Count <= spare && feeWinsAPlace)
                     foreach (var (address, reason) in unshown)
                         if (noted.Add(address)) NoteUnshownDkgFailure(address, reason);
-                if (outcome.Failed.Count == 0 && !oneLess)
+                if (outcome.Failed.Count == 0 && !oneLess && !outcome.Outdated)
                     break; // nobody to drop: another attempt would fail the same way
                 // Refused in the last attempt because the chain dropped the fee's block meanwhile: one more is made, once the fee is mined again (above).
                 // Not for a web wallet, whose owner signed no other start: sent again then, the fee would be paid for a ceremony that is over.
@@ -1567,16 +1569,19 @@ namespace VerifiedXCore.Bitcoin.Services
                 progressCallback?.Invoke(3, 85);
                 attempt.Result = await AggregateDKGResult(sessionId, contractUid, validators, threshold, leaderAddress, attempt.Failed, rekeyOf,
                     requirePossession: FrostDkgAttestation.PossessionRequiredAtTip(validators.Count > 0 && validators.All(v => v.IsS3C), rekeyOf), round1Commitments: commitments, reader: reader, proven: attempt.Proven, busy: attempt.Busy, lostPlace: attempt.LostPlace);
-                // One of them stopped counting since the start: the chain takes no key that it holds a share of, and the ceremony runs again without it.
+                // One of them stopped counting since the start: the chain takes no key that it holds a share of, and the ceremony runs again without it. Nor
+                // does it take one of fewer than the floor is now, as others came to count: it runs again with those that sit out.
                 var countedNoMore = attempt.Result == null ? new List<string>() : FrostDkgAttestation.CountedNoMore(attempt.Result.ParticipantAddresses, validators.All(v => v.IsS3C), rekeyOf);
-                if (countedNoMore.Count > 0) attempt.Result = null;
+                var tooFew = attempt.Result == null ? null : participantShortfall?.Invoke(attempt.Result.ParticipantAddresses.Count);
+                attempt.Outdated = countedNoMore.Count > 0 || tooFew != null;
+                if (attempt.Outdated) attempt.Result = null;
                 if (attempt.Result == null)
                     await AbortDkgAttempt(sessionId, leaderAddress, validators, preSignedAuth);
                 if (attempt.Result == null)
                     attempt.Error = countedNoMore.Count > 0 ? $"{string.Join(", ", countedNoMore)} stopped counting for a key ceremony while it ran."
-                        : attempt.Failed.Count > 0
+                        : tooFew ?? (attempt.Failed.Count > 0
                         ? $"{attempt.Failed.Count} of {validators.Count} validators did not finish the key ceremony with a valid attestation."
-                        : "No validator returned a usable key ceremony result.";
+                        : "No validator returned a usable key ceremony result.");
                 else
                 {
                     progressCallback?.Invoke(3, 100);

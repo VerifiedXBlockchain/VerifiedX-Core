@@ -76,22 +76,27 @@ namespace VerifiedXCore.Tests
             finally { Globals.VbtcV2DkgAttestationHeight = prior; }
         }
 
-        /// <summary>The validators of two attempts one after another: every one named in the first, and those of the second once a start names only them.</summary>
+        /// <summary>The validators of two attempts one after another. Something happens as the first one's key is asked for, and as it is told to be given up.</summary>
         private sealed class OneAfterAnother : HttpMessageHandler
         {
             private readonly HttpMessageInvoker _first, _second;
-            private readonly AWholeCeremony _of;
             private volatile bool _isSecond;
             private readonly Action _beforeTheFirstsKey;
-            private int _asked;
-            public OneAfterAnother(AWholeCeremony first, AWholeCeremony second, Action beforeTheFirstsKey) =>
-                (_first, _second, _of, _beforeTheFirstsKey) = (new HttpMessageInvoker(first), new HttpMessageInvoker(second), second, beforeTheFirstsKey);
+            private readonly Action? _asItIsGivenUp;
+            private int _asked, _givenUp;
+            private string? _firstSession;
+            public OneAfterAnother(AWholeCeremony first, AWholeCeremony second, Action beforeTheFirstsKey, Action? asItIsGivenUp = null) =>
+                (_first, _second, _beforeTheFirstsKey, _asItIsGivenUp) = (new HttpMessageInvoker(first), new HttpMessageInvoker(second), beforeTheFirstsKey, asItIsGivenUp);
             protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel)
             {
                 var step = request.RequestUri!.AbsolutePath.Split('/')[3];
                 if (step == "start")
-                    _isSecond = Newtonsoft.Json.JsonConvert.DeserializeObject<FrostDKGStartRequest>(await request.Content!.ReadAsStringAsync(cancel))!.ParticipantAddresses.Count == _of.Validators().Count;
+                {
+                    var session = Newtonsoft.Json.JsonConvert.DeserializeObject<FrostDKGStartRequest>(await request.Content!.ReadAsStringAsync(cancel))!.SessionId;
+                    _isSecond = (Interlocked.CompareExchange(ref _firstSession, session, null) ?? session) != session;
+                }
                 if (step == "result" && !_isSecond && Interlocked.Increment(ref _asked) == 1) _beforeTheFirstsKey();
+                if (step == "abort" && !_isSecond && Interlocked.Increment(ref _givenUp) == 1) _asItIsGivenUp?.Invoke();
                 return await (_isSecond ? _second : _first).SendAsync(request, cancel);
             }
         }
@@ -101,8 +106,20 @@ namespace VerifiedXCore.Tests
         /// more and gives the key of the others. Before this the creation ended there, with the fee it had paid.
         /// </summary>
         [Fact]
-        public async Task AKeyWhoseHolderStoppedCounting_IsNotHandedOut_TheCeremonyRunsAgainWithoutIt()
+        public Task AKeyWhoseHolderStoppedCounting_IsNotHandedOut_TheCeremonyRunsAgainWithoutIt() => WhoCountsChangesAsTheKeyIsMade("one stops");
+
+        /// <summary>
+        /// The same where the floor rises above the holders as the key is made, as others came to count: it runs again with the one that sat out. And
+        /// where the holder counts again by the time the attempt is given up: with everyone, though nobody is left to drop.
+        /// </summary>
+        [Theory]
+        [InlineData("the floor rises")]
+        [InlineData("one stops and counts again")]
+        public Task AKeyTheChainTakesNoMore_IsNotHandedOut_TheCeremonyRunsAgain(string change) => WhoCountsChangesAsTheKeyIsMade(change);
+
+        private async Task WhoCountsChangesAsTheKeyIsMade(string change)
         {
+            var (rises, back) = (change == "the floor rises", change == "one stops and counts again");
             using var server = await ParticipantServer();                                   // the validators' registered keys
             using var gate = Gate(atTheHeight: true);
             var inOrder = Signers.OrderBy(s => s.Address, StringComparer.Ordinal).ToList();
@@ -111,13 +128,22 @@ namespace VerifiedXCore.Tests
             var (prior, priorCeremony, priorLibrary, priorNetwork, priorAttested) = (FrostMPCService.SigningHttpForTests, FrostMPCService.CeremonyHttpForTests, Globals.FrostFFIAvailable, Globals.BTCNetwork, Globals.VbtcV2DkgAttestationHeight);
             try
             {
-                var (first, second) = (new AWholeCeremony(inOrder), new AWholeCeremony(inOrder.Take(3)));
+                var (first, second) = (rises ? new AWholeCeremony(inOrder.Take(3)) : new AWholeCeremony(inOrder), new AWholeCeremony(inOrder.Take(rises || back ? 4 : 3)));
+                var (floor, held) = (3, StateData.GetAccountStateTrei().FindOne(a => a.Key == leaves.Address).Balance);
                 (Globals.FrostFFIAvailable, Globals.BTCNetwork, Globals.VbtcV2DkgAttestationHeight) = (true, FrostDkgAttestation.ConsensusNetwork, 1);
                 FrostMPCService.RecentDkgFailures.Clear();
-                FrostMPCService.SigningHttpForTests = FrostMPCService.CeremonyHttpForTests = new HttpClient(new OneAfterAnother(first, second, () => Holds(leaves.Address, 100M))) { Timeout = TimeSpan.FromSeconds(10) };
-                var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, first.Validators(), 51, preSignedAuths: signed, participantShortfall: k => k >= 3 ? null : $"Only {k}");
+                if (rises) FrostMPCService.RecentDkgFailures[leaves.Address] = (long.MaxValue, "did not finish the key ceremony"); // sits the first attempt out
+                FrostMPCService.SigningHttpForTests = FrostMPCService.CeremonyHttpForTests = new HttpClient(new OneAfterAnother(first, second,
+                    () => { if (rises) floor = 4; else Holds(leaves.Address, 100M); }, () => { if (back) Holds(leaves.Address, held); })) { Timeout = TimeSpan.FromSeconds(10) };
+                var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, (rises ? second : first).Validators(), 51, preSignedAuths: signed, participantShortfall: k => k >= floor ? null : $"Only {k}");
                 Assert.True(run.Result != null, $"{run.Error} {string.Join("; ", run.Excluded.Values)}");
                 Assert.Equal((2, signed[1].ContractUid), (run.Attempts, run.ContractUID));
+                if (rises || back)
+                {
+                    Assert.Equal(inOrder.Select(s => s.Address), run.Result!.ParticipantAddresses.OrderBy(a => a, StringComparer.Ordinal));
+                    Assert.Empty(run.Excluded);
+                    return;
+                }
                 Assert.Equal(inOrder.Take(3).Select(s => s.Address), run.Result!.ParticipantAddresses.OrderBy(a => a, StringComparer.Ordinal));
                 Assert.Contains("counts for no key ceremony any more", Assert.Single(run.Excluded).Value);
                 Assert.Empty(FrostDkgAttestation.CountedNoMore(run.Result.ParticipantAddresses, false, null));
