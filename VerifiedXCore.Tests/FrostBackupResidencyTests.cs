@@ -87,7 +87,7 @@ namespace VerifiedXCore.Tests
 
             // Five active validators: this owner and two more of a private pool, and two public ones.
             var registered = new[] { (_me, true), (HolderA, true), (HolderB, true), (PublicA, false), (PublicB, false) };
-            var tip = new Block { Height = 60, Hash = "h60-" + Guid.NewGuid().ToString("N"), Transactions = new List<VfxTx>() };
+            var tip = new Block { Height = 60, Hash = "h60-" + Guid.NewGuid().ToString("N"), Timestamp = TimeUtil.GetTime(), Transactions = new List<VfxTx>() };
             for (var i = 0; i < registered.Length; i++)
             {
                 var (address, isS3C) = registered[i];
@@ -383,6 +383,10 @@ namespace VerifiedXCore.Tests
             Globals.IsChainSynced = false;
             Assert.Equal(0, await FrostKeyBackupService.DeleteAbandonedKeyPackagesAsync(now));
             Globals.IsChainSynced = true;
+            // Nor while the last block it has came within a month of them, whatever the clock says: their vaults may be in the blocks after it.
+            Globals.LastBlock.Timestamp = old + FrostKeyBackupService.AbandonedShareDays * 24L * 3600;
+            Assert.Equal(0, await FrostKeyBackupService.DeleteAbandonedKeyPackagesAsync(now));
+            Globals.LastBlock.Timestamp = now;
 
             Assert.Equal(2, await FrostKeyBackupService.DeleteAbandonedKeyPackagesAsync(now));
             var left = records.FindAll().Select(r => r.SmartContractUID).OrderBy(u => u, StringComparer.Ordinal).ToArray();
