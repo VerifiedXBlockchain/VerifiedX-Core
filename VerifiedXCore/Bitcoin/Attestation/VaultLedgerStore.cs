@@ -231,20 +231,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>The index (name and expression) a holder's entries are read by in the order they were last changed (<see cref="ChangeOrder"/>).</summary>
-        internal const string HolderIndexName = "HolderByChange";
-        internal const string HolderIndexExpression = "IIF(LENGTH($.Address) <= 128, $.Address + '|' + " + ChangeOrder.HeightExpression + " + '|' + $._id, '')";
+        internal const string HolderIndexName = "HeldByChange";
+        internal static readonly string HolderIndexExpression = ChangeOrder.IndexBy("$.Address", "$._id");
 
         /// <summary>
         /// The contracts whose moved ledger names <paramref name="address"/> (<see cref="Names"/>), by the UID state stores, read from its
         /// own entries by <see cref="ChangeOrder.After"/>. Null for an entry that does not name it.
         /// </summary>
         internal static IEnumerable<(string Place, string? ContractUid)> MovedLedgersNaming(string address, string place) =>
-            EntriesOf(address, place).Select(r => (r.Place, r.Entry != null && (r.Entry.Balance != 0M || IsClaimant(r.Entry.ContractUid, address)) ? r.Entry.ContractUid : null));
-
-        /// <summary><paramref name="address"/>'s entries by <see cref="ChangeOrder.After"/>, null for one that is another's.</summary>
-        private static IEnumerable<(string Place, VaultLedgerEntry? Entry)> EntriesOf(string address, string place) =>
             ChangeOrder.After(Entries, HolderIndexExpression, address, place, q => q, e => ChangeOrder.Key(e.Address, e.LastModifiedHeight, e.Id))
-                .Select(r => (r.Place, string.Equals(r.Row.Address, address, StringComparison.Ordinal) ? r.Row : null));
+                .Select(r => (r.Place, string.Equals(r.Row.Address, address, StringComparison.Ordinal)
+                    && (r.Row.Balance != 0M || IsClaimant(r.Row.ContractUid, address)) ? r.Row.ContractUid : null));
 
         /// <summary>
         /// The contracts, whole and in the order they were made, whose ledger names <paramref name="address"/>, without those of a moved
@@ -253,10 +250,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         internal static List<SmartContractStateTrei> ContractsHolding(string address)
         {
-            var found = SmartContractStateTrei.WithLedgerByChange("").Select(c => c.Contract).Where(c => Names(c, address)).ToList();
-            foreach (var (_, entry) in EntriesOf(address, ""))
-                if (entry is { Balance: > 0M, ContractUid: { } uid })
-                    found.AddRange(SmartContractStateTrei.GetSCST().Find(x => x.SmartContractUID == uid).Where(c => Moved(c) && string.Equals(c.SmartContractUID, uid, StringComparison.Ordinal)));
+            var contracts = SmartContractStateTrei.GetSCST();
+            var found = ChangeOrder.All(contracts, SmartContractStateTrei.LedgerIndexExpression, SmartContractStateTrei.WithLedger).Where(c => Names(c, address)).ToList();
+            foreach (var entry in ChangeOrder.All(Entries(), HolderIndexExpression, address).ToList())
+                if (string.Equals(entry.Address, address, StringComparison.Ordinal) && entry is { Balance: > 0M, ContractUid: { } uid })
+                    found.AddRange(contracts.Find(x => x.SmartContractUID == uid).Where(c => Moved(c) && string.Equals(c.SmartContractUID, uid, StringComparison.Ordinal)));
             return found.DistinctBy(c => c.Id).OrderBy(c => c.Id).ToList();
         }
 

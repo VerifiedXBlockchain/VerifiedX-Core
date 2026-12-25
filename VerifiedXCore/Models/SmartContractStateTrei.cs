@@ -123,11 +123,10 @@ namespace VerifiedXCore.Models
         /// The indexes (name and expression) contracts are read by in the order they were last changed (<see cref="ChangeOrder"/>): an
         /// owner's, a token owner's, and those that keep a ledger in their document.
         /// </summary>
-        internal const string OwnerIndexName = "OwnerByChange";
-        internal const string OwnerIndexExpression = "IIF(LENGTH($.OwnerAddress) <= 128, $.OwnerAddress + '|' + " + ChangeOrder.HeightExpression + " + '|' + FORMAT($._id, 'D19'), '')";
-        /// <summary>The token contracts of who owns the token (TokenDetails.ContractOwner); a contract that is no token has no key.</summary>
-        internal const string TokenOwnerIndexName = "TokenOwnerByChange";
-        internal const string TokenOwnerIndexExpression = "IIF($.TokenDetails.ContractOwner = null, null, IIF(LENGTH($.TokenDetails.ContractOwner) <= 128, $.TokenDetails.ContractOwner + '|' + " + ChangeOrder.HeightExpression + " + '|' + FORMAT($._id, 'D19'), ''))";
+        internal const string OwnerIndexName = "OwnedByChange";
+        internal static readonly string OwnerIndexExpression = ChangeOrder.IndexBy("$.OwnerAddress", "FORMAT($._id, 'D19')");
+        internal const string TokenOwnerIndexName = "TokenOwnedByChange";
+        internal static readonly string TokenOwnerIndexExpression = ChangeOrder.IndexBy("$.TokenDetails.ContractOwner", "FORMAT($._id, 'D19')");
         internal const string LedgerIndexName = "LedgerByChange";
         internal const string LedgerIndexExpression = "IIF($.SCStateTreiTokenizationTXes = null, '', '" + WithLedger + "|' + " + ChangeOrder.HeightExpression + " + '|' + FORMAT($._id, 'D19'))";
         internal const string WithLedger = "L";
@@ -163,23 +162,19 @@ namespace VerifiedXCore.Models
                     ? new SmartContractHeader(r.Row.Id, r.Row.SmartContractUID, r.Row.ContractData, r.Row.MinterAddress, r.Row.OwnerAddress, r.Row.NextOwner, r.Row.IsLocked) : null));
 
         /// <summary>
-        /// The contracts, whole and in the order they were made, that a query of the store for <c>OwnerAddress == owner</c> gives, read
-        /// without the others. The store takes texts for equal that differ in letter case or in characters that are not seen, and what a
-        /// block does to state goes by its answer, so they are compared here as it compares them, also a text too long for the index.
+        /// The contracts, whole and in the order they were made, that a query of the store for <c>OwnerAddress == owner</c> gives, for an
+        /// address, read without the others. The store takes texts for equal that differ in letter case or in characters that are not seen,
+        /// and what a block does to state goes by its answer, so they are compared here as it compares them, also those the index has no
+        /// order for (<see cref="ChangeOrder.OfNoAddress"/>).
         /// </summary>
         internal static List<SmartContractStateTrei> OwnedInTheStoresEyes(string owner) => InTheStoresEyes(OwnerIndexExpression, owner, s => s.OwnerAddress);
 
         /// <summary>As <see cref="OwnedInTheStoresEyes"/>, for <c>TokenDetails.ContractOwner == owner</c>.</summary>
         internal static List<SmartContractStateTrei> TokensOwnedInTheStoresEyes(string owner) => InTheStoresEyes(TokenOwnerIndexExpression, owner, s => s.TokenDetails?.ContractOwner);
 
-        private static List<SmartContractStateTrei> InTheStoresEyes(string index, string owner, Func<SmartContractStateTrei, string?> ownerOf)
-        {
-            bool Same(SmartContractStateTrei s) => ownerOf(s) is { } text && ChangeOrder.Compare(text, owner) == 0;
-            var found = ChangeOrder.After(GetSCST, index, owner, "", q => q, s => ChangeOrder.Key(ownerOf(s), s.LastModifiedHeight, ChangeOrder.Number(s.Id)))
-                .Select(r => r.Row).Where(Same).ToList();
-            found.AddRange(GetSCST().Query().Where(DbQuery.EQ(index, "")).ToEnumerable().Where(s => { ChangeOrder.RowReadForTests?.Invoke(); return Same(s); }));
-            return found.OrderBy(s => s.Id).ToList();
-        }
+        private static List<SmartContractStateTrei> InTheStoresEyes(string index, string owner, Func<SmartContractStateTrei, string?> ownerOf) =>
+            ChangeOrder.All(GetSCST(), index, owner).Concat(ChangeOrder.OfNoAddress(GetSCST(), index))
+                .Where(s => ownerOf(s) is { } text && ChangeOrder.Compare(text, owner) == 0).OrderBy(s => s.Id).ToList();
 
         /// <summary>The contracts that keep a ledger in their document, with it, by <see cref="ChangeOrder.After"/>.</summary>
         internal static IEnumerable<(string Place, SmartContractStateTrei Contract)> WithLedgerByChange(string place) =>

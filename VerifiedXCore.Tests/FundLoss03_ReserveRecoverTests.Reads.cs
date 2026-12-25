@@ -87,11 +87,11 @@ namespace VerifiedXCore.Tests
             finally { Globals.VaultLedgerHeight = priorMove; }
         });
 
-        /// <summary>A query of the look-ups ends early when its rows are slow to read: what the block does is the same.</summary>
+        /// <summary>However slow its rows are to read, a block reads each once; and on a node whose indexes could not be made it goes over the contracts a few times, not once for each it finds.</summary>
         [Theory]
         [InlineData(true)]
         [InlineData(false)]
-        public async Task ARecover_MovesTheSame_WhenTheContractsAreSlowToRead(bool ledgersMoved) => await AtTheOverflowHeight(true, async height =>
+        public async Task ABlockWithARecover_ReadsEachContractOnce_HoweverSlow_AndWithoutItsIndexesToo(bool ledgersMoved) => await AtTheOverflowHeight(true, async height =>
         {
             var priorMove = Globals.VaultLedgerHeight;
             try
@@ -112,13 +112,25 @@ namespace VerifiedXCore.Tests
                 ChangeOrder.RowReadForTests = () => { rows++; System.Threading.Thread.Sleep(ChangeOrder.QueryMs / 2 + 5); };
                 await Apply(RecoverNaming(), height);
                 ChangeOrder.RowReadForTests = null;
-                Assert.True(rows > 15, $"{rows}");
+                // Seven owned (the NFT and the five, and none of no address), six tokens, and six it holds: as contracts, or as entries.
+                Assert.Equal(6 + 6 + 6, rows);
                 Assert.Equal(new[] { 0.01M, 0M }, VbtcOfBoth());
                 foreach (var contract in All.Where(s => s.SmartContractUID.StartsWith("more", StringComparison.Ordinal)))
                 {
                     Assert.Equal((_recoveryAddress, _recoveryAddress), (contract.OwnerAddress, contract.TokenDetails!.ContractOwner));
                     Assert.Equal((0.01M, 0M), (VaultLedgerStore.Balance(contract, _recoveryAddress), VaultLedgerStore.Balance(contract, _reserve)));
                 }
+
+                foreach (var (collection, index) in new[] { (DbContext.RSRV_SCSTATE_TREI, SmartContractStateTrei.OwnerIndexName), (DbContext.RSRV_SCSTATE_TREI, SmartContractStateTrei.TokenOwnerIndexName),
+                    (DbContext.RSRV_SCSTATE_TREI, SmartContractStateTrei.LedgerIndexName), (VaultLedgerStore.CollectionName, VaultLedgerStore.HolderIndexName) })
+                    Assert.True(DbContext.DB_SmartContractStateTrei.GetCollection(collection).DropIndex(index), index);
+                var (db, counted) = CountedStore.InPlaceOf(DbContext.DB_SmartContractStateTrei, DbContext.RSRV_DB_SCSTATE_TREI);
+                DbContext.DB_SmartContractStateTrei = db;
+                Others(300, 1);
+                Fund(_reserve);
+                await Apply(RecoverNaming(), height + 1);
+                var (read, all) = (counted.Read(DbContext.RSRV_SCSTATE_TREI), SmartContractStateTrei.GetSCST()!.Count());
+                Assert.InRange(read, all, 6 * all);
             }
             finally { ChangeOrder.RowReadForTests = null; Globals.VaultLedgerHeight = priorMove; }
         });
@@ -132,6 +144,7 @@ namespace VerifiedXCore.Tests
         {
             address, address, address.ToLowerInvariant(), address.ToUpperInvariant(), address.Insert(5, "\u200b"), address + "\u00ad", "\u200d" + address, address + "\0", // the store reads these alike
             address + new string('\u200b', 200), new string('\u00ad', 125) + address.ToLowerInvariant(),                                                                    // these too, past what the index holds
+            "\ud8000", address + "\ud800", address + "\n", "\u212a" + address, address.Replace("x", "\ud800"),                                                                   // half a character, which is stored as another
             address + "|", address + "|5", address + "|0000000000000000005|0000000000000000009", address + " ", address + "x", address[..^1], address[1..],
             "|" + address, address.Replace('x', '\u0445'), "stra\u00dfe", "strasse", "", " ", null, new string('z', 300), new string('z', 128), new string('z', 129), "xSomeoneElse",
         };
@@ -184,8 +197,8 @@ namespace VerifiedXCore.Tests
                         Alike("tokens of", tokens, SmartContractStateTrei.TokensOwnedInTheStoresEyes(asked));
                         hits += owned.Count + tokens.Count;
 
-                        // (The sweep moved a balance above zero, of the contracts whose ledger names the address: a real one, which the index holds.)
-                        if (asked.Length > 128) continue;
+                        // (The sweep moved a balance above zero, of the contracts whose ledger names the address: a real one, which the index has an order for.)
+                        if (asked.Length > 128 || !asked.All(c => c < 128 && char.IsLetterOrDigit(c))) continue;
                         var holding = All.Where(x => VaultLedgerStore.Names(x, asked)).Where(x => VaultLedgerStore.Balance(x, asked) > 0).ToList();
                         Alike("held by", Ids(holding).ToList(), VaultLedgerStore.ContractsHolding(asked).Where(x => VaultLedgerStore.Balance(x, asked) > 0).ToList());
                         hits += holding.Count;

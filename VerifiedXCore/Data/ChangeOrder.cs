@@ -8,14 +8,19 @@ namespace VerifiedXCore.Data
     /// stops after a while and goes on later from the place it got to. A row that is made, changes hands or is written again meanwhile
     /// comes after that place: nothing is missed, and nothing that stayed as it was is read twice.
     ///
-    /// A place is an index key: whose row it is, the height and the id. Whose a row is can be whatever text a transaction names, and an
-    /// index key over 1,023 bytes is refused with its write, so the index expressions give a text longer than any address an empty key:
-    /// such a row is written as before and is found under no one.
+    /// A place is an index key: whose row it is, the height and the id. Whose a row is can be whatever text a transaction names. An index
+    /// key over 1,023 bytes is refused with its write, and how texts of other characters than letters and digits sort depends on the machine
+    /// (its version of the sort rules, a half character kept as another), so that a reader could miss rows or go round for ever. So a text
+    /// that is no address, longer than any or with other characters, has an empty key (<see cref="IndexBy"/>): such a row is written as
+    /// before and is found under no one.
     /// </summary>
     internal static class ChangeOrder
     {
         /// <summary>The height part of an index expression. (A row older than the field counts as changed at 0.)</summary>
         internal const string HeightExpression = "FORMAT(COALESCE($.LastModifiedHeight, 0), 'D19')";
+
+        /// <summary>The index expression for the rows of whom <paramref name="whose"/> names, each with its <paramref name="id"/>.</summary>
+        internal static string IndexBy(string whose, string id) => $"IIF(IS_MATCH({whose}, '[^0-9A-Za-z]') = true OR LENGTH({whose}) > 128, '', {whose} + '|' + {HeightExpression} + '|' + {id})";
 
         /// <summary>How many rows one query takes at most, and how long it goes on for: a document can be some megabytes.</summary>
         internal const int RowsAQuery = 64;
@@ -53,6 +58,21 @@ namespace VerifiedXCore.Data
                     yield return (at, row);
                 }
                 if (!more) yield break;
+            }
+        }
+
+        /// <summary>All rows of <paramref name="whose"/>, and of others among them as <see cref="After"/> has them, in one query: for a block, which waits for all of them.</summary>
+        internal static IEnumerable<T> All<T>(ILiteCollection<T> rows, string index, string whose) => Read(rows, BsonExpression.Create(index + " BETWEEN @0 AND @1", Start(whose), End(whose)));
+
+        /// <summary>The rows of a text that is no address, whosever they are.</summary>
+        internal static IEnumerable<T> OfNoAddress<T>(ILiteCollection<T> rows, string index) => Read(rows, DbQuery.EQ(index, ""));
+
+        private static IEnumerable<T> Read<T>(ILiteCollection<T> rows, BsonExpression which)
+        {
+            foreach (var row in rows.Query().Where(which).ToEnumerable())
+            {
+                RowReadForTests?.Invoke();
+                yield return row;
             }
         }
 
