@@ -1055,28 +1055,34 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task FromTheHeight_ABlocksStartReadsTheHeldRowsOnce_ForItsVaultsAndItsRetry_WithTheSameResults()
+        public async Task FromTheHeight_ABlocksStartReadsNoMoreHeldRowsThanItsBudgetCanTry_TheLongestHeldFirst()
         {
-            const int payments = 50, outputsEach = 1_000, requests = 20, blocks = 5;
             var prior = BudgetHeights();
             try
             {
                 await Start();
-                BudgetFrom(true, blockBudget: 10_000);
-                var heldReads = BtcAttestStore.HeldReadsForTests;
-                var once = await HeldRequestsOfAVaultOfHeavyKeptPayments(payments, outputsEach, requests, blocks);
-                var onceReads = BtcAttestStore.HeldReadsForTests - heldReads;
-                BtcWithdrawals.HeldReadOffForTests = true;
-                heldReads = BtcAttestStore.HeldReadsForTests;
-                var twice = await HeldRequestsOfAVaultOfHeavyKeptPayments(payments, outputsEach, requests, blocks);
-                var twiceReads = BtcAttestStore.HeldReadsForTests - heldReads;
-                BtcWithdrawals.HeldReadOffForTests = false;
-                Assert.Equal(twice.Outcome, once.Outcome);
-                Assert.Contains(BtcWithdrawals.PinBudgetWaitingReason, once.Outcome);
-                // Read for the held vaults and again for their retry at each block's start; read once when nothing was written between.
-                Assert.True(onceReads < twiceReads, $"{onceReads} reads of the held rows, {twiceReads} reading them twice");
+                BudgetFrom(true, blockBudget: 400); // 100 tries a block
+                var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+                while ((Tip + 1) % BtcAttestRules.TakeRetryBlocks == 0 || (Tip + 2) % BtcAttestRules.TakeRetryBlocks == 0) await Apply(Tip + 1);
+                var rng = new Random(5);
+                var rows = Enumerable.Range(0, 300).Select(i => new VaultWithdrawalRow
+                {
+                    Ref = $"{rng.Next():x8}{i:x4}|{vault.Uid}", SmartContractUID = vault.Uid, RequestHash = Guid.NewGuid().ToString("N"), Requester = Signers[0].Address,
+                    AmountSats = 50_000_000, FeeRate = 5, RequestVfxHeight = Tip - 1 - rng.Next(10), State = VaultWithdrawalState.Waiting,
+                    WaitingReason = BtcWithdrawals.PinBudgetWaitingReason, HeldSinceVfxHeight = Tip - 1 - rng.Next(20),
+                    DestinationScriptHex = "0014" + Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(20)).ToLowerInvariant(),
+                }).ToList();
+                foreach (var row in rows) BtcAttestStore.SaveWithdrawal(row);
+                var read = BtcAttestStore.HeldRowsReadForTests;
+                await Apply(Tip + 1);
+                Assert.InRange(BtcAttestStore.HeldRowsReadForTests - read, 1, 100);
+                // The rows tried (no longer as they were) are among the 100 held longest, by since when, then when asked, then ref.
+                var order = rows.OrderBy(r => r.HeldSinceVfxHeight).ThenBy(r => r.RequestVfxHeight).ThenBy(r => r.Ref, StringComparer.Ordinal).Select(r => r.Ref).ToList();
+                var tried = rows.Where(r => BtcAttestStore.Withdrawal(r.Ref) is { } now && (now.WaitingReason != r.WaitingReason || now.HeldSinceVfxHeight != r.HeldSinceVfxHeight)).Select(r => r.Ref).ToList();
+                Assert.NotEmpty(tried);
+                Assert.All(tried, r => Assert.True(order.IndexOf(r) < 100, $"{r} tried, at {order.IndexOf(r)} of the held order"));
             }
-            finally { BtcWithdrawals.HeldReadOffForTests = false; RestoreBudgetHeights(prior); }
+            finally { RestoreBudgetHeights(prior); }
         }
 
         [Fact]

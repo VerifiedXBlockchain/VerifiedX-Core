@@ -604,6 +604,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // The rows the block's coin-read budget held back: tried again at the next block's start without reading every waiting row.
             try { withdrawals.EnsureIndex(PinBudgetHeldIndexName, PinBudgetHeldIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal held-back index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            // And in the order they are tried in, and by vault: a block's start reads as many as it can try, not all there are.
+            try { withdrawals.EnsureIndex(HeldOrderIndexName, HeldOrderIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal held order index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            try { withdrawals.EnsureIndex(HeldVaultIndexName, HeldVaultIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal held vault index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             // The rows fixed on coins whose values are not on them yet: noted at a block's start without reading every fixed row.
             try { withdrawals.EnsureIndex(CoinsToNoteIndexName, CoinsToNoteIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal coin values index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
@@ -1268,6 +1273,55 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             Interlocked.Increment(ref _heldReads);
             return HeldByPinBudget(db);
+        }
+
+        /// <summary>
+        /// The index on a held row's place in the order the held rows are tried in from Globals.WithdrawalMatchBudgetHeight: since when it is
+        /// held (0 for one held before the height, which wrote no height), when it was asked for, its ref; '' for every other row.
+        /// </summary>
+        internal const string HeldOrderIndexExpression = "IIF($.State = 'Waiting' AND $.WaitingReason = '" + BtcWithdrawals.PinBudgetWaitingReason
+            + "', FORMAT(IIF($.HeldSinceVfxHeight = null, 0, $.HeldSinceVfxHeight), 'D19') + '|' + FORMAT($.RequestVfxHeight, 'D19') + '|' + $.Ref, '')";
+        internal const string HeldOrderIndexName = "HeldOrder";
+
+        /// <summary>
+        /// The index on a held row's vault and since when it is held: the vault UID (at most 200 characters, '|long' for a longer one), then
+        /// that height as 19 digits; '' for every other row. Whether a vault has a row held since an earlier block is one look-up.
+        /// </summary>
+        internal const string HeldVaultIndexExpression = "IIF($.State = 'Waiting' AND $.WaitingReason = '" + BtcWithdrawals.PinBudgetWaitingReason
+            + "', IIF(LENGTH($.SmartContractUID) <= 200, $.SmartContractUID, '|long') + '|' + FORMAT(IIF($.HeldSinceVfxHeight = null, 0, $.HeldSinceVfxHeight), 'D19'), '')";
+        internal const string HeldVaultIndexName = "HeldVault";
+
+        /// <summary>Tests only: how many held rows were read in order (<see cref="HeldInOrder"/>).</summary>
+        internal static long HeldRowsReadForTests => Interlocked.Read(ref _heldRowsRead);
+        private static long _heldRowsRead;
+
+        /// <summary>
+        /// The first <paramref name="most"/> held rows in the order they are tried in (held since, asked at, ref), read through
+        /// <see cref="HeldOrderIndexExpression"/>: no other held row is loaded. The same rows whether or not this node's index exists.
+        /// </summary>
+        internal static List<VaultWithdrawalRow> HeldInOrder(int most, LiteDatabase? db = null)
+        {
+            var col = (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals);
+            static string Key(VaultWithdrawalRow x) => $"{(x.HeldSinceVfxHeight ?? 0).ToString("D19", System.Globalization.CultureInfo.InvariantCulture)}|{x.RequestVfxHeight.ToString("D19", System.Globalization.CultureInfo.InvariantCulture)}|{x.Ref}";
+            var rows = col.Query().Where(DbQuery.GT(HeldOrderIndexExpression, "")).OrderBy(BsonExpression.Create(HeldOrderIndexExpression)).Limit(most).ToList()
+                .Where(x => x.State == VaultWithdrawalState.Waiting && x.WaitingReason == BtcWithdrawals.PinBudgetWaitingReason)
+                .OrderBy(Key, StringComparer.Ordinal).ToList();
+            Interlocked.Add(ref _heldRowsRead, rows.Count);
+            return rows;
+        }
+
+        /// <summary>
+        /// Whether the vault <paramref name="scUID"/> (as stored on its rows) has a row the budget holds since before <paramref name="vfxHeight"/>,
+        /// read through <see cref="HeldVaultIndexExpression"/>.
+        /// </summary>
+        internal static bool HasRowHeldBefore(string scUID, long vfxHeight, LiteDatabase? db = null)
+        {
+            var col = (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals);
+            var key = scUID.Length <= 200 ? scUID : "|long";
+            static string D19(long n) => Math.Max(0, n).ToString("D19", System.Globalization.CultureInfo.InvariantCulture);
+            return col.Find(DbQuery.Between(HeldVaultIndexExpression, key + "|" + D19(0), key + "|" + D19(vfxHeight - 1)))
+                .Any(x => x.State == VaultWithdrawalState.Waiting && string.Equals(x.SmartContractUID, scUID, StringComparison.Ordinal)
+                    && BtcWithdrawals.HeldSince(x) is { } since && since < vfxHeight);
         }
 
         private static List<VaultWithdrawalRow> HeldByPinBudget(LiteDatabase? db) =>

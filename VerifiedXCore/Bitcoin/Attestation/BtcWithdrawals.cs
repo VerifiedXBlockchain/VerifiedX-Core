@@ -807,7 +807,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return false;
             }
             ChargePinWork(vfxHeight, PinTryCharge);
-            ChargeVaultRead(row.SmartContractUID, vfxHeight);
+            ChargeVaultRead(row.SmartContractUID, vfxHeight, db);
             row.ShortfallShareSats = ShareLeftUnpaid(row, figure ??= ShortfallOf(row.SmartContractUID, vfxHeight, db), 0);
             var tx = BtcCanonicalWithdrawal.Build(row.SmartContractUID, row.DestinationScriptHex, PayableSats(row), row.FeeRate, vfxHeight, out var reason, db);
             if (tx == null)

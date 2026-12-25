@@ -372,7 +372,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             foreach (var part in parts.Where(p => p.State == VaultWithdrawalState.Waiting))
             {
                 ChargePinWork(vfxHeight, PinTryCharge);
-                ChargeVaultRead(part.SmartContractUID, vfxHeight);
+                ChargeVaultRead(part.SmartContractUID, vfxHeight, db);
                 // A part reopened after its transactions were voided waits until the voiding spend is buried: its earlier
                 // transaction is signed, and a rewind that drops that spend lets it confirm - a transaction on other coins
                 // fixed meanwhile would pay it twice. A rewind during the wait brings the earlier one back instead.

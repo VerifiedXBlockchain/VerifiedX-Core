@@ -341,53 +341,47 @@ namespace VerifiedXCore.Bitcoin.Attestation
             /// <summary>From Globals.WithdrawalMatchBudgetHeight: what matching to kept payments has counted for each vault (<see cref="ChargeMatch"/>).</summary>
             public Dictionary<string, long>? MatchByVault;
             /// <summary>
-            /// From Globals.WithdrawalMatchBudgetHeight: the vaults with a row the budget held back in an earlier block (<see cref="NoteHeldVaults"/>),
-            /// and what their matching has counted for the block's budget together.
+            /// From Globals.WithdrawalMatchBudgetHeight: whether each vault asked about has a row the budget held back in an earlier block
+            /// (<see cref="IsHeldVault"/>, once a block), and what the matching of such vaults has counted for the block's budget together.
             /// </summary>
-            public HashSet<string>? HeldVaults;
+            public Dictionary<string, bool>? HeldVaults;
             public long HeldVaultsMatch;
             /// <summary>Of the held vaults, whether each has kept payments to match (<see cref="HeldVaultsSpent"/>), once a block.</summary>
             public Dictionary<string, bool>? HeldVaultHasPayments;
-            /// <summary>The held rows the block's start read (<see cref="NoteHeldVaults"/>), and the withdrawal writes then.</summary>
-            public List<VaultWithdrawalRow>? HeldRead;
-            public long HeldReadAt;
         }
 
         /// <summary>
-        /// At a block's start, from Globals.WithdrawalMatchBudgetHeight: the vaults with a row held back since an earlier block. Their
-        /// matching counts for at most half of the block's budget together (<see cref="MatchSpent"/>), so the other half is left for the
-        /// vaults that have none: with a tenth of the budget for each vault, ten vaults whose kept payments spend their share at every
-        /// try held back every other vault's withdrawal for as long as their own rows were held, block after block. A vault whose
-        /// request comes in a block is tried in it within the half its held rows cannot take.
+        /// At a block's start, from Globals.WithdrawalMatchBudgetHeight: the vaults with a row held back since an earlier block are noted as
+        /// they are asked about (<see cref="IsHeldVault"/>). Their matching counts for at most half of the block's budget together
+        /// (<see cref="MatchSpent"/>), so the other half is left for the vaults that have none: with a tenth of the budget for each vault, ten
+        /// vaults whose kept payments spend their share at every try held back every other vault's withdrawal for as long as their own rows
+        /// were held, block after block. A vault whose request comes in a block is tried in it within the half its held rows cannot take.
+        /// Read whole, every held row was read at every block's start.
         /// </summary>
         private static void NoteHeldVaults(long vfxHeight, LiteDatabase? db)
         {
             if (_pinBudget == null || vfxHeight < Globals.WithdrawalMatchBudgetHeight) return;
-            var held = BtcAttestStore.WithdrawalsHeldByPinBudget(db);
-            _pinBudget.HeldVaults = held
-                .Where(w => HeldSince(w) is { } since && since < vfxHeight && !string.IsNullOrEmpty(w.SmartContractUID))
-                .Select(w => w.SmartContractUID).ToHashSet(StringComparer.Ordinal);
-            // Kept for the block's retry of them (RetryHeldByPinBudget), as long as no withdrawal row is written in between.
-            (_pinBudget.HeldRead, _pinBudget.HeldReadAt) = (held, BtcAttestStore.WithdrawalWritesVersion);
+            _pinBudget.HeldVaults = new Dictionary<string, bool>(StringComparer.Ordinal);
+        }
+
+        /// <summary>Whether the vault has a row the budget held back in an earlier block: looked up once a block, when first asked.</summary>
+        private static bool IsHeldVault(string scUID)
+        {
+            if (_pinBudget is not { HeldVaults: { } known } budget || string.IsNullOrEmpty(scUID)) return false;
+            if (!known.TryGetValue(scUID, out var held))
+                known[scUID] = held = BtcAttestStore.HasRowHeldBefore(scUID, budget.Height, budget.Db);
+            return held;
         }
 
         /// <summary>
-        /// The rows held back by the budget (<see cref="BtcAttestStore.WithdrawalsHeldByPinBudget"/>): those the block's start read for
-        /// <see cref="NoteHeldVaults"/> when no withdrawal row was written since, else read again. The same rows either way.
+        /// The rows held back by the budget that a block's start tries (<see cref="RetryHeldByPinBudget"/>). From Globals.WithdrawalMatchBudgetHeight
+        /// no more than the block's budget can try, the longest held first (<see cref="BtcAttestStore.HeldInOrder"/>): the others keep their
+        /// place for the next blocks. Before it all of them.
         /// </summary>
-        private static List<VaultWithdrawalRow> HeldRows(long vfxHeight, LiteDatabase? db)
-        {
-            if (_pinBudget is { HeldRead: { } read } budget && budget.Height == vfxHeight && ReferenceEquals(budget.Db, db)
-                && budget.HeldReadAt == BtcAttestStore.WithdrawalWritesVersion && !HeldReadOffForTests)
-            {
-                budget.HeldRead = null; // used once
-                return read;
-            }
-            return BtcAttestStore.WithdrawalsHeldByPinBudget(db);
-        }
-
-        /// <summary>Tests only: the block's retry of held rows reads them again, as before.</summary>
-        internal static bool HeldReadOffForTests;
+        private static List<VaultWithdrawalRow> HeldRows(long vfxHeight, LiteDatabase? db) =>
+            vfxHeight >= Globals.WithdrawalMatchBudgetHeight
+                ? BtcAttestStore.HeldInOrder((int)((PinCoinReadBudgetForTests ?? PinCoinReadBudget) / PinTryCharge), db)
+                : BtcAttestStore.WithdrawalsHeldByPinBudget(db);
 
         /// <summary>The most the matching of vaults with rows held from an earlier block counts together: half of the block's budget.</summary>
         private static long HeldVaultsMatchShareNow => (PinCoinReadBudgetForTests ?? PinCoinReadBudget) / 2;
@@ -461,7 +455,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             byVault[scUID] = after;
             var counted = Math.Min(after, VaultMatchShareNow) - Math.Min(before, VaultMatchShareNow);
             _pinBudget.Used += counted;
-            if (_pinBudget.HeldVaults?.Contains(scUID) == true) _pinBudget.HeldVaultsMatch += counted;
+            if (counted > 0 && IsHeldVault(scUID)) _pinBudget.HeldVaultsMatch += counted;
         }
 
         /// <summary>Tests only: what matching on the vault counted in this block (<see cref="ChargeMatch"/>).</summary>
@@ -482,8 +476,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         private static bool HeldVaultsSpent(string? scUID, long vfxHeight, LiteDatabase? db)
         {
-            if (_pinBudget is not { HeldVaults: { } held } budget || budget.Height != vfxHeight || !ReferenceEquals(budget.Db, db)
-                || string.IsNullOrEmpty(scUID) || !held.Contains(scUID) || budget.HeldVaultsMatch < HeldVaultsMatchShareNow) return false;
+            if (_pinBudget is not { HeldVaults: not null } budget || budget.Height != vfxHeight || !ReferenceEquals(budget.Db, db)
+                || string.IsNullOrEmpty(scUID) || budget.HeldVaultsMatch < HeldVaultsMatchShareNow || !IsHeldVault(scUID)) return false;
             var has = budget.HeldVaultHasPayments ??= new Dictionary<string, bool>(StringComparer.Ordinal);
             if (!has.TryGetValue(scUID, out var any))
                 has[scUID] = any = BtcAttestStore.HasPaymentsSeenSince(scUID, vfxHeight - BtcAttestRules.RememberedPaymentBlocks, db);
@@ -569,13 +563,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
             _pinBudget.Used += units;
         }
 
-        /// <summary>Counts the read of a vault's figures for a try (<see cref="PinVaultCharge"/>): once until the next fix, whether or not this node read them again.</summary>
-        private static void ChargeVaultRead(string scUID, long vfxHeight)
+        /// <summary>
+        /// Counts the read of a vault's figures for a try (<see cref="PinVaultCharge"/>): once until the next fix, whether or not this node read
+        /// them again. From Globals.WithdrawalMatchBudgetHeight one more for every <see cref="KeyRowsPerUnit"/> of the vault's key rows,
+        /// which the figures and the signing check read: a flat charge let vaults of thousands of keys cost a block far more than it counted.
+        /// </summary>
+        private static void ChargeVaultRead(string scUID, long vfxHeight, LiteDatabase? db)
         {
             if (_pinBudget == null || _retryReads == null) return;
             // With the vaults whose free coins are counted, and dropped with them; no contract's id begins so.
-            if ((_chargedVaults ??= new HashSet<string>(StringComparer.Ordinal)).Add("figures|" + scUID)) ChargePinWork(vfxHeight, PinVaultCharge);
+            if (!(_chargedVaults ??= new HashSet<string>(StringComparer.Ordinal)).Add("figures|" + scUID)) return;
+            var keys = vfxHeight >= Globals.WithdrawalMatchBudgetHeight ? ScriptsOf(scUID, db).Count / KeyRowsPerUnit : 0;
+            ChargePinWork(vfxHeight, PinVaultCharge + keys);
         }
+
+        /// <summary>From Globals.WithdrawalMatchBudgetHeight: how many of a vault's key rows its figures' read counts as one (<see cref="ChargeVaultRead"/>).</summary>
+        public const int KeyRowsPerUnit = 4;
 
         /// <summary>
         /// Counts the read of a vault's fixed withdrawals (<see cref="ReadHeldCoins"/>) for <see cref="HeldRowsBudget"/>, from Globals.CoinsInValueOrderHeight: once for as long as a pass keeps them, whether or
