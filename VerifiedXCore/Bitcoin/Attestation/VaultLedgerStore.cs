@@ -239,9 +239,26 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// own entries by <see cref="ChangeOrder.After"/>. Null for an entry that does not name it.
         /// </summary>
         internal static IEnumerable<(string Place, string? ContractUid)> MovedLedgersNaming(string address, string place) =>
+            EntriesOf(address, place).Select(r => (r.Place, r.Entry != null && (r.Entry.Balance != 0M || IsClaimant(r.Entry.ContractUid, address)) ? r.Entry.ContractUid : null));
+
+        /// <summary><paramref name="address"/>'s entries by <see cref="ChangeOrder.After"/>, null for one that is another's.</summary>
+        private static IEnumerable<(string Place, VaultLedgerEntry? Entry)> EntriesOf(string address, string place) =>
             ChangeOrder.After(Entries, HolderIndexExpression, address, place, q => q, e => ChangeOrder.Key(e.Address, e.LastModifiedHeight, e.Id))
-                .Select(r => (r.Place, string.Equals(r.Row.Address, address, StringComparison.Ordinal)
-                    && (r.Row.Balance != 0M || IsClaimant(r.Row.ContractUid, address)) ? r.Row.ContractUid : null));
+                .Select(r => (r.Place, string.Equals(r.Row.Address, address, StringComparison.Ordinal) ? r.Row : null));
+
+        /// <summary>
+        /// The contracts, whole and in the order they were made, whose ledger names <paramref name="address"/>, without those of a moved
+        /// ledger on which it holds nothing or less. Read by the address: only the contracts that still keep a ledger in their document
+        /// (before Globals.VaultLedgerHeight those with one, afterwards a younger document of a UID that has one already) are gone over.
+        /// </summary>
+        internal static List<SmartContractStateTrei> ContractsHolding(string address)
+        {
+            var found = SmartContractStateTrei.WithLedgerByChange("").Select(c => c.Contract).Where(c => Names(c, address)).ToList();
+            foreach (var (_, entry) in EntriesOf(address, ""))
+                if (entry is { Balance: > 0M, ContractUid: { } uid })
+                    found.AddRange(SmartContractStateTrei.GetSCST().Find(x => x.SmartContractUID == uid).Where(c => Moved(c) && string.Equals(c.SmartContractUID, uid, StringComparison.Ordinal)));
+            return found.DistinctBy(c => c.Id).OrderBy(c => c.Id).ToList();
+        }
 
         /// <summary>Whether the contract's ledger names one of <paramref name="addresses"/> (<see cref="Names"/>).</summary>
         public static bool NamesAny(SmartContractStateTrei? contract, ICollection<string> addresses)

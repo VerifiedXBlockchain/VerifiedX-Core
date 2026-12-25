@@ -328,6 +328,7 @@ namespace VerifiedXCore.Data
             try
             {
                 scTrei.EnsureIndex(SmartContractStateTrei.OwnerIndexName, SmartContractStateTrei.OwnerIndexExpression);
+                scTrei.EnsureIndex(SmartContractStateTrei.TokenOwnerIndexName, SmartContractStateTrei.TokenOwnerIndexExpression);
                 scTrei.EnsureIndex(SmartContractStateTrei.LedgerIndexName, SmartContractStateTrei.LedgerIndexExpression);
                 vaultLedger.EnsureIndex(VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.HolderIndexName, VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.HolderIndexExpression);
             }
@@ -335,7 +336,7 @@ namespace VerifiedXCore.Data
             // The holder count's claims (Globals.VaultFiguresHeight): by height for the snapshot's diff copy and the rollback's check.
             DB_SmartContractStateTrei.GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultClaims.ClaimRow>(VerifiedXCore.Bitcoin.Attestation.VaultClaims.CollectionName)
                 .EnsureIndexSafe(x => x.LastModifiedHeight, false);
-            // Not indexed by the owner or token owner as it is (OwnerByChange above bounds its key): an owner change writes the text a transaction names (TokenContractOwnerChange
+            // Not indexed by the owner or token owner as it is (OwnerByChange and TokenOwnerByChange above bound their keys): an owner change writes the text a transaction names (TokenContractOwnerChange
             // takes any string), LiteDB refuses an index key over 1,023 bytes and the write was lost on a node with the
             // index and kept on one without it (round 33 added them, round 34 drops them where a node built them).
             DropIndexOn(DbContext.DB_SmartContractStateTrei, RSRV_SCSTATE_TREI, "$.OwnerAddress");
