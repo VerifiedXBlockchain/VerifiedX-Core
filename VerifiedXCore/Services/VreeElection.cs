@@ -394,13 +394,20 @@ namespace VerifiedXCore.Services
         }
 
         private sealed record CachedEpoch(string Key, long At, ElectionEpoch Epoch);
-        private static volatile CachedEpoch? _epochCache;
+        /// <summary>
+        /// The epochs computed last, newest first. A node is asked for more than one at a tip: the election open there, the
+        /// electorate it shows (a rounded height's), a caster's own reach set. With one kept, asking for two in turn computed each
+        /// again every time, from a row for every seat.
+        /// </summary>
+        private static volatile CachedEpoch[] _epochCache = Array.Empty<CachedEpoch>();
+        private static readonly object _epochCacheLock = new();
+        private const int EpochsKept = 4;
         /// <summary>Seconds a computed epoch is reused: a signing tick and every collected signature read it.</summary>
         private const long EpochCacheSeconds = 30;
 
         internal static void ClearCachesForTests()
         {
-            _epochCache = null;
+            _epochCache = Array.Empty<CachedEpoch>();
             _anchorCache = null;
             _carriedVerdicts.Clear();
             _ratifiedSeen.Clear();
@@ -411,10 +418,12 @@ namespace VerifiedXCore.Services
         {
             if (string.IsNullOrEmpty(seed) || anchor < 0)
                 return null;
-            var key = $"{changeType}|{epochHash}|{seed}|{anchor}|{bondHeight}|{CasterMembershipStore.ComputeCasterSetHash(excluded)}";
+            // With the state it is read from: a block is the tip before its state is applied, and seats and slashes are read as of the bond height.
+            var (takenBack, applied) = (StateData.TimesTakenBack, StateData.StateAppliedThrough);
+            var key = $"{changeType}|{epochHash}|{seed}|{anchor}|{bondHeight}|{CasterMembershipStore.ComputeCasterSetHash(excluded)}|{takenBack}|{Math.Min(applied, bondHeight)}";
             var now = TimeUtil.GetTime();
-            var cached = _epochCache;
-            if (cached != null && cached.Key == key && now - cached.At < EpochCacheSeconds)
+            var cached = Array.Find(_epochCache, e => e.Key == key && now - e.At < EpochCacheSeconds);
+            if (cached != null)
                 return cached.Epoch;
 
             // The IP and key as of the bond height, for one that is still heartbeating; as of the anchor otherwise.
@@ -463,7 +472,9 @@ namespace VerifiedXCore.Services
                 ChangeType = changeType, EpochHash = epochHash, Seed = seed!, Anchor = anchor, BondHeight = bondHeight, Excluded = excluded, Electors = electors,
                 Ranked = Ranked(seed!, electors.Where(e => IsDialable(e.Value.IPAddress)).Select(e => e.Key)),
             };
-            if (!VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.IsReadingAside) _epochCache = new CachedEpoch(key, now, epoch);
+            if (!VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.IsReadingAside)
+                lock (_epochCacheLock)
+                    _epochCache = _epochCache.Where(e => e.Key != key).Prepend(new CachedEpoch(key, now, epoch)).Take(EpochsKept).ToArray();
             return epoch;
         }
 
