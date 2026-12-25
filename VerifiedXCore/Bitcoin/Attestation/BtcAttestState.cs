@@ -741,6 +741,27 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
         private static long _scriptRowsForVaultCalls;
 
+        /// <summary>
+        /// How many key rows the vault has (<see cref="ScriptRowsForVault"/>), counted through the index without reading the rows, and kept
+        /// while no key of any vault is written (<see cref="ScriptsVersion"/>, <see cref="AllKeysVersion"/>).
+        /// </summary>
+        public static int ScriptRowCountForVault(string? scUID, LiteDatabase? db = null)
+        {
+            if (string.IsNullOrEmpty(scUID)) return 0;
+            var d = db ?? Db;
+            var key = $"{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(d)}|{scUID}";
+            var version = (ScriptsVersion, AllKeysVersion);
+            lock (_scriptCounts)
+                if (_scriptCounts.TryGetValue(key, out var known) && known.Version == version) return known.Count;
+            var count = d.GetCollection<VaultDepositScriptRow>(Scripts).Count(x => x.SmartContractUID == scUID);
+            lock (_scriptCounts)
+            {
+                if (_scriptCounts.Count > 100_000) _scriptCounts.Clear();
+                _scriptCounts[key] = (version, count);
+            }
+            return count;
+        }
+        private static readonly Dictionary<string, ((long, long) Version, int Count)> _scriptCounts = new(StringComparer.Ordinal);
 
         /// <summary>Tests only: how many times every key of a vault was read.</summary>
         internal static long ScriptRowsForVaultCallsForTests => Interlocked.Read(ref _scriptRowsForVaultCalls);

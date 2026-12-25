@@ -86,7 +86,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static long ShortSatsOf(VaultShortfall figure) =>
             figure.Owner is { } owner && owner < 0M ? (long)Math.Ceiling(-owner * BtcAttestBalance.SatsPerBtc) : 0;
 
-        private static int KeyRowsOf(string scUID, LiteDatabase? db) => ScriptsOf(scUID, db).Count;
+        /// <summary>How many key rows the vault has: counted by the store's index, not read (kept while no key is written).</summary>
+        private static int KeyRowsOf(string scUID, LiteDatabase? db) => BtcAttestStore.ScriptRowCountForVault(scUID, db);
 
         /// <summary>
         /// Whether a row's mark stands now: the vault no shorter and its backing no less than the mark allows (or not short at all: then
@@ -174,6 +175,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static bool HeldForVaultTurn(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db)
         {
             if (LargeRuleOffForTests == "hold" || !Matchable(row, vfxHeight) || !IsLargeVault(row.SmartContractUID, vfxHeight, db)) return false;
+            // No mark, one written void or one half done: held, nothing of the vault read for it.
+            if (row.MatchMark is not { Void: false, Pass: 0 }) { EnterTurns(row, db); return true; }
+            ChargeVaultRead(row.SmartContractUID, vfxHeight, db); // whether its mark stands reads the vault's figures: counted as a try's are
             VaultShortfall? figure = null;
             if (ChangedForMark(row, vfxHeight, db, ref figure, out var readKey, out var unitsRead) != null) return false;
             ChargeChanged(row, readKey, unitsRead, vfxHeight, db); // read and found too many: held, so counting it holds back nothing unmatched
