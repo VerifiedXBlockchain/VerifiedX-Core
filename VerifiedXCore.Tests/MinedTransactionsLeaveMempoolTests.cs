@@ -55,11 +55,12 @@ namespace VerifiedXCore.Tests
         private static List<string> Hashes(IEnumerable<VfxTx> txs) => txs.Select(x => x.Hash).OrderBy(x => x, StringComparer.Ordinal).ToList();
         private static void Claim(VfxTx tx) => Globals.MempoolNullifiers["claim-" + tx.Hash] = tx.Hash;
         private static bool Claimed(VfxTx tx) => Globals.MempoolNullifiers.ContainsKey("claim-" + tx.Hash);
-        private static VfxTx Row(int i) => new() { Hash = $"row-{i}", FromAddress = $"R{i}", ToAddress = "R", Timestamp = 1, Amount = 1M };
+        private static void Admit(VfxTx tx) => Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(tx, Pool, out var reason), reason);
+        private static VfxTx Row(int i) => new() { Hash = $"row-{i}", FromAddress = $"R{i}", ToAddress = "R", Timestamp = 1, Amount = 1M, Fee = 0.001M };
 
         /// <summary>
-        /// The disk writes nothing while a full block is applied, so all its writes are counted: they stay within what may wait, the
-        /// mempool goes on taking transactions, and what is not in the block stays in it.
+        /// The disk writes nothing while a full block is applied, so all its writes are counted: they stay within what may wait, no
+        /// transaction that comes meanwhile is refused, and what is not in the block stays in the mempool, with its claims.
         /// </summary>
         [Fact]
         public async Task AFullBlocksTransactions_Leave_InAFewCommits_AndTheMempoolGoesOnTakingOthers()
@@ -69,19 +70,27 @@ namespace VerifiedXCore.Tests
             var mined = Enumerable.Range(0, Globals.MaxTransactionsPerBlock - 1).AsParallel().AsOrdered().Select(i => Transfer(i)).ToList();
             var stays = Row(1);
             Pool.InsertSafe(mined.Append(stays));
+            foreach (var tx in mined.Append(stays)) Claim(tx);
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            var arrivals = Enumerable.Range(0, 100).Select(i => { var tx = Row(1_000 + i); tx.TransactionRating = TransactionRating.A; return tx; }).ToList();
             var block = Relayed(NextBlock(null, null, mined.ToArray()));
             Assert.Null(StoreCheckpoint.OnDisk(DbContext.DB_Mempool, TimeSpan.FromSeconds(60)));
 
             var release = StoreCheckpointTests.HoldTheLogWriter(DbContext.DB_Mempool);
             try
             {
-                Assert.True(await BlockValidatorService.ValidateBlock(block, false));
+                var applying = Task.Run(() => BlockValidatorService.ValidateBlock(block, false));
+                foreach (var tx in arrivals.Take(50)) Admit(tx);                        // beside the block
+                Assert.True(await applying);
+                foreach (var tx in arrivals.Skip(50)) Admit(tx);                        // and right after it
                 var waiting = StoreCheckpointTests.WaitingPages(DbContext.DB_Mempool);
                 Assert.InRange(waiting, 1, StoreCheckpoint.MostWaiting / 2);
                 Assert.False(StoreCheckpoint.IsFarBehind(DbContext.DB_Mempool));
             }
             finally { release(); }
-            Assert.Equal(new[] { stays.Hash }, Pooled());
+            Assert.Equal(Hashes(arrivals.Append(stays)), Pooled());
+            Assert.All(mined, tx => Assert.False(Claimed(tx)));
+            Assert.True(Claimed(stays));
             Assert.Equal(6, _deletes.Count);                                            // 2,999 in groups of 500
         }
 
@@ -127,7 +136,9 @@ namespace VerifiedXCore.Tests
                 throw new IOException("the row cannot be written");
             };
 
+            using var failures = new DbExtensions.FailureScope(DbContext.RSRV_TRANSACTION_POOL);
             Assert.Equal(1, TransactionData.RemoveMined(Pool, mined));
+            Assert.Equal(2, failures.Count);                                            // the group, and the row by itself
             Assert.Equal(new[] { bad }, Pooled());
             Assert.Equal(500, _deletes.Count(count => count == 1));                     // the second group alone
             Assert.Equal(new[] { 500, 500, 200 }, _deletes.Where(count => count > 1));
