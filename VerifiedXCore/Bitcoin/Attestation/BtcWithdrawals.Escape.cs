@@ -531,9 +531,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var everyExit = vfxHeight >= Globals.DepthAtCreditHeight;
             // Each vault's figures, coins and payments are read once for its rows (RetryReadsOnce), not once per row.
             using (RetryReadsOnce(db))
-                foreach (var waiting in ExitsFirst(InTurn((vfxHeight >= Globals.WithdrawalMatchBudgetHeight
-                             ? BtcAttestStore.WaitingInRetryOrder((int)((PinCoinReadBudgetForTests ?? PinCoinReadBudget) / PinTryCharge), db)
-                             : BtcAttestStore.WithdrawalsInState(VaultWithdrawalState.Waiting, db)).Where(w => !w.IsBridgeExit || w.ReopenedAtBitcoinHeight > 0 || everyExit)), vfxHeight))
+                foreach (var waiting in InTurn(BtcAttestStore.WithdrawalsInState(VaultWithdrawalState.Waiting, db).Where(w => !w.IsBridgeExit || w.ReopenedAtBitcoinHeight > 0 || everyExit)))
                 {
                     BeginRowReads();
                     TryPin(waiting, vfxHeight, db);

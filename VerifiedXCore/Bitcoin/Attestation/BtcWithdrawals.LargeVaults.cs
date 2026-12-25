@@ -354,6 +354,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             VaultShortfall? current = null;
             var outerScripts = _settlingScripts;
             long Counted() => units / PartUnitsPerCharge + work / PartWorkPerCharge + (_partCharges ?? 0);
+            long counted;
             _partCharges = 0;
             try
             {
@@ -396,11 +397,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             finally
             {
                 _settlingScripts = outerScripts;
-                PartCountedForTests = Counted();
+                PartCountedForTests = counted = Counted();
                 _partCharges = null;
             }
             if (_pinBudget is { } budget && budget.Height == vfxHeight && ReferenceEquals(budget.Db, db))
-                budget.Used += PartCountedForTests; // the part's share counts for the block's budget
+                budget.Used += counted; // the part's share counts for the block's budget
             // Every row still in the pass goes behind the other vaults' rows in the turns.
             var left = BtcAttestStore.PassRowsOf(vault, db);
             foreach (var row in left.Where(r => r.TurnKey != TurnKeyOf(vfxHeight, r)))
