@@ -17,10 +17,21 @@ using Xunit;
 /// node that finds another on its port ends), no Electrum servers, and no wait for the 400 MB of proof parameters. It has no
 /// peers either: its home holds no peer and no chain. Asked for by a variable, it makes the runtime collect garbage many
 /// times with threads at work, and then leaves a file that says so.
+///
+/// A program started with nohup, or by one that was, ignores SIGHUP, and the runtime leaves it so. The node then goes on
+/// after a SIGHUP, as whoever started it asked. Here it is not to depend on how the tests were started.
 /// </summary>
 internal static class StartupHook
 {
-    public static void Initialize() => new Thread(() =>
+    [DllImport("libc", EntryPoint = "signal")] private static extern IntPtr OnSignal(int signal, IntPtr handler);
+
+    public static void Initialize()
+    {
+        if (!OperatingSystem.IsWindows()) OnSignal(1, IntPtr.Zero);      // SIGHUP, SIG_DFL: before the runtime looks at it
+        Prepare();
+    }
+
+    private static void Prepare() => new Thread(() =>
     {
         // The last thing the config sets for testnet.
         while (VerifiedXCore.Globals.ClientSettings?.FirstOrDefault()?.Host != VerifiedXCore.Bitcoin.VfxSignet.Hosts.First()) Thread.Yield();
