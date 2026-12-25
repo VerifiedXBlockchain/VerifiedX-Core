@@ -58,7 +58,7 @@ namespace VerifiedXCore.Data
         internal static TimeSpan DurableWait = TimeSpan.FromSeconds(5);
         /// <summary>A step that did not get through is tried again after this.</summary>
         internal static TimeSpan AgainAfter = TimeSpan.FromSeconds(10);
-        /// <summary>A log writer that owes pages and has written none for this long is taken for dead.</summary>
+        /// <summary>A log writer that owes pages, or a flush, and has written nothing for this long is taken for dead.</summary>
         internal static TimeSpan WriterDeadAfter = TimeSpan.FromSeconds(60);
         internal static TimeSpan TimerEvery = TimeSpan.FromSeconds(30);
 
@@ -545,14 +545,15 @@ namespace VerifiedXCore.Data
         {
             if (!Stores.TryGetValue(db, out var store) || store.Path == null || store.Lost) return;
             // One that failed in the flush after its last page leaves none behind: only its task tells.
-            try { InsideOf(db, store).AllWritten(); }
+            bool idle;
+            try { idle = InsideOf(db, store).AllWritten(); }
             catch (AggregateException ex) { WriterDied(store, (ex.InnerException ?? ex).Message); return; }
             var now = Read(db);
             var written = store.LogFileBytes;
-            if (now.Queued == 0 && now.PagesInUse == 0 || written >= now.LogBytes) { store.Stuck = null; return; }
+            if (idle && (now.Queued == 0 && now.PagesInUse == 0 || written >= now.LogBytes)) { store.Stuck = null; return; }
             if (store.Stuck is not { } stuck || stuck.File != written) { store.Stuck = (written, DateTime.UtcNow); return; }
             if (DateTime.UtcNow - stuck.Since < WriterDeadAfter) return;
-            WriterDied(store, $"its log has not been written to for {(DateTime.UtcNow - stuck.Since).TotalSeconds:0} s while {(now.LogBytes - written) / PageBytes} page(s) wait");
+            WriterDied(store, $"its log has not been written to for {(DateTime.UtcNow - stuck.Since).TotalSeconds:0} s while {(now.LogBytes > written ? $"{(now.LogBytes - written) / PageBytes} page(s) wait" : "its last flush has not ended")}");
         }
 
         // ── The timer, for when no block comes ──────────────────────────────────────────────────

@@ -831,6 +831,26 @@ namespace VerifiedXCore.Tests
             release();
         }
 
+        /// <summary>Also one that wrote its last page and whose flush does not end: no page waits, and nothing is known to be on disk any more.</summary>
+        [Fact]
+        public async Task AFlushThatDoesNotEnd_EndsTheNode()
+        {
+            var db = DbContext.DB_DNR;
+            Commits(db, 5);
+            Assert.Null(StoreCheckpoint.Try(db));
+            var end = SlowDisk.Under(db, TimeSpan.FromSeconds(8));
+            Commits(db, 1);
+            Assert.True(SpinWait.SpinUntil(() => (int)Get(Get(Disk(db), "Queue"), "Length") == 0, 5_000));
+            StoreCheckpoint.WriterDeadAfter = TimeSpan.FromMilliseconds(300);
+            StoreCheckpoint.Tick();
+            Assert.False(NodeShutdown.Stopping);
+            await Task.Delay(500);
+            StoreCheckpoint.Tick();
+            Assert.True(SpinWait.SpinUntil(() => NodeShutdown.Stopping || _ended.Task.IsCompleted, 5_000));
+            Assert.Equal(NodeShutdown.StayDownCode, await Ended());
+            end();
+        }
+
         /// <summary>
         /// A writer that gave its place up and took a page after all is still writing it, though the task that came after it has
         /// ended and no page waits.
