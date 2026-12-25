@@ -90,6 +90,14 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>
+        /// The transaction a row holds with all a pass needs of it: its hash and, for one held for its key, that key's id. Null
+        /// when it cannot be read back: such a row says nothing about what it is held for, so it is never let go.
+        /// </summary>
+        private static Transaction? ReadBack(Carried row) =>
+            TransactionOf(row) is { } tx && !string.IsNullOrEmpty(tx.Hash)
+            && (tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_REQUEST || KeyOf(tx, row.RemovedAtHeight).Uid != "") ? tx : null;
+
+        /// <summary>
         /// The keys whose shares are not abandoned while what made them is held here: those of re-keys and vault creations a
         /// rewind removed, each with its vault. Throws when the store or a row cannot be read, so nothing is taken for
         /// abandoned then.
@@ -100,7 +108,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             var keys = new List<(string Uid, string? GroupKey, string Vault)>();
             foreach (var row in c.FindAll().ToList())
             {
-                var tx = TransactionOf(row) ?? throw new System.IO.InvalidDataException($"held transaction {row.TxHash} cannot be read back");
+                var tx = ReadBack(row) ?? throw new System.IO.InvalidDataException($"held transaction {row.TxHash} cannot be read back");
                 if (tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_REQUEST) continue;
                 var (uid, groupKey) = KeyOf(tx, row.RemovedAtHeight);
                 keys.Add((uid, groupKey, VerifiedXCore.Bitcoin.Attestation.BtcRekey.TryParse(tx.Data, out var rekey, out _) && rekey != null ? rekey.ContractUID : uid));
@@ -315,11 +323,17 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         private static async Task ResubmitAsync(ILiteCollection<Carried> c, Carried row, List<string> put)
         {
-            var tx = TransactionOf(row);
-            if (tx == null || string.IsNullOrEmpty(tx.Hash))
+            var tx = ReadBack(row);
+            if (tx == null)
             {
-                if (LetGo(c, row, () => true))
-                    ErrorLogUtility.LogError($"Held withdrawal request {row.TxHash} could not be read back; it is dropped.", "SignedRequestCarry.ResubmitDueAsync()");
+                // Dropped, nothing would say any more that a key's shares are held for it (HeldKeys). Another rewind that holds
+                // it again writes it anew.
+                if (row.Reported) return;
+                row.Reported = true;
+                lock (Gate) if (AsRead(c, row)) c.Update(row);
+                var unread = $"Held transaction {row.TxHash} (removed with block {row.RemovedAtHeight}) cannot be read back. It stays held, and no key share is cleaned up while it does. Operator attention required.";
+                ErrorLogUtility.LogError(unread, "SignedRequestCarry.ResubmitDueAsync()");
+                ConsoleWriterService.Output(unread);
                 return;
             }
             if (tx.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY)
@@ -406,7 +420,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         {
             var keyUid = KeyOf(held, row.RemovedAtHeight).Uid;
             var scripts = VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Db?.GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow>(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts);
-            bool Recorded() => string.IsNullOrEmpty(keyUid) || scripts?.Exists(x => x.KeyUID == keyUid) == true;
+            bool Recorded() => scripts?.Exists(x => x.KeyUID == keyUid) == true;
             if (Recorded())
             {
                 if (LetGo(c, row, Recorded))

@@ -369,18 +369,43 @@ namespace VerifiedXCore.Tests
             finally { (SignedRequestCarry.AtNetworkHeight, SignedRequestCarry.Broadcast) = prior; }
         }
 
-        /// <summary>When what is held cannot be read, no share is taken for abandoned.</summary>
-        [Fact]
-        public async Task NoShareIsDeleted_WhenWhatIsHeldCannotBeRead()
+        /// <summary>
+        /// While a held row cannot be read, or the key a held re-key made, nothing says whose shares it is held for: no share is
+        /// taken for abandoned. The passes that send what is held again run every few minutes, the clean-up once a day: they
+        /// leave the row, and tell the operator. Held again by another rewind, it is written anew and can be read.
+        /// </summary>
+        [Theory]
+        [InlineData("{")]
+        [InlineData("{}")]
+        [InlineData("{\"Hash\":\"unreadable\",\"TransactionType\":\"rekey\",\"Data\":\"no re-key\"}")]
+        public async Task NoShareIsDeleted_WhileWhatIsHeldCannotBeRead(string text)
         {
-            await Start();
-            OldShareOf("an abandoned one", RandomKey());
-            var rows = DbContext.DB_vBTC.GetCollection<SignedRequestCarry.Carried>(SignedRequestCarry.CollectionName);
-            rows.Insert(new SignedRequestCarry.Carried { TxHash = "unreadable", TxJson = "{", HeldAt = TimeUtil.GetTime() });
-            Assert.Equal(0, await CleanUp());
-            Assert.Single(SharesLeft());
-            rows.DeleteAll();
-            Assert.Equal(1, await CleanUp());
+            var prior = SignedRequestCarry.AtNetworkHeight;
+            try
+            {
+                SignedRequestCarry.AtNetworkHeight = () => true;
+                await Start();
+                OldShareOf("an abandoned one", RandomKey());
+                var rows = DbContext.DB_vBTC.GetCollection<SignedRequestCarry.Carried>(SignedRequestCarry.CollectionName);
+                rows.Insert(new SignedRequestCarry.Carried
+                    { TxHash = "unreadable", TxJson = text.Replace("\"rekey\"", ((int)TransactionType.VBTC_V2_VAULT_REKEY).ToString()), HeldAt = TimeUtil.GetTime() - LongAgo });
+                for (var pass = 0; pass < 2; pass++)
+                {
+                    Assert.Empty(await SignedRequestCarry.ResubmitDueAsync());
+                    Assert.True(Assert.Single(SignedRequestCarry.Held()).Reported);
+                    Assert.Equal(0, await CleanUp());
+                    Assert.Single(SharesLeft());
+                }
+
+                var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+                var made = RekeyTx(vault.Uid, Ceremony(vault.Uid, Signers.Take(3), 2, Signers[0].Address, dueOnOtherBranch: Tip).Proof);
+                made.Hash = "unreadable";
+                Assert.Equal(1, SignedRequestCarry.Hold(new[] { new VfxBlock { Height = Tip, Transactions = new List<VfxTx> { made } } }));
+                Assert.False(Assert.Single(SignedRequestCarry.Held()).Reported);
+                Assert.Equal(1, await CleanUp());
+                Assert.Empty(SharesLeft());
+            }
+            finally { SignedRequestCarry.AtNetworkHeight = prior; }
         }
 
         /// <summary>Every stored block above the height is read, however they are spread over the heights, and none at it or below.</summary>
