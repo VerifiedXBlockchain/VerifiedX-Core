@@ -484,16 +484,27 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <summary>Tests only: a read of the store that fails.</summary>
         internal static Func<int>? DueKeysReadForTests;
         private static readonly object DueKeysGate = new();
-        private static (long Tip, int Count)? _dueKeys;
+        private static ((long, string?, long) At, int Count)? _dueKeys;
 
-        /// <summary>How many vault keys are due for replacement, read once per block.</summary>
+        /// <summary>
+        /// The state a count kept for the block was read from: the tip, by its hash too (a branch can have another block at the same height),
+        /// and the block the state is applied through. A block becomes the tip before it is applied, and a count read in between is the
+        /// state's before it.
+        /// </summary>
+        private static (long Tip, string? Hash, long AppliedThrough) StateNow()
+        {
+            var last = Globals.LastBlock;
+            return (last?.Height ?? 0, last?.Hash, VerifiedXCore.Data.StateData.StateAppliedThrough);
+        }
+
+        /// <summary>How many vault keys are due for replacement, read once for each state of the chain (<see cref="StateNow"/>).</summary>
         private static int DueKeysNow()
         {
             if (DueKeysForTests != null) return DueKeysForTests();
-            var tip = Globals.LastBlock?.Height ?? 0;
+            var at = StateNow();
             lock (DueKeysGate)
             {
-                if (_dueKeys is { } known && known.Tip == tip) return known.Count;
+                if (_dueKeys is { } known && known.At == at) return known.Count;
                 try
                 {
                     // A store not open is a read that failed, not a count of none.
@@ -501,7 +512,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                         ?? (VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Db ?? throw new InvalidOperationException("the attestation store is not open"))
                             .GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow>(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts)
                             .Count(x => x.RetiredAtVfxHeight == 0 && x.RekeyDueSinceVfxHeight > 0);
-                    _dueKeys = (tip, count);
+                    _dueKeys = (at, count);
                     return count;
                 }
                 catch (Exception ex)
@@ -1898,20 +1909,20 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <summary>Tests only: how many validators may take part in a key ceremony, in place of the registry.</summary>
         internal static Func<int>? CeremonyValidatorsForTests;
         private static readonly object CeremonyValidatorsGate = new();
-        private static (long Tip, int Count)? _ceremonyValidators;
+        private static ((long, string?, long) At, int Count)? _ceremonyValidators;
 
-        /// <summary>How many validators may take part in a key ceremony now (<see cref="FrostDkgAttestation.EligibleAtTip"/>), read once per block.</summary>
+        /// <summary>How many validators may take part in a key ceremony now (<see cref="FrostDkgAttestation.EligibleAtTip"/>), read once for each state of the chain (<see cref="StateNow"/>).</summary>
         internal static int CeremonyValidatorsNow()
         {
             if (CeremonyValidatorsForTests != null) return CeremonyValidatorsForTests();
-            var tip = Globals.LastBlock?.Height ?? 0;
+            var at = StateNow();
             lock (CeremonyValidatorsGate)
             {
-                if (_ceremonyValidators is { } known && known.Tip == tip) return known.Count;
+                if (_ceremonyValidators is { } known && known.At == at) return known.Count;
                 try
                 {
                     var count = Math.Max(1, FrostDkgAttestation.EligibleAtTip().Count);
-                    _ceremonyValidators = (tip, count);
+                    _ceremonyValidators = (at, count);
                     return count;
                 }
                 catch (Exception ex)
