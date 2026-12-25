@@ -1475,6 +1475,61 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// What a Bitcoin report writes to the attestation store, coins freed or held and their vault's totals in one write each
+        /// (SaveCoinHolders), waiting withdrawals' reasons in one write (SaveWaitingReasons), coins and withdrawals one by one:
+        /// each row is stamped with its block, the folds take it in at low budgets, and every checkpoint's value is the one built
+        /// whole, over two epochs with a fold taken back between them.
+        /// </summary>
+        [Fact]
+        public void ABitcoinReportsWrites_AreStampedWithTheirBlock_AndFoldedToTheValueBuiltWhole()
+        {
+            CheckpointAccumulator.FoldBudget = (3) * CheckpointAccumulator.RowUnit;
+            Checkpoint(Gate);
+            const string vault = "uid-report";
+            VaultCoinRow Coin(int i) => BtcAttestStore.Coin(BtcAttestStore.OutpointKey(new string((char)('a' + i % 6), 64), i))!;
+            var unstamped = StateWriteContext.UnstampedWrites;
+            At(Gate + 1, () =>
+            {
+                for (var i = 0; i < 12; i++)
+                    BtcAttestStore.SaveCoin(new VaultCoinRow { Outpoint = BtcAttestStore.OutpointKey(new string((char)('a' + i % 6), 64), i), SmartContractUID = vault, ValueSats = 10_000 + i, Status = VaultCoinStatus.Unspent, CreatedInHeight = 1 }, null);
+                for (var w = 0; w < 3; w++)
+                    BtcAttestStore.SaveWithdrawal(new VaultWithdrawalRow { Ref = $"w{w}|{vault}", RequestHash = $"w{w}", SmartContractUID = vault, AmountSats = 5_000, FeeRate = 2, RequestVfxHeight = 1, State = VaultWithdrawalState.Waiting });
+            });
+            void Report(long height, bool pin) => At(height, () =>
+            {
+                BtcAttestStore.SaveCoinHolders(Enumerable.Range(0, 12).Where(i => i % 2 == (pin ? 0 : 1) || !pin).Select(i =>
+                {
+                    var (now, was) = (Coin(i), Coin(i));
+                    (now.Status, now.PinnedToRef) = pin ? (VaultCoinStatus.Pinned, $"w0|{vault}") : (VaultCoinStatus.Unspent, null);
+                    return (now, was);
+                }).ToList());
+                var waiting = BtcAttestStore.Db.GetCollection<VaultWithdrawalRow>(BtcAttestStore.Withdrawals).FindAll().Where(r => r.State == VaultWithdrawalState.Waiting).ToList();
+                foreach (var r in waiting) r.WaitingReason = $"short {height}";
+                BtcAttestStore.SaveWaitingReasons(waiting, null);
+            });
+            for (var b = 2; b <= 9; b++)
+            {
+                Start(Gate + b);
+                if (b % 3 == 2) Report(Gate + b, pin: b % 2 == 0);
+            }
+            Assert.All(BtcAttestStore.Db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).FindAll(), c => Assert.InRange(c.LastModifiedHeight, Gate + 1, Gate + 8));
+            Assert.Equal(Gate + 8, BtcAttestStore.Total(vault).LastModifiedHeight);
+            Assert.All(BtcAttestStore.Db.GetCollection<VaultWithdrawalRow>(BtcAttestStore.Withdrawals).FindAll(), r => Assert.Equal(Gate + 8, r.LastModifiedHeight));
+            Checkpoint(Gate + 10);
+            for (var b = 11; b <= 15; b++) { Start(Gate + b); Report(Gate + b, pin: b % 2 == 1); }
+            Start(Gate + 16);                                                                    // folded to Gate + 15
+            var back = CheckpointAccumulator.FoldsTakenBackForTests;
+            StateData.NoteStateAppliedThrough(Gate + 14);                                        // block Gate + 15 taken back,
+            StateData.NoteStateAppliedThrough(Gate + 15);                                        // and another writing the same
+            Start(Gate + 16);
+            Assert.True(CheckpointAccumulator.FoldsTakenBackForTests > back, "the fold of the block taken back was not taken back");
+            Report(Gate + 16, pin: true);
+            for (var b = 17; b <= 19; b++) Start(Gate + b);
+            Checkpoint(Gate + 20);
+            Assert.Equal(unstamped, StateWriteContext.UnstampedWrites);
+        }
+
+        /// <summary>
         /// The indexes the set hash reads by are there once the stores are opened, before any block is applied, on a store made the
         /// usual way and on one made anew by a change of chain reference: no block's apply builds them.
         /// </summary>
