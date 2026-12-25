@@ -407,8 +407,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// keep it still for good.</item>
         /// <item>If it does not hold with all of them, because seats that never signed are missing, as many go as leave the smallest
         /// remainder by three. A list of 9 is blocked by four, and so is one of 11, which needs two more signatures: the two in
-        /// between make nothing safer, and may be the group's. So at most two of those that signed wait, the ones away before the
-        /// ones there, whatever the seats that never sign do: until enough of them sign, or another seat comes or goes.</item>
+        /// between make nothing safer, and may be the group's. So at most two of those that signed wait, whatever the seats that never sign do:
+        /// until enough of them sign, or another seat comes or goes. Which ones is drawn, and nothing else counts: not who is there
+        /// at that moment, or a silent group could wait for one at which others are not.</item>
         /// <item>Then one that is due to leave stays where the list needs no more signatures with it and is harder to block: a list of 9 for one
         /// of 8. That costs nothing, even if it signs nothing.</item>
         /// <item>If a validator is due to leave and so neither it nor anybody else would go, all that signed go: they are what the
@@ -510,8 +511,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 var signed = Drawn(here).Concat(Drawn((ahead ?? Enumerable.Empty<string>()).Except(here).Where(a => !_notAhead.Contains(a)))).ToList();
                 var counted = _have.Count - _alsoLeaving.Union(_leavers).Count() - _uncounted.Count + _off.Count;
                 var stays = Math.Min(1, _uncounted.Count);
-                var (go, leave, left) = With(stays, here.Count, signed.Count);
-                if (stays > 0 && Most(counted) + stays > left / 3) (go, leave, left) = With(stays = 0, here.Count, signed.Count);
+                var (go, leave, left, holds) = With(stays, here.Count, signed.Count);
+                if (stays > 0 && Most(counted) + stays > left / 3) (go, leave, left, holds) = With(stays = 0, here.Count, signed.Count);
+                // Some may have to wait then. Were those that are there first, a silent group could wait for a moment at which others do not answer.
+                if (!holds) signed = Drawn(signed).ToList();
                 var mayMakeRoom = _uncounted.Count - stays;
                 var makeRoom = go + leave == 0 ? 0 : Math.Clamp(Math.Min(left + mayMakeRoom - _floor, MaxChangeV6 - go - leave), 0, mayMakeRoom);
                 var (add, remove) = (signed.Take(go).ToList(), _leavers.Take(leave).ToList());
@@ -522,10 +525,11 @@ namespace VerifiedXCore.Bitcoin.Services
             }
 
             /// <summary>
-            /// How many of those that signed go, how many leave, and how many are on the list then, when <paramref name="uncounted"/> of those not in
-            /// the number of seats stay on it and the others make room. Of the <paramref name="signed"/>, <paramref name="here"/> are there.
+            /// How many of those that signed go, how many leave, how many are on the list then, and whether it holds with all that signed, when
+            /// <paramref name="uncounted"/> of those not in the number of seats stay on it and the others make room. Of the <paramref name="signed"/>,
+            /// <paramref name="here"/> are there.
             /// </summary>
-            private (int Go, int Leave, int Left) With(int uncounted, int here, int signed)
+            private (int Go, int Leave, int Left, bool Holds) With(int uncounted, int here, int signed)
             {
                 var makeRoom = _uncounted.Count - uncounted;
                 var floor = _floor - makeRoom;                                       // they stay as far as the floor needs them
@@ -544,7 +548,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
                 // Nobody makes room alone. So where nothing would go, one that left does: the list is not as short as counted here.
                 if (go + leave == 0 && makeRoom > 0 && _mayLeave > 0 && Stay(1) >= floor) leave = 1;
-                return (go, leave, Stay(leave) + go);
+                return (go, leave, Stay(leave) + go, signed >= holdsWith);
             }
         }
 
@@ -652,9 +656,10 @@ namespace VerifiedXCore.Bitcoin.Services
         /// What <see cref="BySignaturesV6"/> draws by: the chain's seed at the change point at which the newest of the seats that are not on the
         /// list first became one (<see cref="VerifiedXCore.Services.ValidatorSeats.NewestFirstEntry"/>). Null when every seat is on it.
         /// <para>
-        /// A new seat can keep silent, and then nobody may go: so a draw made anew at every change point could be waited for until it suits. This one
-        /// is made anew only by another new seat, which takes a bond of its own and its weeks of age, not by time, a suspension, a return or the
-        /// contract's nonce. All of them were bonded long before the seed was known, so no address was chosen for it. And it is one seed for
+        /// A new seat can keep silent, and then nobody may go: so a draw made anew at every change point could be waited for until it suits. Time, a
+        /// suspension, a return or the contract's nonce bring no other one. Another new seat does, which takes a bond of its own and its weeks of
+        /// age. And once the newest of them goes on the list or gives up its seat, the draw is the one from before it again.
+        /// All of them were bonded long before the seed was known, so no address was chosen for it. And it is one seed for
         /// all, not one for each: a party would know from the start how each of its seats is placed, and keep the best ones off the list.
         /// </para>
         /// </summary>

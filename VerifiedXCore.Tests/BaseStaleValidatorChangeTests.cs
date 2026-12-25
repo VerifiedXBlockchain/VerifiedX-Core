@@ -1462,6 +1462,37 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The same group waits for a moment at which those of the others that are there do not answer, one that the draw takes or both. It signs just
+        /// then, and its own validators send the change. The two signed ahead of time, so the draw holds for them all the same: the three go that would
+        /// have gone with everybody there, and the others can do without the group.
+        /// </summary>
+        [Theory]
+        [InlineData(5, 1, 1)]
+        [InlineData(5, 1, 2)]
+        [InlineData(9, 3, 2)]
+        public async Task ASilentGroup_GainsNothingByAMoment_AtWhichOthersDoNotAnswer(int others, int inGroup, int notAnswering)
+        {
+            var (honest, group, late) = (New(others), New(inGroup), New(7));
+            await Start(honest.Concat(group).ToList(), late);
+            var (away, five) = (late.Take(2).ToList(), late.Skip(2).ToList());
+            for (var day = 0; day < 7; day++) await NextChangePoint(honest.Concat(group).Concat(late.Take(day + 1).Except(day > 1 ? away : new List<V>())));
+            var order = InDrawOrder(five);
+            var there = notAnswering == 1 ? new List<V> { order[2], order[4] } : order.Take(2).ToList();
+            var theirs = group.Concat(five.Except(there)).ToList();
+            await NewSeatsDay(_all.Except(away), honest.Concat(there), theirs.Concat(away), theirs);
+            foreach (var v in there) { Globals.ValidatorAddress = v.Vfx; await BaseValidatorSyncService.SyncOnceAsync(); }
+            Assert.True(System.Threading.SpinWait.SpinUntil(() => BaseSignerSetTests.ValidatorNetwork.Answering == 0, TimeSpan.FromSeconds(10)));
+            Assert.Empty(_contract.Calls);
+
+            await NextChangePoint(_all.Except(away));
+            Down(away.Concat(there.Take(notAnswering)));
+            await Loops(group, hours: 1.2);
+            Assert.Equal(Bases(order.Take(3)), _contract.Add);
+            _contract.Execute();
+            Assert.True(Independent(theirs));
+        }
+
+        /// <summary>
         /// The draw is made anew by another new seat, by nothing that a seat does which has been one. The change point it goes by is the first that held the newest
         /// of the seats off the list with the bond it has now: not the one of a return, and not that of a bond given up since.
         /// </summary>
@@ -1832,14 +1863,15 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The same with seats that signed ahead of time and are away. Those that are there all go wherever the list then holds. Those that are away go only
-        /// where it does not without them, and no more than make it hold. What goes stays the same whichever of the others show that they
-        /// are there, sign, or do neither for one validator: that is what the validators agree by.
+        /// where it does not without them, and no more than make it hold. Where it does not hold with all of them, the draw alone says who goes, and who
+        /// is there makes no difference. What goes stays the same whichever of the others show that they are there, sign, or do neither for one
+        /// validator: that is what the validators agree by.
         /// </summary>
         [Fact]
         public void WhatGoesOfAChange_WithSeatsThatAreAway_IsAgreedOn_AndTakesNoMoreOfThemThanItNeeds()
         {
             var draw = new Random(11);
-            var (needed, together) = (0, 0);
+            var (needed, together, drawn) = (0, 0, 0);
             for (var listed = 3; listed <= 9; listed++)
                 foreach (var leavers in new[] { 0, 1, 2 })
                     for (var here = 0; here <= 4; here++)
@@ -1855,21 +1887,29 @@ namespace VerifiedXCore.Tests
                                     var (theirs, stay) = (ahead.Count(Goes), listed - remove.Length);
                                     var at = $"{listed} on, {leavers} leave, {here} there, {away} away, {silent} silent, floor {floor}: +{add.Length} ({theirs} away) -{remove.Length}";
                                     var holds = BaseSignerSetPolicy.HoldsWithout(stay + add.Length, here + away + silent - add.Length);
-                                    if (theirs > 0) Assert.All(there, i => Assert.True(Goes(i), at));
-                                    Assert.True(there.Count(i => !Goes(i)) <= (holds ? 0 : 2), at);
+                                    var all = there.Concat(ahead).ToList();
+                                    var waits = there.Any(i => !Goes(i));
+                                    if (!holds || waits)
+                                    {
+                                        Assert.Equal(all.OrderBy(i => BaseSignerSetPolicy.RankOf(seed, Numbered('b', i)), StringComparer.Ordinal).Take(add.Length).Select(i => Numbered('b', i)).OrderBy(a => a, StringComparer.Ordinal), add);
+                                        Assert.True(all.Count - add.Length <= 2, at);
+                                        if (theirs > 0 && waits) drawn++;
+                                    }
+                                    // One that is there waits only where the list does not hold with all that signed (one that left can stay in the end).
+                                    Assert.True(!waits || Enumerable.Range(remove.Length, 2).Any(n => n <= leavers && !BaseSignerSetPolicy.HoldsWithout(listed - n + all.Count, silent)), at);
                                     if (theirs > 0 && holds && (remove.Length == 0 || stay + add.Length > floor))
                                         Assert.False(BaseSignerSetPolicy.HoldsWithout(stay + add.Length - 1, here + away + silent - add.Length + 1), at + "; one more than it needs");
                                     if (theirs > 0) needed++;
                                     if (theirs > 1) together++;
                                     for (var turn = 0; turn < 6; turn++)
                                     {
-                                        // Of those that do not go: one that is there may count as away or as silent, one that is away as silent.
-                                        var state = Enumerable.Range(0, here + away).ToDictionary(i => i, i => Goes(i) ? (i < here ? 2 : 1) : draw.Next(i < here ? 3 : 2));
-                                        var part = goes(there.Where(i => state[i] == 2), Enumerable.Range(0, here + away).Where(i => state[i] == 1));
+                                        // Of those that do not go: one that is there may count as away or as silent, one that is away as silent. Where some wait, one that goes may count as either.
+                                        var state = Enumerable.Range(0, here + away).ToDictionary(i => i, i => Goes(i) ? (waits ? draw.Next(1, 3) : i < here ? 2 : 1) : draw.Next(i < here ? 3 : 2));
+                                        var part = goes(all.Where(i => state[i] == 2), all.Where(i => state[i] == 1));
                                         Assert.True(add.SequenceEqual(part.Add) && remove.SequenceEqual(part.Remove), $"{at}; to another +{part.Add.Length} -{part.Remove.Length}");
                                     }
                                 }
-            Assert.True(needed > 100 && together > 100, $"{needed} {together}");
+            Assert.True(needed > 100 && together > 100 && drawn > 100, $"{needed} {together} {drawn}");
         }
 
         /// <summary>
