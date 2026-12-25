@@ -84,10 +84,21 @@ namespace VerifiedXCore.Tests
             string? paid = null;
             try
             {
-                // The paid part on the vault whose turn comes last (the turns of rows held as long go by vault, in order): the exit's
-                // cancel is resolved at the first vault's turn, and must wait for the paid part's.
-                (string Uid, Script Script, string Lock) last = default;
-                var (vaults, burn) = await HeldExitWithItsCancelTaken(3, large: true, async vs => { last = vs.OrderBy(v => v.Uid, StringComparer.Ordinal).Last(); paid = await PayThePart(last); });
+                // The paid part on the vault whose turn comes last (the turns of rows held as long go by their tags, in order): the exit's
+                // cancel is resolved at the first vault's turn, and must wait for the paid part's. Every part is paid before the exit;
+                // once the parts' places are known, the payments of the other two are dropped (as by a rewind of their Bitcoin block).
+                var payments = new Dictionary<string, string>(StringComparer.Ordinal);
+                var (vaults, burn) = await HeldExitWithItsCancelTaken(3, large: true, async vs => { foreach (var v in vs) payments[v.Uid] = await PayThePart(v); });
+                var last = vaults.OrderBy(v => BtcAttestStore.OrderTagOf(Part(burn, v.Uid).Ref), StringComparer.Ordinal).Last();
+                paid = payments[last.Uid];
+                VerifiedXCore.Data.StateWriteContext.SetHeight(Tip);
+                foreach (var v in vaults.Where(v => v.Uid != last.Uid))
+                {
+                    var payment = BtcAttestStore.Payment(payments[v.Uid], v.Uid)!;
+                    payment.Dropped = true;
+                    BtcAttestStore.SavePayment(payment);
+                }
+                VerifiedXCore.Data.StateWriteContext.Clear();
                 BtcWithdrawals.LargeTurnsForTests = new();
                 for (var i = 0; i < 6; i++) await Apply(Tip + 1);
                 Assert.Equal(last.Uid, BtcWithdrawals.LargeTurnsForTests.Select(t => t.Vault).Distinct().Last());
