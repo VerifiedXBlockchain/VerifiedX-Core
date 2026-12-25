@@ -595,11 +595,11 @@ namespace VerifiedXCore.Bitcoin.Controllers
         /// them, the owner's address pays the priority fee they ask for (1 VFX), once.
         /// When owners that paid or hold more keep those places, GetCeremonyStatus names the fee that would win one
         /// (PriorityFeeThatWins): all its fees over the last 50 blocks. It is paid only if the owner begins again with it as
-        /// <paramref name="priorityFee"/>, less what it paid already.
+        /// <paramref name="priorityFee"/>, less the priority fees it paid already.
         /// </summary>
         /// <param name="ownerAddress">Address requesting the ceremony</param>
         /// <param name="forcePublic"></param>
-        /// <param name="priorityFee">Optional: the priority fee in VFX the owner agrees to pay if it is needed, 1 at least and 20 at most, with what it paid in fees over the last blocks; 1 when not given</param>
+        /// <param name="priorityFee">Optional: the priority fee in VFX the owner agrees to pay if it is needed, 1 at least and 20 at most, with the priority fees it paid over the last blocks; 1 when not given</param>
         /// <returns>Ceremony ID for tracking progress</returns>
         [HttpPost("InitiateMPCCeremony/{ownerAddress}")]
         [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]

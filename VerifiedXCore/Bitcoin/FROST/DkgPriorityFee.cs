@@ -21,7 +21,8 @@ namespace VerifiedXCore.Bitcoin.FROST
     /// Left to itself a ceremony pays <see cref="Models.FrostSessionStorage.DkgPriorityFeePerPlace"/>, and never more, on top of what its
     /// owner paid before (it is asked for where that was not enough). An owner that is outbid is told the fee that would win a place
     /// (FrostSessionStorage.DkgFeeThatWins, FrostDkgRun.PriorityFeeThatWins), and may begin the creation again with a higher one of
-    /// its choice: as validators name it and count it, that is all it is to have paid over the last blocks, and only what is missing is paid.
+    /// its choice: the priority fees it paid over the last blocks are part of it, and only what is missing is paid. The fees of its other
+    /// transactions are not, though validators count them: the first to count no more, they left it less than it chose.
     /// </para>
     /// <para>
     /// It is carried by several transactions (<see cref="Split"/>): a block takes none whose fee is 1 VFX or more
@@ -76,11 +77,11 @@ namespace VerifiedXCore.Bitcoin.FROST
         {
             var all = fee ?? Models.FrostSessionStorage.DkgPriorityFeePerPlace;
             return Templates(owner, all > Models.FrostSessionStorage.DkgPriorityFeePerPlace
-                ? Shares(all, Models.FrostSessionStorage.LeaderTicketsAhead(owner, MinedWithinBlocks)) : Split(all));
+                ? Shares(all, Models.FrostSessionStorage.PriorityFeesAhead(owner, MinedWithinBlocks)) : Split(all));
         }
 
         /// <summary>
-        /// The parts of a fee signed some time before it is sent, cut where more of it comes to be missing: what the owner paid counts
+        /// The parts of a fee signed some time before it is sent, cut where more of it comes to be missing: what the owner paid of it counts
         /// <paramref name="counts"/> now and after each block in which some of it stops counting, down to nothing. The first of them that add
         /// up to what is missing when it is sent then come to no more than that, but for a step where little stops counting at a time: about a
         /// hundredth of a VFX, and more (never as much as one of them) where the owner paid something in twenty of the blocks or more.
@@ -144,7 +145,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>Whether <paramref name="tx"/> only pays a fee of <paramref name="owner"/>'s: a plain transfer of nothing from it to itself.</summary>
-        private static bool OnlyPaysAFee(Transaction tx, string owner) =>
+        internal static bool OnlyPaysAFee(Transaction tx, string owner) =>
             string.Equals(tx.FromAddress, owner, StringComparison.Ordinal) && string.Equals(tx.ToAddress, owner, StringComparison.Ordinal)
             && tx.TransactionType == TransactionType.TX && tx.Amount == 0M && string.IsNullOrEmpty(tx.Data) && tx.Fee > 0M;
 
@@ -244,10 +245,11 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>
         /// Pays what is left of <paramref name="fee"/> with the transactions <paramref name="signed"/> gives for it (from what is left, and the
         /// owner's account), all of them or none, and waits until they are mined. A priority fee of the owner's still waiting to be
-        /// mined is waited for first. Then what it paid is taken off that will still count once a fee sent now is mined: what it paid since the
-        /// ceremony began where this is the priority fee it was asked for, and all of it where it chose a higher one. What counts no more wins no
-        /// place, and a ceremony can last longer than a fee counts. Where none can be sent (it lapsed, was signed too long ago, or the owner holds too little), one that still
-        /// counts in the next block is relied on, for the little time it has. None is sent where it would leave the owner less than a
+        /// mined is waited for first. Then the priority fees it paid are taken off that will still count once a fee sent now is mined: those since the
+        /// ceremony began where this is the priority fee it was asked for, and all of them where it chose a higher one. What counts no more wins no
+        /// place, and a ceremony can last longer than a fee counts. The fees of its other transactions are not taken off (<see cref="Models.FrostSessionStorage.PriorityFeesAhead"/>).
+        /// Where none can be sent (it lapsed, was signed too long ago, or the owner holds too little), what still
+        /// counts in the next block is relied on, of whatever the owner sent, for the little time it has. None is sent where it would leave the owner less than a
         /// ceremony's leader holds (<see cref="Models.FrostSessionStorage.MinDkgLeaderBalance"/>), or less than its stake, which it cannot
         /// spend (<see cref="ValidatorBond.LockedAmount"/>): it would be paid for nothing.
         /// </summary>
@@ -264,9 +266,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if (!await WaitUntilMinedAsync(waiting.Hash, tip, since)) return false;
             }
             tip = Globals.LastBlock?.Height ?? 0;
-            decimal Paid(int ahead) => fee > Models.FrostSessionStorage.DkgPriorityFeePerPlace
-                ? Models.FrostSessionStorage.LeaderTicketAhead(owner, ahead) : Models.FrostSessionStorage.FeesPaid(owner, Math.Max(since + 1, tip - Models.FrostSessionStorage.DkgTicketBlocks + 1 + ahead), tip);
-            var left = fee - Paid(MinedWithinBlocks);
+            var chosen = fee > Models.FrostSessionStorage.DkgPriorityFeePerPlace;
+            decimal PaidSince(int ahead, bool onlyPriorityFees) =>
+                Models.FrostSessionStorage.FeesPaid(owner, Math.Max(since + 1, tip - Models.FrostSessionStorage.DkgTicketBlocks + 1 + ahead), tip, onlyPriorityFees);
+            var left = fee - (chosen ? Models.FrostSessionStorage.PriorityFeesAhead(owner, MinedWithinBlocks)[0] : PaidSince(MinedWithinBlocks, onlyPriorityFees: true));
             if (left <= 0M) return true;
             left = ToSend(left);
 
@@ -281,7 +284,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             bool EarlierCountsStill()
             {
                 tip = Globals.LastBlock?.Height ?? 0;
-                return stillWanted?.Invoke() != false && Paid(1) >= fee;
+                return stillWanted?.Invoke() != false && (chosen ? Models.FrostSessionStorage.LeaderTicketAhead(owner, 1) : PaidSince(1, onlyPriorityFees: false)) >= fee;
             }
             if (stillWanted?.Invoke() == false) return false;
             if (signed(left, payer) is not { Count: > 0 } parts) return EarlierCountsStill();
