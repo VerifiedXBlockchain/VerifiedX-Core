@@ -244,13 +244,14 @@ namespace VerifiedXCore.Trillium
 
 		private int _runs;
 
-		private long _textWork; // of the runs that finished
+		private long _textWork, _returnedText; // of the runs that finished
 
 		/// <summary>
-		/// Whether the code made no more runs, and its runs no more text, than a judged read may (<see cref="ContractReadBudget"/>), whether
-		/// or not a budget counted them. What the code took of this node's memory then has a bound (LedgerIntegrityRules.RunFaultIsThisNodes).
+		/// Whether the code made no more runs, and its runs no more text and handed back no more, than a judged read may
+		/// (<see cref="ContractReadBudget"/>), whether or not a budget counted them. What the code took of this node's memory then has a bound
+		/// (LedgerIntegrityRules.RunFaultIsThisNodes).
 		/// </summary>
-		internal bool WithinAJudgedRead => _runs <= ContractReadBudget.MaxRuns && _textWork <= ContractRunLimits.Contract.MaxTextWork;
+		internal bool WithinAJudgedRead => _runs <= ContractReadBudget.MaxRuns && _textWork <= ContractRunLimits.Contract.MaxTextWork && _returnedText / 4 <= ContractReadBudget.MaxUnits;
 
 		/// <summary>
 		/// The first lack of memory met while code runs on this thread, also one a built-in caught (LedgerIntegrityRules.CatchingBuiltins:
@@ -314,13 +315,16 @@ namespace VerifiedXCore.Trillium
 				_runs++;
 				VerifiedXCore.Data.NodeStateFaultException.Hook(); // for NoteLackOfMemory
 				(_running, _lackedMemory) = (true, null);
+				bool WasThisNodes(OutOfMemoryException? lack) => lack != null && VerifiedXCore.Services.LedgerIntegrityRules.RunFaultIsThisNodes(lack, ContractCode ?? text, this, packed: false);
 				try
 				{
 					RunForTests?.Invoke(text);
 					var ran = compilation.Evaluate(_variables, limits);
-					if (_lackedMemory is { } caught && VerifiedXCore.Services.LedgerIntegrityRules.RunFaultIsThisNodes(caught, ContractCode ?? text, this, packed: false)) throw caught;
+					if (WasThisNodes(_lackedMemory)) throw _lackedMemory!;
 					return ran;
 				}
+				// Code that caught it and then failed, or met a limit, may not have done so with the memory.
+				catch (Exception ex) when (!ReferenceEquals(ex, _lackedMemory) && WasThisNodes(_lackedMemory)) { throw _lackedMemory!; }
 				finally { (_running, _lackedMemory) = (false, null); }
 			}
 			try
@@ -337,6 +341,7 @@ namespace VerifiedXCore.Trillium
 			}
 			budget?.AfterRun(result, textWeight);
 			_textWork += result.TextWork;
+			_returnedText += ContractReadWork.TextOf(result.Value);
 
 			if (!result.Diagnostics.Any())
 			{

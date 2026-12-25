@@ -236,5 +236,139 @@ namespace VerifiedXCore.Tests
             Assert.True(met > 0);
             Assert.Equal((false, true), (during, VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV2Contract(row)));
         }
+
+        /// <summary>
+        /// Code that hands a built-in something to do, goes on without it where the built-in caught a lack of memory, and then fails for what it was
+        /// not given. That failure is not the code's: on a node with the memory the same code runs to its end.
+        /// </summary>
+        private static string FailingWithoutWhatItAskedFor(string body)
+        {
+            var source = NEW29_ContractCodeTests.Source(body);
+            var features = System.Text.RegularExpressions.Regex.Match(source, "function GetNFTFeatures\\(\\) : string\\s*\\{[^}]*\\}").Value;
+            Assert.NotEqual("", features);
+            return Pack(source.Replace(features, "var Given = \"\"\nfunction Marked() : string\n{\n print(\"mark\")\n Given = \"set\"\n return \"T\"\n}\n"
+                + "function GetNFTFeatures() : string\n{\n var x = getTokenDetails(Marked(), \"T\", 2, 1, false, false, \"0\", \"0\")\n var y = 10\n var z = 0\n"
+                + " if Given == \"\"\n {\n  y = y / z\n }\n return Features\n}"));
+        }
+
+        /// <summary>Where the code prints its mark, inside the built-in's argument, this node has no memory.</summary>
+        private sealed class NoMemoryAtTheMark : System.IO.StringWriter
+        {
+            public int Met;
+            public override void WriteLine(string? value)
+            {
+                if (value != "mark") return;
+                Met++;
+                throw new OutOfMemoryException();
+            }
+        }
+
+        [Theory]
+        [InlineData("a plain contract", true)]
+        [InlineData("a token", true)]
+        [InlineData("a vault without its ceremony", false)]
+        [InlineData("a V1 contract", false)]
+        public async Task CodeThatFailsForALackOfMemoryItCaught_IsNoFailureOfTheCode(string what, bool valid)
+        {
+            await Start();
+            var (prior, console) = (Globals.VbtcV2DkgAttestationHeight, Console.Out);
+            try
+            {
+                Globals.VbtcV2DkgAttestationHeight = 1;
+                Globals.ContractTextReadCountHeight = Tip + 1;
+                var (uid, by) = (NewUid(), Casters[0]);
+                var code = FailingWithoutWhatItAskedFor(what switch
+                {
+                    "a token" => VbtcTestContracts.TokenContractData(uid, by.Address, 1_000),
+                    "a plain contract" => Plain(uid, by),
+                    "a V1 contract" => V1Body(uid, by),
+                    _ => VaultBody(uid, by),
+                });
+                var tx = what != "a token" ? Mint(uid, code, by) : Signed(new VfxTx
+                {
+                    ToAddress = by.Address, TransactionType = TransactionType.FTKN_MINT,
+                    Data = Newtonsoft.Json.JsonConvert.SerializeObject(new[] { new { Function = "TokenDeploy()", ContractUID = uid, Data = code, MD5List = "NA" } }),
+                }, by);
+                async Task<string> Judged()
+                {
+                    using var block = ContractReadWork.BeginBlock();
+                    try { return (await TransactionValidatorService.VerifyTX(tx, blockVerify: true, blockHeight: Tip + 1, blockTimestamp: TimeUtil.GetTime())).Item1 ? "taken" : "refused"; }
+                    catch (NodeStateFaultException) { return "no verdict"; }
+                }
+                async Task<(T Result, int Met)> WithoutMemory<T>(Func<Task<T>> act)
+                {
+                    var none = new NoMemoryAtTheMark();
+                    LedgerIntegrityRules.ForgetStoredFeatureReads();
+                    TrilliumRepl.RunForTests = _ => Console.SetOut(none);
+                    try { return (await act(), none.Met); }
+                    finally { TrilliumRepl.RunForTests = null; Console.SetOut(console); }
+                }
+
+                Assert.Equal(valid ? "taken" : "refused", await Judged());
+                var (said, met) = await WithoutMemory(Judged);
+                Assert.True(met > 0);
+                Assert.Equal("no verdict", said);
+
+                var (tip, block) = (Tip, NextBlock(null, null, tx));
+                (var taken, met) = await WithoutMemory(() => BlockValidatorService.ValidateBlock(Relayed(block), false));
+                Assert.True(met > 0);
+                Assert.Equal((false, tip, false), (taken, Tip, BlockValidatorService.WasRefusedForItsContents(block.Height, block.Hash)));
+                taken = await BlockValidatorService.ValidateBlock(Relayed(block), false);
+                Assert.Equal((valid, valid ? tip + 1 : tip, !valid), (taken, Tip, BlockValidatorService.WasRefusedForItsContents(block.Height, block.Hash)));
+            }
+            finally { Globals.VbtcV2DkgAttestationHeight = prior; TrilliumRepl.RunForTests = null; Console.SetOut(console); }
+        }
+
+        /// <summary>
+        /// Text the code hands back is held by who reads it, and no rule bounds it below the height that counts it. Past what a judged read may hand
+        /// back from that height on, a lack of memory is answered as before: a node with little of it stops at no such block.
+        /// </summary>
+        [Theory]
+        [InlineData(20, "no verdict")]                                                                                   // some 8 million characters
+        [InlineData(50, "taken")]                                                                                        // some 20 million
+        public async Task ALackOfMemory_AfterMoreTextThanAJudgedReadMayHandBack_IsAnsweredAsBefore(int royalties, string expected)
+        {
+            await Start();
+            Globals.ContractTextReadCountHeight = Tip + 5;
+            var uid = NewUid();
+            var tx = Mint(uid, Returning(uid, Casters[0], Times(royalties, FeatureName.Royalty), 300_000), Casters[0]);
+            async Task<string> Judged()
+            {
+                using var block = ContractReadWork.BeginBlock();
+                try { return (await TransactionValidatorService.VerifyTX(tx, blockVerify: true, blockHeight: Tip + 1, blockTimestamp: TimeUtil.GetTime())).Item1 ? "taken" : "refused"; }
+                catch (NodeStateFaultException) { return "no verdict"; }
+            }
+            var (reads, last) = (0, 0);                                                                                   // the last run of the first read
+            TrilliumRepl.RunForTests = text => { if (text.Contains("SmartContractUID =")) reads++; if (reads == 1) last++; };
+            try { Assert.Equal("taken", await Judged()); }
+            finally { TrilliumRepl.RunForTests = null; }
+            Assert.True(last > royalties);
+            var (during, _, met) = await WhileRunsMeet("memory", last, last, Judged);
+            Assert.Equal(1, met);
+            Assert.Equal(expected, during);
+        }
+
+        /// <summary>
+        /// What this node asks for itself about a vault the chain watches is answered during a fault of its disk as it is about any other contract:
+        /// a wallet's list, an API route and a ceremony get an answer, not an error.
+        /// </summary>
+        [Theory]
+        [InlineData("disk", true)]
+        [InlineData("disk", false)]
+        [InlineData("memory", true)]
+        [InlineData("memory", false)]
+        public async Task WhatThisNodeAsksForItselfAboutAVault_IsAnsweredDuringAFault(string fault, bool watched)
+        {
+            await Start();
+            Globals.BitcoinAttestationHeight = Globals.ContractTextReadCountHeight = 1;
+            var (first, second) = (Watched(Casters[0], watched), Watched(Casters[0], watched));
+            Assert.False(ContractReadScope.ReadsForTheChain);
+            var (kind, _, met) = await WhileRunsMeet(fault, 1, int.MaxValue, () => Task.FromResult(VerifiedXCore.Bitcoin.Services.VBTCService.ResolveContractIsS3C(first)));
+            Assert.True(met > 0);
+            Assert.False(kind);
+            (var holders, _, met) = await WhileRunsMeet(fault, 1, int.MaxValue, () => Task.FromResult(VerifiedXCore.Bitcoin.Services.VBTCService.ResolveContractSnapshot(second)));
+            Assert.True(met > 0);
+            Assert.Empty(holders);
+        }
     }
 }

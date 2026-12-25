@@ -3776,6 +3776,7 @@ namespace VerifiedXCore.Bitcoin.Services
             // Chain state first: block validation asks this (the bridge-lock refusal), and a record in this node's
             // own wallet tables (which anyone could have a public node write, before the contract existed) must not
             // decide what a block is. The local record answers only for a contract that is not on chain yet.
+            var judging = VerifiedXCore.Trillium.ContractReadScope.ReadsForTheChain;
             try
             {
                 if (scState != null && !string.IsNullOrEmpty(scState.ContractData))
@@ -3790,7 +3791,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
                 if (scState != null) return false;
             }
-            catch (Exception ex) when (!FaultWhileJudging(ex))
+            // A fault of this node where a transaction is judged or a block applied is no answer, and is passed on. What this node asks for itself is answered.
+            catch (Exception ex) when (!(judging && ex is NodeStateFaultException))
             {
                 // A contract that is on chain and cannot be read is not answered for from this node's own records.
                 if (scState != null) return false;
@@ -3798,9 +3800,6 @@ namespace VerifiedXCore.Bitcoin.Services
             var local = VBTCContractV2.GetContract(scUID);
             return local != null && local.IsS3C;
         }
-
-        /// <summary>A fault of this node where a transaction is judged or a block applied: no answer there, so it is passed on. What this node asks for itself is answered.</summary>
-        private static bool FaultWhileJudging(Exception ex) => ex is NodeStateFaultException && VerifiedXCore.Trillium.ContractReadScope.ReadsForTheChain;
 
         /// <summary>
         /// S3C §7.4/§8: resolve a contract's DKG validator snapshot — state-trei decompile (works on any
@@ -3812,6 +3811,7 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             // Chain state first: who may vote on a cancellation, and the share that decides it, are read from here by
             // block validation, and a record in this node's own wallet tables must not decide what a block is.
+            var judging = VerifiedXCore.Trillium.ContractReadScope.ReadsForTheChain;
             try
             {
                 var scState = SmartContractStateTrei.GetSmartContractState(scUID);
@@ -3837,7 +3837,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (key != null && key.Generation > 0) return Attestation.BtcVaultKeys.Holders(key);
                 if (scState != null) return new List<string>();
             }
-            catch (Exception ex) when (!FaultWhileJudging(ex))
+            catch (Exception ex) when (!(judging && ex is NodeStateFaultException)) // (as in ResolveContractIsS3C)
             {
                 // A contract that is on chain and cannot be read is not answered for from this node's own records.
                 if (SmartContractStateTrei.GetSmartContractState(scUID) != null) return new List<string>();
