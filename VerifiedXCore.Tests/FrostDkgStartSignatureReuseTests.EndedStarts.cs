@@ -10,6 +10,9 @@ using VerifiedXCore.Bitcoin.FROST;
 using VerifiedXCore.Bitcoin.FROST.Models;
 using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Bitcoin.Services;
+using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
+using VerifiedXCore.Models;
 using VerifiedXCore.Utilities;
 using Xunit;
 
@@ -69,14 +72,41 @@ namespace VerifiedXCore.Tests
             Assert.Contains(FrostSessionStorage.DkgStartUsedReason, body);
 
             (start, sign) = Next();
-            steps.Hold("past-open-check", 1);
+            steps.Hold("past-open-check", 2); // the first is the start above
             var onItsWay = Task.Run(() => TryStart(server, ForwardedFrom, start));
-            await steps.Reached("past-open-check", 1);
+            await steps.Reached("past-open-check", 2);
             Assert.Equal(HttpStatusCode.OK, (await Abort(server, EndOf(start, sign, 0, withTheOwnersWord: webWallet))).Status);
-            steps.Release("past-open-check", 1);
+            steps.Release("past-open-check", 2);
             Assert.Equal(HttpStatusCode.TooManyRequests, (await onItsWay).Status);
             Assert.False(FrostSessionStorage.DKGSessions.ContainsKey(start.SessionId));
             await Taken(server, Next().Start);
+        }
+
+        /// <summary>The same for a Reserve account that leads its own creation, and for its coordinator.</summary>
+        [Fact]
+        public async Task AReserveAccountsStart_EndedBeforeItWasKnownHere_IsNotTakenLater()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            V reserve;
+            do
+            {
+                var key = new VerifiedXCore.EllipticCurve.PrivateKey("secp256k1");
+                var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
+                reserve = new V(key, pub, ReserveAccount.GetHumanAddress(pub));
+            }
+            while (!reserve.Address.StartsWith("xRBX", StringComparison.Ordinal));
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = reserve.Address, Balance = 2_000M, Nonce = 0 });
+            using var room = new FewPlaces(reserve.Address);
+            var (theirs, coordinator) = StartOfANamedCoordinator(reserve);
+            var own = NetworkStart(FrostDkgAttestation.NewContractUid(reserve.Address), reserve);
+            foreach (var (start, sign) in new (FrostDKGStartRequest, Func<string, string>)[] { (own, m => SignedBy(reserve, m)), (theirs, coordinator.Sign) })
+            {
+                Assert.Equal(HttpStatusCode.OK, (await Abort(server, EndOf(start, sign, 0, withTheOwnersWord: start == theirs))).Status);
+                Assert.Contains(FrostSessionStorage.DkgStartUsedReason, (await TryStart(server, ForwardedFrom, start)).Body);
+            }
+            await Taken(server, NetworkStart(FrostDkgAttestation.NewContractUid(reserve.Address), reserve));
         }
 
         /// <summary>
@@ -152,14 +182,17 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Two coordinators of one owner each have a start refused under one plain id. Each gives its own up, and only its own: the one that
-        /// goes on with the creation is not kept from it by the other's, and has its next start in for the one fee.
+        /// Two coordinators of one owner use one plain id, and the one that goes on with the creation, or the former one, gives its refused start up. It is
+        /// accepted from either, whichever start was refused first, and no start under that id is taken after it: a former coordinator's took the
+        /// place that is paid for, and the owner had to pay again. The next start gets that place for the one fee.
         /// </summary>
         [Theory]
-        [InlineData(false, false)]
-        [InlineData(true, false)]
-        [InlineData(true, true)]
-        public async Task TwoCoordinatorsStartsRefusedUnderOneId_AreEachGivenUpByItsOwn(bool formerFirst, bool formerGivesUp)
+        [InlineData("the former's, then the coordinator's", false)]
+        [InlineData("the coordinator's, then the former's", false)]
+        [InlineData("the coordinator's", false)]
+        [InlineData("the former's, then the coordinator's", true)]
+        [InlineData("the coordinator's, then the former's", true)]
+        public async Task TwoCoordinatorsStartsUnderOneId_AreEndedByEither_AndTheNextTakesThePaidPlace(string refused, bool formerGivesUp)
         {
             using var server = await ParticipantServer();
             using var gate = Gate(atTheHeight: false);
@@ -169,24 +202,20 @@ namespace VerifiedXCore.Tests
             EveryPlaceTaken();
             var (start, coordinator) = PlainIdStart(owner);
             var (its, former) = AFormersStart(start, owner);
-            if (formerFirst) await RefusedForTheFee(server, its);
-            await RefusedForTheFee(server, start);
-            if (!formerFirst) await RefusedForTheFee(server, its);
-            Assert.Equal(new[] { coordinator.Address, former.Address }.OrderBy(a => a), FrostSessionStorage.SignersOfDkgStartAskedForFee(start.SessionId, owner.Address).OrderBy(a => a));
+            foreach (var who in refused.Split(", then ")) await RefusedForTheFee(server, who == "the former's" ? its : start);
 
-            if (formerGivesUp)
-            {
-                Assert.Equal(HttpStatusCode.OK, (await Abort(server, EndOf(its, former.Sign, 0))).Status);
-                Assert.Contains(FrostSessionStorage.DkgStartUsedReason, (await TryStart(server, ForwardedFrom, its)).Body);
-                room.Paid = FrostSessionStorage.DkgPriorityFeePerPlace;
-                await Taken(server, start); // asked again by its own coordinator, it is taken all the same
-                return;
-            }
-            Assert.Equal(HttpStatusCode.OK, (await Abort(server, EndOf(start, coordinator.Sign, 0))).Status);
+            var (given, by) = formerGivesUp ? (its, former) : (start, coordinator);
+            Assert.Equal(HttpStatusCode.OK, (await Abort(server, EndOf(given, by.Sign, 0))).Status);
             room.Paid = FrostSessionStorage.DkgPriorityFeePerPlace;
-            var (status, body) = await TryStart(server, ForwardedFrom, start);
-            Assert.Equal(HttpStatusCode.TooManyRequests, status);
-            Assert.Contains(FrostSessionStorage.DkgStartUsedReason, body);
+            foreach (var each in new[] { its, start })
+            {
+                var (status, body) = await TryStart(server, ForwardedFrom, each);
+                Assert.Equal(HttpStatusCode.TooManyRequests, status);
+                Assert.Contains(FrostSessionStorage.DkgStartUsedReason, body);
+            }
+            // The other's message is taken too, whichever came first.
+            var (other, otherBy) = formerGivesUp ? (start, coordinator) : (its, former);
+            if (refused.Contains(", then ")) Assert.Equal(HttpStatusCode.OK, (await Abort(server, EndOf(other, otherBy.Sign, 0))).Status);
             await Taken(server, PlainIdStart(owner).Start);
         }
 
