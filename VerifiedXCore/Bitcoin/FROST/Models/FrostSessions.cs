@@ -1005,6 +1005,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         private static DkgKeep SettleKept(DKGSession kept, Func<DKGSession, bool> settle, long nowSeconds, out int superseded)
         {
             var earlier = TakeOwnDkgSessions(kept.SmartContractUID, kept.LeaderAddress, kept.SessionId, kept.LeaderSigned);
+            if (EarlierRekeyAttempt(kept.RekeyOf, kept.LeaderAddress, kept.LeaderSigned, kept.StartNamesTime, kept.SessionId, nowSeconds) is { } last
+                && DKGSessions.TryRemove(new KeyValuePair<string, DKGSession>(last.SessionId, last))) earlier.Add(last);
             superseded = earlier.Count;
             // The place kept for this leader is this start's: one for one, so its room is not settled again.
             var place = KeptPlaceFor(kept, nowSeconds);
@@ -1442,6 +1444,22 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             var lowest = places.Where(s => IsS3CMove(s.RekeyOf) && !HoldsItsShares(s)).Select(s => (Place: s, Sats: Sats(s.RekeyOf)))
                 .Where(p => p.Sats < sats).GroupBy(p => p.Sats).OrderBy(g => g.Key).FirstOrDefault();
             return lowest == null ? null : Least(lowest.Select(p => p.Place));
+        }
+
+        /// <summary>
+        /// Where a re-key's start finds no place, its room or its leader's own two being taken: the place that an earlier attempt of the same leader
+        /// at the same vault still holds, the earliest of them, or null. What ended that attempt did not arrive, and the next one waited two minutes for
+        /// it. One for one, so nobody else gives a place up for it. By the times the two starts name: a copy of an older start does not end the attempt
+        /// after it. Not one that has received its shares, which finishes at once.
+        /// </summary>
+        public static DKGSession? EarlierRekeyAttempt(string? vaultUid, string? leaderAddress, bool leaderSigned, long startNamesTime, string? exceptSessionId, long nowSeconds)
+        {
+            if (!leaderSigned || string.IsNullOrEmpty(vaultUid) || string.IsNullOrEmpty(leaderAddress)) return null;
+            var places = DKGSessions.Values.Where(s => DkgIsUnderWay(s, nowSeconds) && !string.IsNullOrEmpty(s.RekeyOf) && !string.Equals(s.SessionId, exceptSessionId, StringComparison.Ordinal)).ToList();
+            var own = places.Where(s => string.Equals(s.LeaderAddress, leaderAddress, StringComparison.Ordinal)).ToList();
+            if (own.Count == 0 || (places.Count < DkgPlaces(rekey: true) && own.Count < MAX_REKEY_DKG_SESSIONS_PER_LEADER)) return null;
+            return own.Where(s => string.Equals(s.RekeyOf, vaultUid, StringComparison.Ordinal) && s.StartNamesTime < startNamesTime && !HoldsItsShares(s))
+                .OrderBy(s => s.StartNamesTime).ThenBy(s => s.SessionId, StringComparer.Ordinal).FirstOrDefault();
         }
 
         /// <summary>Whether a re-key of this vault is an S3C vault's move: it is made by every validator its owner named, so one ended here is made again from its start.</summary>

@@ -701,9 +701,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 dkgRoomRefusal = null;
                             // Every re-key's place taken: judged again once the signature is checked, for a start whose leader
                             // holds its vault's turn (read from committed state here), since it may take the place of one that
-                            // does not.
+                            // does not, or has an earlier attempt here, whose place it takes.
                             if (dkgRoomRefusal == FrostSessionStorage.RekeyRoomFullReason && !string.IsNullOrEmpty(request.BodySignature)
-                                && VerifiedXCore.Bitcoin.Attestation.BtcVaultKeyService.HoldsTurn(request.RekeyOf, request.LeaderAddress, Globals.LastBlock?.Height ?? 0))
+                                && (FrostSessionStorage.EarlierRekeyAttempt(request.RekeyOf, request.LeaderAddress, leaderSigned: true, request.Timestamp, request.SessionId, dkgNow) != null
+                                    || VerifiedXCore.Bitcoin.Attestation.BtcVaultKeyService.HoldsTurn(request.RekeyOf, request.LeaderAddress, Globals.LastBlock?.Height ?? 0)))
                                 dkgRoomRefusal = null;
                             if (dkgRoomRefusal != null)
                             {
@@ -957,8 +958,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                                     ? VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MoveLeaderRefusal(request.RekeyOf, request.LeaderAddress, leaderSignedStart)
                                     : FrostSessionStorage.RekeyLeaderRefusal(request.LeaderAddress);
                             // A place its leader's last start took here with a paid fee is this start's: it needs no other, and no fee,
-                            // also in a room that has fewer places by now (FrostSessionStorage.DkgPlaces).
-                            var dkgOwnPlace = FrostSessionStorage.KeptPlaceFor(request.LeaderAddress, leaderSignedStart, request.RekeyOf, dkgNow);
+                            // also in a room that has fewer places by now (FrostSessionStorage.DkgPlaces). So is, for a re-key that finds no other, that of its
+                            // leader's earlier attempt at the same vault.
+                            var dkgOwnPlace = FrostSessionStorage.KeptPlaceFor(request.LeaderAddress, leaderSignedStart, request.RekeyOf, dkgNow)
+                                ?? FrostSessionStorage.EarlierRekeyAttempt(request.RekeyOf, request.LeaderAddress, leaderSignedStart, request.Timestamp, request.SessionId, dkgNow);
                             var startSignedBy = leaderSignedStart ? contentSigner : null;
                             var dkgLeaderRefusal = dkgMayNotLead
                                 ?? FrostSessionStorage.DkgStartRefusal(DkgSessionsBesideHeld().Where(s => !ReferenceEquals(s, dkgOwnPlace)), dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, countRoom: dkgOwnPlace == null, replacesHeld: replacesHeld, signedBy: startSignedBy);
