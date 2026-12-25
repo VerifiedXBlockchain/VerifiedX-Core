@@ -113,7 +113,9 @@ namespace VerifiedXCore.Data
         /// </summary>
         private string? NamesAContractInAnotherSpelling(Transaction tx, CandidateFacts facts)
         {
-            if (facts.NamedUids.Length == 0) return null;
+            // The bridge committee's own transactions, which may name a vault for each lock, are judged by their own rules first,
+            // for their kind and their sender (TransactionValidatorService.ContractsNamedRefusal), before any contract is read.
+            if (facts.NamedUids.Length == 0 || TransactionValidatorService.NamesAVaultForEachLock(tx.TransactionType)) return null;
             var created = facts.CreatedAt(tx, _height);
             var asked = 0;
             foreach (var uid in facts.NamedUids)
