@@ -904,9 +904,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// balance is the ledger alone (a lower bound).
         /// </summary>
         /// <param name="share">For a pass over vaults: its share, in which the waits for a Bitcoin server do not count.</param>
-        /// <param name="bridgeExitTxIds">For a pass over vaults: <see cref="CompletedWithdrawalConfirmation.BridgeExitTxIds"/>, read once for all of them.</param>
         public static async Task<(bool success, decimal availableBalance, string? error)> TryGetAvailableTransparentVbtcBalance(string scUid, string fromAddress, long? blockHeight = null,
-            VBTCChainView.PassShare? share = null, Lazy<HashSet<string>>? bridgeExitTxIds = null)
+            VBTCChainView.PassShare? share = null)
         {
             try
             {
@@ -974,7 +973,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     btcDepositBalance = answer.ConfirmedBtc;
                     // Fund-loss audit item 8: a Completed withdrawal whose Bitcoin transaction has not confirmed is
                     // still in that confirmed balance, so its add-back (inside ledgerBalance) is taken out again.
-                    var unconfirmed = await CompletedWithdrawalConfirmation.NotYetCountedAmountAsync(scUid, blockHeight ?? NextBlockHeight, depositAddress, share, bridgeExitTxIds);
+                    var unconfirmed = await CompletedWithdrawalConfirmation.NotYetCountedAmountAsync(scUid, blockHeight ?? NextBlockHeight, depositAddress, share);
                     if (unconfirmed == null)
                         return (false, ledgerBalance, VbtcOwnerDeposit.UnverifiableReason);
                     btcDepositBalance -= unconfirmed.Value;
@@ -1620,7 +1619,6 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             var vaults = VBTCChainView.VaultsFor(address, out var allRead);
             var (share, codeReads) = (VBTCChainView.PassShare.OfItsVaults(), new VBTCChainView.PassShare());
-            var exits = new Lazy<HashSet<string>>(CompletedWithdrawalConfirmation.BridgeExitTxIds, LazyThreadSafetyMode.PublicationOnly); // (a failed read is tried again)
             var over = 0;
             foreach (var scUid in vaults)
             {
@@ -1634,7 +1632,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (!codeReads.Another()) { allRead = false; continue; }
                     frozen = Attestation.BtcLegacyFreeze.IsFrozen(scUid, NextBlockHeight);
                 }
-                if (!frozen) await take(scUid, () => TryGetAvailableTransparentVbtcBalance(scUid, address, null, share, exits));
+                if (!frozen) await take(scUid, () => TryGetAvailableTransparentVbtcBalance(scUid, address, null, share));
             }
             return (allRead, NotAllRead(allRead));
         }

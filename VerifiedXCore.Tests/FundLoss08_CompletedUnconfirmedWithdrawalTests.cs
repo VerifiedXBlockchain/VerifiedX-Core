@@ -318,12 +318,12 @@ namespace VerifiedXCore.Tests
 
             VBTCBridgeBtcExitState.MarkComplete("0xburn1", exitTx.ToUpperInvariant() + "," + secondExitTx);   // one exit, one transaction per vault it drew on
             Assert.Equal(0.75M, await NotCounted());
-            Assert.Contains(exitTx, BridgeExitTxIds());
-            Assert.Contains(secondExitTx, BridgeExitTxIds());
+            var asked = new[] { exitTx.ToUpperInvariant(), " " + secondExitTx, new string('e', 64), null, "" };
+            Assert.Equal(new[] { exitTx, secondExitTx }.OrderBy(t => t), BridgeExitTxIds(asked).OrderBy(t => t));
 
             // A failed exit paid nothing and names no Bitcoin transaction.
             Assert.True(VBTCBridgeBtcExitState.TryInsert(new VBTCBridgeBtcExitState { BaseBurnTxHash = "0xburn2", SmartContractUID = _vault, BtcTxHash = VBTCBridgeBtcExitState.FailedMarkerPrefix + "vfxhash" }));
-            Assert.Equal(2, BridgeExitTxIds().Count);
+            Assert.Equal(2, BridgeExitTxIds(asked.Append("vfxhash").Append(VBTCBridgeBtcExitState.FailedMarkerPrefix + "vfxhash")).Count);
         }
 
         /// <summary>What a validator refuses to admit (never block acceptance): reuse, an exit's transaction, a transaction it did not sign.</summary>
