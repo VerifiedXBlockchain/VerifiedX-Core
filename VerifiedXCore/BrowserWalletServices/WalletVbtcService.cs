@@ -22,17 +22,21 @@ namespace VerifiedXCore.BrowserWalletServices
             }).ToList();
         }
 
-        public static object GetVBTCContracts(string address)
+        /// <summary>
+        /// The address's vBTC contracts, as many as can be gone over in a set time: <paramref name="next"/> is null, or what to give as
+        /// <paramref name="after"/> for those that are left.
+        /// </summary>
+        public static List<object> GetVBTCContracts(string address, out long? next, long after = 0)
         {
-            var scStates = SmartContractStateTrei.GetvBTCSmartContracts(address);
-            if (scStates == null || !scStates.Any())
-                return Array.Empty<object>();
-
+            var share = Bitcoin.Services.VBTCChainView.PassShare.OfItsVaults(inParts: true);
             var resultList = new List<object>();
             var seen = new HashSet<string>();
+            next = null;
 
-            foreach (var scState in scStates)
+            foreach (var (place, scState) in SmartContractStateTrei.GetvBTCSmartContracts(address, after))
             {
+                if (!share.Another()) { next = after; break; }
+                after = place;
                 bool isOwner = scState.OwnerAddress == address;
 
                 decimal ledgerBalance = 0M;
@@ -88,7 +92,8 @@ namespace VerifiedXCore.BrowserWalletServices
                     var contract = VBTCContractV2.GetContract(scState.SmartContractUID);
                     // Withdrawal state from the withdrawal table with the 360-block expiry applied: the local
                     // record's fields are never cleared when a request expires.
-                    var active = Bitcoin.Services.VBTCChainView.ActiveWithdrawal(scState.SmartContractUID);
+                    var withdrawals = Bitcoin.Services.VBTCChainView.MinedWithdrawals(scState.SmartContractUID);
+                    var active = Bitcoin.Services.VBTCChainView.ActiveWithdrawal(scState.SmartContractUID, withdrawals);
                     resultList.Add(new
                     {
                         scUID = scState.SmartContractUID,
@@ -99,7 +104,7 @@ namespace VerifiedXCore.BrowserWalletServices
                         pendingReserveSends = pendingReserveSends,
                         ledgerBalance = ledgerBalance,
                         isOwner = isOwner,
-                        withdrawalStatus = Bitcoin.Services.VBTCChainView.WithdrawalStatus(scState.SmartContractUID).ToString(),
+                        withdrawalStatus = Bitcoin.Services.VBTCChainView.WithdrawalStatus(scState.SmartContractUID, withdrawals).ToString(),
                         activeWithdrawalAmount = active?.Amount ?? 0M,
                         activeWithdrawalDest = active?.BTCDestination ?? "",
                         escrowedWithdrawalAmount = escrowedAmount,

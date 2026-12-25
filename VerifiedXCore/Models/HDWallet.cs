@@ -163,7 +163,6 @@ namespace VerifiedXCore.Models
                 async Task<int> RestoreUsedAddresses(string seed, Action restored)
                 {
                     BIP32.BIP32 bip32 = new BIP32.BIP32();
-                    var scStateTrei = SmartContractStateTrei.GetSCST();
                     int index = 0;
                     int consecutiveUnused = 0;
                     int highestActiveIndex = -1;
@@ -177,7 +176,7 @@ namespace VerifiedXCore.Models
                         bool active =
                             StateData.GetSpecificAccountStateTrei(address) != null ||
                             Adnr.GetAdnr(address) != null ||
-                            scStateTrei.Exists(x => x.OwnerAddress == address || (x.MinterAddress == address && x.MinterManaged == true));
+                            SmartContractStateTrei.OwnedOrManagedInTheStoresEyes(address).Count > 0;
 
                         if (active)
                         {

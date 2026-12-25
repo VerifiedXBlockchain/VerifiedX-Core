@@ -428,5 +428,30 @@ namespace VerifiedXCore.Tests
             Assert.Equal(mine, wallet.Select(n => (string)n["scUID"]!));
             Assert.False((bool)JObject.Parse((await Ask(api, "/scapi/SCV1/GetSmartContractsByAddress/" + NewKey().Address, "10.1.0.1")).Text)["Success"]!);
         }
+
+        /// <summary>A wallet's restore of an address reads the contracts it owns or minted, and no other's.</summary>
+        [Fact]
+        public async Task ARestore_ReadsTheAddresssOwnContractsAlone()
+        {
+            await Start();
+            var (address, other) = (NewKey().Address, NewKey().Address);
+            string Contract(string uid, string minter, string owner, bool managed)
+            {
+                SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+                {
+                    SmartContractUID = uid, ContractData = VbtcTestContracts.BuildContractData(uid, minter, null, "Picture"), MinterAddress = minter, OwnerAddress = owner, MinterManaged = managed,
+                });
+                return uid;
+            }
+            for (var i = 0; i < 300; i++) SmartContractStateTrei.GetSCST().InsertSafe(new SmartContractStateTrei { SmartContractUID = $"7f{i:x30}:1", ContractData = "x", MinterAddress = other, OwnerAddress = other, MinterManaged = true });
+            var restored = new[] { Contract($"8f{1:x30}:1", address, address, true), Contract($"8f{2:x30}:1", address, other, true), Contract($"8f{3:x30}:1", other, address, true) };
+            Contract($"8f{4:x30}:1", address, other, false); // sent on, with nothing left for its minter to do
+
+            var (db, counted) = CountedStore.InPlaceOf(DbContext.DB_SmartContractStateTrei, DbContext.RSRV_DB_SCSTATE_TREI);
+            DbContext.DB_SmartContractStateTrei = db;
+            await AccountData.RestoreSmartContractsForAddress(address);
+            Assert.InRange(counted.Read(DbContext.RSRV_SCSTATE_TREI), 3, 30);
+            Assert.Equal(restored, VerifiedXCore.Models.SmartContracts.SmartContractMain.SmartContractData.GetSCs().FindAll().Select(c => c.SmartContractUID).OrderBy(u => u, StringComparer.Ordinal));
+        }
     }
 }

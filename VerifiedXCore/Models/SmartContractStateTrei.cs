@@ -121,12 +121,14 @@ namespace VerifiedXCore.Models
 
         /// <summary>
         /// The indexes (name and expression) contracts are read by in the order they were last changed (<see cref="ChangeOrder"/>): an
-        /// owner's, a token owner's, and those that keep a ledger in their document.
+        /// owner's, a token owner's, a minter's, and those that keep a ledger in their document.
         /// </summary>
         internal const string OwnerIndexName = "OwnedByChange";
         internal static readonly string OwnerIndexExpression = ChangeOrder.IndexBy("$.OwnerAddress", "FORMAT($._id, 'D19')");
         internal const string TokenOwnerIndexName = "TokenOwnedByChange";
         internal static readonly string TokenOwnerIndexExpression = ChangeOrder.IndexBy("$.TokenDetails.ContractOwner", "FORMAT($._id, 'D19')");
+        internal const string MinterIndexName = "MintedByChange";
+        internal static readonly string MinterIndexExpression = ChangeOrder.IndexBy("$.MinterAddress", "FORMAT($._id, 'D19')");
         internal const string LedgerIndexName = "LedgerByChange";
         internal const string LedgerIndexExpression = "IIF($.SCStateTreiTokenizationTXes = null, '', '" + WithLedger + "|' + " + ChangeOrder.HeightExpression + " + '|' + FORMAT($._id, 'D19'))";
         internal const string WithLedger = "L";
@@ -183,6 +185,14 @@ namespace VerifiedXCore.Models
         /// <summary>As <see cref="OwnedInTheStoresEyes"/>, for <c>TokenDetails.ContractOwner == owner</c>.</summary>
         internal static List<SmartContractStateTrei> TokensOwnedInTheStoresEyes(string owner) => InTheStoresEyes(TokenOwnerIndexExpression, owner, s => s.TokenDetails?.ContractOwner);
 
+        /// <summary>
+        /// The contracts a wallet restores for an address, whole and in the order they were made: as <see cref="OwnedInTheStoresEyes"/>, for
+        /// <c>OwnerAddress == address || (MinterAddress == address &amp;&amp; MinterManaged == true)</c>.
+        /// </summary>
+        internal static List<SmartContractStateTrei> OwnedOrManagedInTheStoresEyes(string address) =>
+            OwnedInTheStoresEyes(address).Concat(InTheStoresEyes(MinterIndexExpression, address, s => s.MinterAddress).Where(s => s.MinterManaged == true))
+                .DistinctBy(s => s.Id).OrderBy(s => s.Id).ToList();
+
         private static List<SmartContractStateTrei> InTheStoresEyes(string index, string owner, Func<SmartContractStateTrei, string?> ownerOf) =>
             ChangeOrder.All(GetSCST(), index, owner).Concat(ChangeOrder.OfNoAddress(GetSCST(), index))
                 .Where(s => ownerOf(s) is { } text && ChangeOrder.Compare(text, owner) == 0).OrderBy(s => s.Id).ToList();
@@ -230,11 +240,16 @@ namespace VerifiedXCore.Models
             return owned.Count > 0 ? OneByOne(owned).Where(contract => contract.OwnerAddress == address) : null; // not one that has changed hands since
         }
 
-        /// <summary>The address's contracts and then those whose ledger names it, each in the order they were made, null when there are none. Read as above.</summary>
-        public static IEnumerable<SmartContractStateTrei>? GetvBTCSmartContracts(string address)
+        /// <summary>
+        /// The address's contracts and then those whose ledger names it, each in the order they were made and with its place: an answer that
+        /// ends before the last goes on in a later one, with the place it got to as <paramref name="after"/>. Read as above.
+        /// </summary>
+        public static IEnumerable<(long Place, SmartContractStateTrei Contract)> GetvBTCSmartContracts(string address, long after = 0)
         {
-            var result = OwnedBy(address).Concat(WithLedgerNaming(address)).Distinct().ToList();
-            return result.Count > 0 ? OneByOne(result) : null;
+            const long HeldAfter = 1L << 50; // after the id of any contract, and a number that JavaScript still has exactly
+            var owned = OwnedBy(address);
+            return owned.Concat(WithLedgerNaming(address).Except(owned).Select(id => HeldAfter + id)).Where(place => place > after).ToList()
+                .Select(place => (place, GetSCST()?.FindById(place % HeldAfter)!)).Where(c => c.Item2 != null);
         }
 
         /// <summary>The ids of the contracts <paramref name="address"/> owns.</summary>

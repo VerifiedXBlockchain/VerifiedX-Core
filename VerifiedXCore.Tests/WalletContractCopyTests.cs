@@ -1135,7 +1135,7 @@ namespace VerifiedXCore.Tests
                 Assert.Equal("tb1qfixture", VBTCContractV2.GetContract(vaultUid)?.DepositAddress);
                 await VerifiedXCore.Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts();
                 Assert.Equal("tb1qfixture", VBTCContractV2.GetContract(vaultUid)?.DepositAddress);
-                Assert.Contains(vaultUid, JsonConvert.SerializeObject(VerifiedXCore.BrowserWalletServices.WalletVbtcService.GetVBTCContracts(owner.Address)));
+                Assert.Contains(vaultUid, JsonConvert.SerializeObject(VerifiedXCore.BrowserWalletServices.WalletVbtcService.GetVBTCContracts(owner.Address, out _)));
                 Assert.Contains(vaultUid, JsonConvert.SerializeObject(VerifiedXCore.BrowserWalletServices.WalletVfxService.GetNFTs(owner.Address)));
                 // Its ownership transfer.
                 Assert.Contains("\"Success\":true", await VerifiedXCore.Bitcoin.Services.VBTCService.TransferOwnership(vaultUid, AnotherAddress()));

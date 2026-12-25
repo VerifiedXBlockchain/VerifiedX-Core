@@ -683,6 +683,63 @@ namespace VerifiedXCore.Tests
             Assert.Equal(vaults.OrderBy(u => u, StringComparer.Ordinal), Listed(first).Concat(Listed(rest)));
         }
 
+        /// <summary>
+        /// The older lists of what an address has, for its V1 balances and for the browser wallet, go over as many contracts as fit an
+        /// answer's share too, and on from there: those it owns, then those it holds a balance on, each once.
+        /// </summary>
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(false, true)]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        public async Task TheOlderListsOfWhatAnAddressHas_AreGivenInParts(bool wallet, bool ledgersMoved)
+        {
+            await Start();
+            var (address, other) = (Casters[2].Address, Casters[3].Address);
+            var held = Enumerable.Range(0, 8).Select(_ => StoredVault(other, address)).ToList();
+            var owned = Enumerable.Range(0, 12).Select(_ => StoredVault(address, other)).ToList();
+            held.AddRange(Enumerable.Range(0, 4).Select(_ => StoredVault(other, address)));
+            StoredVault(other, other);
+            if (ledgersMoved) MoveLedgers();
+            var servers = Globals.ClientSettings;
+            try
+            {
+                VBTCChainView.PassShare.ClockMs = () => Interlocked.Add(ref _now, VBTCChainView.PassShare.MostMsItsVaults / 8);
+                var (listed, answers, next) = (new List<string>(), 0, 0L);
+                do
+                {
+                    List<string> part;
+                    (part, next) = await Part(next);
+                    Assert.InRange(part.Count, 1, 8);
+                    listed.AddRange(part);
+                    Assert.InRange(++answers, 1, 30);
+                } while (next > 0);
+                Assert.Equal(owned.Concat(held), listed);
+                Assert.True(answers > 2);
+            }
+            finally { Globals.ClientSettings = servers; }
+
+            async Task<(List<string>, long)> Part(long after)
+            {
+                if (wallet)
+                {
+                    var controller = new VerifiedXCore.Controllers.WalletController { ControllerContext = new() { HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext() } };
+                    var cards = JArray.FromObject(Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(controller.GetVBTC(address, after)).Value!);
+                    Assert.All(cards, c => Assert.Equal((string)c["ownerAddress"]! == address, (bool)c["isOwner"]!));
+                    return (cards.Select(c => (string)c["scUID"]!).ToList(), long.TryParse(controller.Response.Headers["X-Next"], out var on) ? on : 0);
+                }
+                using var electrum = new ElectrumCertificateTests.TlsServer("localhost", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[\"a\",\"1.4\"]}\n"); // (it answers one caller)
+                Globals.ClientSettings = new() { new() { Host = "localhost", Port = electrum.Port, UseSsl = true, CertSha256 = electrum.Fingerprint } };
+                var answer = JObject.Parse(await new BTCV2Controller().GetvBTCBalance(address, after));
+                Assert.True((bool)answer["Success"]!, (string?)answer["Message"]);
+                var contracts = answer["SmartContractList"]!;
+                Assert.Equal(contracts.Sum(c => (decimal)c["Balance"]!), (decimal)answer["TotalBalance"]!);
+                Assert.Equal((bool)answer["Complete"]!, answer["Next"]!.Type == JTokenType.Null);
+                Assert.Equal((bool)answer["Complete"]! ? "" : $"There are more: ask again with after={answer["Next"]}", (string)answer["Message"]!);
+                return (contracts.Select(c => (string)c["SmartContractUID"]!).ToList(), (long?)answer["Next"] ?? 0);
+            }
+        }
+
         /// <summary>Of a vault's balance only the wait for a Bitcoin server is left out: that this node then writes it to its own record of the vault counts.</summary>
         [Fact]
         public async Task WhatABalanceAnswerWritesOnceAServerAnswered_CountsInItsShare()
