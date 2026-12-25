@@ -201,6 +201,59 @@ namespace VerifiedXCore.Tests
             Assert.NotNull(SmartContractMain.SmartContractData.GetSmartContract(second));
         }
 
+        // ── The copy a block leaves in the wallet ────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// A contract whose code gives another id than the one the chain holds it under, sent here in a block: once the block's
+        /// wallet work is done the wallet holds one copy, under the chain's id.
+        /// </summary>
+        [Fact]
+        public async Task AContractWhoseCodeGivesAnotherId_SentHereInABlock_IsKeptUnderTheChainsId()
+        {
+            await StartWithAnAddressHere();
+            var uid = NewUid();
+            var source = NEW29_ContractCodeTests.Source(Plain(uid, Casters[0]));
+            var own = $"let SmartContractUID = \"{uid}\"";
+            Assert.Contains(own, source);
+            var body = NEW29_ContractCodeTests.Body(source.Replace(own, $"let SmartContractUID = \"{NewUid()}\""));
+            OnTheChain(uid, body, Casters[0], Casters[0]);
+
+            await Apply(Transfer(uid, body, Casters[0], _here));
+            await Drained();
+            for (var i = 0; i < 100 && SmartContractMain.SmartContractData.GetSmartContract(uid) == null; i++) await Task.Delay(100);
+
+            Assert.Equal(_here.Address, SmartContractStateTrei.GetSmartContractState(uid)!.OwnerAddress);
+            var copy = Assert.Single(SmartContractMain.SmartContractData.GetSCs().FindAll().ToList());
+            Assert.Equal(uid, copy.SmartContractUID);
+        }
+
+        /// <summary>
+        /// A contract whose code computes texts far past what its code may keep in a copy, sent here in a block: the wallet holds a
+        /// copy without its texts, under the chain's id, a few hundred bytes.
+        /// </summary>
+        [Fact]
+        public async Task AContractWhoseCodeComputesItsTexts_SentHereInABlock_IsKeptWithoutThem()
+        {
+            await StartWithAnAddressHere();
+            var uid = NewUid();
+            var source = NEW29_ContractCodeTests.Source(VbtcTestContracts.BuildContractData(uid, Casters[0].Address, null, description: "PLACEHOLDER"));
+            const string written = "let Description = \"PLACEHOLDER\"";
+            Assert.Contains(written, source);
+            var grown = $"var descriptionPart = \"{new string('a', 1_024)}\"\r\n" + string.Concat(Enumerable.Repeat("descriptionPart = descriptionPart + descriptionPart\r\n", 9)) + "let Description = descriptionPart\r\n";
+            var body = NEW29_ContractCodeTests.Body(source.Replace(written, grown));
+            OnTheChain(uid, body, Casters[0], Casters[0]);
+
+            await Apply(Transfer(uid, body, Casters[0], _here));
+            await Drained();
+            for (var i = 0; i < 100 && SmartContractMain.SmartContractData.GetSmartContract(uid) == null; i++) await Task.Delay(100);
+
+            var copy = Assert.Single(SmartContractMain.SmartContractData.GetSCs().FindAll().ToList());
+            Assert.Equal(uid, copy.SmartContractUID);
+            Assert.True(copy.TextsOnChain);
+            Assert.True(string.IsNullOrEmpty(copy.Description));
+            Assert.True(SmartContractMain.SmartContractData.StoredLength(copy) < 2_048);
+        }
+
         // ── Order ───────────────────────────────────────────────────────────────────────────────────────────────
 
         /// <summary>A contract received and sent on while it was still being read: the wallet does not keep a copy of it.</summary>

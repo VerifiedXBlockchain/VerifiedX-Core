@@ -132,7 +132,7 @@ namespace VerifiedXCore.Bitcoin.Models
                 return col.Exists(x => x.SmartContractUID == scUID);
             var collation = DbContext.DB_VBTCWithdrawalRequests.Collation;
             // Each lock found is checked against the UID: the key '|long' is also a UID anyone could ask about.
-            return col.Find(LiteDB.Query.EQ(LockVaultIndexExpression, scUID)).Concat(col.Find(LiteDB.Query.EQ(LockVaultIndexExpression, "|long")))
+            return col.Find(DbQuery.EQ(LockVaultIndexExpression, scUID)).Concat(col.Find(DbQuery.EQ(LockVaultIndexExpression, "|long")))
                 .Any(x => !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0);
         }
 
@@ -156,8 +156,8 @@ namespace VerifiedXCore.Bitcoin.Models
             if (string.IsNullOrEmpty(scUID) || scUID.Length > 200)
                 return col.Find(x => x.SmartContractUID == scUID).Where(x => !x.IsUnlocked && !x.IsBlacklisted).ToList();
             var collation = DbContext.DB_VBTCWithdrawalRequests.Collation;
-            return col.Find(LiteDB.Query.EQ(OpenLockIndexExpression, scUID))
-                .Concat(col.Find(LiteDB.Query.EQ(OpenLockIndexExpression, "|long")))
+            return col.Find(DbQuery.EQ(OpenLockIndexExpression, scUID))
+                .Concat(col.Find(DbQuery.EQ(OpenLockIndexExpression, "|long")))
                 .GroupBy(x => x.LockId, StringComparer.Ordinal).Select(g => g.First())
                 .Where(x => !x.IsUnlocked && !x.IsBlacklisted && !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0)
                 .ToList();
@@ -463,7 +463,7 @@ namespace VerifiedXCore.Bitcoin.Models
             if (string.IsNullOrEmpty(scUID) || scUID.Length > 200)
                 return col.Find(x => x.SmartContractUID == scUID).ToList();
             var collation = DbContext.DB_VBTCWithdrawalRequests.Collation;
-            return col.Find(LiteDB.Query.EQ(LockVaultIndexExpression, scUID)).Concat(col.Find(LiteDB.Query.EQ(LockVaultIndexExpression, "|long")))
+            return col.Find(DbQuery.EQ(LockVaultIndexExpression, scUID)).Concat(col.Find(DbQuery.EQ(LockVaultIndexExpression, "|long")))
                 .GroupBy(x => x.LockId, StringComparer.Ordinal).Select(g => g.First())
                 .Where(x => !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0).ToList();
         }
@@ -497,7 +497,7 @@ namespace VerifiedXCore.Bitcoin.Models
             var db = Attestation.BtcAttestStore.Db;
             var collation = db.Collation;
             var recentlyPaid = db.GetCollection<Attestation.VaultCoinRow>(Attestation.BtcAttestStore.Coins)
-                .Find(LiteDB.Query.GT(nameof(Attestation.VaultCoinRow.SpentInHeight), tip - Attestation.BtcAttestRules.RewindWindowBlocks))
+                .Find(DbQuery.GT(nameof(Attestation.VaultCoinRow.SpentInHeight), tip - Attestation.BtcAttestRules.RewindWindowBlocks))
                 .Where(c => c.SpentByTxid != null && !string.IsNullOrEmpty(c.SmartContractUID) && collation.Compare(c.SmartContractUID, scUID) == 0)
                 .SelectMany(c => Attestation.BtcWithdrawals.RefsOn(c).Select(r => (Ref: r, c.SpentByTxid)))
                 .Select(x => Attestation.BtcAttestStore.Withdrawal(x.Ref) is { State: Attestation.VaultWithdrawalState.Settled } row && row.SettledTxid == x.SpentByTxid ? row : null)

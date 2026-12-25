@@ -11,6 +11,18 @@ namespace VerifiedXCore.Services
 {
     public static class SmartContractReaderService
     {
+        /// <summary>
+        /// The entries of an evolving or multi-asset feature, in order: a copy read back from the wallet's store holds them as an
+        /// object[], a contract read from code (SmartContractMain.ReadStored, GenerateSmartContractInMemory) as a typed list. The
+        /// entries are the same objects either way, so the code written from them is the same. Anything else is refused as before.
+        /// </summary>
+        internal static List<object> FeatureItems(object? features) => features switch
+        {
+            object[] array => array.ToList(),
+            System.Collections.IEnumerable list and not string => list.Cast<object>().ToList(),
+            _ => ((object[])features!).ToList(),
+        };
+
         public static async Task<(string?, SmartContractMain, bool)> ReadSmartContract(SmartContractMain scMain, int? activeEvoState = null)
         {
             try
@@ -54,7 +66,7 @@ namespace VerifiedXCore.Services
                         else if (feature.FeatureName == FeatureName.Evolving)
                         {
                             List<EvolvingFeature> evolve = new List<EvolvingFeature>();
-                            var myArray = ((object[])feature.FeatureFeatures).ToList();
+                            var myArray = FeatureItems(feature.FeatureFeatures);
                             
                             var count = 0;
                             myArray.ForEach(x => {
@@ -143,7 +155,7 @@ namespace VerifiedXCore.Services
                         else if (feature.FeatureName == FeatureName.MultiAsset)
                         {
                             List<MultiAssetFeature> multiAsset = new List<MultiAssetFeature>();
-                            var myArray = ((object[])feature.FeatureFeatures).ToList();
+                            var myArray = FeatureItems(feature.FeatureFeatures);
 
                             var count = 0;
                             myArray.ForEach(x => {
@@ -300,7 +312,7 @@ namespace VerifiedXCore.Services
                             {
                                 
                                 List<EvolvingFeature> evolve = new List<EvolvingFeature>();
-                                var myArray = ((object[])x.FeatureFeatures).ToList();
+                                var myArray = FeatureItems(x.FeatureFeatures);
 
                                 var counter = 0;
                                 myArray.ForEach(x => {
@@ -365,7 +377,7 @@ namespace VerifiedXCore.Services
                             if (x.FeatureName == FeatureName.MultiAsset)
                             {
                                 List<MultiAssetFeature> multiAsset = new List<MultiAssetFeature>();
-                                var myArray = ((object[])x.FeatureFeatures).ToList();
+                                var myArray = FeatureItems(x.FeatureFeatures);
 
                                 var counter = 0;
                                 myArray.ForEach(x => {

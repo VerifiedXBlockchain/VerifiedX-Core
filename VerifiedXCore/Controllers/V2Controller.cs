@@ -38,9 +38,21 @@ namespace VerifiedXCore.Controllers
             var accounts = AccountData.GetAccounts();
             var rAccounts = ReserveAccount.GetReserveAccounts();
 
-            var scs = SmartContractMain.SmartContractData.GetSCs()
-                    .Find(x => x.Features != null &&
+            // Read one copy at a time, keeping its id and only what a token's balance shows (its name, ticker and decimals).
+            var scs = SmartContractMain.SmartContractData.GetSCs().FindAll()
+                    .Where(x => x.Features != null &&
                         !x.Features.Where(y => y != null && (y.FeatureName == FeatureName.Tokenization || y.FeatureName == FeatureName.TokenizationV2)).Any())
+                    .Select(x => new SmartContractMain
+                    {
+                        SmartContractUID = x.SmartContractUID,
+                        Features = x.Features.Where(f => f != null && f.FeatureName == FeatureName.Token).Select(f => new SmartContractFeatures
+                        {
+                            FeatureName = f.FeatureName,
+                            FeatureFeatures = f.FeatureFeatures is TokenFeature t
+                                ? new TokenFeature { TokenName = t.TokenName, TokenTicker = t.TokenTicker, TokenDecimalPlaces = t.TokenDecimalPlaces }
+                                : f.FeatureFeatures,
+                        }).ToList(),
+                    })
                     .ToList();
 
             if (accounts.Count() == 0)
