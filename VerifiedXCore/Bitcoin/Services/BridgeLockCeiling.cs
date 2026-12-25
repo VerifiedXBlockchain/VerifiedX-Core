@@ -40,7 +40,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var changes = VBTCBridgeLockState.Changes; // before the read: a write during it moves the count past this
             if (_locked is { } kept && ReferenceEquals(kept.Store, store) && kept.Height == tip?.Height && kept.Hash == tip?.Hash && kept.Changes == changes)
                 return kept.Sats;
-            var sats = VBTCBridgeLockState.GetCollection().Find(LiteDB.Query.EQ(nameof(VBTCBridgeLockState.IsUnlocked), false))
+            var sats = VBTCBridgeLockState.GetCollection().Find(VerifiedXCore.Data.DbQuery.EQ(nameof(VBTCBridgeLockState.IsUnlocked), false))
                 .Sum(x => Math.Max(0L, x.AmountSats - x.UnlockedAmountSats));
             _locked = new LockedAt(store, tip?.Height, tip?.Hash, changes, sats);
             return sats;
