@@ -712,6 +712,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var part = BtcAttestStore.Withdrawal(stranded.Ref, db);
                 if (part == null || part.State != VaultWithdrawalState.Waiting) continue;
                 if (HeldBackUntried(part, vfxHeight)) continue; // not tried now, so not known to be unpayable: at the next look
+                if (part.MatchMark is { Pass: > 0 }) continue; // its large vault's pass has not matched it to every kept payment yet
 
                 var why = part.ReopenedAtBitcoinHeight > 0
                     ? $"its vault could not pay it {BtcAttestRules.ExitPartRefundBlocks} Bitcoin blocks after the spend that voided its transaction was buried; refunded to {exit.BaseBurner}"
