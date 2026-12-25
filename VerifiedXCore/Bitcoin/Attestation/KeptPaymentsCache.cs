@@ -167,8 +167,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
         }
 
-        /// <summary>The sets holding the views of their last destination (<see cref="KeptSet.Last"/>), let go when the block ends.</summary>
-        private static readonly List<KeptSet> _withViews = new();
+        /// <summary>
+        /// The sets holding the views of their last destination (<see cref="KeptSet.Last"/>), let go when the block ends, and each as soon as
+        /// it is let go itself (<see cref="Remove"/>, <see cref="RemoveBlock"/>): held here past that, a set and its payments stayed in memory
+        /// beside the limits until the block ended.
+        /// </summary>
+        private static readonly HashSet<KeptSet> _withViews = new(ReferenceEqualityComparer.Instance);
+
+        /// <summary>A set let go of: its views too.</summary>
+        private static void LetGoViews(KeptSet? set)
+        {
+            if (set == null || !_withViews.Remove(set)) return;
+            set.Last = null;
+        }
 
         /// <summary>Tests only: how many sets hold the views of their last destination.</summary>
         internal static int SetsWithViewsForTests { get { lock (Gate) return _withViews.Count(s => s.Last != null); } }
@@ -210,7 +221,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Where a large vault's payments since a mark are held among the block's reads: never a vault's key (those are the store's collation keys).</summary>
         private static string ChangedKey(string key) => "changed|" + key;
 
-        private static void ClearBlock() { _thisBlock.Clear(); _blockUses.Clear(); _blockBytes = 0; _blockHeight = long.MinValue; }
+        private static void ClearBlock()
+        {
+            foreach (var held in _thisBlock.Values) LetGoViews(held.Set);
+            _thisBlock.Clear(); _blockUses.Clear(); _blockBytes = 0; _blockHeight = long.MinValue;
+        }
 
         /// <summary>Tests only: how many vaults' reads the block holds for its matching (none once its apply has ended).</summary>
         internal static int BlockReadsForTests { get { lock (Gate) return _thisBlock.Count; } }
@@ -344,6 +359,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (!_thisBlock.Remove(key, out var gone)) return;
             _blockUses.Remove(gone.Use);
             _blockBytes -= gone.Bytes;
+            LetGoViews(gone.Set);
         }
 
         /// <summary>
@@ -723,6 +739,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (!_byVault.Remove(key, out var gone)) return;
             _uses.Remove(gone.Use);
             _bytes -= gone.Bytes;
+            LetGoViews(gone.Set);
             foreach (var payment in gone.Payments) Release(payment);
         }
 

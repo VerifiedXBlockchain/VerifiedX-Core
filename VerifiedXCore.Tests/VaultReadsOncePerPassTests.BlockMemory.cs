@@ -48,6 +48,39 @@ namespace VerifiedXCore.Tests
                 again.Select(v => (v.Txid, string.Join(",", v.Outputs.Select(o => $"{o.ScriptHex}:{o.Sats}")))));
         }
 
+        /// <summary>A vault's kept set read, and the views of one destination made of it; only a weak reference to the set is given back.</summary>
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static WeakReference ViewsMadeOf(string vault, string destination, long vfxHeight)
+        {
+            var set = KeptPaymentsCache.PackedSeenSince(vault, 0, vfxHeight, null);
+            Assert.NotEmpty(KeptPaymentsCache.Reduced(set, destination, new HashSet<string>(StringComparer.OrdinalIgnoreCase)));
+            return new WeakReference(set);
+        }
+
+        /// <summary>
+        /// A kept vault's set let go of within a block, to keep the cache within its limit, is let go of with the views of its last
+        /// destination at once, not at the block's end: no set the limit no longer counts stays in memory for the rest of the block.
+        /// </summary>
+        [Fact]
+        public async Task AKeptSetLetGoOfWithinABlock_LetsGoOfItsViewsAtOnce_NotAtTheBlocksEnd()
+        {
+            await Start();
+            var first = await CreateVault(Tip + 1, keyHolders: Signers);
+            var second = await CreateVault(Tip + 1, keyHolders: Signers);
+            var destination = "0014" + new string('d', 40);
+            KeptTo(first.Uid, 200, destination, Tip, 0);
+            KeptTo(second.Uid, 200, destination, Tip, 1_000);
+            KeptPaymentsCache.ClearForTests();
+            var weak = ViewsMadeOf(first.Uid, destination, Tip + 1);
+            Assert.Equal(1, KeptPaymentsCache.SetsWithViewsForTests);
+            // Room for one of the two only: the second read lets the first go.
+            KeptPaymentsCache.MaxBytesForTests = KeptPaymentsCache.SizeForTests.Bytes * 3 / 2;
+            KeptPaymentsCache.PackedSeenSince(second.Uid, 0, Tip + 1, null);
+            Assert.Equal(0, KeptPaymentsCache.SetsWithViewsForTests);
+            GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+            Assert.False(weak.IsAlive, "the first vault's set, let go of, is still held with its views until the block ends");
+        }
+
         /// <summary>A large vault with two held rows marked at two heights, and payments written since each mark; its rows tried at a block's start.</summary>
         private async Task<(string Outcome, long Claims, long Peak, int HeldAfter)> MarkedRowsTried(long? blockLimit)
         {
