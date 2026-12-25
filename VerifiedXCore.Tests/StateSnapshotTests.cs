@@ -1040,6 +1040,56 @@ namespace VerifiedXCore.Tests
             });
         }
 
+        /// <summary>A slot rolled forward at each cycle's height leaves nothing in memory for the heights it was brought from.</summary>
+        [Fact]
+        public async Task SlotsRolledForwardAtManyHeights_LeaveNothingBehind()
+        {
+            await WithBlockStore(async () =>
+            {
+                foreach (var h in new long[] { 20, 30, 40 }) await AnchoredCycle(h);
+                await DbQueryTests.KeepsNothing(40, async i =>
+                {
+                    var height = 50 + 10 * i;
+                    _live.GetCollection<FinalityVoteRow>(Finality.VotesCollection).DeleteAll();
+                    _live.GetCollection<FinalityVoteRow>(Finality.VotesCollection).Insert(new FinalityVoteRow { Id = "vote-" + i, TargetEpoch = i, LastModifiedHeight = height - 5 });
+                    SeedAccount("alice", i, stamp: height - 5);
+                    await AnchoredCycle(height);
+                    var rolled = StateSnapshotService.GetSlots().Single(x => x.Height == height);
+                    Assert.Equal((decimal)i, SlotBalance(rolled.SlotId, "alice"));
+                    Assert.Equal(i, _snap.GetCollection($"s{rolled.SlotId}_fnvotes").FindAll().Single()["TargetEpoch"].AsInt64);
+                });
+            });
+        }
+
+        /// <summary>
+        /// The background copy pages through a collection by the last id read, and empties the slot's old rows by their ids: the
+        /// slot holds every row, and nothing is left in memory for each page.
+        /// </summary>
+        [Fact]
+        public async Task ASlotCopiedInManyPages_HoldsEveryRow_AndLeavesNothingBehindForAPage()
+        {
+            await WithBlockStore(async () =>
+            {
+                async Task Retake(long height, int rows)
+                {
+                    ReserveRows().DeleteAll();                               // other rows each time, so other ids at the pages' ends
+                    ReserveRows().InsertBulk(Enumerable.Range(0, rows).Select(i => { var row = ReserveRow($"at-{height}-{i}"); row.Data = "d"; return row; }));
+                    StateSnapshotService.InvalidateAbove(0);
+                    await BlockPathCycle(height);
+                    Assert.True(await StateSnapshotService.RebuildCopy!);
+                    Assert.Equal(LiveReserveRows(), _snap.GetCollection("s1_rsrvtx").FindAll().OrderBy(d => d["Hash"].AsString).Select(d => d.ToString()).ToList());
+                    await BlockPathCycle(height + 10);
+                    Assert.Equal(SnapshotSlotStatus.Valid, StateSnapshotService.GetSlots().Single(x => x.SlotId == 1).Status);
+                }
+                await Retake(40, 1_200);
+                await Retake(60, 1_200);
+                var before = DbQueryTests.Kept();
+                await Retake(80, 4_800);                                    // ten pages in, three out
+                await Retake(100, 4_800);                                   // ten in, ten out
+                Assert.InRange(DbQueryTests.Kept() - before, 0, 10);
+            });
+        }
+
         [Fact]
         public async Task ABackgroundCopyOverlappingARollback_IsDropped_AndTheSlotRetakenFromTheNextBlock()
         {
