@@ -981,6 +981,15 @@ namespace VerifiedXCore.Data
             // share of the proposal's time, and the rest wait for the next proposal or the background read.
             var cutStarted = proposalStarted; // the pool's load, the facts read and the lanes' orders
             var unread = CandidateFacts.ReadMissing(memPoolTxList, MempoolSizeUtility.FactsReadMsPerProposal, ProposalMilliseconds);
+            // A name or shop registration is claimed first come (EarliestRegistrationPerName), and one not read yet names nothing
+            // the cut can see: while one that came earlier is unread, every later registration waits for a later proposal.
+            var unreadRegistrations = memPoolTxList.Where(t => unread.Contains(t.Hash) && t.TransactionType is TransactionType.ADNR or TransactionType.DSTR).ToList();
+            if (unreadRegistrations.Count > 0)
+            {
+                var earliest = unreadRegistrations.Select(MempoolSizeUtility.ArrivalKey).Min();
+                foreach (var t in memPoolTxList.Where(t => t.TransactionType is TransactionType.ADNR or TransactionType.DSTR && MempoolSizeUtility.ArrivalKey(t).CompareTo(earliest) > 0))
+                    unread.Add(t.Hash);
+            }
             var cut = new MempoolSizeUtility.BlockCut(EarliestRegistrationPerName(unread.Count == 0 ? memPoolTxList : memPoolTxList.Where(t => !unread.Contains(t.Hash)).ToList()), Globals.LastBlock?.Hash);
             var cutMs = ProposalMilliseconds() - cutStarted; // the facts read and the lanes' orders: counted in the lanes' time below
 
