@@ -2386,7 +2386,8 @@ namespace VerifiedXCore.Tests
         {
             var prior = MempoolSizeUtility.MaxCandidatesCheckedPerBlock;
             MempoolSizeUtility.MaxCandidatesCheckedPerBlock = 10;
-            var seam = TransactionData.FullCheckingForTests;
+            var (seam, clock) = (TransactionData.FullCheckingForTests, TransactionData.ProposalMilliseconds);
+            TransactionData.ProposalMilliseconds = () => 0; // a loaded machine's clock would end the lane before its checks
             try
             {
                 var now = TimeUtil.GetTime();
@@ -2401,7 +2402,7 @@ namespace VerifiedXCore.Tests
                 Assert.All(dead, d => Assert.DoesNotContain(d.Hash, checkedInFull));
                 Assert.All(dead, d => Assert.False(InPool(d)));
             }
-            finally { (MempoolSizeUtility.MaxCandidatesCheckedPerBlock, TransactionData.FullCheckingForTests) = (prior, seam); }
+            finally { (MempoolSizeUtility.MaxCandidatesCheckedPerBlock, TransactionData.FullCheckingForTests, TransactionData.ProposalMilliseconds) = (prior, seam, clock); }
         }
 
         /// <summary>An AdnrCreate() of <paramref name="name"/> by a funded sender of its own.</summary>
