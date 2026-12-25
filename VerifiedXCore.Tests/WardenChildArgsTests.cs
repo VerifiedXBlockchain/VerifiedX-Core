@@ -25,6 +25,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void NoStartLine_LogsTheRawArguments()
         {
             var dir = new System.IO.DirectoryInfo(System.AppContext.BaseDirectory);

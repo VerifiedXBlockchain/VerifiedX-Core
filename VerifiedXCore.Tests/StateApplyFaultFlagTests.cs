@@ -24,6 +24,7 @@ namespace VerifiedXCore.Tests
             Path.GetDirectoryName(Path.GetDirectoryName(thisFile))!;
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void Every_state_apply_catch_rethrows_or_flags_a_fault_of_this_nodes_storage()
         {
             var file = Path.Combine(Root(), "VerifiedXCore", "Data", "StateData.cs");

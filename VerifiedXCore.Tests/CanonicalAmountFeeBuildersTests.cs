@@ -162,6 +162,7 @@ namespace VerifiedXCore.Tests
         /// value is canonical, the fee calculator, or the height-aware helpers (SpellForNextBlock, ToNormalizeDecimal).
         /// </summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void Every_transaction_core_builds_writes_amount_and_fee_canonically()
         {
             var root = Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!, "VerifiedXCore");
@@ -231,6 +232,7 @@ namespace VerifiedXCore.Tests
         };
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void Below_the_height_every_builder_writes_what_it_wrote_before()
         {
             var root = Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!, "VerifiedXCore");
@@ -255,6 +257,7 @@ namespace VerifiedXCore.Tests
         /// block's balance. Coinbases are not judged by the canonical rule, which leaves them as they were.
         /// </summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void CoinbasesKeepTheirHistoricalSpelling()
         {
             var file = Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!, "VerifiedXCore", "Data", "BlockchainData.cs");

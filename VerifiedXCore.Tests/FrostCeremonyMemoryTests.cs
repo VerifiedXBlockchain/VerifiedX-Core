@@ -65,6 +65,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void The_start_route_asks_the_leader_balance_rule_for_every_vault_ceremony()
         {
             // The rule's production caller: the non-re-key branch of the start route's leader check.
@@ -112,6 +113,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void The_rounds_give_back_taken_room_as_soon_as_the_state_is_kept()
         {
             // Production callers: the room is given back where the state is stored, before the answer is written.

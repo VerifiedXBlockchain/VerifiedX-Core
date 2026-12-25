@@ -160,6 +160,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
+        [Trait("Category", "CodeRules")]
         [InlineData("P2PServer.cs")]
         [InlineData("P2PValidatorServer.cs")]
         public void A_peers_transaction_is_not_copied_while_it_is_handled(string file)
