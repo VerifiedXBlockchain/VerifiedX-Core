@@ -149,6 +149,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void NEW03_FollowUp_LegacyTcpBeaconIsNotStarted()
         {
             // Fourth review: the legacy TCP beacon allocated a caller-chosen buffer (up to ~2 GB) per connection before

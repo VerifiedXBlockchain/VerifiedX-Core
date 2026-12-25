@@ -114,6 +114,7 @@ namespace VerifiedXCore.Tests
         /// contract is not on chain stays, however old.
         /// </summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void AShareWhoseContractIsNotOnChain_IsKept_HoweverOld()
         {
             Share("ceremony-without-a-contract", Key('a'), Now - 400L * 24 * 60 * 60);

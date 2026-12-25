@@ -30,6 +30,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void EveryAdminMessageTagOfTheContract_IsRefusedAsAMintDestination()
         {
             var source = ContractSource("legacy", "vBTCbV3.sol");
@@ -50,6 +51,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void TheV4Contract_SignsNoPackedMessage()
         {
             // V5, whose messages Core signs until Globals.BaseBridgeV6Height, at the version Core signs them under.

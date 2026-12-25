@@ -198,6 +198,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void Every_draw_from_a_block_reads_its_seed_material_not_its_hash()
         {
             // The emergency committee, the rotation, the reach set and the Base signer order: none ranks by a block hash.
@@ -213,6 +214,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void Both_blocks_a_producer_makes_carry_the_proof_before_they_are_hashed()
         {
             var source = File.ReadAllText(Path.Combine(RepoRoot(), "VerifiedXCore", "Data", "BlockchainData.cs"));

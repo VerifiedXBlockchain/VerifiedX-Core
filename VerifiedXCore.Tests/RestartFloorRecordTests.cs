@@ -173,6 +173,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void OnlyTheThreeOwners_NameTheClaim_Silence_AndElectionMarkCollections()
         {
             var owners = new[] { "/Services/AttestationGuard.cs", "/Services/SigningRecord.cs", "/Services/CasterMembershipStore.cs" };
