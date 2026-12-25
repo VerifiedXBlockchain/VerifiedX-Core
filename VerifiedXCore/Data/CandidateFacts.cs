@@ -132,14 +132,40 @@ namespace VerifiedXCore.Data
         {
             var height = (Globals.LastBlock?.Height ?? 0) + 1;
             if (string.IsNullOrEmpty(tx?.Hash)) return new CandidateFacts(tx!, height);
+            if (ByHash.TryGetValue(tx.Hash, out var held) && SameRules(held.ReadAt, height))
+                return held;
+            // Read already for this height by the background read (ReadAheadOfTheNextRule): taken over, not read again.
+            if (TakeOver(tx.Hash, height) && ByHash.TryGetValue(tx.Hash, out var taken) && SameRules(taken.ReadAt, height))
+                return taken;
             var facts = ByHash.GetOrAdd(tx.Hash, _ => new CandidateFacts(tx, height));
             if (SameRules(facts.ReadAt, height))
                 return facts;
-            // Read already for the coming rule's height by the background read (ReadAhead), or read again now.
-            var again = Ahead.TryRemove(tx.Hash, out var ahead) && SameRules(ahead.ReadAt, height) ? ahead : new CandidateFacts(tx, height);
-            again.WaitedAt = facts.WaitedAt;
+            var again = new CandidateFacts(tx, height) { WaitedAt = facts.WaitedAt };
             ByHash[tx.Hash] = again;
             return again;
+        }
+
+        /// <summary>
+        /// Puts the facts read ahead for <paramref name="hash"/> in place of the kept ones, when they hold at <paramref name="height"/>
+        /// and the kept ones do not, with the kept ones' waiting mark: nothing is read. The kept facts are written first and the
+        /// entry read ahead is dropped after, so the row is never without facts that hold; whichever of a proposal and the
+        /// background read takes a row over first, the other finds facts that hold. False when none read ahead hold there.
+        /// </summary>
+        private static bool TakeOver(string hash, long height)
+        {
+            if (!Ahead.TryGetValue(hash, out var ahead) || !SameRules(ahead.ReadAt, height)) return false;
+            while (true)
+            {
+                if (ByHash.TryGetValue(hash, out var held))
+                {
+                    if (SameRules(held.ReadAt, height)) break; // taken over meanwhile, or read again
+                    ahead.WaitedAt = held.WaitedAt;
+                    if (ByHash.TryUpdate(hash, ahead, held)) break;
+                }
+                else if (ByHash.TryAdd(hash, ahead)) break;
+            }
+            Ahead.TryRemove(new KeyValuePair<string, CandidateFacts>(hash, ahead));
+            return true;
         }
 
         /// <summary>Whether the facts held for <paramref name="hash"/>, or those read ahead for it, hold at <paramref name="height"/>.</summary>
@@ -172,7 +198,16 @@ namespace VerifiedXCore.Data
         /// </summary>
         internal static int ReadAheadOfTheNextRule(IReadOnlyList<Transaction> rows, long mostMs, Func<long> clock)
         {
-            if (NextRuleHeightAhead() is not { } at) { Ahead.Clear(); return 0; }
+            // Facts read ahead for a height that has come are kept first (a proposal at it may count on them), and only those
+            // that hold neither at the next block's height nor at the coming rule's are dropped.
+            var next = (Globals.LastBlock?.Height ?? 0) + 1;
+            foreach (var tx in rows)
+                if (!string.IsNullOrEmpty(tx.Hash)) TakeOver(tx.Hash, next);
+            var coming = NextRuleHeightAhead();
+            foreach (var (hash, read) in Ahead)
+                if (!SameRules(read.ReadAt, next) && (coming is not { } h || !SameRules(read.ReadAt, h)))
+                    Ahead.TryRemove(new KeyValuePair<string, CandidateFacts>(hash, read));
+            if (coming is not { } at) return 0;
             var started = clock();
             var left = 0;
             foreach (var tx in rows.Where(t => !string.IsNullOrEmpty(t.Hash) && !(Ahead.TryGetValue(t.Hash, out var a) && SameRules(a.ReadAt, at))))

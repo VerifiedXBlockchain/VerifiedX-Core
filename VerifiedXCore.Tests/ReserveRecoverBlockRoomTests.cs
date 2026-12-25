@@ -2345,6 +2345,138 @@ namespace VerifiedXCore.Tests
             finally { Globals.ContractTextReadCountHeight = prior; CandidateFacts.ReadRuleHeights(); }
         }
 
+        /// <summary>
+        /// 30 payments of 2,000 characters of Data, their facts read ahead of a rule two blocks after the next, and one more that
+        /// came after the read ahead (its facts read for the height before the rule's only). The chain comes to the rule's height.
+        /// </summary>
+        private (List<Transaction> Rows, Transaction Late) ReadAheadThenAtTheRule(params (Func<long> Get, Action<long> Set)[] rules) =>
+            ReadAheadThenAtTheRule(null, rules);
+
+        private (List<Transaction> Rows, Transaction Late) ReadAheadThenAtTheRule(Action<List<Transaction>>? beforeTheHeight, params (Func<long> Get, Action<long> Set)[] rules)
+        {
+            var now = TimeUtil.GetTime();
+            var rows = Enumerable.Range(0, 30).Select(i => Paying(Funded(), now - 300 + i, 2_000)).ToList();
+            foreach (var tx in rows) { Pooled(tx); MempoolEvictionUtility.NoteInserted(tx); }
+            for (var i = 0; i < rules.Length; i++) rules[i].Set(Globals.LastBlock.Height + 3 + i); // the first two blocks after the next
+            CandidateFacts.ReadRuleHeights();
+            while (MempoolCleanupService.ReadPoolFacts() is > 0) { }
+            var late = Paying(Funded(), now - 10, 2_000);
+            Pooled(late);
+            MempoolEvictionUtility.NoteInserted(late);
+            rows.Add(late);
+            beforeTheHeight?.Invoke(rows);
+            Globals.LastBlock = new Block { Height = Globals.LastBlock.Height + 2, Hash = "at the rule" }; // the next block is the first rule's
+            return (rows, late);
+        }
+
+        /// <summary>
+        /// At a rule's height the background read keeps what it read ahead for it: a pass there reads the one row it had not read
+        /// ahead and takes over the others' facts, so the first proposal at the height reads no row's facts and offers them all.
+        /// </summary>
+        [Fact]
+        public async Task AtARulesHeight_ABackgroundPass_KeepsTheFactsItReadAhead()
+        {
+            var prior = Globals.ContractTextReadCountHeight;
+            try
+            {
+                var (rows, _) = ReadAheadThenAtTheRule((() => Globals.ContractTextReadCountHeight, h => Globals.ContractTextReadCountHeight = h));
+                Assert.Equal(0, MempoolCleanupService.ReadPoolFacts());
+                using var slow = SlowRemovalsAndChecks(precheckMs: 1, fullCheckMs: 1, removalMs: 1, factsMs: 50);
+                var before = CandidateFacts.ReadsForTests;
+                var chosen = (await TransactionData.ProcessTxPool()).Select(t => t.Hash).ToHashSet();
+                Assert.Equal(0, CandidateFacts.ReadsForTests - before);
+                Assert.All(rows, tx => Assert.Contains(tx.Hash, chosen));
+            }
+            finally { Globals.ContractTextReadCountHeight = prior; CandidateFacts.ReadRuleHeights(); }
+        }
+
+        /// <summary>
+        /// A background pass that ends while the first proposal at a rule's height runs, between its read of the missing facts and
+        /// its lanes' order: the proposal reads the one row not read ahead (the pass reads it too), and no other.
+        /// </summary>
+        [Fact]
+        public async Task AtARulesHeight_APassEndingWhileTheProposalRuns_LeavesItTheFactsReadAhead()
+        {
+            var prior = (Globals.ContractTextReadCountHeight, CandidateFacts.ReadingForTests);
+            try
+            {
+                var (rows, late) = ReadAheadThenAtTheRule((() => Globals.ContractTextReadCountHeight, h => Globals.ContractTextReadCountHeight = h));
+                using var slow = SlowRemovalsAndChecks(precheckMs: 1, fullCheckMs: 1, removalMs: 1, factsMs: 50);
+                var clocked = CandidateFacts.ReadingForTests;
+                var passes = 0;
+                CandidateFacts.ReadingForTests = tx =>
+                {
+                    clocked?.Invoke(tx);
+                    if (tx.Hash == late.Hash && Interlocked.Increment(ref passes) == 1)
+                        Assert.Equal(0, MempoolCleanupService.ReadPoolFacts()); // the pass, run as the proposal reads the missing row
+                };
+                var before = CandidateFacts.ReadsForTests;
+                var chosen = (await TransactionData.ProcessTxPool()).Select(t => t.Hash).ToHashSet();
+                Assert.True(passes > 0, "the pass ran");
+                Assert.InRange(CandidateFacts.ReadsForTests - before, 1, 2); // the missing row, by the proposal and by the pass
+                Assert.All(rows, tx => Assert.Contains(tx.Hash, chosen));
+            }
+            finally { (Globals.ContractTextReadCountHeight, CandidateFacts.ReadingForTests) = prior; CandidateFacts.ReadRuleHeights(); }
+        }
+
+        /// <summary>
+        /// A proposal and a background pass take over the same rows' facts read ahead at once: every row ends with facts read for
+        /// the height, a row marked as one that waited keeps its mark, and no row is read more than once.
+        /// </summary>
+        [Fact]
+        public void AProposalAndAPass_TakingOverTheSameRowsAtOnce_KeepTheMarks_AndFactsOfTheHeight()
+        {
+            var prior = Globals.ContractTextReadCountHeight;
+            try
+            {
+                var marked = new HashSet<string>(StringComparer.Ordinal);
+                var (rows, late) = ReadAheadThenAtTheRule(pooled =>
+                {
+                    foreach (var tx in pooled.Where((_, i) => i % 3 == 0)) { CandidateFacts.Of(tx).WaitedAt = "an earlier tip"; marked.Add(tx.Hash); }
+                }, (() => Globals.ContractTextReadCountHeight, h => Globals.ContractTextReadCountHeight = h));
+                var next = Globals.LastBlock.Height + 1;
+                var before = CandidateFacts.ReadsForTests;
+                System.Threading.Tasks.Parallel.Invoke(
+                    () => { foreach (var tx in rows) CandidateFacts.Of(tx); },
+                    () => CandidateFacts.ReadAheadOfTheNextRule(rows, 1_000, () => Environment.TickCount64));
+                var after = CandidateFacts.ReadsForTests;
+                Assert.InRange(after - before, 1, rows.Count); // the row not read ahead, and at worst a row read again
+                Assert.All(rows, tx =>
+                {
+                    var facts = CandidateFacts.Of(tx);
+                    Assert.True(CandidateFacts.SameRules(facts.ReadAt, next), $"read at {facts.ReadAt}");
+                    Assert.Equal(marked.Contains(tx.Hash), facts.WaitedAt != null);
+                });
+                Assert.Equal(after, CandidateFacts.ReadsForTests); // nothing left to read
+                Assert.Contains(late.Hash, marked); // read again at the height (it was not read ahead), with its mark
+            }
+            finally { Globals.ContractTextReadCountHeight = prior; CandidateFacts.ReadRuleHeights(); }
+        }
+
+        /// <summary>
+        /// Two rules a block apart: at the first one's height the background read reads ahead for the second, and the facts it
+        /// read for the first are taken over before that, so the first proposal at the first height reads no row's facts.
+        /// </summary>
+        [Fact]
+        public async Task TwoRulesABlockApart_TheReadForTheSecond_LeavesTheFirstsFacts()
+        {
+            var prior = (Globals.ContractTextReadCountHeight, Globals.ContractReadLimitsHeight);
+            try
+            {
+                var (rows, _) = ReadAheadThenAtTheRule(
+                    (() => Globals.ContractTextReadCountHeight, h => Globals.ContractTextReadCountHeight = h),
+                    (() => Globals.ContractReadLimitsHeight, h => Globals.ContractReadLimitsHeight = h));
+                Assert.Equal(CandidateFacts.NextRuleHeightAhead(), Globals.ContractReadLimitsHeight); // the second rule is the one ahead now
+                while (MempoolCleanupService.ReadPoolFacts() is > 0) { } // the read for the second, before the first one's proposal
+                using var slow = SlowRemovalsAndChecks(precheckMs: 1, fullCheckMs: 1, removalMs: 1, factsMs: 50);
+                var before = CandidateFacts.ReadsForTests;
+                var chosen = (await TransactionData.ProcessTxPool()).Select(t => t.Hash).ToHashSet();
+                Assert.Equal(0, CandidateFacts.ReadsForTests - before);
+                Assert.All(rows, tx => Assert.Contains(tx.Hash, chosen));
+            }
+            finally { (Globals.ContractTextReadCountHeight, Globals.ContractReadLimitsHeight) = prior; CandidateFacts.ReadRuleHeights(); }
+        }
+
         /// <summary>The time the proposal spends before its lanes (loading the pool, its facts, the lanes' orders) is counted in the lanes' time: with 3 s of it the lanes check fewer.</summary>
         [Fact]
         public async Task TheTimeBeforeTheLanes_IsCountedInTheLanesTime()
