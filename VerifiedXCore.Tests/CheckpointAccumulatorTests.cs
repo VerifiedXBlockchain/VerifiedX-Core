@@ -1435,6 +1435,24 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A row's work from its parts: a small row; the values beyond 8; the first 8,192 characters of text a unit a kilobyte,
+        /// the rest a unit for 4,096; text hashed dearer (escaped, wide) and binary a unit a kilobyte besides; a long key.
+        /// </summary>
+        [Fact]
+        public void ARowsWork_IsCountedFromItsValues_ItsTextPlainOrDear_AndItsKey()
+        {
+            static long Work(BsonDocument row) => CheckpointAccumulator.WorkOf(row);
+            Assert.Equal(16, Work(new BsonDocument { ["_id"] = "k", ["Balance"] = 1M }));
+            Assert.Equal(16 + (980 - 64) / 64, Work(new BsonDocument { ["_id"] = 1, ["Key"] = new string('k', 980) }));
+            Assert.Equal(16 + 8 + (100_000 - 8_192) / 4_096, Work(new BsonDocument { ["_id"] = 1, ["ContractData"] = new string('x', 100_000) }));
+            Assert.Equal(16 + 4, Work(new BsonDocument { ["_id"] = 1, ["ContractData"] = new string('x', 4_100) }));
+            Assert.Equal(16 + 8 + 22 + 100_000 / 1_024, Work(new BsonDocument { ["_id"] = 1, ["ContractData"] = new string('"', 50_000) + new string('\\', 50_000) }));
+            Assert.Equal(16 + 8 + 22 + 200_000 / 1_024, Work(new BsonDocument { ["_id"] = 1, ["ContractData"] = new string('\u65e5', 100_000) }));
+            Assert.Equal(16 + 100_000 / 1_024, Work(new BsonDocument { ["_id"] = 1, ["Zz"] = new byte[100_000] }));
+            Assert.Equal(16 + (1_002 - 8) / 7, Work(new BsonDocument { ["_id"] = 1, ["Zz"] = new BsonArray(Enumerable.Range(0, 1_000).Select(i => (BsonValue)i)) }));
+        }
+
+        /// <summary>
         /// The indexes the set hash reads by are there once the stores are opened, before any block is applied, on a store made the
         /// usual way and on one made anew by a change of chain reference: no block's apply builds them.
         /// </summary>

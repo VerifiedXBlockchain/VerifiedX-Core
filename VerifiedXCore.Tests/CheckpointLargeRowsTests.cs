@@ -41,10 +41,10 @@ namespace VerifiedXCore.Tests
         /// as many as three quarters of the budget's work when folded where they are met, beside the 16,900 ledger rows of 338
         /// transfers over 25 vaults in each block (the contracts' rows come first in a height). At a scale of 16.
         /// </summary>
-        /// <param name="topics">500 (the most a token may have), or 120 (contracts just over the large-row line).</param>
+        /// <param name="topics">500 (the most a token may have), or 175 (contracts just over the large-row line).</param>
         [Theory]
         [InlineData(500)]
-        [InlineData(120)]
+        [InlineData(175)]
         public async Task LedgerRows_BesideLargeContractsWrittenInEveryBlock_AreFolded_AndTheCheckpointTakesTheContractsOnce(int topics)
         {
             var scale = Scale(16);

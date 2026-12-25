@@ -308,31 +308,45 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// The work a row costs a fold, in the units the budget counts (<see cref="FoldBudget"/>), from the row alone and in
         /// integers, the same on every node: a small row's (<see cref="RowUnit"/>), and one more unit for every 7 values it holds
-        /// beyond 8 (its fields and the items of its arrays, at every depth), every 1,024 characters of its text and binary, and
-        /// every 64 characters of its key beyond 64. Measured (CPU, Release, a row folded where it is met, against a ledger row's
-        /// 0.32 ms): a value costs about 0.0026 ms, a kilobyte of text little beside it, a contract's row about a small row and a
-        /// fifth at its least, and a long key about half a small row more for every thousand characters; so no measured row costs
-        /// less here than its time in small rows (accounts of 40 to 1,000 tokens 0.28 ms a small row's work, a vault of three
-        /// validators 0.31, contracts 0.14 to 0.32).
+        /// beyond 8 (its fields and the items of its arrays, at every depth), every 1,024 of the first 8,192 characters of its
+        /// text and every 4,096 after them, every 1,024 characters hashed dearer (a quote or a backslash, escaped; each UTF-8
+        /// byte of a character beyond the first; a byte of binary, hashed as two hex digits), and every 64 characters of its key
+        /// beyond 64. Measured (CPU, Release, new and written again, each beside ledger rows): a value costs about 0.0026 ms;
+        /// plain text about a ledger row for every 78,000 characters, a little more in rows of 5,000 to 20,000; escaped or wide
+        /// text and binary two to four times that; a long key about half a small row more for every thousand characters. So no
+        /// measured row costs less here than its time in ledger rows: vaults of 3, 20, 50, 160 and 512 validators cost 1.1, 1.4,
+        /// 1.7, 2.7 and 6.1 and are priced 1.25, 1.62, 1.94, 3.19 and 7.06 small rows; 100,000 quotes 5.0 (8.9), wide
+        /// characters 5.1 (15.1), 100 KB of binary 3.6 (7.1), accounts of 60 and 190 tokens 3.3 (4.9) and 8.8 (13.3).
         /// </summary>
         internal static long WorkOf(BsonDocument row)
         {
-            long values = 0, text = 0;
+            long values = 0, text = 0, dear = 0;
             void Walk(BsonValue v)
             {
                 switch (v.Type)
                 {
                     case BsonType.Document: foreach (var field in v.AsDocument) { values++; Walk(field.Value); } break;
                     case BsonType.Array: foreach (var item in v.AsArray) { values++; Walk(item); } break;
-                    case BsonType.String: text += v.AsString.Length; break;
-                    case BsonType.Binary: text += v.AsBinary.Length; break;
+                    case BsonType.String: var s = v.AsString; text += s.Length; dear += Encoding.UTF8.GetByteCount(s) - s.Length + Escaped(s); break;
+                    case BsonType.Binary: dear += v.AsBinary.Length; break;
                 }
             }
             Walk(row);
             var key = row.TryGetValue("Key", out var k) && k.IsString ? k.AsString.Length
                 : row.TryGetValue("SmartContractUID", out var uid) && uid.IsString ? uid.AsString.Length
                 : row["_id"].IsString ? row["_id"].AsString.Length : 0;
-            return RowUnit + Math.Max(0, values - 8) / 7 + text / 1_024 + Math.Max(0, key - 64) / 64;
+            return RowUnit + Math.Max(0, values - 8) / 7 + Math.Min(text, 8_192) / 1_024 + Math.Max(0, text - 8_192) / 4_096 + dear / 1_024
+                + Math.Max(0, key - 64) / 64;
+        }
+
+        /// <summary>The characters a row's text is hashed with escaped (a quote or a backslash).</summary>
+        private static int Escaped(string s)
+        {
+            var at = s.AsSpan().IndexOfAny('"', '\\');
+            if (at < 0) return 0;
+            var count = 0;
+            foreach (var c in s.AsSpan(at)) if (c == '"' || c == '\\') count++;
+            return count;
         }
 
         /// <summary>The keys of a collection with a row written above block <paramref name="height"/>, the key as a parameter.</summary>
