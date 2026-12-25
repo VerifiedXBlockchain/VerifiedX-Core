@@ -6,12 +6,17 @@ using VerifiedXCore.Services;
 namespace VerifiedXCore.Bitcoin.FROST
 {
     /// <summary>
-    /// The seats that count for a public key ceremony though the registry does not list them: no registration or heartbeat of
-    /// theirs is in its last <see cref="VBTCValidatorRegistry.SCAN_WINDOW"/> blocks. Which ones blocks carry is up to those who make
-    /// the blocks, and the chain judges a ceremony by the seats alone (<see cref="FrostDkgAttestation.EligibleSet"/>): a leader that
-    /// asks only the listed ones, and participants that take part with no other, could not make a key the chain takes while enough seats
-    /// answer. Each has the key its own signature on chain gives and the address its seat keeps. Only whom this node asks and
-    /// takes part with depends on it: the key made is judged by the chain as any other.
+    /// The seats that take part in public key ceremonies though the registry does not list them: no registration or heartbeat of
+    /// theirs is in its last <see cref="VBTCValidatorRegistry.SCAN_WINDOW"/> blocks, and the seats hear from them all the same
+    /// (<see cref="ValidatorSeats.HeardFrom"/>). Which heartbeats blocks carry is up to those who make the blocks, and the chain judges a
+    /// ceremony by the seats (<see cref="FrostDkgAttestation.EligibleSet"/>): a leader that asks only the listed ones, and participants that take
+    /// part with no other, could not make a key while enough seats answer.
+    /// <para>
+    /// They are the ones whose share a public key counts (BtcVaultKeys.CheckHealth, BtcVaultKeys.SeatRooms), and so start with it, at
+    /// Globals.KeyHoldersBySeatHeight. A key with others is short of holders as it is made: it is due again at once, and the vault moves its
+    /// coins, at its owner's cost, each time it is replaced by such another.
+    /// </para>
+    /// Only whom this node asks and takes part with depends on it: the key made is judged by the chain as any other.
     /// </summary>
     public static class UnlistedSeats
     {
@@ -21,14 +26,13 @@ namespace VerifiedXCore.Bitcoin.FROST
         private static readonly object Reading = new();
 
         /// <summary>
-        /// Those seats for a ceremony judged in the block after <paramref name="tip"/>, by address, read once a block (and once more when
-        /// its state is applied: at a change point the seats are not there before). None below Globals.SeatRolesHeight, where the
-        /// registry's validators are the ones that count. The address is empty for a seat that has named none since
-        /// Globals.SeatRollCallHeight, from which its row keeps it (<see cref="WithAddresses"/>).
+        /// Those seats for a ceremony judged in the block after <paramref name="tip"/>, by address, each with the key its own signature on chain
+        /// gives and the address its seat keeps (empty for one that has named none: <see cref="WithAddress"/>). Read once a block, and once more
+        /// when its state is applied: at a change point the seats are not there before. None below Globals.KeyHoldersBySeatHeight.
         /// </summary>
         public static IReadOnlyDictionary<string, VBTCValidator> At(long tip)
         {
-            if (tip < 0 || tip + 1 < Globals.SeatRolesHeight) return None;
+            if (tip < 0 || tip + 1 < Globals.KeyHoldersBySeatHeight) return None;
             static IReadOnlyDictionary<string, VBTCValidator>? Kept(CacheTip now) => _atTip is { } kept && kept.Tip.Same(now) ? kept.Seats : null;
             var now = CacheTip.Current();
             if (now.Height != tip || string.IsNullOrEmpty(now.Hash)) return Read(tip);
@@ -45,9 +49,9 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         private static IReadOnlyDictionary<string, VBTCValidator> Read(long tip)
         {
-            if (ValidatorSeats.SetInForceAt(tip + 1)?.Members is not { Count: > 0 } members) return None;
-            var listed = VBTCValidatorRegistry.GetActiveValidatorsAt(tip).Select(v => v.ValidatorAddress).ToHashSet(StringComparer.Ordinal);
-            var rows = members.Where(a => !listed.Contains(a)).Select(a => ValidatorSeats.Row(a)).Where(r => r is { IsS3C: false }).Select(r => r!).ToList();
+            if (ValidatorSeats.HeardFrom(tip + 1) is not { Count: > 0 } heard) return None;
+            heard.ExceptWith(VBTCValidatorRegistry.GetActiveValidatorsAt(tip).Select(v => v.ValidatorAddress));
+            var rows = heard.Select(a => ValidatorSeats.Row(a)).Where(r => r is { IsS3C: false }).Select(r => r!).ToList();
             if (rows.Count == 0) return None;
             var keys = BaseSignerSetPolicy.OwnKeysOf(rows);
             var found = rows.Where(r => keys.ContainsKey(r.Address)).Select(r => new VBTCValidator
@@ -72,45 +76,13 @@ namespace VerifiedXCore.Bitcoin.FROST
         public static List<VBTCValidator> WithListed()
         {
             var listed = VBTCValidatorRegistry.GetActiveValidators();
-            return !Globals.IsChainSynced || WithAddresses(Globals.LastBlock?.Height ?? -1) is not { Count: > 0 } seats ? listed
-                : listed.Concat(seats).DistinctBy(v => v.ValidatorAddress, StringComparer.Ordinal).ToList();
-        }
-
-        /// <summary>
-        /// Those seats at <paramref name="tip"/>, each with the address to ask it at (<see cref="WithAddress"/>, else <see cref="AddressesOnChain"/>).
-        /// For whoever asks them, not for a request from outside: the blocks may be searched.
-        /// </summary>
-        internal static List<VBTCValidator> WithAddresses(long tip)
-        {
-            var seats = At(tip).Values.Select(WithAddress).ToList();
-            var without = seats.Where(v => string.IsNullOrEmpty(v.IPAddress)).Select(v => v.ValidatorAddress).ToList();
-            if (without.Count == 0) return seats;
-            var named = AddressesOnChain(without, tip);
-            return seats.Select(v => named.TryGetValue(v.ValidatorAddress, out var ip) ? Asked(v, ip) : v).ToList();
-        }
-
-        /// <summary>
-        /// The address the chain has for each of <paramref name="validators"/> with a seat: the one the seat keeps; while seats keep none yet, for
-        /// such a seat at <paramref name="tip"/> the one it named last, looked up in the blocks back to it the first time.
-        /// </summary>
-        internal static Dictionary<string, string> AddressesOnChain(IEnumerable<string> validators, long tip)
-        {
-            var named = new Dictionary<string, string>(StringComparer.Ordinal);
-            var without = new List<ValidatorSeatRow>();
-            var seats = At(tip);
-            foreach (var row in validators.Distinct(StringComparer.Ordinal).Select(a => ValidatorSeats.Row(a)))
-                if (!string.IsNullOrEmpty(row?.LastIPAddress)) named[row.Address] = row.LastIPAddress;
-                else if (row != null && seats.ContainsKey(row.Address)) without.Add(row);
-            if (without.Count > 0)
-                foreach (var (address, ip) in BaseSignerSetPolicy.AddressesOf(without, Math.Max(0, tip - VBTCValidatorRegistry.SCAN_WINDOW), tip)) named[address] = ip;
-            return named;
+            return !Globals.IsChainSynced || At(Globals.LastBlock?.Height ?? -1) is not { Count: > 0 } seats ? listed
+                : listed.Concat(seats.Values.Select(WithAddress)).DistinctBy(v => v.ValidatorAddress, StringComparer.Ordinal).ToList();
         }
 
         /// <summary><paramref name="seat"/> with the address to ask it at: its own on chain, or where the chain keeps none the one this node's list of validators has.</summary>
         internal static VBTCValidator WithAddress(VBTCValidator seat) =>
-            !string.IsNullOrEmpty(seat.IPAddress) || VreeService.ContactIp(seat) is not { } ip ? seat : Asked(seat, ip);
-
-        private static VBTCValidator Asked(VBTCValidator seat, string ip) =>
-            new() { ValidatorAddress = seat.ValidatorAddress, IPAddress = ip, FrostPublicKey = seat.FrostPublicKey, LastHeartbeatBlock = seat.LastHeartbeatBlock, IsActive = seat.IsActive };
+            !string.IsNullOrEmpty(seat.IPAddress) || VreeService.ContactIp(seat) is not { } ip ? seat
+                : new() { ValidatorAddress = seat.ValidatorAddress, IPAddress = ip, FrostPublicKey = seat.FrostPublicKey, LastHeartbeatBlock = seat.LastHeartbeatBlock, IsActive = seat.IsActive };
     }
 }

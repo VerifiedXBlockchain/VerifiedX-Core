@@ -524,7 +524,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>
         /// The validators consensus counts for a key ceremony judged in the next block: active at the tip, holding the
         /// validator balance and, from the bond height, with a stake locked for two days (ValidatorBond.CeremonyEligible). From
-        /// the seats' roles height a seat no recent block carries a heartbeat of is one of them (<see cref="UnlistedSeats"/>).
+        /// Globals.KeyHoldersBySeatHeight a seat that no recent block carries a heartbeat of, and that the seats hear from, is one of them (<see cref="UnlistedSeats"/>).
         /// </summary>
         public static List<VBTCValidator> EligibleAtTip() => EligibleAt(Globals.LastBlock?.Height ?? -1);
 
@@ -541,7 +541,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (!Globals.IsChainSynced) return new List<VBTCValidator>();
             var tip = Globals.LastBlock?.Height ?? 0;
             return VerifiedXCore.Services.ValidatorBond.CeremonyEligible(Services.VBTCValidatorRegistry.GetPublicValidators(), tip + 1)
-                .Concat(UnlistedSeats.WithAddresses(tip)).DistinctBy(v => v.ValidatorAddress, StringComparer.Ordinal).ToList();
+                .Concat(UnlistedSeats.At(tip).Values.Select(UnlistedSeats.WithAddress)).DistinctBy(v => v.ValidatorAddress, StringComparer.Ordinal).ToList();
         }
 
         /// <summary>What a validator says of a participant that is not in its registry, when it refuses a ceremony's start.</summary>

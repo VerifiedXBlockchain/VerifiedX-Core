@@ -26,8 +26,8 @@ using Xunit;
 namespace VerifiedXCore.Tests
 {
     /// <summary>
-    /// Public key ceremonies while blocks carry no heartbeat of most seats (UnlistedSeats). The seats and their addresses come from
-    /// applied blocks; the leader is the wallet's own route or the re-key loop; each start goes to a validator's real start route; the
+    /// Public key ceremonies while blocks carry no heartbeat of most seats (UnlistedSeats, from Globals.KeyHoldersBySeatHeight). The seats, whom
+    /// they hear from and their addresses come from applied blocks; the leader is the wallet's own route or the re-key loop; each start goes to a validator's real start route; the
     /// key made is judged by transaction validation and applied.
     /// </summary>
     public partial class SeatRollCallTests
@@ -125,16 +125,16 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Seats that hold their stake and answer at an address of their own; from block 602 on, blocks carry the heartbeats of the
         /// <paramref name="carried"/> first alone, up to block 1,750. This node is the last seat, and its own list knows where the carried ones
-        /// are. Without the <paramref name="rollCall"/> no seat keeps its address. With <paramref name="lastOfTheOthers"/> one block more has the others'.
+        /// are. Keys count their holders by the seats' roll call from <paramref name="bySeatFrom"/>. With <paramref name="lastOfTheOthers"/> one block more has the others'.
         /// </summary>
-        private async Task WithHeartbeatsLeftOut(int seats, int carried, Func<Task> test, bool rollCall = true, long? lastOfTheOthers = null)
+        private async Task WithHeartbeatsLeftOut(int seats, int carried, Func<Task> test, long bySeatFrom = Start, long? lastOfTheOthers = null)
         {
             var known = Globals.NetworkValidators.ToArray();
-            var prior = (Globals.VbtcV2DkgAttestationHeight, Globals.FrostFFIAvailable, Globals.BTCNetwork, Globals.RekeyFloorStepHeight, Globals.SweepAndStepAgreeHeight, Globals.SeatWatchBlocks, Globals.RekeyBudgetBlocks);
+            var prior = (Globals.VbtcV2DkgAttestationHeight, Globals.FrostFFIAvailable, Globals.BTCNetwork, Globals.RekeyFloorStepHeight, Globals.SweepAndStepAgreeHeight, Globals.SeatWatchBlocks, Globals.RekeyBudgetBlocks, Globals.KeyHoldersBySeatHeight);
             try
             {
-                (Globals.VbtcV2DkgAttestationHeight, Globals.FrostFFIAvailable, Globals.BTCNetwork) = (1, true, NBitcoin.Network.Main);
-                await Network(seats, rollCall ? Start : long.MaxValue);
+                (Globals.VbtcV2DkgAttestationHeight, Globals.FrostFFIAvailable, Globals.BTCNetwork, Globals.KeyHoldersBySeatHeight) = (1, true, NBitcoin.Network.Main, bySeatFrom);
+                await Network(seats, Start);
                 BtcAttestStore.SaveMeta(new AttestationMetaRow());
                 await Apply(602, _seats.Select((s, i) => Life(s, ip: IpOf(i))).ToArray());
                 for (var h = 750L; h <= 1_650; h += 150)
@@ -158,7 +158,7 @@ namespace VerifiedXCore.Tests
                 Globals.ValidatorAddress = InWallet(_seats[^1]);
                 Globals.NetworkValidators.Clear();
                 for (var i = 0; i < carried; i++) Globals.NetworkValidators.TryAdd(_seats[i].Address, new NetworkValidator { Address = _seats[i].Address, IPAddress = IpOf(i) });
-                Assert.All(_seats, s => Assert.Equal(rollCall, ValidatorSeats.Row(s.Address)!.LastIPAddress != null));
+                Assert.All(_seats, s => Assert.NotNull(ValidatorSeats.Row(s.Address)!.LastIPAddress));
 
                 Assert.Equal(_seats.Take(lastOfTheOthers == null ? carried : seats).Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal),
                     VBTCValidatorRegistry.GetActiveValidators().Select(v => v.ValidatorAddress).OrderBy(a => a, StringComparer.Ordinal));
@@ -172,7 +172,7 @@ namespace VerifiedXCore.Tests
                 BtcVaultKeyService.ForgetAttempts();
                 Globals.NetworkValidators.Clear();
                 foreach (var (address, validator) in known) Globals.NetworkValidators.TryAdd(address, validator);
-                (Globals.VbtcV2DkgAttestationHeight, Globals.FrostFFIAvailable, Globals.BTCNetwork, Globals.RekeyFloorStepHeight, Globals.SweepAndStepAgreeHeight, Globals.SeatWatchBlocks, Globals.RekeyBudgetBlocks) = prior;
+                (Globals.VbtcV2DkgAttestationHeight, Globals.FrostFFIAvailable, Globals.BTCNetwork, Globals.RekeyFloorStepHeight, Globals.SweepAndStepAgreeHeight, Globals.SeatWatchBlocks, Globals.RekeyBudgetBlocks, Globals.KeyHoldersBySeatHeight) = prior;
             }
         }
 
@@ -204,13 +204,11 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Forty seats, three of which decide what blocks carry: for more than 1,000 blocks that is their own heartbeats alone, and
-        /// they join no ceremony. The owner's wallet makes a vault with the 37 others, and its creation is valid. So too before the roll call,
-        /// when no seat keeps its address and the wallet finds it in the blocks; and there its holders are found for a signature.
+        /// they join no ceremony. The owner's wallet makes a vault with the 37 others, and its creation is valid. There its holders are found for a
+        /// signature.
         /// </summary>
-        [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public Task AVaultIsMadeWithTheSeatsThatAnswer_ThoughNoRecentBlockCarriesTheirHeartbeats(bool rollCall) => WithHeartbeatsLeftOut(40, 3, async () =>
+        [Fact]
+        public Task AVaultIsMadeWithTheSeatsThatAnswer_ThoughNoRecentBlockCarriesTheirHeartbeats() => WithHeartbeatsLeftOut(40, 3, async () =>
         {
             var owner = NewSeat();
             StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = owner.Address, Balance = 2_000M, Nonce = 0 });
@@ -238,10 +236,9 @@ namespace VerifiedXCore.Tests
             var (ok, why) = await TransactionValidatorService.VerifyTX(tx, false, true, false, null, false, 1_751);
             Assert.True(ok, why);
 
-            BaseSignerSetPolicy.ForgetContacts();                                                    // as after a restart
             Assert.Equal(Enumerable.Range(3, 37).Select(i => (_seats[i].Address, IpOf(i))).OrderBy(s => s.Address, StringComparer.Ordinal),
                 FrostHolderEndpoints.OfInactive(ceremony.ValidatorSnapshot!, VBTCValidatorRegistry.GetActiveValidators()).Select(v => (v.ValidatorAddress, v.IPAddress)));
-        }, rollCall);
+        });
 
         /// <summary>
         /// A block is the tip before its state is applied, and at a change point the seats of the next blocks are not there until then. A start
@@ -292,43 +289,13 @@ namespace VerifiedXCore.Tests
         });
 
         /// <summary>
-        /// Two of forty seats have no recent heartbeat on chain. Validators of an earlier version refuse a start that names one, so none is
-        /// named while the others meet the floor; once three of those fail, both take part. A key that takes the step to 80% is made by all
-        /// from the start.
-        /// </summary>
-        [Theory]
-        [InlineData(0, false)]
-        [InlineData(3, false)]
-        [InlineData(0, true)]
-        public Task SeatsWithoutARecentHeartbeat_AreNamedOnceTheFloorNeedsThem(int failing, bool fromTheStart) => WithHeartbeatsLeftOut(40, 38, async () =>
-        {
-            var unlisted = _seats.Skip(38).Select(s => s.Address).ToHashSet(StringComparer.Ordinal);
-            Assert.Equal(unlisted, UnlistedSeats.At(1_750).Keys.ToHashSet(StringComparer.Ordinal));
-            Globals.ValidatorAddress = _seats[10].Address;                                          // the validator that takes the starts is a listed one
-            var owner = NewSeat();
-            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = owner.Address, Balance = 2_000M, Nonce = 0 });
-            InWallet(owner);
-            using var validators = new Validators(_seats, refuse: _seats.Take(failing), owner.Address, rekeyOf: null);
-            var run = await FrostMPCService.CoordinateDKGCeremony(FrostDkgAttestation.NewContractUid(owner.Address), owner.Address, FrostDkgAttestation.PublicAtTip(), 51,
-                participantShortfall: n => FrostDkgAttestation.PreCeremonyShortfall(n, false, 0), unlistedFromTheStart: fromTheStart);
-
-            Assert.True(run.Result != null, run.Error + validators.Refusal);
-            Assert.Equal(fromTheStart ? new[] { 40 } : failing == 0 ? new[] { 38 } : new[] { 38, 37 }, validators.Asked.Select(a => a.Count));
-            Assert.Equal(fromTheStart, validators.Asked[0].Any(unlisted.Contains));
-            Assert.Equal(fromTheStart || failing > 0 ? 2 : 0, run.Result!.ParticipantAddresses.Count(unlisted.Contains));
-            // Who is told the outcome learns why the two were not in it.
-            Assert.Equal(!fromTheStart && failing == 0, unlisted.All(a => run.Excluded.TryGetValue(a, out var why) && why.Contains("no recent block carries a heartbeat")));
-        });
-
-        /// <summary>
-        /// The last heartbeat of two seats falls out of the recent blocks while a ceremony runs. They count as before, and validators of an earlier
-        /// version refuse a start that names one from then on: the next attempt names neither, as the others meet the floor.
+        /// The last heartbeat of two seats falls out of the recent blocks while a ceremony runs. The seats hear from them, so they count as before and
+        /// take part in the next attempt too, though the first was spent on another.
         /// </summary>
         [Fact]
-        public Task SeatsWhoseLastHeartbeatIsNoLongerRecent_SitOutTheNextAttempt() => WithHeartbeatsLeftOut(40, 38, async () =>
+        public Task SeatsWhoseLastHeartbeatIsNoLongerRecent_TakePartInTheNextAttempt() => WithHeartbeatsLeftOut(40, 38, async () =>
         {
             Assert.Empty(UnlistedSeats.At(1_750));
-            Globals.ValidatorAddress = _seats[10].Address;
             var owner = NewSeat();
             StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = owner.Address, Balance = 2_000M, Nonce = 0 });
             InWallet(owner);
@@ -336,23 +303,51 @@ namespace VerifiedXCore.Tests
             var run = await FrostMPCService.CoordinateDKGCeremony(FrostDkgAttestation.NewContractUid(owner.Address), owner.Address, FrostDkgAttestation.PublicAtTip(), 51,
                 participantShortfall: n => FrostDkgAttestation.PreCeremonyShortfall(n, false, 0));
 
-            var unlisted = _seats.Skip(38).Select(s => s.Address).ToHashSet(StringComparer.Ordinal);
-            Assert.Equal(unlisted, UnlistedSeats.At(1_760).Keys.ToHashSet(StringComparer.Ordinal));
+            Assert.Equal(_seats.Skip(38).Select(s => s.Address).ToHashSet(StringComparer.Ordinal), UnlistedSeats.At(1_760).Keys.ToHashSet(StringComparer.Ordinal));
             Assert.True(run.Result != null, run.Error + validators.Refusal);
-            Assert.Equal(new[] { 40, 37 }, validators.Asked.Select(a => a.Count));
-            Assert.DoesNotContain(validators.Asked[1], unlisted.Contains);
+            Assert.Equal(new[] { 40, 39 }, validators.Asked.Select(a => a.Count));
         }, lastOfTheOthers: 755);
 
         /// <summary>
+        /// Blocks carry the heartbeats of six of ten seats. The six say that they did not hear from two of the others, who answer a leader all the
+        /// same: their share would count for no key, so no leader asks the two, nobody takes part with them, and neither has a turn to replace a key.
+        /// The other two are only left out of blocks, and take part. One of the silent is back with a heartbeat.
+        /// </summary>
+        [Fact]
+        public Task ASeatTheOthersDoNotHear_IsInNoCeremony_UntilItsNextHeartbeat() => WithHeartbeatsLeftOut(10, 6, async () =>
+        {
+            var (silent, leftOut) = (_seats.Skip(6).Take(2).Select(s => s.Address).ToList(), _seats.Skip(8).Select(s => s.Address).ToList());
+            await Apply(1_751, _seats.Take(6).Select((s, i) => Life(s, rollCall: Naming(_seats.Skip(6).Take(2), 1_800), ip: IpOf(i))).ToArray());
+            await Through(1_800);
+            Assert.Equal(silent.OrderBy(a => a, StringComparer.Ordinal), SilentAt(1_800).OrderBy(a => a, StringComparer.Ordinal));
+
+            void InCeremonies(params string[] others)
+            {
+                var expected = _seats.Take(6).Select(s => s.Address).Concat(others).OrderBy(a => a, StringComparer.Ordinal).ToList();
+                var tip = Globals.LastBlock.Height;
+                Assert.Equal(expected, FrostDkgAttestation.PublicAtTip().Select(v => v.ValidatorAddress).OrderBy(a => a, StringComparer.Ordinal));
+                Assert.Equal(expected, FrostDkgAttestation.EligibleAtTip().Select(v => v.ValidatorAddress).OrderBy(a => a, StringComparer.Ordinal));
+                Assert.Equal(expected, BtcVaultKeyService.Eligible(tip));
+                Assert.All(_seats, s => Assert.Equal(expected.Contains(s.Address), UnlistedSeats.Find(s.Address) != null));
+                Assert.All(_seats, s => Assert.Equal(expected.Contains(s.Address), FrostSessionStorage.RekeyLeaderRefusal(s.Address) == null));
+            }
+            InCeremonies(leftOut.ToArray());
+            await Apply(1_801, Life(_seats[6], ip: IpOf(6)));
+            InCeremonies(leftOut.Append(silent[0]).ToArray());
+        });
+
+        /// <summary>
         /// The seats a start may name beyond the registry are those the chain counts: not one that is no seat, one that asked to leave, one
-        /// without its stake, or one that is slashed; and none below the seats' roles height. Each start goes to a validator's own route.
+        /// without its stake, or one that is slashed; not one the other seats do not hear from; and none below the height from which keys count their
+        /// holders by the seats. Each start goes to a validator's own route.
         /// </summary>
         [Theory]
         [InlineData("a seat", true)]
         [InlineData("no seat", false)]
         [InlineData("asked to leave", false)]
         [InlineData("without its stake", false)]
-        [InlineData("before the seats' roles", false)]
+        [InlineData("not heard", false)]
+        [InlineData("before the height", false)]
         public Task AStartNamingOneTheRegistryDoesNotList_IsJoinedOnlyForASeatThatCounts(string which, bool joined) => WithHeartbeatsLeftOut(10, 9, async () =>
         {
             var priorMigrate = Globals.MigrateFirstHeight;
@@ -369,7 +364,13 @@ namespace VerifiedXCore.Tests
                     row.LeaveRequestedAtHeight = 1_700;
                     SeatRows.Upsert(row);
                 }
-                if (which == "before the seats' roles") Globals.SeatRolesHeight = 1_752;
+                if (which == "not heard")
+                {
+                    var set = ValidatorSeats.SetInForceAt(1_751)!;
+                    set.SilentMembers = new List<string> { named.Address };
+                    DbContext.DB_BtcAttest.GetCollection<SeatSetRow>(ValidatorSeats.SetsCollection).Upsert(set);
+                }
+                if (which == "before the height") Globals.KeyHoldersBySeatHeight = 1_752;
                 Globals.ValidatorAddress = _seats[0].Address;
                 Assert.Null(VBTCValidatorRegistry.GetValidator(named.Address));
                 Assert.Equal(joined, FrostDkgAttestation.EligibleAtTip().Any(v => v.ValidatorAddress == named.Address));

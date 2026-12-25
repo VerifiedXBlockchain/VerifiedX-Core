@@ -334,11 +334,6 @@ namespace VerifiedXCore.Bitcoin.Services
             /// <summary>Left out for the Round 2 upload budget (<see cref="UploadBudgetLeftOutFailure"/>): comes back sent the whole set.</summary>
             UploadBudget,
             /// <summary>
-            /// A seat that no recent block carries a heartbeat of (<see cref="VerifiedXCore.Bitcoin.FROST.UnlistedSeats"/>), out from the first attempt on, or
-            /// from when that is so: validators of an earlier version refuse a start that names one, so none is named while the floor holds without it.
-            /// </summary>
-            NotListed,
-            /// <summary>
             /// It had no room for the ceremony (<see cref="DkgAttempt.Busy"/>): it is asked once more, and comes last if it has none then
             /// (<see cref="StayedFull"/>). Once the fee is paid, it is asked first for some attempts more.
             /// </summary>
@@ -719,8 +714,6 @@ namespace VerifiedXCore.Bitcoin.Services
         /// falls short names the fee that would have been enough (<see cref="FrostDkgRun.PriorityFeeThatWins"/>).
         ///
         /// <paramref name="feeGoodFor"/>: for how many seconds yet a fee that its owner signed beforehand can be sent; null for one that is signed when it is paid.
-        /// <paramref name="unlistedFromTheStart"/>: the seats no recent block carries a heartbeat of take part from the first attempt on, for a
-        /// ceremony that needs them for more than their number.
         /// </summary>
         public static async Task<FrostDkgRun> CoordinateDKGCeremony(
             string ceremonyId,
@@ -735,8 +728,7 @@ namespace VerifiedXCore.Bitcoin.Services
             Func<Task<bool>>? payPriorityFee = null,
             Func<bool>? stillWanted = null,
             decimal? priorityFee = null,
-            Func<long>? feeGoodFor = null,
-            bool unlistedFromTheStart = false)
+            Func<long>? feeGoodFor = null)
         {
             var run = new FrostDkgRun();
             if (!FrostLibraryGate.Ready) { run.Error = FrostLibraryGate.Unavailable; return run; }
@@ -765,20 +757,11 @@ namespace VerifiedXCore.Bitcoin.Services
             var droppedForRoom = new HashSet<string>(StringComparer.Ordinal); // dropped for want of room, and nothing else
             var tookTheStart = new HashSet<string>(StringComparer.Ordinal); // had no room after it, since the fee was paid if it was
             var now = TimeUtil.GetTime();
-            // Read again before every attempt: the last heartbeat of one may fall out of the recent blocks meanwhile. Once each: one the floor needs stays.
-            var satOutUnlisted = new HashSet<string>(StringComparer.Ordinal);
-            void SitOutTheUnlisted()
-            {
-                if (unlistedFromTheStart || VerifiedXCore.Bitcoin.FROST.UnlistedSeats.At(Globals.LastBlock?.Height ?? -1) is not { Count: > 0 } unlisted) return;
-                foreach (var v in participants.Where(v => unlisted.ContainsKey(v.ValidatorAddress) && satOutUnlisted.Add(v.ValidatorAddress)))
-                    sittingOut.TryAdd(v.ValidatorAddress, (DkgSitsOut.NotListed, "no recent block carries a heartbeat of it, and the ceremony did without it", 0));
-            }
-            SitOutTheUnlisted();
             foreach (var v in participants)
                 if (RecentDkgFailures.TryGetValue(v.ValidatorAddress, out var known) && known.Until > now)
                     sittingOut[v.ValidatorAddress] = (DkgSitsOut.FailedLately, $"failed a recent key ceremony ({known.Reason})", 0); // before the first attempt
             if (sittingOut.Count > 0)
-                LogUtility.Log($"[FROST MPC] {sittingOut.Count} validator(s) failed a recent key ceremony, or have no heartbeat in recent blocks, and sit out while the participation floor holds without them: " +
+                LogUtility.Log($"[FROST MPC] {sittingOut.Count} validator(s) failed a recent key ceremony and sit out while the participation floor holds without them: " +
                     string.Join(", ", sittingOut.Keys), "FrostMPCService.CoordinateDKGCeremony");
             var noted = new HashSet<string>(StringComparer.Ordinal);       // failed this ceremony unshown: counted once for it
             var feeThatWins = new Dictionary<string, decimal>(StringComparer.Ordinal); // where every place is taken: the fee each named last
@@ -819,7 +802,7 @@ namespace VerifiedXCore.Bitcoin.Services
             // for those that do not see it mined yet. Where the attempts are too few for that from the start (an owner's few signed
             // ones), they are used as they come.
             var fewAttempts = attempts - 1 - spare < 4;
-            var order = fewAttempts ? new[] { DkgSitsOut.UploadBudget, DkgSitsOut.NotListed, DkgSitsOut.AtAnotherTip, DkgSitsOut.AskedForFee, DkgSitsOut.NoRoom, DkgSitsOut.FailedLately, DkgSitsOut.StayedFull } : Enum.GetValues<DkgSitsOut>();
+            var order = fewAttempts ? new[] { DkgSitsOut.UploadBudget, DkgSitsOut.AtAnotherTip, DkgSitsOut.AskedForFee, DkgSitsOut.NoRoom, DkgSitsOut.FailedLately, DkgSitsOut.StayedFull } : Enum.GetValues<DkgSitsOut>();
             // When one that sits out comes back, the lowest first (DkgSitsOut).
             (int Turn, int Times, int Since) ComesBack(string address, DkgSitsOut why, int since)
             {
@@ -976,7 +959,6 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 SomebodyCountsNoMore();
                 participants = everyone.Where(v => !run.Excluded.ContainsKey(v.ValidatorAddress)).ToList();
-                SitOutTheUnlisted();
                 var back = new List<KeyValuePair<string, (DkgSitsOut Why, string Reason, int Attempt)>>();
                 var shortfall = ShortfallOf(participants.Count - sittingOut.Count);
                 foreach (var next in sittingOut.Where(sits => !atItsMost.ContainsKey(sits.Key) && !(CountsAsLost(sits.Key) && AskedForLongEnough(sits.Key))).GroupBy(sits => ComesBack(sits.Key, sits.Value.Why, sits.Value.Attempt)).OrderBy(group => group.Key).ToList())

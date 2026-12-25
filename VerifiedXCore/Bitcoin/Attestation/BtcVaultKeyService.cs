@@ -175,26 +175,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             // Every re-key's key signs with the same share of its holders; the ceremony names the vault it is for.
             // The new key's UID begins with what the chain fixed for it (BtcVaultKeys.NextKeyHex); every attempt has its own.
-            async Task<(FrostMPCService.FrostDkgRun Run, string? Error)> Lead(bool unlistedFromTheStart)
-            {
-                var run = await FrostMPCService.CoordinateDKGCeremony(BtcVaultKeys.NewKeyUid(key, me), me, reachable, FrostDkgAttestation.RekeyThresholdPercentAt(tip + 1),
-                    participantShortfall: n => FrostDkgAttestation.PreCeremonyShortfall(n, false, all.Count, share, rekey: true),
-                    rekeyOf: vaultUid, newContractUid: () => BtcVaultKeys.NewKeyUid(key, me), unlistedFromTheStart: unlistedFromTheStart);
-                if (run.Result is not { } made || string.IsNullOrEmpty(run.ContractUID)) return (run, run.Error ?? "the key ceremony did not complete");
-                return (run, FrostDkgAttestation.CeremonyResultError(run.ContractUID!, made.GroupPublicKey, made.TaprootAddress, made.DKGProof, made.ParticipantAddresses, false, me, rekeyOf: vaultUid,
-                    rekeySteppedDown: steppedDown && BtcVaultKeys.RekeySteppedDown(key, made.ParticipantAddresses ?? new List<string>(), tip + 1)));
-            }
-            // With the 80% step it matters who takes part: fewer than all that are reachable may leave the vault no better off, and the floor does not tell. So
-            // the seats no recent block carries a heartbeat of are asked from the start, unless the others alone would do (validators of an earlier version
-            // refuse a start that names one); and where these made no key that does, all are asked after all.
-            var unlisted = UnlistedSeats.At(tip);
-            var listed = reachable.Select(v => v.ValidatorAddress).Where(a => !unlisted.ContainsKey(a)).ToList();
-            var listedWouldDo = FrostDkgAttestation.PreCeremonyShortfall(listed.Count, false, all.Count, share, rekey: true) == null && BtcVaultKeys.RekeySteppedDown(key, listed, tip + 1);
-            var (led, error) = await Lead(steppedDown && !listedWouldDo);
-            if (error != null && steppedDown && listedWouldDo && listed.Count < reachable.Count) (led, error) = await Lead(true);
-            if (error != null) return (false, error);
+            var run = await FrostMPCService.CoordinateDKGCeremony(BtcVaultKeys.NewKeyUid(key, me), me, reachable, FrostDkgAttestation.RekeyThresholdPercentAt(tip + 1),
+                participantShortfall: n => FrostDkgAttestation.PreCeremonyShortfall(n, false, all.Count, share, rekey: true),
+                rekeyOf: vaultUid, newContractUid: () => BtcVaultKeys.NewKeyUid(key, me));
+            var result = run.Result;
+            if (result == null || string.IsNullOrEmpty(run.ContractUID)) return (false, run.Error ?? "the key ceremony did not complete");
+            var resultError = FrostDkgAttestation.CeremonyResultError(run.ContractUID!, result.GroupPublicKey, result.TaprootAddress, result.DKGProof, result.ParticipantAddresses, false, me, rekeyOf: vaultUid,
+                rekeySteppedDown: steppedDown && BtcVaultKeys.RekeySteppedDown(key, result.ParticipantAddresses ?? new List<string>(), tip + 1));
+            if (resultError != null) return (false, resultError);
 
-            var rekey = new BtcRekey { ContractUID = vaultUid, DKGProof = led.Result!.DKGProof ?? "" };
+            var rekey = new BtcRekey { ContractUID = vaultUid, DKGProof = result.DKGProof ?? "" };
             var tx = BtcAttestTxValidator.Create(TransactionType.VBTC_V2_VAULT_REKEY, rekey.ToCanonicalJson());
             var (ok, why) = await BtcReportService.SubmitAsync(tx);
             return ok ? (true, tx.Hash) : (false, why);

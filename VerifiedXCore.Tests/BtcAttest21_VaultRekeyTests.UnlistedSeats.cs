@@ -21,19 +21,78 @@ namespace VerifiedXCore.Tests
     {
         /// <summary>
         /// A key due for three days may be replaced by 80% of the seats, if that leaves the vault better off. No recent block carries a
-        /// heartbeat of ten of the sixty seats. The fifty others are enough by number, but a key of theirs has less room than the one it
-        /// replaces and is refused. All sixty answer, so all sixty make it, led by one of the ten. Where a key of the others does (59 of them),
-        /// they are asked alone: validators of an earlier version refuse a start that names the last. Where it does no more as one of them
-        /// fails (51 of 52), all are asked after all, that one once more too.
+        /// heartbeat of eight or ten of the sixty seats, and one of these leads. Where the other seats hear from them all sixty are asked, so the new key
+        /// has the most room there is, also once one that a block does list fails. Where they do not, the others make it alone.
         /// </summary>
         [Theory]
-        [InlineData(50, false, new[] { 60 })]
-        [InlineData(59, false, new[] { 59 })]
-        [InlineData(52, true, new[] { 52, 51, 60, 59 })]
-        public async Task AReKeyThatTakesTheStep_IsMadeByAllSeatsThatAnswer_ListedOrNot(int listed, bool oneFails, int[] expected)
+        [InlineData(50, false, false, new[] { 60 })]
+        [InlineData(52, false, true, new[] { 60, 59 })]
+        [InlineData(52, true, false, new[] { 52 })]
+        public Task AReKeyThatTakesTheStep_IsMadeByAllSeatsThatTheOthersHear(int listed, bool silent, bool oneFails, int[] expected) =>
+            WithSixtySeats(listed, silent, dueFor: FrostDkgAttestation.RekeyStepAfterBlocks, async (vault, seats, asked) =>
+            {
+                // 55 holders signing with 31, one of whom is no seat: a room of 3. Fifty give 50 - 20 - 28 = 2, sixty 60 - 20 - 33 = 7.
+                var key = BtcAttestStore.ScriptRowForVault(vault)!;
+                Assert.Equal(listed > 50, BtcVaultKeys.RekeySteppedDown(key, seats.Take(listed).Select(s => s.Address), Tip + 1));
+                // With eight of the sixty silent for too long a key of all sixty is worse than the old one.
+                Assert.Equal(!silent, BtcVaultKeys.RekeySteppedDown(key, seats.Select(s => s.Address), Tip + 1));
+
+                Assert.Equal(new[] { vault }, await Lead(vault, seats, silent ? seats[0] : seats[59]));
+
+                Assert.Equal(expected, asked);
+                await Apply(Tip + 1, TransactionData.GetPool().FindAll().Single(t => t.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY));
+                var current = BtcAttestStore.ScriptRowForVault(vault)!;
+                Assert.Equal((1, expected[^1]), (current.Generation, current.Holders.Count));
+            }, attempt => oneFails ? new[] { (0, "refused the DKG start (HTTP 403)", false) } : Array.Empty<(int, string, bool)>());
+
+        /// <summary>
+        /// Four of the sixty seats have been silent for longer than a key waits for a holder, the others said so, and they answer a leader all the same. A
+        /// key with them has less room than one needs, and was due again at the next look at the keys, time after time. The re-key goes on
+        /// without them while three of the others have no room for it at first, and its key is not due. With eight so silent the others are too few:
+        /// the key stays due, and no ceremony makes another that is due at once.
+        /// </summary>
+        [Theory]
+        [InlineData(56, new[] { 56, 56 })]
+        [InlineData(52, new int[0])]
+        public Task AReKeyIsMadeWithoutSeatsTheOthersDoNotHear_AndItsKeyIsNotDueAgain(int listed, int[] expected) =>
+            WithSixtySeats(listed, silent: true, dueFor: 100, async (vault, seats, asked) =>
+            {
+                await Lead(vault, seats, seats[0]);
+
+                Assert.Equal(expected, asked);
+                var rekey = TransactionData.GetPool().FindAll().SingleOrDefault(t => t.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY);
+                Assert.Equal(expected.Length > 0, rekey != null);
+                if (rekey == null) return;
+                await Apply(Tip + 1, rekey);
+                await Apply((Tip / BtcVaultKeys.HealthCheckBlocks + 1) * BtcVaultKeys.HealthCheckBlocks);
+                var current = BtcAttestStore.ScriptRowForVault(vault)!;
+                Assert.Equal((1, 56, 56, 0L), (current.Generation, current.Holders.Count, current.HealthyHolders, current.RekeyDueSinceVfxHeight));
+            }, attempt => attempt == 1 ? new[] { (0, "refused the DKG start (HTTP 429)", true), (1, "refused the DKG start (HTTP 429)", true), (2, "refused the DKG start (HTTP 429)", true) } : Array.Empty<(int, string, bool)>());
+
+        private static Task<List<string>> Lead(string vault, List<V> seats, V me)
+        {
+            Assert.Contains(me.Address, BtcVaultKeyService.Eligible(Tip));
+            Globals.ValidatorAddress = me.Address;
+            AccountData.GetAccounts().InsertSafe(new Account { Address = me.Address, PublicKey = me.Pub, PrivateKey = "0" + me.Key.secret.ToString("x"), Balance = 5_000M });
+            // Whose turn it is goes by the block the key fell due in: one shortly before that gives it to this one.
+            var key = BtcAttestStore.ScriptRowForVault(vault)!;
+            while (!BtcVaultKeyService.HoldsTurn(vault, me.Address, Tip))
+            {
+                key.RekeyDueSinceVfxHeight--;
+                BtcAttestStore.SaveScript(key);
+            }
+            return BtcVaultKeyService.TickAsync(me.Address, Tip);
+        }
+
+        /// <summary>
+        /// Sixty seats, of which the last recent block carries the heartbeats of the <paramref name="listed"/> first. The seats did not hear from the others
+        /// either if these are <paramref name="silent"/>. A vault's key is due for <paramref name="dueFor"/> blocks. The network answers a
+        /// leader with what <paramref name="failing"/> says of an attempt: which seat fails, why, and whether for want of room.
+        /// </summary>
+        private async Task WithSixtySeats(int listed, bool silent, long dueFor, Func<string, List<V>, List<int>, Task> test, Func<int, (int Seat, string Why, bool NoRoom)[]> failing)
         {
             var prior = (Globals.RekeyFloorStepHeight, Globals.SweepAndStepAgreeHeight, Globals.VaultKeyPairHeight, Globals.SeatPopulationHeight, Globals.SeatRolesHeight, Globals.SeatChangePointBlocks,
-                Globals.RekeyBudgetBlocks, Globals.CeremonyLivenessHeight, Globals.ValidatorAddress);
+                Globals.RekeyBudgetBlocks, Globals.CeremonyLivenessHeight, Globals.ValidatorAddress, Globals.KeyHoldersBySeatHeight, Globals.VbtcV2DkgAttestationHeight, Globals.IsChainSynced);
             try
             {
                 await Start();
@@ -46,36 +105,35 @@ namespace VerifiedXCore.Tests
                     Height = height, Hash = $"h{height}-{Guid.NewGuid():N}",
                     Transactions = of.Select(s => SignedBy(s, s.Address, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, new { ValidatorAddress = s.Address, IPAddress = IpOf(s), FrostPublicKey = s.Pub, IsS3C = false })).ToList(),
                 });
-                Heartbeats(Tip - 1_500, seats);
+                var last = Tip - (silent ? Globals.SeatWatchBlocks + 800 : 1_500);
+                Heartbeats(last, seats);
                 Heartbeats(Tip - 100, seats.Take(listed));
                 foreach (var s in seats)
                 {
                     StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = s.Address, Balance = 5_000M, Nonce = 0 });
-                    DbContext.DB_BtcAttest.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection)
-                        .Upsert(new ValidatorSeatRow { Address = s.Address, State = SeatState.Seat, LastSignOfLifeHeight = Tip - 1_500, LastIPAddress = IpOf(s) });
+                    DbContext.DB_BtcAttest.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection).Upsert(new ValidatorSeatRow
+                    {
+                        Address = s.Address, State = SeatState.Seat, LastSignOfLifeHeight = seats.IndexOf(s) < listed ? Tip - 100 : last, LastIPAddress = IpOf(s),
+                    });
                 }
-                DbContext.DB_BtcAttest.GetCollection<SeatSetRow>(ValidatorSeats.SetsCollection)
-                    .Upsert(new SeatSetRow { ChangePointHeight = Tip, Members = seats.Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal).ToList(), Reference = 60 });
+                DbContext.DB_BtcAttest.GetCollection<SeatSetRow>(ValidatorSeats.SetsCollection).Upsert(new SeatSetRow
+                {
+                    ChangePointHeight = Tip, Members = seats.Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal).ToList(), Reference = 60,
+                    SilentMembers = silent ? seats.Skip(listed).Select(s => s.Address).ToList() : new List<string>(),
+                });
                 (Globals.SeatPopulationHeight, Globals.SeatRolesHeight, Globals.SeatChangePointBlocks, Globals.RekeyBudgetBlocks) = (Tip, Tip + 1, 100_000, 200);
                 (Globals.RekeyFloorStepHeight, Globals.SweepAndStepAgreeHeight, Globals.VaultKeyPairHeight, Globals.CeremonyLivenessHeight) = (1, 1, 1, 1);
+                (Globals.KeyHoldersBySeatHeight, Globals.VbtcV2DkgAttestationHeight) = (1, 1);
                 Globals.LastBlock.Hash = "tip" + Guid.NewGuid().ToString("N");
                 Globals.IsChainSynced = true;
                 VBTCValidatorRegistry.InvalidateCache();
                 BaseSignerSetPolicy.ForgetContacts();
 
-                // 55 holders signing with 31, one of whom is no seat: a room of 3. Fifty give 50 - 20 - 28 = 2, sixty 60 - 20 - 33 = 7.
                 var key = BtcAttestStore.ScriptRowForVault(vault.Uid)!;
                 key.Holders = seats.Take(54).Append(NewKey()).Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal).ToList();
-                (key.MinSigners, key.RekeyDueSinceVfxHeight) = (31, Tip - FrostDkgAttestation.RekeyStepAfterBlocks);
+                (key.MinSigners, key.RekeyDueSinceVfxHeight) = (31, Tip - dueFor);
                 BtcAttestStore.SaveScript(key);
-                Assert.False(BtcVaultKeys.RekeySteppedDown(key, seats.Take(50).Select(s => s.Address), Tip + 1));
-                Assert.Equal(listed > 50, BtcVaultKeys.RekeySteppedDown(key, seats.Take(listed).Select(s => s.Address), Tip + 1));
-                if (oneFails) Assert.False(BtcVaultKeys.RekeySteppedDown(key, seats.Take(listed).Skip(1).Select(s => s.Address), Tip + 1));
-                Assert.True(BtcVaultKeys.RekeySteppedDown(key, seats.Select(s => s.Address), Tip + 1));
 
-                var me = seats[59];
-                Globals.ValidatorAddress = me.Address;
-                AccountData.GetAccounts().InsertSafe(new Account { Address = me.Address, PublicKey = me.Pub, PrivateKey = "0" + me.Key.secret.ToString("x"), Balance = 5_000M });
                 var asked = new List<int>();
                 using var reachable = new FrostDkgCreationRoomTests.Reachable();
                 FrostMPCService.RecentDkgFailures.Clear();
@@ -83,30 +141,27 @@ namespace VerifiedXCore.Tests
                 FrostMPCService.AttemptRunnerForTests = (uid, _, participants, _, _) =>
                 {
                     asked.Add(participants.Count);
-                    if (oneFails && participants.Any(p => p.ValidatorAddress == seats[0].Address))
+                    var failed = new FrostMPCService.DkgAttempt { Error = "some did not join" };
+                    foreach (var (seat, why, noRoom) in failing(asked.Count))
                     {
-                        var failed = new FrostMPCService.DkgAttempt { Error = "one did not join" };
-                        failed.Failed[seats[0].Address] = "refused the DKG start (HTTP 403)";
-                        return Task.FromResult(failed);
+                        if (participants.All(p => p.ValidatorAddress != seats[seat].Address)) continue;
+                        failed.Failed[seats[seat].Address] = why;
+                        if (noRoom) failed.Busy.Add(seats[seat].Address);
                     }
+                    if (failed.Failed.Count > 0) return Task.FromResult(failed);
+                    var leader = Globals.ValidatorAddress;
                     var (threshold, canonical) = (FrostDkgAttestation.PairThreshold(participants.Count), FrostDkgAttestation.Canonical(participants.Select(p => p.ValidatorAddress)));
                     var groupKey = Convert.ToHexString(new NBitcoin.Key().PubKey.ToBytes()[1..]).ToLowerInvariant();
                     var address = FrostDkgAttestation.DeriveTaprootAddress(groupKey, FrostDkgAttestation.ConsensusNetwork)!;
                     var package = FrostDkgAttestation.KeyPackageHash("package of " + uid);
-                    var message = FrostDkgAttestation.Message(uid, groupKey, address, me.Address, threshold, canonical, vault.Uid, package);
+                    var message = FrostDkgAttestation.Message(uid, groupKey, address, leader, threshold, canonical, vault.Uid, package);
                     var words = seats.Where(s => canonical.Contains(s.Address)).Select(s => new FrostDkgAttestation.Attestation { ValidatorAddress = s.Address, Signature = VerifiedXCore.Services.SignatureService.CreateSignature(message, s.Key, s.Pub) });
                     return Task.FromResult(new FrostMPCService.DkgAttempt
                     {
-                        Result = new FrostDKGResult { SmartContractUID = uid, GroupPublicKey = groupKey, TaprootAddress = address, ParticipantAddresses = canonical, DKGProof = FrostDkgAttestation.BuildProof(uid, groupKey, address, me.Address, threshold, canonical, words, package) },
+                        Result = new FrostDKGResult { SmartContractUID = uid, GroupPublicKey = groupKey, TaprootAddress = address, ParticipantAddresses = canonical, DKGProof = FrostDkgAttestation.BuildProof(uid, groupKey, address, leader, threshold, canonical, words, package) },
                     });
                 };
-
-                Assert.Equal(new[] { vault.Uid }, await BtcVaultKeyService.TickAsync(me.Address, Tip));
-
-                Assert.Equal(expected, asked);
-                await Apply(Tip + 1, TransactionData.GetPool().FindAll().Single(t => t.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY));
-                var current = BtcAttestStore.ScriptRowForVault(vault.Uid)!;
-                Assert.Equal((1, expected[^1]), (current.Generation, current.Holders.Count));
+                await test(vault.Uid, seats, asked);
             }
             finally
             {
@@ -116,7 +171,7 @@ namespace VerifiedXCore.Tests
                 VBTCValidatorRegistry.InvalidateCache();
                 BaseSignerSetPolicy.ForgetContacts();
                 (Globals.RekeyFloorStepHeight, Globals.SweepAndStepAgreeHeight, Globals.VaultKeyPairHeight, Globals.SeatPopulationHeight, Globals.SeatRolesHeight, Globals.SeatChangePointBlocks,
-                    Globals.RekeyBudgetBlocks, Globals.CeremonyLivenessHeight, Globals.ValidatorAddress) = prior;
+                    Globals.RekeyBudgetBlocks, Globals.CeremonyLivenessHeight, Globals.ValidatorAddress, Globals.KeyHoldersBySeatHeight, Globals.VbtcV2DkgAttestationHeight, Globals.IsChainSynced) = prior;
             }
         }
     }

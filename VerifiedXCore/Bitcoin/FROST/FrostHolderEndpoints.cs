@@ -110,9 +110,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         {
             var found = new List<VBTCValidator>();
             var rows = Rows();
-            var inactive = holders.Where(a => active.All(r => r.ValidatorAddress != a)).OrderBy(a => a, StringComparer.Ordinal).ToList();
-            var onChain = new Lazy<Dictionary<string, string>>(() => UnlistedSeats.AddressesOnChain(inactive, Globals.LastBlock?.Height ?? -1));
-            foreach (var holder in inactive)
+            foreach (var holder in holders.Where(a => active.All(r => r.ValidatorAddress != a)).OrderBy(a => a, StringComparer.Ordinal))
             {
                 // Where the holder itself said it is comes first: it is said after the holder left, and the node list
                 // still holds where it validated.
@@ -120,7 +118,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 var ip = row is { AnnouncedAt: > 0 } ? row.IPAddress
                     : Globals.NetworkValidators.TryGetValue(holder, out var known) && !string.IsNullOrEmpty(known.IPAddress)
                     ? known.IPAddress
-                    : row?.IPAddress ?? onChain.Value.GetValueOrDefault(holder);
+                    : row?.IPAddress ?? VerifiedXCore.Services.ValidatorSeats.Row(holder)?.LastIPAddress;
                 if (!string.IsNullOrEmpty(ip))
                     found.Add(new VBTCValidator { ValidatorAddress = holder, IPAddress = ip, IsActive = true });
             }
