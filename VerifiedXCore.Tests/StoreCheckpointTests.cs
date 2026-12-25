@@ -297,8 +297,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// LiteDB's own checkpoint waits a minute for a read under way, and everything else behind it. A read of three stores
-        /// with long logs that lasts ten seconds holds up neither the blocks nor the other reads and commits of those stores,
-        /// and the logs are moved once it ends.
+        /// with long logs that lasts ten seconds holds up neither the blocks nor the other reads and commits of those stores, but
+        /// for the one second a minute a long log is given, and the logs are moved once it ends.
         /// </summary>
         [Fact]
         public async Task AReadThatLastsTenSeconds_HoldsUpNoBlock_AndTheLogsAreMovedAfterwards()
@@ -345,7 +345,8 @@ namespace VerifiedXCore.Tests
             end();
             var figures = $"{blocks.Count} blocks, longest {blocks.Max():0} ms, median {blocks.OrderBy(x => x).ElementAt(blocks.Count / 2):0} ms; step longest {steps.Max():0} ms, median {steps.OrderBy(x => x).ElementAt(steps.Count / 2):0} ms; another commit and read, longest {longest.TotalMilliseconds:0} ms";
             _output.WriteLine(figures);
-            Assert.True(blocks.Count >= 3 && steps.Max() < 1_000 && longest.TotalMilliseconds < 1_000, figures);
+            Assert.True(blocks.Count >= 3 && steps.Max() < 2_000 && longest.TotalMilliseconds < 2_000, figures);
+            Assert.True(steps.Count(x => x > 500) + blocks.Count(x => x > 1_000) <= 1, figures);
             Assert.True(StateTreiStatusService.IsSynced());
             Assert.False(StateTreiStatusService.NeedsRepair());
             Assert.Equal(1M, Received());
@@ -455,6 +456,48 @@ namespace VerifiedXCore.Tests
             Volatile.Write(ref stop, true);
             readers.ForEach(x => x.Join());
             Assert.True(moved);
+            Assert.Equal(50, Rows(db).Count());
+        }
+
+        /// <summary>
+        /// Reads of a tenth of a second each, one of them always under way: the short waits never get past them. A long log is
+        /// moved all the same, and no read waits longer than it may be held up.
+        /// </summary>
+        [Fact]
+        public void LongReadsThatOverlapWithoutAGap_DoNotKeepALongLog()
+        {
+            var (db, file) = (DbContext.DB_DNR, FileOf(DbContext.RSRV_DB_DNR));
+            (StoreCheckpoint.DuePages, StoreCheckpoint.LongPages, StoreCheckpoint.AgainAfter) = (10, 40, TimeSpan.FromMilliseconds(100));
+            Commits(db, 60);
+            Assert.Null(StoreCheckpoint.OnDisk(db));
+            var (stop, slowest) = (false, 0L);
+            var readers = Enumerable.Range(0, 4).Select(i => new Thread(() =>
+            {
+                Thread.Sleep(25 * i);
+                while (!Volatile.Read(ref stop))
+                {
+                    var began = System.Diagnostics.Stopwatch.StartNew();
+                    using var read = Rows(db).FindAll().GetEnumerator();
+                    read.MoveNext();
+                    if (began.ElapsedMilliseconds > Volatile.Read(ref slowest)) Volatile.Write(ref slowest, began.ElapsedMilliseconds);
+                    Thread.Sleep(100);
+                }
+            }) { IsBackground = true }).ToList();
+            readers.ForEach(x => x.Start());
+            Thread.Sleep(200);
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            var moved = 0;
+            while (clock.Elapsed < TimeSpan.FromSeconds(3))
+            {
+                StoreCheckpoint.StepAll();
+                if (LogPages(file) == 0) { moved++; Commits(db, 60); Assert.Null(StoreCheckpoint.OnDisk(db)); }
+                Thread.Sleep(20);
+            }
+            Volatile.Write(ref stop, true);
+            readers.ForEach(x => x.Join());
+            _output.WriteLine($"moved {moved} times in 3 s, a read waited {slowest} ms at the most");
+            Assert.True(moved >= 1);
+            Assert.True(slowest < 1_500, $"{slowest} ms");
             Assert.Equal(50, Rows(db).Count());
         }
 

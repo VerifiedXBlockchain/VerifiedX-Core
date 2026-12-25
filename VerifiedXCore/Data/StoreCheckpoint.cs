@@ -31,6 +31,12 @@ namespace VerifiedXCore.Data
         internal static long LongPages = 10_000;
         /// <summary>How long a store is held up at a time: while its lock is waited for, and while its writer finishes under it.</summary>
         internal static TimeSpan HoldUp = TimeSpan.FromMilliseconds(20);
+        /// <summary>
+        /// Once in <see cref="LongHoldUpEvery"/>, for all stores together, one whose long log could not be moved is held up for this
+        /// long: reads that overlap without a gap never let it go within <see cref="HoldUp"/>, though each of them ends.
+        /// </summary>
+        internal static TimeSpan LongHoldUp = TimeSpan.FromSeconds(1);
+        internal static TimeSpan LongHoldUpEvery = TimeSpan.FromMinutes(1);
         /// <summary>What all stores together may cost a block without a checkpoint to show for it, and how long a long log is tried for.</summary>
         internal static TimeSpan StepWait = TimeSpan.FromMilliseconds(60);
         /// <summary>
@@ -65,6 +71,7 @@ namespace VerifiedXCore.Data
             public DateTime SaidAt;
             public long SaidLongAt;
             public (long File, DateTime Since)? Stuck;
+            public bool LongStayed;
             public string LogPath => System.IO.Path.Combine(System.IO.Path.GetDirectoryName(Path!) ?? "", $"{System.IO.Path.GetFileNameWithoutExtension(Path)}-log{System.IO.Path.GetExtension(Path)}");
             public long LogFileBytes { get { var log = new FileInfo(LogPath); return log.Exists ? log.Length : 0; } }
             public Inside? Inside;
@@ -201,11 +208,12 @@ namespace VerifiedXCore.Data
         /// it never throws. No read or commit of the store is held up for longer than <see cref="HoldUp"/> at a time by the
         /// wait for it.
         /// </summary>
-        internal static string? Try(LiteDatabase? db, TimeSpan? wait = null) => Try(db, wait ?? DurableWait, wait ?? DurableWait, out _);
+        internal static string? Try(LiteDatabase? db, TimeSpan? wait = null) => Try(db, wait ?? DurableWait, wait ?? DurableWait, out _, HoldUp);
 
         /// <param name="wait">For how long it is tried again when something other than a read is in the way.</param>
         /// <param name="readWait">The same while a read is under way.</param>
-        private static string? Try(LiteDatabase? db, TimeSpan wait, TimeSpan readWait, out bool heldByRead)
+        /// <param name="hold">For how long the first try holds the store up; those after it <see cref="HoldUp"/>.</param>
+        private static string? Try(LiteDatabase? db, TimeSpan wait, TimeSpan readWait, out bool heldByRead, TimeSpan hold)
         {
             heldByRead = false;
             if (db == null) return "it is not open";
@@ -217,7 +225,8 @@ namespace VerifiedXCore.Data
                 while (true)
                 {
                     if (store.Lost) return "it was closed: what it read could no longer be trusted";
-                    var why = Once(db, store, out heldByRead, out var final);
+                    var why = Once(db, store, hold, out heldByRead, out var final);
+                    hold = HoldUp;
                     if (why == null || final || clock.Elapsed >= (heldByRead ? readWait : wait)) return why;
                     Thread.Sleep(10);
                 }
@@ -226,7 +235,7 @@ namespace VerifiedXCore.Data
         }
 
         /// <summary>One try. Final: another would not end otherwise.</summary>
-        private static string? Once(LiteDatabase db, Known store, out bool heldByRead, out bool final)
+        private static string? Once(LiteDatabase db, Known store, TimeSpan hold, out bool heldByRead, out bool final)
         {
             (heldByRead, final) = (false, false);
             string? lost = null;
@@ -234,14 +243,15 @@ namespace VerifiedXCore.Data
             {
                 var inside = InsideOf(db, store);
                 SeenIdle(inside, HoldUp);                                // a late writer is waited for before anybody is held up
-                if (!inside.Lock.TryEnterWriteLock(HoldUp)) { heldByRead = true; return "a read of it is under way"; }
+                var held = System.Diagnostics.Stopwatch.StartNew();
+                if (!inside.Lock.TryEnterWriteLock(hold)) { heldByRead = true; return "a read of it is under way"; }
                 try
                 {
                     // Alone with the store: nothing is added to the queue, and no page belongs to a read.
                     var before = default(Reading);
                     try
                     {
-                        if (!SeenIdle(inside, HoldUp)) return "its log writer has not caught up";
+                        if (!SeenIdle(inside, hold - held.Elapsed > HoldUp ? hold - held.Elapsed : HoldUp)) return "its log writer has not caught up";
                         before = Read(db);
                         if (before.PagesInUse != 0 && before.LogBytes != 0) return "a page of it is still being written or read";
                         BeforeCheckpointForTests?.Invoke(db);
@@ -307,7 +317,7 @@ namespace VerifiedXCore.Data
         /// write that was not finished, and the shutdown is then not clean.
         /// </summary>
         internal static string? Secure(LiteDatabase? db) =>
-            Try(db, DurableWait, StepWait, out var heldByRead) is { } why ? heldByRead ? OnDisk(db) : why : null;
+            Try(db, DurableWait, StepWait, out var heldByRead, HoldUp) is { } why ? heldByRead ? OnDisk(db) : why : null;
 
         /// <summary>As <see cref="Secure"/>, for a write nothing may go on without.</summary>
         internal static void Require(LiteDatabase? db)
@@ -380,6 +390,7 @@ namespace VerifiedXCore.Data
         internal static void Step(LiteDatabase? db) => StepTook(db);
 
         private static DateTime _patientAgain;
+        private static DateTime _longHoldUpAgain;
 
         /// <summary>Waits for the writer of a long log. Null when it has caught up.</summary>
         private static string? WaitForWriter(LiteDatabase db, long pages)
@@ -418,7 +429,14 @@ namespace VerifiedXCore.Data
                 try
                 {
                     var wait = isLong ? StepWait : TimeSpan.Zero;
-                    var why = Try(db, wait, wait, out _);
+                    var hold = HoldUp;
+                    if (isLong && store.LongStayed && DateTime.UtcNow >= _longHoldUpAgain)
+                    {
+                        hold = LongHoldUp;
+                        _longHoldUpAgain = DateTime.UtcNow + LongHoldUpEvery;
+                    }
+                    var why = Try(db, wait, wait, out _, hold);
+                    store.LongStayed = isLong && why != null;
                     store.NotBefore = why == null ? default : DateTime.UtcNow + AgainAfter;
                     if (why != null && DateTime.UtcNow - store.SaidAt > TimeSpan.FromMinutes(10))
                     {
@@ -436,7 +454,8 @@ namespace VerifiedXCore.Data
         /// Between two blocks, for every store: after a block's state is applied and recorded, with the block lock (or a
         /// rebuild's or a restore's hold on the state) still held, so nothing writes to the state's stores. Stores that are
         /// busy cost the block <see cref="StepWait"/> together, not each: the next step begins with the store behind the one that
-        /// used that up. A log that is long because the disk is slow costs one block <see cref="MostPatience"/> at the most.
+        /// used that up. A log that is long because the disk is slow costs one block <see cref="MostPatience"/> at the most, and one
+        /// that is long because it is always read, <see cref="LongHoldUp"/>.
         /// </summary>
         internal static void StepAll()
         {
@@ -459,7 +478,7 @@ namespace VerifiedXCore.Data
         private static int _firstStore;
 
         /// <summary>Tests: as before any step was made.</summary>
-        internal static void ResetStepsForTests() => (_firstStore, _patientAgain) = (0, default);
+        internal static void ResetStepsForTests() => (_firstStore, _patientAgain, _longHoldUpAgain) = (0, default, default);
 
         /// <summary>Every open store, whatever the length of its log (at the start, and after a restore).</summary>
         internal static void All()
