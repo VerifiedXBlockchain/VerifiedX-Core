@@ -399,21 +399,24 @@ namespace VerifiedXCore.Bitcoin.Services
             vault.Features?.FirstOrDefault(f => f != null && f.FeatureName == FeatureName.TokenizationV2)?.FeatureFeatures as TokenizationV2Feature;
 
         /// <summary>
-        /// Whether a wallet record says what the chain's vault says of itself: its deposit address, validators, key, threshold,
-        /// proof, S3C setting and linked contract.
+        /// Whether a wallet record says what the chain's vault says of itself, both in the form a record keeps them: its deposit
+        /// address, validators (each once), key, threshold, S3C setting and linked contract, and no proof.
         /// </summary>
         private static bool RecordMatchesVault(VBTCContractV2 record, SmartContractMain vault)
         {
             var tknz = VaultFeature(vault);
             return tknz != null
-                && (record.ValidatorAddressesSnapshot ?? new List<string>()).SequenceEqual(tknz.ValidatorAddressesSnapshot ?? new List<string>(), StringComparer.Ordinal)
+                // As sets: every reader takes the names as a set (the signers' identifiers come from the sorted list), and a record
+                // written from the vault itself, or of a vault this node made, may hold them in another order.
+                && FROST.FrostDkgAttestation.Canonical(VBTCContractV2.RecordedValidators(record.ValidatorAddressesSnapshot))
+                    .SequenceEqual(FROST.FrostDkgAttestation.Canonical(VBTCContractV2.RecordedValidators(tknz.ValidatorAddressesSnapshot)), StringComparer.Ordinal)
                 && record.RequiredThreshold == tknz.RequiredThreshold
                 && record.ProofBlockHeight == tknz.ProofBlockHeight
-                && string.Equals(record.DepositAddress, tknz.DepositAddress, StringComparison.Ordinal)
-                && string.Equals(record.FrostGroupPublicKey, tknz.FrostGroupPublicKey, StringComparison.Ordinal)
-                && string.Equals(record.DKGProof, tknz.DKGProof, StringComparison.Ordinal)
+                && string.Equals(record.DepositAddress, VBTCContractV2.RecordedText(tknz.DepositAddress), StringComparison.Ordinal)
+                && string.Equals(record.FrostGroupPublicKey, VBTCContractV2.RecordedText(tknz.FrostGroupPublicKey), StringComparison.Ordinal)
+                && string.IsNullOrEmpty(record.DKGProof) // a record keeps none (VBTCContractV2.RecordedValidators)
                 && record.IsS3C == tknz.IsS3C
-                && string.Equals(record.LinkedContractUID ?? "", tknz.LinkedContractUID ?? "", StringComparison.Ordinal);
+                && string.Equals(record.LinkedContractUID ?? "", VBTCContractV2.RecordedLinkedId(tknz.LinkedContractUID) ?? "", StringComparison.Ordinal);
         }
 
         private static bool RecordMayBeRemoved(VBTCContractV2? record, string contractData)
@@ -1149,11 +1152,16 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (sc == null)
                     return await SCLogUtility.LogAndReturn($"Failed to find Smart Contract Data: {scUID}", "VBTCService.TransferOwnership()", false);
 
-                if (sc.Features == null)
+                // A copy whose texts are not whole, or one without the vault's feature (a copy made from a received transfer's code
+                // does not read it): the vault's features are the chain's. The transfer of the former carries the chain's code
+                // (SmartContractService.TransferSmartContract).
+                var features = sc.TextsOnChain || sc.Features?.Exists(f => f?.FeatureName == FeatureName.TokenizationV2) != true
+                    ? ChainVaultForRecord(scUID)?.Features : sc.Features;
+                if (features == null)
                     return await SCLogUtility.LogAndReturn($"Contract has no features: {scUID}", "VBTCService.TransferOwnership()", false);
 
                 // Get TokenizationV2 feature
-                var tknzFeature = sc.Features.Where(x => x.FeatureName == FeatureName.TokenizationV2).Select(x => x.FeatureFeatures).FirstOrDefault();
+                var tknzFeature = features.Where(x => x.FeatureName == FeatureName.TokenizationV2).Select(x => x.FeatureFeatures).FirstOrDefault();
 
                 if (tknzFeature == null)
                     return await SCLogUtility.LogAndReturn($"Contract missing a TokenizationV2 feature: {scUID}", "VBTCService.TransferOwnership()", false);
@@ -2634,13 +2642,14 @@ namespace VerifiedXCore.Bitcoin.Services
 
                                 if (tknzFeature is TokenizationV2Feature tknz)
                                 {
-                                    snapshotAddresses = tknz.ValidatorAddressesSnapshot;
+                                    // Each name once: the chain compares the list with the key ceremony's participants as a set.
+                                    snapshotAddresses = VBTCContractV2.RecordedValidators(tknz.ValidatorAddressesSnapshot);
                                     
                                     // If we didn't have a local contract, fill in from State Trei
                                     if (vbtcContract == null)
                                     {
                                         depositAddress = tknz.DepositAddress;
-                                        totalRegisteredValidators = tknz.ValidatorAddressesSnapshot?.Count ?? 0;
+                                        totalRegisteredValidators = snapshotAddresses.Count;
                                         lastValidatorActivityBlock = tknz.ProofBlockHeight;
                                         SCLogUtility.Log($"Resolved from State Trei — DepositAddress: {depositAddress}, Validators: {totalRegisteredValidators}, ActivityBlock: {lastValidatorActivityBlock}", "VBTCService.CompleteWithdrawal()");
                                     }
@@ -4572,6 +4581,14 @@ namespace VerifiedXCore.Bitcoin.Services
                                     SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: KEPT (not-a-vault-on-chain, but the answer is not certain or the record holds this node's own data) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
                                 continue;
                             }
+                            // A record an earlier build wrote with a proof, a list that repeats names or an overlong text is brought
+                            // to the form a record keeps, from its own fields, once (a record of a vault this node made too).
+                            if (VBTCContractV2.GetContract(scState.SmartContractUID) is { } unbounded && !VBTCContractV2.IsBounded(unbounded))
+                            {
+                                BeforeRecordWriteForTests?.Invoke(scState.SmartContractUID);
+                                if (VBTCContractV2.KeepBounded(unbounded, scState.OwnerAddress))
+                                    SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: BOUNDED (proof dropped, each name once) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
+                            }
                             // A record filled from another contract (a wallet copy whose code gave this vault's id) is filled again
                             // from the vault as the chain has it, when it holds nothing of this node's own.
                             if (!string.IsNullOrEmpty(chainCode) && ChainVaultForRecord(scState.SmartContractUID, chainCode) is { } heldVault
@@ -4626,7 +4643,7 @@ namespace VerifiedXCore.Bitcoin.Services
                             continue;
                         }
 
-                        SmartContractMain.SmartContractData.SaveSmartContract(scMain, null);
+                        SmartContractMain.SmartContractData.SaveReadCopy(scMain, scState.SmartContractUID, scState.ContractData);
 
                         if (isLocalOwner)
                         {
