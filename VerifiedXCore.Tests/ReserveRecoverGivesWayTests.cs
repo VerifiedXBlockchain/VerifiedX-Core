@@ -25,7 +25,7 @@ namespace VerifiedXCore.Tests
     /// them; and the wallet's report of it is in ReserveRecoverWalletAnswerTests. Block validity is unchanged.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class ReserveRecoverGivesWayTests : IDisposable
+    public partial class ReserveRecoverGivesWayTests : IDisposable
     {
         private const long Gate = 1000;
         private readonly string _tempRoot;

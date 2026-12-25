@@ -165,6 +165,31 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A reserve's next call is rated and judged beside its waiting ones without their Data: which call each makes is read once
+        /// while it waits, whatever blocks come meanwhile.
+        /// </summary>
+        [Fact]
+        public void AReservesNextCall_IsRatedAndJudged_WithoutTheDataOfItsWaitingOnes()
+        {
+            static string Call(string function, int i, int chars) => JsonConvert.SerializeObject(new { Function = function, Hash = i.ToString("x64"), Note = new string('p', chars) });
+            void Fill(int chars)
+            {
+                Pool.DeleteAll();
+                for (var i = 0; i < 50; i++) Pool.InsertSafe(Row(TransactionType.RESERVE, i, Call(i % 2 == 0 ? "CallBack()" : "Other()", i, chars), fee: Fee));
+            }
+            foreach (var function in new[] { "CallBack()", "Register()", "Recover()", "Other()" })
+            {
+                var next = Row(TransactionType.RESERVE, 2_000, Call(function, 1_000, 0), fee: Fee);
+                DoesNotGrowWithTheData($"the rating of {function}", Fill, () => Assert.Equal(TransactionRating.A, TransactionRatingService.GetTransactionRating(next).GetAwaiter().GetResult()));
+                DoesNotGrowWithTheData($"the overspend check of {function} after a block", Fill, () =>
+                {
+                    Globals.LastBlock = new Block { Height = Globals.LastBlock.Height + 1 };
+                    Assert.False(TransactionData.DoubleSpendReplayCheck(next).GetAwaiter().GetResult());
+                });
+            }
+        }
+
+        /// <summary>
         /// The waiting token-vote check (a holder's second vote on a topic is refused at admission) finds the keys reading
         /// the votes whole finds, and reads each vote's data once for a tip, not for every later transaction of its sender.
         /// </summary>
