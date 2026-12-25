@@ -472,8 +472,53 @@ namespace VerifiedXCore.Tests
             var token = Assert.IsType<TokenFeature>(entry.Features[1].FeatureFeatures);
             Assert.Equal(("Token", "TKN", icon, (string?)null), (token.TokenName, token.TokenTicker, token.TokenImageBase, token.TokenImageURL));
             Assert.InRange(entry.Properties!.Count, 1_000, 99_999);
-            Assert.All(entry.Properties, p => Assert.Equal(p.Key.Replace("key", "value"), p.Value.Length == 0 ? p.Key.Replace("key", "value") : p.Value));
+            Assert.All(entry.Properties.SkipLast(1), p => Assert.Equal(p.Key.Replace("key", "value"), p.Value));
+            Assert.StartsWith("key ", entry.Properties.Last().Key); // the last may have no value left, but not another's name
             Assert.InRange(Encoding.UTF8.GetByteCount(JsonConvert.SerializeObject(entry)), 1, ContractListEntry.MaxBytes + 8 * 1024);
+        }
+
+        /// <summary>
+        /// A contract that names phases and gives none is listed without that feature: the desktop wallet takes the first phase of each,
+        /// and drops the whole list where there is none. The second's code gives two lists of phases, and the texts of the first
+        /// phase's properties leave no room for the second list.
+        /// </summary>
+        [Theory]
+        [InlineData("GetAllSmartContracts/1", false)]
+        [InlineData("GetAllSmartContracts/1/true/false", false)]
+        [InlineData("GetMintedSmartContracts/1", false)]
+        [InlineData("GetAllSmartContracts/1", true)]
+        [InlineData("GetAllSmartContracts/1/true/false", true)]
+        [InlineData("GetMintedSmartContracts/1", true)]
+        public async Task AFeatureLeftWithNoPhases_IsNotListed_AndTheContractIs(string path, bool cut)
+        {
+            string Code(string body)
+            {
+                var source = NEW29_ContractCodeTests.Source(cut ? CodeOf("phases") : body);
+                if (cut) Assert.Contains("let EvolveStateAProperties = ", source);
+                var powers = Enumerable.Repeat(10, 70).Concat(Enumerable.Range(0, 10).Reverse()).Concat(new[] { 0, 0 }); // the values are 2 to the power long
+                var code = cut
+                    ? new Regex("(let|var) EvolveStateAProperties = \"[^\"]*\"").Replace(source, "var LA = \"\u0001\"\n"
+                        + string.Concat(Enumerable.Range(1, 10).Select(i => $"var L{(char)('A' + i)} = L{(char)('@' + i)} + L{(char)('@' + i)}\n")) + "var EvolveStateAProperties = \"colour:red\"\n"
+                        + string.Concat(powers.Select((power, i) => $"EvolveStateAProperties = EvolveStateAProperties + \"<|>{i}:\" + L{(char)('A' + power)}\n")), 1)
+                        .Replace("let Features = \"0\"", "let Features = \"0:0\"")
+                    : new Regex(@"(function EvolveStates\(\)[^{]*\{\s*)return[^\n]*").Replace(source, "$1return (\"0\")", 1);
+                Assert.NotEqual(source, code);
+                var stored = NEW29_ContractCodeTests.Body(code);
+                Assert.Null(LedgerIntegrityRules.ContractBodyReadRefusal(stored, false, out _));
+                return stored;
+            }
+            var ordinary = Hold(1, false, false, null);
+            var uid = Hold(2, false, false, Code);
+            var asRead = SmartContractMain.ReadStored(SmartContractStateTrei.GetSmartContractState(uid)).Features!;
+            Assert.Equal(cut ? new[] { 2, 2 } : new[] { 0 }, asRead.Select(f => ((List<EvolvingFeature>)f.FeatureFeatures).Count));
+
+            var (answer, _) = await Measured(path);
+
+            var results = answer["Results"]!.ToList();
+            Assert.Equal(new[] { uid, ordinary }, results.Select(r => (string)r["SmartContractUID"]!));
+            Assert.Equal(cut, (bool)results[0]["TextsOnChain"]!);
+            Assert.Equal(cut ? new[] { 2 } : Array.Empty<int>(), results[0]["Features"]!.Select(f => f["FeatureFeatures"]!.Count()));
+            AssertIsAsItReads(results[1], ordinary);
         }
 
         /// <summary>

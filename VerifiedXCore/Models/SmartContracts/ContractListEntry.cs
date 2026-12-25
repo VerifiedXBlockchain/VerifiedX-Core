@@ -34,9 +34,14 @@ namespace VerifiedXCore.Models.SmartContracts
         {
             var asRead = new ContractListEntry(cut: false);
             asRead.GoOver(contract);
-            if (!asRead._over) return;
-            new ContractListEntry(cut: true).GoOver(contract);
-            contract.TextsOnChain = true;
+            if (asRead._over)
+            {
+                new ContractListEntry(cut: true).GoOver(contract);
+                contract.TextsOnChain = true;
+            }
+            // A feature of no states, as some code gives or as the cut can leave, is left out: the desktop wallet takes the first of
+            // each such feature's states, and where one has none it drops the whole list.
+            contract.Features?.RemoveAll(feature => feature?.FeatureFeatures is List<EvolvingFeature> { Count: 0 });
         }
 
         private void GoOver(SmartContractMain contract)
@@ -150,8 +155,9 @@ namespace VerifiedXCore.Models.SmartContracts
             var kept = _cut ? new Dictionary<string, string>(StringComparer.Ordinal) : pairs;
             foreach (var pair in pairs)
             {
-                if (_over || !Takes("", PairBytes)) break;
-                var (key, value) = (Text(pair.Key)!, Text(pair.Value)!);
+                var key = _cut ? TokenAccount.Cut(pair.Key, CutTextChars) : pair.Key;
+                if (_over || !Takes(key, PairBytes)) break; // none under a name that is not its own
+                var value = Text(pair.Value)!;
                 if (_cut) kept.TryAdd(key, value); // one whose cut key is there already is left out
             }
             return kept;
