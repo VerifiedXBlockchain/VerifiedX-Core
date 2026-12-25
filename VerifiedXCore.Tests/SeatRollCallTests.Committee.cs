@@ -62,6 +62,9 @@ namespace VerifiedXCore.Tests
             CasterMembershipStore.InvalidateCache();
         }
 
+        /// <summary>The node's own clock.</summary>
+        private static long _seconds;
+
         private List<Seat> Office => _seats.Take(5).ToList();
 
         /// <summary>
@@ -79,6 +82,7 @@ namespace VerifiedXCore.Tests
             Globals.ValidatorAddress = me.Address;
             VreeService.LocalKey = () => (me.Address, me.Key, me.Pub);
             VreeService.HttpGet = (_, _) => Task.FromResult<string?>(null);
+            SeatRollCallService.Seconds = () => _seconds;
             await RunCommittee(Opens(62) + 3, _ => _seats, Honest);
             Assert.Equal(61, Finality.LastFinal()!.Epoch);
         }
@@ -87,10 +91,11 @@ namespace VerifiedXCore.Tests
         /// Runs the chain through <paramref name="until"/>. Each seat of <paramref name="voting"/> votes for a checkpoint from the newest
         /// justified one, as voting opens or <paramref name="delay"/> blocks later, and this node hears it; the blocks carry what
         /// <paramref name="plan"/> says and what is added to <paramref name="due"/>. This node takes a turn of its vote loop at every block
-        /// but those of <paramref name="noTurn"/>; <paramref name="atTip"/> is asked after each.
+        /// but those of <paramref name="noTurn"/>; <paramref name="atTip"/> is asked after each. A block comes twelve seconds after the one
+        /// before it, or as many as <paramref name="seconds"/> says for its height.
         /// </summary>
         private static async Task RunCommittee(long until, Func<long, IEnumerable<Seat>> voting, Plan plan, Action<long>? atTip = null, Func<Seat, long>? delay = null,
-            Func<long, bool>? noTurn = null, List<(FinalityVotePool.Received Vote, long At)>? due = null)
+            Func<long, bool>? noTurn = null, List<(FinalityVotePool.Received Vote, long At)>? due = null, Func<long, long>? seconds = null)
         {
             due ??= new List<(FinalityVotePool.Received Vote, long At)>();
             for (var h = Globals.LastBlock.Height + 1; h <= until; h++)
@@ -104,6 +109,7 @@ namespace VerifiedXCore.Tests
                     if (votes.Count > 0) due.AddRange(plan(target, votes, h - 1));
                 }
                 var now = due.Where(d => d.At == h).Select(d => d.Vote).ToList();
+                _seconds += seconds?.Invoke(h) ?? 12;
                 await Apply(h, now.Count > 0 ? new[] { VotesTx(now, h) } : Array.Empty<Transaction>());
                 atTip?.Invoke(h);
             }
@@ -285,16 +291,35 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Five seats, this node's among them, are cut off from the others at every second checkpoint until voting for the next has begun.
         /// They hear each other's votes in time, by their own tip, and the committee never gets them. This node had no turn to pass
-        /// them on in, and does not blame the committee.
+        /// them on in, or one as the blocks it missed came in, a second each. It does not blame the committee.
         /// </summary>
-        [Fact]
-        public async Task ANodeThatWasCutOff_DoesNotBlameTheCommittee()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ANodeThatWasCutOff_DoesNotBlameTheCommittee(bool turnWhileCatchingUp)
         {
             await NetworkWithCommittee();
             var cut = _seats.Skip(5).Select(s => s.Address).ToHashSet();
+            static bool Behind(long tip) => FinalityVoteService.TargetEpochAt(tip) is var t && t % 2 == 1 && tip > Opens(t);
             await RunCommittee(Opens(90), _ => _seats, (target, votes, tip) => votes.Where(v => target % 2 == 0 || !cut.Contains(v.Vote.Voter)).Select(v => (v, tip + 2)), NotBlamed,
-                noTurn: tip => FinalityVoteService.TargetEpochAt(tip) is var t && (t % 2 == 1 ? tip > Opens(t) : tip == Opens(t)));
+                noTurn: tip => Behind(tip) && !(turnWhileCatchingUp && FinalityVoteService.TargetEpochAt(tip - 6) == FinalityVoteService.TargetEpochAt(tip)), seconds: h => Behind(h - 1) ? 1 : 12);
             Assert.Equal(61, Finality.LastFinal()!.Epoch);
+        }
+
+        /// <summary>
+        /// Five seats, this node's among them, are cut off at one checkpoint, and the committee never gets their votes for it. Four of
+        /// them stay away after that. It carries the six votes a checkpoint it gets, one fewer than needed: not a proof against it,
+        /// though the five are more than a third of the voters.
+        /// </summary>
+        [Fact]
+        public async Task ANodeThatWasCutOffOnce_DoesNotBlameTheCommittee_InTheOutageAfter()
+        {
+            await NetworkWithCommittee();
+            var cut = _seats.Skip(5).Select(s => s.Address).ToHashSet();
+            await RunCommittee(Opens(75), t => t <= 64 ? _seats : _seats.Take(6), (target, votes, tip) => votes.Where(v => target != 64 || !cut.Contains(v.Vote.Voter)).Select(v => (v, tip + 2)), NotBlamed,
+                noTurn: tip => tip > Opens(64) && tip <= Opens(65));
+            Assert.True(Finality.LastJustified()!.Epoch <= 64);
+            Assert.True((await Probe(Office)).Ack);
         }
 
         /// <summary>

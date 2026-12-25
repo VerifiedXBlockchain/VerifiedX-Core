@@ -28,8 +28,13 @@ namespace VerifiedXCore.Services
         private static readonly ConcurrentDictionary<string, long> LifeSeen = new(StringComparer.Ordinal);
         /// <summary>The checkpoints voted for while this node was behind.</summary>
         private static readonly ConcurrentDictionary<long, bool> Missed = new();
-        /// <summary>The checkpoints whose uncarried votes this node passed on to the committee while blocks could still carry them in time.</summary>
-        private static readonly ConcurrentDictionary<long, bool> PassedOn = new();
+        /// <summary>
+        /// The checkpoints whose uncarried votes this node passed on to the committee: when, by its own clock, and whether blocks could
+        /// still carry them in time <see cref="CarriedWithinSeconds"/> later.
+        /// </summary>
+        private static readonly ConcurrentDictionary<long, (long At, bool InTime)> PassedOn = new();
+        /// <summary>This node's own clock, in seconds: it only goes forward. Test seam.</summary>
+        internal static Func<long> Seconds = () => Environment.TickCount64 / 1000;
         private static long _listeningFrom = -1, _highestTip = -1, _prunedAtEpoch = -1, _relayTarget = -1, _mempoolReadAt = -1;
         private static int _relayTries;
         /// <summary>The votes for <see cref="_relayTarget"/> still to pass on, each with the members that took it; null before they are chosen.</summary>
@@ -66,6 +71,8 @@ namespace VerifiedXCore.Services
             if (tip - _highestTip > CaughtUpBlocks)
                 for (var t = newest; t > newest - Finality.RegularVoteTargets - 3 && HeardInTimeThrough(t) >= _highestTip; t--) Missed[t] = true;
             _highestTip = Math.Max(_highestTip, tip);
+            foreach (var (target, passed) in PassedOn)
+                if (!passed.InTime && _highestTip < Finality.VotingLook.OpensAt(target + 1) && Seconds() - passed.At >= CarriedWithinSeconds) PassedOn[target] = (passed.At, true);
             if (tip != _mempoolReadAt && SeatRollCall.ChangePointJudged(tip + 1) != null)
             {
                 _mempoolReadAt = tip;
@@ -236,7 +243,7 @@ namespace VerifiedXCore.Services
                 _toRelay = FinalityVotePool.ForTarget(target).Where(r => HeardInTime(r.Vote.Voter, target, look, countable) && countable.Counts(r.Vote))
                     .Where(r => !Finality.VoteCarried(target, r.Vote.Voter)).OrderBy(_ => Random.Shared.Next()).Take(MostRelayed)
                     .Select(r => (r, new HashSet<string>(StringComparer.Ordinal))).ToList();
-                if (tip + CarriedWithinBlocks <= Finality.VotingLook.OpensAt(target + 1)) PassedOn[target] = true;
+                PassedOn[target] = (Seconds(), false);
             }
             else _toRelay.RemoveAll(v => Finality.VoteCarried(target, v.Vote.Vote.Voter));
             _relayTries++;
@@ -256,8 +263,12 @@ namespace VerifiedXCore.Services
         /// that lets checkpoints be justified and none become final does it for about every second one.
         /// </summary>
         internal const int HeldBackNeeded = 3;
-        /// <summary>The blocks within which a caster carries a vote passed on to it: gathered seconds later, in one of the next blocks.</summary>
-        internal const int CarriedWithinBlocks = 3;
+        /// <summary>
+        /// The seconds a committee is given to carry votes passed on to it: casters gather every five, for one of the next blocks. A node
+        /// catching up after it was cut off goes through the rest of the checkpoint faster than that: what it passes on by its
+        /// own tip comes too late, and counts for nothing.
+        /// </summary>
+        internal static long CarriedWithinSeconds => Math.Max(30, Globals.FinalityEpochBlocks);
 
         private sealed record Judged(string At, string? Proof);
         private static Judged? _judged;
@@ -272,8 +283,9 @@ namespace VerifiedXCore.Services
         /// (<see cref="Finality.HeldBack"/>). An honest committee is not blamed:
         /// <list type="bullet">
         /// <item>In an outage the votes are too few, and those there are get carried: nothing is held back.</item>
-        /// <item>Only votes this node passed on to the committee in time count (<see cref="RelayOnceAsync"/>), so votes shown to
-        /// everyone but the committee do not count against it, nor what a node that was cut off or behind heard.</item>
+        /// <item>Only votes this node set out to pass on to the committee in time count (<see cref="RelayOnceAsync"/>), so votes shown
+        /// to everyone but the committee do not count against it, nor what a node that was cut off or behind heard. Whether a
+        /// member answered is not asked: one that holds votes back need not say so.</item>
         /// <item>Only checkpoints voted for in the term of the committee that made the tip count, none of the one before it.</item>
         /// <item>A voter known to have signed two votes for a checkpoint does not count, nor one whose bond is gone by now: the
         /// committee may hold only votes no block can carry.</item>
@@ -313,11 +325,11 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// Whether this node passed on to the committee, while blocks could still carry them in time, the votes for a checkpoint it
-        /// had heard in time and no block carried. Read from what its loop did, not from the tip having moved past: blocks made
-        /// many at once hide nothing unless they leave it no turn at all, and a node that was behind counts nothing.
+        /// Whether this node passed on to the committee, with time to carry them (<see cref="CarriedWithinSeconds"/>), the votes for a
+        /// checkpoint it had heard in time and no block carried. Read from what its loop did and when, not from the tip having
+        /// moved past: a few blocks made at once hide nothing, and a node that was behind counts nothing.
         /// </summary>
-        private static bool WasPassedOn(long target) => ListenedSince(target) && PassedOn.ContainsKey(target);
+        internal static bool WasPassedOn(long target) => ListenedSince(target) && PassedOn.TryGetValue(target, out var passed) && passed.InTime;
 
         /// <summary>Whether <paramref name="vote"/> was heard in time and passed on (<see cref="WasPassedOn"/>).</summary>
         internal static bool WasPassedOn(FinalityVote vote) => WasPassedOn(vote.TargetEpoch)
@@ -331,6 +343,7 @@ namespace VerifiedXCore.Services
             LifeSeen.Clear();
             Missed.Clear();
             PassedOn.Clear();
+            Seconds = () => Environment.TickCount64 / 1000;
             _listeningFrom = _highestTip = _prunedAtEpoch = _relayTarget = _mempoolReadAt = -1;
             (_relayTries, _toRelay) = (0, null);
         }

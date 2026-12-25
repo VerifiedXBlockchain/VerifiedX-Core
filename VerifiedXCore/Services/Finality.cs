@@ -414,7 +414,10 @@ namespace VerifiedXCore.Services
                     && Countable(r.Vote.Voter, voters, targetHeight, db) && BondHoldsNow(r.Vote.Voter, tipHeight, db)).ToList();
                 // Once seats pass votes on to the committee, only those passed on count: one shown to everyone but the committee, too
                 // late for that, is no proof against it. Unless they are more than a third of the voters': so many do not hide theirs.
-                var uncarried = !SeatRollCall.Active(tipHeight + 1) || mayCount.Count * 3 > voters.Count ? mayCount.Count
+                // A node that was cut off or behind, and passed on none for the checkpoint in time, counts none: it can't tell.
+                var uncarried = !SeatRollCall.Active(tipHeight + 1) ? mayCount.Count
+                    : !SeatRollCallService.WasPassedOn(target) ? 0
+                    : mayCount.Count * 3 > voters.Count ? mayCount.Count
                     : mayCount.Count(r => SeatRollCallService.WasPassedOn(r.Vote));
                 var counted = Votes(db).Find(x => x.TargetEpoch == target && x.SourceEpoch == source.Epoch && x.Counted).ToList()
                     .Count(x => Countable(x.Voter, voters, targetHeight, db));
