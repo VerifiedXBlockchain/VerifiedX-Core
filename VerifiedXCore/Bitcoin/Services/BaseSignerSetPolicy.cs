@@ -93,7 +93,7 @@ namespace VerifiedXCore.Bitcoin.Services
         public sealed record ChangeV6(long ChangePoint, IReadOnlyList<string> Add, IReadOnlyList<string> Remove)
         {
             public bool Empty => Add.Count == 0 && Remove.Count == 0;
-            /// <summary>Every validator due to leave, in the order they go when not all of them may (<see cref="BySignaturesV6"/>).</summary>
+            /// <summary>Every validator due to leave (<see cref="BySignaturesV6"/> says which of them go when not all may).</summary>
             public IReadOnlyList<string> Leavers { get; init; } = Array.Empty<string>();
             /// <summary>Those that have their seat and are not in the number of seats now, on the contract or not (<see cref="UncountedAt"/>).</summary>
             public IReadOnlyList<string> Uncounted { get; init; } = Array.Empty<string>();
@@ -425,8 +425,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// would hold everybody's changes for good. And one that left ends it also where another goes before it: else each that
         /// leaves would start it anew.</item>
         /// </list>
-        /// Those that go first are drawn by the change point's seed. All of it follows from the chain, the contract, who signed and who
-        /// showed that it is there. So the validators agree on it, and the one that sends the change chooses nothing. What goes of more
+        /// Those that go first are drawn, by a seed that lasts from one change point to the next (<see cref="LastingSeedV6"/>). All of it follows
+        /// from the chain, the contract, who signed and who showed that it is there. So the validators agree on it, and the one that sends the change chooses nothing. What goes of more
         /// signatures also goes of any part of them that has all it needs, so a new seat that signs for the sender and not for another makes no difference.
         /// Only while a change waits can fewer signatures make one go; the validators that know of more hand it back, and it waits.
         /// </summary>
@@ -461,7 +461,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 IEnumerable<string> seats, IEnumerable<string>? notAhead = null, int? mayLeave = null, IReadOnlyCollection<string>? uncounted = null,
                 IReadOnlySet<string>? dueOfLate = null)
             {
-                (_floor, _drawSeed, _leavers) = (floor, drawSeed, leavers);
+                (_floor, _drawSeed) = (floor, drawSeed);
+                _leavers = Drawn(leavers).ToList();
                 (_noRoomForAll, _mayLeave) = (mayLeave != null, mayLeave ?? leavers.Count);
                 _have = contract.Select(Norm).ToHashSet(StringComparer.Ordinal);
                 _alsoLeaving = (pendingRemoval ?? Enumerable.Empty<string>()).Select(Norm).Where(_have.Contains).ToHashSet(StringComparer.Ordinal);
@@ -477,7 +478,8 @@ namespace VerifiedXCore.Bitcoin.Services
 
             /// <summary>
             /// The rule for <paramref name="change"/> (<see cref="ChangeTo"/> of the same target, contract, seed, pending removal and
-            /// contacts). Null below the height.
+            /// contacts). It draws by <see cref="LastingSeedV6"/>, and by <paramref name="drawSeed"/> only while every seat is on the list.
+            /// Null below the height.
             /// </summary>
             public static BySignaturesV6? Of(ChangeV6 change, IEnumerable<string> target, IReadOnlyCollection<string> contract, string drawSeed,
                 IEnumerable<string>? pendingRemoval, IReadOnlyDictionary<string, (string PublicKey, string IPAddress)> contacts)
@@ -494,7 +496,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     .Select(r => BaseOf(r.Address, contacts)).ToHashSet(StringComparer.Ordinal);
                 // Whoever is due to come on is missing while it does not sign, whether its row counts now or not: else its signature, given to one
                 // validator alone, changed what goes for that one.
-                return new BySignaturesV6(floor, drawSeed, contract, change.Leavers, pendingRemoval, seats.Concat(change.Add.Except(seats)), notAhead,
+                return new BySignaturesV6(floor, LastingSeedV6(contract, contacts) ?? drawSeed, contract, change.Leavers, pendingRemoval, seats.Concat(change.Add.Except(seats)), notAhead,
                     noRoomForAll ? change.Remove.Count : null, change.Uncounted, dueOfLate);
             }
 
@@ -645,6 +647,25 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         public static string? DrawSeedV6(long changePoint, System.Numerics.BigInteger adminNonce) =>
             VerifiedXCore.Utilities.VrfSeed.SeedMaterialAt(changePoint) is { Length: > 0 } seed ? $"{seed}|{adminNonce}" : null;
+
+        /// <summary>
+        /// What <see cref="BySignaturesV6"/> draws by: the chain's seed at the change point at which the newest of the seats that are not on the
+        /// list first became one (<see cref="VerifiedXCore.Services.ValidatorSeats.NewestFirstEntry"/>). Null when every seat is on it.
+        /// <para>
+        /// A new seat can keep silent, and then nobody may go: so a draw made anew at every change point could be waited for until it suits. This one
+        /// is made anew only by another new seat, which takes a bond of its own and its weeks of age, not by time, a suspension, a return or the
+        /// contract's nonce. All of them were bonded long before the seed was known, so no address was chosen for it. And it is one seed for
+        /// all, not one for each: a party would know from the start how each of its seats is placed, and keep the best ones off the list.
+        /// </para>
+        /// </summary>
+        private static string? LastingSeedV6(IEnumerable<string> contract, IReadOnlyDictionary<string, (string PublicKey, string IPAddress)> contacts)
+        {
+            var have = contract.Select(a => (a ?? "").Trim().ToLowerInvariant()).ToHashSet(StringComparer.Ordinal);
+            var off = VerifiedXCore.Services.ValidatorSeats.AllRows().Where(r => VerifiedXCore.Services.ValidatorSeats.InReference(r) && !have.Contains(BaseOf(r.Address, contacts))).ToList();
+            if (off.Count == 0) return null;
+            var at = VerifiedXCore.Services.ValidatorSeats.NewestFirstEntry(off);
+            return VerifiedXCore.Utilities.VrfSeed.SeedMaterialAt(at) ?? throw new NodeStateFaultException($"this node does not have the block of the change point {at}, by which the Base list change is drawn");
+        }
 
         // ── The casters ─────────────────────────────────────────────────────────────────────────────────────
 

@@ -63,9 +63,10 @@ else approves anything. No owner, admin or pause key. Every message is EIP-712 t
   - All that are there go on. One that is away goes on only where the list needs it, by what it signed ahead of time, for it cannot
     sign for the list yet. With more than a third of all seats away at once the list can stand still until enough of them are
     back, as it would with all seats on it. If they do not come back, a majority of the list takes them off by hand (below).
-  - Two or more that never signed, not ahead of time either, can make up to two of the others wait, drawn anew at every
-    change point, until enough of the silent ones sign or another validator comes or goes: with those two on it the list would be
-    no harder to block. One alone holds nobody back.
+  - Two or more that never signed, not ahead of time either, can make up to two of the others wait, until enough of the silent ones
+    sign or another validator comes or goes: with those two on it the list would be no harder to block. One alone holds nobody back.
+    Who waits is drawn, by the block at which the newest of the validators that are not on the list became one. Only another new
+    validator brings another draw. Keeping silent does not, and neither does being suspended and coming back.
   - One that has left goes off without waiting for the silent ones, with two exceptions: the list, with those that come on in the
     same change, would fall under two thirds of the seats; or seats are missing from the list, and without the one that left fewer
     could block it while as many signatures were needed. So keep the node of a validator that leaves running until it is off the
