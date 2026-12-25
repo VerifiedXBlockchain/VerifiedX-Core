@@ -922,7 +922,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
                 coin.Outpoint = coin.Outpoint.ToLowerInvariant();
                 coin.FreeOf = coin.Status == VaultCoinStatus.Unspent ? coin.SmartContractUID : null;
-                coin.LastModifiedHeight = StateWriteContext.StampHeight;
+                coin.LastModifiedHeight = StateWriteContext.WriteHeight;
                 coins.Add(coin);
                 if (coin.Status == previous.Status || coin.ValueSats == 0) continue; // both held: the totals move only between free and pinned
                 var freed = coin.Status == VaultCoinStatus.Unspent ? coin.ValueSats : -coin.ValueSats;
@@ -937,7 +937,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var total = Total(vault, d);
                 total.UnspentSats += by.Unspent;
                 total.PinnedSats += by.Pinned;
-                total.LastModifiedHeight = StateWriteContext.StampHeight;
+                total.LastModifiedHeight = StateWriteContext.WriteHeight;
                 d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
             }
             NoteWritten(keepsHeldCoins: true); // and after, as for a coin
