@@ -227,9 +227,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (IsLargeVault(row.SmartContractUID, vfxHeight, db)) EnterTurns(row, db, save);
         }
 
-        /// <summary>A row's place in the turns: the height it waits from, then its ref.</summary>
-        private static string TurnKeyOf(long height, VaultWithdrawalRow row) =>
-            Math.Max(0, height).ToString("D19", System.Globalization.CultureInfo.InvariantCulture) + "|" + row.Ref;
+        /// <summary>A row's place in the turns: the height it waits from, then its tag (BtcAttestStore.TurnKeyOf).</summary>
+        private static string TurnKeyOf(long height, VaultWithdrawalRow row) => BtcAttestStore.TurnKeyOf(height, row);
 
         /// <summary>
         /// <see cref="ClaimRememberedPayment"/> on a large vault: a row with a standing mark is matched to the payments written since it;

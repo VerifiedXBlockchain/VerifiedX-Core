@@ -8,7 +8,7 @@ namespace VerifiedXCore.Tests
 {
     /// <summary>
     /// From WithdrawalMatchBudgetHeight a 30th block's retry reads no more waiting rows than its budget can try, in its own order (exit
-    /// parts first, the higher fee rate, the earlier request, the ref); the rest stay as they are for the next retries.
+    /// parts first, the higher fee rate, the earlier request, the row's tag); the rest stay as they are for the next retries.
     /// </summary>
     public partial class VaultReadsOncePerPassTests
     {
@@ -35,7 +35,7 @@ namespace VerifiedXCore.Tests
                 await Apply(Tip + 1); // the 30th block
                 Assert.Equal(0, (Tip) % BtcAttestRules.TakeRetryBlocks);
                 Assert.InRange(BtcAttestStore.WaitingRowsReadForTests - read, 1, 100);
-                var order = rows.OrderByDescending(r => r.FeeRate).ThenBy(r => r.RequestVfxHeight).ThenBy(r => r.Ref, StringComparer.Ordinal).Select(r => r.Ref).ToList();
+                var order = rows.OrderByDescending(r => r.FeeRate).ThenBy(r => r.RequestVfxHeight).ThenBy(r => BtcAttestStore.OrderTagOf(r.Ref), StringComparer.Ordinal).Select(r => r.Ref).ToList();
                 var tried = rows.Where(r => BtcAttestStore.Withdrawal(r.Ref) is { } now && now.WaitingReason != r.WaitingReason).Select(r => r.Ref).ToList();
                 Assert.NotEmpty(tried);
                 Assert.All(tried, r => Assert.True(order.IndexOf(r) < 100, $"{r} tried, at {order.IndexOf(r)} of the retry's order"));
@@ -44,24 +44,38 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Rows tied on every number of their place in an order (held since, asked at) are taken by their refs in ordinal order, whatever
-        /// order the store's collation gives refs of punctuation and letters: which rows a block takes is the same on every system.
+        /// Rows tied on every number of their place in an order (held since, asked at): written from the height, they are taken by their tags,
+        /// whatever order they were written in; written below it (no tag), by their refs in ordinal order, whatever order the store's
+        /// collation gives refs of punctuation and letters. Which rows a block takes is the same on every system.
         /// </summary>
-        [Fact]
-        public async Task RowsTiedOnTheirPlace_AreTakenByTheirRefsInOrdinalOrder_NotTheStoresOrder()
+        [Theory]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        [InlineData(false, false)]
+        [InlineData(false, true)]
+        public async Task RowsTiedOnTheirPlace_AreTakenByTheirTags_OrBelowTheHeightByTheirRefsInOrdinalOrder_NotTheStoresOrder(bool fromTheHeight, bool reversed)
         {
-            await Start();
-            var rng = new Random(4);
-            const string alphabet = "0123456789abcdefABCDEF:|.-_~ ";
-            var refs = Enumerable.Range(0, 60).Select(_ => new string(Enumerable.Range(0, 6).Select(_ => alphabet[rng.Next(alphabet.Length)]).ToArray()) + "|v").Distinct().ToList();
-            foreach (var reference in refs)
-                BtcAttestStore.SaveWithdrawal(new VaultWithdrawalRow
-                {
-                    Ref = reference, SmartContractUID = "v", RequestHash = Guid.NewGuid().ToString("N"), AmountSats = 1_000, RequestVfxHeight = 7,
-                    State = VaultWithdrawalState.Waiting, WaitingReason = BtcWithdrawals.PinBudgetWaitingReason, HeldSinceVfxHeight = 5,
-                });
-            var taken = BtcAttestStore.HeldInOrder(10).Select(r => r.Ref).ToList();
-            Assert.Equal(refs.OrderBy(r => r, StringComparer.Ordinal).Take(10), taken);
+            var prior = Globals.WithdrawalMatchBudgetHeight;
+            try
+            {
+                await Start();
+                Globals.WithdrawalMatchBudgetHeight = fromTheHeight ? 1 : long.MaxValue;
+                var rng = new Random(4);
+                const string alphabet = "0123456789abcdefABCDEF:|.-_~ ";
+                var refs = Enumerable.Range(0, 60).Select(_ => new string(Enumerable.Range(0, 6).Select(_ => alphabet[rng.Next(alphabet.Length)]).ToArray()) + "|v")
+                    .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                foreach (var reference in reversed ? Enumerable.Reverse(refs) : refs)
+                    BtcAttestStore.SaveWithdrawal(new VaultWithdrawalRow
+                    {
+                        Ref = reference, SmartContractUID = "v", RequestHash = Guid.NewGuid().ToString("N"), AmountSats = 1_000, RequestVfxHeight = 7,
+                        State = VaultWithdrawalState.Waiting, WaitingReason = BtcWithdrawals.PinBudgetWaitingReason, HeldSinceVfxHeight = 5,
+                    });
+                var taken = BtcAttestStore.HeldInOrder(10).Select(r => r.Ref).ToList();
+                var expected = fromTheHeight ? refs.OrderBy(BtcAttestStore.OrderTagOf, StringComparer.Ordinal) : refs.OrderBy(r => r, StringComparer.Ordinal);
+                Assert.Equal(expected.Take(10), taken);
+                Assert.Equal(expected.Take(10), BtcAttestStore.OldestHeldOf("v", 10, _ => true).Select(r => r.Ref));
+            }
+            finally { Globals.WithdrawalMatchBudgetHeight = prior; }
         }
 
         /// <summary>
