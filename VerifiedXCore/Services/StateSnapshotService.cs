@@ -671,6 +671,7 @@ namespace VerifiedXCore.Services
                 var page = Page(after == null ? source.Query() : source.Query().Where(DbQuery.GT("_id", after)));
                 if (page.Count == 0) return true;
                 lock (SlotWrites) dest.Insert(page);
+                StoreCheckpoint.Step(rebuild.Store);
                 after = page[^1]["_id"];
             }
         }
@@ -683,6 +684,7 @@ namespace VerifiedXCore.Services
                 var ids = Page(col.Query()).Select(x => x["_id"]).ToArray();
                 if (ids.Length == 0) return true;
                 lock (SlotWrites) col.DeleteMany(DbQuery.In("_id", ids));
+                StoreCheckpoint.Step(rebuild.Store);
             }
         }
 
@@ -758,6 +760,7 @@ namespace VerifiedXCore.Services
                 {
                     dest.Insert(batch);
                     batch.Clear();
+                    StoreCheckpoint.Step(DbContext.DB_Snapshot);             // else the log holds the whole copy before it is moved
                 }
             }
             if (batch.Count > 0)
@@ -785,8 +788,12 @@ namespace VerifiedXCore.Services
                     dest.DeleteMany($"$.{spec.KeyField} = @0", ts.Key);
             }
 
+            var written = 0;
             foreach (var doc in source.Find(DbQuery.GT("LastModifiedHeight", sinceHeight)))
+            {
                 dest.Upsert(doc);
+                if (++written % 2000 == 0) StoreCheckpoint.Step(DbContext.DB_Snapshot);
+            }
 
             // Finality votes are pruned from below (Finality.PruneVotesBelow) with no tombstone: a vote the slot holds under
             // the lowest target the source still holds was pruned there, so it goes from the slot too. Otherwise each slot

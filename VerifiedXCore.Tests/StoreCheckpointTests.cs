@@ -1313,6 +1313,36 @@ namespace VerifiedXCore.Tests
             Assert.Null(StoreCheckpoint.Close("the store", db));
         }
 
+        /// <summary>A slot that is copied whole is written in batches, by a block or beside the blocks: the log is moved between them, and never holds the whole copy.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ASnapshotCopiedWhole_IsMovedAsItIsWritten(bool beside)
+        {
+            await Start();
+            StateTreiStatusService.SetSynced(Tip);
+            const int count = 12_000;
+            var accounts = DbContext.DB_AccountStateTrei.GetCollection(DbContext.RSRV_ASTATE_TREI);
+            accounts.InsertBulk(Enumerable.Range(0, count).Select(i => new BsonDocument { ["Key"] = "xMany" + i, ["Balance"] = 1M, ["LastModifiedHeight"] = 1L, ["Pad"] = new string('x', 1_000) }));
+            Assert.Null(StoreCheckpoint.Try(DbContext.DB_AccountStateTrei, TimeSpan.FromSeconds(60)));
+            Assert.Null(StoreCheckpoint.Try(DbContext.DB_Snapshot));
+            (StoreCheckpoint.DuePages, StoreCheckpoint.LongPages, StoreCheckpoint.Patience, StoreCheckpoint.AgainAfter) = (100, 100, TimeSpan.FromSeconds(60), TimeSpan.Zero);
+            StoreCheckpoint.ResetStepsForTests();
+            var (file, longest, moved) = (FileOf(DbContext.RSRV_DB_SNAPSHOT), 0L, 0);
+            StoreCheckpoint.BeforeCheckpointForTests = db =>
+            {
+                if (!ReferenceEquals(db, DbContext.DB_Snapshot) || LogPages(file) < 100) return;
+                (longest, moved) = (Math.Max(longest, LogPages(file)), moved + 1);
+                StoreCheckpoint.ResetStepsForTests();                // no rest: every step may wait for the disk
+            };
+            await StateSnapshotService.UpdateCycleAsync(100, "h100", rebuildInBackground: beside);
+            if (beside) Assert.True(await StateSnapshotService.RebuildCopy!);
+            _output.WriteLine($"moved {moved} times, longest log {longest} pages");
+            Assert.True(moved >= (beside ? 10 : 5), $"moved {moved} times, longest log {longest} pages");
+            var slot = DbContext.DB_Snapshot.GetCollectionNames().Single(x => x.EndsWith("_astate"));
+            Assert.True(DbContext.DB_Snapshot.GetCollection(slot).Count() >= count);
+        }
+
         // ── Nothing goes around it ───────────────────────────────────────────────────────────────
 
         /// <summary>LiteDB's own close throws when it meets the log writer at work. The node's waits for it, and the last writes are there at the next open.</summary>
