@@ -17,6 +17,7 @@ using VerifiedXCore.Services;
 using VerifiedXCore.Utilities;
 using SignatureService = VerifiedXCore.Services.SignatureService;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace VerifiedXCore.Tests
 {
@@ -59,8 +60,9 @@ namespace VerifiedXCore.Tests
             if (v.Length > 17) (Globals.VreeActivationHeight, Globals.CertEnforceHeight) = (v[17], v[18]);
         }
 
-        public SeatRollCallTests()
+        public SeatRollCallTests(ITestOutputHelper output)
         {
+            _output = output;
             _tempRoot = Path.Combine(Path.GetTempPath(), $"rollcall_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
             Directory.CreateDirectory(_tempRoot);
             Globals.CustomPath = _tempRoot;
