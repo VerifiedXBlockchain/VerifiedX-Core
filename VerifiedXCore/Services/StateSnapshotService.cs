@@ -61,9 +61,6 @@ namespace VerifiedXCore.Services
         /// <summary>The collections every snapshot copies (tests).</summary>
         internal static IEnumerable<string> SourceCollectionNames => Specs.Select(s => s.SourceColl);
 
-        /// <summary>The databases that hold the state.</summary>
-        internal static IEnumerable<LiteDatabase> StateStores => Specs.Select(s => s.SourceDb()).OfType<LiteDatabase>().Distinct();
-
         private const string CheckpointCommitmentTag = "fncommit";
 
         /// <summary>

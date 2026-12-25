@@ -124,12 +124,12 @@ namespace VerifiedXCore.Tests
             return await _ended.Task;
         }
 
-        private VfxTx Transfer()
+        private VfxTx Transfer(long nonce = 0)
         {
             var sender = Casters[0];
             var tx = new VfxTx
             {
-                Timestamp = TimeUtil.GetTime(), FromAddress = sender.Address, ToAddress = _receiver.Address, Amount = 1.0M, Fee = 0, Nonce = 0,
+                Timestamp = TimeUtil.GetTime(), FromAddress = sender.Address, ToAddress = _receiver.Address, Amount = 1.0M, Fee = 0, Nonce = nonce,
                 TransactionType = TransactionType.TX, Data = "[\"memo\"]",
             };
             tx.Fee = FeeCalcService.CalculateTXFee(tx);
@@ -169,15 +169,45 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Makes the apply of the next block with a transfer go on on another thread than it began on: it finds the accounts being written to, and waits.
         /// </summary>
-        private static void TheApplyChangesThreads()
-        {
+        private static void TheApplyChangesThreads() =>
             StateData.TxApplyForTests = _ =>
             {
                 StateData.TxApplyForTests = null;
-                using var held = new ManualResetEventSlim();
-                new Thread(() => StateData.GetAccountStateTrei().Command(() => { held.Set(); Thread.Sleep(100); })) { IsBackground = true }.Start();
-                Assert.True(held.Wait(10_000));
+                TheAccountsAreWrittenTo();
             };
+
+        /// <summary>Another thread writes to the accounts from now on, for a tenth of a second.</summary>
+        private static void TheAccountsAreWrittenTo()
+        {
+            using var held = new ManualResetEventSlim();
+            new Thread(() => StateData.GetAccountStateTrei().Command(() => { held.Set(); Thread.Sleep(100); })) { IsBackground = true }.Start();
+            Assert.True(held.Wait(10_000));
+        }
+
+        /// <summary>What is awaited under it goes on on one of its two threads and then on the other, in turns.</summary>
+        private sealed class TwoThreads : SynchronizationContext, IDisposable
+        {
+            private readonly System.Collections.Concurrent.BlockingCollection<Action>[] _work = { new(), new() };
+            private readonly Thread[] _threads;
+            private int _turn;
+            public TwoThreads()
+            {
+                _threads = _work.Select(work => new Thread(() =>
+                {
+                    SetSynchronizationContext(this);
+                    foreach (var one in work.GetConsumingEnumerable()) one();
+                    foreach (var store in DbContext.Stores()) try { store.Db.Rollback(); } catch (Exception) { }     // what a test left open
+                }) { IsBackground = true }).ToArray();
+                foreach (var thread in _threads) thread.Start();
+            }
+            public override void Post(SendOrPostCallback go, object? state) => _work[Interlocked.Increment(ref _turn) % 2].Add(() => go(state));
+            public Task<T> Run<T>(Func<Task<T>> work)
+            {
+                var done = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+                Post(async _ => { try { done.SetResult(await work()); } catch (Exception ex) { done.SetException(ex); } }, null);
+                return done.Task;
+            }
+            public void Dispose() { foreach (var work in _work) work.CompleteAdding(); foreach (var thread in _threads) thread.Join(10_000); }
         }
 
         /// <summary>
@@ -206,21 +236,55 @@ namespace VerifiedXCore.Tests
             Assert.False(MarkedCleanAtTheEnd());
         }
 
-        /// <summary>The same where the apply went on on another thread: the one it began on is not there to be asked.</summary>
-        [Fact]
-        public async Task AWriteLeftOpenOnTheThreadBefore_IsSeen_WhereTheApplyChangedThreads()
+        /// <summary>
+        /// The same where the apply went on on another thread after it, and where it came back to the first one: a write left open on the
+        /// thread between is on neither the first nor the last, and the thread is looked at before the apply leaves it.
+        /// </summary>
+        [Theory]
+        [InlineData(1)]
+        [InlineData(2)]
+        public async Task AWriteLeftOpenOnAThreadTheApplyLeft_IsSeen(int leftOpenOn)
         {
             await Start();
             StateTreiStatusService.SetSynced(Tip);
             Globals.IsWardenMonitoring = true;
-            var end = LeaveAWriteOpen(DbContext.DB_DNR);
+            var before = StateData.StateAppliedThrough;
+            var threads = new List<int>();
+            void At(int which)
+            {
+                threads.Add(Environment.CurrentManagedThreadId);
+                if (which != leftOpenOn) return;
+                DbContext.DB_DNR.BeginTrans();
+                Commits(DbContext.DB_DNR, 1);
+            }
+            StateData.ApplyStepForTests = _ => { At(1); };
+            StateData.TxApplyForTests = _ => { if (threads.Count == 2) At(2); TheAccountsAreWrittenTo(); if (threads.Count == 1) threads.Add(0); };
+            using var two = new TwoThreads();
+            var block = Relayed(NextBlock(null, null, Transfer(0), Transfer(1)));
+            var ended = await two.Run(async () => { await BlockValidatorService.ValidateBlock(block, false); return 0; });
+            _output.WriteLine(string.Join(" ", threads));
+            Assert.Equal(before, StateData.StateAppliedThrough);
+            Assert.False(StateTreiStatusService.IsSynced());
+            Assert.Equal(1, await Ended());                                             // a warden may start it again
+            Assert.False(MarkedCleanAtTheEnd());
+        }
+
+        /// <summary>A write of another thread is none of the block's, however long it stands still: the block is applied and the node goes on.</summary>
+        [Fact]
+        public async Task AWriteOfAnotherThreadThatStandsStill_IsNotTakenForTheBlocks()
+        {
+            await Start();
+            StateTreiStatusService.SetSynced(Tip);
+            var end = LeaveAWriteOpen(DbContext.DB_Wallet);
             try
             {
                 TheApplyChangesThreads();
-                await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, Transfer())), false);
-                Assert.False(StateTreiStatusService.IsSynced());
-                Assert.Equal(1, await Ended());                                             // a warden may start it again
-                Assert.False(MarkedCleanAtTheEnd());
+                Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, Transfer())), false));
+                Assert.Equal(Tip, StateData.StateAppliedThrough);
+                await Task.Delay(3_000);
+                Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null)), false));
+                Assert.True(StateTreiStatusService.IsSynced());
+                Assert.False(NodeShutdown.Stopping || _ended.Task.IsCompleted);
             }
             finally { end(); }
         }
@@ -255,16 +319,15 @@ namespace VerifiedXCore.Tests
                 for (var i = 0; i < 100; i++)
                 {
                     if (i % 10 == 0) StoreCheckpoint.Tick();
-                    if (i == 0) TheApplyChangesThreads();
-                    Assert.True(await BlockValidatorService.ValidateBlock(Relayed(i == 0 ? NextBlock(null, null, Transfer()) : NextBlock(null, null)), false));
+                    if (i % 25 == 0) TheApplyChangesThreads();
+                    Assert.True(await BlockValidatorService.ValidateBlock(Relayed(i % 25 == 0 ? NextBlock(null, null, Transfer(i / 25)) : NextBlock(null, null)), false));
                     Assert.Equal(Tip, StateData.StateAppliedThrough);
-                    Assert.Null(StoreCheckpoint.LeftOpen(0));                                 // as where the apply changed threads
                 }
             }
             finally { stop.Cancel(); writers.ForEach(t => t.Join(10_000)); }
             Assert.True(written > 1_000, $"{written} writes");
             Assert.True(StateTreiStatusService.IsSynced());
-            Assert.Equal(1M, Received());
+            Assert.Equal(4M, Received());
             Assert.False(NodeShutdown.Stopping || _ended.Task.IsCompleted);
         }
 

@@ -378,34 +378,36 @@ namespace VerifiedXCore.Data
             catch (Exception ex) { return ex.Message; }
         }
 
-        /// <summary>How often a write of another thread is looked at, <see cref="HoldUp"/> apart, before it is taken for one that was left open.</summary>
-        internal static int LeftOpenLooks = 100;
-
         /// <summary>
-        /// The store in which a write was left open by an apply that began on the thread <paramref name="beganOn"/>, or null. What LiteDB
-        /// could neither commit nor undo stays open: whatever its thread writes to that store from then on joins it, returns as if it
-        /// were written, and is lost at the end of the process.
+        /// One piece of work on the state, a block's apply or a settlement: whether it left a write open on any thread it went over. What
+        /// LiteDB could neither commit nor undo stays open: whatever its thread writes to that store from then on joins it, returns as if
+        /// it were written, and is lost at the end of the process.
         ///
-        /// This thread is in no write now, so one that is open on it was left. An apply that waited for a collection went on on another
-        /// thread, and may have left one on a thread before: one of another thread counts only if it is open and takes no page through
-        /// <see cref="LeftOpenLooks"/> looks, as background work writes to the state's stores too, and its writes end or go on.
+        /// Such work goes on on another thread only where a write waits for its collection (DbExtensions.CommandAsync). It is in no write
+        /// there, nor at its end, so one that is open on its own thread then was left. Writes of other threads are not looked at.
         /// </summary>
-        internal static string? LeftOpen(int beganOn)
+        internal sealed class WorkOnState : IDisposable
         {
-            foreach (var (_, db) in DbContext.Stores())
-                if (Opened(db) is { Inside.OpenOnThisThread: true } store) return store.Name;
-            if (beganOn == Environment.CurrentManagedThreadId) return null;
-            var open = Writing();
-            for (var look = 1; look < LeftOpenLooks && open.Count > 0; look++)
-            {
-                Thread.Sleep(HoldUp);
-                open.IntersectWith(Writing());
-            }
-            return open.Select(x => x.Store.Name).FirstOrDefault();
+            private static readonly AsyncLocal<WorkOnState?> Current = new();
+            private readonly WorkOnState? _outer = Current.Value;
+            private volatile string? _leftOpen;
 
-            static Known? Opened(LiteDatabase db) => Stores.TryGetValue(db, out var store) && store.Path != null && !store.Lost ? store : null;
-            static HashSet<(Known Store, OpenWrite Write)> Writing() =>
-                StateSnapshotService.StateStores.Select(Opened).OfType<Known>().SelectMany(store => store.Inside!.Writing.Select(write => (store, write))).ToHashSet();
+            public WorkOnState() => Current.Value = this;
+            public void Dispose() => Current.Value = _outer;
+
+            /// <summary>Before the work waits, and with that may leave this thread. It never throws.</summary>
+            internal static void LeavesThread() { if (Current.Value is { } work) _ = work.LeftOpen; }
+
+            /// <summary>The store in which a write was left open, on this thread or one the work was on before, or null.</summary>
+            public string? LeftOpen => _leftOpen ??= OpenOnThisThread();
+
+            private static string? OpenOnThisThread()
+            {
+                try { return DbContext.Stores().Select(x => Opened(x.Db)).FirstOrDefault(x => x?.Inside!.OpenOnThisThread == true)?.Name; }
+                catch (Exception ex) { ErrorLogUtility.LogError($"The stores could not be looked at for a write left open: {ex.Message}", "StoreCheckpoint.WorkOnState"); return null; }
+            }
+
+            private static Known? Opened(LiteDatabase db) => Stores.TryGetValue(db, out var store) && store.Path != null && !store.Lost ? store : null;
         }
 
         /// <summary>
@@ -632,7 +634,7 @@ namespace VerifiedXCore.Data
         private static void WatchWriter(LiteDatabase db)
         {
             if (!Stores.TryGetValue(db, out var store) || store.Path == null || store.Lost) return;
-            // One write that is open at three ticks and took no page between them was left so (see LeftOpen): no log is moved any more, and what its thread writes is lost.
+            // One write that is open at three ticks and took no page between them was left so (see WorkOnState): no log is moved any more, and what its thread writes is lost.
             store.Writing = InsideOf(db, store).Writing.ToDictionary(write => write, write => store.Writing.TryGetValue(write, out var ticks) ? ticks + 1 : 1);
             if (store.Writing.ContainsValue(3))
                 NodeShutdown.EndStateUnsure($"A write to {store.Name} was neither finished nor undone: what was written after it may not be saved. Start the node again: it restores the state from a snapshot.", restartHelps: true);

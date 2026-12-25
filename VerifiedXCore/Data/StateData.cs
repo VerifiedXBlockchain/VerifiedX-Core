@@ -400,7 +400,6 @@ namespace VerifiedXCore.Data
             // its contract bodies alike (a transaction's own judgment opens its own).
             using var noRequestBudget = Trillium.ContractReadScope.Suspend();
             Globals.TreisUpdating = true;
-            var beganOn = Environment.CurrentManagedThreadId;
             try
             {
                 // A write to the withdrawal store the storage swallowed would leave this node's table unlike its peers':
@@ -411,6 +410,7 @@ namespace VerifiedXCore.Data
                 // transaction's data causes happens on every node alike and flags nothing.
                 using var stateWrites = new Extensions.DbExtensions.FailureScope(IsNodeLocalFault, StateCollections());
                 using var walletRecordWrites = new Extensions.DbExtensions.FailureScope(IsWalletRecordFault, DbContext.RSRV_VBTC_V2_CONTRACTS);
+                using var work = new StoreCheckpoint.WorkOnState();
                 bool applied;
                 // A vault's figures, read once per vault for the block's apply while the store is not written (VaultFigureReads).
                 using var vaultFigures = Bitcoin.Attestation.VaultFigureReads.Open();
@@ -431,7 +431,7 @@ namespace VerifiedXCore.Data
                     }
                 }
                 // A write that is still open is not saved, nor is what came after it on its thread, though each returned as if it were.
-                if (StoreCheckpoint.LeftOpen(beganOn) is { } leftOpen)
+                if (work.LeftOpen is { } leftOpen)
                 {
                     var why = $"A write to {leftOpen} was neither finished nor undone when block {block.Height} was applied, so not all of the block's state is saved.";
                     NoteApplyStepFailed(block.Height, new System.IO.IOException(why));
