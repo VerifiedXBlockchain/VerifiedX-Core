@@ -1028,7 +1028,8 @@ namespace VerifiedXCore.Models.SmartContracts
             if (RefusedReads.TryGet(key, out var refused) && refused.Until > VerifiedXCore.Utilities.TimeUtil.GetTime())
                 throw new VerifiedXCore.Trillium.ContractReadLimitException(refused.Why);
             using var budget = VerifiedXCore.Trillium.ContractReadBudget.Begin();
-            try { return ReadInMemory(scText, budget); }
+            TrilliumRepl? runs = null;
+            try { return ReadInMemory(scText, budget, ref runs); }
             catch (Exception ex) when (ex is VerifiedXCore.Trillium.ContractReadLimitException
                 || (ex is global::Trillium.CodeAnalysis.EvaluationLimitException && budget.RunHadLess))
             {
@@ -1045,15 +1046,34 @@ namespace VerifiedXCore.Models.SmartContracts
         /// code (<see cref="VerifiedXCore.Trillium.ContractReadUnits"/>): none when no judgement's budget was open.
         /// <paramref name="readUnits"/> is set to the work spent also when the read fails with anything but a limit's stop,
         /// before that is thrown on: a body can run a long while and then fail, and that work counts as a finished read's.
+        /// <para>Where a transaction is judged or a block applied, a fault of this node while the code runs (its memory, its disk:
+        /// LedgerIntegrityRules.RunFaultIsThisNodes) is no answer about the code, as one while its text is read is none: the read is made
+        /// again, three times in all, and a fault that lasts is thrown as NodeStateFaultException.</para>
         /// </summary>
         internal static SmartContractMain GenerateSmartContractInMemory(string scText, out VerifiedXCore.Trillium.ContractReadUnits readUnits)
         {
             readUnits = default;
             if (VerifiedXCore.Trillium.ContractReadScope.ReadsForItself)
                 return ReadForItself(scText);
+            for (var tries = 1; ; tries++)
+            {
+                TrilliumRepl? runs = null;
+                try { return ReadForTheChain(scText, out readUnits, ref runs); }
+                catch (Exception ex) when (VerifiedXCore.Services.LedgerIntegrityRules.RunFaultIsThisNodes(ex, scText, runs))
+                {
+                    // (Within a budget its caller opened the failed run is counted already, and a second read would count again: not made.)
+                    if (tries >= 3 || VerifiedXCore.Trillium.ContractReadBudget.Active != null) throw VerifiedXCore.Services.LedgerIntegrityRules.CodeNotRead(ex);
+                }
+            }
+        }
+
+        /// <summary>One read of <see cref="GenerateSmartContractInMemory(string, out VerifiedXCore.Trillium.ContractReadUnits)"/>. <paramref name="runs"/>: what ran the code, set once it is about to.</summary>
+        private static SmartContractMain ReadForTheChain(string scText, out VerifiedXCore.Trillium.ContractReadUnits readUnits, ref TrilliumRepl? runs)
+        {
+            readUnits = default;
             using var budget = VerifiedXCore.Trillium.ContractReadScope.BudgetForRead();
             if (budget == null)
-                return ReadInMemory(scText, null);
+                return ReadInMemory(scText, null, ref runs);
             // Each read has a budget of its own, so whether one is stopped depends on the body and the height it is judged
             // for. At admission (no block clock) a stop is kept a short while (RefusedReadSeconds), for every reader of the
             // body: the same stop refuses the transaction again without reading, where each refused call against an
@@ -1095,7 +1115,7 @@ namespace VerifiedXCore.Models.SmartContracts
             var heightMark = VerifiedXCore.Services.ContractClock.HeightMark;
             try
             {
-                var read = ReadInMemory(scText, budget);
+                var read = ReadInMemory(scText, budget, ref runs);
                 readUnits = VerifiedXCore.Trillium.ContractReadUnits.Of(budget, budget.BodyText); // what the read itself counted: the text is not read again for it
                 VerifiedXCore.Trillium.CraftReads.Keep(craftKey, new(read, null, readUnits, VerifiedXCore.Services.ContractClock.HeightHandedSince(heightMark) != null));
                 return read;
@@ -1185,7 +1205,7 @@ namespace VerifiedXCore.Models.SmartContracts
         /// <summary>Tests only: forgets every kept stop and failure.</summary>
         internal static void ForgetRefusedReads() { RefusedReads.Clear(); FailedReads.Clear(); }
 
-        private static SmartContractMain ReadInMemory(string scText, VerifiedXCore.Trillium.ContractReadBudget? budget)
+        private static SmartContractMain ReadInMemory(string scText, VerifiedXCore.Trillium.ContractReadBudget? budget, ref TrilliumRepl? runs)
         {
             using var place = VerifiedXCore.Trillium.ContractRequestReads.Place(); // for a request: a few are read at a time
             DecompileForTests?.Invoke(scText);
@@ -1215,6 +1235,7 @@ namespace VerifiedXCore.Models.SmartContracts
             }
 
             var repl = new TrilliumRepl { ContractCode = textFromByte }; // new, so there is nothing to #reset, which looks for a folder on disk each time
+            runs = repl;
             repl.Run(VerifiedXCore.Services.LedgerIntegrityRules.ReadText(textFromByte, packed: false, () => VerifiedXCore.Services.ContractClock.Prepare(textFromByte))); // in a block: the block's time, not this node's clock
 
             var scUID = repl.Run(@"GetNFTId()").Value.ToString();

@@ -186,7 +186,7 @@ namespace VerifiedXCore.Services
             {
                 decompiled = SmartContractMain.ReadCarriedInMemory(body);
             }
-            catch
+            catch (Exception ex) when (ex is not VerifiedXCore.Data.NodeStateFaultException) // (that says nothing of the body)
             {
                 decompiled = null;
             }

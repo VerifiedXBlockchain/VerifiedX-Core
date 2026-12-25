@@ -968,7 +968,7 @@ namespace VerifiedXCore.Services
                 : null;
         }
 
-        /// <summary>Whether a carried contract body decompiles to a contract with a TokenizationV2 feature. Never throws.</summary>
+        /// <summary>Whether a carried contract body decompiles to a contract with a TokenizationV2 feature. Throws nothing but a fault of this node (NodeStateFaultException).</summary>
         public static bool CarriesTokenizationV2(string? body)
         {
             if (string.IsNullOrEmpty(body)) return false;
@@ -977,7 +977,7 @@ namespace VerifiedXCore.Services
                 var scMain = SmartContractMain.ReadCarriedInMemory(body);
                 return scMain?.Features?.Any(f => f != null && f.FeatureName == FeatureName.TokenizationV2) == true;
             }
-            catch { return false; }
+            catch (Exception ex) when (ex is not VerifiedXCore.Data.NodeStateFaultException) { return false; }
         }
 
         // ── Fund-loss audit item 9: a contract's Royalty feature never changes after creation ────────────────────
@@ -1072,8 +1072,8 @@ namespace VerifiedXCore.Services
         /// running it once and kept by the body's digest, so a stored body is not run again each time a rewrite naming
         /// its contract is judged. Kept only when the answer is the same on every node at every time: the code is timeless
         /// (<see cref="FeaturesAreTimeless"/>: no clock, random number, console or per-process table), the read finished (a
-        /// read a limit stopped, a fault of this node and code that cannot be read are answered as before, none and no, and
-        /// never kept), and it was handed no height or is asked again at the height it was handed. An answer is taken only
+        /// read a limit stopped and code that cannot be read are answered as before, none and no, and never kept; a fault of
+        /// this node is no answer, and is thrown on), and it was handed no height or is asked again at the height it was handed. An answer is taken only
         /// by a read held to no more than it was: while a transaction is judged under the read budget, one read within a
         /// budget, as a read without one could finish where that stops; one read with a limit on each run by a read with them, one read without
         /// by a read without; one that went past what a read may count, only in a block where that stops none (ContractReadBudget.Holds).
@@ -1117,7 +1117,7 @@ namespace VerifiedXCore.Services
             SmartContractMain? decompiled;
             VerifiedXCore.Trillium.ContractReadUnits units = default;
             try { decompiled = SmartContractMain.GenerateSmartContractInMemory(body, out units); }
-            catch
+            catch (Exception ex) when (ex is not VerifiedXCore.Data.NodeStateFaultException)
             {
                 CountStoredRead(units, onceKey, ((KeptRoyalty?)null, false)); // the work a failed read spent counts too
                 return (null, false);
@@ -1134,7 +1134,7 @@ namespace VerifiedXCore.Services
             return answer;
         }
 
-        /// <summary>Whether a contract body decompiles with the Evolving feature. Never throws.</summary>
+        /// <summary>Whether a contract body decompiles with the Evolving feature. Throws nothing but a fault of this node (NodeStateFaultException).</summary>
         private static bool HasEvolvingFeature(string? body)
         {
             if (string.IsNullOrEmpty(body)) return false;
@@ -1142,7 +1142,7 @@ namespace VerifiedXCore.Services
             {
                 return SmartContractMain.ReadCarriedInMemory(body)?.Features?.Any(f => f != null && f.FeatureName == FeatureName.Evolving) == true;
             }
-            catch (Exception) { return false; }
+            catch (Exception ex) when (ex is not VerifiedXCore.Data.NodeStateFaultException) { return false; }
         }
 
         /// <summary>
@@ -1167,7 +1167,7 @@ namespace VerifiedXCore.Services
 
         private static string Describe(KeptRoyalty? r) => r == null ? "none" : $"{r.Value.Amount} to {r.Value.PayToShown}";
 
-        /// <summary>The Royalty feature (amount, pay-to) a contract body decompiles to, or null when it has none. Never throws.</summary>
+        /// <summary>The Royalty feature (amount, pay-to) a contract body decompiles to, or null when it has none. Throws nothing but a fault of this node (NodeStateFaultException).</summary>
         public static (decimal Amount, string PayTo)? RoyaltyOf(string? body)
         {
             if (string.IsNullOrEmpty(body)) return null;
@@ -1175,7 +1175,7 @@ namespace VerifiedXCore.Services
             {
                 return RoyaltyIn(SmartContractMain.ReadCarriedInMemory(body));
             }
-            catch { return null; }
+            catch (Exception ex) when (ex is not VerifiedXCore.Data.NodeStateFaultException) { return null; }
         }
 
         /// <summary>The Royalty feature (amount, pay-to) of a decompiled contract, or null when it has none. Never throws.</summary>
@@ -1546,7 +1546,7 @@ namespace VerifiedXCore.Services
         /// <summary>Tests only: runs as <see cref="ReadText"/> is about to read a contract's code, with the code.</summary>
         internal static Action<string>? ReadTextForTests;
 
-        private static VerifiedXCore.Data.NodeStateFaultException CodeNotRead(Exception fault) =>
+        internal static VerifiedXCore.Data.NodeStateFaultException CodeNotRead(Exception fault) =>
             new($"This node could not read a contract's code: {fault.Message}", fault);
 
         /// <summary><see cref="FactsOf"/> after one read of the text, for a caller that looks for the fault itself.</summary>
@@ -1621,10 +1621,26 @@ namespace VerifiedXCore.Services
         {
             if (ex is System.IO.EndOfStreamException || !VerifiedXCore.Data.StateData.IsNodeLocalFault(ex)) return false;
             if (ex is VerifiedXCore.Data.NodeStateFaultException) return true;
-            for (var e = ex; e != null; e = e.InnerException)
-                if (e is OutOfMemoryException) return WithinTextLimits(code, packed);
-            return true;
+            return !IsLackOfMemory(ex) || WithinTextLimits(code, packed);
         }
+
+        /// <summary>Whether <paramref name="ex"/>, or what it was thrown for, is a lack of memory.</summary>
+        internal static bool IsLackOfMemory(Exception? ex)
+        {
+            for (var e = ex; e != null; e = e.InnerException)
+                if (e is OutOfMemoryException) return true;
+            return false;
+        }
+
+        /// <summary>
+        /// Whether running contract code, not only reading its text, failed for a reason of this node where the answer is the chain's. A lack
+        /// of memory is one only where what the code can take has a bound: within the limits of a run (from Globals.ContractRunLimitsHeight),
+        /// and in a read that made no more text and runs than a judged one may (<paramref name="runs"/>: what has run it; null before the
+        /// first). Without one, code no node has the memory for could be written, and no node would ever get past a block with it.
+        /// </summary>
+        internal static bool RunFaultIsThisNodes(Exception ex, string code, VerifiedXCore.Trillium.TrilliumRepl? runs, bool packed = true) =>
+            ex is not VerifiedXCore.Data.NodeStateFaultException && VerifiedXCore.Trillium.ContractReadScope.ReadsForTheChain && TextFaultIsThisNodes(ex, code, packed)
+            && (!IsLackOfMemory(ex) || (VBTCService.ReadIsRunLimited && runs?.WithinAJudgedRead != false));
 
         /// <summary>Whether contract code is no longer than a body may be, in characters and in tokens. Unpacks it no further than that.</summary>
         private static bool WithinTextLimits(string code, bool packed)
@@ -2566,7 +2582,7 @@ namespace VerifiedXCore.Services
             // As for a vault: code that is not timeless is never a V1 contract to any reader, and is not run to ask.
             if (height >= Globals.PathAuditRulesHeight && !ContractCodeIsTimeless(payload.Data)) return null;
             try { return VBTCService.DeclaresVbtcV1(VerifiedXCore.Models.SmartContracts.SmartContractMain.ReadCarriedInMemory(payload.Data)) ? VbtcV1RetiredMessage : null; }
-            catch { return null; }
+            catch (Exception ex) when (ex is not VerifiedXCore.Data.NodeStateFaultException) { return null; }
         }
 
         // ── NEW-13: a transaction's Height is its block's height ────────────────────────────────────────────────

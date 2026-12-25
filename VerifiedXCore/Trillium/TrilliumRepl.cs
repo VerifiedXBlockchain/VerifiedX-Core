@@ -242,6 +242,33 @@ namespace VerifiedXCore.Trillium
 		/// </summary>
 		internal string? ContractCode { get; init; }
 
+		private int _runs;
+
+		private long _textWork; // of the runs that finished
+
+		/// <summary>
+		/// Whether the code made no more runs, and its runs no more text, than a judged read may (<see cref="ContractReadBudget"/>), whether
+		/// or not a budget counted them. What the code took of this node's memory then has a bound (LedgerIntegrityRules.RunFaultIsThisNodes).
+		/// </summary>
+		internal bool WithinAJudgedRead => _runs <= ContractReadBudget.MaxRuns && _textWork <= ContractRunLimits.Contract.MaxTextWork;
+
+		/// <summary>
+		/// The first lack of memory met while code runs on this thread, also one a built-in caught (LedgerIntegrityRules.CatchingBuiltins:
+		/// the code then runs on to another answer than on a node that has the memory). Null outside a run.
+		/// </summary>
+		[ThreadStatic] private static OutOfMemoryException? _lackedMemory;
+
+		[ThreadStatic] private static bool _running;
+
+		/// <summary>Told of every exception as it is thrown, before anything catches it (NodeStateFaultException.Watch).</summary>
+		internal static void NoteLackOfMemory(OutOfMemoryException ex)
+		{
+			if (_running) _lackedMemory ??= ex;
+		}
+
+		/// <summary>Tests only: runs as contract code is about to be run, with the text of the run.</summary>
+		internal static Action<string>? RunForTests;
+
 		protected override EvaluationResult? EvaluateSubmission(string text)
 		{
 			// NEW-29: every contract the node runs is parsed with the language's loop/recursion ban on. It was off (the
@@ -281,7 +308,21 @@ namespace VerifiedXCore.Trillium
 			var uncompiled = rest.Unmeasured + (rest.Names + rest.Declared * rest.Submissions) / 256;
 			_callsSend |= CallsSend(syntaxTree.Root);
 			EvaluationResult result;
-			EvaluationResult Run() => compilation.Evaluate(_variables, ContractRunLimits.For(VerifiedXCore.Services.ContractClock.BlockHeight, budget, _compiledWork + compileWork, uncompiled, textWeight));
+			EvaluationResult Run()
+			{
+				var limits = ContractRunLimits.For(VerifiedXCore.Services.ContractClock.BlockHeight, budget, _compiledWork + compileWork, uncompiled, textWeight);
+				_runs++;
+				VerifiedXCore.Data.NodeStateFaultException.Hook(); // for NoteLackOfMemory
+				(_running, _lackedMemory) = (true, null);
+				try
+				{
+					RunForTests?.Invoke(text);
+					var ran = compilation.Evaluate(_variables, limits);
+					if (_lackedMemory is { } caught && VerifiedXCore.Services.LedgerIntegrityRules.RunFaultIsThisNodes(caught, ContractCode ?? text, this, packed: false)) throw caught;
+					return ran;
+				}
+				finally { (_running, _lackedMemory) = (false, null); }
+			}
 			try
 			{
 				using (_callsSend ? new SendTableHold(this) : null)
@@ -295,6 +336,7 @@ namespace VerifiedXCore.Trillium
 				throw;
 			}
 			budget?.AfterRun(result, textWeight);
+			_textWork += result.TextWork;
 
 			if (!result.Diagnostics.Any())
 			{
