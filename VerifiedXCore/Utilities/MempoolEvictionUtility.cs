@@ -878,6 +878,7 @@ namespace VerifiedXCore.Utilities
         {
             freedBytes = 0;
             var evictedHashes = new List<string>();
+            var evictedSenders = new List<string?>();
             long evictedSize = 0;
             int evictedCount = 0;
 
@@ -890,6 +891,7 @@ namespace VerifiedXCore.Utilities
                         continue; // not removed: neither counted nor reported as evicted
                     Data.CandidateFacts.Forget(tx.Hash); // its facts and its waiting mark go with it
                     TransactionData.ReleasePrivateMempoolNullifiersForTx(tx.Hash);
+                    evictedSenders.Add(tx.FromAddress);
                     evictedHashes.Add(tx.Hash);
                     evictedSize += SizeOf(tx);
                     evictedCount++;
@@ -913,6 +915,8 @@ namespace VerifiedXCore.Utilities
             }
 
             freedBytes = evictedSize;
+            // A reserve of this wallet among the senders: its balances worked out again, once each (TransactionData.ReconcileReserveWallet).
+            if (evictedSenders.Count > 0) TransactionData.ReconcileReserveWallets(evictedSenders).GetAwaiter().GetResult();
             return evictedHashes;
         }
 
@@ -945,6 +949,7 @@ namespace VerifiedXCore.Utilities
                     return;
 
                 var removedCount = 0;
+                var removedSenders = new List<string?>();
                 var currentTime = TimeUtil.GetTime();
 
                 // Remove stale transactions (already handled by existing timestamp validation)
@@ -958,11 +963,14 @@ namespace VerifiedXCore.Utilities
                             mempool.DeleteManySafe(x => x.Hash == tx.Hash);
                             Data.CandidateFacts.Forget(tx.Hash);
                             TransactionData.ReleasePrivateMempoolNullifiersForTx(tx.Hash);
+                            removedSenders.Add(tx.FromAddress);
                             removedCount++;
                         }
                         catch { }
                     }
                 }
+
+                if (removedSenders.Count > 0) TransactionData.ReconcileReserveWallets(removedSenders).GetAwaiter().GetResult();
 
                 // Enforce global limits
                 var stats = GetMempoolStats();

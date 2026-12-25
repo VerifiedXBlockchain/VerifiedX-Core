@@ -236,17 +236,34 @@ namespace VerifiedXCore.Data
         }
 
         /// <summary>
-        /// A reserve account of this node's wallet whose transaction failed or left the pool unmined: its available and locked
-        /// balance are read again from the state, as an ordinary account's balance is, so the fee its wallet took off is given
-        /// back once (reading the state again changes nothing). Nothing for an address that is not one of its reserves.
+        /// A reserve account of this node's wallet whose transaction failed or left the pool unmined: its balances are worked out
+        /// again from the state, less what this wallet's own transactions of that reserve still waiting in the pool take (their
+        /// amount and fee) and plus what they lock (the amount of a send that is not a RESERVE transaction), as the wallet took them
+        /// off when it sent them (WalletService.SendReserveTransaction). So the fee of the one that left is given back, a newer
+        /// one still waiting keeps what it took, and working it out again gives the same figures. Nothing for an address that is
+        /// not one of its reserves.
         /// </summary>
         internal static async Task ReconcileReserveWallet(string? address)
         {
             if (string.IsNullOrEmpty(address) || ReserveAccount.GetReserveAccountSingle(address) is not { } reserve) return;
             if (StateData.GetSpecificAccountStateTrei(address) is not { } state) return;
-            reserve.AvailableBalance = state.Balance;
-            reserve.LockedBalance = state.LockedBalance;
+            var pool = GetPool();
+            var waiting = GetAll().Find(x => x.FromAddress == address && x.TransactionStatus == TransactionStatus.Pending)
+                .Where(x => x.Hash != null && pool.Exists(p => p.Hash == x.Hash)).ToList();
+            // (The wallet keeps a sent transaction's amount and fee as negative figures.)
+            reserve.AvailableBalance = state.Balance - waiting.Sum(x => Math.Abs(x.Amount) + Math.Abs(x.Fee));
+            reserve.LockedBalance = state.LockedBalance + waiting.Where(x => x.TransactionType != TransactionType.RESERVE).Sum(x => Math.Abs(x.Amount));
             await ReserveAccount.SaveReserveAccount(reserve);
+        }
+
+        /// <summary><see cref="ReconcileReserveWallet"/> for each of <paramref name="addresses"/> once (rows that left the pool unmined).</summary>
+        internal static async Task ReconcileReserveWallets(IEnumerable<string?> addresses)
+        {
+            foreach (var address in addresses.Where(a => !string.IsNullOrEmpty(a)).Distinct(StringComparer.Ordinal))
+            {
+                try { await ReconcileReserveWallet(address); }
+                catch (Exception ex) { ErrorLogUtility.LogError($"Reading reserve {address}'s wallet balance again failed: {ex.Message}", "TransactionData.ReconcileReserveWallets()"); }
+            }
         }
 
         public static async Task UpdateWalletTXTask()
@@ -1166,6 +1183,7 @@ namespace VerifiedXCore.Data
             // sender only (DoubleSpendReplayCheck). Those the allowance does not reach stay for a later proposal, their verdict
             // kept with their facts while this tip stands.
             var deadRows = new List<(Transaction Tx, string Reason)>();
+            var leftThePool = new List<string?>(); // senders of rows this proposal removed unmined
             void RemoveDead()
             {
                 var removalStarted = ProposalMilliseconds();
@@ -1179,7 +1197,10 @@ namespace VerifiedXCore.Data
                     {
                         LogUtility.Log($"[ProcessTxPool] Removing {tx.Hash}: {reason}", "TransactionData.ProcessTxPool()");
                         if (collection.DeleteManySafe(x => x.Hash == tx.Hash) > 0)
+                        {
                             MempoolEvictionUtility.NoteRemoved(tx); // off admission's byte total
+                            leftThePool.Add(tx.FromAddress);
+                        }
                         ReleasePrivateMempoolNullifiersForTx(tx.Hash); // its nullifier claims go with it
                     }
                     catch (Exception ex)
@@ -1940,7 +1961,7 @@ namespace VerifiedXCore.Data
                                                     // with a bridge transaction it replaces itself. The replacement's own sender and nonce stay
                                                     // reserved for it.
                                                     TakeLeftOut(tx.FromAddress, tx.Nonce);
-                                                    if (await collection.DeleteManySafeAsync(x => x.Hash == existingTx.Hash) > 0) MempoolEvictionUtility.NoteRemoved(existingTx); // off admission's byte total
+                                                    if (await collection.DeleteManySafeAsync(x => x.Hash == existingTx.Hash) > 0) { MempoolEvictionUtility.NoteRemoved(existingTx); leftThePool.Add(existingTx.FromAddress); } // off admission's byte total
                                                     ReleasePrivateMempoolNullifiersForTx(existingTx.Hash); // its nullifier claims go with it (round 20)
 
                                                     // Mark old TX as replaced locally
@@ -1971,7 +1992,7 @@ namespace VerifiedXCore.Data
                                                 else
                                                 {
                                                     // Keep existing (higher fee), reject this one
-                                                    if (await collection.DeleteManySafeAsync(x => x.Hash == tx.Hash) > 0) MempoolEvictionUtility.NoteRemoved(tx); // off admission's byte total
+                                                    if (await collection.DeleteManySafeAsync(x => x.Hash == tx.Hash) > 0) { MempoolEvictionUtility.NoteRemoved(tx); leftThePool.Add(tx.FromAddress); } // off admission's byte total
                                                     ReleasePrivateMempoolNullifiersForTx(tx.Hash); // its nullifier claims go with it (round 20)
                                                 }
                                             }
@@ -2037,7 +2058,7 @@ namespace VerifiedXCore.Data
                                         {
                                             try
                                             {
-                                                if (await collection.DeleteManySafeAsync(x => x.Hash == txToDelete.Hash) > 0) MempoolEvictionUtility.NoteRemoved(txToDelete); // off admission's byte total
+                                                if (await collection.DeleteManySafeAsync(x => x.Hash == txToDelete.Hash) > 0) { MempoolEvictionUtility.NoteRemoved(txToDelete); leftThePool.Add(txToDelete.FromAddress); } // off admission's byte total
                                                 ReleasePrivateMempoolNullifiersForTx(txToDelete.Hash); // its nullifier claims go with it (round 20)
                                             }
                                             catch (Exception ex)
@@ -2054,7 +2075,7 @@ namespace VerifiedXCore.Data
                                     {
                                         try
                                         {
-                                            if (await collection.DeleteManySafeAsync(x => x.Hash == txToDelete.Hash) > 0) MempoolEvictionUtility.NoteRemoved(txToDelete); // off admission's byte total
+                                            if (await collection.DeleteManySafeAsync(x => x.Hash == txToDelete.Hash) > 0) { MempoolEvictionUtility.NoteRemoved(txToDelete); leftThePool.Add(txToDelete.FromAddress); } // off admission's byte total
                                             ReleasePrivateMempoolNullifiersForTx(txToDelete.Hash); // its nullifier claims go with it (round 20)
                                         }
                                         catch (Exception ex)
@@ -2071,7 +2092,7 @@ namespace VerifiedXCore.Data
                                 {
                                     try
                                     {
-                                        if (await collection.DeleteManySafeAsync(x => x.Hash == txToDelete.Hash) > 0) MempoolEvictionUtility.NoteRemoved(txToDelete); // off admission's byte total
+                                        if (await collection.DeleteManySafeAsync(x => x.Hash == txToDelete.Hash) > 0) { MempoolEvictionUtility.NoteRemoved(txToDelete); leftThePool.Add(txToDelete.FromAddress); } // off admission's byte total
                                         ReleasePrivateMempoolNullifiersForTx(txToDelete.Hash); // its nullifier claims go with it (round 20)
                                     }
                                     catch (Exception ex)
@@ -2089,7 +2110,7 @@ namespace VerifiedXCore.Data
                         {
                             try
                             {
-                                if (await collection.DeleteManySafeAsync(x => x.Hash == txToDelete.Hash) > 0) MempoolEvictionUtility.NoteRemoved(txToDelete); // off admission's byte total
+                                if (await collection.DeleteManySafeAsync(x => x.Hash == txToDelete.Hash) > 0) { MempoolEvictionUtility.NoteRemoved(txToDelete); leftThePool.Add(txToDelete.FromAddress); } // off admission's byte total
                                 ReleasePrivateMempoolNullifiersForTx(txToDelete.Hash); // its nullifier claims go with it (round 20)
                             }
                             catch (Exception ex2)
@@ -2115,6 +2136,9 @@ namespace VerifiedXCore.Data
                 contractReads.Settle(chosen);
             }
             RemoveDead();
+            // Rows that left the pool in this proposal unmined (found dead, or refused by their full check): a reserve of this
+            // wallet among their senders has its balances worked out again, once each, outside the timed part.
+            await ReconcileReserveWallets(leftThePool);
             return chosen;
         }
 

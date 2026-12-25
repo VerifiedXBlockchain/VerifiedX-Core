@@ -928,6 +928,7 @@ namespace VerifiedXCore.Services
             if(pool.Count() > 0)
             {
                 var poolList = pool.FindAll().ToList();
+                var leftThePool = new List<string?>();
                 foreach(var tx in poolList)
                 {
                     var time = tx.Timestamp;
@@ -948,13 +949,9 @@ namespace VerifiedXCore.Services
                     if ((SameBlockDebitGuard.IsReserveRecover(tx) && SameBlockDebitGuard.RecoverSignatureTime(tx) is { } signed && currentTime - 600 > signed)
                         || MempoolEvictionUtility.CallBackDeadline(tx) is { } settles && settles <= currentTime)
                     {
-                        // A reserve's transaction: the reserve's wallet balance, which counted its fee if this node sent it, is read
-                        // again from the state (TransactionData.ReconcileReserveWallet), as an ordinary account's is.
-                        if (pool.DeleteManySafe(x => x.Hash == tx.Hash) > 0)
-                        {
-                            removed = true;
-                            await TransactionData.ReconcileReserveWallet(tx.FromAddress);
-                        }
+                        // A reserve's transaction: the reserve's wallet balance, which counted its fee if this node sent it, is
+                        // worked out again below (TransactionData.ReconcileReserveWallets), as an ordinary account's is.
+                        removed |= pool.DeleteManySafe(x => x.Hash == tx.Hash) > 0;
                     }
 
                     if(tx.TransactionRating == TransactionRating.F)
@@ -964,10 +961,15 @@ namespace VerifiedXCore.Services
                     }
 
                     if (removed)
+                    {
                         MempoolEvictionUtility.NoteRemoved(tx); // off admission's byte total, only for a row this pass deleted
+                        leftThePool.Add(tx.FromAddress);
+                    }
                 }
 
                 DbContext.DB.Checkpoint();
+                // A reserve of this wallet among the senders of what left: its balances worked out again, once each.
+                await TransactionData.ReconcileReserveWallets(leftThePool);
             }
 
             if(memTxDeleted == true)
