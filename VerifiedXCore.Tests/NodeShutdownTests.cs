@@ -491,6 +491,35 @@ namespace VerifiedXCore.Tests
             Assert.Contains("not recorded in full", (await Assert.ThrowsAsync<InvalidOperationException>(() => TransactionData.AddTxToWallet(sent, true))).Message);
         }
 
+        /// <summary>
+        /// A send that leaves a validating account under the validator amount ends its validating. One that is refused on the way
+        /// out was not made, and ends nothing.
+        /// </summary>
+        [Fact]
+        public async Task ARefusedSend_DoesNotEndTheAccountsValidating()
+        {
+            await Start();
+            var tx = Transfer();
+            var account = new Account { Address = tx.FromAddress, PrivateKey = "key", PublicKey = "pub", Balance = 2M, IsValidating = true };
+            AccountData.GetAccounts().Insert(account);
+            Validators.Validator.GetAll().Insert(new Validators { Address = tx.FromAddress, UniqueName = "name", Signature = "sig", NodeIP = "ip" });
+            var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var other = Task.Run(async () => { using var send = NodeShutdown.BeginSend(); await held.Task; });      // keeps the stores open until the look at them
+            var leaving = Task.Run(() => NodeShutdown.ExitAsync(0, "test"));
+            Assert.True(SpinWait.SpinUntil(() =>
+            {
+                try { NodeShutdown.BeginSend().Dispose(); return false; }
+                catch (InvalidOperationException) { return true; }
+            }, 30_000));
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() => WalletService.SendTransaction(tx, account));
+            Assert.True(AccountData.GetSingleAccount(tx.FromAddress)!.IsValidating);
+            Assert.NotNull(Validators.Validator.GetAll().FindOne(x => x.Address == tx.FromAddress));
+            held.SetResult();
+            await Task.WhenAll(other, leaving);
+            await Ended();
+        }
+
         // ── One exit, and a restart ─────────────────────────────────────────────────────────────
 
         /// <summary>

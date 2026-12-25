@@ -224,8 +224,8 @@ namespace VerifiedXCore.Bitcoin.Models
                     if (account.IsValidating == true && (account.Balance - (adnrTx.Fee + adnrTx.Amount) < ValidatorService.ValidatorRequiredAmount()))
                     {
                         var validator = Validators.Validator.GetAll().FindOne(x => x.Address.ToLower() == adnrTx.FromAddress.ToLower());
-                        ValidatorService.StopValidating(validator);
                         using var send = NodeShutdown.BeginSend();
+                        ValidatorService.StopValidating(validator);
                         await TransactionData.AddToPool(adnrTx);
                         await TransactionData.AddTxToWallet(adnrTx, true);
                         await AccountData.UpdateLocalBalance(adnrTx.FromAddress, (adnrTx.Fee + adnrTx.Amount));
@@ -372,8 +372,8 @@ namespace VerifiedXCore.Bitcoin.Models
                     if (account.IsValidating == true && (account.Balance - (adnrTx.Fee + adnrTx.Amount) < ValidatorService.ValidatorRequiredAmount()))
                     {
                         var validator = Validators.Validator.GetAll().FindOne(x => x.Address.ToLower() == adnrTx.FromAddress.ToLower());
-                        ValidatorService.StopValidating(validator);
                         using var send = NodeShutdown.BeginSend();
+                        ValidatorService.StopValidating(validator);
                         await TransactionData.AddToPool(adnrTx);
                         await TransactionData.AddTxToWallet(adnrTx, true);
                         await AccountData.UpdateLocalBalance(adnrTx.FromAddress, (adnrTx.Fee + adnrTx.Amount));
@@ -476,8 +476,8 @@ namespace VerifiedXCore.Bitcoin.Models
                     if (account.IsValidating == true && (account.Balance - (adnrTx.Fee + adnrTx.Amount) < ValidatorService.ValidatorRequiredAmount()))
                     {
                         var validator = Validators.Validator.GetAll().FindOne(x => x.Address.ToLower() == adnrTx.FromAddress.ToLower());
-                        ValidatorService.StopValidating(validator);
                         using var send = NodeShutdown.BeginSend();
+                        ValidatorService.StopValidating(validator);
                         await TransactionData.AddToPool(adnrTx);
                         await TransactionData.AddTxToWallet(adnrTx, true);
                         await AccountData.UpdateLocalBalance(adnrTx.FromAddress, (adnrTx.Fee + adnrTx.Amount));
