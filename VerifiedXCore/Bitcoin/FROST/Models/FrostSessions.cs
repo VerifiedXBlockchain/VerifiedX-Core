@@ -429,6 +429,22 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public const int MAX_DKG_SESSIONS_PER_SOURCE = 8;
 
         /// <summary>
+        /// How the refusal of a start begins whose network has as many ceremonies under way here as it may. Its coordinator waits for one of
+        /// them to end (<see cref="ItsNetworkHasAsManyAsItMay"/>). Validators of earlier versions say the same.
+        /// </summary>
+        public const string NetworkHasAsManyAsItMay = "Too many key ceremonies under way from this network";
+        /// <summary>The same, of a start that lost the last place to another as it was opened: the leader's, or the network's.</summary>
+        public const string LeaderOrNetworkHasAsManyAsItMay = "Too many open DKG sessions for this leader or its network";
+
+        /// <summary>
+        /// Whether a validator's refusal of a start says that its network has as many ceremonies under way there as it may. A place comes free
+        /// as one of them ends, and no fee wins one. Not so for the other refusals with the same code: a full room, a leader with as many of
+        /// its own as it may have or that holds too little, a start out of date or used before.
+        /// </summary>
+        public static bool ItsNetworkHasAsManyAsItMay(string refusal) =>
+            refusal.Contains(NetworkHasAsManyAsItMay, StringComparison.Ordinal) || refusal.Contains(LeaderOrNetworkHasAsManyAsItMay, StringComparison.Ordinal);
+
+        /// <summary>
         /// Places kept for re-keys (plan 8.8), apart from creations': a vault whose key is losing its holders must get a
         /// new one whoever is filling the creations' places. A re-key's ceremony is joined only for a vault the chain
         /// says is due, led by a validator that may hold a key share (active, its stake bonded for two days), at most
@@ -558,8 +574,11 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// How old the owner's signature on a web wallet's delegated start may be, in seconds (its
         /// <see cref="FrostDKGStartRequest.OwnerTimestamp"/>; the attempt's own time is aged at <see cref="DKG_START_MAX_AGE_SECONDS"/>).
         /// The owner signs every attempt of a creation at once, so the last one runs after the others: this covers the hour
-        /// the coordinating node waits for those signatures and every attempt of a slow creation (64, at up to ten minutes
-        /// each). Without it, the starts a coordinating node kept from one creation could be sent at any later time.
+        /// the coordinating node waits for those signatures and a slow creation among as many validators as a ceremony takes:
+        /// up to ten minutes for each validator its floor can spare (51 of 512) and for the last attempt, and half a minute for
+        /// each of the others, if these end at their start as nearly all that lose nobody do. It does not cover every attempt
+        /// ending late: a creation whose owner's signatures are out of date before that is prepared and signed anew. Without this
+        /// limit, the starts a coordinating node kept from one creation could be sent at any later time.
         /// </summary>
         public const int DKG_DELEGATED_OWNER_SIGNATURE_MAX_AGE_SECONDS = 12 * 3600;
 
@@ -588,8 +607,10 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>
         /// Most kept starts of one leader (those of the last two start ages). Their ids cannot be dropped while in date, so
-        /// past this the leader's new start is refused until its oldest are past their time; no other leader's is. A vault's
-        /// ceremony is started a few times at most, so this is many vaults an hour. Settable for tests only.
+        /// past this the leader's new start is refused until its oldest are past their time; no other leader's is. Nearly every
+        /// ceremony is started a few times, so this is many vaults an hour. A creation that loses all its floor can spare may be
+        /// started up to 165 times and a re-key up to 516 (FrostMPCService.MaxDkgAttempts), and a leader runs one re-key at a
+        /// time. Settable for tests only.
         /// </summary>
         internal static int MaxSeenDkgStartsPerLeader = 1_000;
 
@@ -661,13 +682,14 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>
         /// Most refused starts kept of one leader, and of all. A refusal costs its sender no place and no fee, and each was kept for an
-        /// hour, a thousand a leader, for as many leaders as asked. A coordinator needs its last few only: past its own limit a leader's
-        /// oldest goes, and past the limit of all the oldest of the leader that holds least on chain for each start kept of it. What
-        /// a start is kept for is the place its leader pays <see cref="DkgPriorityFeePerPlace"/> for, so that leader holds more than the
-        /// fee; to have its start forgotten, others must have held as much, when they were refused, for each of all the starts kept here.
+        /// hour, a thousand a leader, for as many leaders as asked. A coordinator needs those of the creation it runs, so a leader has as
+        /// many as that has attempts at most: past its own limit a leader's oldest goes, and past the limit of all the oldest of the leader
+        /// that holds least on chain for each start kept of it. What a start is kept for is the place its leader pays
+        /// <see cref="DkgPriorityFeePerPlace"/> for, so that leader holds more than the fee; to have its start forgotten, others must have
+        /// held as much, when they were refused, for each of all the starts kept here.
         /// Not judged by the network a start came from: anyone may send on a copy from a network of their own.
         /// </summary>
-        internal const int MaxDkgStartsAskedForFeePerLeader = 64;
+        internal static int MaxDkgStartsAskedForFeePerLeader => VerifiedXCore.Bitcoin.Services.FrostMPCService.MaxDelegatedDkgAttempts;
         /// <summary>See <see cref="MaxDkgStartsAskedForFeePerLeader"/>. Settable for tests only.</summary>
         internal static int MaxDkgStartsAskedForFee = 10_000;
 
@@ -961,7 +983,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>Whether a kept place waits for its leader's next start: within its time, and the start that took it last is under way here no more.</summary>
         private static bool WaitsForItsLeader(KeptDkgPlace place, long nowSeconds) => !place.IsAborted && nowSeconds - place.TakenAt <= DKG_PLACE_KEPT_SECONDS
-            && place.Starts < VerifiedXCore.Bitcoin.Services.FrostMPCService.MaxDkgAttempts
+            && place.Starts < VerifiedXCore.Bitcoin.Services.FrostMPCService.MaxCreationAttempts(CeremonyValidatorsNow())
             && !(DKGSessions.TryGetValue(place.TakenBy, out var last) && DkgIsUnderWay(last, nowSeconds));
 
         /// <summary>
@@ -1102,7 +1124,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             if (underWay.Count(s => string.Equals(s.LeaderAddress, leaderAddress, StringComparison.Ordinal) && (leaderSigned == null || s.LeaderSigned == leaderSigned)) >= perLeader)
                 return $"Too many open DKG sessions for this leader (cap {perLeader}). Finish or abandon them first.";
             if (!rekey && !string.IsNullOrEmpty(sourceIp) && underWay.Count(s => string.Equals(s.SourceIp, sourceIp, StringComparison.Ordinal)) >= MAX_DKG_SESSIONS_PER_SOURCE)
-                return $"Too many key ceremonies under way from this network (cap {MAX_DKG_SESSIONS_PER_SOURCE}). Try again shortly.";
+                return $"{NetworkHasAsManyAsItMay} (cap {MAX_DKG_SESSIONS_PER_SOURCE}). Try again shortly.";
             return null;
         }
 
@@ -1564,7 +1586,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         private static (long Tip, int Count)? _ceremonyValidators;
 
         /// <summary>How many validators may take part in a key ceremony now (<see cref="FrostDkgAttestation.EligibleAtTip"/>), read once per block.</summary>
-        private static int CeremonyValidatorsNow()
+        internal static int CeremonyValidatorsNow()
         {
             if (CeremonyValidatorsForTests != null) return CeremonyValidatorsForTests();
             var tip = Globals.LastBlock?.Height ?? 0;

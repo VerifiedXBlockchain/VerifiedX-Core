@@ -45,7 +45,7 @@ namespace VerifiedXCore.Models
 
         /// <summary>The pending rows whose unlock time is before <paramref name="before"/> (the order is the caller's).</summary>
         public static List<ReserveTransactions> DueRows(LiteDB.ILiteCollection<ReserveTransactions> col, long before) =>
-            col.Find(LiteDB.Query.LT(DueIndexExpression, before))
+            col.Find(DbQuery.LT(DueIndexExpression, before))
                 .Where(x => x.ConfirmTimestamp < before && x.ReserveTransactionStatus == ReserveTransactionStatus.Pending)
                 .ToList();
 

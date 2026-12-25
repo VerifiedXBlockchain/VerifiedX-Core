@@ -1679,17 +1679,11 @@ namespace VerifiedXCore.Services
 
                                                 
 
-                                                var sc = SmartContractMain.SmartContractData.GetSmartContract(scUID);
-
-                                                if(sc == null)
-                                                {
-                                                    var scMain = SmartContractMain.GenerateSmartContractInMemory(scStateTreiRec.ContractData);
-
-                                                    if (scMain == null)
-                                                        return (txResult, $"Failed to generate Smart Contract Data: {scUID}");
-
-                                                    sc = scMain;
-                                                }
+                                                // The contract as the chain holds it, read on every node alike: never this wallet's own copy,
+                                                // which a node may hold, not hold, or hold without its texts.
+                                                var sc = SmartContractMain.GenerateSmartContractInMemory(scStateTreiRec.ContractData);
+                                                if (sc == null)
+                                                    return (txResult, $"Failed to generate Smart Contract Data: {scUID}");
 
                                                 if (sc == null)
                                                     return (txResult, $"Failed to find Smart Contract Data: {scUID}");
@@ -1781,17 +1775,10 @@ namespace VerifiedXCore.Services
 
                                                     }
 
-                                                    var sc = SmartContractMain.SmartContractData.GetSmartContract(input.SCUID);
-
+                                                    // The chain's contract on every node, as for TransferCoin() above.
+                                                    var sc = SmartContractMain.GenerateSmartContractInMemory(scStateTreiRec.ContractData);
                                                     if (sc == null)
-                                                    {
-                                                        var scMain = SmartContractMain.GenerateSmartContractInMemory(scStateTreiRec.ContractData);
-
-                                                        if (scMain == null)
-                                                            return (txResult, $"Failed to generate Smart Contract Data: {input.SCUID}");
-
-                                                        sc = scMain;
-                                                    }
+                                                        return (txResult, $"Failed to generate Smart Contract Data: {input.SCUID}");
 
                                                     if (sc == null)
                                                         return (txResult, $"Failed to find Smart Contract Data: {input.SCUID}");

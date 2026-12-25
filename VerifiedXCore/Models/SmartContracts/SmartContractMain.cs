@@ -29,6 +29,23 @@ namespace VerifiedXCore.Models.SmartContracts
         public Dictionary<string, string>? Properties { get; set; }
         public List<SmartContractFeatures>? Features { get; set; }
 
+        /// <summary>
+        /// What the texts of a copy this wallet keeps of a contract it was sent take as stored (SmartContractData.SaveReadCopy):
+        /// counted against SmartContractData.ReceivedCopiesBudgetBytes. Null for the wallet's own contracts, those it asked for or
+        /// bought, and copies that keep no texts.
+        /// </summary>
+        public long? ReceivedTextBytes { get; set; }
+
+        /// <summary>
+        /// The copy's texts are not whole: it keeps the contract's id, minter and a short name only (SmartContractData.Stub), or it is
+        /// a vault's with its texts cut. What it lacks is read from the chain, and a transfer from this wallet carries the chain's
+        /// own code.
+        /// </summary>
+        public bool TextsOnChain { get; set; }
+
+        /// <summary>A copy of a contract this wallet asked for or bought (SmartContractData.SaveReadCopy): never counted against the budget.</summary>
+        public bool KeptOnRequest { get; set; }
+
         public class SmartContractData
         {
             public static LiteDB.ILiteCollection<SmartContractMain> GetSCs()
@@ -50,6 +67,36 @@ namespace VerifiedXCore.Models.SmartContracts
 
                 return null;
             }
+
+            /// <summary>
+            /// A summary of each copy that <paramref name="keep"/> takes (all when null), read one copy at a time: what the list
+            /// routes and the start pass look at, without every copy's texts held at once, which could be more memory than the
+            /// node has. See <see cref="Summary"/>.
+            /// </summary>
+            public static List<SmartContractMain> GetCopySummaries(Func<SmartContractMain, bool>? keep = null) =>
+                GetSCs().FindAll().Where(sc => keep == null || keep(sc)).Select(Summary).ToList();
+
+            /// <summary>
+            /// The longest id, in bytes, the chain's store of contracts can hold a contract under: its index on the id takes keys of at
+            /// most 1,023 bytes (a longer one is refused and the write lost), so no contract on the chain has a longer id.
+            /// </summary>
+            public const int MaxChainIdBytes = 1_023;
+
+            /// <summary>Whether <paramref name="scUID"/> is an id a contract on the chain can have (<see cref="MaxChainIdBytes"/>).</summary>
+            public static bool IdTheChainCanHold(string? scUID) => scUID != null && Encoding.UTF8.GetByteCount(scUID) <= MaxChainIdBytes;
+
+            /// <summary>A copy's record id, id, flags and the names of its features, without their texts.</summary>
+            public static SmartContractMain Summary(SmartContractMain sc) => new SmartContractMain
+            {
+                Id = sc.Id,
+                SmartContractUID = sc.SmartContractUID,
+                IsMinter = sc.IsMinter,
+                IsPublished = sc.IsPublished,
+                IsToken = sc.IsToken,
+                ReceivedTextBytes = sc.ReceivedTextBytes,
+                TextsOnChain = sc.TextsOnChain,
+                Features = sc.Features?.Where(f => f != null).Select(f => new SmartContractFeatures { FeatureName = f.FeatureName }).ToList(),
+            };
 
             public static SmartContractMain? GetSmartContract(string smartContractUID)
             {
@@ -132,7 +179,9 @@ namespace VerifiedXCore.Models.SmartContracts
 
                 return null;
             }
-            public static void SaveSmartContract(SmartContractMain scMain, string? scText)
+            /// <returns>Whether the store holds the copy: false when it was not there and the insert failed (InsertSafe gives no id
+            /// and logs it).</returns>
+            public static bool SaveSmartContract(SmartContractMain scMain, string? scText)
             {
                 var scs = GetSCs();
 
@@ -140,29 +189,390 @@ namespace VerifiedXCore.Models.SmartContracts
 
                 if (exist == null)
                 {
-                    scs.InsertSafe(scMain);
+                    var inserted = scs.InsertSafe(scMain);
+                    if (inserted == null || inserted.IsNull) return false;
+                    // The source beside a new copy only: one already there keeps its own.
+                    if (scText != null) SaveSCLocaly(scMain, scText);
                 }
-                if(scText != null)
-                {
-                    SaveSCLocaly(scMain, scText);
-                }
-                
+                return true;
             }
 
-            public static void UpdateSmartContract(SmartContractMain scMain)
+            /// <summary>
+            /// The least a wallet's copy of a contract read from code the chain holds may take as stored, in bytes, whatever the
+            /// size of that code: a few times what the texts of an ordinary NFT take. See <see cref="ReadCopyLimit"/>.
+            /// </summary>
+            public const int MaxReadCopyBytes = 16 * 1024;
+
+            /// <summary>
+            /// The bytes a copy may take for each character of the code it was read from, past <see cref="MaxReadCopyBytes"/>.
+            /// Code the node writes holds its texts as they are, but packed code holds a text repeated in each evolve state in a
+            /// few characters: each 258 bytes repeated cost the packing two or three, about 40 bytes of copy for each character
+            /// of code at the most (25 states sharing a 5,000-character text take 17). Code that computes its texts takes far
+            /// more, and that is what this bounds: a copy grows with the fee its code paid.
+            /// </summary>
+            public const int ReadCopyBytesPerCodeChar = 64;
+
+            /// <summary>
+            /// The most a copy read from <paramref name="code"/> may take as stored: <see cref="MaxReadCopyBytes"/>, or
+            /// <see cref="ReadCopyBytesPerCodeChar"/> for each character of the code when that is more. What a copy takes grows
+            /// with what the code took to send, not with what it computes.
+            /// </summary>
+            public static long ReadCopyLimit(string? code) => Math.Max(MaxReadCopyBytes, (long)ReadCopyBytesPerCodeChar * (code?.Length ?? 0));
+
+            /// <summary>The longest a text of a vault's copy is kept when the whole copy is past its limit (<see cref="FitReadCopy"/>).</summary>
+            public const int VaultCopyTextChars = 1_024;
+
+            /// <summary>
+            /// Fits a copy read from <paramref name="code"/>, which the chain holds under <paramref name="chainUid"/>, within
+            /// <see cref="ReadCopyLimit"/>, or says why it is not kept. A copy past the limit is not kept, unless the chain reads
+            /// the contract as a vault: the wallet's vault routes need its copy, so its texts that no vault rule reads (names,
+            /// description, properties, asset fields; not its key, address, ceremony proof or validators) are cut to
+            /// <see cref="VaultCopyTextChars"/>, and it is kept if that fits. Code the node writes holds its texts as they are
+            /// and never needs the cut; a vault whose code computes them could not be transferred from its copy anyway (a
+            /// vault's transfer carries its stored code exactly).
+            /// </summary>
+            internal static string? FitReadCopy(SmartContractMain copy, string chainUid, string? code) => FitReadCopy(copy, chainUid, code, out _, out _);
+
+            /// <summary>As <see cref="FitReadCopy(SmartContractMain, string, string?)"/>, giving what the copy takes and whether it is a vault's.</summary>
+            internal static string? FitReadCopy(SmartContractMain copy, string chainUid, string? code, out long stored, out bool vault)
+            {
+                // Asked first: a vault's copy past its limit is cut, not refused. Sent here, it is counted against the budget like
+                // any other copy (cut or whole), and gives way like any other.
+                vault = (code != null ? VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(chainUid, code)
+                    : VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(chainUid)) != null;
+                try { stored = StoredLength(copy); }
+                catch (Exception ex) { stored = 0; return vault ? null : $"its size could not be measured: {ex.Message}"; }
+                var limit = ReadCopyLimit(code);
+                if (stored <= limit) return null;
+                if (!vault)
+                    return $"it takes {stored} bytes, more than the {limit} a copy of this contract's code may take";
+                // A vault's copy is always kept, cut: its record and its owner's routes need it. Past the limit even cut, what is
+                // left is what the chain bounds from Globals.ContractTextBoundHeight (its ceremony's proof and validators). Its texts
+                // are not whole, so its transfer carries the chain's code (a vault's transfer must carry it exactly).
+                CutVaultCopyTexts(copy);
+                copy.TextsOnChain = true;
+                try { stored = StoredLength(copy); } catch { }
+                // Past it even cut (a proof or validator list the chain bounds only from Globals.ContractTextBoundHeight): its copy
+                // keeps no texts either, and its routes read the vault from the chain (its record is the chain's in any case).
+                return stored <= limit ? null : $"it takes {stored} bytes with its texts cut, more than the {limit} a copy of this vault's code may take";
+            }
+
+            private static string? Cut(string? text) => text != null && text.Length > VaultCopyTextChars ? text[..VaultCopyTextChars] : text;
+
+            private static void CutVaultCopyTexts(SmartContractMain copy)
+            {
+                copy.Name = Cut(copy.Name)!;
+                copy.Description = Cut(copy.Description)!;
+                copy.MinterName = Cut(copy.MinterName)!;
+                copy.MinterAddress = Cut(copy.MinterAddress)!;
+                if (copy.Properties != null)
+                {
+                    // The first 16, each under its cut key; one whose cut key an earlier one has already is left out, so the cut
+                    // never fails the copy.
+                    var kept = new Dictionary<string, string>(StringComparer.Ordinal);
+                    foreach (var property in copy.Properties.Take(16))
+                        kept.TryAdd(Cut(property.Key)!, Cut(property.Value)!);
+                    copy.Properties = kept;
+                }
+                if (copy.SmartContractAsset is { } asset)
+                {
+                    asset.Name = Cut(asset.Name)!;
+                    asset.Location = Cut(asset.Location)!;
+                    asset.AssetAuthorName = Cut(asset.AssetAuthorName)!;
+                    asset.Extension = Cut(asset.Extension)!;
+                }
+                foreach (var feature in copy.Features ?? new List<SmartContractFeatures>())
+                {
+                    if (feature?.FeatureFeatures is TokenizationV2Feature vault)
+                    {
+                        vault.AssetName = Cut(vault.AssetName)!;
+                        vault.AssetTicker = Cut(vault.AssetTicker)!;
+                        vault.ImageBase = Cut(vault.ImageBase)!;
+                        vault.LinkedContractUID = Cut(vault.LinkedContractUID);
+                    }
+                }
+            }
+
+            /// <summary>The longest a text of a copy that keeps no texts is (<see cref="Stub"/>).</summary>
+            public const int StubTextChars = 128;
+
+            private static string Short(string? text) => text != null && text.Length > StubTextChars ? text[..StubTextChars] : text ?? "";
+
+            /// <summary>
+            /// The copy kept of a contract whose texts are not kept: its id, minter, a short name and its asset's names, so the
+            /// wallet lists it and its owner can transfer it (the transfer carries the chain's code, SmartContractService), and a
+            /// catch-up finds it held and does not read the contract again.
+            /// </summary>
+            internal static SmartContractMain Stub(SmartContractMain read, string chainUid) => new SmartContractMain
+            {
+                Id = read.Id,
+                SmartContractUID = chainUid,
+                Name = Short(read.Name),
+                Description = "",
+                MinterAddress = Short(read.MinterAddress),
+                MinterName = Short(read.MinterName),
+                IsPublic = read.IsPublic,
+                IsMinter = read.IsMinter,
+                IsPublished = true,
+                IsToken = read.IsToken,
+                SCVersion = read.SCVersion,
+                SmartContractAsset = read.SmartContractAsset == null ? null! : new SmartContractAsset
+                {
+                    Name = Short(read.SmartContractAsset.Name), Location = Short(read.SmartContractAsset.Location),
+                    AssetAuthorName = Short(read.SmartContractAsset.AssetAuthorName), Extension = Short(read.SmartContractAsset.Extension),
+                    FileSize = read.SmartContractAsset.FileSize,
+                },
+                TextsOnChain = true,
+                // A token's name, ticker and decimals, cut, which the balances route shows for it.
+                // At most one: code can list the feature as often as it likes, and a copy without texts has a fixed most size.
+                Features = read.Features?.Where(f => f?.FeatureName == FeatureName.Token && f.FeatureFeatures is TokenFeature).Take(1).Select(f => new SmartContractFeatures
+                {
+                    FeatureName = FeatureName.Token,
+                    FeatureFeatures = new TokenFeature
+                    {
+                        TokenName = Short(((TokenFeature)f.FeatureFeatures).TokenName), TokenTicker = Short(((TokenFeature)f.FeatureFeatures).TokenTicker),
+                        TokenDecimalPlaces = ((TokenFeature)f.FeatureFeatures).TokenDecimalPlaces,
+                    },
+                }).ToList() is { Count: > 0 } token ? token : null,
+            };
+
+            /// <summary>
+            /// The most the copies this wallet keeps of contracts it was sent take as stored, together (<see cref="ReceivedTextBytes"/>):
+            /// forty thousand ordinary NFTs. Past it the oldest of them keep no texts (<see cref="Stub"/>), newest first kept. Copies of
+            /// vaults sent here count like any other; the wallet's own contracts and those it asked for or bought are not counted and
+            /// keep theirs.
+            /// </summary>
+            public static long ReceivedCopiesBudgetBytes { get; internal set; } = 64L * 1024 * 1024; // tests lower it
+
+            private static readonly object BudgetGate = new();
+            private static long? _receivedTotal;
+
+            /// <summary>What the copies of contracts this wallet was sent take now; read from the store when not known.</summary>
+            internal static long ReceivedTotal()
+            {
+                lock (BudgetGate)
+                    return _receivedTotal ??= GetSCs().FindAll().Sum(x => x.ReceivedTextBytes ?? 0);
+            }
+
+            /// <summary>The total is read again from the store when next needed (a copy went or was changed).</summary>
+            internal static void ForgetReceivedTotal() { lock (BudgetGate) _receivedTotal = null; }
+
+            /// <summary>
+            /// What making room frees beyond what the copy needs: a sixty-fourth of the budget, so the oldest copies are reduced
+            /// in a bounded number at a time (about 750 small ones), not a tenth of the store in one go, and seldom.
+            /// </summary>
+            private static long RoomMargin => ReceivedCopiesBudgetBytes / 64;
+
+            /// <summary>
+            /// Makes room for a copy of <paramref name="bytes"/> sent to this wallet: past the budget the oldest copies counted
+            /// against it keep no texts, until what the copy needs and <see cref="RoomMargin"/> are free. Whether the copy fits
+            /// now; where it does not, its caller keeps it without texts.
+            /// </summary>
+            private static bool MakeRoom(long bytes, long exceptId = 0)
+            {
+                var total = ReceivedTotal();
+                if (total + bytes <= ReceivedCopiesBudgetBytes) return true;
+                var target = ReceivedCopiesBudgetBytes - RoomMargin - bytes;
+                var stubs = new List<SmartContractMain>();
+                long freed = 0;
+                long planned = 0;
+                var counts = new Dictionary<long, long>();
+                // The oldest first.
+                foreach (var sc in GetSCs().FindAll())
+                {
+                    if (total - planned <= target) break;
+                    // Counted is reducible: any copy with a count above zero, a vault's cut copy too. A copy without texts counts
+                    // nothing and is never picked again.
+                    if (sc.ReceivedTextBytes is not > 0 || sc.Id == exceptId) continue;
+                    stubs.Add(Stub(sc, sc.SmartContractUID));
+                    counts[sc.Id] = sc.ReceivedTextBytes.Value;
+                    planned += sc.ReceivedTextBytes.Value;
+                }
+                foreach (var stub in stubs)
+                {
+                    if (!UpdateSmartContract(stub)) continue; // not written: it still takes what it took
+                    freed += counts[stub.Id];
+                    DropReceivedV1Record(stub); // its V1 record held the same texts
+                    if (LocalSourcePath(stub.SmartContractUID) is { } source && File.Exists(source)) File.Delete(source);
+                }
+                lock (BudgetGate) _receivedTotal = Math.Max(0, total - freed);
+                SCLogUtility.Log($"The wallet's copies of contracts it was sent took {total} bytes: {stubs.Count} of the oldest keep no texts now.", "SmartContractMain.MakeRoom()");
+                return total - freed + bytes <= ReceivedCopiesBudgetBytes;
+            }
+
+            /// <summary>
+            /// Whether a copy not counted yet is one this wallet was only sent (kept before the budget existed): not asked for or
+            /// bought, not minted by an address here, not a vault. Such a copy is counted from the first time it is rewritten.
+            /// </summary>
+            private static bool OnlySentHere(SmartContractMain copy) =>
+                !copy.KeptOnRequest && !copy.TextsOnChain && !string.IsNullOrEmpty(copy.SmartContractUID) && !MintedHere(copy);
+
+            /// <summary>
+            /// Whether the contract was minted by an address here (its records and copy are the wallet's own), as the chain records it:
+            /// its state row's minter, the mint's sender. Never the copy's own minter, which its code gives and can change with the
+            /// clock. A copy with no contract on the chain is the wallet's own only as a draft made here, not published yet.
+            /// </summary>
+            private static bool MintedHere(SmartContractMain copy)
+            {
+                var header = IdTheChainCanHold(copy.SmartContractUID) ? SmartContractStateTrei.GetSmartContractHeader(copy.SmartContractUID) : null;
+                if (header == null) return !copy.IsPublished;
+                return !string.IsNullOrEmpty(header.MinterAddress)
+                    && (AccountData.GetSingleAccount(header.MinterAddress) != null || ReserveAccount.GetReserveAccountSingle(header.MinterAddress) != null);
+            }
+
+            /// <summary>
+            /// What the texts of a copy take as the store writes them. The copy's own fields that read the state (IsLocked,
+            /// NextOwner) are left out: they are not texts of the code.
+            /// </summary>
+            internal static long StoredLength(SmartContractMain copy)
+            {
+                var mapper = LiteDB.BsonMapper.Global;
+                var texts = new LiteDB.BsonDocument
+                {
+                    [nameof(Name)] = copy.Name,
+                    [nameof(Description)] = copy.Description,
+                    [nameof(MinterAddress)] = copy.MinterAddress,
+                    [nameof(MinterName)] = copy.MinterName,
+                    [nameof(SmartContractUID)] = copy.SmartContractUID,
+                    [nameof(SmartContractAsset)] = mapper.Serialize(typeof(SmartContractAsset), copy.SmartContractAsset),
+                    [nameof(Properties)] = mapper.Serialize(typeof(Dictionary<string, string>), copy.Properties),
+                    [nameof(Features)] = mapper.Serialize(typeof(List<SmartContractFeatures>), copy.Features),
+                };
+                return LiteDB.BsonSerializer.Serialize(texts).LongLength;
+            }
+
+            /// <summary>
+            /// Keeps the wallet's copy of the contract the chain holds under <paramref name="chainUid"/>, read from its code: under
+            /// that id, whatever id the code gives (code that reads the clock can give another at each read, and a copy under one
+            /// of those would never be found again). Within <see cref="ReadCopyLimit"/> of <paramref name="code"/>, the code it was
+            /// read from (<see cref="FitReadCopy(SmartContractMain, string, string?)"/>), it keeps its texts; past it, it keeps
+            /// none (<see cref="Stub"/>). A copy of a contract the wallet was sent (not <paramref name="solicited"/>: not its own, not
+            /// one it asked for or bought) is counted against <see cref="ReceivedCopiesBudgetBytes"/> and writes no source file,
+            /// which nothing reads. Answers the copy the store holds under the id (one already there stays as it is), or null when
+            /// none could be written.
+            /// </summary>
+            public static SmartContractMain? SaveReadCopy(SmartContractMain scMain, string chainUid, string? code, string? scText = null, bool solicited = false)
+            {
+                scMain.SmartContractUID = chainUid;
+                if (GetSmartContract(chainUid) is { } held) return held;
+                var keep = scMain;
+                if (FitReadCopy(scMain, chainUid, code, out var stored, out var vault) is { } why)
+                {
+                    SCLogUtility.Log($"The wallet keeps no texts of contract {chainUid}: {why}.", "SmartContractMain.SaveReadCopy()");
+                    keep = Stub(scMain, chainUid);
+                    scText = null;
+                }
+                else if (!solicited && !MintedHere(keep))
+                {
+                    // Any contract it was sent, a vault's too: a vault's routes read the vault from the chain where its copy keeps
+                    // no texts (TransferOwnership, the vBTC routes, the backfill, the asset list).
+                    keep.ReceivedTextBytes = stored;
+                    scText = null;
+                }
+                else if (solicited) keep.KeptOnRequest = true;
+                lock (BudgetGate)
+                {
+                    // Asked again under the gate: a restore and the wallet's work can save the same missing copy at once, and the
+                    // one that comes second must neither insert nor count it again.
+                    if (GetSmartContract(chainUid) is { } heldNow) return heldNow;
+                    // No room even once the oldest counted copies keep no texts: this one keeps none either.
+                    if (keep.ReceivedTextBytes is long bytes && !MakeRoom(bytes))
+                    {
+                        SCLogUtility.Log($"The wallet keeps no texts of contract {chainUid}: the copies of contracts it was sent take their budget.", "SmartContractMain.SaveReadCopy()");
+                        keep = Stub(keep, chainUid);
+                    }
+                    if (!SaveSmartContract(keep, scText))
+                    {
+                        ErrorLogUtility.LogError($"The wallet's copy of contract {chainUid} was not written.", "SmartContractMain.SaveReadCopy()");
+                        return null;
+                    }
+                    if (keep.ReceivedTextBytes is long counted && _receivedTotal != null) _receivedTotal += counted;
+                }
+                return keep;
+            }
+
+            /// <summary>
+            /// What a V1 record of the contract read from <paramref name="read"/> needs, with its texts cut as a copy without texts
+            /// keeps them: the id, minter, name, description and the Tokenization feature (its deposit address).
+            /// </summary>
+            internal static SmartContractMain ForV1Record(SmartContractMain read, string chainUid) => new SmartContractMain
+            {
+                SmartContractUID = chainUid,
+                Name = Short(read.Name),
+                Description = Short(read.Description),
+                MinterAddress = Short(read.MinterAddress),
+                Features = read.Features?.Where(f => f?.FeatureName == FeatureName.Tokenization).Take(1).ToList(),
+            };
+
+            /// <summary>Keeps <paramref name="held"/> without its texts (<see cref="Stub"/>), under its record.</summary>
+            internal static void KeepWithoutTexts(SmartContractMain held)
+            {
+                UpdateSmartContract(Stub(held, held.SmartContractUID));
+                if (LocalSourcePath(held.SmartContractUID) is { } source && File.Exists(source)) File.Delete(source);
+                DropReceivedV1Record(held);
+            }
+
+            /// <summary>
+            /// A copy left without its texts takes its V1 record with it, which held the same texts, unless it is the wallet's own
+            /// contract (minted by an address here): records of those stay.
+            /// </summary>
+            private static void DropReceivedV1Record(SmartContractMain copy)
+            {
+                if (MintedHere(copy)) return;
+                VerifiedXCore.Bitcoin.Models.TokenizedBitcoin.DeleteSmartContract(copy.SmartContractUID);
+            }
+
+            /// <remarks>
+            /// A copy counted against the budget of copies sent here is measured again (a catch-up or an evolve gives it the chain's
+            /// states, which can take more than it did), and room is made for what it grew by.
+            /// </remarks>
+            public static bool UpdateSmartContract(SmartContractMain scMain)
             {
                 var scs = GetSCs();
 
-                scs.UpdateSafe(scMain);
+                lock (BudgetGate)
+                {
+                    var stored = scMain.Id != 0 ? scs.FindById(scMain.Id) : null;
+                    // A copy read before it was left without its texts, written back since: it stays without them, as stored.
+                    if (!scMain.TextsOnChain && stored is { TextsOnChain: true }) return false;
+                    // One only sent here and not counted yet (kept before the budget existed) is counted from now on.
+                    var counted = scMain.ReceivedTextBytes ?? (!scMain.TextsOnChain && OnlySentHere(scMain) ? 0 : (long?)null);
+                    if (counted is long before) // a counted copy, a vault's cut copy too, is measured again; a copy without texts counts nothing
+                    {
+                        long now;
+                        try { now = StoredLength(scMain); } catch { now = before; }
+                        scMain.ReceivedTextBytes = now;
+                        // No room for what it grew by even once the oldest counted copies keep no texts: it keeps none either.
+                        if (now > before && !MakeRoom(now - before, exceptId: scMain.Id))
+                        {
+                            SCLogUtility.Log($"The wallet's copy of contract {scMain.SmartContractUID} keeps no texts: the copies of contracts it was sent take their budget.", "SmartContractMain.UpdateSmartContract()");
+                            DropReceivedV1Record(scMain);
+                            scMain = Stub(scMain, scMain.SmartContractUID);
+                        }
+                    }
+                    var written = scs.UpdateSafe(scMain);
+                    // The running total moves by what this copy's count moved by, rather than being read from the store again.
+                    if (written && stored != null && _receivedTotal != null) _receivedTotal += (scMain.ReceivedTextBytes ?? 0) - (stored.ReceivedTextBytes ?? 0);
+                    else if (written) ForgetReceivedTotal();
+                    return written;
+                }
             }
 
-            public static void DeleteSmartContract(string scUID)
+            public static void DeleteSmartContract(string scUID) => DeleteCopies(x => x.SmartContractUID == scUID, LocalSourcePath(scUID));
+
+            /// <summary>The copies under the store id <paramref name="id"/>, and the source at <paramref name="source"/> (the start pass's removal of ids no contract can have).</summary>
+            internal static void DeleteCopyById(long id, string? source) => DeleteCopies(x => x.Id == id, source);
+
+            private static void DeleteCopies(System.Linq.Expressions.Expression<Func<SmartContractMain, bool>> which, string? source)
             {
                 try
                 {
                     var scs = GetSCs();
 
-                    scs.DeleteManySafe(x => x.SmartContractUID == scUID);
+                    scs.DeleteManySafe(which);
+                    // Its source goes with it: a contract sent back and forth would otherwise leave one for each time it came.
+                    if (source != null && File.Exists(source)) File.Delete(source);
+                    ForgetReceivedTotal();
                 }
                 catch(Exception ex)
                 {                    
@@ -171,44 +581,54 @@ namespace VerifiedXCore.Models.SmartContracts
             }
             public static void SaveSCLocaly(SmartContractMain scMain, string scText) => VerifiedXCore.Utilities.SafeTask.Forget(SaveSCLocalyAsync(scMain, scText), "SmartContractData.SaveSCLocaly");
 
+            /// <summary>
+            /// Where the source of the copy kept under <paramref name="scUID"/> is written: beside the node's databases when it runs
+            /// from a folder of its own (Globals.CustomPath), as every other store of the node is (GetPathUtility). Null for an id
+            /// that is not a file name.
+            /// </summary>
+            internal static string? LocalSourcePath(string? scUID)
+            {
+                string MainFolder = Globals.IsTestNet != true ? "RBX" : "RBXTest";
+                var databaseLocation = Globals.IsTestNet != true ? "SmartContracts" : "SmartContractsTestNet";
+                string path = "";
+                if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+                {
+                    string homeDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                    path = homeDirectory + Path.DirectorySeparatorChar + "rbx" + Path.DirectorySeparatorChar + databaseLocation + Path.DirectorySeparatorChar;
+                }
+                else
+                {
+                    if (Debugger.IsAttached)
+                    {
+                        path = Directory.GetCurrentDirectory() + Path.DirectorySeparatorChar + "DBs" + Path.DirectorySeparatorChar + databaseLocation + Path.DirectorySeparatorChar;
+                    }
+                    else
+                    {
+                        path = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData) + Path.DirectorySeparatorChar + MainFolder + Path.DirectorySeparatorChar + databaseLocation + Path.DirectorySeparatorChar;
+                    }
+                }
+                if (!string.IsNullOrEmpty(Globals.CustomPath))
+                    path = Globals.CustomPath + MainFolder + Path.DirectorySeparatorChar + databaseLocation + Path.DirectorySeparatorChar;
+                // Named by the whole id (the part before its colon is not unique), or by its digest where that is no file name.
+                if (string.IsNullOrEmpty(scUID)) return null;
+                var name = scUID.Replace(':', '_');
+                if (name.Length > 150 || !VerifiedXCore.Utilities.NFTAssetFileUtility.IsSafeScUidFolder(name))
+                    name = "id-" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(scUID))).ToLowerInvariant();
+                return path + name + ".trlm";
+            }
+
             private static async Task SaveSCLocalyAsync(SmartContractMain scMain, string scText)
             {
                 try
                 {
-                    string MainFolder = Globals.IsTestNet != true ? "RBX" : "RBXTest";
-                    var databaseLocation = Globals.IsTestNet != true ? "SmartContracts" : "SmartContractsTestNet";
-                    var text = scText;
-                    string path = "";
-                    if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
-                    {
-                        string homeDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-                        path = homeDirectory + Path.DirectorySeparatorChar + "rbx" + Path.DirectorySeparatorChar + databaseLocation + Path.DirectorySeparatorChar;
-                    }
-                    else
-                    {
-                        if (Debugger.IsAttached)
-                        {
-                            path = Directory.GetCurrentDirectory() + Path.DirectorySeparatorChar + "DBs" + Path.DirectorySeparatorChar + databaseLocation + Path.DirectorySeparatorChar;
-                        }
-                        else
-                        {
-                            path = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData) + Path.DirectorySeparatorChar + MainFolder + Path.DirectorySeparatorChar + databaseLocation + Path.DirectorySeparatorChar;
-                        }
-                    }
-                    // The UID comes from the contract source (a caller's request or a block), and it names this file.
-                    var scName = (scMain.SmartContractUID ?? "").Split(':');
-                    if (!VerifiedXCore.Utilities.NFTAssetFileUtility.IsSafeScUidFolder(scName[0]))
+                    if (LocalSourcePath(scMain.SmartContractUID) is not { } file)
                     {
                         SCLogUtility.Log($"Refused to save the source of a contract whose UID is not a file name: {scMain.SmartContractUID}", "SmartContractMain.SaveSCLocaly()");
                         return;
                     }
-
-                    if (!Directory.Exists(path))
-                    {
-                        Directory.CreateDirectory(path);
-                    }
-
-                    await File.AppendAllTextAsync(path + scName[0].ToString() + ".trlm", text);
+                    Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+                    // In place: one source for each contract, whatever came before.
+                    await File.WriteAllTextAsync(file, scText);
                 }
                 catch (Exception ex)
                 {
@@ -222,9 +642,24 @@ namespace VerifiedXCore.Models.SmartContracts
 
             // Runs on past the caller (block apply waits for it only so long): inside DbBackgroundWork, so closing the stores waits
             // for it. While a close is under way the contract is not saved.
-            public static void CreateSmartContract(string scText, bool alreadyDecoded = false) => VerifiedXCore.Utilities.SafeTask.Forget(VerifiedXCore.Data.DbBackgroundWork.RunAsync(() => CreateSmartContractAsync(scText, alreadyDecoded)), "SmartContractData.CreateSmartContract");
+            /// <remarks><paramref name="chainUid"/>: the id the chain holds the contract under, when the code is the chain's or a
+            /// transaction's for it; the copy is then kept as <see cref="SaveReadCopy"/> keeps it, <paramref name="solicited"/> for one
+            /// this wallet bought or asked for.</remarks>
+            public static void CreateSmartContract(string scText, bool alreadyDecoded = false, string? chainUid = null, bool solicited = false) => VerifiedXCore.Utilities.SafeTask.Forget(VerifiedXCore.Data.DbBackgroundWork.RunAsync(() => CreateSmartContractAsync(scText, alreadyDecoded, chainUid, solicited)), "SmartContractData.CreateSmartContract");
 
-            private static async Task CreateSmartContractAsync(string scText, bool alreadyDecoded = false)
+            /// <summary>
+            /// As <see cref="CreateSmartContract"/> with the chain's id, for a caller that asked for the contract and answers whether
+            /// a copy was kept: true only when one was saved (or one was there already).
+            /// </summary>
+            public static async Task<bool> CreateReadCopyAsync(string scText, string chainUid)
+            {
+                var kept = false;
+                var ran = await VerifiedXCore.Data.DbBackgroundWork.RunAsync(async () => kept = await CreateSmartContractAsync(scText, false, chainUid, solicited: true));
+                return ran && kept;
+            }
+
+            /// <returns>Whether a copy was saved.</returns>
+            private static async Task<bool> CreateSmartContractAsync(string scText, bool alreadyDecoded, string? chainUid, bool solicited = false)
             {
                 try
                 {
@@ -233,7 +668,7 @@ namespace VerifiedXCore.Models.SmartContracts
                     if (VerifiedXCore.Services.LedgerIntegrityRules.ContractBodyReadRefusal(scText, alreadyDecoded, out var textFromByte) is { } refusal)
                     {
                         SCLogUtility.Log($"Refused to save a contract: {refusal}", "SmartContractMain.CreateSmartContractAsync()");
-                        return;
+                        return false;
                     }
                     CreateForTests?.Invoke(textFromByte!);
 
@@ -540,16 +975,31 @@ namespace VerifiedXCore.Models.SmartContracts
                         smartContractMain.Features = featuresList;
                     }
 
+                    budget.Dispose(); // the read is done: whether the contract is a vault is asked within a budget of its own
+                    if (chainUid != null)
+                    {
+                        smartContractMain.SmartContractUID = chainUid; // the local text names the id the copy is kept under
+                        if (!solicited)
+                        {
+                            // A contract it was sent: no source file is written (nothing reads it), so the text is not rebuilt.
+                            smartContractMain.IsMinter = false;
+                            smartContractMain.IsPublished = true;
+                            return SaveReadCopy(smartContractMain, chainUid, scText) != null;
+                        }
+                    }
                     var result = await SmartContractWriterService.WriteSmartContractFromTX(smartContractMain);
+                    if (chainUid != null) return SaveReadCopy(result.Item2, chainUid, scText, result.Item1, solicited) != null;
                     SaveSmartContract(result.Item2, result.Item1);
+                    return true;
                 }
                 catch (Exception ex) when (ex is VerifiedXCore.Trillium.ContractReadLimitException or global::Trillium.CodeAnalysis.EvaluationLimitException)
                 {
                     SCLogUtility.Log($"A contract was not saved, reading it takes too much: {ex.Message}", "SmartContractMain.CreateSmartContractAsync()");
+                    return false;
                 }
                 catch (Exception ex)
                 {
-
+                    return false;
                 }
             }
         }
@@ -645,7 +1095,7 @@ namespace VerifiedXCore.Models.SmartContracts
             try
             {
                 var read = ReadInMemory(scText, budget);
-                readUnits = VerifiedXCore.Trillium.ContractReadUnits.Of(budget, VerifiedXCore.Services.LedgerIntegrityRules.BodyTextUnits(scText));
+                readUnits = VerifiedXCore.Trillium.ContractReadUnits.Of(budget, budget.BodyText); // what the read itself counted: the text is not read again for it
                 VerifiedXCore.Trillium.CraftReads.Keep(craftKey, new(read, null, readUnits, VerifiedXCore.Services.ContractClock.HeightHandedSince(heightMark) != null));
                 return read;
             }
@@ -737,9 +1187,8 @@ namespace VerifiedXCore.Models.SmartContracts
         private static SmartContractMain ReadInMemory(string scText, VerifiedXCore.Trillium.ContractReadBudget? budget)
         {
             DecompileForTests?.Invoke(scText);
-            var byteArrayFromBase64 = scText.FromBase64ToByteArray();
-            var decompressedByteArray = SmartContractUtility.Decompress(byteArrayFromBase64);
-            var textFromByte = Encoding.Unicode.GetString(decompressedByteArray);
+            // (A fault of this node while it unpacks or parses the code is no answer about it: LedgerIntegrityRules.ReadText.)
+            var textFromByte = VerifiedXCore.Services.LedgerIntegrityRules.ReadText(scText, packed: true, () => Encoding.Unicode.GetString(SmartContractUtility.Decompress(scText.FromBase64ToByteArray())));
             // The runner treats a one-line text that starts with '#' as a console command, and one of those reads and
             // runs a file from this node's own disk (#load). A contract body is code, never a command.
             if (textFromByte.TrimStart().StartsWith("#", StringComparison.Ordinal))
@@ -751,16 +1200,20 @@ namespace VerifiedXCore.Models.SmartContracts
             if (budget != null)
             {
                 budget.BodyText = VerifiedXCore.Trillium.ContractReadWork.TextUnits(textFromByte);
-                var tree = VerifiedXCore.Services.LedgerIntegrityRules.ParseContractBody(textFromByte);
-                budget.BodyText = VerifiedXCore.Services.LedgerIntegrityRules.ParsedBodyUnits(textFromByte, tree); // what a block counts for it
-                budget.CallWorkPerRun = VerifiedXCore.Services.LedgerIntegrityRules.ContractCallWork(tree.Root, out var builtins).Work;
-                budget.Builtins = builtins;
-                if (!VerifiedXCore.Services.ContractClock.IsSet && VerifiedXCore.Trillium.ContractReadScope.Height is long height)
-                    budget.BodyCompileWork = VerifiedXCore.Services.LedgerIntegrityRules.ClockCompileWork(textFromByte, tree.Root, height);
+                VerifiedXCore.Services.LedgerIntegrityRules.ReadText(textFromByte, packed: false, () =>
+                {
+                    var tree = VerifiedXCore.Services.LedgerIntegrityRules.ParseContractBody(textFromByte);
+                    budget.BodyText = VerifiedXCore.Services.LedgerIntegrityRules.ParsedBodyUnits(textFromByte, tree); // what a block counts for it
+                    budget.CallWorkPerRun = VerifiedXCore.Services.LedgerIntegrityRules.ContractCallWork(tree.Root, out var builtins).Work;
+                    budget.Builtins = builtins;
+                    if (!VerifiedXCore.Services.ContractClock.IsSet && VerifiedXCore.Trillium.ContractReadScope.Height is long height)
+                        budget.BodyCompileWork = VerifiedXCore.Services.LedgerIntegrityRules.ClockCompileWork(textFromByte, tree.Root, height);
+                    return true;
+                });
             }
 
-            var repl = new TrilliumRepl(); // new, so there is nothing to #reset, which looks for a folder on disk each time
-            repl.Run(VerifiedXCore.Services.ContractClock.Prepare(textFromByte)); // in a block: the block's time, not this node's clock
+            var repl = new TrilliumRepl { ContractCode = textFromByte }; // new, so there is nothing to #reset, which looks for a folder on disk each time
+            repl.Run(VerifiedXCore.Services.LedgerIntegrityRules.ReadText(textFromByte, packed: false, () => VerifiedXCore.Services.ContractClock.Prepare(textFromByte))); // in a block: the block's time, not this node's clock
 
             var scUID = repl.Run(@"GetNFTId()").Value.ToString();
             var features = repl.Run(@"GetNFTFeatures()").Value.ToString();

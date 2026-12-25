@@ -25,16 +25,19 @@ namespace VerifiedXCore.Tests
     public partial class FrostDkgSittingOutTests : IDisposable
     {
         private readonly bool _priorLibrary = Globals.FrostFFIAvailable;
+        private readonly TimeSpan _priorPlaceLeftFor = FrostMPCService.PlaceLeftFor;
 
         public FrostDkgSittingOutTests()
         {
             ForgetFailures();
             Globals.FrostFFIAvailable = true;
+            FrostMPCService.PlaceLeftFor = TimeSpan.Zero;                          // no validator here holds a place for a start signed alone
         }
 
         public void Dispose()
         {
             Globals.FrostFFIAvailable = _priorLibrary;
+            FrostMPCService.PlaceLeftFor = _priorPlaceLeftFor;
             FrostMPCService.AttemptRunnerForTests = null;
             ForgetFailures();
         }
@@ -336,7 +339,7 @@ namespace VerifiedXCore.Tests
         private static List<PreSignedLeaderAuth> Delegated(int attempts)
         {
             var coordinator = VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.NewFor(Guid.NewGuid().ToString());
-            return Enumerable.Range(0, attempts).Select(i => new PreSignedLeaderAuth { SessionId = "s" + i, StartSignature = "x", Coordinator = coordinator }).ToList();
+            return Enumerable.Range(0, attempts).Select(i => new PreSignedLeaderAuth { SessionId = "s" + i, StartSignature = "x", StartTimestamp = VerifiedXCore.Utilities.TimeUtil.GetTime(), Coordinator = coordinator }).ToList();
         }
 
         /// <summary>
@@ -420,7 +423,7 @@ namespace VerifiedXCore.Tests
                 foreach (var a in forAMoment.Names(0, forAMoment.Spare + 1)) forAMoment.HasNoRoomAt[a] = 1;
                 Assert.Equal(n, (await forAMoment.Create(mayPay: false)).Result!.ParticipantAddresses.Count);
             }
-            var signed = Enumerable.Range(0, FrostMPCService.MaxPreSignedDkgAttempts).Select(i => new PreSignedLeaderAuth { SessionId = "s" + i, StartSignature = "x" }).ToList();
+            var signed = Enumerable.Range(0, FrostMPCService.MaxPreSignedDkgAttempts).Select(i => new PreSignedLeaderAuth { SessionId = "s" + i, StartSignature = "x", StartTimestamp = VerifiedXCore.Utilities.TimeUtil.GetTime() }).ToList();
             foreach (var does in new[] { Does.LosesItsPlace, Does.AsksForTheFee })
             {
                 var alone = new Network(n);
@@ -719,7 +722,7 @@ namespace VerifiedXCore.Tests
             Func<int, string?> floor = k => k >= 146 ? null : $"Only {k} validator(s) are reachable";
             Task<FrostMPCService.FrostDkgRun> Creation(IReadOnlyList<PreSignedLeaderAuth>? signed) =>
                 FrostMPCService.CoordinateDKGCeremony("c", "xOwner", validators, 51, preSignedAuths: signed, participantShortfall: floor, payPriorityFee: () => Task.FromResult(false));
-            IReadOnlyList<PreSignedLeaderAuth>? alone = signedByTheOwnerAlone ? Enumerable.Range(0, 6).Select(i => new PreSignedLeaderAuth { SessionId = "s" + i, StartSignature = "x" }).ToList() : null;
+            IReadOnlyList<PreSignedLeaderAuth>? alone = signedByTheOwnerAlone ? Enumerable.Range(0, 6).Select(i => new PreSignedLeaderAuth { SessionId = "s" + i, StartSignature = "x", StartTimestamp = VerifiedXCore.Utilities.TimeUtil.GetTime() }).ToList() : null;
             while (outcomes.Count > 0) await Creation(alone);
             Assert.Equal(signedByTheOwnerAlone ? Array.Empty<string>() : new[] { "xS001", "xS002", "xS008" }, FrostMPCService.UnshownDkgFailures.Keys.OrderBy(a => a, StringComparer.Ordinal));
 
