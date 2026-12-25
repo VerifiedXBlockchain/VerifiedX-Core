@@ -1764,9 +1764,16 @@ namespace VerifiedXCore.Tests
                     var atStart = CheckpointAccumulator.BuiltAtStartForTests;
                     CheckpointAccumulator.BuildAtStart();
                     Assert.Equal(atStart + 1, CheckpointAccumulator.BuiltAtStartForTests);
+                    var kept = DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.MetaCollection).FindById(1);
+                    Assert.NotNull(kept);                                                           // whole right after the start, not only tried
+                    Assert.Equal((Gate + 6, false), (kept["Through"].AsInt64, kept["Updating"].AsBoolean));
+                    Assert.Equal(CheckpointCommitment.Compute(Gate + 6, "").Rows, kept["Count"].AsInt64);
                 }
+                var whole = CheckpointAccumulator.BuiltWholeForTests;
                 for (var b = 7; b <= 10; b++) Start(Gate + b);
-                return Checkpoint(Gate + 10).Commitment;                                           // the one built whole from the state it has
+                var commitment = Checkpoint(Gate + 10).Commitment;                                 // the one built whole from the state it has
+                Assert.Equal(whole + (builtAtStart ? 0 : 1), CheckpointAccumulator.BuiltWholeForTests);    // built at the start, the checkpoint builds nothing
+                return commitment;
             }
             try
             {
