@@ -521,6 +521,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         private static void RetryWaitingForTakeover(long vfxHeight, LiteDatabase? db)
         {
+            if (vfxHeight >= Globals.WithdrawalMatchBudgetHeight) { RetryPass(vfxHeight, db); return; }
             if (vfxHeight % BtcAttestRules.TakeRetryBlocks != 0) return;
             // And a bridge exit's part reopened after its transactions were voided: its wait ends with Bitcoin's height,
             // whether or not its vault's coins move. From Globals.DepthAtCreditHeight every waiting exit part: a coin that
@@ -536,6 +537,51 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     TryPin(waiting, vfxHeight, db);
                 }
         }
+
+        /// <summary>
+        /// From Globals.WithdrawalMatchBudgetHeight, the retry of every waiting row as one pass with its place kept in the state: a 30th block
+        /// starts it when none is running, and each block's start goes on from the kept place, in the retry's order (exit parts first, the
+        /// higher fee rate, the earlier request, the ref), until its share of the block's budget (<see cref="RetryPassShare"/>) is counted;
+        /// it ends at the last row. A pass still running at the next 30th block goes on. Rows this retry does not try (an exit part not
+        /// reopened, before Globals.DepthAtCreditHeight) are passed over, no more read than four times the rows it may try. Read from the
+        /// top each time, rows that can never be paid at a high rate kept every row behind them from this retry for good.
+        /// </summary>
+        private static void RetryPass(long vfxHeight, LiteDatabase? db)
+        {
+            var meta = BtcAttestStore.GetMeta(db);
+            if (meta == null) return;
+            var after = meta.RetryPassAfter;
+            if (after == null && vfxHeight % BtcAttestRules.TakeRetryBlocks != 0) return;
+            var everyExit = vfxHeight >= Globals.DepthAtCreditHeight;
+            bool Tried(VaultWithdrawalRow w) => !w.IsBridgeExit || w.ReopenedAtBitcoinHeight > 0 || everyExit;
+            var share = RetryPassShareNow;
+            var most = (int)Math.Max(1, share / PinTryCharge);
+            var (rows, end) = BtcAttestStore.WaitingInRetryOrderAfter(string.IsNullOrEmpty(after) ? null : after, most, Tried, 4 * most, db);
+            var start = _pinBudget?.Used ?? 0;
+            string? last = after ?? "";
+            var stopped = false;
+            using (RetryReadsOnce(db))
+                foreach (var waiting in rows)
+                {
+                    if (_pinBudget != null && _pinBudget.Used - start >= share) { stopped = true; break; }
+                    last = BtcAttestStore.RetryOrderKey(waiting) ?? last;
+                    if (!Tried(waiting)) continue;
+                    BeginRowReads();
+                    TryPin(waiting, vfxHeight, db);
+                }
+            var next = !stopped && end ? null : last;
+            RetryPassRowsForTests += rows.Count;
+            if (meta.RetryPassAfter == next) return;
+            meta = BtcAttestStore.GetMeta(db)!;
+            meta.RetryPassAfter = next;
+            BtcAttestStore.SaveMeta(meta, db);
+        }
+
+        /// <summary>From Globals.WithdrawalMatchBudgetHeight: the share of a block's budget the retry pass counts at most, half of it.</summary>
+        public const int RetryPassShare = PinCoinReadBudget / 2;
+        private static long RetryPassShareNow => (PinCoinReadBudgetForTests ?? PinCoinReadBudget) / 2;
+        /// <summary>Tests only: the rows the retry pass has read.</summary>
+        internal static long RetryPassRowsForTests;
 
         // ── Release ─────────────────────────────────────────────────────────────────────────────────────────
 

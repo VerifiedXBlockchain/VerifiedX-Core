@@ -378,10 +378,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// no more than the block's budget can try, the longest held first (<see cref="BtcAttestStore.HeldInOrder"/>): the others keep their
         /// place for the next blocks. Before it all of them.
         /// </summary>
-        private static List<VaultWithdrawalRow> HeldRows(long vfxHeight, LiteDatabase? db) =>
-            vfxHeight >= Globals.WithdrawalMatchBudgetHeight
-                ? BtcAttestStore.HeldInOrder((int)((PinCoinReadBudgetForTests ?? PinCoinReadBudget) / PinTryCharge), db)
-                : BtcAttestStore.WithdrawalsHeldByPinBudget(db);
+        private static List<VaultWithdrawalRow> HeldRows(long vfxHeight, LiteDatabase? db)
+        {
+            if (vfxHeight < Globals.WithdrawalMatchBudgetHeight) return BtcAttestStore.WithdrawalsHeldByPinBudget(db);
+            // A pass over the held rows with its place kept in the state: each block goes on from where the last stopped, and starts again
+            // from the longest held once the end is reached. A row held and passed over keeps its place, behind which every other is reached.
+            var meta = BtcAttestStore.GetMeta(db);
+            var (rows, end) = BtcAttestStore.HeldInOrderAfter(meta?.HeldPassAfter, (int)((PinCoinReadBudgetForTests ?? PinCoinReadBudget) / PinTryCharge), db);
+            var after = end || rows.Count == 0 ? null : BtcAttestStore.HeldOrderKey(rows[^1]);
+            if (meta != null && meta.HeldPassAfter != after)
+            {
+                meta.HeldPassAfter = after;
+                BtcAttestStore.SaveMeta(meta, db);
+            }
+            return rows;
+        }
 
         /// <summary>The most the matching of vaults with rows held from an earlier block counts together: half of the block's budget.</summary>
         private static long HeldVaultsMatchShareNow => (PinCoinReadBudgetForTests ?? PinCoinReadBudget) / 2;

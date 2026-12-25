@@ -63,5 +63,94 @@ namespace VerifiedXCore.Tests
             var taken = BtcAttestStore.HeldInOrder(10).Select(r => r.Ref).ToList();
             Assert.Equal(refs.OrderBy(r => r, StringComparer.Ordinal).Take(10), taken);
         }
+
+        /// <summary>
+        /// Many waiting rows at a high rate that nothing can pay, on a vault with no coins, and one row at a low rate on a vault that has
+        /// them, behind them in the retry's order (with exit parts this retry does not try in front of all, when asked): the 30th block
+        /// starts a pass and each block goes on from its kept place, so the row behind is tried, and fixed, within a few blocks. Read from
+        /// the top every 30 blocks, it was never reached. A node restarted halfway tries the same rows in the same blocks.
+        /// </summary>
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        public async Task FromTheHeight_The30thBlocksRetry_IsAPassThatGoesOnFromItsPlace_SoARowBehindManyUnpayableOnesIsTried(bool exitsInFront, bool restart)
+        {
+            var prior = BudgetHeights();
+            try
+            {
+                await Start();
+                BudgetFrom(true, blockBudget: 400); // the pass: 200 a block, 50 tries
+                var empty = await CreateVault(Tip + 1, keyHolders: Signers);
+                var paying = await CreateVault(Tip + 1, keyHolders: Signers);
+                await MineAndReport(Pay(paying.Script, 50_000_000));
+                await ValidThenApply(Tip + 1, TransferTo(paying.Uid, 0.4M, Signers[0]));
+                var honest = RequestBy(Signers[0], paying.Uid, 100_000, 2);
+                BtcWithdrawals.PinBudgetStartsUsedForTests = 1_000_000;
+                await ValidThenApply(Tip + 1, honest);
+                BtcWithdrawals.PinBudgetStartsUsedForTests = null;
+                var honestRow = Row(honest, paying.Uid);
+                honestRow.WaitingReason = "the vault's coins are held by withdrawals still moving"; // waits for a takeover: only the retry tries it
+                honestRow.HeldSinceVfxHeight = null;
+                BtcAttestStore.SaveWithdrawal(honestRow);
+                VaultWithdrawalRow Unpayable(int i, bool exit) => new()
+                {
+                    Ref = $"{(exit ? "e" : "u")}{i:x6}|{empty.Uid}", SmartContractUID = empty.Uid, RequestHash = Guid.NewGuid().ToString("N"), Requester = Signers[0].Address,
+                    AmountSats = 50_000_000, FeeRate = 500, RequestVfxHeight = Tip, State = VaultWithdrawalState.Waiting, WaitingReason = "coins", IsBridgeExit = exit,
+                    ExitBurnHash = exit ? "0x" + Guid.NewGuid().ToString("N") : null,
+                    DestinationScriptHex = "0014" + Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(20)).ToLowerInvariant(),
+                };
+                for (var i = 0; i < 300; i++) BtcAttestStore.SaveWithdrawal(Unpayable(i, false));
+                if (exitsInFront) for (var i = 0; i < 150; i++) BtcAttestStore.SaveWithdrawal(Unpayable(i, true));
+                while ((Tip + 1) % BtcAttestRules.TakeRetryBlocks != 0) await Apply(Tip + 1);
+                var blocks = 0;
+                while (Row(honest, paying.Uid).State == VaultWithdrawalState.Waiting && blocks < 25)
+                {
+                    if (restart && blocks == 2) { KeptPaymentsCache.ForgetAll(); BtcAttestStore.RebuildPaymentSizes(); }
+                    await Apply(Tip + 1);
+                    blocks++;
+                }
+                // 301 rows at 50 tries a block (fewer where a try counts its vault's figures): within about 8 blocks.
+                Assert.Equal(VaultWithdrawalState.Pinned, Row(honest, paying.Uid).State);
+                Assert.True(blocks <= 12, $"tried after {blocks} blocks");
+            }
+            finally { RestoreBudgetHeights(prior); }
+        }
+
+        /// <summary>
+        /// The held rows are read as a pass too: each block's start goes on from the place kept in the state, as far as its budget can try,
+        /// and starts again from the longest held at the end. Held rows that stay held (the budget spent) do not keep the rows behind them
+        /// from being read: 250 held rows at 100 a block are all read in three blocks.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_TheHeldRowsAreReadAsAPass_EveryOneWithinTheBlocksItTakesToReadThemAll()
+        {
+            var prior = BudgetHeights();
+            try
+            {
+                await Start();
+                BudgetFrom(true, blockBudget: 400); // 100 tries a block
+                var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+                while ((Tip + 1) % BtcAttestRules.TakeRetryBlocks == 0 || (Tip + 2) % BtcAttestRules.TakeRetryBlocks == 0 || (Tip + 3) % BtcAttestRules.TakeRetryBlocks == 0
+                       || (Tip + 4) % BtcAttestRules.TakeRetryBlocks == 0) await Apply(Tip + 1);
+                var rows = Enumerable.Range(0, 250).Select(i => new VaultWithdrawalRow
+                {
+                    Ref = $"{i:x6}|{vault.Uid}", SmartContractUID = vault.Uid, RequestHash = Guid.NewGuid().ToString("N"), Requester = Signers[0].Address,
+                    AmountSats = 50_000_000, FeeRate = 5, RequestVfxHeight = Tip - 1, State = VaultWithdrawalState.Waiting,
+                    WaitingReason = BtcWithdrawals.PinBudgetWaitingReason, HeldSinceVfxHeight = Tip - 1 - i % 7,
+                    DestinationScriptHex = "0014" + Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(20)).ToLowerInvariant(),
+                }).ToList();
+                foreach (var row in rows) BtcAttestStore.SaveWithdrawal(row);
+                var order = rows.Select(BtcAttestStore.HeldOrderKey).OrderBy(k => k, StringComparer.Ordinal).ToList();
+                BtcWithdrawals.PinBudgetStartsUsedForTests = 1_000_000; // every held row stays held
+                await Apply(Tip + 1);
+                Assert.Equal(order[99], BtcAttestStore.GetMeta()!.HeldPassAfter);
+                await Apply(Tip + 1);
+                Assert.Equal(order[199], BtcAttestStore.GetMeta()!.HeldPassAfter);
+                await Apply(Tip + 1);
+                Assert.Null(BtcAttestStore.GetMeta()!.HeldPassAfter); // the end: the next block starts again from the longest held
+            }
+            finally { BtcWithdrawals.PinBudgetStartsUsedForTests = null; RestoreBudgetHeights(prior); }
+        }
     }
 }
