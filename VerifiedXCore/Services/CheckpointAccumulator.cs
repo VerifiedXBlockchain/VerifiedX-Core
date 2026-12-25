@@ -703,7 +703,7 @@ namespace VerifiedXCore.Services
         private static string BlockHashAt(long height)
         {
             EnsureBlockIndex();
-            return BlockchainData.GetBlockByHeight(height)?.Hash ?? "";
+            return BlockchainData.GetBlockHashByHeight(height) ?? "";
         }
 
         private static void EnsureBlockIndex()
