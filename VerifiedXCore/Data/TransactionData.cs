@@ -299,9 +299,13 @@ namespace VerifiedXCore.Data
             if (string.IsNullOrEmpty(address) || ReserveAccount.GetReserveAccountSingle(address) is not { } reserve) return;
             if (StateData.GetSpecificAccountStateTrei(address) is not { } state) return;
             var pool = GetPool();
-            // A row of the wallet with no status (a reserve's vBTC transfer is stored without one) counts as waiting too.
+            // A row of the wallet with no status (a reserve's vBTC transfer is stored without one) counts as waiting too; one past
+            // its own deadline (a CallBack() of a payment no longer pending, a Recover() past its ten minutes) does not: it can no
+            // longer be mined, and the pool's upkeep removes it.
+            var now = TimeUtil.GetTime();
             var waiting = GetAll().Find(x => x.FromAddress == address)
-                .Where(x => x.TransactionStatus is null or TransactionStatus.Pending && x.Hash != null && pool.Exists(p => p.Hash == x.Hash)).ToList();
+                .Where(x => x.TransactionStatus is null or TransactionStatus.Pending && x.Hash != null && pool.Exists(p => p.Hash == x.Hash)
+                    && !MempoolEvictionUtility.PastItsDeadline(x, now)).ToList();
             // (The wallet keeps a sent transaction's amount and fee as negative figures.)
             reserve.AvailableBalance = state.Balance - waiting.Sum(x => Math.Abs(x.Amount) + Math.Abs(x.Fee));
             reserve.LockedBalance = state.LockedBalance + waiting.Where(x => x.TransactionType != TransactionType.RESERVE).Sum(x => Math.Abs(x.Amount));

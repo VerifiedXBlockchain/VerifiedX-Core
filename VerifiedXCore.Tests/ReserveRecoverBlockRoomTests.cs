@@ -2202,6 +2202,36 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// This node's own CallBack() of a reserve payment still waits when the reserve's Recover() is mined, which recovers the
+        /// payment and leaves the reserve nothing: the reconcile does not count the CallBack(), which can no longer be valid
+        /// (MempoolEvictionUtility.PastItsDeadline), and the wallet shows nothing, not less.
+        /// </summary>
+        [Fact]
+        public async Task AReconcile_DoesNotCountACallBackOfAPaymentNoLongerPending()
+        {
+            var state = StateData.GetSpecificAccountStateTrei(_owner.Address)!;
+            await ReserveAccount.SaveReserveAccount(new ReserveAccount { Address = _owner.Address, PublicKey = _owner.Vault.Pub, RecoveryAddress = _owner.RecoveryAddress, AvailableBalance = state.Balance });
+            var callBack = CallBackOfAPaymentSettlingAt(TimeUtil.GetTime() + 600);
+            Pooled(callBack);
+            var record = JsonConvert.DeserializeObject<Transaction>(JsonConvert.SerializeObject(callBack))!;
+            (record.TransactionStatus, record.Fee) = (TransactionStatus.Pending, -callBack.Fee);
+            TransactionData.GetAll().InsertSafe(record);
+            await TransactionData.ReconcileReserveWallet(_owner.Address);
+            Assert.Equal(state.Balance - callBack.Fee, ReserveAccount.GetReserveAccountSingle(_owner.Address)!.AvailableBalance); // waiting: counted
+
+            // The Recover() is mined: the payment is recovered and the reserve's balance goes to its recovery address.
+            var payment = ReserveTransactions.GetTransactions((string)Newtonsoft.Json.Linq.JObject.Parse(callBack.Data)["Hash"]!)!;
+            payment.ReserveTransactionStatus = ReserveTransactionStatus.Recovered;
+            Assert.True(ReserveTransactions.GetReserveTransactionsDb()!.UpdateSafe(payment));
+            (state.Balance, state.LockedBalance) = (0M, 0M);
+            StateData.GetAccountStateTrei().UpdateSafe(state);
+            await TransactionData.ReconcileReserveWallet(_owner.Address);
+
+            Assert.True(InPool(callBack)); // not yet removed by the upkeep
+            Assert.Equal(0M, ReserveAccount.GetReserveAccountSingle(_owner.Address)!.AvailableBalance);
+        }
+
+        /// <summary>
         /// The deadline check of the pool's passes asks no facts of a row that is no reserve transaction: a waiting payment with no
         /// Data, handed in stripped of its other fields after a rule's height, has its facts not read again from that copy.
         /// </summary>
