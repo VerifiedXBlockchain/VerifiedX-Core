@@ -241,6 +241,51 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Nor does a node that does not hold the block a vote is for, or holds the justified checkpoint it goes out from without its hash. A
+        /// checkpoint that is not justified, or that is another chain's, is an answer as before.
+        /// </summary>
+        [Theory]
+        [InlineData("the block a vote is for is not held", null)]
+        [InlineData("the source's hash is missing", null)]
+        [InlineData("the source's hash is empty", null)]
+        [InlineData("the source is not justified", "not a justified checkpoint")]
+        [InlineData("the source has another hash", "not a justified checkpoint")]
+        [InlineData("the target has another hash", "not this chain's checkpoint")]
+        public async Task VotesJudgedByRowsThisNodeLacks_GetNoVerdict(string damage, string? refusedFor)
+        {
+            await ApplyThrough(621);
+            Globals.BitcoinAttestationRecordHeight = 1;
+            var votes = BtcAttestTxValidator.Create(TransactionType.FINALITY_VOTES, Finality.ToData(_seats.Take(3).Select(s => Vote(s, 60, 61)).ToArray()));
+            Task<(bool, string)> InItsBlock() => TransactionValidatorService.VerifyTX(votes, blockVerify: true, blockHeight: 622, blockTimestamp: TimeUtil.GetTime());
+            var blocks = DbContext.DB.GetCollection(DbContext.RSRV_BLOCKS);
+            var checkpoints = DbContext.DB_BtcAttest.GetCollection(Finality.CheckpointsCollection);
+            var (block, source) = (blocks.FindOne(Query.EQ("Height", 610)), checkpoints.FindById(60L));
+            var (hash, sourceHash) = (block["Hash"], source["Hash"]);
+            switch (damage)
+            {
+                case "the block a vote is for is not held": Assert.True(blocks.Delete(block["_id"])); break;
+                case "the source's hash is missing": source["Hash"] = BsonValue.Null; break;
+                case "the source's hash is empty": source["Hash"] = ""; break;
+                case "the source is not justified": source["Justified"] = false; source["Hash"] = ""; break;
+                case "the source has another hash": source["Hash"] = Hex(7); break;
+                default: block["Hash"] = Hex(7); Assert.True(blocks.Update(block)); break;
+            }
+            Assert.True(checkpoints.Update(source));
+            if (refusedFor == null) await Assert.ThrowsAsync<NodeStateFaultException>(InItsBlock);
+            else
+            {
+                var (taken, reason) = await InItsBlock();
+                Assert.False(taken);
+                Assert.Contains(refusedFor, reason);
+            }
+            (block["Hash"], source["Hash"], source["Justified"]) = (hash, sourceHash, true);
+            blocks.Upsert(block);
+            Assert.True(checkpoints.Update(source));
+            var (ok, why) = await InItsBlock();
+            Assert.True(ok, why);
+        }
+
+        /// <summary>
         /// The length of a vote's signature is looked at where a transaction is let in, not where a block is judged: every node, of this release
         /// or an earlier one, refuses such a vote there for the same reason, that the signature is not the voter's.
         /// </summary>
