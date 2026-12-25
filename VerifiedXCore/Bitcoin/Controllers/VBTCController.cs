@@ -6838,7 +6838,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
         /// <summary>
         /// Optional: the priority fee in VFX the owner chooses to sign, 1 at least and 20 at most, for example the one GetCeremonyStatus named
         /// (PriorityFeeThatWins) after its last creation was outbid. Of a fee above 1 only the first transactions are sent, for what the owner
-        /// did not pay in the last blocks. 1 when not given.
+        /// did not pay in priority fees in the last blocks. 1 when not given.
         /// </summary>
         public decimal? PriorityFee { get; set; }
     }

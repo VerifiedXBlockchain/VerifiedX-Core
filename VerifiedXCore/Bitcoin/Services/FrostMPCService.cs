@@ -701,7 +701,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// number given bounds the attempts.
         ///
         /// <paramref name="payPriorityFee"/> pays the fee that full validators ask a creation for (<see cref="DkgPriorityFee"/>), once and
-        /// only when the ceremony cannot do without them, or has no attempt to spare on more of them: a web wallet's owner signed it beforehand; without it, a creation this wallet
+        /// only when the ceremony cannot do without them, or has no attempt to spare on more of them, or the fee was signed beforehand and is about
+        /// to lapse (<paramref name="feeGoodFor"/>): a web wallet's owner signs it so; without it, a creation this wallet
         /// leads with its owner's key pays it from that owner's account. Once <paramref name="stillWanted"/> says the ceremony no longer
         /// is (cancelled), no fee is paid and no further attempt is made.
         ///
@@ -782,6 +783,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var feeAsked = payPriorityFee == null;                         // the fee is asked of the owner once, whether it could be paid or not
             var feePaid = false;
             var paidBefore = 0;                                            // the attempt it was paid before
+            var paidTheRest = false;                                       // what was paid for it is less than a place's price by itself
             var paidWith = new List<(VerifiedXCore.Models.Transaction Tx, long Height)>(); // the owner's fees in blocks then
             var refusedLast = new HashSet<string>(StringComparer.Ordinal); // had no room for a start in the last attempt
             var waitedOn = new Dictionary<string, double>(StringComparer.Ordinal); // with no fee paid: how long each of those was waited for before it was asked again, in seconds, since it last took a start
@@ -809,7 +811,10 @@ namespace VerifiedXCore.Bitcoin.Services
             }
             // Once the fee is paid, a wait for places ends two blocks before validators stop counting it, with the starts that are left still to be sent:
             // made after that, they are refused one after another by every validator without a free place.
-            bool FeeCountsOn() => WinsAPlace(VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.LeaderTicketAhead(ownerAddress, 2));
+            bool WinsAPlaceStill() => WinsAPlace(VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.LeaderTicketAhead(ownerAddress, 2));
+            // What the owner paid before is taken off a fee that it chose, and the rest may be less than a place's price. Waits go on while that counts, when the
+            // earlier one does no more: where its network has as many as it may a place comes free without a fee, and the others keep theirs for it.
+            bool FeeCountsOn() => WinsAPlaceStill() || (paidTheRest && VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.PriorityFeesAhead(ownerAddress, 2)[0] > 0M);
             // Not past the time its owner's signatures are good for either: no validator takes a start then.
             var startsGoodUntil = StartsGoodUntil(preSignedAuths);
             bool StartsNearlyOver(int seconds = StartsLeftToRunSeconds) => startsGoodUntil - TimeUtil.GetTime() < seconds;
@@ -820,13 +825,13 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 if (forItsNetwork) waited += seconds;
                 progressCallback?.Invoke(0, 5);
-                var tip = Globals.LastBlock?.Height;
+                var (tip, wonAPlace) = (Globals.LastBlock?.Height, feePaid && WinsAPlaceStill());
                 for (var left = seconds; left > 0 && stillWanted?.Invoke() != false; left -= 1)
                 {
                     await WaitBetweenAttempts(TimeSpan.FromSeconds(Math.Min(1, left)));
                     if (!feePaid || Globals.LastBlock?.Height == tip) continue;
                     tip = Globals.LastBlock?.Height;                           // read once a block: it goes through those that the fee counts in
-                    if (!FeeCountsOn()) return;
+                    if (wonAPlace ? !WinsAPlaceStill() : !FeeCountsOn()) return;
                 }
             }
             // Few starts signed beforehand: none is spent on asking a validator again at once that said its network has too many, if it can be waited for.
@@ -1033,11 +1038,13 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (asking > 0 && !feeAsked && !othersFirst && ShortfallOf(participants.Count(v => !CountsAsLost(v.ValidatorAddress) && (!namesItStill.Contains(v.ValidatorAddress) || feeThatWins[v.ValidatorAddress] <= withTheFee))) == null)
                     {
                         // Validators whose places were full and that asked for the priority fee: it is sent once, only here, where the
-                        // ceremony cannot do without them (a validator's word that its places are full is not checked) and has an
-                        // attempt left to run with them. Not paid, they are asked once more all the same: a place may be free by now.
+                        // ceremony cannot do without them (a validator's word that its places are full is not checked), or not for much
+                        // longer (FeeIsDue), and has an attempt left to run with them. Not paid, they are asked once more all the same: a place may be free by now.
                         feeAsked = true;
                         // Nor where its owner's signatures may lapse before it is mined: no validator would take the start it was paid for.
+                        var before = Globals.LastBlock?.Height ?? 0;
                         paid = !StartsNearlyOver() && await payPriorityFee!();
+                        paidTheRest = paid && ownerChoseMore && !WinsAPlace(VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.FeesPaid(ownerAddress, before + 1, Globals.LastBlock?.Height ?? 0, onlyPriorityFees: true));
                         feeNotPaid = !paid;
                         LogUtility.Log($"[FROST MPC] {asking} validator(s) asked for the priority fee; " +
                             (paid ? "sent and mined, running again with them." : "it could not be paid."), "FrostMPCService.CoordinateDKGCeremony");
