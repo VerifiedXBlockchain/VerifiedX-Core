@@ -221,6 +221,32 @@ namespace VerifiedXCore.Utilities
             return TryRead(tx.Data, out _, out var reason) ? null : $"A transaction's Data must be strict JSON. {reason}";
         }
 
+        /// <summary>
+        /// Why a transaction's Data is refused for text shaped as a date that no date can hold, or null. Such Data is JSON to a
+        /// reader that keeps strings as written, and throws in one that turns date-shaped text into dates, so two rules could
+        /// answer differently for one transaction. Not asked of transactions that quote what others wrote or signed (evidence,
+        /// attestations, a Base burn's refund with the destination its burner named): their sender cannot choose other text.
+        /// </summary>
+        public static string? DateTextRefusal(Transaction tx) =>
+            tx == null || string.IsNullOrEmpty(tx.Data)
+            || tx.TransactionType is TransactionType.VALIDATOR_EVIDENCE or TransactionType.VBTC_V2_BRIDGE_BURN_REFUND
+            || Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType)
+            || Reads(tx.Data, DateParseHandling.DateTime) || !Reads(tx.Data, DateParseHandling.None)
+                ? null
+                : $"{Services.TransactionValidatorService.UnreadableDataPrefix}it carries text written as a date that no date can hold.";
+
+        /// <summary>Whether Data reads to its end as JSON with date-shaped text treated as <paramref name="dates"/> says.</summary>
+        private static bool Reads(string data, DateParseHandling dates)
+        {
+            try
+            {
+                using var reader = new JsonTextReader(new StringReader(data)) { DateParseHandling = dates, SupportMultipleContent = true, MaxDepth = null };
+                while (reader.Read()) { }
+                return reader.Depth == 0; // not cut off inside an object or an array
+            }
+            catch (Exception ex) when (ex is JsonException or FormatException or OverflowException or ArgumentException) { return false; }
+        }
+
         // ── The syntax pass ─────────────────────────────────────────────────────────────────────────────────
 
         /// <summary>

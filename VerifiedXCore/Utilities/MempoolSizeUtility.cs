@@ -87,8 +87,8 @@ namespace VerifiedXCore.Utilities
         private static bool IsRecover(Transaction tx)
         {
             if (string.IsNullOrEmpty(tx.Data)) return false;
-            try { return (string?)Newtonsoft.Json.Linq.JObject.Parse(tx.Data)["Function"] == "Recover()"; }
-            catch (JsonException) { return false; }
+            try { return (string?)ConsensusData.ParseObjectNoDates(tx.Data)["Function"] == "Recover()"; }
+            catch (Exception) { return false; } // Data that does not read holds up no pool pass
         }
 
         public static List<Transaction> SizeMempoolDown(List<Transaction> mempoolTxs)
