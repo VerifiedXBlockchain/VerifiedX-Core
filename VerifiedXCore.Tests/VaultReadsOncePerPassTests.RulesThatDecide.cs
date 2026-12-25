@@ -204,10 +204,13 @@ namespace VerifiedXCore.Tests
             foreach (var destination in destinations)
             {
                 var reduced = KeptPaymentsCache.Reduced(set, destination, ownSet);
-                Assert.Equal(whole.Count, reduced.Count);
-                for (var i = 0; i < whole.Count; i++)
+                // Views of the payments that pay the destination at least dust, and of the last open payment of all: no other.
+                var lastOpen = whole.Where(p => p.ClaimedByRef == null && !p.Dropped).OrderBy(p => p.BitcoinHeight).ThenBy(p => p.Txid, StringComparer.Ordinal).LastOrDefault();
+                var expected = whole.Where(p => BtcWithdrawals.PaymentOutputs.Of(p.Outputs, p.InputSats).AmountsTo(destination).Any() || p.Outputs.Any(o => o.Sats >= 546 && string.Equals(o.ScriptHex, destination, StringComparison.OrdinalIgnoreCase)) || ReferenceEquals(p, lastOpen)).ToList();
+                Assert.Equal(expected.Select(p => p.Txid), reduced.Select(p => p.Txid));
+                for (var i = 0; i < expected.Count; i++)
                 {
-                    var (w, r) = (whole[i], reduced[i]);
+                    var (w, r) = (expected[i], reduced[i]);
                     var (wf, rf) = (BtcWithdrawals.PaymentOutputs.Of(w.Outputs, w.InputSats), BtcWithdrawals.PaymentOutputs.Of(r.Outputs, r.InputSats));
                     var row = new VaultWithdrawalRow { Ref = "r", SmartContractUID = vault, DestinationScriptHex = destination, AmountSats = 10_000, State = VaultWithdrawalState.Waiting };
                     string Of(BtcWithdrawals.PaymentOutputs f, VaultPaymentRow v) =>

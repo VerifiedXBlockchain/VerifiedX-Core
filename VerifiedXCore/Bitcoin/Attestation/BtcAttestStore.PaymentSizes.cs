@@ -32,8 +32,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         private static bool PaymentSizesBuilt(LiteDatabase d) => d.GetCollection<PaymentSizeRow>(PaymentSizes).FindById(SizesBuiltMarker) != null;
 
+        /// <summary>Moves on with every write of the sums (a payment saved, a build): what is known of them while it has not moved holds.</summary>
+        internal static long PaymentSizesVersion => System.Threading.Interlocked.Read(ref _paymentSizesVersion);
+        private static long _paymentSizesVersion;
+
         private static void AddSize(LiteDatabase d, string uid, long seenAt, long payments, long items)
         {
+            System.Threading.Interlocked.Increment(ref _paymentSizesVersion);
             var col = d.GetCollection<PaymentSizeRow>(PaymentSizes);
             var id = SizeId(d, uid, Math.Max(0, seenAt) / SizeBucketBlocks);
             var row = col.FindById(id) ?? new PaymentSizeRow { Id = id };
@@ -55,6 +60,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var d = db ?? Db;
             if (d == null || PaymentSizesBuilt(d)) return;
             var col = d.GetCollection<PaymentSizeRow>(PaymentSizes);
+            System.Threading.Interlocked.Increment(ref _paymentSizesVersion);
             col.DeleteAll();
             var sums = new Dictionary<string, PaymentSizeRow>(StringComparer.Ordinal);
             foreach (var (vault, seenAt, items) in EachPaymentSize(d))
@@ -77,6 +83,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var d = db ?? Db;
             if (d == null) return;
+            System.Threading.Interlocked.Increment(ref _paymentSizesVersion);
             d.GetCollection<PaymentSizeRow>(PaymentSizes).DeleteAll();
             EnsurePaymentSizes(d);
         }

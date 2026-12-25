@@ -41,9 +41,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static bool IsLargeVault(string? scUID, long vfxHeight, LiteDatabase? db)
         {
             if (vfxHeight < Globals.WithdrawalMatchBudgetHeight || string.IsNullOrEmpty(scUID)) return false;
+            // Asked for each row tried: the answer is kept while the sums are not written (one read of them per vault and block).
+            var key = $"{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(db ?? BtcAttestStore.Db)}|{vfxHeight}|{LargeUnits}|{scUID}";
+            var known = _largeAnswers ??= new Dictionary<string, (long Version, bool Large)>(StringComparer.Ordinal);
+            if (known.TryGetValue(key, out var answer) && answer.Version == BtcAttestStore.PaymentSizesVersion) return answer.Large;
+            if (known.Count > 10_000) known.Clear();
+            var version = BtcAttestStore.PaymentSizesVersion;
             var (payments, items) = BtcAttestStore.PaymentSizeSince(scUID, vfxHeight - BtcAttestRules.RememberedPaymentBlocks, db);
-            return payments + (items + OutputsPerUnit - 1) / OutputsPerUnit > LargeUnits;
+            var large = payments + (items + OutputsPerUnit - 1) / OutputsPerUnit > LargeUnits;
+            known[key] = (version, large);
+            return large;
         }
+
+        [ThreadStatic] private static Dictionary<string, (long Version, bool Large)>? _largeAnswers;
 
         /// <summary>Whether a row is matched to its vault's kept payments at all (ClaimRememberedPayment).</summary>
         private static bool Matchable(VaultWithdrawalRow row, long vfxHeight) =>
@@ -159,7 +169,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         internal static void RunLargeVaultTurn(long vfxHeight, LiteDatabase? db)
         {
-            _changedReads = null; // what a block before this one read
+            (_changedReads, _largeAnswers) = (null, null); // what a block before this one read (one rolled back included)
             if (vfxHeight < Globals.WithdrawalMatchBudgetHeight || !BtcAttestRules.PaysByDestination(vfxHeight)) return;
             string? chosen = null;
             var chosenSince = long.MaxValue;
