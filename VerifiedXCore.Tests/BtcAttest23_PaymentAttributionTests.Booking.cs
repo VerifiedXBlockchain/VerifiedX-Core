@@ -352,8 +352,10 @@ namespace VerifiedXCore.Tests
         private sealed class Holders : HttpMessageHandler
         {
             public readonly Dictionary<string, V> At = new();
+            public int Asked;
             protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
             {
+                Interlocked.Increment(ref Asked);
                 var holder = At[request.RequestUri!.Host];
                 var asked = JObject.Parse(await request.Content!.ReadAsStringAsync(ct));
                 var signature = SignatureService.CreateSignature(BtcPaymentBookingAttest.Message((string)asked["SmartContractUID"]!, (string)asked["Txid"]!, (string)asked["RequestHash"]!), holder.Key, holder.Pub);
@@ -369,6 +371,7 @@ namespace VerifiedXCore.Tests
         /// the mempool, where it is rated. The same below and from CanonicalReadsHeight: the payments it offers to book are
         /// judged on the request's text as the booking carries it, whatever else its requester wrote there. With text the pool
         /// refuses beside its fields the request goes back in up to the age limit; past it the payment is booked at once.
+        /// A mempool that takes nothing for now says nothing of the request: nothing is booked for it, and the request stays held.
         /// </summary>
         [Theory]
         [InlineData(false, "", false)]
@@ -451,8 +454,34 @@ namespace VerifiedXCore.Tests
 
                 // It spends all its VFX, so the request cannot pay its fee and is not mined again, and it holds what the
                 // request asks for on the vault again: now the payment is booked.
-                if (!aged) await Mine(SpendAllVfx(_holder));
                 await Mine(Transfer(vault.Uid, 0.0004M));
+                async Task HeldWhileTheMempoolTakesNothing(bool heldTooLong)
+                {
+                    var (priorWaiting, asked) = (StoreCheckpoint.MostWaiting, holders.Asked);
+                    var rows = DbContext.DB_vBTC.GetCollection<VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.Carried>(VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.CollectionName);
+                    var row = rows.FindAll().Single(x => x.TxHash == request.Hash);
+                    var heldAt = row.HeldAt;
+                    if (heldTooLong) row.HeldAt -= VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.GiveUpSeconds + 60;
+                    rows.Update(row);
+                    try
+                    {
+                        StoreCheckpoint.MostWaiting = 0;
+                        Assert.Empty(await VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.ResubmitDueAsync());
+                    }
+                    finally { StoreCheckpoint.MostWaiting = priorWaiting; }
+                    row = Assert.Single(rows.FindAll().ToList(), x => x.TxHash == request.Hash);
+                    if (!heldTooLong) Assert.StartsWith("The mempool takes nothing for now", row.LastRefusal);
+                    if (!heldTooLong) Assert.Equal(asked, holders.Asked);                    // no holder is asked for its word on a booking
+                    Assert.Empty(sent);
+                    row.HeldAt = heldAt;
+                    rows.Update(row);
+                }
+                if (!aged)
+                {
+                    await HeldWhileTheMempoolTakesNothing(heldTooLong: false);
+                    await Mine(SpendAllVfx(_holder));
+                }
+                await HeldWhileTheMempoolTakesNothing(heldTooLong: true);
                 if (!aged)
                 {
                     var (requestOk, requestWhy) = await Verify(request, Tip + 1);

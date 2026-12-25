@@ -340,7 +340,17 @@ namespace VerifiedXCore.Utilities
             TryAdmitAndInsert(tx, mempool, out _);
 
         /// <param name="reason">Why the transaction was not admitted; empty when it was.</param>
-        public static bool TryAdmitAndInsert(Transaction tx, LiteDB.ILiteCollection<Transaction> mempool, out string reason)
+        public static bool TryAdmitAndInsert(Transaction tx, LiteDB.ILiteCollection<Transaction> mempool, out string reason) =>
+            Admit(tx, mempool, out reason) == Admission.Admitted;
+
+        /// <summary>
+        /// What the mempool says to a transaction. NotNow says nothing of the transaction: there is no room, or the disk does not keep up.
+        /// Who holds one that must not be lost keeps it then, and sends it again; Refused is about the transaction and what waits beside it.
+        /// </summary>
+        internal enum Admission { Admitted, NotNow, Refused }
+
+        /// <summary>As <see cref="TryAdmitAndInsert(Transaction, LiteDB.ILiteCollection{Transaction}, out string)"/>, for a caller that gives its transaction up when it is refused.</summary>
+        internal static Admission Admit(Transaction tx, LiteDB.ILiteCollection<Transaction> mempool, out string reason)
         {
             lock (AdmitLock)
             {
@@ -354,19 +364,19 @@ namespace VerifiedXCore.Utilities
                         && string.Equals(pooled.Signature, tx.Signature, StringComparison.Ordinal);
                     reason = same ? "" : "A different transaction with this hash is in the mempool.";
                     if (same) VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(tx);
-                    return same;
+                    return same ? Admission.Admitted : Admission.Refused;
                 }
 
                 if (FarBehindRefusal() is { } farBehind)
                 {
                     reason = farBehind;
-                    return false;
+                    return Admission.NotNow;
                 }
 
                 if (SenderLimitRefusal(tx) is { } overLimit)
                 {
                     reason = overLimit;
-                    return false;
+                    return Admission.Refused;
                 }
 
                 // The fee floor first: it reads nothing, and a transaction it refuses costs no read of the pool below.
@@ -374,7 +384,7 @@ namespace VerifiedXCore.Utilities
                 if (!fee.isValid)
                 {
                     reason = fee.reason;
-                    return false;
+                    return Admission.Refused;
                 }
 
                 // Asked again here, under the lock GiveWayToRecover runs under: a transaction checked before its reserve's
@@ -382,14 +392,14 @@ namespace VerifiedXCore.Utilities
                 if (WaitingRecoverRefusal(tx, mempool) is { } recovering)
                 {
                     reason = recovering;
-                    return false;
+                    return Admission.Refused;
                 }
 
                 // A waiting Recover() this one outranks makes room for it: it stays until this one is in, then goes.
                 var plan = PlanAdmission(tx, OutrankedWaitingRecovers(tx, mempool));
                 reason = plan.reason;
                 if (!plan.admit)
-                    return false;
+                    return Admission.NotNow;                                 // no room: the fee was judged above
                 // The row's id is its arrival here, which a producer orders registrations by: an id the transaction
                 // already carries is not kept, and the insert makes a new one.
                 tx.Id = LiteDB.ObjectId.Empty;
@@ -397,14 +407,14 @@ namespace VerifiedXCore.Utilities
                 if (mempool.InsertSafe(tx) == null)
                 {
                     reason = "The mempool insert failed.";
-                    return false;
+                    return Admission.NotNow;
                 }
                 NoteInserted(tx);
                 VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(tx);
                 VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.DropCopiesReplacedBy(tx);
                 Evict(plan.victims);
                 GiveWayToRecover(tx, mempool);
-                return true;
+                return Admission.Admitted;
             }
         }
 

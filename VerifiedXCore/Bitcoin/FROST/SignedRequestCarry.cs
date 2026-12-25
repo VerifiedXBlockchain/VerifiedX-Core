@@ -143,13 +143,13 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>
         /// A booking of <paramref name="request"/> by a payment the chain keeps for one of its vaults, put in this node's
         /// mempool and sent on; null when there is none to make (before the booking height, no such payment yet, or it is
-        /// booked already).
+        /// booked already). NotNow: the mempool takes nothing for now, so one may be booked later.
         /// </summary>
-        internal static async Task<List<Transaction>> BookAsync(Transaction request)
+        internal static async Task<(List<Transaction> Sent, bool NotNow)> BookAsync(Transaction request)
         {
-            var sent = new List<Transaction>();
+            var (sent, notNow) = (new List<Transaction>(), false);
             var height = VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight;
-            if (!VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.Active(height)) return sent;
+            if (!VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.Active(height)) return (sent, notNow);
             foreach (var scUID in VerifiedXCore.Bitcoin.Services.VBTCService.GetVbtcV2WithdrawalOutflows(request, asWritten: true).Select(o => o.ScUid).Distinct(StringComparer.Ordinal))
             {
                 // A booking of this part already waiting: nothing more to send for it now.
@@ -167,13 +167,15 @@ namespace VerifiedXCore.Bitcoin.FROST
                         continue;
                     }
                     booking.TransactionRating = await TransactionRatingService.GetTransactionRating(booking);
-                    if (!MempoolEvictionUtility.TryAdmitAndInsert(booking, TransactionData.GetPool(), out _)) break;
+                    var admission = MempoolEvictionUtility.Admit(booking, TransactionData.GetPool(), out _);
+                    notNow |= admission == MempoolEvictionUtility.Admission.NotNow;
+                    if (admission != MempoolEvictionUtility.Admission.Admitted) break;
                     try { await Broadcast(booking); } catch (Exception ex) { LogUtility.Log($"Sending payment booking {booking.Hash} on failed: {ex.Message}", "SignedRequestCarry.BookAsync()"); }
                     sent.Add(booking);
                     break;
                 }
             }
-            return sent;
+            return (sent, notNow);
         }
 
         /// <summary>
@@ -231,24 +233,31 @@ namespace VerifiedXCore.Bitcoin.FROST
                 pool.DeleteManySafe(x => x.Hash == tx.Hash); // no block takes it any more: out, so its payment can be booked
             }
 
+            var notNow = false;     // the mempool takes nothing for now: no verdict on the request
             var (ok, why) = heldTooLong ? (false, $"held for more than {GiveUpSeconds / 3600} hours without being mined") : await TransactionValidatorService.VerifyTX(tx);
             if (ok)
             {
                 // Rated as the pool rates what it takes, or this node would never propose it.
                 tx.TransactionRating = await TransactionRatingService.GetTransactionRating(tx);
-                if (!MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason)) { why = reason; ok = false; }
+                var admission = MempoolEvictionUtility.Admit(tx, pool, out var reason);
+                notNow = admission == MempoolEvictionUtility.Admission.NotNow;
+                if (admission != MempoolEvictionUtility.Admission.Admitted) { why = reason; ok = false; }
             }
             // Not mined again (it is too old, say): where the chain keeps the payment this validator signed for a vault's
             // part, the payment is booked against its requester instead, while the requester still holds what it asked for.
             // The request stays held until every part stands, so a part whose payment is reported later is booked then.
-            if (!ok && await BookAsync(tx) is { Count: > 0 } booked)
+            if (!ok && !notNow)
             {
-                put.AddRange(booked.Select(b => b.Hash));
-                row.Attempts++;
-                row.LastRefusal = why ?? string.Empty;
-                c.Update(row);
-                LogUtility.Log($"Withdrawal request {tx.Hash} (removed with block {row.RemovedAtHeight}) could not be mined again ({why}); its payment is booked against its requester in {string.Join(", ", booked.Select(b => b.Hash))}.", "SignedRequestCarry.ResubmitDueAsync()");
-                return;
+                (var booked, notNow) = await BookAsync(tx);
+                if (booked.Count > 0)
+                {
+                    put.AddRange(booked.Select(b => b.Hash));
+                    row.Attempts++;
+                    row.LastRefusal = why ?? string.Empty;
+                    c.Update(row);
+                    LogUtility.Log($"Withdrawal request {tx.Hash} (removed with block {row.RemovedAtHeight}) could not be mined again ({why}); its payment is booked against its requester in {string.Join(", ", booked.Select(b => b.Hash))}.", "SignedRequestCarry.ResubmitDueAsync()");
+                    return;
+                }
             }
             if (ok)
             {
@@ -257,7 +266,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 LogUtility.Log($"Withdrawal request {tx.Hash} (removed with block {row.RemovedAtHeight}) is back in the mempool.", "SignedRequestCarry.ResubmitDueAsync()");
                 return;
             }
-            if (heldTooLong || await TransactionData.IsTxTimestampStale(tx))
+            if (!notNow && (heldTooLong || await TransactionData.IsTxTimestampStale(tx)))
             {
                 c.Delete(row.Id);
                 var paid = string.Join(", ", FrostSignedWithdrawalEvidence.AllFor(tx.Hash).Select(e => $"{e.ScUID}: Bitcoin {e.BtcTxId}"));
@@ -301,14 +310,17 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (!givingUp && pool.Exists(x => x.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY && x.Data == data)) return null;
 
             var tx = VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.Create(TransactionType.VBTC_V2_VAULT_REKEY, data);
+            var notNow = false;     // the mempool takes nothing for now: this was not the last try
             var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
             if (ok && pool.Exists(x => x.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY && x.Data == data)) return null;   // already in, and takeable
             if (ok)
             {
                 tx.TransactionRating = await TransactionRatingService.GetTransactionRating(tx);
-                if (!MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason)) { why = reason; ok = false; }
+                var admission = MempoolEvictionUtility.Admit(tx, pool, out var reason);
+                notNow = admission == MempoolEvictionUtility.Admission.NotNow;
+                if (admission != MempoolEvictionUtility.Admission.Admitted) { why = reason; ok = false; }
             }
-            if (!ok && givingUp)
+            if (!ok && givingUp && !notNow)
             {
                 c.Delete(row.Id);
                 var line = $"Vault re-key {held.Hash} of {rekey!.ContractUID} (removed with block {row.RemovedAtHeight}) could not be recorded on this chain ({why}). Bitcoin paid to its key {keyUid} is not the vault's here. Operator attention required.";
