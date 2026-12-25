@@ -516,7 +516,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// Every <see cref="BtcAttestRules.TakeRetryBlocks"/> blocks the withdrawals still waiting for coins are tried
         /// again: nothing else tells them that a withdrawal holding the vault's coins has just stopped moving (time
-        /// passing changes no coin). In the order of every retry.
+        /// passing changes no coin). In the order of every retry. From Globals.WithdrawalMatchBudgetHeight no more than the block's budget
+        /// can try are read, in that order (exit parts first): read whole, every waiting row was read and tried, 7 s at 100,000.
         /// </summary>
         private static void RetryWaitingForTakeover(long vfxHeight, LiteDatabase? db)
         {
@@ -527,7 +528,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var everyExit = vfxHeight >= Globals.DepthAtCreditHeight;
             // Each vault's figures, coins and payments are read once for its rows (RetryReadsOnce), not once per row.
             using (RetryReadsOnce(db))
-                foreach (var waiting in ExitsFirst(InTurn(BtcAttestStore.WithdrawalsInState(VaultWithdrawalState.Waiting, db).Where(w => !w.IsBridgeExit || w.ReopenedAtBitcoinHeight > 0 || everyExit)), vfxHeight))
+                foreach (var waiting in ExitsFirst(InTurn((vfxHeight >= Globals.WithdrawalMatchBudgetHeight
+                             ? BtcAttestStore.WaitingInRetryOrder((int)((PinCoinReadBudgetForTests ?? PinCoinReadBudget) / PinTryCharge), db)
+                             : BtcAttestStore.WithdrawalsInState(VaultWithdrawalState.Waiting, db)).Where(w => !w.IsBridgeExit || w.ReopenedAtBitcoinHeight > 0 || everyExit)), vfxHeight))
                 {
                     BeginRowReads();
                     TryPin(waiting, vfxHeight, db);

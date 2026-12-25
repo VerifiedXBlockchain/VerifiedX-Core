@@ -609,6 +609,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal held order index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             try { withdrawals.EnsureIndex(HeldVaultIndexName, HeldVaultIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal held vault index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            // The waiting rows in the order a 30th block's retry tries them in: it reads as many as it can try.
+            try { withdrawals.EnsureIndex(RetryOrderIndexName, RetryOrderIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal retry order index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             // The rows fixed on coins whose values are not on them yet: noted at a block's start without reading every fixed row.
             try { withdrawals.EnsureIndex(CoinsToNoteIndexName, CoinsToNoteIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal coin values index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
@@ -1322,6 +1325,32 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return col.Find(DbQuery.Between(HeldVaultIndexExpression, key + "|" + D19(0), key + "|" + D19(vfxHeight - 1)))
                 .Any(x => x.State == VaultWithdrawalState.Waiting && string.Equals(x.SmartContractUID, scUID, StringComparison.Ordinal)
                     && BtcWithdrawals.HeldSince(x) is { } since && since < vfxHeight);
+        }
+
+        /// <summary>
+        /// The index on a waiting row's place in the order a 30th block's retry tries waiting rows in from Globals.WithdrawalMatchBudgetHeight
+        /// (BtcWithdrawals.ExitsFirst over BtcWithdrawals.InTurn): exit parts first, then the higher fee rate, the earlier request, the ref;
+        /// '' for every row not waiting.
+        /// </summary>
+        internal const string RetryOrderIndexExpression = "IIF($.State = 'Waiting', IIF($.IsBridgeExit = true, '0', '1') + '|' + FORMAT(1000000000000000 - $.FeeRate, 'D19')"
+            + " + '|' + FORMAT($.RequestVfxHeight, 'D19') + '|' + $.Ref, '')";
+        internal const string RetryOrderIndexName = "RetryOrder";
+
+        /// <summary>Tests only: how many waiting rows were read in the retry's order (<see cref="WaitingInRetryOrder"/>).</summary>
+        internal static long WaitingRowsReadForTests => Interlocked.Read(ref _waitingRowsRead);
+        private static long _waitingRowsRead;
+
+        /// <summary>
+        /// The first <paramref name="most"/> waiting rows in the order a 30th block's retry tries them in, read through
+        /// <see cref="RetryOrderIndexExpression"/>: no other waiting row is loaded.
+        /// </summary>
+        internal static List<VaultWithdrawalRow> WaitingInRetryOrder(int most, LiteDatabase? db = null)
+        {
+            var rows = (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Query().Where(DbQuery.GT(RetryOrderIndexExpression, ""))
+                .OrderBy(BsonExpression.Create(RetryOrderIndexExpression)).Limit(most).ToList()
+                .Where(x => x.State == VaultWithdrawalState.Waiting).ToList();
+            Interlocked.Add(ref _waitingRowsRead, rows.Count);
+            return rows;
         }
 
         private static List<VaultWithdrawalRow> HeldByPinBudget(LiteDatabase? db) =>
