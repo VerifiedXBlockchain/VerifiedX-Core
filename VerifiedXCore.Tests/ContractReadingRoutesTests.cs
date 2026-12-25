@@ -17,6 +17,7 @@ using Xunit;
 namespace VerifiedXCore.Tests
 {
     /// <summary>The list of the routes that read contract code (ContractReadingRoutes), held against the compiled code and the hosts' routes.</summary>
+    [Trait("Category", "CodeRules")]
     public class ContractReadingRoutesTests
     {
         /// <summary>Routes from which a read can be reached, and that are held back only once they were seen to read.</summary>

@@ -23,6 +23,7 @@ namespace VerifiedXCore.Tests
     ///   key would count as named by no contract, and a node's own lack of memory as a fault of the text.
     /// Regenerate the list after removing uses: set VFX_WRITE_RAW_BASELINE=1 and run this test.
     /// </summary>
+    [Trait("Category", "CodeRules")]
     public class RawPrimitiveRatchetTests
     {
         /// <summary>

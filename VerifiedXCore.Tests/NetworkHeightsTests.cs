@@ -68,6 +68,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void BothStartPaths_SetTheHeightsThroughTheOneMethod()
         {
             var assignment = new Regex(@"Globals\.\w*Height\s*=(?!=)");
