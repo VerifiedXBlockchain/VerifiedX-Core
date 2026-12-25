@@ -590,7 +590,7 @@ namespace VerifiedXCore.Data
                 var needed = Math.Min(largest, 1L << 30) + (64L << 20);
                 var free = FreeDiskBytes(GetPathUtility.GetDatabasePath());
                 return free >= needed ? null
-                    : $"The last run did not end cleanly, so the state has to be restored, and the disk has no room for it ({free >> 20:N0} MB free, {needed >> 20:N0} MB needed). The node does not start. Free some space, then start it again.";
+                    : $"The disk is short of space ({free >> 20:N0} MB free, {needed >> 20:N0} MB needed). The node does not start. Free some space, then start it again.";
             }
             catch (Exception ex)
             {
