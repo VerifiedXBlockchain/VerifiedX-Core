@@ -217,11 +217,15 @@ namespace VerifiedXCore.Tests
             var w = Stopwatch.StartNew();
             var key = c == "a" ? "xL0" : "uid-L";
             var ops = c == "a" ? "-wsV" : "-wsdMV";      // d then M: made again; s then w or g by the next epoch's first block: shrunk, then grown
+            var ran = new HashSet<(int Place, char Op)>();
             foreach (var budget in new[] { 2, 24_576 })
                 foreach (var back in new[] { (1, true), (1, false), (2, true), (2, false) })
                     foreach (var o1 in ops) foreach (var o2 in ops) foreach (var o3 in "-ws")
                     {
-                        if (!Full && (++_combination % 24) != 0) continue;                 // one in 24 of them, unless full
+                        // One in 23 of them, unless full: 23 shares no factor with the numbers of budgets, rollbacks and operations,
+                        // so that every operation comes at every place.
+                        if (!Full && (++_combination % 23) != 0) continue;
+                        ran.UnionWith(new[] { (1, o1), (2, o2), (3, o3) });
                         CheckpointAccumulator.FoldBudget = (budget) * CheckpointAccumulator.RowUnit;
                         Epoch($"{c} budget {budget} rollback {back}", $"{o1}{o2} back {back} {o3}", () =>
                         {
@@ -240,6 +244,7 @@ namespace VerifiedXCore.Tests
                         });
                     }
             Assert.Equal(0, Report(w));
+            Assert.Equal(2 * ops.Length + 3, ran.Count);                // each operation came at each place, each of the three last ones too
         }
 
         /// <summary>The counters of what the folds and the checkpoint did: passes, later keys folded, folds taken back, keys taken in.</summary>
