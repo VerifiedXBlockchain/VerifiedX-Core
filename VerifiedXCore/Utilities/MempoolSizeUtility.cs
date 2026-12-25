@@ -554,7 +554,13 @@ namespace VerifiedXCore.Utilities
                     })
                     .OrderBy(t => t.Turn).ThenBy(t => t.Tx.TransactionRating).ThenBy(t => t.Index)
                     .Select(t => t.Tx).ToList());
-                var restLane = others.Where(x => x.TransactionType != TransactionType.TX).ToList();
+                // From Globals.ContractBlockReadBudgetHeight a payment whose judging may read contract code (its facts' MayReadCode,
+                // read once) takes its turn with the rest lane's readers, after the lane's others and the best paid per read first
+                // (TransactionData.BestPaidReadsFirst), not in the payments lane's: else payments carrying code, taken first, spent
+                // the block's read allowance before any reader the rest lane holds.
+                bool PaymentThatReads(Transaction x) => x.TransactionType == TransactionType.TX && next >= Globals.ContractBlockReadBudgetHeight
+                    && Data.CandidateFacts.Of(x).MayReadCode;
+                var restLane = others.Where(x => x.TransactionType != TransactionType.TX || PaymentThatReads(x)).ToList();
                 foreach (var tx in restLane.Where(x => LedgerIntegrityRules.ContractCallTypes.Contains(x.TransactionType)))
                     foreach (var uid in Data.CandidateFacts.Of(tx).Groups) _namedByCalls.Add(uid);
                 // A row that waited in an earlier proposal goes behind its lane's others, and so does a payment whose Data a block
@@ -562,7 +568,7 @@ namespace VerifiedXCore.Utilities
                 // payment its place.
                 bool Behind(Transaction x) => Data.CandidateFacts.Of(x).WaitedAt != null
                     || (x.TransactionType == TransactionType.TX && Data.CandidateFacts.Of(x).CreatedAt(x, next) is { } uid && _namedByCalls.Contains(uid));
-                var payments = others.Where(x => x.TransactionType == TransactionType.TX).ToList();
+                var payments = others.Where(x => x.TransactionType == TransactionType.TX && !PaymentThatReads(x)).ToList();
                 Assign(Lane.Priority, priority);
                 Assign(Lane.Payments, payments.Where(x => !Behind(x)).Concat(payments.Where(Behind)));
                 var inTurns = TakeInTurns(restLane, next, seed);

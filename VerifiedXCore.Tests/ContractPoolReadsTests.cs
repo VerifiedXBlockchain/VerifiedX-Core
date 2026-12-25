@@ -448,6 +448,99 @@ function NftMain(q : string) : string {{ if q == ""getroyaltydata"" {{ return ""
         }
 
         /// <summary>
+        /// Payments carrying heavy contract code, dated first and paying the least per read, take their turn with the rest lane's
+        /// readers, the best paid per read first, not the payments lane's: two honest mints are proposed in the first proposal
+        /// beside them, whether their full check passes them or refuses them (reserves' sends with no unlock time, kept in the
+        /// pool from before), and a plain payment is
+        /// proposed as before.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task HonestMints_AreProposedFirst_BesidePaymentsCarryingHeavyCode(bool refused)
+        {
+            await Start();
+            Globals.MaxBlockContractReadWork = 60_000_000;
+            var heavy = new List<VfxTx>();
+            for (var i = 0; i < 3; i++)
+            {
+                var uid = NewUid();
+                var by = refused ? AReserveKey() : Casters[i]; // a reserve's send with no unlock time: its full check refuses it
+                heavy.Add(Signed(new VfxTx { ToAddress = Casters[4].Address, Amount = 0.1M, TransactionType = TransactionType.TX,
+                    Data = JsonConvert.SerializeObject(new { Data = Padded(Plain(uid, by, $"{i}"), 1_000_000) }) }, by, ago: 1_000 - i));
+            }
+            string first = NewUid(), second = NewUid();
+            var mints = new[] { Mint(first, Plain(first, Casters[3]), Casters[3]), Mint(second, Plain(second, Casters[4]), Casters[4]) };
+            // The heavy payments together leave less of the producer's nine tenths of the allowance than one mint reads.
+            Globals.MaxBlockContractReadWork = (heavy.Sum(h => Units(h).Whole) + Units(mints[0]).Whole / 2) * 10 / 9;
+            foreach (var tx in heavy)
+            {
+                if (!refused) { await Offer(tx); continue; }
+                Assert.False((await TransactionValidatorService.VerifyTX(tx)).Item1); // in the pool from before (an older node's admission)
+                tx.TransactionRating = TransactionRating.A;
+                TransactionData.GetPool().InsertSafe(tx);
+                MempoolEvictionUtility.NoteInserted(tx);
+            }
+            foreach (var tx in mints) await Offer(tx);
+            var payer = NewKey();
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = payer.Address, Balance = 10M, Nonce = 0 });
+            var plain = Signed(new VfxTx { ToAddress = Casters[1].Address, Amount = 0.1M, TransactionType = TransactionType.TX }, payer);
+            await Offer(plain);
+            var chosen = await Chosen();
+            Assert.All(mints, m => Assert.Contains(chosen, t => t.Hash == m.Hash));
+            Assert.Contains(chosen, t => t.Hash == plain.Hash);
+            if (!refused) return;
+            // Each refused one leaves the pool at the full check that refuses it: no later block's allowance is spent on it again.
+            for (var block = 0; block < 3 && heavy.Any(Pooled); block++)
+            {
+                foreach (var t in chosen) TransactionData.GetPool().DeleteManySafe(x => x.Hash == t.Hash); // a block takes them
+                chosen = await Chosen();
+            }
+            Assert.All(heavy, h => Assert.False(Pooled(h)));
+        }
+
+        /// <summary>A funded reserve's key.</summary>
+        private static V AReserveKey()
+        {
+            while (true)
+            {
+                var key = NewKey();
+                var address = ReserveAccount.GetHumanAddress(key.Pub);
+                if (!address.StartsWith("xRBX", StringComparison.Ordinal)) continue;
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = address, Balance = 10M, Nonce = 0 });
+                return key with { Address = address };
+            }
+        }
+
+        /// <summary>
+        /// An honest payment carrying a small contract body, beside payments carrying heavy code dated before it, is proposed
+        /// within a few blocks: it is the best paid per read of the readers.
+        /// </summary>
+        [Fact]
+        public async Task APaymentCarryingASmallBody_IsProposedWithinAFewBlocks_BesideHeavyOnes()
+        {
+            await Start();
+            Globals.MaxBlockContractReadWork = 6_000_000;
+            for (var i = 0; i < 3; i++)
+            {
+                var uid = NewUid();
+                await Offer(Signed(new VfxTx { ToAddress = Casters[4].Address, Amount = 0.1M, TransactionType = TransactionType.TX,
+                    Data = JsonConvert.SerializeObject(new { Data = Padded(Plain(uid, Casters[i], $"{i}"), 1_000_000) }) }, Casters[i], ago: 1_000 - i));
+            }
+            var small = NewUid();
+            var honest = Signed(new VfxTx { ToAddress = Casters[1].Address, Amount = 0.1M, TransactionType = TransactionType.TX,
+                Data = JsonConvert.SerializeObject(new { Data = Plain(small, Casters[3]) }) }, Casters[3]);
+            await Offer(honest);
+            for (var block = 1; block <= 3; block++)
+            {
+                var chosen = await Chosen();
+                if (chosen.Any(t => t.Hash == honest.Hash)) return;
+                foreach (var t in chosen) TransactionData.GetPool().DeleteManySafe(x => x.Hash == t.Hash); // a block takes them
+            }
+            Assert.True(false, "the payment carrying a small body was not proposed within three blocks");
+        }
+
+        /// <summary>
         /// One that does not fit what is left leaves out only itself and what its sender sends after it in its lane; it is not
         /// read for the pass that leaves it out. Its sender's later payment, in the payments' lane, is proposed.
         /// </summary>
