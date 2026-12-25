@@ -26,6 +26,9 @@ namespace VerifiedXCore.Tests
 
         private static readonly List<string> Vaults = Enumerable.Range(0, 25).Select(v => Uid($"vault{v}")).ToList();
 
+        /// <summary>The shapes at a scale: the rows a block writes and the budget divided by it (CHECKPOINT_SHAPES=full: at 1).</summary>
+        private static int Scale(int small) => Environment.GetEnvironmentVariable("CHECKPOINT_SHAPES") == "full" ? 1 : small;
+
         private static void WriteLedgerRows(long height, int count) => At(height, () =>
             VaultLedgerStore.Entries().InsertBulk(Enumerable.Range(0, count).Select(i =>
             {
@@ -34,20 +37,26 @@ namespace VerifiedXCore.Tests
             })));
 
         /// <summary>
-        /// 17 token contracts with 500 vote topics each, paused or resumed again in each of 48 blocks, beside the 16,900 ledger
-        /// rows of 338 transfers over 25 vaults in each block (the contracts' rows come first in a height).
+        /// Token contracts with 500 vote topics each, or just over the large-row line, paused or resumed again in each of 48 blocks,
+        /// as many as three quarters of the budget's work when folded where they are met, beside the 16,900 ledger rows of 338
+        /// transfers over 25 vaults in each block (the contracts' rows come first in a height). At a scale of 16.
         /// </summary>
-        /// <param name="topics">500 (the most a token may have), or about 35 (contracts just above the large-row line).</param>
+        /// <param name="topics">500 (the most a token may have), or 120 (contracts just over the large-row line).</param>
         [Theory]
         [InlineData(500)]
-        [InlineData(35)]
+        [InlineData(120)]
         public async Task LedgerRows_BesideLargeContractsWrittenInEveryBlock_AreFolded_AndTheCheckpointTakesTheContractsOnce(int topics)
         {
-            const int rows = 16_900, blocks = 48;
-            var tokens = topics >= 500 ? 17 : 17 * 1_096 / 77 + 1;                           // as much work a block as 17 of 500 topics
+            var scale = Scale(16);
+            CheckpointAccumulator.FoldBudget /= scale;
+            int rows = 16_900 / scale, blocks = 48;
             SeedVaults(Vaults, new List<string>());
+            SeedToken(Uid("token0"), Address("token owner"), topics);
+            var work = WorkOfContract(Uid("token0"));
+            Assert.True(work > CheckpointAccumulator.LargeRowWork);
+            var tokens = (int)Math.Ceiling(CheckpointAccumulator.FoldBudget * 3 / 4 / (double)work);
             var heavy = Enumerable.Range(0, tokens).Select(t => Uid($"token{t}")).ToList();
-            foreach (var uid in heavy) SeedToken(uid, Address("token owner"), topics);
+            foreach (var uid in heavy.Skip(1)) SeedToken(uid, Address("token owner"), topics);
             Out.WriteLine($"{tokens} contracts of {topics} topics, {WorkOfContract(heavy[0]):N0} units each");
             Print("first checkpoint, built whole", await Apply(Gate + 1));
             var taken = CheckpointAccumulator.LaterTakenInForTests;
@@ -81,15 +90,19 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Accounts that hold 1,000 tokens each, made before the small ones (so first in a height): a set paid again in every
-        /// block, and more written once each block, beside the account rows of 1,756 plain transfers a block, for 48 blocks.
+        /// block, and more written once each block, beside the account rows of 1,756 plain transfers a block, for 48 blocks. At a
+        /// scale of 16.
         /// </summary>
-        /// <param name="tokenCount">1,000 (the most an account may hold), or 321 (accounts of 64 units, at the large-row line).</param>
+        /// <param name="tokenCount">1,000 (the most an account may hold, over the large-row line), or 321 (under it, over the line
+        /// for rows written again).</param>
         [Theory]
         [InlineData(1_000)]
         [InlineData(321)]
         public async Task Payments_BesideLargeAccountsWrittenInEveryBlock_AreFolded_AndTheCheckpointTakesTheAccountsOnce(int tokenCount)
         {
-            const int light = 1_756, blocks = 48;
+            var scale = Scale(16);
+            CheckpointAccumulator.FoldBudget /= scale;
+            int light = 1_756 / scale, blocks = 48;
             var tokenAccounts = Enumerable.Range(0, tokenCount).Select(t => TokenAccount.CreateTokenAccount(Uid($"tok{t}"), $"Token number {t}", $"TK{t}", 5M, 2, Seed)).ToList();
             AccountStateTrei Heavy(int i) => new AccountStateTrei { Id = 1_000_000 + i, Key = Address($"heavy {i}"), Balance = 1M, StateRoot = "root", TokenAccounts = tokenAccounts };
             var work = CheckpointAccumulator.WorkOf(BsonMapper.Global.ToDocument(Heavy(0)));
