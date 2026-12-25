@@ -239,7 +239,10 @@ namespace VerifiedXCore.Data
             {
                 var accountCheck = AccountData.GetSingleAccount(account.Address);
                 if (accountCheck != null)
+                {
                     await RestoreSmartContractsForAddress(account.Address);
+                    AddToAccount(accountCheck); // adds nothing: an earlier try may have left it that did not see it on disk
+                }
                 if (accountCheck == null)
                 {
                     // NEW-01 (follow-up): in an encrypted wallet the key is encrypted (and its keystore record saved)
@@ -472,11 +475,7 @@ namespace VerifiedXCore.Data
 
 				await RestoreSmartContractsForAddress(account.Address);
 
-				var accountCheck = AccountData.GetSingleAccount(account.Address);
-				if (accountCheck == null)
-				{
-					AddToAccount(account); //only add if not already in accounts
-				}
+				AddToAccount(account); // only added if not already in accounts, and on disk either way
 			}
 			catch (Exception ex) when (ex is not KeyNotSavedException)
 			{
@@ -558,7 +557,10 @@ namespace VerifiedXCore.Data
 			Console.WriteLine("*** Be sure to save private key!                   ***");
 			Console.WriteLine("*** Use your private key to restore account!       ***");
 		}
-		/// <summary>Adds an account that is not in the wallet yet. Returns once it is on disk (<see cref="KeyRows"/>), and throws when it is not.</summary>
+		/// <summary>
+		/// Adds an account that is not in the wallet yet. Returns once it is on disk (<see cref="KeyRows"/>), and throws when it is
+		/// not, also for one that was there: an earlier try may have left it, which was answered with a failure.
+		/// </summary>
 		public static void AddToAccount(Account account) => KeyRows.Save(DbContext.DB_Wallet, () =>
 		{
 			var accountList = DbContext.DB_Wallet.GetCollection<Account>(DbContext.RSRV_ACCOUNTS);

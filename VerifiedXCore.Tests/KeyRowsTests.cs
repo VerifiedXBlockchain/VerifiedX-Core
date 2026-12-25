@@ -129,17 +129,46 @@ namespace VerifiedXCore.Tests
             StoreCheckpoint.DurableWait = TimeSpan.FromMilliseconds(300);
             var release = NodeShutdownTests.HoldTheLogWriter(db);            // it is committed, and does not reach the disk
             Assert.Null(await Make(way));
+            Assert.Null(await Make(way));                                    // nor is it for being found there by the next try
+            if (way == "BTC import") Assert.Contains("was not saved", await new BTCV2Controller().ImportPrivateKey(SomeKey));
             release();
-            Assert.Null(StoreCheckpoint.Try(db));
-            db.GetCollection(collection).DeleteAll();
             if (way == "HD new address") Assert.Equal(0, HDWallet.HDWalletData.GetHDWallet()!.Nonce);
 
             StoreCheckpoint.DurableWait = _priorWait;
             var made = await Make(way);
+            if (way == "BTC import")                                         // it has it from the first try, and says so
+            {
+                Assert.Contains("already present", await new BTCV2Controller().ImportPrivateKey(SomeKey));
+                made = VerifiedXCore.Bitcoin.Models.BitcoinAccount.GetBitcoinAccounts()!.Single().Address;
+            }
             Assert.False(string.IsNullOrEmpty(made));
             var files = NodeShutdownTests.CopyOfTheFiles();                   // a process that ends at the answer
             try { Assert.True(NodeShutdownTests.FromFiles(files, file, x => x.GetCollection(collection).FindAll().Any(r => r[field].AsString == made))); }
             finally { Directory.Delete(files, true); }
+        }
+
+        /// <summary>
+        /// In an encrypted wallet an import saves the record that opens the key and then the account. A try that finds either
+        /// one from the try before answers once it is on disk.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AnImportIntoAnEncryptedWallet_ThatIsTriedAgain_IsAnsweredOnceItsRowsAreOnDisk(bool theRecordWaits)
+        {
+            AccountData.CreateNewAccount();
+            Assert.Equal("Success", (string)JObject.Parse(await new V1Controller().GetEncryptWallet("pw"))["Result"]!);
+            StoreCheckpoint.DurableWait = TimeSpan.FromMilliseconds(300);
+            var release = NodeShutdownTests.HoldTheLogWriter(theRecordWaits ? DbContext.DB_Keystore : DbContext.DB_Wallet);
+            Assert.Null(await Make("V1 import"));
+            Assert.Null(await Make("V1 import"));
+            release();
+            StoreCheckpoint.DurableWait = _priorWait;
+            var made = await Make("V1 import");
+            Assert.NotNull(made);
+            Restart(NodeShutdownTests.CopyOfTheFiles());
+            Assert.Equal("Success", (string)JObject.Parse(await new V1Controller().GetDecryptWallet("pw"))["Result"]!);
+            Assert.Equal(SomeKey, AccountData.GetSingleAccount(made!)!.GetKey.TrimStart('0'));
         }
 
         [Theory]

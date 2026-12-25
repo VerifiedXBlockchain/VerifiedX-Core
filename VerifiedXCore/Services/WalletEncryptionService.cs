@@ -191,7 +191,10 @@ namespace VerifiedXCore.Services
 				string? opened = null;
 				try { opened = account.GetKey; } catch { }
 				if (!string.IsNullOrEmpty(opened) && string.Equals(opened.TrimStart('0'), plain.TrimStart('0'), StringComparison.OrdinalIgnoreCase))
+				{
+					Keystore.SaveKeystore(existing); // adds nothing: an earlier try may have left it that did not see it on disk
 					return true;
+				}
 				account.PrivateKey = plain;
 				Utilities.ErrorLogUtility.LogError($"Keystore record for {account.Address} exists and does not open to this key; not storing it.", "WalletEncryptionService.EncryptImportedAccount()");
 				return false;

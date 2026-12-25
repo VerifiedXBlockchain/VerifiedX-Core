@@ -119,6 +119,7 @@ namespace VerifiedXCore.Bitcoin.Models
                 var btcRec = bitcoin.FindOne(x => x.Address == btcAddr.Address);
                 if (btcRec != null)
                 {
+                    VerifiedXCore.Data.KeyRows.Save(VerifiedXCore.Data.DbContext.DB_Bitcoin, () => { }); // left by an earlier try, perhaps: it throws while that is not on disk
                     return false;
                 }
                 else
