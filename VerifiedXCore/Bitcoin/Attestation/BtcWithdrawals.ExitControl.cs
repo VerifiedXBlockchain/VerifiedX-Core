@@ -253,14 +253,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>Whether a control of the burn is waiting in the mempool, other than <paramref name="exceptHash"/>.</summary>
-        internal static bool ExitControlInMempool(string burnHash, string? exceptHash)
-        {
-            var key = BurnKey(burnHash);
-            var pool = TransactionData.GetPool();
-            if (pool == null) return false;
-            return pool.Find(x => x.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL).ToList()
-                .Any(x => x.Hash != exceptHash && ParseExitControl(x.Data, (Globals.LastBlock?.Height ?? 0) + 1) is { } other && BurnKey(other.BurnHash) == key);
-        }
+        internal static bool ExitControlInMempool(string burnHash, string? exceptHash) =>
+            ControlledBurns.Naming(TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL, BurnKey(burnHash), exceptHash).Any();
+
+        /// <summary>The burn whose exit each waiting control is of.</summary>
+        internal static readonly WaitingKeys ControlledBurns = new(static (tx, height) => ParseExitControl(tx.Data, height) is { } held ? new[] { BurnKey(held.BurnHash) } : null);
 
         /// <summary>The burn an exit to Bitcoin transaction redeems, or null.</summary>
         internal static string? ExitBurnOf(Transaction tx)

@@ -138,9 +138,13 @@ namespace VerifiedXCore.Bitcoin.FROST
             return proof != null && string.Equals(proof.ProofType, FrostDkgAttestation.ProofType, StringComparison.Ordinal);
         }
 
-        /// <summary>A smart contract UID as every creation path mints it: 32 hex characters, a colon, a unix timestamp.</summary>
+        /// <summary>
+        /// A smart contract UID as every creation path mints it: 32 hex characters, a colon, a unix timestamp; or, for a vault made
+        /// for its owner, the longer form (<see cref="FrostDkgAttestation.IsBoundUidForm"/>).
+        /// </summary>
         public static bool IsContractUid(string? uid)
         {
+            if (FrostDkgAttestation.IsBoundUidForm(uid)) return true;
             if (string.IsNullOrEmpty(uid) || uid.Length < 34) return false;
             var colon = uid.IndexOf(':');
             if (colon != 32 || colon == uid.Length - 1) return false;

@@ -539,6 +539,7 @@ namespace VerifiedXCore.Tests
         // ── Block validation asks the kept answers ─────────────────────────────────────────────────────────────────
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void BlockValidation_AsksTheKeptAnswers_AndNoLongerWalksASendersTransactionsPerTransaction()
         {
             var source = File.ReadAllText(Path.Combine(Root(), "VerifiedXCore", "Services", "BlockValidatorService.cs"));

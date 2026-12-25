@@ -12,6 +12,7 @@ namespace VerifiedXCore.Tests
     /// below the height, for node-local choices (whom to contact, connection limits, displays), or as the seats' own source.
     /// A new file that reads it fails here until it is shown to be one of those and added with the reason.
     /// </summary>
+    [Trait("Category", "CodeRules")]
     public class HeartbeatRegistryReadersRatchetTests
     {
         private static readonly string[] Allowed =

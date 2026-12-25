@@ -268,6 +268,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void TheRetirementUsesTheReleaseActivationHeight()
         {
             Assert.Equal(Globals.VbtcV2DkgAttestationHeight, Globals.VbtcV1RetirementHeight);

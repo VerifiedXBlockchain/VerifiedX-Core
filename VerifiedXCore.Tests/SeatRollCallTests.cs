@@ -17,6 +17,7 @@ using VerifiedXCore.Services;
 using VerifiedXCore.Utilities;
 using SignatureService = VerifiedXCore.Services.SignatureService;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace VerifiedXCore.Tests
 {
@@ -59,8 +60,9 @@ namespace VerifiedXCore.Tests
             if (v.Length > 17) (Globals.VreeActivationHeight, Globals.CertEnforceHeight) = (v[17], v[18]);
         }
 
-        public SeatRollCallTests()
+        public SeatRollCallTests(ITestOutputHelper output)
         {
+            _output = output;
             _tempRoot = Path.Combine(Path.GetTempPath(), $"rollcall_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
             Directory.CreateDirectory(_tempRoot);
             Globals.CustomPath = _tempRoot;
@@ -300,7 +302,7 @@ namespace VerifiedXCore.Tests
         /// the next block; heartbeats every 150 blocks, written by VBTCValidatorHeartbeatService.HeartbeatData for each seat. The node
         /// takes a turn of its vote loop at every block, but in the blocks it was <paramref name="behind"/>, when it hears nothing.
         /// </summary>
-        private static async Task RunTerm(List<Seat> voting, List<Seat> others, Voting how, long first, long changePoint, bool carryOthersVotes = true, (long From, long To)? behind = null)
+        private static async Task RunTerm(List<Seat> voting, List<Seat> others, Voting how, long first, long changePoint, bool carryOthersVotes = true, (long From, long To)? behind = null, bool carryOthersHeartbeats = true)
         {
             var late = new List<FinalityVotePool.Received>();
             for (var h = Globals.LastBlock.Height + 1; h < changePoint; h++)
@@ -321,7 +323,7 @@ namespace VerifiedXCore.Tests
                     txs.Add(VotesTx(carryOthersVotes ? now : now.Where(v => voting.Any(s => s.Address == v.Vote.Voter)), h));
                 }
                 if (h % 150 == 0)
-                    foreach (var s in voting.Concat(others))
+                    foreach (var s in carryOthersHeartbeats ? voting.Concat(others) : voting)
                     {
                         Globals.ValidatorAddress = s.Address;
                         txs.Add(Signed(s, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, VBTCValidatorHeartbeatService.HeartbeatData(new { ValidatorAddress = s.Address, IPAddress = "8.8.8.8", FrostPublicKey = s.Pub, IsS3C = false }, h)));

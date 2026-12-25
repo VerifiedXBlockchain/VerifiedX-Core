@@ -15,10 +15,17 @@ namespace VerifiedXCore.Bitcoin.FROST
         public string PublicKey { get; }
         public string Address { get; }
 
-        internal FrostCoordinatorKey()
+        /// <param name="draw">Tests only: the keys drawn, in place of random ones.</param>
+        internal FrostCoordinatorKey(Func<PrivateKey>? draw = null)
         {
-            _key = new PrivateKey("secp256k1");
-            PublicKey = "04" + Convert.ToHexString(_key.publicKey().toString()).ToLowerInvariant();
+            do
+            {
+                _key = draw?.Invoke() ?? new PrivateKey("secp256k1");
+                PublicKey = "04" + Convert.ToHexString(_key.publicKey().toString()).ToLowerInvariant();
+            }
+            // A signature leaves out the zero bytes its key begins with, and below Globals.CanonicalReadsHeight only one is put back
+            // (SignatureSpelling.KeyHexAsRead): validators would refuse every start such a key signs. One key in 65,536.
+            while (PublicKey.StartsWith("040000", StringComparison.Ordinal));
             Address = AccountData.GetHumanAddress(PublicKey);
         }
 

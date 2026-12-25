@@ -1348,48 +1348,100 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Deletes this node's shares of ceremonies made over <see cref="AbandonedShareDays"/> days before
         /// <paramref name="nowSeconds"/> whose key the chain does not know: no contract or vault key under the share's id,
         /// and its group key (in any spelling) is no recorded vault key's, current or retired, no vault contract's on chain,
-        /// and no kept vault contract row's. When in doubt the share is kept: a deleted share cannot be had back. A ceremony's vault is minted soon after it or
-        /// never, so these are the shares of ceremonies led and abandoned; a share of any key the chain records is never
-        /// deleted. Only on a node synced with the chain, whose vault keys can be read. Returns the ids deleted.
+        /// no kept vault contract row's, and named in the text of no contract on chain (<see cref="VerifiedXCore.Bitcoin.FROST.KeysNamedOnChain"/>):
+        /// a vault whose code cannot be run now says its key there only. When in doubt the share is kept: a deleted share cannot be had back.
+        /// A ceremony's vault is minted soon after it or never, so these are the shares of ceremonies led and abandoned; a share of any key
+        /// the chain records is never deleted. Only on a node synced with the chain, whose vault keys can be read. The contracts' text is
+        /// read only when there is a share to delete, a step at a time with a rest after each. While the vaults' keys are still being read
+        /// (contracts made since they were last asked for) it asks again every <paramref name="askAgainMs"/>. Returns how many ids' shares were deleted.
         /// </summary>
-        internal static int DeleteAbandonedKeyPackages(long nowSeconds)
+        internal static async Task<int> DeleteAbandonedKeyPackagesAsync(long nowSeconds, int askAgainMs = 5_000)
         {
+            VerifiedXCore.Bitcoin.FROST.VaultKeys? vaults = null;
+            VerifiedXCore.Bitcoin.FROST.KeysNamedOnChain? named = null;
+            int? Step()
+            {
+                if (named == null)
+                {
+                    var abandoned = AbandonedShares(nowSeconds, out vaults);
+                    if (abandoned.Count == 0) return 0;
+                    named = new(abandoned.SelectMany(share => share.GroupKeys));
+                }
+                if (!named.Step()) return null;
+                var stillAbandoned = AbandonedShares(nowSeconds, out _); // asked again: a vault or a key can have come since
+                if (!named.Step()) return null; // and the text of those that came is read before anything is deleted
+                try { vaults!.SameState(); }
+                catch { named = null; throw; } // taken back or emptied meanwhile, so not every contract was read: gone over again from the first
+                var deleted = 0;
+                foreach (var share in stillAbandoned)
+                {
+                    if (DbBackgroundWork.CloseRequested) break;
+                    if (!share.GroupKeys.All(named.NamedByNone)) continue;
+                    FrostValidatorKeyStore.DeleteKeyPackages(share.Uid);
+                    deleted++;
+                }
+                return deleted;
+            }
+
+            for (var waits = 0; ;)
+            {
+                try
+                {
+                    int? deleted = null;
+                    if (!DbBackgroundWork.Run(() => deleted = Step())) return 0;
+                    if (deleted != null) return deleted.Value;
+                    await Task.Delay(VerifiedXCore.Bitcoin.FROST.VaultKeyDirectory.RestFactor * VerifiedXCore.Bitcoin.FROST.VaultKeyDirectory.StepMs);
+                }
+                catch (VerifiedXCore.Bitcoin.FROST.VaultKeyDirectory.NotReadYetException) when (waits++ < MostWaitsForVaultKeys) { await Task.Delay(askAgainMs); }
+                catch (Exception ex)
+                {
+                    ErrorLogUtility.LogError($"[FROST Backup] The contracts on chain and their vault keys could not all be read; no share is deleted: {ex.Message}", "FrostKeyBackupService.DeleteAbandonedKeyPackagesAsync");
+                    return 0;
+                }
+            }
+        }
+
+        /// <summary>How often <see cref="DeleteAbandonedKeyPackagesAsync"/> asks again while the vaults' keys are still being read: for an hour.</summary>
+        private const int MostWaitsForVaultKeys = 720;
+
+        /// <summary>
+        /// The ids whose shares are old enough and are of no key the chain is known to have a vault by, with their group keys: those
+        /// <see cref="DeleteAbandonedKeyPackagesAsync"/> deletes unless a contract names one. <paramref name="vaults"/>: the vaults read for it, if any had to be.
+        /// Throws when the vault keys cannot be read.
+        /// </summary>
+        private static List<(string Uid, List<string> GroupKeys)> AbandonedShares(long nowSeconds, out VerifiedXCore.Bitcoin.FROST.VaultKeys? vaults)
+        {
+            vaults = null;
+            var abandoned = new List<(string Uid, List<string> GroupKeys)>();
             var attest = VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Db;
-            if (!Globals.IsChainSynced || Globals.IsResyncing || attest == null) return 0;
-            var candidates = FrostValidatorKeyStore.FiledBefore(nowSeconds - AbandonedShareDays * 24L * 3600)
+            if (!Globals.IsChainSynced || Globals.IsResyncing || attest == null) return abandoned;
+            // Days of the chain as this node has it: a vault made after its last block is not known here, however long ago that was.
+            var candidates = FrostValidatorKeyStore.FiledBefore(Math.Min(nowSeconds, Globals.LastBlock?.Timestamp ?? 0) - AbandonedShareDays * 24L * 3600)
                 .Where(r => !string.IsNullOrEmpty(r.Uid)).ToList();
-            if (candidates.Count == 0) return 0;
+            if (candidates.Count == 0) return abandoned;
             // Every group key the chain knows a vault by: the recorded vault keys (current or retired), every vault contract
             // on chain, and the vault contract rows kept before keys were recorded. A key in any of them is kept, also one
             // several contracts carry (left for an operator to bind). Any of them that cannot be read: nothing is deleted.
             var recordedKeys = new HashSet<string>(StringComparer.Ordinal);
-            try
-            {
-                recordedKeys.UnionWith(VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.OnChainVaultKeys().All()); // the keys themselves: a state wiped meanwhile for a restore takes none out
-                foreach (var key in attest.GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow>(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts).FindAll())
-                    recordedKeys.Add(VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.NormalizeKey(VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.GroupKey(key)));
-                foreach (var contract in DbContext.DB_vBTC.GetCollection<VBTCContractV2>(DbContext.RSRV_VBTC_V2_CONTRACTS).FindAll())
-                    recordedKeys.Add(VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.NormalizeKey(contract.FrostGroupPublicKey));
-            }
-            catch (Exception ex)
-            {
-                ErrorLogUtility.LogError($"[FROST Backup] The vault keys on chain could not all be read; no share is deleted: {ex.Message}", "FrostKeyBackupService.DeleteAbandonedKeyPackages");
-                return 0;
-            }
+            vaults = VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.OnChainVaultKeys();
+            recordedKeys.UnionWith(vaults.All()); // the keys themselves: a state wiped meanwhile for a restore takes none out
+            foreach (var key in attest.GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow>(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts).FindAll())
+                recordedKeys.Add(VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.NormalizeKey(VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.GroupKey(key)));
+            foreach (var contract in DbContext.DB_vBTC.GetCollection<VBTCContractV2>(DbContext.RSRV_VBTC_V2_CONTRACTS).FindAll())
+                recordedKeys.Add(VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.NormalizeKey(contract.FrostGroupPublicKey));
             recordedKeys.Remove("");
             bool Recorded(string groupKey) => recordedKeys.Contains(VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.NormalizeKey(groupKey));
-            var deleted = 0;
             foreach (var records in candidates.GroupBy(r => r.Uid, StringComparer.Ordinal))
             {
+                if (DbBackgroundWork.CloseRequested) break;
                 var uid = records.Key;
                 // Every record under the id old enough, each with a group key no recorded vault key has.
                 if (records.Any(r => string.IsNullOrWhiteSpace(r.GroupKey) || Recorded(r.GroupKey))) continue;
                 if (FrostValidatorKeyStore.FiledUnder(uid).Count() != records.Count()) continue;
                 if (!NotOnChainYet(uid) || VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(uid) != null) continue;
-                FrostValidatorKeyStore.DeleteKeyPackages(uid);
-                deleted++;
+                abandoned.Add((uid, records.Select(r => r.GroupKey).ToList()));
             }
-            return deleted;
+            return abandoned;
         }
 
         /// <summary>
@@ -1407,7 +1459,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     if (Globals.IsFrostValidator)
                     {
-                        var deleted = DeleteAbandonedKeyPackages(TimeUtil.GetTime());
+                        var deleted = await DeleteAbandonedKeyPackagesAsync(TimeUtil.GetTime());
                         if (deleted > 0)
                             LogUtility.Log($"[FROST Backup] Deleted the shares of {deleted} ceremonies never recorded on chain (made over {AbandonedShareDays} days ago)",
                                 "FrostKeyBackupService.StaleBackupCleanupLoop");

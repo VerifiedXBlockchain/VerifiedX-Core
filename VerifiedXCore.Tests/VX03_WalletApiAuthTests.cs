@@ -250,6 +250,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void EveryWalletHostController_CarriesTheActionFilter_OrIsAListedReadOnlyException()
         {
             var controllers = typeof(Startup).Assembly.GetTypes()

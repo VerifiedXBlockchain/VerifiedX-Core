@@ -597,6 +597,7 @@ namespace VerifiedXCore.Tests
         /// kept at its host. A new sender uses the factory or NodeHttp and needs no decision of its own.
         /// </summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void ClientsAreBuiltWhereRedirectsAreSettled_AndEveryHubConnectionStaysAtItsHost()
         {
             var root = Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!, "VerifiedXCore");

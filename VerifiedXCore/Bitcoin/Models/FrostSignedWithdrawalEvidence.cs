@@ -49,8 +49,16 @@ namespace VerifiedXCore.Bitcoin.Models
             c.EnsureIndex(x => x.ScUID, false);
             c.EnsureIndex(x => x.WithdrawalRequestHash, false);
             c.EnsureIndex(x => x.VaultUID, false);
+            c.EnsureIndex("RequestInAnySpelling", SpellingIndexExpression);
             return c;
         }
+
+        /// <summary>
+        /// The index on a record's reference as any spelling of a withdrawal request's hash reads: without the spaces around it
+        /// and in lower case. The records are kept for good, so a look-up that knows the hash goes by it (this, or the index on
+        /// the hash as recorded, which LiteDB takes when it is the first of two conditions), never by the vault alone.
+        /// </summary>
+        internal const string SpellingIndexExpression = "LOWER(TRIM($.WithdrawalRequestHash))";
 
         public List<string> Outpoints
         {
@@ -66,7 +74,7 @@ namespace VerifiedXCore.Bitcoin.Models
             if (string.IsNullOrEmpty(scUID) || string.IsNullOrEmpty(withdrawalRequestHash)) return null;
             try
             {
-                return Latest(Coll()?.Find(x => x.ScUID == scUID && x.WithdrawalRequestHash == withdrawalRequestHash).ToList())
+                return Latest(Coll()?.Find(x => x.WithdrawalRequestHash == withdrawalRequestHash && x.ScUID == scUID).ToList())
                        ?? Latest(ForPayment(scUID, withdrawalRequestHash));
             }
             catch { return null; }
@@ -98,7 +106,13 @@ namespace VerifiedXCore.Bitcoin.Models
                 // is no longer among the vault's keys, and its records are still the vault's.
                 var uids = UidsOfVault(scUID);
                 var vault = Attestation.BtcVaultKeys.VaultOf(scUID) ?? scUID;
-                return uids.SelectMany(uid => c.Find(x => x.ScUID == uid)).Concat(c.Find(x => x.VaultUID == vault))
+                // The other spellings of a request's hash (64 hex digits) are its own in other letters or with spaces around it. A
+                // bridge exit's differ in length too: its records are looked for among all of the vault's.
+                var hash = reference.Trim();
+                IEnumerable<FrostSignedWithdrawalEvidence> Of(string field, string uid) => c.Find(hash.Length == 64 && hash.All(Uri.IsHexDigit)
+                    ? BsonExpression.Create($"{SpellingIndexExpression} = @0 AND $.{field} = @1", hash.ToLowerInvariant(), uid)
+                    : DbQuery.EQ(field, uid));
+                return uids.SelectMany(uid => Of(nameof(ScUID), uid)).Concat(Of(nameof(VaultUID), vault))
                     .Where(x => SamePayment(x.WithdrawalRequestHash, reference)).GroupBy(x => x.Id).Select(g => g.First()).ToList();
             }
             catch when (!throwIfUnreadable) { return new(); }
@@ -175,7 +189,7 @@ namespace VerifiedXCore.Bitcoin.Models
                 var c = Coll();
                 if (c == null) return false;
                 var txid = (btcTxId ?? string.Empty).Trim().ToLowerInvariant();
-                var held = c.Find(x => x.ScUID == scUID && x.WithdrawalRequestHash == withdrawalRequestHash).ToList();
+                var held = c.Find(x => x.WithdrawalRequestHash == withdrawalRequestHash && x.ScUID == scUID).ToList();
                 var rec = held.FirstOrDefault(r => string.Equals((r.BtcTxId ?? string.Empty).Trim(), txid, StringComparison.OrdinalIgnoreCase))
                           ?? held.FirstOrDefault(r => string.IsNullOrWhiteSpace(r.BtcTxId))
                           ?? new FrostSignedWithdrawalEvidence { ScUID = scUID, WithdrawalRequestHash = withdrawalRequestHash };
@@ -251,7 +265,7 @@ namespace VerifiedXCore.Bitcoin.Models
                 if (c == null) return 0;
                 var txid = (btcTxId ?? string.Empty).Trim();
                 var n = 0;
-                foreach (var r in c.Find(x => x.ScUID == scUID && x.WithdrawalRequestHash == withdrawalRequestHash).ToList())
+                foreach (var r in c.Find(x => x.WithdrawalRequestHash == withdrawalRequestHash && x.ScUID == scUID).ToList())
                 {
                     if (txid.Length > 0 && !string.Equals((r.BtcTxId ?? string.Empty).Trim(), txid, StringComparison.OrdinalIgnoreCase)) continue;
                     if (r.PinReleasedAt > 0) continue;

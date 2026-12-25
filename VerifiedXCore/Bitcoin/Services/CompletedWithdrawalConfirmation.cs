@@ -1,4 +1,7 @@
 using System.Collections.Concurrent;
+using System.IO;
+using System.Security.Cryptography;
+using System.Text;
 using NBitcoin;
 using VerifiedXCore.Bitcoin.ElectrumX;
 using VerifiedXCore.Bitcoin.FROST;
@@ -34,9 +37,16 @@ namespace VerifiedXCore.Bitcoin.Services
     /// </list>
     /// With 2 and 4 the sum of the amounts added back on a vault never exceeds what has confirmed out of it.
     ///
+    /// Anyone who completes a withdrawal names any transaction, so nothing is read about one because it is named. The vault's
+    /// own history (<see cref="VaultHistory"/>) says in one answer which transactions pay or spend the vault's address and
+    /// which of those are confirmed: one that is not among them, or not confirmed, took nothing out of the vault, and
+    /// only the others are read. The balance is then asked of the same server. Without a history (a server gives none that is
+    /// too long) each is asked for by its txid, and counts only once it is deep: the balance can be of a server that is behind.
+    ///
     /// The transaction body and its inputs' previous transactions are checked against their txids, so a server cannot
-    /// make up a body. Facts of deep transactions are remembered for the life of the process. No answer is reported
-    /// as null: the caller fails closed exactly as it does when the deposit balance itself cannot be read.
+    /// make up a body. What follows from a transaction is kept for the life of the process: a check reads so much
+    /// (<see cref="LookupAllowance"/>), and the next has less to read. No answer is reported as null: the caller fails closed
+    /// exactly as it does when the deposit balance itself cannot be read.
     /// </summary>
     public static class CompletedWithdrawalConfirmation
     {
@@ -51,6 +61,16 @@ namespace VerifiedXCore.Bitcoin.Services
             public List<(string? Address, long Sats)> Outputs { get; } = new();
             /// <summary>Set when the transaction was not examined (see <see cref="MaxInputs"/>); it then counts for nothing.</summary>
             public string? NotExamined { get; set; }
+            /// <summary>
+            /// The transactions it spends (<see cref="DepositHistory.Short"/>) that were not read, because by the history it was looked up in none
+            /// of their coins is the vault's. With any, the facts hold for that history.
+            /// </summary>
+            public ulong[] NotRead { get; set; } = Array.Empty<ulong>();
+            /// <summary>
+            /// It counts as unconfirmed, but its coin may be gone from the vault by the time the balance is given, which is asked for later
+            /// (<see cref="DepositBalanceLookup.IsSteady"/> says when it is not).
+            /// </summary>
+            public bool MayHaveLeft { get; set; }
 
             public long SpentFrom(string? address) => Inputs.Where(i => SameAddress(i.Address, address)).Sum(i => i.Sats);
             public long PaidTo(string? address) => Outputs.Where(o => SameAddress(o.Address, address)).Sum(o => o.Sats);
@@ -71,6 +91,12 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>A withdrawal transaction has a handful of inputs; one with more than this is not examined (each input costs a lookup).</summary>
         public const int MaxInputs = 2_000;
 
+        /// <summary>
+        /// Bitcoin's nodes pass on no transaction heavier than this, so none that pays a withdrawal is. One that is heavier without
+        /// its signatures is not examined. (The txid does not commit to those: a server can say anything about them.)
+        /// </summary>
+        public const int MaxWeight = 400_000;
+
         /// <summary>Rounding between the ledger's decimal amount and Bitcoin's satoshis.</summary>
         private const long ToleranceSats = 1;
 
@@ -82,18 +108,36 @@ namespace VerifiedXCore.Bitcoin.Services
 
         private const int MaxServersPerLookup = 3;
         /// <summary>
-        /// Facts of CONFIRMED transactions, by txid (a confirmed transaction's inputs and outputs never change). Only the facts
-        /// are cached: every candidate is still judged against its own destination and amount, so a txid that completed
-        /// one withdrawal cannot vouch for another (re-audit, 9 Oct 2026).
+        /// Facts of CONFIRMED transactions (a confirmed transaction's inputs and outputs never change) that were read in full, by txid,
+        /// vault address and destination. Only the facts are cached: every candidate is still judged against its own amount, so
+        /// a txid that completed one withdrawal cannot vouch for another (re-audit, 9 Oct 2026).
+        /// None is let go. A check has to know all withdrawals of a vault at once, so with room for fewer it would read for ever; and
+        /// there is one, of some 150 bytes, for a completed withdrawal on the chain.
         /// </summary>
-        private static readonly ConcurrentDictionary<string, BtcTxFacts> _confirmedFacts = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly ConcurrentDictionary<uint256, Sums> _confirmedFacts = new();
+        /// <summary>
+        /// Transactions that pay the vault and by its history spend none of its coins, by txid and vault address: those they spend that
+        /// were not read (<see cref="DepositHistory.Short"/>). Any later history says again whether one of them is the vault's, with nothing
+        /// read: a server can leave a deposit out once. None is let go either: each is for a completed withdrawal, with eight bytes an input.
+        /// </summary>
+        private static readonly ConcurrentDictionary<uint256, ulong[]> _onlyPay = new();
+        /// <summary>What was read so far of transactions that are not among those, by txid, vault address and destination: it is what their txids commit to, so it never changes either.</summary>
+        private static readonly Kept<Reading> _readings = new();
+        /// <summary>For vaults without a history: how many confirmations a transaction had, and when. It has no fewer later.</summary>
+        private static readonly Kept<Tuple<int, DateTime>> _seen = new();
+        internal static TimeSpan SeenTtl = TimeSpan.FromMinutes(10); // (tests lower it)
+        /// <summary>The check being made: what it may still read, the vault's history and address, and the destination of the withdrawal it is at.</summary>
+        private sealed record Check(LookupAllowance Allowance, VaultHistory History, string? Vault, string? Destination);
+        private static readonly AsyncLocal<Check?> _check = new();
         private static readonly ConcurrentDictionary<string, byte> _logged = new(StringComparer.Ordinal);
 
-        internal static void ResetForTests() { _confirmedFacts.Clear(); _logged.Clear(); }
+        internal static void ResetForTests() { _confirmedFacts.Clear(); _onlyPay.Clear(); _readings.Clear(); _seen.Clear(); _logged.Clear(); }
 
         public static long ToSats(decimal btc) => (long)decimal.Round(btc * 100_000_000M, 0, MidpointRounding.AwayFromZero);
 
         private static string Txid(string? t) => (t ?? string.Empty).Trim().ToLowerInvariant();
+        private static string KeptAs(string txid, string? vault, string? destination) => $"{txid}|{vault}|{destination}";
+        private static uint256 HashOf(string text) => new(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
 
         /// <summary>
         /// The Bitcoin transaction this node signed for the withdrawal: its durable signing record (every validator that
@@ -114,21 +158,11 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>
-        /// The Bitcoin transactions that paid bridge exits (recorded from the chain on every node when the exit completes).
-        /// An exit spends the same vaults; its outflow is carried by the exit's lock debit, never by a withdrawal add-back.
+        /// Those of <paramref name="among"/> that paid bridge exits (recorded from the chain on every node when the exit
+        /// completes). An exit spends the same vaults; its outflow is carried by the exit's lock debit, never by a withdrawal
+        /// add-back. Only the exits these transactions paid are read, not every exit there ever was.
         /// </summary>
-        public static HashSet<string> BridgeExitTxIds()
-        {
-            var set = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var exit in VBTCBridgeBtcExitState.GetCollection().FindAll())
-            {
-                if (string.IsNullOrWhiteSpace(exit.BtcTxHash) || exit.IsFailedRecord)
-                    continue;
-                foreach (var part in exit.BtcTxHash.Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries))
-                    set.Add(Txid(part));
-            }
-            return set;
-        }
+        public static HashSet<string> BridgeExitTxIds(IEnumerable<string?> among) => VBTCBridgeBtcExitState.TxidsThatPaidAnExit(among.Select(Txid));
 
         /// <summary>The Completed withdrawals on <paramref name="scUID"/> that the owner add-back counts, with their Bitcoin txids and destinations.</summary>
         public static List<Candidate> Candidates(string scUID, long currentHeight)
@@ -146,8 +180,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         /// <param name="depositAddress">The vault's deposit address, for who has it already: finding it can take a run of the vault's code.</param>
         /// <param name="share">For a pass over vaults: its share, in which the lookups do not count.</param>
-        /// <param name="bridgeExitTxIds">For a pass over vaults: <see cref="BridgeExitTxIds"/>, read once for all of them.</param>
-        public static async Task<decimal?> NotYetCountedAmountAsync(string scUID, long currentHeight, string? depositAddress = null, VBTCChainView.PassShare? share = null, Lazy<HashSet<string>>? bridgeExitTxIds = null)
+        /// <param name="history">The vault's history, for who then asks for its balance: the two have to go together.</param>
+        public static async Task<decimal?> NotYetCountedAmountAsync(string scUID, long currentHeight, string? depositAddress = null, VBTCChainView.PassShare? share = null, VaultHistory? history = null)
         {
             List<Candidate> candidates;
             string? deposit;
@@ -158,14 +192,14 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (candidates.Count == 0)
                     return 0M;
                 deposit = depositAddress ?? ResolveDepositAddress(scUID);
-                exits = bridgeExitTxIds?.Value ?? BridgeExitTxIds();
+                exits = BridgeExitTxIds(candidates.Select(c => c.BtcTxId));
             }
             catch (Exception ex)
             {
                 ErrorLogUtility.LogError($"Completed-withdrawal candidates for {scUID} could not be read: {ex.Message}", "CompletedWithdrawalConfirmation.NotYetCountedAmountAsync()");
                 return null;
             }
-            return await NotYetCountedAmountAsync(candidates, deposit, exits, share).ConfigureAwait(false);
+            return await NotYetCountedAmountAsync(candidates, deposit, exits, share, history).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -173,7 +207,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// transaction pays one withdrawal: when several completed rows name the same txid, only the earliest completed
         /// one can count; the others never do.
         /// </summary>
-        public static async Task<decimal?> NotYetCountedAmountAsync(IEnumerable<Candidate> candidates, string? depositAddress, ISet<string>? bridgeExitTxIds = null, VBTCChainView.PassShare? share = null)
+        public static async Task<decimal?> NotYetCountedAmountAsync(IEnumerable<Candidate> candidates, string? depositAddress, ISet<string>? bridgeExitTxIds = null, VBTCChainView.PassShare? share = null,
+            VaultHistory? history = null)
         {
             var list = candidates.Where(c => c.Amount > 0M).ToList();
             var firstByTxid = list
@@ -181,7 +216,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 .GroupBy(c => Txid(c.BtcTxId), StringComparer.Ordinal)
                 .ToDictionary(g => g.Key, g => g.OrderBy(c => c.CompletedAt).ThenBy(c => c.RequestHash, StringComparer.Ordinal).First(), StringComparer.Ordinal);
 
-            decimal notCounted = 0M;
+            var check = new Check(LookupAllowance.OfACheck(ElectrumCheckScope.Lookups, depositAddress), history ?? new VaultHistory(depositAddress), depositAddress, null);
+            decimal notCounted = 0M, mayHaveLeft = 0M;
             foreach (var c in list)
             {
                 var txid = Txid(c.BtcTxId);
@@ -194,13 +230,18 @@ namespace VerifiedXCore.Bitcoin.Services
                     why = $"{txid} is a bridge exit's Bitcoin transaction";
                 else if (!string.IsNullOrWhiteSpace(c.SignedBtcTxId) && !string.Equals(Txid(c.SignedBtcTxId), txid, StringComparison.Ordinal))
                     why = $"this node signed {Txid(c.SignedBtcTxId)} for the withdrawal; the COMPLETE names {txid}";
+                else if (c.Destination?.Length > BoundedDecode.MaxBitcoinAddressChars)
+                    why = "the withdrawal's destination is no Bitcoin address"; // nothing can pay it, and nothing is kept under it
 
                 if (why == null)
                 {
-                    if (!_confirmedFacts.TryGetValue(txid, out var facts))
+                    var kept = KeptAs(txid, depositAddress, c.Destination);
+                    var facts = _confirmedFacts.TryGetValue(HashOf(kept), out var sums) ? sums.Facts(depositAddress, c.Destination) : null;
+                    if (facts == null)
                     {
                         try
                         {
+                            _check.Value = check with { Destination = c.Destination };
                             var asked = LookupTransaction(txid);
                             facts = await (share?.NotCounting(asked) ?? asked).ConfigureAwait(false);
                         }
@@ -211,12 +252,16 @@ namespace VerifiedXCore.Bitcoin.Services
                         }
                         if (facts == null)
                             return null; // no answer: the caller fails closed
-                        if (facts.Confirmations >= CacheAfterConfirmations)
-                            _confirmedFacts[txid] = facts;
+                        if (facts.Confirmations >= CacheAfterConfirmations && facts.NotRead.Length == 0)
+                        {
+                            _confirmedFacts[HashOf(kept)] = Sums.Of(facts, depositAddress, c.Destination);
+                            _readings.Drop(kept);
+                        }
                     }
-                    if (facts.Confirmations < 1)
+                    if (facts.Confirmations < 1 && facts.NotExamined == null)
                     {
                         notCounted += c.Amount; // in the mempool, or withheld: the vault still holds the coin
+                        if (facts.MayHaveLeft) mayHaveLeft += c.Amount;
                         continue;
                     }
                     if (IsTheWithdrawalsTransaction(facts, c.Destination, depositAddress, c.Amount, out why))
@@ -227,6 +272,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (_logged.TryAdd($"{c.SmartContractUID}|{c.RequestHash}|{txid}|{why}", 0))
                     LogUtility.Log($"[VBTC V2] Completed withdrawal {c.RequestHash} on {c.SmartContractUID} ({c.Amount} BTC) is not added back to the owner: {why}.", "CompletedWithdrawalConfirmation");
             }
+            check.History.MayHaveLeft = mayHaveLeft;
             return notCounted;
         }
 
@@ -243,7 +289,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 var db = VBTCWithdrawalRequest.GetVBTCWithdrawalRequestDb();
                 if (db == null) return false;
                 var wanted = Txid(btcTxHash);
-                var other = db.Query().Where(x => x.IsCompleted && x.BTCTxHash != null).ToList()
+                var other = VBTCWithdrawalRequest.CompletedRowsNaming(db, wanted)
                     .FirstOrDefault(x => string.Equals(Txid(x.BTCTxHash), wanted, StringComparison.Ordinal)
                                          && !string.Equals(x.TransactionHash, requestHash, StringComparison.Ordinal));
                 if (other == null) return false;
@@ -267,7 +313,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 return $"Bitcoin transaction {txid} already completed withdrawal {usedBy}; a transaction pays one withdrawal.";
             try
             {
-                if (BridgeExitTxIds().Contains(txid))
+                if (BridgeExitTxIds(new[] { txid }).Contains(txid))
                     return $"Bitcoin transaction {txid} paid a bridge exit; it cannot complete a withdrawal.";
             }
             catch { }
@@ -340,87 +386,262 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         internal static BtcTxFacts? BuildFacts(NBitcoin.Transaction tx, Func<uint256, NBitcoin.Transaction?> previous, int confirmations, Network network)
         {
-            var facts = new BtcTxFacts { Confirmations = confirmations };
-            if (tx.Inputs.Count > MaxInputs)
-            {
-                facts.NotExamined = $"the transaction has {tx.Inputs.Count} inputs (more than {MaxInputs}); it is not examined";
-                return facts;
-            }
-            foreach (var o in tx.Outputs)
-                facts.Outputs.Add((o.ScriptPubKey.GetDestinationAddress(network)?.ToString(), o.Value.Satoshi));
-            if (tx.IsCoinBase)
-                return facts;
-            foreach (var input in tx.Inputs)
-            {
-                var prev = previous(input.PrevOut.Hash);
-                if (prev == null || prev.GetHash() != input.PrevOut.Hash || input.PrevOut.N >= prev.Outputs.Count)
+            var reading = new Reading(tx, network);
+            foreach (var spent in reading.Unread())
+                if (!reading.Read(spent, previous(spent), network))
                     return null;
-                var spent = prev.Outputs[(int)input.PrevOut.N];
-                facts.Inputs.Add((spent.ScriptPubKey.GetDestinationAddress(network)?.ToString(), spent.Value.Satoshi));
-            }
-            return facts;
+            return reading.Facts(confirmations);
         }
+
+        /// <summary>All that is judged of a deep transaction: what the vault gave and got, what the withdrawal's destination got, and the rest in one.</summary>
+        private readonly record struct Sums(long FromVault, long FromOthers, long ToVault, long ToDestination, long ToOthers, string? NotExamined)
+        {
+            public static Sums Of(BtcTxFacts facts, string? vault, string? destination)
+            {
+                var (from, to, paid) = (facts.SpentFrom(vault), facts.PaidTo(vault), SameAddress(vault, destination) ? 0 : facts.PaidTo(destination));
+                return new(from, facts.Inputs.Sum(i => i.Sats) - from, to, paid, facts.Outputs.Sum(o => o.Sats) - to - paid, facts.NotExamined);
+            }
+
+            public BtcTxFacts Facts(string? vault, string? destination) => new()
+            {
+                Confirmations = CacheAfterConfirmations, NotExamined = NotExamined,
+                Inputs = { (vault, FromVault), (null, FromOthers) }, Outputs = { (vault, ToVault), (destination, ToDestination), (null, ToOthers) },
+            };
+        }
+
+        /// <summary>
+        /// What was read of one transaction: what it pays, and of each coin it spends, once the transaction that made the coin was
+        /// read, who held it and its value. Several checks can read on at once.
+        /// </summary>
+        private sealed class Reading
+        {
+            private readonly string?[] _of;
+            private readonly BtcTxFacts _facts = new();
+            private readonly (uint256 Txid, uint N)[] _spends = Array.Empty<(uint256, uint)>();
+            private readonly bool[] _read = Array.Empty<bool>();
+
+            /// <param name="of">The addresses that matter: what all the others gave, and got, is one row each. None given: every row stands for itself.</param>
+            public Reading(NBitcoin.Transaction tx, Network network, params string?[] of)
+            {
+                _of = of;
+                var weight = 4 * tx.WithOptions(TransactionOptions.None).GetSerializedSize();
+                if (tx.Inputs.Count > MaxInputs)
+                    _facts.NotExamined = $"the transaction has {tx.Inputs.Count} inputs (more than {MaxInputs}); it is not examined";
+                else if (weight > MaxWeight)
+                    _facts.NotExamined = $"the transaction weighs {weight} without its signatures (more than {MaxWeight}); it is not examined";
+                if (_facts.NotExamined != null)
+                    return;
+                foreach (var o in tx.Outputs)
+                    Count(_facts.Outputs, o, network);
+                if (tx.IsCoinBase)
+                    return;
+                _spends = tx.Inputs.Select(i => (i.PrevOut.Hash, i.PrevOut.N)).ToArray();
+                _read = new bool[_spends.Length];
+            }
+
+            private void Count(List<(string? Address, long Sats)> rows, TxOut coin, Network network)
+            {
+                var address = coin.ScriptPubKey.GetDestinationAddress(network)?.ToString();
+                if (_of.Length > 0)
+                {
+                    address = Array.Find(_of, a => SameAddress(a, address));
+                    var row = rows.FindIndex(r => r.Address == address);
+                    if (row >= 0)
+                    {
+                        rows[row] = (address, rows[row].Sats + coin.Value.Satoshi);
+                        return;
+                    }
+                }
+                rows.Add((address, coin.Value.Satoshi));
+            }
+
+            public int Rows => _spends.Length;
+
+            /// <summary>The transactions whose coins this one spends and that were not read yet; with <paramref name="history"/>, only those in it.</summary>
+            public List<uint256> Unread(DepositHistory? history = null)
+            {
+                lock (_facts)
+                    return _spends.Where((_, i) => !_read[i]).Select(s => s.Txid).Distinct().Where(t => history == null || history.Heights.ContainsKey(t.ToString())).ToList();
+            }
+
+            /// <summary>Takes the coins <paramref name="previous"/> made. False when it is missing, is not <paramref name="txid"/>, or lacks one of them.</summary>
+            public bool Read(uint256 txid, NBitcoin.Transaction? previous, Network network)
+            {
+                if (previous == null || previous.GetHash() != txid)
+                    return false;
+                lock (_facts)
+                {
+                    for (var i = 0; i < _spends.Length; i++)
+                    {
+                        if (_read[i] || _spends[i].Txid != txid) continue;
+                        if (_spends[i].N >= previous.Outputs.Count) return false;
+                        Count(_facts.Inputs, previous.Outputs[(int)_spends[i].N], network);
+                        _read[i] = true;
+                    }
+                }
+                return true;
+            }
+
+            /// <summary>What is known of it by now.</summary>
+            public BtcTxFacts Facts(int confirmations)
+            {
+                lock (_facts)
+                {
+                    var facts = new BtcTxFacts { Confirmations = confirmations, NotExamined = _facts.NotExamined, NotRead = Unread().Select(t => DepositHistory.Short(t.ToString())).ToArray() };
+                    facts.Inputs.AddRange(_facts.Inputs);
+                    facts.Outputs.AddRange(_facts.Outputs);
+                    return facts;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Values kept for the life of the process, up to so many rows in all, the first kept let go first: whoever names
+        /// transactions does not choose how much memory they take. One let go is read again.
+        /// </summary>
+        private sealed class Kept<T> where T : class
+        {
+            /// <summary>What a value and its key take besides the rows it has, in rows.</summary>
+            private const int RowsOfAny = 10;
+
+            private readonly Dictionary<string, LinkedListNode<(string Key, T Value, int Rows)>> _values = new(StringComparer.Ordinal);
+            private readonly LinkedList<(string Key, T Value, int Rows)> _order = new();
+            private int _rows;
+
+            public T? Find(string key) { lock (_order) return _values.TryGetValue(key, out var kept) ? kept.Value.Value : null; }
+
+            /// <summary>Keeps <paramref name="value"/>, or gives the one kept already.</summary>
+            public T Keep(string key, T value, int rows)
+            {
+                lock (_order)
+                {
+                    if (_values.TryGetValue(key, out var kept)) return kept.Value.Value;
+                    _values[key] = _order.AddLast((key, value, rows + RowsOfAny));
+                    for (_rows += rows + RowsOfAny; _rows > MostRowsKept && _order.Count > 1;)
+                        Drop(_order.First!.Value.Key);
+                    return value;
+                }
+            }
+
+            public void Drop(string key)
+            {
+                lock (_order)
+                {
+                    if (!_values.Remove(key, out var kept)) return;
+                    _order.Remove(kept);
+                    _rows -= kept.Value.Rows;
+                }
+            }
+
+            public int Rows { get { lock (_order) return _rows; } }
+            public void Clear() { lock (_order) { _values.Clear(); _order.Clear(); _rows = 0; } }
+        }
+
+        /// <summary>
+        /// The rows each of the two keeps, some 20 MB: ten for any transaction, and one for each input of one that is being
+        /// read or is not deep yet. That is enough for 18,000 withdrawals of the last hour. (Tests lower it.)
+        /// </summary>
+        internal static int MostRowsKept = 200_000;
+        internal static int RowsKeptForTests => Math.Max(_readings.Rows, _seen.Rows);
 
         // ── Electrum ──────────────────────────────────────────────────────────────────────────────────────────
 
         /// <summary>
-        /// Confirmations first (the existing resilient lookup); for a confirmed transaction the raw body and the previous
-        /// transaction of every input, each from up to <see cref="MaxServersPerLookup"/> distinct servers and each checked
-        /// against the txid it was asked for. Null on any gap.
+        /// One that is not in the vault's history, or not in a block there, is not looked up at all. Else its raw body, once, and
+        /// the previous transaction of every input: those in the vault's history first, and when none of their coins was
+        /// the vault's, no others. (Without a history: its confirmations from the existing resilient lookup, and only when it
+        /// is deep its body and every input.) Each body is from up to <see cref="MaxServersPerLookup"/> distinct servers and
+        /// checked against the txid it was asked for. Null on any gap, and when the check's allowance is used up: what was
+        /// read until then is kept.
         /// </summary>
         private static async Task<BtcTxFacts?> FetchFactsAsync(string txid)
         {
-            var lookup = await BitcoinTransactionService.GetTransactionConfirmationsResilient(txid).ConfigureAwait(false);
-            if (lookup.Confirmations == null)
+            var check = _check.Value ?? new Check(LookupAllowance.OfACheck(null, null), new VaultHistory(null), null, null);
+            var key = KeptAs(txid, check.Vault, check.Destination);
+            var history = await check.History.GetAsync(check.Allowance).ConfigureAwait(false);
+            if (ReferenceEquals(history, DepositHistory.NoAnswer))
                 return null;
-            if (lookup.Confirmations.Value < 1)
-                return new BtcTxFacts { Confirmations = lookup.Confirmations.Value };
+            var onlyPays = HashOf($"{txid}|{check.Vault}");
+            int confirmations;
+            if (history != null)
+            {
+                if (!history.Heights.TryGetValue(txid, out var height) || height < 1)
+                    return new BtcTxFacts { MayHaveLeft = true };
+                confirmations = Math.Max(1, (history.TipHeight ?? 0) - height + 1);
+                if (_onlyPay.TryGetValue(onlyPays, out var spent) && !spent.Any(history.Lists))
+                    return new BtcTxFacts { Confirmations = confirmations, NotRead = spent };
+            }
+            else
+            {
+                if (_seen.Find(txid) is not { } seen || (seen.Item1 < CacheAfterConfirmations && DateTime.UtcNow - seen.Item2 >= SeenTtl))
+                {
+                    var lookup = await BitcoinTransactionService.GetTransactionConfirmationsResilient(txid, check.Allowance, CacheAfterConfirmations).ConfigureAwait(false);
+                    if (lookup.Confirmations == null)
+                        return null;
+                    _seen.Drop(txid);
+                    seen = _seen.Keep(txid, Tuple.Create(lookup.Confirmations.Value, DateTime.UtcNow), 0);
+                }
+                confirmations = seen.Item1;
+                if (confirmations < CacheAfterConfirmations)
+                    return new BtcTxFacts { MayHaveLeft = true };
+            }
 
             var network = Globals.BTCNetwork ?? FrostDkgAttestation.ConsensusNetwork;
-            var tx = await FetchTransactionAsync(txid, network).ConfigureAwait(false);
-            if (tx == null)
-                return null;
-            var prevs = new Dictionary<uint256, NBitcoin.Transaction>();
-            if (!tx.IsCoinBase && tx.Inputs.Count <= MaxInputs)
+            var reading = _readings.Find(key);
+            if (reading == null)
             {
-                foreach (var input in tx.Inputs)
+                var tx = await FetchTransactionAsync(txid, network, check.Allowance).ConfigureAwait(false);
+                if (tx == null)
+                    return null;
+                reading = new Reading(tx, network, check.Vault, check.Destination);
+                reading = _readings.Keep(key, reading, reading.Rows);
+            }
+            if (history != null)
+            {
+                if (!await ReadAsync(reading.Unread(history)).ConfigureAwait(false))
+                    return null;
+                var facts = reading.Facts(confirmations);
+                if (facts.NotRead.Length > 0 && facts.SpentFrom(check.Vault) == 0)
                 {
-                    if (prevs.ContainsKey(input.PrevOut.Hash))
-                        continue;
-                    var prev = await FetchTransactionAsync(input.PrevOut.Hash.ToString(), network).ConfigureAwait(false);
-                    if (prev == null)
-                        return null;
-                    prevs[input.PrevOut.Hash] = prev;
+                    _onlyPay[onlyPays] = facts.NotRead;
+                    _readings.Drop(key);
+                    return facts;
                 }
             }
-            return BuildFacts(tx, h => prevs.TryGetValue(h, out var p) ? p : null, lookup.Confirmations.Value, network);
+            return await ReadAsync(reading.Unread()).ConfigureAwait(false) ? reading.Facts(confirmations) : null;
+
+            async Task<bool> ReadAsync(List<uint256> spent)
+            {
+                foreach (var one in spent)
+                    if (!reading.Read(one, await FetchTransactionAsync(one.ToString(), network, check.Allowance).ConfigureAwait(false), network))
+                        return false;
+                return true;
+            }
         }
 
         /// <summary>
         /// The transaction with this txid from the first of up to <see cref="MaxServersPerLookup"/> distinct servers that
-        /// returns a body hashing to it; null otherwise. A body that does not hash to the txid is that server's error.
+        /// returns a body hashing to it; null otherwise. Any other body is that server's failure, and it is put aside for it. Having
+        /// none is not: some servers do not send a very long one. Nothing is asked when the allowance is used up, but a look-up
+        /// that was begun goes on to the next server: a slow one that has nothing does not keep the others from being asked.
         /// </summary>
-        private static async Task<NBitcoin.Transaction?> FetchTransactionAsync(string txid, Network network)
+        private static async Task<NBitcoin.Transaction?> FetchTransactionAsync(string txid, Network network, LookupAllowance allowance)
         {
-            var tried = 0;
-            foreach (var server in ClientService.GetServerCandidates())
+            if (!allowance.Another)
+                return null;
+            foreach (var server in ClientService.GetServerCandidates().Take(MaxServersPerLookup))
             {
-                if (tried++ >= MaxServersPerLookup)
-                    break;
-                var (ok, result) = await ElectrumServerPool.AttemptAsync(server, c => c.GetRawTx(txid)).ConfigureAwait(false);
-                if (!ok || string.IsNullOrWhiteSpace(result?.RawTx))
-                    continue;
-                try
+                var (ok, tx) = await LookupAllowance.AskAsync(allowance, server, async c =>
                 {
-                    var tx = NBitcoin.Transaction.Parse(result!.RawTx, network);
-                    if (string.Equals(tx.GetHash().ToString(), txid, StringComparison.OrdinalIgnoreCase))
-                        return tx;
-                    ErrorLogUtility.LogError($"An Electrum server returned a body for {txid} that hashes to {tx.GetHash()}; ignored.", "CompletedWithdrawalConfirmation.FetchTransactionAsync()");
-                }
-                catch (Exception ex)
-                {
-                    ErrorLogUtility.LogError($"Transaction {txid} could not be parsed: {ex.Message}", "CompletedWithdrawalConfirmation.FetchTransactionAsync()");
-                }
+                    var answer = await c.GetRawTx(txid);
+                    if (string.IsNullOrWhiteSpace(answer?.RawTx))
+                        return null;
+                    var body = NBitcoin.Transaction.Parse(answer.RawTx, network);
+                    return string.Equals(body.GetHash().ToString(), txid, StringComparison.OrdinalIgnoreCase) ? body
+                        : throw new InvalidDataException($"a body for {txid} that hashes to {body.GetHash()}");
+                }).ConfigureAwait(false);
+                if (ok && tx != null)
+                    return tx;
             }
             return null;
         }

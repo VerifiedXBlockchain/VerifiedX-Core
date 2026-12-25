@@ -63,17 +63,7 @@ namespace VerifiedXCore.Utilities
                 || VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType)
                 || IsVotedBridgeTransaction(tx))
                 return true;
-            if (tx.TransactionType != TransactionType.RESERVE || string.IsNullOrEmpty(tx.Data))
-                return false;
-            try
-            {
-                var function = (string?)ConsensusData.ParseObjectNoDates(tx.Data)["Function"];
-                return function == "CallBack()" || function == "Recover()";
-            }
-            catch (Exception)
-            {
-                return false; // Data that does not read holds up no pool pass
-            }
+            return MempoolSizeUtility.ReserveCallOf(tx).Length > 0;
         }
 
         /// <summary>The casters' bridge transactions that carry the committee's votes: valid only until the votes age out.</summary>
@@ -111,7 +101,7 @@ namespace VerifiedXCore.Utilities
         private static HashSet<string> ProtectedEntries(List<Transaction> pooled) =>
             pooled.Where(x => x.Hash != null && IsDeadlineBound(x))
                 .GroupBy(x => x.FromAddress ?? "")
-                .SelectMany(g => g.OrderByDescending(x => VerifiedXCore.Services.SameBlockDebitGuard.IsReserveRecover(x))
+                .SelectMany(g => g.OrderByDescending(x => MempoolSizeUtility.ReserveCallOf(x) == "Recover()")
                     .ThenBy(x => x.Hash != null && ArrivedAtUtc.TryGetValue(x.Hash, out var at) ? at : DateTime.MinValue)
                     .ThenBy(x => x.Timestamp)
                     .Take(ProtectedPerSender))
@@ -235,14 +225,18 @@ namespace VerifiedXCore.Utilities
         /// </summary>
         internal const int MaxPendingVbtcTransfersPerSender = 50;
 
-        /// <summary>The vBTC transfers from <paramref name="tx"/>'s sender already waiting in the mempool (not counting <paramref name="tx"/>).</summary>
+        /// <summary>
+        /// The vBTC transfers from <paramref name="tx"/>'s sender already waiting in the mempool (not counting <paramref name="tx"/>).
+        /// At the limit, those it no longer holds enough for are not counted.
+        /// </summary>
         internal static int VbtcTransfersAhead(Transaction tx)
         {
             if (tx.TransactionType != TransactionType.VBTC_V2_TRANSFER || string.IsNullOrEmpty(tx.FromAddress)) return 0;
             var pool = TransactionData.GetPool();
             if (pool == null) return 0;
-            return TransactionData.WaitingRows(pool, x => x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.VBTC_V2_TRANSFER)
-                .Count(x => x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.VBTC_V2_TRANSFER && x.Hash != tx.Hash);
+            var ahead = TransactionData.WaitingRows(pool, x => x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.VBTC_V2_TRANSFER)
+                .Where(x => x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.VBTC_V2_TRANSFER && x.Hash != tx.Hash).ToList();
+            return ahead.Count < MaxPendingVbtcTransfersPerSender ? ahead.Count : VerifiedXCore.Services.SameBlockDebitGuard.StillCovered(ahead, pool).Count;
         }
 
         /// <summary>
@@ -592,6 +586,7 @@ namespace VerifiedXCore.Utilities
             lock (AdmissionStatsLock) _cachedSizeBytes += SizeOf(tx);
             if (!string.IsNullOrEmpty(tx.Hash))
                 ArrivedAtUtc[tx.Hash] = DateTime.UtcNow;
+            MempoolSizeUtility.ReadAhead(tx);
         }
 
         private static readonly object AdmissionStatsLock = new();

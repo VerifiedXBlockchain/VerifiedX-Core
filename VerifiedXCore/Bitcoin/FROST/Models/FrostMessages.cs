@@ -251,6 +251,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public string? OwnerSignature { get; set; }
         /// <summary>The time in <see cref="OwnerSignature"/>.</summary>
         public long? OwnerTimestamp { get; set; }
+        /// <summary>Of a re-key's start: its vault (<see cref="FrostDKGStartRequest.RekeyOf"/>), for a validator that knows nothing of the start (<see cref="FrostSessionStorage.MayGiveUpUnknownDkgStart"/>).</summary>
+        [JsonBound(Bytes = FrostRequestBodyLimits.NameBytes)]
+        public string? RekeyOf { get; set; }
 
         /// <summary>
         /// What the leader signs: distinct from a start's "{sessionId}.{leader}.{timestamp}", so a start's signature does not abort, and for

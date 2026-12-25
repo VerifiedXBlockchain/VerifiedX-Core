@@ -49,6 +49,8 @@ namespace VerifiedXCore.Tests
             public readonly List<List<string>> Asked = new();
             /// <summary>What the server said to a start it did not take.</summary>
             public string? Refusal;
+            /// <summary>What happens once an attempt has failed, before the next.</summary>
+            public Func<Task> Failed = () => Task.CompletedTask;
 
             public Validators(IEnumerable<Seat> all, IEnumerable<Seat> refuse, string leader, string? rekeyOf)
             {
@@ -81,6 +83,7 @@ namespace VerifiedXCore.Tests
                     {
                         attempt.Error = $"{attempt.Failed.Count} did not join: {attempt.Failed.First().Value} {Refusal}";
                         await FrostMPCService.AbortDkgAttempt(session, leader, participants, auth);
+                        await Failed();
                         return attempt;
                     }
                     attempt.Result = KeyOf(uid, leader, participants.Select(p => _byAddress[p.ValidatorAddress]).ToList(), percent, rekeyOf);
@@ -122,9 +125,9 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Seats that hold their stake and answer at an address of their own; from block 602 on, blocks carry the heartbeats of the
         /// <paramref name="carried"/> first alone, up to block 1,750. This node is the last seat, and its own list knows where the carried ones
-        /// are. Without the <paramref name="rollCall"/> no seat keeps its address.
+        /// are. Without the <paramref name="rollCall"/> no seat keeps its address. With <paramref name="lastOfTheOthers"/> one block more has the others'.
         /// </summary>
-        private async Task WithHeartbeatsLeftOut(int seats, int carried, Func<Task> test, bool rollCall = true)
+        private async Task WithHeartbeatsLeftOut(int seats, int carried, Func<Task> test, bool rollCall = true, long? lastOfTheOthers = null)
         {
             var known = Globals.NetworkValidators.ToArray();
             var prior = (Globals.VbtcV2DkgAttestationHeight, Globals.FrostFFIAvailable, Globals.BTCNetwork, Globals.RekeyFloorStepHeight, Globals.SweepAndStepAgreeHeight, Globals.SeatWatchBlocks, Globals.RekeyBudgetBlocks);
@@ -138,6 +141,9 @@ namespace VerifiedXCore.Tests
                 {
                     await Through(h - 1);
                     await Apply(h, _seats.Take(carried).Select((s, i) => Life(s, ip: IpOf(i))).ToArray());
+                    if (lastOfTheOthers is not { } last || last <= h || last >= h + 150) continue;
+                    await Through(last - 1);
+                    await Apply(last, _seats.Select((s, i) => (s, i)).Skip(carried).Select(x => Life(x.s, ip: IpOf(x.i))).ToArray());
                 }
                 await Through(1_750);
                 foreach (var s in _seats)
@@ -154,7 +160,7 @@ namespace VerifiedXCore.Tests
                 for (var i = 0; i < carried; i++) Globals.NetworkValidators.TryAdd(_seats[i].Address, new NetworkValidator { Address = _seats[i].Address, IPAddress = IpOf(i) });
                 Assert.All(_seats, s => Assert.Equal(rollCall, ValidatorSeats.Row(s.Address)!.LastIPAddress != null));
 
-                Assert.Equal(_seats.Take(carried).Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal),
+                Assert.Equal(_seats.Take(lastOfTheOthers == null ? carried : seats).Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal),
                     VBTCValidatorRegistry.GetActiveValidators().Select(v => v.ValidatorAddress).OrderBy(a => a, StringComparer.Ordinal));
                 Assert.Equal(seats, ValidatorSeats.SetInForceAt(1_751)!.Members.Count);
                 await test();
@@ -313,6 +319,29 @@ namespace VerifiedXCore.Tests
             // Who is told the outcome learns why the two were not in it.
             Assert.Equal(!fromTheStart && failing == 0, unlisted.All(a => run.Excluded.TryGetValue(a, out var why) && why.Contains("no recent block carries a heartbeat")));
         });
+
+        /// <summary>
+        /// The last heartbeat of two seats falls out of the recent blocks while a ceremony runs. They count as before, and validators of an earlier
+        /// version refuse a start that names one from then on: the next attempt names neither, as the others meet the floor.
+        /// </summary>
+        [Fact]
+        public Task SeatsWhoseLastHeartbeatIsNoLongerRecent_SitOutTheNextAttempt() => WithHeartbeatsLeftOut(40, 38, async () =>
+        {
+            Assert.Empty(UnlistedSeats.At(1_750));
+            Globals.ValidatorAddress = _seats[10].Address;
+            var owner = NewSeat();
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = owner.Address, Balance = 2_000M, Nonce = 0 });
+            InWallet(owner);
+            using var validators = new Validators(_seats, refuse: _seats.Take(1), owner.Address, rekeyOf: null) { Failed = () => Through(1_760) };
+            var run = await FrostMPCService.CoordinateDKGCeremony(FrostDkgAttestation.NewContractUid(owner.Address), owner.Address, FrostDkgAttestation.PublicAtTip(), 51,
+                participantShortfall: n => FrostDkgAttestation.PreCeremonyShortfall(n, false, 0));
+
+            var unlisted = _seats.Skip(38).Select(s => s.Address).ToHashSet(StringComparer.Ordinal);
+            Assert.Equal(unlisted, UnlistedSeats.At(1_760).Keys.ToHashSet(StringComparer.Ordinal));
+            Assert.True(run.Result != null, run.Error + validators.Refusal);
+            Assert.Equal(new[] { 40, 37 }, validators.Asked.Select(a => a.Count));
+            Assert.DoesNotContain(validators.Asked[1], unlisted.Contains);
+        }, lastOfTheOthers: 755);
 
         /// <summary>
         /// The seats a start may name beyond the registry are those the chain counts: not one that is no seat, one that asked to leave, one

@@ -332,6 +332,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void Lag_eviction_and_the_download_source_keep_the_network_height()
         {
             // The network height is the second-highest report, or the only one.

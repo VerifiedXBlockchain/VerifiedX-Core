@@ -53,11 +53,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static readonly long MinExitPartSats = BtcCanonicalWithdrawal.VSize(1) * ExitFeeRate * (1L << ExitPartBearsDoublings) + BtcCanonicalWithdrawal.DustSats;
 
+        /// <summary>How the id of an exit's part begins, and no other withdrawal's.</summary>
+        internal const string ExitRefStart = "exit:";
+
         /// <summary>
         /// The id of one vault's part of an exit. Keyed by the exit transaction and its block, so an exit made again
         /// after a failure has parts of its own (even if its transaction were to hash the same).
         /// </summary>
-        public static string ExitRefOf(string exitTxHash, long exitVfxHeight, string scUID) => $"exit:{exitTxHash}@{exitVfxHeight}|{scUID}";
+        public static string ExitRefOf(string exitTxHash, long exitVfxHeight, string scUID) => $"{ExitRefStart}{exitTxHash}@{exitVfxHeight}|{scUID}";
 
         public static string ExitRefOf(VBTCBridgeBtcExitState exit, string scUID) => ExitRefOf(exit.ExitTxHash, exit.ExitVfxHeight, scUID);
 
@@ -435,16 +438,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static void RaiseStuckExitFees(long vfxHeight, LiteDatabase? db)
         {
             if (vfxHeight % BtcAttestRules.TakeRetryBlocks != 0) return;
-            foreach (var row in BtcAttestStore.WithdrawalsInState(VaultWithdrawalState.Pinned, db)
-                         .Where(r => (r.IsBridgeExit || r.IsSweep) && HasRoomForPayment(r))
+            // Only those the rule raises are read with their transactions.
+            foreach (var due in FixedWithdrawal.RaisedByRule(db)
+                         // A sweep is raised sooner: the key it empties is one whose holders are leaving (plan 8.8).
+                         .Where(r => r.Pays != null && vfxHeight >= r.Says.NewestAt + (r.IsSweep ? SweepStuckBlocks : BtcAttestRules.StuckPinBlocks))
                          .OrderBy(r => r.Ref, StringComparer.Ordinal))
             {
-                var newest = row.Pins.LastOrDefault(p => !p.Dead);
-                // A sweep is raised sooner: the key it empties is one whose holders are leaving (plan 8.8).
-                if (newest == null || vfxHeight < newest.PinnedAtVfxHeight + (row.IsSweep ? SweepStuckBlocks : BtcAttestRules.StuckPinBlocks)) continue;
-                var raise = NextExitRaise(row, db);
+                var raise = NextExitRaise(due, db);
                 if (raise == null) continue; // the fee would leave too little to pay, passes the cap, or a coin is not there (a rewind)
                 var (replacement, rate) = raise.Value;
+                var row = FixedWithdrawal.RowOf(due.Ref, db);
 
                 foreach (var earlier in row.Pins.Where(p => !p.Dead))
                     earlier.Superseded = true;
@@ -463,22 +466,28 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// The replacement the rule would fix next on a pinned exit part (or sweep): twice its newest fee rate, on the same
         /// coins, the fee out of the amount paid. Null when there is none: the rate would pass the cap, the part has its
         /// most transactions, the fee would leave too little to pay, or a coin is not there. The one test both the raise
-        /// (<see cref="RaiseStuckExitFees"/>) and the takeover of an exit part (<see cref="IsStuck"/>) read, so the two
-        /// cannot drift: a part is taken only when it can never be raised again.
+        /// (<see cref="RaiseStuckExitFees"/>) and the takeover of an exit part (StuckAtAnyRate) read, so the two
+        /// cannot drift: a part is taken only when it can never be raised again. Told by what the part says in short, and one
+        /// that can bear no more without its coins being read; <paramref name="coins"/>: those of its newest transaction, by a caller that has them.
         /// </summary>
-        private static (BtcCanonicalTx Tx, long Rate)? NextExitRaise(VaultWithdrawalRow row, LiteDatabase? db)
+        private static (BtcCanonicalTx Tx, long Rate)? NextExitRaise(FixedWithdrawal part, LiteDatabase? db, Dictionary<string, VaultCoinRow>? coins = null)
         {
-            if (!HasRoomForPayment(row)) return null;
-            var newest = row.Pins.LastOrDefault(p => !p.Dead);
-            if (newest == null) return null;
-            long rate;
-            try { rate = checked((newest.FeeRate > 0 ? newest.FeeRate : row.FeeRate) * 2); }
-            catch (OverflowException) { return null; }
-            if (rate > (row.IsSweep ? SweepMaxFeeRate : BtcCanonicalWithdrawal.MaxFeeRate)) return null;
-            var replacement = BtcCanonicalWithdrawal.BuildReplacement(row.SmartContractUID, row.DestinationScriptHex, PayableSats(row), rate, newest.Inputs, row.Ref, out _, db);
+            if (part.Says.LivePayments >= MaxPins || part.Pays is not { } pays) return null;
+            if (NextRuleRate(pays, part.IsSweep) is not { } rate) return null;
+            if (!BtcCanonicalWithdrawal.CanPayAtLeast(part.PayableSats, rate, part.NewestCoins.Count, part.MinPayoutShareSats)) return null;
+            var replacement = BtcCanonicalWithdrawal.BuildReplacement(part.SmartContractUID, part.DestinationScriptHex, part.PayableSats, rate, part.NewestCoins, part.Ref, out _, db, coins);
             // Not below the part's share of the holder's least payout: the raises stop there (and the part may be taken).
-            if (replacement != null && row.MinPayoutShareSats > 0 && replacement.DestinationSats < row.MinPayoutShareSats) return null;
+            if (replacement != null && part.MinPayoutShareSats > 0 && replacement.DestinationSats < part.MinPayoutShareSats) return null;
             return replacement == null ? null : (replacement, rate);
+        }
+
+        /// <summary>The rate after <paramref name="pays"/> in the rule's raises: twice it, or null past the cap.</summary>
+        private static long? NextRuleRate(long pays, bool isSweep)
+        {
+            long rate;
+            try { rate = checked(pays * 2); }
+            catch (OverflowException) { return null; }
+            return rate > (isSweep ? SweepMaxFeeRate : BtcCanonicalWithdrawal.MaxFeeRate) ? null : rate;
         }
 
         /// <summary>
@@ -713,10 +722,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var outstanding = new Dictionary<string, long>(StringComparer.Ordinal);
             if (vfxHeight < Globals.BridgeGiveBackMinimumHeight) return outstanding;
-            var drawn = GivenBackAllocationsOf(exit, vfxHeight);
+            var drawn = GivenBackAllocationsOf(exit, vfxHeight).ToLookup(VaultOfLock, StringComparer.Ordinal); // each lock read once, not again for every part
             foreach (var part in parts.Where(p => p != null))
             {
-                var onVault = drawn.Where(a => VaultOfLock(a) == part.SmartContractUID).Sum(a => SatsOf(a.UnlockAmount));
+                var onVault = drawn[part.SmartContractUID].Sum(a => SatsOf(a.UnlockAmount));
                 var givenBack = part.ShareGivenBackOnLocks is { Count: > 0 } ? ShareGivenBackSats(part)
                     : part.ShareReturnedAtVfxHeight > 0 ? VBTCBridgeRefundState.Get(ShareRefundId(exit.BaseBurnTxHash, part.SmartContractUID))?.AmountSats ?? part.ShareReturnSats
                     : 0;

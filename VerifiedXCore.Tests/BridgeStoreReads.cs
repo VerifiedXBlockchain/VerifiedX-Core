@@ -13,7 +13,8 @@ namespace VerifiedXCore.Tests
     /// query, how the database reads its collection and how many records it gives. Counted at the database itself, so a full
     /// read is seen however the code asks for it. Opened after DbContext.Initialize; closed with the other databases.
     /// <see cref="OpenAttestation"/> does the same for every collection of the database the seats and finality are kept in,
-    /// <see cref="OpenBlocks"/> for the blocks.
+    /// <see cref="OpenBlocks"/> for the blocks, <see cref="OpenSigningRecords"/> for what this validator signed,
+    /// <see cref="OpenOwnLocks"/> for the bridge locks this node made itself.
     /// </summary>
     internal sealed class BridgeStoreReads
     {
@@ -38,9 +39,10 @@ namespace VerifiedXCore.Tests
         /// <summary>The collections counted; null for all.</summary>
         private string[]? _counted = Stores;
 
-        public static BridgeStoreReads Open()
+        /// <param name="also">Other collections of the same database to count.</param>
+        public static BridgeStoreReads Open(params string[] also)
         {
-            var reads = new BridgeStoreReads();
+            var reads = new BridgeStoreReads { _counted = Stores.Concat(also).ToArray() };
             DbContext.DB_VBTCWithdrawalRequests.Dispose();
             DbContext.DB_VBTCWithdrawalRequests = new LiteDatabase(new Engine(new LiteEngine(GetDatabasePath() + DbContext.RSRV_DB_VBTC_WITHDRAWAL_REQUESTS), reads));
             return reads;
@@ -50,6 +52,20 @@ namespace VerifiedXCore.Tests
         {
             var reads = new BridgeStoreReads { _counted = null };
             DbContext.DB_BtcAttest = reads.InPlaceOf(DbContext.DB_BtcAttest, DbContext.RSRV_DB_BTC_ATTEST);
+            return reads;
+        }
+
+        public static BridgeStoreReads OpenSigningRecords()
+        {
+            var reads = new BridgeStoreReads { _counted = new[] { FrostSignedWithdrawalEvidence.CollectionName } };
+            DbContext.DB_vBTC = reads.InPlaceOf(DbContext.DB_vBTC, DbContext.RSRV_DB_VBTC);
+            return reads;
+        }
+
+        public static BridgeStoreReads OpenOwnLocks()
+        {
+            var reads = new BridgeStoreReads { _counted = new[] { "rsrv_bridge_locks" } }; // BridgeLockRecord.COLLECTION_NAME
+            DbContext.DB_vBTC = reads.InPlaceOf(DbContext.DB_vBTC, DbContext.RSRV_DB_VBTC);
             return reads;
         }
 
@@ -84,9 +100,9 @@ namespace VerifiedXCore.Tests
             lock (_reads) return _reads.ToList();
         }
 
-        /// <summary>The queries that go through a whole collection or an index from one end: not a seek, nor a range with two ends (whose records are counted).</summary>
-        public static List<string> Full(IEnumerable<Read> reads) =>
-            reads.Where(r => r.Filtered || !(r.Mode.StartsWith("INDEX SEEK", StringComparison.Ordinal) || r.Mode.StartsWith("INDEX RANGE SCAN", StringComparison.Ordinal)))
+        /// <summary>The queries that go through a whole collection or an index from one end: not a seek, nor a range with two ends (whose records are counted). Without <paramref name="filtered"/>, not those that judge what a seek found further.</summary>
+        public static List<string> Full(IEnumerable<Read> reads, bool filtered = true) =>
+            reads.Where(r => filtered && r.Filtered || !(r.Mode.StartsWith("INDEX SEEK", StringComparison.Ordinal) || r.Mode.StartsWith("INDEX RANGE SCAN", StringComparison.Ordinal)))
                 .Select(r => r.ToString()).ToList();
 
         private sealed class Engine : ILiteEngine

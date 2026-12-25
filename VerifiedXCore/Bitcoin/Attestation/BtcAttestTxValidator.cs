@@ -200,6 +200,28 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
+        /// Reads what the look-ups for copies ask of a transaction as it comes to wait in this node, so that the next one of its
+        /// kind to arrive parses no other (<see cref="WaitingKeys"/>). What a re-key or a stalled report is judged by on the
+        /// state is read when it is asked.
+        /// </summary>
+        internal static void ReadAhead(Transaction tx)
+        {
+            try
+            {
+                switch (tx.TransactionType)
+                {
+                    case TransactionType.FINALITY_VOTES: CarriedVotes.Of(tx); break;
+                    case TransactionType.VBTC_V2_BURN_ATTESTATION: AttestedBurns.Of(tx); break;
+                    case TransactionType.VBTC_V2_PAYMENT_BOOKED: Booked.Of(tx); break;
+                    case TransactionType.VBTC_V2_VAULT_REKEY: RekeyedVaults.Of(tx); break;
+                    case TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL: BtcWithdrawals.ControlledBurns.Of(tx); break;
+                    case TransactionType.VBTC_V2_BTC_REPORT or TransactionType.VBTC_V2_BTC_REORG: HeldReport(tx); break;
+                }
+            }
+            catch { } // it is in the pool already: read when it is first asked
+        }
+
+        /// <summary>
         /// The first-copy rule, asked under <see cref="MempoolEvictionUtility.AdmitLock"/> right before a report or rewind is
         /// inserted (by every path that inserts one): why it is refused, or null. Changes nothing. Admission checks for a
         /// held copy before verifying too, to spare the signature checks, but two copies arriving together can both pass
@@ -269,15 +291,35 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (meta == null) return false;
                 var cover = BtcReportOutage.CoverageKey(meta, report);
                 var brings = BtcReportOutage.FreshSignerCount(report, height);
-                foreach (var other in TransactionData.GetPool().Find(x => x.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT).ToList())
+                var pool = TransactionData.GetPool();
+                foreach (var other in TransactionData.WaitingRows(pool, x => x.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT))
                 {
                     if (string.Equals(other.Hash, tx.Hash, StringComparison.Ordinal)) continue;
-                    if (!BtcReport.TryParse(other.Data, out var held, out _) || held == null) continue;
-                    if (BtcReportOutage.CoverageKey(meta, held) == cover && BtcReportOutage.FreshSignerCount(held, height) >= brings) return true;
+                    if (HeldStalledReport(other, pool, height) is { } held && held.Cover == cover && held.Brings >= brings) return true;
                 }
             }
             catch { }
             return false;
+        }
+
+        /// <summary>What a held stalled report covers and the signers it brings with no credit yet; no cover for one that does not read.</summary>
+        internal sealed record HeldStalledInfo(string? Cover, int Brings);
+
+        /// <summary>The held stalled reports as read against the tip: what they cover and bring depends on the state.</summary>
+        private static readonly PerTipCache<HeldStalledInfo> HeldStalledReports = new();
+        /// <summary>Tests only: how often a held stalled report was parsed for them.</summary>
+        internal static long HeldStalledReadsForTests;
+
+        private static HeldStalledInfo? HeldStalledReport(TransactionData.WaitingRow row, LiteDB.ILiteCollection<Transaction> pool, long height)
+        {
+            var key = $"{row.Hash}|{height}";
+            if (HeldStalledReports.Get(key, out var readAt) is { } known) return known;
+            if (BtcAttestStore.GetMeta() is not { } meta || pool.FindById(row.Id) is not { } held) return null;
+            Interlocked.Increment(ref HeldStalledReadsForTests);
+            var info = BtcReport.TryParse(held.Data, out var report, out _) && report != null
+                ? new HeldStalledInfo(BtcReportOutage.CoverageKey(meta, report), BtcReportOutage.FreshSignerCount(report, height)) : new HeldStalledInfo(null, 0);
+            HeldStalledReports.Put(key, info, readAt);
+            return info;
         }
 
         /// <summary>Takes out the other stalled reports of the same block once one that brings more is in the mempool.</summary>
@@ -288,8 +330,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var meta = BtcAttestStore.GetMeta();
                 if (meta == null || CoverOf(tx, meta) is not { } cover) return;
                 var pool = TransactionData.GetPool();
-                foreach (var other in pool.Find(x => x.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT).ToList())
-                    if (!string.Equals(other.Hash, tx.Hash, StringComparison.Ordinal) && CoverOf(other, meta) == cover)
+                var next = (Globals.LastBlock?.Height ?? 0) + 1;
+                foreach (var other in TransactionData.WaitingRows(pool, x => x.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT))
+                    if (!string.Equals(other.Hash, tx.Hash, StringComparison.Ordinal) && HeldStalledReport(other, pool, next)?.Cover == cover)
                         pool.DeleteManySafe(x => x.Hash == other.Hash);
             }
             catch { }
@@ -320,10 +363,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 var type = tx.TransactionType;
                 var pool = TransactionData.GetPool();
-                foreach (var other in pool.Find(x => x.TransactionType == type).ToList())
+                foreach (var other in TransactionData.WaitingRows(pool, x => x.TransactionType == type))
                 {
                     if (string.Equals(other.Hash, tx.Hash, StringComparison.Ordinal)) continue;
-                    if (HeldReport(other)?.ReportHash == reportHash)
+                    if (HeldReport(other, pool)?.ReportHash == reportHash)
                         pool.DeleteManySafe(x => x.Hash == other.Hash);
                 }
             }
@@ -365,6 +408,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, HeldReportInfo?> HeldReports = new(StringComparer.Ordinal);
         private const int MaxHeldReportEntries = 256;
 
+        /// <summary>What the held report of <paramref name="row"/> says: the report is read whole only the first time.</summary>
+        internal static HeldReportInfo? HeldReport(TransactionData.WaitingRow row, LiteDB.ILiteCollection<Transaction> pool)
+        {
+            if (string.IsNullOrEmpty(row.Hash)) return null;
+            if (HeldReports.TryGetValue(row.Hash, out var known)) return known;
+            return pool.FindById(row.Id) is { } held ? HeldReport(held) : null;
+        }
+
         internal static HeldReportInfo? HeldReport(Transaction held)
         {
             if (string.IsNullOrEmpty(held.Hash)) return null;
@@ -388,15 +439,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             try
             {
-                foreach (var held in TransactionData.GetPool().Find(x => x.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY).ToList())
-                    if (held.Hash != exceptHash && BtcRekey.TryParse(held.Data, out var other, out _) && other != null
-                        && string.Equals(other.ContractUID, vaultUid, StringComparison.Ordinal)
-                        && HeldRekeyStands(held, other, height))
+                // Those of this vault alone are read whole.
+                var pool = TransactionData.GetPool();
+                foreach (var held in TransactionData.WholeRows(pool, RekeyedVaults.Naming(TransactionType.VBTC_V2_VAULT_REKEY, vaultUid, exceptHash)))
+                    if (BtcRekey.TryParse(held.Data, out var other, out _) && other != null && HeldRekeyStands(held, other, height))
                         return true;
             }
             catch { }
             return false;
         }
+
+        /// <summary>The vault each waiting re-key is of.</summary>
+        internal static readonly WaitingKeys RekeyedVaults = new(static (tx, _) =>
+            BtcRekey.TryParse(tx.Data, out var held, out var _) && held?.ContractUID is { } vault ? new[] { vault } : null);
 
         /// <summary>
         /// Whether a held re-key is valid at <paramref name="height"/>, its ceremony proof checked once for each tip it is
@@ -442,16 +497,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             try
             {
-                var next = (Globals.LastBlock?.Height ?? 0) + 1;
-                var hash = ConsensusMessageFormatter.NormalizeHash((burnHash ?? "").Trim());
-                foreach (var held in TransactionData.GetPool().Find(x => x.TransactionType == TransactionType.VBTC_V2_BURN_ATTESTATION).ToList())
-                    if (held.Hash != exceptHash && VerifiedXCore.Bitcoin.Services.BurnAttestations.Parse(held.Data, next) is { } other
-                        && ConsensusMessageFormatter.NormalizeHash(other.Claim.BurnHash.Trim()) == hash && other.Claim.BurnType == burnType)
-                        return true;
+                return AttestedBurns.Naming(TransactionType.VBTC_V2_BURN_ATTESTATION, AttestedBurnKey(burnHash, burnType), exceptHash).Any();
             }
             catch { }
             return false;
         }
+
+        private static string AttestedBurnKey(string? burnHash, string? burnType) => $"{ConsensusMessageFormatter.NormalizeHash((burnHash ?? "").Trim())}|{burnType}";
+
+        /// <summary>The burn and kind each waiting attestation is of.</summary>
+        internal static readonly WaitingKeys AttestedBurns = new(static (tx, height) =>
+            VerifiedXCore.Bitcoin.Services.BurnAttestations.Parse(tx.Data, height) is { } held ? new[] { AttestedBurnKey(held.Claim.BurnHash, held.Claim.BurnType) } : null);
 
         /// <summary>Every vote (target epoch and voter) waiting in this node's mempool.</summary>
         public static HashSet<string> FinalityVoteKeysInMempool()
@@ -459,10 +515,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var keys = new HashSet<string>(StringComparer.Ordinal);
             try
             {
-                var next = (Globals.LastBlock?.Height ?? 0) + 1;
-                foreach (var held in TransactionData.GetPool().Find(x => x.TransactionType == TransactionType.FINALITY_VOTES).ToList())
-                    foreach (var v in VerifiedXCore.Services.Finality.Parse(held.Data, next) ?? new List<VerifiedXCore.Services.Finality.Carried>())
-                        keys.Add($"{v.Vote.TargetEpoch}|{v.Vote.Voter}");
+                var pool = TransactionData.GetPool();
+                foreach (var held in TransactionData.WaitingRows(pool, x => x.TransactionType == TransactionType.FINALITY_VOTES))
+                    keys.UnionWith(CarriedVotes.Of(held, pool));
             }
             catch { }
             return keys;
@@ -473,41 +528,38 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             try
             {
-                var next = (Globals.LastBlock?.Height ?? 0) + 1;
-                var keys = votes.Select(v => $"{v.Vote.TargetEpoch}|{v.Vote.Voter}").ToHashSet(StringComparer.Ordinal);
-                foreach (var held in TransactionData.GetPool().Find(x => x.TransactionType == TransactionType.FINALITY_VOTES).ToList())
-                    if (held.Hash != exceptHash && VerifiedXCore.Services.Finality.Parse(held.Data, next) is { } other
-                        && other.Any(v => keys.Contains($"{v.Vote.TargetEpoch}|{v.Vote.Voter}")))
-                        return true;
+                return CarriedVotes.Naming(TransactionType.FINALITY_VOTES, votes.Select(VoteKey).ToHashSet(StringComparer.Ordinal), exceptHash).Any();
             }
             catch { }
             return false;
         }
+
+        private static string VoteKey(VerifiedXCore.Services.Finality.Carried vote) => $"{vote.Vote.TargetEpoch}|{vote.Vote.Voter}";
+
+        /// <summary>The votes (target epoch and voter) each waiting votes transaction carries.</summary>
+        internal static readonly WaitingKeys CarriedVotes = new(static (tx, height) => VerifiedXCore.Services.Finality.Parse(tx.Data, height)?.Select(VoteKey));
 
         /// <summary>Whether a booking of this payment is already waiting in this node's mempool: one payment books one request.</summary>
         public static bool BookingInMempool(string paymentId, string? exceptHash = null)
         {
             try
             {
-                foreach (var held in TransactionData.GetPool().Find(x => x.TransactionType == TransactionType.VBTC_V2_PAYMENT_BOOKED).ToList())
-                    if (held.Hash != exceptHash && BtcPaymentBooking.TryParse(held.Data, out var other, out _) && other != null
-                        && string.Equals(other.PaymentId, paymentId, StringComparison.Ordinal))
-                        return true;
+                return Booked.Naming(TransactionType.VBTC_V2_PAYMENT_BOOKED, $"payment|{paymentId}", exceptHash).Any();
             }
             catch { }
             return false;
         }
+
+        /// <summary>The payment each waiting booking books, and the request's part it books it to.</summary>
+        internal static readonly WaitingKeys Booked = new(static (tx, _) => BtcPaymentBooking.TryParse(tx.Data, out var held, out var _) && held != null
+            ? new[] { $"payment|{held.PaymentId}", $"request|{BtcPaymentBooking.RequestHashOf(held)}|{held.ContractUID}" } : null);
 
         /// <summary>Whether a booking of this request's part on the vault is already waiting in this node's mempool.</summary>
         public static bool BookingOfRequestInMempool(string requestHash, string scUID)
         {
             try
             {
-                foreach (var held in TransactionData.GetPool().Find(x => x.TransactionType == TransactionType.VBTC_V2_PAYMENT_BOOKED).ToList())
-                    if (BtcPaymentBooking.TryParse(held.Data, out var other, out _) && other != null
-                        && string.Equals(other.ContractUID, scUID, StringComparison.Ordinal)
-                        && string.Equals(BtcPaymentBooking.RequestHashOf(other), requestHash, StringComparison.Ordinal))
-                        return true;
+                return Booked.Naming(TransactionType.VBTC_V2_PAYMENT_BOOKED, $"request|{requestHash}|{scUID}").Any();
             }
             catch { }
             return false;
@@ -535,8 +587,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             try
             {
-                foreach (var held in TransactionData.GetPool().Find(x => x.TransactionType == TransactionType.VBTC_V2_BTC_REPORT || x.TransactionType == TransactionType.VBTC_V2_BTC_REORG).ToList())
-                    if (HeldReport(held)?.ReportHash == reportHash)
+                var pool = TransactionData.GetPool();
+                foreach (var held in TransactionData.WaitingRows(pool, x => x.TransactionType == TransactionType.VBTC_V2_BTC_REPORT || x.TransactionType == TransactionType.VBTC_V2_BTC_REORG))
+                    if (HeldReport(held, pool)?.ReportHash == reportHash)
                         return true;
             }
             catch { }
@@ -564,10 +617,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             try
             {
                 var type = tx.TransactionType;
-                foreach (var other in TransactionData.GetPool().Find(x => x.TransactionType == type).ToList())
+                var pool = TransactionData.GetPool();
+                foreach (var other in TransactionData.WaitingRows(pool, x => x.TransactionType == type))
                 {
                     if (string.Equals(other.Hash, tx.Hash, StringComparison.Ordinal)) continue;
-                    var held = HeldReport(other);
+                    var held = HeldReport(other, pool);
                     // A stalled report carries fewer signatures than its quorum by its nature: any held copy of it counts.
                     if (held != null && held.ReportHash == reportHash
                         && (type == TransactionType.VBTC_V2_BTC_STALLED_REPORT || CarriesEnoughSigners(held, height)))

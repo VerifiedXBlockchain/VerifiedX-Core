@@ -219,9 +219,14 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A start that was sent to a validator and never answered may have been taken there, and holds a place then. One that found no
-        /// connection was not, nor one last answered "too many".
+        /// connection was not, nor one last answered "too many". That answer is about its own try: an earlier one that was not answered may have
+        /// been taken, as a validator looks at its room before it looks whether it holds the start.
         /// </summary>
         [Theory]
+        [InlineData("cut off, then too many", true)]
+        [InlineData("too many, then cut off, then too many", true)]
+        [InlineData("cut off, then refused", true)]
+        [InlineData("too many", false)]
         [InlineData("no answer", true)]
         [InlineData("cut off", true)]
         [InlineData("refused", false)]
@@ -237,7 +242,8 @@ namespace VerifiedXCore.Tests
             {
                 ConnectCallback = async (to, cancel) =>
                 {
-                    var now = how.StartsWith("too many") && tries.AddOrUpdate(to.DnsEndPoint.Host, 1, (_, n) => n + 1) == 1 ? "too many" : how.Split(", then ").Last();
+                    var each = how.Split(", then ");
+                    var now = each[Math.Min(each.Length, tries.AddOrUpdate(to.DnsEndPoint.Host, 1, (_, n) => n + 1)) - 1];
                     if (now == "unreachable") await Task.Delay(-1, cancel);
                     if (now == "refused") throw new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.ConnectionRefused);
                     return new Connection(now == "no answer" ? null : now == "cut off" ? "" : "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -250,7 +256,7 @@ namespace VerifiedXCore.Tests
                 var uid = FrostDkgAttestation.NewContractUid(owner.Address);
                 var (attempt, auth) = (new FrostMPCService.DkgAttempt(), SignedBeforehand(owner, uid, null)[0]);
                 await FrostMPCService.BroadcastDKGStart(auth.SessionId, uid, owner.Address, AllFour(), 51, auth, attempt.Failed, null, attempt.Busy, attempt);
-                Assert.Equal(Enumerable.Repeat("did not answer the DKG start", 4), attempt.Failed.Values);
+                Assert.Equal(Enumerable.Repeat(how.EndsWith("too many") ? "refused the DKG start (HTTP 429)" : "did not answer the DKG start", 4), attempt.Failed.Values);
                 Assert.Equal(mayBe, attempt.SomeTookTheStart);
             }
             finally { FrostMPCService.SigningHttpForTests = prior; }
@@ -285,13 +291,14 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A validator that was waited for, and is busy for another reason when it is asked again (too many signatures to check, say), is asked
-        /// once more; and if it is busy then too, it is dropped. With many attempts or the few that an owner signed.
+        /// once more at once, and after a while if it is busy then too. With many attempts or the few that an owner signed.
         /// </summary>
         [Theory]
         [InlineData(1, false)]
         [InlineData(1, true)]
+        [InlineData(2, false)]
         [InlineData(2, true)]
-        public async Task OneThatWasWaitedFor_AndIsThenBusyOnce_IsAskedOnceMore(int timesBusy, bool fewStarts)
+        public async Task OneThatWasWaitedFor_AndIsThenBusy_IsAskedAgain(int timesBusy, bool fewStarts)
         {
             using var waits = new Waits();
             var busy = 0;
@@ -302,8 +309,8 @@ namespace VerifiedXCore.Tests
             var uid = FrostDkgAttestation.NewContractUid(owner.Address);
             var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, AllFour(), 51, participantShortfall: AllOfFour, payPriorityFee: () => Task.FromResult(false),
                 preSignedAuths: fewStarts ? SignedBeforehand(owner, uid, null) : null);
-            Assert.True(run.Result != null == (timesBusy == 1), run.Error);
-            Assert.Equal(full + 2, attempts.Asked.Count);
+            Assert.True(run.Result != null, run.Error);
+            Assert.Equal(full + timesBusy + 1, attempts.Asked.Count);
         }
 
         /// <summary>
@@ -443,6 +450,40 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// As a web wallet's creation waits for a place of this node's, fewer validators come to be needed: it goes on with those that need no fee,
+        /// and none is paid.
+        /// </summary>
+        [Fact]
+        public async Task FewerComeToBeNeeded_AsACreationWaitsForAPlace_AndNoFeeIsPaid()
+        {
+            var others = await PlacesOf(FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE - 1);
+            FrostMPCService.Place? eighth = null;
+            var paid = 0;
+            using var waits = new Waits(seconds => { if (seconds >= 20) eighth?.Dispose(); });
+            int Needed() => waits.Seconds >= 10 ? 4 : 5;
+            var all = Enumerable.Range(0, 5).Select(i => new VBTCValidator { ValidatorAddress = $"xF{i}", IPAddress = "127.0.0.1" }).ToList();
+            try
+            {
+                using var attempts = new EachAttempt((n, _) =>
+                {
+                    if (n > 1) return null;
+                    eighth = FrostMPCService.PlaceFor("another's", false, null).Result;
+                    var refused = Refused("xF0", networkFull: false);
+                    refused.Failed["xF0"] = FrostMPCService.PriorityFeeNeededFailure;
+                    return refused;
+                });
+                var owner = FundedKey();
+                var uid = FrostDkgAttestation.NewContractUid(owner.Address);
+                var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, all, 51, participantShortfall: n => n >= Needed() ? null : $"Only {n} of {Needed()}",
+                    payPriorityFee: () => { paid++; return Task.FromResult(true); }, preSignedAuths: SignedBeforehand(owner, uid, CoordinatorKeyFor(uid)));
+                Assert.True(run.Result != null, run.Error);
+                Assert.Equal((0, 2), (paid, attempts.Asked.Count));
+                Assert.Equal(new[] { "xF1", "xF2", "xF3", "xF4" }, run.Result!.ParticipantAddresses.OrderBy(a => a, StringComparer.Ordinal));
+            }
+            finally { eighth?.Dispose(); others.ForEach(p => p.Dispose()); }
+        }
+
+        /// <summary>
         /// The priority fee counts for some blocks only. A creation that must wait for a place of this node's waits before it pays the fee, and
         /// its start follows the fee at once.
         /// </summary>
@@ -524,15 +565,15 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The priority fee is paid, and then a validator says that this network has as many ceremonies there as it may. The creation waits as
-        /// long as the fee counts at the validators, and no longer: they would ask for it again. It waits as well where the
-        /// fee is less than the price of a place from the start: a place comes free without one too. Nor does the last of a web wallet's few starts wait to the end of the time then: the fee counts for some blocks only.
+        /// long as the fee counts at the validators, and no longer: they would ask for it again. Less than the price of a place wins none.
+        /// Nor does the last of a web wallet's few starts wait to the end of the time then: the fee counts for some blocks only.
         /// </summary>
         [Theory]
-        [InlineData(true, false)]
-        [InlineData(false, false)]
-        [InlineData(true, false, 0.9999)]
-        [InlineData(true, true)]
-        public async Task AfterTheFeeIsPaid_ACreationWaitsOnlyWhileItCounts(bool counts, bool fewStarts, double countsFor = 1)
+        [InlineData(true, false, 1)]
+        [InlineData(false, false, 0)]
+        [InlineData(false, false, 0.9999)]
+        [InlineData(true, true, 1)]
+        public async Task AfterTheFeeIsPaid_ACreationWaitsOnlyWhileItCounts(bool counts, bool fewStarts, double countsFor)
         {
             using var waits = new Waits();
             var owner = FundedKey();
@@ -547,7 +588,7 @@ namespace VerifiedXCore.Tests
             });
             var uid = FrostDkgAttestation.NewContractUid(owner.Address);
             var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, all, 51, participantShortfall: AllOfFour,
-                payPriorityFee: () => { paid++; if (counts) room.Paid = (decimal)countsFor * FrostSessionStorage.DkgPriorityFeePerPlace; return Task.FromResult(true); },
+                payPriorityFee: () => { paid++; room.Paid = (decimal)countsFor * FrostSessionStorage.DkgPriorityFeePerPlace; return Task.FromResult(true); },
                 preSignedAuths: fewStarts ? SignedBeforehand(owner, uid, CoordinatorKeyFor(uid)).Take(3).ToList() : null);
             Assert.Equal((1, counts, counts), (paid, run.Result != null, waits.Seconds > 0));
             Assert.InRange(waits.Seconds, 0, 1.25 * FrostSessionStorage.DKG_UNPROGRESSED_SECONDS);
@@ -641,15 +682,15 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// A wait begun while the fee counts ends with the block in which it counts no more: the next start is sent while validators
         /// count it still. That is looked up once a block. Smaller fees of the owner's may count on: they win no place. A wait whose fee counts on goes
-        /// to its end, also where it was less than the price of a place from the start, and so does one before any is paid.
+        /// to its end, and so does one before any is paid.
         /// </summary>
         [Theory]
         [InlineData(true)]
-        [InlineData(true, 0, 0.9999)]
         [InlineData(false)]
-        [InlineData(false, 0.5)]
+        [InlineData(false, 0.00002)]
+        [InlineData(false, 0.9999)]
         [InlineData(null)]
-        public async Task AWaitOnceTheFeeIsPaid_EndsWithTheBlockInWhichItCountsNoMore(bool? countsOn, double otherFees = 0, double countsFor = 1)
+        public async Task AWaitOnceTheFeeIsPaid_EndsWithTheBlockInWhichItCountsNoMore(bool? countsOn, double otherFees = 0)
         {
             var owner = FundedKey();
             using var room = new FewPlaces(owner.Address);
@@ -680,7 +721,7 @@ namespace VerifiedXCore.Tests
                 });
                 var uid = FrostDkgAttestation.NewContractUid(owner.Address);
                 var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, all, 51, participantShortfall: AllOfFour,
-                    payPriorityFee: () => { paid = (decimal)countsFor * FrostSessionStorage.DkgPriorityFeePerPlace; return Task.FromResult(true); },
+                    payPriorityFee: () => { paid = FrostSessionStorage.DkgPriorityFeePerPlace; return Task.FromResult(true); },
                     preSignedAuths: SignedBeforehand(owner, uid, CoordinatorKeyFor(uid)).Take(6).ToList());
                 Assert.True(run.Result != null, run.Error);
                 Assert.Equal((countsOn == null ? 3 : 4, 0), (attempts.Asked.Count, readsWrong));

@@ -39,7 +39,7 @@ namespace VerifiedXCore.Models.SmartContracts
         /// <summary>
         /// The copy's texts are not whole: it keeps the contract's id, minter and a short name only (SmartContractData.Stub), or it is
         /// a vault's with its texts cut. What it lacks is read from the chain, and a transfer from this wallet carries the chain's
-        /// own code.
+        /// own code. Also set on an entry of a wallet's list whose texts are cut (ContractListEntry), which is never stored.
         /// </summary>
         public bool TextsOnChain { get; set; }
 
@@ -1190,7 +1190,7 @@ namespace VerifiedXCore.Models.SmartContracts
             using var place = VerifiedXCore.Trillium.ContractRequestReads.Place(); // for a request: a few are read at a time
             DecompileForTests?.Invoke(scText);
             // (A fault of this node while it unpacks or parses the code is no answer about it: LedgerIntegrityRules.ReadText.)
-            var textFromByte = VerifiedXCore.Services.LedgerIntegrityRules.ReadText(scText, packed: true, () => Encoding.Unicode.GetString(SmartContractUtility.Decompress(scText.FromBase64ToByteArray())));
+            var textFromByte = VerifiedXCore.Services.LedgerIntegrityRules.ReadText(scText, packed: true, () => VerifiedXCore.Services.LedgerIntegrityRules.UnpackedText(scText));
             // The runner treats a one-line text that starts with '#' as a console command, and one of those reads and
             // runs a file from this node's own disk (#load). A contract body is code, never a command.
             if (textFromByte.TrimStart().StartsWith("#", StringComparison.Ordinal))
