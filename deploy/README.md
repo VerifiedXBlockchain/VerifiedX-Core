@@ -55,20 +55,23 @@ else approves anything. No owner, admin or pause key. Every message is EIP-712 t
   time it served in between counted too. With two validators off the list and back, a group with just under a third of the
   seats could block the list, and nobody could add the two again without that group.
   For the same reason, from `BaseListReferenceRuleHeight`, which new validators go on, and when, depends on what the list needs:
-  one that leaves no group with less than a third of the seats enough to block it. The nodes do all of this by themselves; there is
-  nothing to set, to sign or to enter by hand, also after a restart.
+  one that leaves no group with less than a third of the seats enough to block it. The nodes do all of this by themselves; a new
+  validator has nothing to set, to sign or to enter by hand, also after a restart.
   - While it runs, a new validator signs for its place ahead of time: every half hour it gives the validators on the list its
     signatures for the next change points, about five days on mainnet. When a change is made it also signs that it is there now.
+    A validator on the list that restarts gets them again from those that are running.
   - All that are there go on. One that is away goes on only where the list needs it, by what it signed ahead of time, for it cannot
-    sign for the list yet. With many away at once the list can stand still until enough of them are back, as it would with
-    all seats on it.
+    sign for the list yet. With more than a third of all seats away at once the list can stand still until enough of them are
+    back, as it would with all seats on it. If they do not come back, a majority of the list takes them off by hand (below).
   - Two or more that never signed, not ahead of time either, can make up to two of the others wait, drawn anew at every
     change point, until enough of the silent ones sign or another validator comes or goes: with those two on it the list would be
     no harder to block. One alone holds nobody back.
   - One that has left goes off without waiting for the silent ones, with two exceptions: the list, with those that come on in the
-    same change, would fall under two thirds of the seats; or no new validator signed at all, seats are missing from the list, and
-    fewer could block it without the one that left while as many signatures were needed.
-  - If more than 130 validators are due to come on and leave at once, all that signed go on, up to 130 in one change.
+    same change, would fall under two thirds of the seats; or seats are missing from the list, and without the one that left fewer
+    could block it while as many signatures were needed. So keep the node of a validator that leaves running until it is off the
+    list.
+  - If more than 130 validators are due to come on and leave at once, none that is there waits for the silent ones: they go on, up to
+    130 in one change, and with them those that are away where the list needs them.
   - While nodes run the release before this one, a new validator on it counts as away, and the validators can judge a change beside
     silent ones differently. It then waits until two thirds of the list run the same release.
   While more than a third of the list is silent or refuses, nothing that needs 2/3 passes, not even taking off validators

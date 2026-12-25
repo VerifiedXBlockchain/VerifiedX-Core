@@ -395,12 +395,12 @@ namespace VerifiedXCore.Bitcoin.Services
         /// remainder by three. A list of 9 is blocked by four, and so is one of 11, which needs two more signatures: the two in
         /// between make nothing safer, and may be the group's. So at most two of those that signed wait, the ones away before the
         /// ones there, whatever the seats that never sign do: until enough of them sign, or another seat comes or goes.</item>
-        /// <item>Then, if nobody signed at all, one that is due to leave stays where the list is as easy to block without it, even if it signs
-        /// nothing: a list of 9 for one of 8. If it still signs, the list is harder to block with it.</item>
+        /// <item>Then one that is due to leave stays where the list needs no more signatures with it and is harder to block: a list of 9 for one
+        /// of 8. That costs nothing, even if it signs nothing.</item>
         /// <item>If a validator is due to leave and so neither it nor anybody else would go, all that signed go: they are what the
         /// floor waits for.</item>
-        /// <item>If more is due than one change has room for (<see cref="MaxChangeV6"/>), nobody waits: every change point draws anew who
-        /// has room, and a group could wait for a draw that suits it.</item>
+        /// <item>If more is due than one change has room for (<see cref="MaxChangeV6"/>), nobody waits but those away that the list does not
+        /// need: every change point draws anew who has room, and a group could wait for a draw that suits it.</item>
         /// </list>
         /// Those that go first are drawn by the change point's seed. All of it follows from the chain, the contract, who signed and who
         /// showed that it is there. So the validators agree on it, and the one that sends the change chooses nothing. What goes of more
@@ -411,7 +411,7 @@ namespace VerifiedXCore.Bitcoin.Services
             private readonly string _drawSeed;
             private readonly int _floor, _mayLeave;
             private readonly bool _noRoomForAll;
-            private readonly HashSet<string> _have, _alsoLeaving, _askedToLeave;
+            private readonly HashSet<string> _have, _alsoLeaving, _notAhead;
             private readonly IReadOnlyList<string> _leavers;
             /// <summary>The seats that are not on the list, or that a pending removal takes off it, by Base address (empty while no key of one is known).</summary>
             private readonly List<string> _off;
@@ -419,18 +419,18 @@ namespace VerifiedXCore.Bitcoin.Services
             private static string Norm(string? a) => (a ?? "").Trim().ToLowerInvariant();
 
             /// <summary>
-            /// <paramref name="seats"/>: those the reference counts and those due to come on, by Base address. <paramref name="askedToLeave"/>: of
-            /// those, the ones that asked to leave; what they signed ahead of time no longer counts. <paramref name="mayLeave"/>: how many of
+            /// <paramref name="seats"/>: those the reference counts and those due to come on, by Base address. <paramref name="notAhead"/>: of
+            /// those, the ones whose signatures from ahead of time no longer count. <paramref name="mayLeave"/>: how many of
             /// <paramref name="leavers"/> the change has room for when it has none for all that is due; null when it has.
             /// </summary>
             internal BySignaturesV6(int floor, string drawSeed, IEnumerable<string> contract, IReadOnlyList<string> leavers, IEnumerable<string>? pendingRemoval,
-                IEnumerable<string> seats, IEnumerable<string>? askedToLeave = null, int? mayLeave = null)
+                IEnumerable<string> seats, IEnumerable<string>? notAhead = null, int? mayLeave = null)
             {
                 (_floor, _drawSeed, _leavers) = (floor, drawSeed, leavers);
                 (_noRoomForAll, _mayLeave) = (mayLeave != null, mayLeave ?? leavers.Count);
                 _have = contract.Select(Norm).ToHashSet(StringComparer.Ordinal);
                 _alsoLeaving = (pendingRemoval ?? Enumerable.Empty<string>()).Select(Norm).Where(_have.Contains).ToHashSet(StringComparer.Ordinal);
-                _askedToLeave = (askedToLeave ?? Enumerable.Empty<string>()).Select(Norm).ToHashSet(StringComparer.Ordinal);
+                _notAhead = (notAhead ?? Enumerable.Empty<string>()).Select(Norm).ToHashSet(StringComparer.Ordinal);
                 var stay = _have.Except(_leavers).Except(_alsoLeaving).ToHashSet(StringComparer.Ordinal);
                 _off = seats.Where(s => !stay.Contains(s)).ToList();
             }
@@ -445,10 +445,12 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (FloorV6(change.ChangePoint) is not { } floor) return null;
                 var noRoomForAll = target.Select(Norm).Except(contract.Select(Norm)).Count() + change.Leavers.Count > MaxChangeV6;
                 var seats = SeatsAt(change.ChangePoint, contacts);
-                var askedToLeave = VerifiedXCore.Services.ValidatorSeats.AllRows().Where(r => r.LeaveRequestedAtHeight > 0).Select(r => BaseOf(r.Address, contacts));
+                // What one signed ahead of time counts neither once it has asked to leave nor once evidence has ejected it.
+                var notAhead = VerifiedXCore.Services.ValidatorSeats.AllRows().Where(r => r.LeaveRequestedAtHeight > 0).Select(r => BaseOf(r.Address, contacts))
+                    .Concat(EjectionsAt(Globals.LastBlock?.Height ?? -1).Keys);
                 // One that is due to come on and is not counted (an outage suspended it, past its exit clock) is missing too while it does
                 // not sign: else its signature, given to one validator alone, changed what goes for that one.
-                return new BySignaturesV6(floor, drawSeed, contract, change.Leavers, pendingRemoval, seats.Concat(change.Add.Except(seats)), askedToLeave,
+                return new BySignaturesV6(floor, drawSeed, contract, change.Leavers, pendingRemoval, seats.Concat(change.Add.Except(seats)), notAhead,
                     noRoomForAll ? change.Remove.Count : null);
             }
 
@@ -460,7 +462,7 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 int Stay(int removed) => _have.Count - _alsoLeaving.Union(_leavers.Take(removed)).Count();
                 IEnumerable<string> Drawn(IEnumerable<string> of) => of.OrderBy(a => RankOf(_drawSeed, a), StringComparer.Ordinal).ThenBy(a => a, StringComparer.Ordinal);
-                var signed = Drawn(here).Concat(Drawn((ahead ?? Enumerable.Empty<string>()).Except(here).Where(a => !_askedToLeave.Contains(a)))).ToList();
+                var signed = Drawn(here).Concat(Drawn((ahead ?? Enumerable.Empty<string>()).Except(here).Where(a => !_notAhead.Contains(a)))).ToList();
                 var (go, leave) = (signed.Count, _mayLeave);
                 while (leave > 0 && Stay(leave) + go < _floor) leave--;
                 var stay = Stay(leave);
@@ -471,7 +473,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     go = Enumerable.Range(least, signed.Count - least + 1).OrderBy(n => (stay + n) % 3).ThenByDescending(n => n).First();
                     if (_leavers.Count > 0 && leave + go == 0) go = signed.Count;
-                    if (leave > 0 && go == 0 && stay % 3 == 2) leave--;
+                    if (leave > 0 && (stay + go) % 3 == 2) leave--;
                 }
                 return (signed.Take(go).OrderBy(a => a, StringComparer.Ordinal).ToArray(), _leavers.Take(leave).OrderBy(a => a, StringComparer.Ordinal).ToArray());
             }

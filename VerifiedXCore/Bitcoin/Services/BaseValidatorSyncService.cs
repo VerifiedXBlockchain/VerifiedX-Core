@@ -291,15 +291,26 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 if (!view.Validators.Contains(myBase, StringComparer.OrdinalIgnoreCase)) return (null, "Only a validator on the contract, or one being added, signs a change");
                 if (change.Add.Count > 0 && !RequestedByMember(req, view)) return (null, PartOfTheAdditionsReason);
-                var there = add.Where((a, i) => i < (req.Here?.Length ?? 0) && IsHere(a, req.Here![i], changePoint, drawSeed)).ToHashSet(StringComparer.Ordinal);
+                // A sender passes on only what it has checked itself: a wrong one ends it. One that held is not calculated again.
+                var there = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var (a, proof) in add.Zip(req.Here ?? Array.Empty<string>()))
+                {
+                    if (string.IsNullOrEmpty(proof)) continue;
+                    if (!(_hereHeld.TryGetValue(a, out var held) && held == (changePoint, drawSeed, proof)))
+                    {
+                        if (!IsHere(a, proof, changePoint, drawSeed)) break;
+                        _hereHeld[a] = (changePoint, drawSeed, proof);
+                    }
+                    there.Add(a);
+                }
                 var (signed, shown) = await AskNewSeatsAsync(change.Add.Where(a => !there.Contains(a)).ToList(), change.Add, rule.Goes(change.Add).Remove, changePoint, view, SeatDigest,
                     drawSeed, LeftOutDeadline, TimeSpan.FromMinutes(1));
                 var goes = rule.Goes(there.Concat(shown.Keys).ToList(), add.Concat(signed.Keys));
                 if (!add.SequenceEqual(goes.Add, StringComparer.Ordinal) || !remove.SequenceEqual(goes.Remove, StringComparer.Ordinal))
                 {
-                    // Those that are there first: the reply has a limit.
+                    // Those that go and are not in the request first, then those that are there: the reply has a limit.
                     if (leftOutSigned != null && here != null)
-                        foreach (var a in signed.Keys.OrderByDescending(shown.ContainsKey).ThenBy(a => a, StringComparer.Ordinal))
+                        foreach (var a in signed.Keys.OrderByDescending(a => goes.Add.Contains(a) && !add.Contains(a)).ThenByDescending(shown.ContainsKey).ThenBy(a => a, StringComparer.Ordinal))
                         {
                             if (leftOutSigned.Count + here.Count + 2 > MaxLeftOutSignaturesHandedBack) break;
                             leftOutSigned[a] = signed[a];
@@ -896,7 +907,9 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 if (!_leftOutAnswers.TryGetValue(Key(c), out var answer) || answer.Signature == null)
                 {
-                    if (SignedAhead(c, changePoint, view.AdminNonce, seatDigest(c)) is { } early) signed[c] = early;
+                    if (SignedAhead(c, changePoint, view.AdminNonce, seatDigest(c)) is not { } early) continue;
+                    signed[c] = early;
+                    if (answer.At != default) _leftOutAnswers[Key(c)] = answer with { Signature = early };     // checked once for this change
                     continue;
                 }
                 signed[c] = answer.Signature;
@@ -1257,10 +1270,11 @@ namespace VerifiedXCore.Bitcoin.Services
                 // A list that would leave the contract below its minimum is not sent; while newcomers are missing from it,
                 // the validators are still asked, for the seat signatures they hand back (they check the newcomers left out
                 // before they judge the minimum), so the change can be sent with them. So they are when all that signed have to
-                // wait: asked about those, they check the others first too. That can last for weeks, so not on every pass.
+                // wait: asked about those, they check the others first too. From the Base list rule also when none signed for this
+                // node: asked about all of them, they hand back what they hold. That can last for weeks, so not on every pass.
                 var gathering = handedBack != null && list.Length < full.Length;
                 var allWait = list.Length + remove.Length == 0;
-                if (allWait && gathering && seats.Count < full.Length) list = full.Where(seats.ContainsKey).ToArray();
+                if (allWait && gathering && seats.Count < full.Length) list = rule != null && seats.Count == 0 ? full : full.Where(seats.ContainsKey).ToArray();
                 if (list.Length + remove.Length == 0) return false;
                 if (allWait)
                 {
@@ -1311,6 +1325,9 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static byte[] SeatHereDigest(string validator, long changePoint, string drawSeed) =>
             new Nethereum.Util.Sha3Keccack().CalculateHash(System.Text.Encoding.UTF8.GetBytes(
                 $"VBTCB-SEAT-HERE|{BaseBridgeService.BaseChainId}|{BaseBridgeService.ContractAddress.ToLowerInvariant()}|{validator}|{changePoint}|{drawSeed}"));
+
+        /// <summary>By validator: the last one that held of those sent with a change that adds it, so at most one for each that was ever due to come on.</summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long ChangePoint, string DrawSeed, string Signature)> _hereHeld = new(StringComparer.Ordinal);
 
         private static bool IsHere(string validator, string? signature, long changePoint, string drawSeed) =>
             signature is { Length: > 0 and <= VerifiedXCore.Bitcoin.FROST.FrostRequestBodyLimits.SignatureBytes }
