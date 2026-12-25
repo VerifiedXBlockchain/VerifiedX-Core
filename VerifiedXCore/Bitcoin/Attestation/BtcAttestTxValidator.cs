@@ -799,9 +799,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 var moving = tx.TransactionType == TransactionType.VBTC_V2_S3C_VAULT_MOVE ? BtcVaultKeys.MoveVaultOf(tx)
                     : tx.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY && BtcRekey.TryParse(tx.Data, out var r, out _) && r != null ? r.ContractUID : null;
-                if (!string.IsNullOrEmpty(moving) && VerifiedXCore.Bitcoin.Services.VBTCChainView.GetVault(moving) is { } vault && vault.Feature.IsS3C)
+                VerifiedXCore.Bitcoin.Services.VBTCChainView.Vault? vault = null;
+                if (!string.IsNullOrEmpty(moving))
+                    using (VerifiedXCore.Services.ContractClock.ForBlock(null, next)) // read as the block's: who validates it has closed the transaction's own clock
+                        vault = VerifiedXCore.Bitcoin.Services.VBTCChainView.GetVault(moving);
+                if (vault?.Feature.IsS3C == true)
                 {
-                    var uid = Vault(moving);
+                    var uid = Vault(moving!);
                     if (state.OwnerChangedContracts.Contains(uid) || state.OwnersMovingAway.Contains(vault.OwnerAddress ?? ""))
                         return (false, MoveAndOwnerChangeReason);
                     state.MovingVaults[uid] = vault.OwnerAddress ?? "";
