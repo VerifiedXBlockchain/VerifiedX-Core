@@ -403,12 +403,15 @@ namespace VerifiedXCore.Services
         /// heights, which differ between nodes on the same chain (a store numbers its own rows; a fast rollback and a replay
         /// stamp alike rows differently). So the element is the same on every node, whichever of those rows' keys is taken,
         /// whenever, and by whatever route: the folds and the update, a removal or a check that reads a key under another
-        /// spelling, and the whole build, which takes the rows by key (<see cref="RowsByKey"/>).
+        /// spelling, and the whole build, which takes the rows by key (<see cref="RowsByKey"/>). For a collection kept by id, the
+        /// row's own id, as the whole build takes it.
         /// </summary>
         private static BsonValue SpelledAs(string tag, BsonValue key, IReadOnlyList<BsonDocument> under, BsonDocument? defaults)
         {
             var natural = CheckpointCommitment.NaturalKeyOf(tag);
-            if (natural == null || under.Count == 0) return key;
+            if (under.Count == 0) return key;
+            // Kept by id: one row under the key, found under any spelling the collation takes as its id, and taken under its own.
+            if (natural == null) return under[0]["_id"];
             var emptyRows = tag == "astate" ? defaults : null;
             BsonValue? greatest = null;
             string? spelt = null;
