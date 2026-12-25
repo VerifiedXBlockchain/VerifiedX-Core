@@ -141,6 +141,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void Every_run_of_contract_code_in_the_node_is_given_the_contract_limits()
         {
             // A new place that runs code without them fails here.

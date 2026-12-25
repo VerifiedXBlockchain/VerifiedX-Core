@@ -920,6 +920,7 @@ namespace VerifiedXCore.Tests
         /// block's apply comes to it.
         /// </summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void EveryWayToRunContractCode_TakesAPlace()
         {
             Assert.Equal(new[]
@@ -944,6 +945,7 @@ namespace VerifiedXCore.Tests
         /// reads take no place: each is one of these. A new one fails here.
         /// </summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void AScopeOfThisNodesOwnReads_SaysSo()
         {
             Assert.Equal(new[]

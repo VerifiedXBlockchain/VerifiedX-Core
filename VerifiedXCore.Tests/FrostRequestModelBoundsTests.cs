@@ -20,6 +20,7 @@ namespace VerifiedXCore.Tests
     /// model gains a field with no bound, and when a route that takes a POST is added without saying which model its
     /// body is (or that it has none).
     /// </summary>
+    [Trait("Category", "CodeRules")]
     public class FrostRequestModelBoundsTests
     {
         [Fact]

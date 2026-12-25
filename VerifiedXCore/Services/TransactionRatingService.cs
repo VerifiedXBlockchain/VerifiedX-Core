@@ -125,6 +125,8 @@ namespace VerifiedXCore.Services
                         x.TransactionType == TransactionType.NFT_BURN ||
                         x.TransactionType == TransactionType.NFT_TX));
                     if (waiting.Count > 25)
+                        waiting = SameBlockDebitGuard.StillCovered(waiting, pool); // one its sender can no longer pay fills no place
+                    if (waiting.Count > 25)
                     {
                         rating = TransactionRating.F; // Fail. Too many tx's being broadcasted from that address. 
                         // Read whole only to lower their rating, and only those not lowered yet.
@@ -165,6 +167,8 @@ namespace VerifiedXCore.Services
                         x.TransactionType == TransactionType.SC_BURN ||
                         x.TransactionType == TransactionType.SC_TX));
                     if (waiting.Count > 25)
+                        waiting = SameBlockDebitGuard.StillCovered(waiting, pool); // one its sender can no longer pay fills no place
+                    if (waiting.Count > 25)
                     {
                         rating = TransactionRating.F; // Fail. Too many tx's being broadcasted from that address. 
                         // Read whole only to lower their rating, and only those not lowered yet.
@@ -203,6 +207,8 @@ namespace VerifiedXCore.Services
                     (x.TransactionType == TransactionType.TKNZ_MINT ||
                         x.TransactionType == TransactionType.TKNZ_BURN ||
                         x.TransactionType == TransactionType.TKNZ_TX));
+                    if (waiting.Count > 25)
+                        waiting = SameBlockDebitGuard.StillCovered(waiting, pool); // one its sender can no longer pay fills no place
                     if (waiting.Count > 25)
                     {
                         rating = TransactionRating.F; // Fail. Too many tx's being broadcasted from that address. 
@@ -243,6 +249,8 @@ namespace VerifiedXCore.Services
                     (x.TransactionType == TransactionType.FTKN_MINT ||
                         x.TransactionType == TransactionType.FTKN_BURN ||
                         x.TransactionType == TransactionType.FTKN_TX));
+                    if (waiting.Count > 25)
+                        waiting = SameBlockDebitGuard.StillCovered(waiting, pool); // one its sender can no longer pay fills no place
                     if (waiting.Count > 25)
                     {
                         rating = TransactionRating.F; // Fail. Too many tx's being broadcasted from that address. 
@@ -543,6 +551,8 @@ namespace VerifiedXCore.Services
                 if (pool.Count() > 50)
                 {
                     var waiting = TransactionData.WaitingRows(pool, x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.TX);
+                    if (waiting.Count > MostTransfersWaiting)
+                        waiting = SameBlockDebitGuard.StillCovered(waiting, pool); // one its sender can no longer pay fills no place
                     if (waiting.Count > MostTransfersWaiting)
                     {
                         rating = TransactionRating.F; // Fail. Too many tx's being broadcasted from that address. 

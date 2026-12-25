@@ -2071,6 +2071,7 @@ namespace VerifiedXCore.Tests
         /// racing for seconds meet it rarely, and a test that fails one run in thousands shows nothing either way.
         /// </summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void WhatThePolicyKeepsBetweenCalls_IsReadAndReplacedAsOneReference()
         {
             var kept = typeof(BaseSignerSetPolicy)

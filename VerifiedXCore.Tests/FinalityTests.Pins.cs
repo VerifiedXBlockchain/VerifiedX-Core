@@ -90,6 +90,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void CheckpointPins_AreEmptyOnEveryNetwork_AndBlockValidationAsksThem()
         {
             Assert.Empty(Globals.CheckpointPinsMainnet);

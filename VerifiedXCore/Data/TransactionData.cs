@@ -612,9 +612,9 @@ namespace VerifiedXCore.Data
                 .Where(x => x.TransactionType == TransactionType.VBTC_V2_BRIDGE_LOCK && x.FromAddress == tx.FromAddress)
                 .ToList();
             var own = locks.FirstOrDefault(x => x.Hash == tx.Hash && x.Signature == tx.Signature);
-            return own == null
-                ? locks.Count(x => x.Hash != tx.Hash)
-                : locks.Count(x => x.Hash != tx.Hash && x.Id.CompareTo(own.Id) < 0);
+            var ahead = locks.Where(x => x.Hash != tx.Hash && (own == null || x.Id.CompareTo(own.Id) < 0)).ToList();
+            // At the limit, those the sender no longer holds enough for are not counted.
+            return ahead.Count < TransactionValidatorService.MaxPendingBridgeLocksPerSender ? ahead.Count : SameBlockDebitGuard.StillCovered(ahead, pool).Count;
         }
 
         /// <summary>
@@ -1108,6 +1108,8 @@ namespace VerifiedXCore.Data
             // does every later one of its sender. Applied only after the whole pool was verified, a pool of heavy contract bodies
             // cost every producer the reading of all of them, on every block.
             using var contractReads = new PoolContractReads(approvedMemPoolList, (Globals.LastBlock?.Height ?? 0) + 1);
+            // What the senders hold, each balance read once for the pass: a sender's waiting transactions may draw on many vaults.
+            var held = SameBlockDebitGuard.State.ForPolicy();
 
             // The closing passes over what is approved, run again only when that changed (Settle reads them when the
             // lanes are done; the proposal ends with them).
@@ -1997,8 +1999,9 @@ namespace VerifiedXCore.Data
                                     // which defers); here it would DELETE a valid transaction whose sibling overspends.
                                     // Judged beside its sender's transactions this proposal took already, not beside those that
                                     // only wait: the first in the lane's order goes in, and the next waits if both do not fit.
+                                    // What the senders hold is read once for the pass (held).
                                     var dblspndChk = await DoubleSpendReplayCheck(tx, skipDebitGuard: true,
-                                        takenBeside: approvedMemPoolList.Where(x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash).ToList());
+                                        takenBeside: approvedMemPoolList.Where(x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash).ToList(), held: held);
                                     var isCraftedIntoBlock = await HasTxBeenCraftedIntoBlock(tx);
                                     // Spending more than the balance beside what the proposal took of its sender (not a replay, nor
                                     // one a block already carries): it is not invalid, and waits for a later proposal, where it is
@@ -2475,30 +2478,192 @@ namespace VerifiedXCore.Data
             catch { return null; }
         }
 
-        /// <summary>Whether another transaction of this one's sender waits in the mempool.</summary>
-        internal static bool AnotherOfItsSenderWaits(Transaction tx) =>
-            WaitingRows(GetPool(), x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash).Count > 0;
+        /// <summary>
+        /// Puts a transaction submitted already signed into this node's pool when a peer would take it there: no refusal once it
+        /// waits (or was mined already), otherwise the answer to give, and whether it was this call that put it there. Every raw
+        /// route comes through here. Judged beside its sender's waiting transactions first, which can ask the network, and put
+        /// in the pool under the admission lock only when none of its sender's has come in since: two submitted at the same
+        /// moment were each judged without the other, and both were answered as sent although every peer refused the second.
+        /// When one has come in it is judged again.
+        /// </summary>
+        /// <param name="verified">Judges the transaction by the rules (TransactionValidatorService.VerifyTX) and gives the route's own answer when they refuse it, or null.</param>
+        internal static async Task<(string? Refused, bool Added)> AdmitSubmitted(Transaction tx, Func<Task<string?>> verified)
+        {
+            try
+            {
+                // Submitted again while it waits or once it is mined, perhaps signed anew, it is sent already, and answered so
+                // whatever the rules would say of it now: its own payment may have left its sender less than it takes. Asked again
+                // when it is refused: it may have come in, or been mined, while it was judged.
+                if (WasSubmitted(tx)) return (null, false);
+                var answer = await JudgeAndAdmit(tx, verified);
+                return answer.Refused != null && WasSubmitted(tx) ? (null, false) : answer;
+            }
+            finally
+            {
+                MempoolNullifierTracker.ReleaseClaimsIfNotPooled(tx.Hash); // refused: claims nothing
+            }
+        }
+
+        private static async Task<(string? Refused, bool Added)> JudgeAndAdmit(Transaction tx, Func<Task<string?>> verified)
+        {
+            var pool = GetPool();
+            for (var judged = 0; judged < MostSubmittedJudgements; judged++)
+            {
+                // Read before anything is judged: what comes in from here on may not have been judged with.
+                var beside = OthersOfItsSender(tx, pool);
+                if (await verified() is { } refused) return (refused, false);
+                tx.TransactionRating = await TransactionRatingService.GetTransactionRating(tx); // the node's own; one supplied by the caller is ignored
+                if (tx.TransactionRating == TransactionRating.F) return ("Transaction was rated F and cannot be added to the mempool.", false);
+                if (PendingOverspendReason(tx) is { } overspend) return (NotBroadcast(tx, overspend, pool), false);
+                BeforeSubmittedAdmittedForTests?.Invoke();
+                lock (MempoolEvictionUtility.AdmitLock)
+                {
+                    if (WasSubmitted(tx)) return (null, false);
+                    if (!OthersOfItsSender(tx, pool).IsSubsetOf(beside)) continue;
+                    if (IsPoolConflict(tx)) return ("Transaction conflicts with one already in the mempool.", false);
+                    return MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason) ? (null, true) : ($"Transaction was not admitted to the mempool: {reason}", false);
+                }
+            }
+            return ("Not broadcast: other transactions of this address kept coming in while it was judged. Submit it again.", false);
+        }
+
+        /// <summary>Each judgement after the first follows another transaction of the sender's that got in, so this is not reached but by a sender that never stops.</summary>
+        private const int MostSubmittedJudgements = 100;
+
+        /// <summary>Tests only: runs once a submitted transaction is judged, before it is put in the pool.</summary>
+        internal static Action? BeforeSubmittedAdmittedForTests;
+
+        /// <summary>The hashes of its sender's other waiting transactions; none for one whose sender is a name that others share (the shielded pool's).</summary>
+        private static HashSet<string> OthersOfItsSender(Transaction tx, LiteDB.ILiteCollection<Transaction> pool) =>
+            LedgerIntegrityRules.ProposalCutSender(tx) == null ? new HashSet<string>()
+            : WaitingRows(pool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash).Select(x => x.Hash).ToHashSet(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Records and sends a transaction a raw route has put in the pool. It goes out whatever fails here (a waiting transaction
+        /// is sent again until it is mined), so a fault in this node's own records is logged and not answered: told that it was
+        /// not sent, the caller would build and send a second one.
+        /// </summary>
+        internal static async Task SendSubmitted(Transaction tx, Func<Task>? record = null, Func<Task>? send = null)
+        {
+            send ??= () => P2P.P2PClient.SendTXMempool(tx);
+            foreach (var step in new[] { record, send })
+            {
+                try { if (step != null) await step(); }
+                catch (Exception ex) { ErrorLogUtility.LogError($"{tx.Hash} waits in the mempool; recording or sending it failed: {ex}", "TransactionData.SendSubmitted()"); }
+            }
+        }
+
+        /// <summary>Whether a transaction with this hash waits in this node's mempool or was mined in one of its last blocks: a raw build of it is used up.</summary>
+        internal static bool WasSubmitted(string? hash) =>
+            !string.IsNullOrWhiteSpace(hash) && (Globals.MemBlocks.ContainsKey(hash) || GetPool()?.FindOne(x => x.Hash == hash)?.Hash == hash);
+
+        /// <summary>The same of the transaction submitted: what waits or was mined under its hash is this one, not another whose hash it names.</summary>
+        private static bool WasSubmitted(Transaction tx)
+        {
+            // Read by the rules of the block that took it.
+            var height = Globals.MemBlocks.TryGetValue(tx.Hash ?? "", out var minedAt) ? minedAt : (Globals.LastBlock?.Height ?? 0) + 1;
+            return WasSubmitted(tx.Hash) && (PrivateTransactionTypes.IsPrivateTransaction(tx.TransactionType)
+                ? PrivateTransactionValidatorService.VerifyPrivateHash(tx, height) : ForkCorrectionService.HashMatchesStrictly(tx, height));
+        }
+
+        /// <summary>
+        /// What a raw route answers a transaction refused for <paramref name="reason"/> (<see cref="PendingOverspendReason"/>). It is
+        /// advised to be submitted again only when that can help: not when the transaction overspends with none of its sender's
+        /// others beside it, nor when it is a second reserve call of a kind that waits.
+        /// </summary>
+        private static string NotBroadcast(Transaction tx, string reason, LiteDB.ILiteCollection<Transaction> pool) =>
+            OverspendWithWaiting(tx, new List<WaitingRow>(), pool) is { } alone ? $"Not broadcast: by itself it would overspend ({alone})."
+            : reason.StartsWith(ContractTakenPrefix, StringComparison.Ordinal) || SameBlockDebitGuard.IsReserveRecover(tx) || SameBlockDebitGuard.IsReserveRegister(tx, null) ? $"Not broadcast: {reason}"
+            : $"Not broadcast: together with this address's transactions still waiting to be mined it would overspend ({reason}). Submit it again once they are mined, if the address then still holds enough for it.";
 
         /// <summary>Reads a row passed to the debit guard without its Data whole, by its id (null when it is gone).</summary>
         private static Func<Transaction, Transaction?> WholeRowOf(LiteDB.ILiteCollection<Transaction> pool) => row => pool.FindById(row.Id);
 
         /// <summary>
+        /// The waiting rows of one sender that its account can still pay for. One that alone takes more than the sender can now
+        /// spend is refused by every block, so it takes nothing from what the sender's next transaction may spend: counted, it
+        /// kept the sender's others out of the pools until the age limit removed it. It is passed over, not dropped: a deposit
+        /// still to be mined, or a block taken back, can make it payable again, and then it counts again.
+        /// </summary>
+        private static List<WaitingRow> StillPayable(List<WaitingRow> waiting, AccountStateTrei account, decimal spendable)
+        {
+            // A reserve keeps 0.5 VFX whatever it sends (TransactionValidatorService.VerifyTX); its own calls are judged by their own rules.
+            var reserveKeeps = account.Key.StartsWith("xRBX") ? 0.5M : 0M;
+            var noncesEnforced = WalletService.ReplaceByFeeIsActive();
+            return waiting.Where(x => x.Amount + x.Fee is var takes
+                && (takes == 0M || takes <= (x.TransactionType == TransactionType.RESERVE ? spendable : spendable - reserveKeeps))
+                && !(noncesEnforced && x.Nonce < account.Nonce)).ToList();
+        }
+
+        /// <summary>What a contract call of a sender is to the block's rules for calls of one contract, as it stands in a <see cref="ContractSteps"/> key.</summary>
+        private const string MovesContract = "moves|", OffersContract = "offers|", CallsContract = "calls|";
+
+        /// <summary>The contract each waiting contract call names, and whether it moves it, offers it for sale or calls it otherwise.</summary>
+        internal static readonly WaitingKeys ContractSteps = new(static (tx, _) => ContractStepOf(tx) is { } step ? new[] { step.Kind + step.Contract.ToUpperInvariant() } : null);
+
+        private static bool MayStepContract(TransactionType type) => type == TransactionType.NFT_SALE || LedgerIntegrityRules.ContractFunctionTypes.Contains(type);
+
+        /// <summary>
+        /// A Transfer() or Burn() moves a contract, a Sale_Start() or M_Sale_Start() offers it, any other call the block's rule
+        /// compares with a move (<see cref="ContractSiblingKey"/>) calls it. Null for every other transaction. Contracts are found
+        /// whatever the case of their id, so it is compared so.
+        /// </summary>
+        private static (string Kind, string Contract)? ContractStepOf(Transaction tx)
+        {
+            if (!MayStepContract(tx.TransactionType) || string.IsNullOrEmpty(tx.Data)) return null;
+            var (named, list, uid, function, _) = TransactionUtility.GetSCTXFunctionAndUID(tx);
+            if (!named) return null;
+            var kind = tx.TransactionType == TransactionType.NFT_SALE ? (function is "Sale_Start()" or "M_Sale_Start()" ? OffersContract : null)
+                : function is "Transfer()" or "Burn()" ? MovesContract
+                : list && ContractSiblingTypes.Contains(tx.TransactionType) ? CallsContract : null;
+            return kind == null ? null : (kind, uid.Trim());
+        }
+
+        /// <summary>What starts the reason a contract call is refused beside a waiting one of its sender's (<see cref="MovedByWaiting"/>).</summary>
+        private const string ContractTakenPrefix = "this contract is already taken by a waiting transaction";
+
+        /// <summary>
+        /// Why a contract call cannot follow what its sender already has waiting for the contract, or null. Beside a waiting
+        /// Transfer() or Burn() no call or offer of the contract is mined: no block carries both, a proposal leaves out both, and
+        /// once the first is mined the sender no longer holds the contract. Beside a waiting offer a producer drops the offer for
+        /// any NFT call of the contract (the offer's own check, VerifyTX), and once the offer is mined the contract is locked. A
+        /// Transfer() or Burn() after any other call is mined: the call in one block, it in the next.
+        /// </summary>
+        private static string? MovedByWaiting(Transaction tx, List<WaitingRow> txs, LiteDB.ILiteCollection<Transaction> mempool)
+        {
+            if (txs.Count == 0 || ContractStepOf(tx) is not { } step) return null;
+            var contract = step.Contract.ToUpperInvariant();
+            foreach (var waits in txs.Where(x => MayStepContract(x.TransactionType)))
+            {
+                // One it takes the place of, at the same nonce for a higher fee.
+                if (WalletService.ReplaceByFeeIsActive() && waits.Nonce == tx.Nonce && waits.Fee < tx.Fee) continue;
+                var named = ContractSteps.Of(waits, mempool);
+                if (named.Contains(MovesContract + contract))
+                    return $"{ContractTakenPrefix}: {tx.FromAddress} transfers or burns {step.Contract} in {waits.Hash}, which waits to be mined.";
+                if (named.Contains(OffersContract + contract)
+                    && (step.Kind == MovesContract || tx.TransactionType is TransactionType.NFT_TX or TransactionType.NFT_BURN or TransactionType.NFT_SALE))
+                    return $"{ContractTakenPrefix}: {tx.FromAddress} puts {step.Contract} up for sale in {waits.Hash}, which waits to be mined.";
+            }
+            return null;
+        }
+
+        /// <summary>
         /// Whether a transaction overspends, alone or with its sender's waiting transactions (<paramref name="txs"/>, without
         /// their Data): the reason, or null. The one check behind what a peer admits (<see cref="DoubleSpendReplayCheck"/>) and
-        /// what a raw route answers (<see cref="PendingOverspendReason"/>), so the two cannot differ.
+        /// what a raw route answers (<see cref="PendingOverspendReason"/>), so the two cannot differ. <paramref name="held"/>
+        /// keeps the balances read, for a caller that asks this of many transactions at one time.
         /// </summary>
-        private static string? OverspendWithWaiting(Transaction tx, List<WaitingRow> txs, LiteDB.ILiteCollection<Transaction> mempool, bool skipDebitGuard = false)
+        private static string? OverspendWithWaiting(Transaction tx, List<WaitingRow> txs, LiteDB.ILiteCollection<Transaction> mempool, bool skipDebitGuard = false, SameBlockDebitGuard.State? held = null)
         {
+            held ??= SameBlockDebitGuard.State.ForPolicy();
             // A reserve's Recover() takes the place of its reserve's other waiting transactions when it enters the pool
             // (MempoolEvictionUtility.GiveWayToRecover): what they spend is not added to it. The debit guard below still
             // judges it beside a waiting Recover() of its reserve.
             if (txs.Count > 0 && !SameBlockDebitGuard.IsReserveRecover(tx))
             {
-                var amount = txs.Sum(x => x.Amount + x.Fee);
                 var stateTreiAcct = StateData.GetSpecificAccountStateTrei(tx.FromAddress);
                 if (stateTreiAcct != null)
                 {
-                    var amountTotal = amount + tx.Amount + tx.Fee;
                     // A bonded validator's stake is not spendable (ValidatorBond).
                     var bonded = VerifiedXCore.Services.ValidatorBond.LockedAmount(tx.FromAddress, (Globals.LastBlock?.Height ?? 0) + 1);
                     // A bonded address may hold less than its stake (a validator seeded without it): what it can spend is
@@ -2506,7 +2671,17 @@ namespace VerifiedXCore.Data
                     // nothing (its exit) takes nothing from the stake.
                     var spendable = bonded > 0M ? Math.Max(0M, stateTreiAcct.Balance - bonded) : stateTreiAcct.Balance;
                     var takesNothing = bonded > 0M && tx.Amount + tx.Fee == 0M;
-                    if (!takesNothing && amountTotal > spendable)
+                    txs = StillPayable(txs, stateTreiAcct, spendable);
+                    var amount = txs.Sum(x => x.Amount + x.Fee);
+                    if (!takesNothing && amount + tx.Amount + tx.Fee > spendable)
+                    {
+                        // Nor is the fee of one taken whose vBTC or tokens its sender no longer holds. That is read from its Data, so only when it decides.
+                        // When this node can not read what one draws on they all count; a producer, which would delete the payment, then gets no verdict.
+                        try { txs = SameBlockDebitGuard.StillCovered(txs, mempool, held); }
+                        catch when (!skipDebitGuard) { }
+                        amount = txs.Sum(x => x.Amount + x.Fee);
+                    }
+                    if (!takesNothing && amount + tx.Amount + tx.Fee > spendable)
                         return $"{SameBlockDebitGuard.ReasonPrefix}: {tx.FromAddress} has {amount} VFX waiting to be spent and this transaction takes {tx.Amount + tx.Fee}; it can spend {spendable}.";
                 }
             }
@@ -2523,19 +2698,20 @@ namespace VerifiedXCore.Data
                     if (txOutflows.Any())
                     {
                         // From the sender's rows already read above, not a second read of the pool.
-                        var otherVbtcTxs = WholeRows(mempool, txs.Where(x => x.TransactionType == TransactionType.VBTC_V2_TRANSFER));
+                        // More than may wait are here only when some are no longer covered (VbtcTransfersAhead): those are not read.
+                        var otherVbtcRows = txs.Where(x => x.TransactionType == TransactionType.VBTC_V2_TRANSFER).ToList();
+                        if (otherVbtcRows.Count > MempoolEvictionUtility.MaxPendingVbtcTransfersPerSender)
+                            otherVbtcRows = SameBlockDebitGuard.StillCovered(otherVbtcRows, mempool, held);
+                        var otherVbtcTxs = WholeRows(mempool, otherVbtcRows);
 
                         // Each waiting transfer read once, not once per vault this one draws on.
                         var waitingOutflows = Bitcoin.Services.VBTCService.TransferOutflowsByVault(otherVbtcTxs);
+                        var onlyThoseThatFit = false;
 
                         foreach (var (txScUID, txAmount) in txOutflows)
                         {
-                            decimal pendingTotal = txAmount;
-                            if (waitingOutflows.TryGetValue(txScUID, out var waitingOnVault))
-                            {
-                                foreach (var otxAmount in waitingOnVault)
-                                    pendingTotal += otxAmount;
-                            }
+                            decimal PendingTotal() => txAmount + (waitingOutflows.TryGetValue(txScUID, out var waitingOnVault) ? waitingOnVault.Sum() : 0M);
+                            var pendingTotal = PendingTotal();
 
                             var scState = SmartContractStateTrei.GetSmartContractState(txScUID);
                             if (scState != null)
@@ -2547,6 +2723,14 @@ namespace VerifiedXCore.Data
                                     // Debit rows carry NEGATIVE amounts, so balance = received + sent.
                                     // (The old "received - sent" ADDED historical outflows back in,
                                     // inflating the balance and disabling this guard.)
+                                    if (pendingTotal > receivedPlusSent && !onlyThoseThatFit)
+                                    {
+                                        // A waiting transfer that alone draws more than its sender now holds is refused by every block: it takes nothing.
+                                        onlyThoseThatFit = true;
+                                        var covered = SameBlockDebitGuard.StillCovered(otherVbtcRows, mempool, held).Select(x => x.Hash).ToHashSet(StringComparer.Ordinal);
+                                        waitingOutflows = Bitcoin.Services.VBTCService.TransferOutflowsByVault(otherVbtcTxs.Where(x => covered.Contains(x.Hash)).ToList());
+                                        pendingTotal = PendingTotal();
+                                    }
                                     if (pendingTotal > receivedPlusSent)
                                         return $"{SameBlockDebitGuard.ReasonPrefix}: {tx.FromAddress} moves {pendingTotal} vBTC of {txScUID} with its waiting transfers; it holds {receivedPlusSent}."; // vBTC overspend detected
                                 }
@@ -2560,6 +2744,7 @@ namespace VerifiedXCore.Data
             // NEW-07: every debit-writing type (vBTC V2/V1 and fungible tokens, both data shapes), jointly with the
             // sender's pending transactions. The vBTC V2 check above only counted typed transfers against each other.
             if (skipDebitGuard) return null;
+            if (MovedByWaiting(tx, txs, mempool) is { } moved) return moved;
             var (ok, reason) = SameBlockDebitGuard.CheckAgainstPending(tx, txs.Select(w => w.WithoutData()), WholeRowOf(mempool));
             return ok ? null : reason;
         }
@@ -2567,7 +2752,8 @@ namespace VerifiedXCore.Data
         /// <param name="beside">Plain transfers of the sender's that a peer is sent before it and that are not in this node's mempool yet: counted as waiting ones.</param>
         /// <param name="takenBeside">For a block proposal: the sender's transactions the proposal took already, which the sums are
         /// judged beside in place of every waiting one (two that each fit alone do not hold each other out).</param>
-        public static async Task<bool> DoubleSpendReplayCheck(Transaction tx, bool skipDebitGuard = false, IEnumerable<Transaction>? beside = null, IReadOnlyCollection<Transaction>? takenBeside = null)
+        /// <param name="held">What the senders hold, read once for a caller that asks this of many transactions at one time.</param>
+        public static async Task<bool> DoubleSpendReplayCheck(Transaction tx, bool skipDebitGuard = false, IEnumerable<Transaction>? beside = null, IReadOnlyCollection<Transaction>? takenBeside = null, SameBlockDebitGuard.State? held = null)
         {
             bool result = false;
 
@@ -2594,240 +2780,7 @@ namespace VerifiedXCore.Data
                 txs.AddRange(beside.Where(x => txs.All(waits => waits.Hash != x.Hash)).ToList()
                     .Select(x => new WaitingRow(x.Id, x.Hash, x.FromAddress, x.TransactionType, x.Amount, x.Fee, x.Nonce, x.Signature, x.TransactionRating)));
 
-            if (OverspendWithWaiting(tx, txs, mempool, skipDebitGuard) != null)
-                return true;//douple spend or overspend has occured
-
-            //double NFT transfer or burn check
-            if (tx.TransactionType != TransactionType.TX && 
-                tx.TransactionType != TransactionType.ADNR && 
-                tx.TransactionType != TransactionType.VOTE_TOPIC && 
-                tx.TransactionType != TransactionType.VOTE && 
-                tx.TransactionType != TransactionType.DSTR &&
-                tx.TransactionType != TransactionType.RESERVE &&
-                tx.TransactionType != TransactionType.NFT_SALE &&
-                tx.TransactionType != TransactionType.VBTC_V2_TRANSFER &&
-                tx.TransactionType != TransactionType.VBTC_V2_CONTRACT_CREATE &&
-                tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_REGISTER &&
-                tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_EXIT &&
-                tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT &&
-                tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_REQUEST &&
-                tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_COMPLETE &&
-                tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_CANCEL &&
-                tx.TransactionType != TransactionType.VBTC_V2_COIN_PIN &&
-                tx.TransactionType != TransactionType.VBTC_V2_S3C_VAULT_MOVE &&
-                tx.TransactionType != TransactionType.VALIDATOR_EVIDENCE &&
-                tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_VOTE &&
-                tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_LOCK &&
-                tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_UNLOCK &&
-                tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK &&
-                tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC &&
-                tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE &&
-                tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL &&
-                tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_BURN_REFUND &&
-                tx.TransactionType != TransactionType.VFX_SHIELD &&
-                tx.TransactionType != TransactionType.VFX_UNSHIELD &&
-                tx.TransactionType != TransactionType.VFX_PRIVATE_TRANSFER &&
-                tx.TransactionType != TransactionType.VBTC_V2_SHIELD &&
-                tx.TransactionType != TransactionType.VBTC_V2_UNSHIELD &&
-                tx.TransactionType != TransactionType.VBTC_V2_PRIVATE_TRANSFER &&
-                !VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType))
-            {
-                if(tx.Data != null)
-                {
-                    var scInfo = TransactionUtility.GetSCTXFunctionAndUID(tx);
-                    if (!scInfo.Item1)
-                        return false;
-
-                    var txData = tx.Data;
-
-                    string scUID = "";
-                    string function = "";
-                    bool skip = false;
-                    JToken? scData = null;
-                    try
-                    {
-                        var scDataArray = JsonConvert.DeserializeObject<JArray>(tx.Data);
-                        scData = scDataArray[0];
-
-                        function = (string?)scData["Function"];
-                        scUID = (string?)scData["ContractUID"];
-                        skip = true;
-                    }
-                    catch { }
-
-                    try
-                    {
-                        if (!skip)
-                        {
-                            var jobj = JObject.Parse(txData);
-                            scUID = jobj["ContractUID"]?.ToObject<string?>();
-                            function = jobj["Function"]?.ToObject<string?>();
-                        }
-                    }
-                    catch { }
-
-                    if (!string.IsNullOrWhiteSpace(function))
-                    {
-                        switch (function)
-                        {
-                            case "Transfer()":
-                                //do something
-                                var otherTransferTxs = WholeRows(mempool, txs
-                                    .Where(x => x.TransactionType == TransactionType.NFT_TX || x.TransactionType == TransactionType.NFT_BURN));
-                                if(otherTransferTxs.Count() > 0)
-                                {
-                                    foreach(var ottx in otherTransferTxs)
-                                    {
-                                        if(ottx.TransactionType == TransactionType.NFT_TX || ottx.TransactionType == TransactionType.NFT_BURN)
-                                        {
-                                            if(ottx.Data != null)
-                                            {
-                                                var memscInfo = TransactionUtility.GetSCTXFunctionAndUID(ottx);
-                                                if(memscInfo.Item1 && memscInfo.Item2)
-                                                {
-                                                    var ottxDataArray = JsonConvert.DeserializeObject<JArray>(ottx.Data);
-                                                    if (ottxDataArray != null)
-                                                    {
-                                                        var ottxData = ottxDataArray[0];
-
-                                                        var ottxFunction = (string?)ottxData["Function"];
-                                                        var ottxscUID = (string?)ottxData["ContractUID"];
-                                                        if (!string.IsNullOrWhiteSpace(ottxFunction))
-                                                        {
-                                                            if (ottxscUID == scUID)
-                                                            {
-                                                                //FAIL
-                                                                return false;
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                break;
-                            case "Burn()":
-                                var otherBurnTxs = WholeRows(mempool, txs
-                                    .Where(x => x.TransactionType == TransactionType.NFT_TX || x.TransactionType == TransactionType.NFT_BURN));
-                                if (otherBurnTxs.Count() > 0)
-                                {
-                                    foreach (var obtx in otherBurnTxs)
-                                    {
-                                        if (obtx.TransactionType == TransactionType.NFT_TX || obtx.TransactionType == TransactionType.NFT_BURN)
-                                        {
-                                            if (obtx.Data != null)
-                                            {
-                                                var memscInfo = TransactionUtility.GetSCTXFunctionAndUID(obtx);
-                                                if(memscInfo.Item1 && memscInfo.Item2)
-                                                {
-                                                    var ottxDataArray = JsonConvert.DeserializeObject<JArray>(obtx.Data);
-                                                    if (ottxDataArray != null)
-                                                    {
-                                                        var ottxData = ottxDataArray[0];
-
-                                                        var ottxFunction = (string?)ottxData["Function"];
-                                                        var ottxscUID = (string?)ottxData["ContractUID"];
-                                                        if (!string.IsNullOrWhiteSpace(ottxFunction))
-                                                        {
-                                                            if (ottxscUID == scUID)
-                                                            {
-                                                                //FAIL
-                                                                return false;
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                break;
-                            case string i when i == "TokenTransfer()" || i == "TokenBurn()":
-                                {
-                                    var waitingRows = txs; // the same rows the sums above are judged beside
-                                    if(waitingRows.Count() > 0)
-                                    {
-                                        decimal xferBurnAmount = 0.0M;
-                                        var originaljobj = JObject.Parse(tx.Data);
-                                        var tokenTicker = originaljobj["TokenTicker"]?.ToObject<string?>();
-                                        var amount = originaljobj["Amount"]?.ToObject<decimal?>();
-
-                                        if (amount == null)
-                                            return false;
-
-                                        var tokenAccount = StateData.GetSpecificAccountStateTrei(tx.FromAddress)?.TokenAccounts?.Where(x => x.TokenTicker == tokenTicker).FirstOrDefault();
-
-                                        if (tokenAccount == null)
-                                            return false;
-
-                                        xferBurnAmount += amount.Value;
-
-                                        // Only the NFT_TX rows are read: the others were only counted.
-                                        var otherTxs = WholeRows(mempool, waitingRows.Where(x => x.TransactionType == TransactionType.NFT_TX));
-                                        foreach (var otx in otherTxs)
-                                        {
-                                            if (otx.TransactionType == TransactionType.NFT_TX)
-                                            {
-                                                if (otx.Data != null)
-                                                {
-                                                    var memscInfo = TransactionUtility.GetSCTXFunctionAndUID(otx);
-                                                    if(!memscInfo.Item2 && memscInfo.Item1)
-                                                    {
-                                                        var jobj = JObject.Parse(otx.Data);
-                                                        var otscUID = jobj["ContractUID"]?.ToObject<string?>();
-                                                        var otFunction = jobj["Function"]?.ToObject<string?>();
-
-                                                        if (otscUID == scUID)
-                                                        {
-                                                            var otTokenTicker = jobj["TokenTicker"]?.ToObject<string?>();
-                                                            if (otFunction != null)
-                                                            {
-                                                                if (otFunction == "TokenTransfer()" || otFunction == "TokenBurn()")
-                                                                {
-                                                                    // Read for these two alone: any other call may carry an Amount that is no number.
-                                                                    var otAmount = jobj["Amount"]?.ToObject<decimal?>();
-                                                                    if (otAmount != null)
-                                                                    {
-                                                                        if (otTokenTicker == tokenTicker)
-                                                                        {
-                                                                            xferBurnAmount += otAmount.Value;
-                                                                        }
-
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-
-                                        if(xferBurnAmount > tokenAccount.Balance) return false; //failed due to overspend/overburn
-                                    }
-                                }
-                                break;
-                            case "TransferCoinMulti()":
-                                {
-                                    var jobj = JObject.Parse(txData);
-                                    var signatureInput = jobj["SignatureInput"]?.ToObject<string?>();
-
-                                    if (signatureInput == null)
-                                        return false;
-
-                                    if (Globals.MemMutliTransfers.ContainsKey(signatureInput))
-                                        return false;
-                                }
-                                break;
-                            default:
-                                break;
-                        }
-                    }
-                    
-                }
-            }
-            return result;
+            return OverspendWithWaiting(tx, txs, mempool, skipDebitGuard, held) != null;//double spend or overspend has occurred
         }
 
         public static async Task<Transaction?> GetNetworkTXByHash(string txHash, int startAtBlock = 0, bool startAtBeginning = false, bool forcedRun = false)

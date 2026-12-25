@@ -172,6 +172,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void TheStartRoute_JudgesTheParticipantsClass_ForARekeyToo()
         {
             var source = System.IO.File.ReadAllText(System.IO.Path.Combine(RepoRoot(), "VerifiedXCore", "Bitcoin", "FROST", "FrostStartup.cs"));

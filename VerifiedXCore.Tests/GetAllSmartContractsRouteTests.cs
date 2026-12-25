@@ -566,6 +566,7 @@ namespace VerifiedXCore.Tests
         /// contract, its asset and each kind of feature is made too long in turn, found by its type, so a new one that is not cut fails here.
         /// </summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void EveryTextAContractCanHold_IsCountedAndCut()
         {
             var kinds = new (FeatureName Name, Func<object> New)[]

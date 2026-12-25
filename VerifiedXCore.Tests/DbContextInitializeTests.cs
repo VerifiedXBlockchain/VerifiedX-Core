@@ -46,6 +46,7 @@ namespace VerifiedXCore.Tests
                 .ToArray();
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void Initialize_OpensEveryDeclaredDatabase()
         {
             DbContext.Initialize();

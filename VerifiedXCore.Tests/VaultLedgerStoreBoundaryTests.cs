@@ -33,6 +33,7 @@ namespace VerifiedXCore.Tests
             Path.GetDirectoryName(Path.GetDirectoryName(thisFile))!;
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void Only_the_store_reads_or_writes_a_contracts_ledger_rows()
         {
             var root = Path.Combine(Root(), "VerifiedXCore");

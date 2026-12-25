@@ -337,6 +337,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>The casting loop itself searches that way: from nothing passed over, on to the next candidate as above.</summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void TheCastingLoop_SearchesAsTheseTestsDo()
         {
             var source = File.ReadAllText(Path.Combine(RepoRoot(), "VerifiedXCore", "Nodes", "BlockcasterNode.cs"));

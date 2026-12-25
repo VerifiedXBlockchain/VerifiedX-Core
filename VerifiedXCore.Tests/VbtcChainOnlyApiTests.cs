@@ -238,6 +238,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void PrepareCompleteWithdrawalRaw_TakesTheDepositAddressFromChain()
         {
             Assert.Equal(Deposit, VBTCChainView.GetVault(Vault)?.Feature.DepositAddress);

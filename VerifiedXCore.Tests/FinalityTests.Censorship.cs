@@ -100,6 +100,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void TheProof_WithholdsAcknowledgements_AndOpensRuleThree()
         {
             var dir = new DirectoryInfo(AppContext.BaseDirectory);

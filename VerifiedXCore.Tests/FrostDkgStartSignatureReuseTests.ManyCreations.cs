@@ -802,6 +802,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>Whatever creates a vault's key takes a turn first; a re-key, which validators do not count by network, names the vault it re-keys.</summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void EveryCreation_TakesItsTurn()
         {
             var core = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(System.IO.Path.GetDirectoryName(ThisFile()))!, "VerifiedXCore");
