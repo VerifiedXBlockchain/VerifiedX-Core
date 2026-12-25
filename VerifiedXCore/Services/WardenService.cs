@@ -59,24 +59,27 @@ namespace VerifiedXCore.Services
         /// The signal is sent again meanwhile: one that comes in the first moment of a start is not seen. Windows has no such
         /// signal: a console's Ctrl+C reaches the child itself, and one that does not answer is killed as it was before.
         /// </summary>
-        private static async Task StopChildAsync(Process child, int signal, bool windowsWaits)
+        private static async Task StopChildAsync(Process child, Task exited, int signal, bool windowsWaits)
         {
             var clock = Stopwatch.StartNew();
             while (clock.Elapsed < ChildClose && !child.HasExited)
             {
                 if (!OperatingSystem.IsWindows()) SendSignal(child.Id, signal);
                 else if (!windowsWaits) break;
-                await Task.WhenAny(child.WaitForExitAsync(), Task.Delay(5000));
+                await Task.WhenAny(exited, Task.Delay(5000));
             }
             if (child.HasExited) return;
             LogUtility.Log($"Killing child process (PID: {child.Id})...", "WardenService.StopChildAsync()");
             child.Kill(true);
-            await Task.WhenAny(child.WaitForExitAsync(), Task.Delay(5000));
+            await Task.WhenAny(exited, Task.Delay(5000));
         }
 
-        /// <summary>Whether the child ended by itself or the warden was asked to stop, within <paramref name="wait"/>.</summary>
-        private static async Task<bool> EndedWithinAsync(Process child, TimeSpan wait) =>
-            await Task.WhenAny(child.WaitForExitAsync(), StopAsked.Task, Task.Delay(wait)) is var first && (first == StopAsked.Task || child.HasExited);
+        /// <summary>
+        /// Whether the child ended by itself or the warden was asked to stop, within <paramref name="wait"/>. <paramref name="exited"/>
+        /// is the child's one wait for its end: each that is asked for stays with the process until then, and this is asked for days.
+        /// </summary>
+        internal static async Task<bool> EndedWithinAsync(Process child, Task exited, TimeSpan wait) =>
+            await Task.WhenAny(exited, StopAsked.Task, Task.Delay(wait)) is var first && (first == StopAsked.Task || child.HasExited);
 
         public static async Task StartWarden(string[] args)
         {
@@ -128,20 +131,21 @@ namespace VerifiedXCore.Services
                     {
                         // Wait 180 seconds before starting health checks (allows PLONK params download + load on slow machines)
                         LogUtility.Log("Waiting 180 seconds before starting health checks...", "WardenService.StartWarden()");
-                        var ended = await EndedWithinAsync(child, TimeSpan.FromSeconds(180));
+                        var exited = child.WaitForExitAsync();
+                        var ended = await EndedWithinAsync(child, exited, TimeSpan.FromSeconds(180));
                         while (!ended && await CheckChildHealth())
-                            ended = await EndedWithinAsync(child, TimeSpan.FromSeconds(15));
+                            ended = await EndedWithinAsync(child, exited, TimeSpan.FromSeconds(15));
 
                         if (StopAsked.Task.IsCompleted)
                         {
                             LogUtility.Log("The warden was asked to stop - stopping the child process...", "WardenService.StartWarden()");
-                            await StopChildAsync(child, SigTerm, windowsWaits: true);
+                            await StopChildAsync(child, exited, SigTerm, windowsWaits: true);
                             break;
                         }
                         if (!child.HasExited)
                         {
                             LogUtility.Log("Child process health check failed - restarting...", "WardenService.StartWarden()");
-                            await StopChildAsync(child, NodeShutdown.WardenRestartSignal, windowsWaits: false);
+                            await StopChildAsync(child, exited, NodeShutdown.WardenRestartSignal, windowsWaits: false);
                         }
 
                         // 99: the child was asked to end, by its user or a signal of its own, also when it was on its way out
