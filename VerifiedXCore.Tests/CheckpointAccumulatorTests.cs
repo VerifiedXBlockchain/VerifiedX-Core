@@ -1742,6 +1742,53 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A ledger row (an id of text, no key field), small or of 80,000 characters, written at block 2 of an epoch, then deleted
+        /// and made again under its id in capitals at block 3: the element is taken under the row's own spelling, so the
+        /// checkpoint and the next one are the ones built whole, with the shipped budget and with one of a single unit.
+        /// </summary>
+        [Theory]
+        [InlineData(10, 24_576)]
+        [InlineData(80_000, 24_576)]
+        [InlineData(80_000, 1)]
+        public void ARowWithATextIdMadeAgainInTheOtherCase_IsHashedUnderItsOwnSpelling(int text, int budget)
+        {
+            CheckpointAccumulator.FoldBudget = budget;
+            var ledger = DbContext.DB_SmartContractStateTrei.GetCollection(VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.CollectionName);
+            BsonDocument Row(string id, decimal balance, long h) => new() { ["_id"] = id, ["ContractUid"] = "u", ["Fat"] = new string('f', text), ["Address"] = "x", ["Balance"] = balance, ["LastModifiedHeight"] = h };
+            At(Gate - 40, () => ledger.Insert(Row("led-a", 1M, Gate - 40)));
+            Checkpoint(Gate);
+            Start(Gate + 2);
+            At(Gate + 2, () => ledger.Update(Row("led-a", 2M, Gate + 2)));
+            Start(Gate + 3);
+            At(Gate + 3, () => { ledger.Delete("led-a"); ledger.Insert(Row("LED-A", 3M, Gate + 3)); });
+            for (var b = 4; b <= 10; b++) Start(Gate + b);
+            Checkpoint(Gate + 10);
+            for (var b = 12; b <= 20; b++) Start(Gate + b);
+            Checkpoint(Gate + 20);
+        }
+
+        /// <summary>
+        /// A key whose element name is over 1,000 bytes (kept as a digest of its sort key): its bucket is taken from the name
+        /// itself, before it is shortened (its text's SHA-256, as for any short name), so it does not hang on the platform's
+        /// sort keys.
+        /// </summary>
+        [Fact]
+        public void ALongNamesBucket_IsTakenFromTheNameItself()
+        {
+            var uid = new string('b', 1_013) + ":1";
+            At(Gate - 40, () => SmartContractStateTrei.GetSCST().InsertSafe(new SmartContractStateTrei { SmartContractUID = uid, OwnerAddress = "xA001", MinterAddress = "xA001" }));
+            Checkpoint(Gate);
+            var name = "scstate\u0001" + CheckpointCommitment.Canonical(uid);
+            var element = DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.ElementsCollection).FindById(CheckpointAccumulator.ElementId("scstate", uid))!;
+            Assert.Equal(CheckpointAccumulator.BucketOf(name), element["Bucket"].AsInt32);
+            At(Gate + 1, () => { var c = SmartContractStateTrei.GetSCST().FindOne(x => x.SmartContractUID == uid); c.OwnerAddress = "xA002"; SmartContractStateTrei.GetSCST().UpdateSafe(c); });
+            for (var b = 2; b <= 10; b++) Start(Gate + b);                                         // folded
+            element = DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.ElementsCollection).FindById(CheckpointAccumulator.ElementId("scstate", uid))!;
+            Assert.Equal(CheckpointAccumulator.BucketOf(name), element["Bucket"].AsInt32);
+            Checkpoint(Gate + 10);
+        }
+
+        /// <summary>
         /// The names the set hash meets, in the spellings a store can hold: their sort keys under the attestation store's
         /// collation are equal exactly when the collation compares them as equal, so a long name's stored id (a digest of its
         /// sort key) is one for the spellings the store takes as one id when kept as they are, and two for others.

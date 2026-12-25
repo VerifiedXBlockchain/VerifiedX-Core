@@ -376,12 +376,20 @@ namespace VerifiedXCore.Services
         private static string Digest(BigInteger value) =>
             Convert.ToHexString(SHA256.HashData(value.ToByteArray(isUnsigned: true, isBigEndian: false))).ToLowerInvariant();
 
-        internal static string ElementId(string tag, BsonValue key, Collation own) => Stored(tag, tag + "\u0001" + CheckpointCommitment.Canonical(key), own);
+        /// <summary>A key's element name as it is, before it is shortened to an id (<see cref="Stored"/>).</summary>
+        internal static string ElementName(string tag, BsonValue key) => tag + "\u0001" + CheckpointCommitment.Canonical(key);
+        internal static string ElementId(string tag, BsonValue key, Collation own) => Stored(tag, ElementName(tag, key), own);
         /// <summary>For tests: an element's id in the attestation store.</summary>
         internal static string ElementId(string tag, BsonValue key) => ElementId(tag, key, BtcAttestStore.Db!.Collation);
 
-        internal static int BucketOf(string elementId) =>
-            BitConverter.ToUInt16(SHA256.HashData(Encoding.UTF8.GetBytes(elementId)), 0) % Buckets;
+        /// <summary>
+        /// The bucket of an element, from its name as it is (<see cref="ElementName"/>), not the id it is kept under, which for a
+        /// long name is a digest of the platform's sort key: so the bucket is the same on every node, whatever its culture data.
+        /// The name is of the key's spelling the element is taken under (<see cref="SpelledAs"/>), one spelling for all those the
+        /// collation takes as one key, from the rows alone; a short name is its id, so its bucket is the one it always was.
+        /// </summary>
+        internal static int BucketOf(string elementName) =>
+            BitConverter.ToUInt16(SHA256.HashData(Encoding.UTF8.GetBytes(elementName)), 0) % Buckets;
 
         /// <summary>
         /// The rows of a collection under one key: by the key field for accounts and contracts, by id otherwise. The key is passed
@@ -623,7 +631,7 @@ namespace VerifiedXCore.Services
                     count++;
                     if (keep == null) continue;
                     var id = ElementId(tag, key, keep.Collation);
-                    batch.Add(new BsonDocument { ["_id"] = id, ["Hash"] = element, ["Bucket"] = BucketOf(id), ["Tag"] = tag, ["Key"] = key });
+                    batch.Add(new BsonDocument { ["_id"] = id, ["Hash"] = element, ["Bucket"] = BucketOf(ElementName(tag, key)), ["Tag"] = tag, ["Key"] = key });
                     if (batch.Count >= 5_000) Flush();
                 }
             }
@@ -762,7 +770,7 @@ namespace VerifiedXCore.Services
                 {
                     if (!held) num = MulMod(num, Widen(now));
                     count++;
-                    var element = new BsonDocument { ["_id"] = id, ["Hash"] = now, ["Bucket"] = BucketOf(id), ["Tag"] = tag, ["Key"] = key };
+                    var element = new BsonDocument { ["_id"] = id, ["Hash"] = now, ["Bucket"] = BucketOf(ElementName(tag, key)), ["Tag"] = tag, ["Key"] = key };
                     if (!held) elements.Upsert(element);
                     else (old != null ? updates : inserts).Add(element);  // a kept one under the collation's id, or none: as Upsert would
 
@@ -1385,7 +1393,7 @@ namespace VerifiedXCore.Services
                         if (now != null) { num = MulMod(num, Widen(now)); delta++; }
                         // Numbered within the fold: taken back latest first (two keys the collation takes as one share an element).
                         undo.Insert(new BsonDocument { ["Fold"] = seq, ["N"] = entries++, ["Id"] = id, ["Old"] = kept == null ? BsonValue.Null : kept });
-                        if (now != null) elements.Upsert(new BsonDocument { ["_id"] = id, ["Hash"] = now, ["Bucket"] = BucketOf(id), ["Tag"] = tag, ["Key"] = key, ["Folded"] = through, ["W"] = rowsWork });
+                        if (now != null) elements.Upsert(new BsonDocument { ["_id"] = id, ["Hash"] = now, ["Bucket"] = BucketOf(ElementName(tag, key)), ["Tag"] = tag, ["Key"] = key, ["Folded"] = through, ["W"] = rowsWork });
                         else elements.Delete(id);
                         return rowsWork;
                     }
