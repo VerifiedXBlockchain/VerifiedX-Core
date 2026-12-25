@@ -74,6 +74,163 @@ namespace VerifiedXCore.Tests
             return tx;
         }
 
+        /// <summary>The transactions a producer puts in the next block, as BlockchainData.CraftNewBlock chooses them (within the cap and the read allowance).</summary>
+        private static async Task<List<Transaction>> Proposed()
+        {
+            var (height, now) = (Tip + 1, Now);
+            List<Transaction> passed;
+            using (ContractClock.ForBlock(now, height)) passed = await TransactionData.ProcessTxPool();
+            return LedgerIntegrityRules.WithinContractReadBudget(LedgerIntegrityRules.WithinTransactionCap(passed, 1, height), height, now);
+        }
+
+        /// <summary>Proposals until <paramref name="all"/> are in one (each proposal's rows then leave the pool, as a block takes them): the proposal they are in, or 0 after <paramref name="most"/>.</summary>
+        private static async Task<int> ProposalTheyAreIn(IReadOnlyCollection<Transaction> all, int most)
+        {
+            var waiting = all.Select(t => t.Hash).ToHashSet();
+            for (var proposal = 1; proposal <= most; proposal++)
+            {
+                var chosen = await Proposed();
+                waiting.ExceptWith(chosen.Select(t => t.Hash));
+                if (waiting.Count == 0) return proposal;
+                foreach (var t in chosen) TransactionData.GetPool().DeleteManySafe(x => x.Hash == t.Hash); // a block takes them
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+            }
+            return 0;
+        }
+
+        /// <summary>
+        /// Full blocks of valid token transfers that pay little and read little, older than two larger mints, which pay less for
+        /// their reads: one place in eight among the readers goes by the rest lane's own turns, where each contract has its own,
+        /// so the mints come up beside them: in the first proposal here, where by price alone they waited for the second. 350
+        /// transfers of one token, and 280 of 35 tokens, beside a block that checks 200.
+        /// </summary>
+        [Theory]
+        [InlineData(1, 350)]
+        [InlineData(35, 8)]
+        public async Task LargerMints_ComeUpBesideFullBlocksOfCheapTokenTransfers(int tokens, int each)
+        {
+            try
+            {
+                ClockStandsStill();
+                ContractReadRules();
+                await Start();
+                MempoolSizeUtility.MaxCandidatesCheckedPerBlock = 200;
+                var now = Now;
+                var n = 0;
+                foreach (var uid in Enumerable.Range(1, tokens).Select(TokenUid))
+                {
+                    Token(uid);
+                    for (var i = 0; i < each; i++, n++)
+                        Assert.True(await PeerTakes(Transfer(Holder(uid), uid, AKey().Address, now - 300 + n % 100)));
+                }
+                var mints = new[] { AMint(heavy: true, now - 20), AMint(heavy: true, now - 19) };
+                foreach (var m in mints) Assert.True(await PeerTakes(m));
+                Assert.True(tokens * each > MempoolSizeUtility.MaxCandidatesCheckedPerBlock); // more than a block of them
+
+                Assert.Equal(1, await ProposalTheyAreIn(mints, 3));
+            }
+            finally { RestoreLanes(); }
+        }
+
+        /// <summary>A payment carrying an ordinary contract body, at <paramref name="feeTimes"/> the smallest fee, judged and put in the pool as a peer's is.</summary>
+        private static async Task<Transaction> APaymentCarryingABody(int feeTimes, long at)
+        {
+            var from = Funded();
+            var uid = NewContractUid();
+            var tx = new Transaction
+            {
+                FromAddress = from.Address, ToAddress = AKey().Address, Amount = (0.1M).ToNormalizeDecimal(), Nonce = 0, TransactionType = TransactionType.TX, Timestamp = at,
+                Data = JsonConvert.SerializeObject(new { Data = VbtcTestContracts.BuildContractData(uid, from.Address, null, name: "Plain") }),
+            };
+            tx.Fee = FeeCalcService.CalculateTXFee(tx) * feeTimes;
+            tx.Build();
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, from.Priv, from.Pub);
+            var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
+            Assert.True(ok, why);
+            Pooled(tx);
+            MempoolEvictionUtility.NoteInserted(tx);
+            return tx;
+        }
+
+        /// <summary>
+        /// A larger mint behind 100 payments carrying ordinary code, the pool filled up again before every proposal with new
+        /// ones paying twice as much: they are always better paid for their reads, and fill the allowance (53 a block here).
+        /// The places by turn take the rows this node has seen longest, so the mint comes up once those before it are gone:
+        /// about 100 / (53 / 8), some 15 proposals (12 when this was written). By price alone it was not in within 60.
+        /// </summary>
+        [Fact]
+        public async Task AReaderBehindManyBetterPaid_ComesUpWithinABoundedNumberOfProposals()
+        {
+            var allowance = Globals.MaxBlockContractReadWork;
+            try
+            {
+                ClockStandsStill();
+                ContractReadRules();
+                await Start();
+                Globals.MaxBlockContractReadWork = 3_000_000; // 53 of the payments a block, and the mint fits what is left at the eighth place
+                var now = Now;
+                for (var i = 0; i < 100; i++) await APaymentCarryingABody(1, now - 300 + i);
+                var mint = AMint(heavy: true, now - 100);
+                Assert.True(await PeerTakes(mint));
+                var n = 0;
+                var proposal = 0;
+                for (var p = 1; p <= 20 && proposal == 0; p++)
+                {
+                    var chosen = await Proposed();
+                    if (chosen.Any(t => t.Hash == mint.Hash)) { proposal = p; break; }
+                    foreach (var t in chosen) TransactionData.GetPool().DeleteManySafe(x => x.Hash == t.Hash); // a block takes them
+                    for (var i = 0; i < chosen.Count; i++) await APaymentCarryingABody(2, Now - 50 + n++ % 40); // newer, better paid
+                    MempoolEvictionUtility.InvalidateAdmissionStats();
+                }
+                Assert.InRange(proposal, 1, 20);
+            }
+            finally { Globals.MaxBlockContractReadWork = allowance; RestoreLanes(); }
+        }
+
+        /// <summary>
+        /// A reader given its place by the lane's turns that does not fit what is left of the allowance (here a mint read larger
+        /// than the whole allowance, which was lowered after it was admitted) waits for a later block unread and with no full
+        /// check, and takes none of the allowance: the transfers and a small mint behind it are proposed.
+        /// </summary>
+        [Fact]
+        public async Task AReaderGivenItsTurnThatDoesNotFit_WaitsUnread_AndTheRestOfTheAllowanceGoesToOthers()
+        {
+            var allowance = Globals.MaxBlockContractReadWork;
+            try
+            {
+                ClockStandsStill();
+                ContractReadRules();
+                await Start();
+                var now = Now;
+                var uid = TokenUid(1);
+                Token(uid);
+                var transfers = new List<Transaction>();
+                for (var i = 0; i < 300; i++)
+                {
+                    var tx = Transfer(Holder(uid), uid, AKey().Address, now - 300 + i % 100);
+                    Assert.True(await PeerTakes(tx));
+                    transfers.Add(tx);
+                }
+                var large = AMint(heavy: true, now - 20);
+                Assert.True(await PeerTakes(large));
+                var small = AMint(heavy: false, now - 10);
+                Assert.True(await PeerTakes(small));
+                var largeUnits = ContractAdmissionReads.BlockUnitsOf(large.Hash);
+                Assert.NotNull(largeUnits);
+                Globals.MaxBlockContractReadWork = largeUnits!.Value; // nine tenths of it is the producer's allowance: the large mint no longer fits
+                var checkedInFull = CountFullChecks(t => t.Hash == large.Hash);
+
+                var chosen = (await Proposed()).Select(t => t.Hash).ToHashSet();
+
+                Assert.Contains(small.Hash, chosen);
+                Assert.All(transfers, t => Assert.Contains(t.Hash, chosen));
+                Assert.DoesNotContain(large.Hash, chosen);
+                Assert.Equal(0, checkedInFull());
+                Assert.True(InPool(large));
+            }
+            finally { Globals.MaxBlockContractReadWork = allowance; RestoreLanes(); }
+        }
+
         /// <summary>
         /// From the read allowance's height a Recover(), a heartbeat and a validator registration carrying no contract code keep
         /// their place in the priority lane; one carrying code takes its turn with the rest lane's readers.

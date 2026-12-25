@@ -948,6 +948,29 @@ namespace VerifiedXCore.Data
             }).OrderBy(x => x.price).Select(x => x.tx).ToList();
         }
 
+        /// <summary>
+        /// The rest lane's readers in the order a proposal offers them: by what each pays for its reads (<paramref name="byPrice"/>,
+        /// BestPaidReadsFirst), but one place in MempoolSizeUtility.MarkedRowsLookEvery goes to the first not placed yet in the
+        /// lane's own turns (<paramref name="byTurn"/>, MempoolSizeUtility.TakeInTurns, where each contract has its own and half
+        /// of the places go to what this node has seen longest), so that a transaction at the usual fee still comes up beside many
+        /// better paid ones. A better fee still goes first. A reader's wait is then at most about the readers that came before it
+        /// divided by an eighth of the readers a block takes: 3,000 waiting before it are about 110 blocks. One given its place by
+        /// the turns that does not fit what is left of the allowance waits unread (PoolContractReads.Leaves) and takes none of it.
+        /// </summary>
+        internal static List<Transaction> WithTurnsAmongPrices(List<Transaction> byPrice, List<Transaction> byTurn)
+        {
+            var (price, turn, merged) = (new Queue<Transaction>(byPrice), new Queue<Transaction>(byTurn), new List<Transaction>(byPrice.Count));
+            var put = new HashSet<Transaction>(ReferenceEqualityComparer.Instance);
+            while (merged.Count < byPrice.Count)
+            {
+                // Both hold the same rows, so the one asked has a row not placed yet while any is left.
+                var from = merged.Count % MempoolSizeUtility.MarkedRowsLookEvery == MempoolSizeUtility.MarkedRowsLookEvery - 1 ? turn : price;
+                while (from.Count > 0 && !put.Add(from.Peek())) from.Dequeue();
+                merged.Add(from.Dequeue());
+            }
+            return merged;
+        }
+
         /// <summary>The clock a proposal's checking time is read by, in milliseconds (ProcessTxPool). Replaceable for tests.</summary>
         internal static Func<long> ProposalMilliseconds = () => Environment.TickCount64;
 
@@ -1324,7 +1347,7 @@ namespace VerifiedXCore.Data
                 if (readersOrder == null || readersOrdered != readers.Count)
                 {
                     var started = ProposalMilliseconds();
-                    readersOrder = BestPaidReadsFirst(readers.ToList(), proposedHeight); // equal prices keep the lane's turns
+                    readersOrder = WithTurnsAmongPrices(BestPaidReadsFirst(readers.ToList(), proposedHeight), readers); // equal prices keep the lane's turns
                     readersOrdered = readers.Count;
                     budget.Took(lane, ProposalMilliseconds() - started);
                 }
