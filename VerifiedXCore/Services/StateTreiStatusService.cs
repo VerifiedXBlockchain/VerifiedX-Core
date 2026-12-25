@@ -75,10 +75,7 @@ namespace VerifiedXCore.Services
                 }
 
                 var col = db.GetCollection<StateTreiStatus>(COLLECTION_NAME);
-                
-                // Delete any existing record first
-                col.DeleteAll();
-
+                var before = col.FindOne(x => true);
                 var status = new StateTreiStatus
                 {
                     Id = 1,
@@ -88,8 +85,19 @@ namespace VerifiedXCore.Services
                     LastFailureReason = null
                 };
 
-                col.Insert(status);
-                StoreCheckpoint.Require(db);
+                try { ReplaceRecord(db, col, status); }
+                catch
+                {
+                    // What this process reads, and what a failure recorded after this copies its stops from, is the earlier
+                    // record. A node that ends before that reaches the disk comes back synced, as the state is.
+                    if (before == null) col.Delete(status.Id);
+                    else
+                    {
+                        col.Upsert(before);
+                        col.DeleteMany(x => x.Id != before.Id);
+                    }
+                    throw;
+                }
                 // The marks a rebuild or restore lifts are gone: so is the in-process outvoted mark, and the state is applied
                 // through the height it was marked synced at.
                 Volatile.Write(ref _outvotedInProcess, null);

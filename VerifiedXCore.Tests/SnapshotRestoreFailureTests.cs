@@ -136,6 +136,46 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The state's stops go only with a synced record that is on disk. When that is not known, this process and the next
+        /// start still find them, also after another failure was recorded.
+        /// </summary>
+        [Fact]
+        public void ASyncedRecordThatIsNotOnDisk_KeepsTheStopsOfTheOneBefore()
+        {
+            StateTreiStatusService.SetRestoreDestroyed(true);
+            StateTreiStatusService.SetRebuildStarted();
+            StateTreiStatusService.SetIncompleteApply("test");
+            var priorDurable = StoreCheckpoint.DurableWait;
+            StoreCheckpoint.DurableWait = TimeSpan.FromMilliseconds(200);
+            Action? release = null;
+            WatchedStore.Over(DbContext.DB_AccountStateTrei, (call, collection) =>
+            {
+                if (collection == "state_trei_status" && call is "Upsert" or "Insert") release ??= NodeShutdownTests.HoldTheLogWriter(DbContext.DB_AccountStateTrei);
+            });
+            void StopsAreThere()
+            {
+                var status = StateTreiStatusService.GetStatus()!;
+                Assert.Equal((false, true, true, true), (status.IsSynced, status.RestoreDestroyed, status.RebuildInProgress, status.IncompleteApply));
+            }
+            try
+            {
+                Assert.False(StateTreiStatusService.SetSynced(7));
+                Assert.NotNull(release);
+                StopsAreThere();
+                StateTreiStatusService.SetFailed("another failure");
+                StopsAreThere();
+            }
+            finally { StoreCheckpoint.DurableWait = priorDurable; release?.Invoke(); }
+            Assert.Null(StoreCheckpoint.OnDisk(DbContext.DB_AccountStateTrei));
+            DbContext.CloseDB();
+            DbContext.Initialize();
+            StopsAreThere();
+            Assert.Equal("another failure", StateTreiStatusService.GetStatus()!.LastFailureReason);
+            Assert.True(StateTreiStatusService.SetSynced(7));
+            Assert.True(StateTreiStatusService.IsSynced());
+        }
+
+        /// <summary>
         /// A restore brings the withdrawal store back as the slot held it: it does not clear a rebuild left unfinished
         /// (blocks stay held until a rebuild finishes).
         /// </summary>
