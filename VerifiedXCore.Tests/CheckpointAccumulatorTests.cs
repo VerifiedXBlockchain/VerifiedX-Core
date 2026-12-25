@@ -1,7 +1,10 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using LiteDB;
+using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Data;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
@@ -130,6 +133,52 @@ namespace VerifiedXCore.Tests
             Write(Gate + 3, new string('b', chars));
             Assert.InRange(MostKeptDuring(() => Assert.Equal(value, CheckpointAccumulator.BringTo(Gate + 10))), 0, half);
             Assert.Equal(chars, Account("xLong000").StateRoot.Length);
+        }
+
+        /// <summary>
+        /// Each checkpoint reads the rows written since the one before, the rows under each of their keys, and one part of the kept
+        /// value: none of it leaves anything in memory for the keys or heights it looked for.
+        /// </summary>
+        [Fact]
+        public async Task EachCheckpointsKeysAndHeights_LeaveNothingBehind()
+        {
+            Checkpoint(Gate);
+            var built = CheckpointAccumulator.BuiltWholeForTests;
+            await DbQueryTests.KeepsNothing(20, i =>
+            {
+                At(Gate + 10 * i + 3, () =>
+                {
+                    for (var n = 0; n < 5; n++) StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = $"xK{i}-{n}", Balance = 1M });
+                });
+                Assert.Equal(21 + 5 * (i + 1), Checkpoint(Gate + 10 * (i + 1)).Rows);
+            });
+            Assert.Equal(built, CheckpointAccumulator.BuiltWholeForTests);
+        }
+
+        /// <summary>
+        /// The finality votes a commitment reads are those from a floor that moves with each checkpoint, in the format with the
+        /// set hash and in the one below it: each reads the votes from its own floor, and leaves nothing in memory for it.
+        /// </summary>
+        [Theory]
+        [InlineData(Gate)]
+        [InlineData(long.MaxValue)]
+        public async Task EachCheckpointsVoteFloor_IsTheOneRead_AndLeavesNothingBehind(long setHashFrom)
+        {
+            Globals.CommitmentAccumulatorHeight = setHashFrom;
+            var db = BtcAttestStore.Db;
+            // A final checkpoint far ahead: the floor is then the last epochs kept, one further at every checkpoint.
+            db.GetCollection<FinalityCheckpointRow>(Finality.CheckpointsCollection).Insert(new FinalityCheckpointRow { Epoch = 1_000, Final = true });
+            db.GetCollection<FinalityVoteRow>(Finality.VotesCollection).InsertBulk(Enumerable.Range(0, 200).Select(e => new FinalityVoteRow { Id = $"{e}|xV", TargetEpoch = e }));
+            var floors = new HashSet<long>();
+            var first = setHashFrom == Gate ? Gate : Gate + 700;             // floors of its own: one the other case read is kept already
+            await DbQueryTests.KeepsNothing(60, i =>
+            {
+                var checkpoint = first + 10 * i;
+                var floor = Finality.LiveVoteFloor(checkpoint);
+                floors.Add(floor);
+                Assert.Equal(21 + 1 + (200 - floor), CheckpointCommitment.Compute(checkpoint, "").Rows);
+            });
+            Assert.Equal(63, floors.Count);
         }
 
         /// <summary>
