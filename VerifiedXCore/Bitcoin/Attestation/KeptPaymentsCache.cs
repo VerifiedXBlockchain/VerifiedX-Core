@@ -164,8 +164,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 ClearBlock();
                 foreach (var set in _withViews) set.Last = null;
                 _withViews.Clear();
+                // And what each kept set worked out of the vault's own keys (KeptSet.Own): the key scripts twice over, not counted in the
+                // limit, 78 MB for 100 vaults of 2,000 keys. Worked out again in the next block that matches the vault's rows.
+                foreach (var entry in _byVault.Values) if (entry.Set != null) entry.Set.Own = null;
             }
         }
+
+        /// <summary>Tests only: how many kept sets hold what they worked out of their vault's own keys.</summary>
+        internal static int SetsHoldingOwnKeysForTests { get { lock (Gate) return _byVault.Values.Count(e => e.Set?.Own != null); } }
 
         /// <summary>
         /// The sets holding the views of their last destination (<see cref="KeptSet.Last"/>), let go when the block ends, and each as soon as

@@ -81,6 +81,29 @@ namespace VerifiedXCore.Tests
             Assert.False(weak.IsAlive, "the first vault's set, let go of, is still held with its views until the block ends");
         }
 
+        /// <summary>
+        /// What a kept set worked out of its vault's own keys (the key scripts twice over, which the cache's limit does not count) is let go
+        /// when the block ends, while the set itself stays kept; the next block works it out again, to the same views.
+        /// </summary>
+        [Fact]
+        public async Task AKeptSetsSumsOfTheVaultsOwnKeys_AreLetGoWhenTheBlockEnds()
+        {
+            await Start();
+            var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+            var destination = "0014" + new string('d', 40);
+            KeptTo(vault.Uid, 5, destination, Tip, 0);
+            KeptPaymentsCache.ClearForTests();
+            var own = BtcAttestStore.ScriptRowsForVault(vault.Uid).Select(k => k.ScriptHex).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var set = KeptPaymentsCache.PackedSeenSince(vault.Uid, 0, Tip + 1, null);
+            var views = KeptPaymentsCache.Reduced(set, destination, own);
+            Assert.Equal(1, KeptPaymentsCache.SetsHoldingOwnKeysForTests);
+            KeptPaymentsCache.BlockEnded();
+            Assert.Equal(0, KeptPaymentsCache.SetsHoldingOwnKeysForTests);
+            Assert.Same(set, KeptPaymentsCache.PackedSeenSince(vault.Uid, 0, Tip + 2, null)); // the payments stay kept
+            Assert.Equal(views.Select(v => string.Join(",", v.Outputs.Select(o => $"{o.ScriptHex}:{o.Sats}"))),
+                KeptPaymentsCache.Reduced(set, destination, own).Select(v => string.Join(",", v.Outputs.Select(o => $"{o.ScriptHex}:{o.Sats}"))));
+        }
+
         /// <summary>A large vault with two held rows marked at two heights, and payments written since each mark; its rows tried at a block's start.</summary>
         private async Task<(string Outcome, long Claims, long Peak, int HeldAfter)> MarkedRowsTried(long? blockLimit)
         {
