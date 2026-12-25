@@ -660,6 +660,7 @@ namespace VerifiedXCore.Tests
             using var room = new FewPlaces(owner.Address) { Paid = 0M };
             EveryPlaceTaken();
             var (perLeader, prior) = (FrostSessionStorage.MaxDkgStartsAskedForFeePerLeader, FrostSessionStorage.MaxDkgStartsAskedForFee);
+            Assert.True(perLeader >= FrostMPCService.MaxCreationAttempts(512), "a creation's own later starts push out its earlier ones");
             FrostSessionStorage.MaxDkgStartsAskedForFee = 300;
             try
             {

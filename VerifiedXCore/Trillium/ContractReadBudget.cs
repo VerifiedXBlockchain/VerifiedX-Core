@@ -303,7 +303,10 @@ namespace VerifiedXCore.Trillium
         /// Whether a read on this flow now is this node's own: its wallet, an API request, another node or a shop asks for it, and nothing
         /// waits for it to answer as on every node. Not in a block's judgement or apply, nor in a transaction's.
         /// </summary>
-        internal static bool ReadsForItself => Live == null && ContractClock.BlockHeight == null && ContractReadBudget.Active == null;
+        internal static bool ReadsForItself => !ReadsForTheChain && ContractReadBudget.Active == null;
+
+        /// <summary>Whether a transaction or a block is judged or applied on this flow, or something is read as they read it.</summary>
+        internal static bool ReadsForTheChain => Live != null || ContractClock.BlockHeight != null;
 
         /// <summary>
         /// Whether a block is being judged or applied on this flow, or what must read as they do (<see cref="Suspend"/>): a transaction
