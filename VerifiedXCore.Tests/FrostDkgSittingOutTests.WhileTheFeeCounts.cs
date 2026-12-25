@@ -97,7 +97,7 @@ namespace VerifiedXCore.Tests
             }
             private void BlocksPass(int count) => (_seconds, Globals.LastBlock) = (0, new Block { Height = Globals.LastBlock.Height + count });
             private int _seconds;                                                                // since the last block
-            private void SecondsPass(int count)
+            public void SecondsPass(int count)
             {
                 if ((_seconds += count) < 12) return;
                 var rest = _seconds - 12;
@@ -176,14 +176,16 @@ namespace VerifiedXCore.Tests
                 var starts = signed is { } count ? Delegated(count) : null;
                 starts?.ForEach(start => start.StartTimestamp += SignedFor - FrostSessionStorage.DKG_START_MAX_AGE_SECONDS);
                 return FrostMPCService.CoordinateDKGCeremony("c", "xOwner", All, 51, preSignedAuths: starts, participantShortfall: k => k >= NeededNow ? null : $"Only {k} of the {NeededNow} needed",
-                    priorityFee: Chosen, payPriorityFee: () =>
-                    {
-                        if (!CanPay) return Task.FromResult(false);
-                        Paid++;
-                        BlocksPass(2);
-                        _paidAt = Globals.LastBlock.Height;
-                        return Task.FromResult(true);
-                    });
+                    priorityFee: Chosen, payPriorityFee: Pays);
+            }
+
+            public Task<bool> Pays()
+            {
+                if (!CanPay) return Task.FromResult(false);
+                Paid++;
+                BlocksPass(2);
+                _paidAt = Globals.LastBlock.Height;
+                return Task.FromResult(true);
             }
         }
 
@@ -852,6 +854,43 @@ namespace VerifiedXCore.Tests
             Assert.Equal((network.Needed, 3, 1), (run.Result!.ParticipantAddresses.Count, run.Attempts, network.Paid));
             Assert.DoesNotContain(network.Asked, asked => asked.Overlaps(known));
             Assert.Equal(new[] { 0, known.Count, known.Count }, network.Held.Select(held => held.Count(known.Contains)));
+        }
+
+        /// <summary>
+        /// One more validator is needed than the floor can lose. Two take every start beside an attempt and refuse their own in turn; the third is full for a
+        /// while. They do not keep it from being asked: holding a place brings none of them back before it.
+        /// </summary>
+        [Theory]
+        [InlineData(false, 10)]
+        [InlineData(false, 30)]
+        [InlineData(true, 10)]
+        [InlineData(true, 20)]
+        public async Task TwoThatHoldPlacesAndRefuseInTurn_KeepNoOtherFromBeingAsked(bool rekey, int freeAfter)
+        {
+            using var network = new Timed(20, slow: 0);
+            var (refuse, full, since, held) = (network.All.Take(2).Select(v => v.ValidatorAddress).ToList(), network.All[2].ValidatorAddress, Globals.LastBlock.Height, new List<string>());
+            FrostMPCService.PlacesHeldForTests = at => held = at.Select(v => v.ValidatorAddress).ToList();
+            FrostMPCService.AttemptRunnerForTests = (uid, _, participants, _, _) =>
+            {
+                var (attempt, here) = (new FrostMPCService.DkgAttempt { Error = "failed" }, participants.Select(p => p.ValidatorAddress).ToList());
+                void Refuses(string address, string why) { attempt.Failed[address] = why; attempt.Busy.Add(address); }
+                var hasRoom = Globals.LastBlock.Height >= since + freeAfter;
+                if (!rekey && network.Paid == 0) here.ForEach(address => Refuses(address, FrostMPCService.PriorityFeeNeededFailure));
+                else if (here.Contains(full)) { if (!hasRoom) Refuses(full, "refused the DKG start (HTTP 429)"); }
+                else if (here.FirstOrDefault(refuse.Contains) is { } one) Refuses(one, "refused the DKG start (HTTP 429)");
+                foreach (var address in held.Where(address => refuse.Contains(address) || (address == full && hasRoom))) { attempt.HadRoom.Add(address); attempt.TookPlace.Add(address); }
+                attempt.KeepPlaces.UnionWith(here);
+                network.SecondsPass(5);
+                if (attempt.Failed.Count == 0) attempt.Result = new FrostDKGResult { TaprootAddress = "tb1q" + uid, ParticipantAddresses = here };
+                return Task.FromResult(attempt);
+            };
+            try
+            {
+                var run = await FrostMPCService.CoordinateDKGCeremony("c", "xOwner", network.All, 51, participantShortfall: n => n >= network.Needed ? null : $"Only {n} of {network.Needed}",
+                    rekeyOf: rekey ? "vault" : null, payPriorityFee: rekey ? null : () => { since = Globals.LastBlock.Height; return network.Pays(); });
+                Assert.True(run.Result != null, $"{run.Error} after {run.Attempts} attempts and {Globals.LastBlock.Height - since} blocks");
+            }
+            finally { FrostMPCService.AttemptRunnerForTests = null; }
         }
 
         /// <summary>No fee, no place: a creation that found room holds none at those that sit out, however long it takes.</summary>

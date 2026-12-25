@@ -484,47 +484,6 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Six validators, five needed, six signed starts. xL0 is full throughout, and xL1 at its network's most for the first two after the fee. They are asked in
-        /// turns, and xL1 has room beside the start that xL0 refuses: it holds a place since, and is the one that the last start goes to.
-        /// </summary>
-        [Fact]
-        public async Task OneThatHoldsAPlace_IsAskedBeforeOneThatHasJustRefused()
-        {
-            var owner = FundedKey();
-            using var room = new FewPlaces(owner.Address) { Paid = 0M };
-            using var waits = new Waits();
-            var all = Enumerable.Range(0, 6).Select(i => new VBTCValidator { ValidatorAddress = $"xL{i}", IPAddress = "127.0.0.1" }).ToList();
-            var held = new List<string>();
-            FrostMPCService.PlacesHeldForTests = at => held = at.Select(v => v.ValidatorAddress).ToList();
-            try
-            {
-                using var attempts = new EachAttempt((n, participants) =>
-                {
-                    var attempt = new FrostMPCService.DkgAttempt { Error = "start" };
-                    var here = participants.Select(p => p.ValidatorAddress).ToList();
-                    attempt.KeepPlaces.UnionWith(here);
-                    if (n >= 5 && held.Contains("xL1")) { attempt.TookPlace.Add("xL1"); attempt.HadRoom.Add("xL1"); }
-                    foreach (var address in here)
-                    {
-                        var full = address == "xL0" || (address == "xL1" && room.Paid > 0M && n <= 4);
-                        if (full) attempt.Failed[address] = "refused the DKG start (HTTP 429)";
-                        else if (room.Paid == 0M) attempt.Failed[address] = FrostMPCService.PriorityFeeNeededFailure;
-                        if (full && address == "xL1") attempt.AtItsMost.Add(address);
-                    }
-                    attempt.Busy.UnionWith(attempt.Failed.Keys);
-                    return attempt.Failed.Count == 0 ? null : attempt;
-                });
-                var uid = FrostDkgAttestation.NewContractUid(owner.Address);
-                var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, all, 51, participantShortfall: n => n >= 5 ? null : $"Only {n} of 5",
-                    payPriorityFee: () => { room.Paid = FrostSessionStorage.DkgPriorityFeePerPlace; return Task.FromResult(true); },
-                    preSignedAuths: SignedBeforehand(owner, uid, CoordinatorKeyFor(uid)).Take(6).ToList());
-                Assert.True(run.Result != null, $"{run.Error} {string.Join(" | ", attempts.Asked.Select(a => string.Join(",", a.Select(x => x[2..]))))}");
-                Assert.Equal(new[] { "xL1", "xL2", "xL3", "xL4", "xL5" }, run.Result!.ParticipantAddresses.OrderBy(a => a, StringComparer.Ordinal));
-            }
-            finally { FrostMPCService.PlacesHeldForTests = null; }
-        }
-
-        /// <summary>
         /// The priority fee counts for some blocks only. A creation that must wait for a place of this node's waits before it pays the fee, and
         /// its start follows the fee at once.
         /// </summary>

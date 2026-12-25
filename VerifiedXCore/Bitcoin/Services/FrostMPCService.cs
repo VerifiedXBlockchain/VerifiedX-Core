@@ -802,12 +802,10 @@ namespace VerifiedXCore.Bitcoin.Services
             (int Turn, int Times, int Since) ComesBack(string address, DkgSitsOut why, int since)
             {
                 var full = why == DkgSitsOut.StayedFull;
-                // One that had room for a start beside the last attempt holds a place for the next: asked with another that refused, it had to be asked again.
-                var first = full && hadRoomLast.Contains(address);
-                if (fewAttempts) return (Array.IndexOf(order, why), first ? -1 : 0, full ? since : -since);
+                if (fewAttempts) return (Array.IndexOf(order, why), 0, full ? since : -since);
                 // All together once two starts were refused since a wait for a place that is still not free: asked one by one between such waits, they used
                 // up the attempts before it was. Not sooner, nor after that: with them come those that fail next, and each of them costs an attempt.
-                return full && (atItsMost.Count == 0 || (refusedSinceAWait ?? 0) < 2) ? (Array.IndexOf(order, why), first ? -1 : stayedFull.GetValueOrDefault(address), -since) : (Array.IndexOf(order, why), first ? -1 : 0, 0);
+                return full && (atItsMost.Count == 0 || (refusedSinceAWait ?? 0) < 2) ? (Array.IndexOf(order, why), stayedFull.GetValueOrDefault(address), -since) : (Array.IndexOf(order, why), 0, 0);
             }
             // Once the fee is paid, a wait for places ends two blocks before validators stop counting it, with the starts that are left still to be sent:
             // made after that, they are refused one after another by every validator without a free place.
