@@ -56,8 +56,6 @@ namespace VerifiedXCore.Data
         public long Bytes { get; private set; }
         /// <summary>What a registration claims, as the producer keys it (TransactionData.ClaimOf), empty for any other.</summary>
         public string NameClaim { get; }
-        /// <summary>The Bitcoin address a BTC name create or transfer gives its name to (TransactionData.BtcNameTargetAddress), null for any other.</summary>
-        public string? BtcNameAddress { get; }
         /// <summary>The reserve call the pool's passes tell apart (MempoolSizeUtility.ReserveCallOf), empty for any other.</summary>
         public string ReserveCall { get; }
         /// <summary>The offence a piece of evidence records (SlashingEvidence.PendingOf), null for any other.</summary>
@@ -104,8 +102,6 @@ namespace VerifiedXCore.Data
             WithdrawalCount = Safe(() => BlockWithdrawalCap.CountOf(tx), 0);
             Bytes = MempoolSizeUtility.CandidateBytes(tx);
             NameClaim = Safe(() => TransactionData.ClaimOf(tx), "");
-            BtcNameAddress = tx.TransactionType == TransactionType.ADNR && TransactionData.BtcNameTargetField(Clock.Function) is { } btcField
-                ? Safe(() => ConsensusData.TextOf(tx.Data, btcField), null) : null;
             ReserveCall = Safe(() => MempoolSizeUtility.ReserveCallOf(tx), "");
             Evidence = tx.TransactionType == TransactionType.VALIDATOR_EVIDENCE ? Safe(() => SlashingEvidence.PendingOf(tx), null) : null;
             StalledReport = tx.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT

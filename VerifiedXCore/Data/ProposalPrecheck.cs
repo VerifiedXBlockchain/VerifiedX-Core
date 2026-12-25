@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Models;
 using VerifiedXCore.Privacy;
 using VerifiedXCore.Services;
@@ -79,10 +78,6 @@ namespace VerifiedXCore.Data
                 return byTheClock;
             if (CallsAPausedToken(tx, facts))
                 return "its token contract is paused";
-            // A name, a Bitcoin address or a shop URL it claims that the state holds already (one registration mined takes them
-            // from every sender claiming them): the full check refuses it, with the same look-up, one indexed row.
-            if (ClaimTaken(tx, facts) is { } taken)
-                return taken;
             // A creation of a contract the state already holds (another's, a burned one's, a watched vault's, one minted): the
             // full check refuses it before any code is read (LedgerIntegrityRules.CreationRefusedByState), read once a contract and sender.
             if (CreationRefused(tx, facts) is { } created)
@@ -102,30 +97,6 @@ namespace VerifiedXCore.Data
             tx.FromAddress.StartsWith("xRBX") && tx.TransactionType is TransactionType.TX or TransactionType.RESERVE or TransactionType.NFT_TX
                 or TransactionType.FTKN_TX or TransactionType.TKNZ_TX or TransactionType.SC_TX or TransactionType.VBTC_V2_TRANSFER
             && !(tx.TransactionType == TransactionType.RESERVE && facts.Clock.Function is "Register()" or "CallBack()" or "Recover()");
-
-        /// <summary>
-        /// Why the full check refuses a create of a name or a shop, or a BTC name transfer, for what it claims that the state holds
-        /// already (TransactionValidatorService.AdnrNameTakenRefusal and its siblings), or null: the name or URL from its claim
-        /// (TransactionData.ClaimedText; the lists compare without regard to case), the Bitcoin address from its facts.
-        /// </summary>
-        private string? ClaimTaken(Transaction tx, CandidateFacts facts)
-        {
-            if (tx.TransactionType == TransactionType.ADNR && !Globals.BadADNRTxList.Contains(tx.Hash))
-            {
-                var name = TransactionData.ClaimedText(facts.NameClaim, "adnr|");
-                switch (facts.Clock.Function)
-                {
-                    case "AdnrCreate()" when name != null && Adnr.GetAdnr() is { } names:
-                        return TransactionValidatorService.AdnrNameTakenRefusal(names, name, _height);
-                    case "BTCAdnrCreate()" or "BTCAdnrTransfer()" when BitcoinAdnr.GetBitcoinAdnr() is { } btcNames:
-                        return (facts.Clock.Function == "BTCAdnrCreate()" && name != null ? TransactionValidatorService.BtcNameTakenRefusal(btcNames, name) : null)
-                            ?? (facts.BtcNameAddress is { } address ? TransactionValidatorService.BtcAddressNamedRefusal(btcNames, address) : null);
-                }
-            }
-            if (tx.TransactionType == TransactionType.DSTR && facts.Clock.Function == "DecShopCreate()" && TransactionData.ClaimedText(facts.NameClaim, "dstr|") is { } url)
-                return TransactionValidatorService.ShopUrlTakenRefusal(url);
-            return null;
-        }
 
         private string? CreationRefused(Transaction tx, CandidateFacts facts)
         {

@@ -853,11 +853,8 @@ namespace VerifiedXCore.Data
 
         /// <summary>The Bitcoin address a BTC name create or transfer gives a name to; null for any other call.</summary>
         internal static string? BtcNameTargetAddress(string? function, JObject call) =>
-            BtcNameTargetField(function) is { } field ? (string?)call[field] : null;
-
-        /// <summary>The field of a BTC name create or transfer that holds the Bitcoin address it gives a name to; null for any other call.</summary>
-        internal static string? BtcNameTargetField(string? function) =>
-            function == "BTCAdnrCreate()" ? "BTCAddress" : function == "BTCAdnrTransfer()" ? "BTCToAddress" : null;
+            function == "BTCAdnrCreate()" ? (string?)call["BTCAddress"]
+            : function == "BTCAdnrTransfer()" ? (string?)call["BTCToAddress"] : null;
 
         /// <summary>
         /// Of the pool's ADNR transactions naming one name, or DSTR transactions naming one shop URL (any case), the one this
@@ -882,17 +879,6 @@ namespace VerifiedXCore.Data
         /// </summary>
         internal static string ClaimOf(Transaction t) => string.IsNullOrEmpty(t.Data) ? ""
             : t.TransactionType == TransactionType.ADNR ? ClaimedNames.Of(t.Data) : t.TransactionType == TransactionType.DSTR ? ClaimedShops.Of(t.Data) : "";
-
-        /// <summary>
-        /// The text a claim of <see cref="ClaimOf"/> of the kind ("adnr|" or "dstr|") names, in lowercase; null for a claim of another
-        /// kind, or for one that may be told by its digest (64 capital hex digits, or digits alone), whose text is not kept.
-        /// </summary>
-        internal static string? ClaimedText(string claim, string kind)
-        {
-            if (!claim.StartsWith(kind, StringComparison.Ordinal) || claim.Length == kind.Length) return null;
-            var text = claim[kind.Length..];
-            return text.Length == 64 && text.All(c => c is >= '0' and <= '9' or >= 'A' and <= 'F') ? null : text;
-        }
 
         internal static readonly WaitingDataReads ClaimedNames = new(static data => Claim("adnr|", ConsensusData.TextOf(data, "Name")));
         internal static readonly WaitingDataReads ClaimedShops = new(static data => Claim("dstr|", ConsensusData.TextOf(data, "DecShop", "DecShopURL")));
