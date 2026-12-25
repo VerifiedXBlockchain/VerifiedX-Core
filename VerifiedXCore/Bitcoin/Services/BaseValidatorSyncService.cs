@@ -249,6 +249,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var changePoint = VerifiedXCore.Services.ValidatorSeats.ChangePointAtOrBelow(tip);
             if (changePoint < 0 || req.VfxBlockHeight != changePoint) return (null, "VfxBlockHeight is not the seats' current change point");
             if (tip - changePoint < BaseSignerSetPolicy.SettleBlocks) return (null, "The change point is not settled yet");
+            if (BaseSignerSetPolicy.BeforeTheFirstChangeV6(changePoint)) return (null, "The list is first changed at the change point after the V6 height");
             if (BaseBridgeAttestationService.NotReadyToAttest() is { } notReady) return (null, notReady);
             var add = (req.TargetAddresses ?? Array.Empty<string>()).Select(t => (t ?? "").Trim().ToLowerInvariant()).ToArray();
             var remove = (req.RemoveAddresses ?? Array.Empty<string>()).Select(t => (t ?? "").Trim().ToLowerInvariant()).ToArray();
@@ -1112,7 +1113,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (eta == null) return;
             var step = PendingStep(eta.Value, TimeUtil.GetTime());
             if (step == V6Step.Execute) await SubmitAsync("executeValidatorChange", Array.Empty<object>(), BaseBridgeService.CONTRACT_ABI_V6);
-            if (step != V6Step.Propose) return;
+            if (step != V6Step.Propose || BaseSignerSetPolicy.BeforeTheFirstChangeV6(changePoint)) return;
 
             var contacts = BaseSignerSetPolicy.SeatContactsV6(tip);
             var target = BaseSignerSetPolicy.TargetV6(changePoint, tip + 1, contacts);

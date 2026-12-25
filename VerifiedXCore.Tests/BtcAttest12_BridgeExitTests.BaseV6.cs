@@ -23,6 +23,7 @@ namespace VerifiedXCore.Tests
         private sealed class V6From : IDisposable
         {
             private readonly long _prior = Globals.BaseBridgeV6Height;
+            /// <summary>The list is first changed at the change point after it: from 0, at the one these tests have at block 1.</summary>
             public V6From(long height) { Globals.BaseBridgeV6Height = height; }
             public void Dispose() => Globals.BaseBridgeV6Height = _prior;
         }
@@ -128,7 +129,7 @@ namespace VerifiedXCore.Tests
             await Start();
             for (var i = 0; i < BaseSignerSetPolicy.SettleBlocks + 2; i++) await Apply(Tip + 1);
             using var seats = new SeatsInForce(Signers.Take(3), rolesHeight: 1);         // P at change point 1: three seats
-            using var v6 = new V6From(1);
+            using var v6 = new V6From(0);
             if (BlockchainData.GetBlockByHeight(1) == null)                                // the change point's block gives the seed
                 BlockchainData.GetBlocks().InsertSafe(new VfxBlock { Height = 1, Hash = "change-point-1", Transactions = new List<VerifiedXCore.Models.Transaction>() });
             var me = Signers[0];
@@ -216,7 +217,7 @@ namespace VerifiedXCore.Tests
             VBTCValidatorRegistry.InvalidateCache();
             for (var i = 0; i < BaseSignerSetPolicy.SettleBlocks + 4 * BaseValidatorSyncService.SubmitTurnBlocks; i++) await Apply(Tip + 1);
             using var seats = new SeatsInForce(keys, rolesHeight: 1);                    // P: all five
-            using var v6 = new V6From(1);
+            using var v6 = new V6From(0);
             string Base(V v) => BaseSignerSetPolicy.BaseAddressOf(v.Pub).ToLowerInvariant();
             var outsider = "0x" + new string('d', 40);
             var onContract = new[] { Base(keys[0]), Base(keys[1]), Base(keys[2]), outsider };
@@ -335,7 +336,7 @@ namespace VerifiedXCore.Tests
         {
             await Start();
             using var seats = new SeatsInForce(Signers.Take(3), rolesHeight: 1);
-            using var v6 = new V6From(1);
+            using var v6 = new V6From(0);
             string Base(V v) => BaseSignerSetPolicy.BaseAddressOf(v.Pub).ToLowerInvariant();
             var view = new BaseBridgeService.SignerView(Signers.Take(3).Select(Base).ToArray(), VbtcbTypedData.MessageVersionV6, 2, 5);
             Assert.Contains(Base(Signers[1]), UserBridgeMintService.ContractSigners(view).Select(s => s.BaseAddress.ToLowerInvariant()));
@@ -380,7 +381,7 @@ namespace VerifiedXCore.Tests
             await Start();
             for (var i = 0; i < BaseSignerSetPolicy.SettleBlocks + 2; i++) await Apply(Tip + 1);
             using var seats = new SeatsInForce(Signers.Take(3), rolesHeight: 1);
-            using var v6 = new V6From(1);
+            using var v6 = new V6From(0);
             var me = Signers[0];
             var contract = ContractFor(nameof(FromTheV6Height_ARemovalOfASeat_IsVetoed_AndOneOfOthersIsLeft));
             using var asValidator = new AsValidator(me, contract);
@@ -454,7 +455,7 @@ namespace VerifiedXCore.Tests
             await Start();
             for (var i = 0; i < BaseSignerSetPolicy.SettleBlocks + 2; i++) await Apply(Tip + 1);
             using var seats = new SeatsInForce(Signers.Take(3), rolesHeight: 1);
-            using var v6 = new V6From(1);
+            using var v6 = new V6From(0);
             var me = Signers[0];
             var contract = ContractFor(nameof(FromTheV6Height_TheOperatorSignsNoRemovalThisNodeWouldVeto));
             using var asValidator = new AsValidator(me, contract);
@@ -514,7 +515,7 @@ namespace VerifiedXCore.Tests
             await Start();
             for (var i = 0; i < BaseSignerSetPolicy.SettleBlocks + 2; i++) await Apply(Tip + 1);
             using var seats = new SeatsInForce(Signers.Take(3), rolesHeight: 1);
-            using var v6 = new V6From(1);
+            using var v6 = new V6From(0);
             var me = Signers[0];
             var contract = ContractFor(nameof(FromTheListRule_TheOperatorsRemoval_CountsTheStandingChangeAgainstTheFloor));
             using var asValidator = new AsValidator(me, contract);
@@ -575,7 +576,7 @@ namespace VerifiedXCore.Tests
             await Start();
             for (var i = 0; i < BaseSignerSetPolicy.SettleBlocks + 2; i++) await Apply(Tip + 1);
             using var seats = new SeatsInForce(Signers.Take(3), rolesHeight: 1);
-            using var v6 = new V6From(1);
+            using var v6 = new V6From(0);
             var me = Signers[0];
             var contract = ContractFor(nameof(FromTheV6Height_TheVetoRuns_WithTheV4HeightUnset));
             using var asValidator = new AsValidator(me, contract);
@@ -644,7 +645,7 @@ namespace VerifiedXCore.Tests
             await Start();
             for (var i = 0; i < BaseSignerSetPolicy.SettleBlocks + 2; i++) await Apply(Tip + 1);
             using var seats = new SeatsInForce(Signers.Take(3), rolesHeight: 1);
-            using var v6 = new V6From(1);
+            using var v6 = new V6From(0);
             var me = Signers[0];
             var contract = ContractFor(nameof(AVetoTurn_IsKeptAcrossARestart));
             using var asValidator = new AsValidator(me, contract);
@@ -749,7 +750,7 @@ namespace VerifiedXCore.Tests
         {
             var (keys, at, network, first, contract, outsider) = await V6ChangeNetwork(5, nameof(FromTheV6Height_AnAddedSeatThatSignsOnlyForTheCheckers_GoesInWithTheChange));
             using var seats = new SeatsInForce(keys, rolesHeight: 1);
-            using var v6 = new V6From(1);
+            using var v6 = new V6From(0);
             using var asValidator = new AsValidator(first, contract);
             string Base(V v) => BaseSignerSetPolicy.BaseAddressOf(v.Pub).ToLowerInvariant();
             BaseBridgeService.ReadSignerViewForTests = () => Task.FromResult<BaseBridgeService.SignerView?>(
@@ -792,7 +793,7 @@ namespace VerifiedXCore.Tests
         {
             var (keys, at, network, first, contract, outsider) = await V6ChangeNetwork(8, nameof(FromTheV6Height_AddedSeatsDroppingOutRoundAfterRound_DoNotStopTheOthers));
             using var seats = new SeatsInForce(keys, rolesHeight: 1);
-            using var v6 = new V6From(1);
+            using var v6 = new V6From(0);
             using var asValidator = new AsValidator(first, contract);
             string Base(V v) => BaseSignerSetPolicy.BaseAddressOf(v.Pub).ToLowerInvariant();
             BaseBridgeService.ReadSignerViewForTests = () => Task.FromResult<BaseBridgeService.SignerView?>(
@@ -843,7 +844,7 @@ namespace VerifiedXCore.Tests
         {
             var (keys, at, network, first, contract, outsider) = await V6ChangeNetwork(6, nameof(FromTheV6Height_WithSeatSignatures_AnOfflineAndASelectiveNewcomer_DoNotHoldBackAnHonestOne));
             using var seats = new SeatsInForce(keys, rolesHeight: 1);
-            using var v6 = new V6From(1);
+            using var v6 = new V6From(0);
             using var asValidator = new AsValidator(first, contract);
             string Base(V v) => BaseSignerSetPolicy.BaseAddressOf(v.Pub).ToLowerInvariant();
             string IpOf(V v) => at.Single(x => x.Value == v.Address).Key;
@@ -875,7 +876,7 @@ namespace VerifiedXCore.Tests
         {
             var (keys, at, network, first, contract, outsider) = await V6ChangeNetwork(6, nameof(FromTheV6Height_WithSeatSignatures_NewcomersAnsweringDifferentCheckers_GoInTogether));
             using var seats = new SeatsInForce(keys, rolesHeight: 1);
-            using var v6 = new V6From(1);
+            using var v6 = new V6From(0);
             using var asValidator = new AsValidator(first, contract);
             string Base(V v) => BaseSignerSetPolicy.BaseAddressOf(v.Pub).ToLowerInvariant();
             string IpOf(V v) => at.Single(x => x.Value == v.Address).Key;
@@ -900,7 +901,7 @@ namespace VerifiedXCore.Tests
         {
             var (keys, at, network, first, contract, _) = await V6ChangeNetwork(5, nameof(FromTheV6Height_WithSeatSignatures_AReplacementAtTheMinimum_GathersTheSeatItLacks));
             using var seats = new SeatsInForce(new[] { first }.Concat(keys.Skip(3)), rolesHeight: 1);   // the seats: the one in turn and the two newcomers
-            using var v6 = new V6From(1);
+            using var v6 = new V6From(0);
             using var asValidator = new AsValidator(first, contract);
             string Base(V v) => BaseSignerSetPolicy.BaseAddressOf(v.Pub).ToLowerInvariant();
             string IpOf(V v) => at.Single(x => x.Value == v.Address).Key;

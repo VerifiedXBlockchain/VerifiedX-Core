@@ -719,6 +719,49 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Bases(late), _contract.Add);
         }
 
+        /// <summary>
+        /// The V6 height finds a list of four, one of them a group's, and 22 seats, seven of them the group's. Some of the others' are down
+        /// when it comes and at the change point after it, and up for a while in between. Nobody changes the list before that change point, so they have
+        /// signed ahead of time by then, and the first change leaves the group no block.
+        /// </summary>
+        [Theory]
+        [InlineData(2, false)]                                          // the height in the middle of a day
+        [InlineData(2, true)]                                           // and at a change point
+        [InlineData(4, true)]
+        public async Task TheListIsFirstChanged_AtTheChangePointAfterTheV6Height(int down, bool atAChangePoint)
+        {
+            var (honest, group) = (New(15), New(7));
+            await Start(honest.Concat(group).ToList());
+            var height = ValidatorSeats.ChangePointAtOrBelow(Tip) + (atAChangePoint ? 2 * Day : 3 * Day / 2);
+            Set("BaseBridgeV6Height", height); Set("BaseListReferenceRuleHeight", height);
+            var (listed, away) = (honest.Take(3).Concat(group.Take(1)).ToList(), honest.TakeLast(down).ToList());
+            _contract.Validators = Bases(listed).ToList();
+            await NextChangePoint(_all);
+            if (atAChangePoint) await NextChangePoint(_all); else await Apply(height);
+            Down(away);
+            var asked = 0;
+            _network.Refuses = (_, _) => { System.Threading.Interlocked.Increment(ref asked); return false; };
+            await Loops(listed, hours: 1.2);
+            Assert.Empty(_contract.Calls);
+            Assert.Equal(0, asked);
+            var due = Due().Add.Except(Bases(away)).ToArray();
+            Globals.ValidatorAddress = listed[1].Vfx;
+            var request = BaseValidatorSyncService.SignedRequest("CHANGE", due, Array.Empty<string>(), ValidatorSeats.ChangePointAtOrBelow(Tip), _contract.Nonce.ToString());
+            Globals.ValidatorAddress = listed[0].Vfx;
+            Assert.Equal((null, "The list is first changed at the change point after the V6 height"), await BaseValidatorSyncService.SignValidatorUpdateAsync(request));
+
+            Down(Array.Empty<V>());
+            await Loops(away, hours: 0);
+            await NextChangePoint(_all);
+            Down(away);
+            await Loops(listed, hours: 1.2);
+            Assert.Equal(new[] { "proposeValidatorChange" }, _contract.Calls);
+            _contract.Execute();
+            Assert.True(Independent(group));
+            for (var day = 0; day < 4; day++) await NewSeatsDay(_all, honest, group, group);
+            Assert.Equal(Bases(_all), _contract.Validators.OrderBy(a => a, StringComparer.Ordinal));
+        }
+
         /// <summary>What a new seat signed ahead of time no longer counts once it has asked to leave, though it is due to come on until the next change point.</summary>
         [Fact]
         public async Task ANewSeatThatAskedToLeave_DoesNotGoOnByWhatItSignedBefore()

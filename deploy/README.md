@@ -95,7 +95,10 @@ The proxy, balances, used lock ids, validators and admin nonce all stay. Upgrade
   `VerifiedXCore/Bitcoin/Services/BaseBridgeService.cs`; a test keeps it equal to this build's ABI). Set that height on
   a network to a block mined after the upgrade executes there. Mints asked for between the two are refused by the
   contract and retried; none is lost.
-- **The list has to catch up with the seats.** From the V6 height the nodes bring the list to all the seats, 130 in one change.
+- **The list has to catch up with the seats.** The first change of the list is made at the first change point after the V6 height, up to
+  a day later: until then every new validator that is running signs for its place ahead of time. One that is away the whole time counts as
+  silent, and with several of those the first change can give a group with just under a third of the seats enough to block the list. So
+  see that the validators that are due are running then. The nodes bring the list to all the seats, 130 in one change.
   More than 130 behind, the draw says who goes first, and a group with just under a third of the seats can be lucky: with it on the
   list and enough of the others still off, it could block everything from then on, the second change too.
   So `BaseBridgeV6Height` goes to a block at which no more than 130 are due: the seats that are not on the contract, and the

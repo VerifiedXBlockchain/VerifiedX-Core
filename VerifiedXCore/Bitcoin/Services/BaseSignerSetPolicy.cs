@@ -477,6 +477,14 @@ namespace VerifiedXCore.Bitcoin.Services
             }
         }
 
+        /// <summary>
+        /// Whether <paramref name="changePoint"/> lies before the first one after <see cref="Globals.BaseBridgeV6Height"/>. Until that one the list
+        /// is not changed: new validators can sign ahead of time only from the height on, and in the middle of a day the change point is one of
+        /// before it, which has no reference yet (<see cref="FloorV6"/>). The first change brings a short list to the seats, so
+        /// with two of them silent it could give a group with just under a third the block at once.
+        /// </summary>
+        public static bool BeforeTheFirstChangeV6(long changePoint) => changePoint <= Globals.BaseBridgeV6Height;
+
         /// <summary>A seat's Base address by the key <paramref name="contacts"/> give, lower-cased; "" while none is known.</summary>
         private static string BaseOf(string address, IReadOnlyDictionary<string, (string PublicKey, string IPAddress)> contacts) =>
             contacts.TryGetValue(address, out var c) ? BaseAddressOf(c.PublicKey).ToLowerInvariant() : "";
