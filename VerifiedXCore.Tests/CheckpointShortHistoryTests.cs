@@ -154,6 +154,15 @@ namespace VerifiedXCore.Tests
             _h++;
         }
 
+        /// <summary>A block without writes whose start has a budget of one unit: a row it passes is left waiting.</summary>
+        private void BlockWithNothingToSpare()
+        {
+            var budget = CheckpointAccumulator.FoldBudget;
+            CheckpointAccumulator.FoldBudget = 1;
+            try { Block(); }
+            finally { CheckpointAccumulator.FoldBudget = budget; }
+        }
+
         /// <summary>The last blocks taken back: the rows as they were (a replay), or stamped above the tip (a fast rollback).</summary>
         private void Rollback(int depth, bool asTheyWere)
         {
@@ -286,7 +295,7 @@ namespace VerifiedXCore.Tests
             {
                 Block(('w', "a", "xS0"));
                 Block(('w', "a", "xS0"));                           // its start folds the row: the key is marked
-                Block();                                            // its start passes the row by the mark: an entry, Pending
+                BlockWithNothingToSpare();                          // its start passes the row by the mark: an entry, Pending
                 Block();                                            // its start folds the key with budget to spare and drops the entry
                 Rollback(2, asTheyWere);
                 atRollback = Did();
@@ -315,13 +324,49 @@ namespace VerifiedXCore.Tests
             Epoch("taken back", "", () =>
             {
                 Block(('w', "a", "xL0"));
-                Block();
+                BlockWithNothingToSpare();
                 Block();
                 Rollback(2, asTheyWere);
                 atRollback = Did();
             });
             Assert.Equal(0, Report(w));
             TookPlace(before, atRollback);
+        }
+
+        /// <summary>
+        /// A fold that passes a row and folds its key in the same start, as the row's block fits the budget, taken back: the entries
+        /// are as they were before it, and the checkpoint's commitment is the one built whole. A small row passed by its key's mark
+        /// and a large one passed by its entry, each written in two blocks; rows put back as they were or stamped above the tip;
+        /// the row then left alone or written once more.
+        /// </summary>
+        [Theory]
+        [InlineData("xS0", true, false)]
+        [InlineData("xS0", false, false)]
+        [InlineData("xS0", true, true)]
+        [InlineData("xS0", false, true)]
+        [InlineData("xL0", true, false)]
+        [InlineData("xL0", false, false)]
+        [InlineData("xL0", true, true)]
+        [InlineData("xL0", false, true)]
+        public void ARowPassedAndFoldedInOneStart_ThatIsTakenBack_LeavesTheEntriesAsTheyWere(string key, bool asTheyWere, bool writtenAgain)
+        {
+            static List<string> Entries() => DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.LaterCollection).FindAll().Select(e => JsonSerializer.Serialize(e)).OrderBy(e => e, StringComparer.Ordinal).ToList();
+            CheckpointAccumulator.FoldBudget = 24_576 * CheckpointAccumulator.RowUnit;
+            Epoch("passed and folded, taken back", "", () =>
+            {
+                Block(('w', "a", key));
+                Block(('w', "a", key));                             // its start folds the row: marked, or with an entry
+                var (entries, before) = (Entries(), Did());
+                Block();                                            // its start passes the row and folds its key
+                var folded = Did();
+                Assert.Equal((before.Passed + 1, before.LaterFolded + 1), (folded.Passed, folded.LaterFolded));
+                Assert.Equal(key == "xL0" ? 1 : 0, Entries().Count);
+                Rollback(2, asTheyWere);                            // to before the row's second write: that fold does not stand
+                if (writtenAgain) Block(('w', "a", key)); else Block();
+                Assert.Equal(folded.TakenBack + 1, Did().TakenBack);
+                Assert.Equal(entries, Entries());
+            });
+            Assert.Equal(0, Report(Stopwatch.StartNew()));
         }
 
         /// <summary>Random histories of the same operations on six rows, with restarts, folds and takings back that stop at any step, starts without a fold, whole builds, rollbacks.</summary>

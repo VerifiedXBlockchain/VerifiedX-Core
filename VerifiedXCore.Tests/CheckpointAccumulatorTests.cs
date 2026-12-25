@@ -576,7 +576,8 @@ namespace VerifiedXCore.Tests
         /// The same over every kept collection, the rows written to the stores as they are: number and text ids, ids too long for
         /// a place, keys that differ only in case, large rows, in blocks of up to 120 writes and folds of 1 to 39 small rows, some
         /// skipped, some stopped part way, with rollbacks inside an epoch (rows put back as they were, or stamped above the tip).
-        /// Every checkpoint is the one built whole, no fold leaves a transaction open, and folds stopped inside each collection.
+        /// Every checkpoint is the one built whole, no fold leaves a transaction open, and folds stopped inside each collection. A
+        /// fold made after a block whose rows fit its budget leaves none of them, those it would pass among them.
         /// </summary>
         [Fact]
         public void RandomHistoriesOverEveryKeptCollection_GiveTheCommitmentsBuiltWhole()
@@ -586,12 +587,14 @@ namespace VerifiedXCore.Tests
             // LiteDB can store a write and then throw, when it moves its log inside the commit: not here.
             foreach (var db in sources.Select(s => s.Db()!).Distinct()) db.CheckpointSize = 0;
             var takenBack = CheckpointAccumulator.FoldsTakenBackForTests;
-            for (var seed = 0; seed < 4; seed++) RandomHistoryOverEveryKeptCollection(seed, sources, stops);
+            var fitted = 0;
+            for (var seed = 0; seed < 4; seed++) fitted += RandomHistoryOverEveryKeptCollection(seed, sources, stops);
+            Assert.True(fitted > 10, $"{fitted} blocks that fit had a row over the line");
             Assert.Empty(sources.Select(s => s.Tag).Except(stops));
             Assert.True(CheckpointAccumulator.FoldsTakenBackForTests > takenBack);
         }
 
-        private static void RandomHistoryOverEveryKeptCollection(int seed, System.Collections.Generic.List<(string Tag, Func<LiteDatabase?> Db, string Coll)> sources, System.Collections.Generic.HashSet<string> stops)
+        private static int RandomHistoryOverEveryKeptCollection(int seed, System.Collections.Generic.List<(string Tag, Func<LiteDatabase?> Db, string Coll)> sources, System.Collections.Generic.HashSet<string> stops)
         {
             var random = new Random(seed);
             CheckpointAccumulator.FoldBudget = random.Next(1, 40) * CheckpointAccumulator.RowUnit;
@@ -605,6 +608,30 @@ namespace VerifiedXCore.Tests
             var keyFields = sources.Select(s => CheckpointCommitment.NaturalKeyOf(s.Tag)).ToArray();
             var before = new System.Collections.Generic.Dictionary<long, System.Collections.Generic.List<(int Source, BsonValue Id, BsonDocument? Row)>>();
             long serial = 0;
+            var fitted = 0;
+            // The rows of block tip, by their keys: whether they fit the budget, and then that the fold just made left none.
+            void ABlockThatFitsIsFolded(long tip)
+            {
+                var (work, heavy, ids) = (0L, false, new System.Collections.Generic.HashSet<string>());
+                for (var s = 0; s < sources.Count; s++)
+                {
+                    var all = Rows(s).FindAll().ToList();
+                    BsonValue Key(BsonDocument row) => keyFields[s] is { } field ? row[field] : row["_id"];
+                    foreach (var row in all.Where(r => r["LastModifiedHeight"].AsInt64 == tip))
+                    {
+                        // Keys that differ only in case are one key to the store: each row then counts for all of them.
+                        var weighs = all.Where(r => Key(r).IsString ? string.Equals(Key(r).AsString, Key(row).AsString, StringComparison.OrdinalIgnoreCase) : Key(r) == Key(row)).Sum(CheckpointAccumulator.WorkOf);
+                        (work, heavy) = (work + weighs, heavy || weighs > CheckpointAccumulator.FoldWhereMetWork);
+                        ids.Add(sources[s].Tag + CheckpointCommitment.Canonical(row["_id"]));
+                    }
+                }
+                if (work > CheckpointAccumulator.FoldBudget) return;
+                if (heavy) fitted++;
+                var run = CheckpointAccumulator.FoldedRunsForTests().Last();
+                Assert.True(run.To >= tip, $"history {seed}: block {tip} weighs {work} and is folded to {run.To}");
+                Assert.DoesNotContain(DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.LaterCollection).Find(BsonExpression.Create("State = 1 OR State = 3")),
+                    e => ids.Contains(e["Tag"].AsString + CheckpointCommitment.Canonical(e["RowId"])));
+            }
             void Write(long height, int s, int k)
             {
                 BsonValue id = CheckpointAccumulator.OrderOf(sources[s].Tag).Text == CheckpointAccumulator.FoldOrder ? k + 1L : $"id{k:D3}" + (k % 7 == 0 ? new string('x', 320) : "");
@@ -646,8 +673,10 @@ namespace VerifiedXCore.Tests
                 {
                     var (step, at) = (0, random.Next(12) == 0 ? random.Next(1, 20) : -1);
                     CheckpointAccumulator.FoldStepForTests = () => { if (++step == at) throw new IOException("stopped in a fold"); };
+                    var made = CheckpointAccumulator.FoldsForTests;
                     try { CheckpointAccumulator.FoldTo(tip); }
                     finally { CheckpointAccumulator.FoldStepForTests = null; }
+                    if (CheckpointAccumulator.FoldsForTests > made) ABlockThatFitsIsFolded(tip);
                     if (DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.FoldsCollection).FindAll().OrderBy(f => f["_id"].AsInt32).LastOrDefault() is { } last)
                         stops.UnionWith(last["Regions"].AsArray.Select(r => r["PartialTag"].AsString).Append(last["PartialTag"].AsString));
                 }
@@ -669,6 +698,7 @@ namespace VerifiedXCore.Tests
                 for (var w = 0; w < writes; w++) Write(h, random.Next(sources.Count), random.Next(30));
                 h++;
             }
+            return fitted;
         }
 
         /// <summary>
@@ -2155,7 +2185,7 @@ namespace VerifiedXCore.Tests
             for (var b = 1; b <= 8; b++) Start(Gate + b);
             Pay(Gate + 9);
             var passed = CheckpointAccumulator.RowsPassedForTests;
-            Start(Gate + 10);                                                                    // passes it: Pending
+            StartWithNothingToSpare(Gate + 10);                                                  // passes it: Pending
             Assert.Equal(passed + 1, CheckpointAccumulator.RowsPassedForTests);
             if (writtenAgain) Pay(Gate + 10);                                                    // the checkpoint's own block
             var (taken, listed) = (CheckpointAccumulator.LaterTakenInForTests, CheckpointAccumulator.RowsListedForTests);
@@ -2246,10 +2276,10 @@ namespace VerifiedXCore.Tests
             }));
             Checkpoint(Gate);
             At(Gate + 1, () => { var a = Account("xShrinks"); a.Balance += 1M; StateData.GetAccountStateTrei().UpdateSafe(a); });
-            Start(Gate + 2);                                                                     // passed: an entry
+            StartWithNothingToSpare(Gate + 2);                                                   // passed: an entry
             Assert.Equal(1, LaterEntries());
             At(Gate + 2, () => { var a = Account("xShrinks"); a.TokenAccounts = new(); StateData.GetAccountStateTrei().UpdateSafe(a); });
-            Start(Gate + 3);                                                                     // met, its entry Pending still
+            StartWithNothingToSpare(Gate + 3);                                                   // met, its entry Pending still
             Assert.Equal(1, LaterEntries());
             if (spareFold)
             {
@@ -2282,7 +2312,7 @@ namespace VerifiedXCore.Tests
             }));
             Checkpoint(Gate);
             At(Gate + 1, () => { var a = Account("xShrinksLate"); a.Balance += 1M; StateData.GetAccountStateTrei().UpdateSafe(a); });
-            Start(Gate + 2);                                                                     // passed: Pending
+            StartWithNothingToSpare(Gate + 2);                                                   // passed: Pending
             Start(Gate + 3);                                                                     // folded with budget to spare: Folded
             Assert.Equal(2, DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.LaterCollection).FindAll().Single()["State"].AsInt32);
             for (var b = 4; b <= 10; b++) Start(Gate + b);
@@ -2329,6 +2359,8 @@ namespace VerifiedXCore.Tests
                 foreach (var a in StateData.GetAccountStateTrei().Find(x => x.Key.StartsWith("xHeavy")).ToList()) { a.Balance = 2M; StateData.GetAccountStateTrei().UpdateSafe(a); }
             });
             var passed = CheckpointAccumulator.RowsPassedForTests;
+            CheckpointAccumulator.FoldBudget = accounts * (int)(CheckpointAccumulator.WorkOf(DbContext.DB_AccountStateTrei.GetCollection(DbContext.RSRV_ASTATE_TREI).FindOne(BsonExpression.Create("Key = @0", "xHeavy000"))) / 8
+                + CheckpointAccumulator.RowUnit);                                                // what passing them costs: nothing to spare
             Start(Gate + 2);                                                                     // passed, Pending
             Assert.Equal(accounts, CheckpointAccumulator.RowsPassedForTests - passed);
             for (var b = 3; b <= 10; b++) StartWithoutFold(Gate + b);
@@ -2389,7 +2421,10 @@ namespace VerifiedXCore.Tests
             Start(Gate + 2);                                                                     // both folded, marked with their work
             Pay(Gate + 2);
             var passed = CheckpointAccumulator.RowsPassedForTests;
+            var budget = CheckpointAccumulator.FoldBudget;                                       // for the first and the second's pass, not for both rows
+            CheckpointAccumulator.FoldBudget = (int)CheckpointAccumulator.WorkOf(DbContext.DB_AccountStateTrei.GetCollection(DbContext.RSRV_ASTATE_TREI).FindOne(BsonExpression.Create("Key = @0", "xSeven"))) + CheckpointAccumulator.RowUnit;
             Start(Gate + 3);
+            CheckpointAccumulator.FoldBudget = budget;
             Assert.Equal(1, CheckpointAccumulator.RowsPassedForTests - passed);
             Assert.Equal(new[] { "xEight" }, DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.LaterCollection).FindAll().Select(e => e["Key"].AsString).ToArray());
             for (var b = 4; b <= 10; b++) Start(Gate + b);
@@ -2411,7 +2446,7 @@ namespace VerifiedXCore.Tests
             }));
             Checkpoint(Gate);
             At(Gate + 1, () => { var a = Account("xStays"); a.Balance += 1M; StateData.GetAccountStateTrei().UpdateSafe(a); });
-            Start(Gate + 2);                                                                     // passed: Pending
+            StartWithNothingToSpare(Gate + 2);                                                   // passed: Pending
             Start(Gate + 3);                                                                     // folded with budget to spare: Folded
             var later = DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.LaterCollection);
             Assert.Equal(2, later.FindAll().Single()["State"].AsInt32);
@@ -2474,6 +2509,15 @@ namespace VerifiedXCore.Tests
                     Assert.InRange(undo.Count(), 1, most + 2 * CheckpointAccumulator.FoldBudget / CheckpointAccumulator.RowUnit);
                 }
             }
+        }
+
+        /// <summary>A block's start whose fold has a budget of one unit: it takes one row, and passes it if it is large.</summary>
+        private static void StartWithNothingToSpare(long height)
+        {
+            var budget = CheckpointAccumulator.FoldBudget;
+            CheckpointAccumulator.FoldBudget = 1;
+            try { Start(height); }
+            finally { CheckpointAccumulator.FoldBudget = budget; }
         }
 
         /// <summary>The start of a block whose fold does not run (as when its record was dropped): what it would fold is left behind.</summary>

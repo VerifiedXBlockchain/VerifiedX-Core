@@ -122,7 +122,7 @@ namespace VerifiedXCore.Tests
         /// The code the node writes for a vault of <paramref name="validators"/> validators, with a proof as their key ceremony writes
         /// it (about 735 characters a validator).
         /// </summary>
-        private static string VaultBody(int validators)
+        internal static string VaultBody(int validators)
         {
             var signers = Enumerable.Range(0, validators).Select(_ =>
             {
