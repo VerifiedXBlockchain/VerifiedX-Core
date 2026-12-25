@@ -57,9 +57,9 @@ namespace VerifiedXCore.Tests
             GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
             var grown = holding - GC.GetTotalMemory(true);
             Assert.Equal(payments, transactions);
-            // 34 bytes an output on Bitcoin (a value, the script's length and 25 bytes of script), and 8 for its place in the index.
+            // 34 bytes an output on Bitcoin (a value, the script's length and 25 bytes of script), and 16 for its entry in the index.
             var perOutput = counted / (double)(payments * (outputsEach + 1));
-            Assert.True(perOutput < 53, $"{perOutput:F1} bytes counted an output");
+            Assert.True(perOutput < 61, $"{perOutput:F1} bytes counted an output");
             Assert.True(counted >= grown * 0.9 && counted <= grown * 1.6, $"{counted} bytes counted, it held {grown}");
         }
 

@@ -11,7 +11,7 @@ namespace VerifiedXCore.Tests
     {
         /// <summary>
         /// The index by destination is counted in the cache's limit with the payments, from when they are kept: two vaults whose payments
-        /// differ only in how many outputs are of at least dust are counted apart by what their indexes take, 8 bytes for each such output.
+        /// differ only in how many outputs are of at least dust are counted apart by what their indexes take, 16 bytes for each such output.
         /// </summary>
         [Fact]
         public async Task TheIndexByDestination_IsCountedInTheCachesLimit()
@@ -36,7 +36,7 @@ namespace VerifiedXCore.Tests
                 return (KeptPaymentsCache.SizeForTests.Bytes - counted, KeptPaymentsCache.IndexBytesForTests - index);
             }
             var (a, b) = (Kept(wide.Uid), Kept(narrow.Uid));
-            Assert.Equal(8L * payments * (outputs - 1), a.Index - b.Index);
+            Assert.Equal(16L * payments * (outputs - 1), a.Index - b.Index);
             Assert.Equal(a.Index - b.Index, a.Counted - b.Counted);
         }
     }

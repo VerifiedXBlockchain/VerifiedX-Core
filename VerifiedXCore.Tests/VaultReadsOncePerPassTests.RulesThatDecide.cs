@@ -249,9 +249,10 @@ namespace VerifiedXCore.Tests
             foreach (var destination in destinations)
             {
                 var reduced = KeptPaymentsCache.Reduced(set, destination, ownSet);
-                // Views of the payments that pay the destination at least dust, and of the last open payment of all: no other.
+                // Views of the open payments that pay the destination at least dust, and of the last open payment of all: no other (a claimed
+                // or dropped payment is never matched).
                 var lastOpen = whole.Where(p => p.ClaimedByRef == null && !p.Dropped).OrderBy(p => p.BitcoinHeight).ThenBy(p => p.Txid, StringComparer.Ordinal).LastOrDefault();
-                var expected = whole.Where(p => BtcWithdrawals.PaymentOutputs.Of(p.Outputs, p.InputSats).AmountsTo(destination).Any() || p.Outputs.Any(o => o.Sats >= 546 && string.Equals(o.ScriptHex, destination, StringComparison.OrdinalIgnoreCase)) || ReferenceEquals(p, lastOpen)).ToList();
+                var expected = whole.Where(p => p.ClaimedByRef == null && !p.Dropped && (BtcWithdrawals.PaymentOutputs.Of(p.Outputs, p.InputSats).AmountsTo(destination).Any() || p.Outputs.Any(o => o.Sats >= 546 && string.Equals(o.ScriptHex, destination, StringComparison.OrdinalIgnoreCase))) || ReferenceEquals(p, lastOpen)).ToList();
                 Assert.Equal(expected.Select(p => p.Txid), reduced.Select(p => p.Txid));
                 for (var i = 0; i < expected.Count; i++)
                 {
