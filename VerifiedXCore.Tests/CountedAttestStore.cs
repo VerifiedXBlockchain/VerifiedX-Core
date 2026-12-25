@@ -20,6 +20,7 @@ namespace VerifiedXCore.Tests
     {
         private readonly ConcurrentDictionary<string, long> _queries = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, long> _documents = new(StringComparer.Ordinal);
+        private long _withTransactions;
 
         private CountedAttestStore() { }
 
@@ -40,8 +41,12 @@ namespace VerifiedXCore.Tests
         public long Queries(string collection) => _queries.TryGetValue(collection, out var n) ? n : 0;
         public long Documents(string collection) => _documents.TryGetValue(collection, out var n) ? n : 0;
 
+        /// <summary>The withdrawal rows read with their transactions (<see cref="VaultWithdrawalRow.Pins"/>), and not by some of their fields.</summary>
+        public long WithTransactions => Interlocked.Read(ref _withTransactions);
+
         public void Reset()
         {
+            Interlocked.Exchange(ref _withTransactions, 0);
             _queries.Clear();
             _documents.Clear();
         }
@@ -104,7 +109,11 @@ namespace VerifiedXCore.Tests
                     throw;
                 }
                 if (method.Name == nameof(IBsonDataReader.Read) && result is true)
+                {
                     _counts._documents.AddOrUpdate(_collection, 1, (_, n) => n + 1);
+                    if (_collection == BtcAttestStore.Withdrawals && _inner.Current is BsonDocument row && row.ContainsKey(nameof(VaultWithdrawalRow.Pins)))
+                        Interlocked.Increment(ref _counts._withTransactions);
+                }
                 return result;
             }
         }

@@ -45,7 +45,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// counted with them it could reach the limit at its first new pin and never have its fee raised again. (An open
         /// withdrawal otherwise has no dead pins: its pins spend the same coins and die together, and it closes.)
         /// </summary>
-        public static bool HasRoomForPayment(VaultWithdrawalRow row) => row.Pins.Count(p => !p.IsRelease && !p.Dead) < MaxPins;
+        public static bool HasRoomForPayment(VaultWithdrawalRow row) => LivePayments(row) < MaxPins;
+
+        /// <summary>The row's transactions that pay its destination and can still confirm.</summary>
+        internal static int LivePayments(VaultWithdrawalRow row) => row.Pins.Count(p => !p.IsRelease && !p.Dead);
         /// <summary>Whether the withdrawal may have one more release transaction pinned.</summary>
         public static bool HasRoomForRelease(VaultWithdrawalRow row) => row.Pins.Count(p => p.IsRelease) < MaxReleasePins;
 

@@ -165,6 +165,7 @@ namespace VerifiedXCore.Tests
                 Pinned(v, "p-settled", 1, new[] { cur2 }, new long[] { 1 }, new[] { fresh }, state: VaultWithdrawalState.Settled);
                 Pinned(v, "p-sweep", 1, new[] { old }, new long[] { 1 }, new[] { fresh }, sweep: true);
                 Pinned(v, "p-exit", 1, new[] { cur3 }, new long[] { 1 }, new[] { Base - 100 }, exit: true);
+                Pinned(v, "p-exit-raised", 6, new[] { cur3 }, new long[] { 6, 8 }, new[] { Base - 290, Base - 15 }, exit: true); // by less than double: counted from its newest all the same
 
                 var made = new[] { Base - 700, Base - 500, Base - 400, Base - 361, Base - 200, Base };
                 var rates = new long[] { 1, 2, 3, 4, 5, 10, 11, 12, 13, 20, 21, 40, 41, 100 };
@@ -214,14 +215,15 @@ namespace VerifiedXCore.Tests
             foreach (var v in vaults)
             {
                 var pinned = BtcAttestStore.WithdrawalsOf(v.Uid, VaultWithdrawalState.Pinned);
+                var inShort = FixedWithdrawal.OfVault(v.Uid);
                 var waiting = BtcAttestStore.WithdrawalsOf(v.Uid, VaultWithdrawalState.Waiting);
                 foreach (var h in Heights().Where(h => h % 5 == 0 || Math.Abs(h - Globals.ExitPartTakeoverHeight) <= 1))
                 {
-                    var waitedFor = BtcWithdrawals.LowestRateWaitedFor(v.Uid, pinned, h);
+                    var waitedFor = BtcWithdrawals.LowestRateWaitedFor(v.Uid, inShort, h);
                     foreach (var row in waiting)
                     {
                         var before = KeptUntilKeyFirst(row, pinned, h);
-                        Assert.Equal(before, BtcWithdrawals.KeptForTakeoverUntil(row, pinned, h));
+                        Assert.Equal(before, BtcWithdrawals.KeptForTakeoverUntil(row, inShort, h));
                         var ownAddress = row.DestinationScriptHex == v.Current || string.IsNullOrEmpty(row.DestinationScriptHex); // waits for no other's coins
                         Assert.Equal(h <= before, waitedFor < row.FeeRate && !ownAddress);
                         answers++;
