@@ -177,7 +177,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// (a held one's cancel is taken and closes it at its vault's turn: VaultWithdrawalRow.CancelRequestedAtVfxHeight).
         /// </summary>
         public static bool CanCancel(string? scUID, string? requestHash) =>
-            Row(scUID, requestHash) is { } row && row.State == VaultWithdrawalState.Waiting && !row.IsBridgeExit && row.CancelRequestedAtVfxHeight == null;
+            Row(scUID, requestHash) is { } row && row.State == VaultWithdrawalState.Waiting && !row.IsBridgeExit && !row.IsSweep && row.CancelRequestedAtVfxHeight == null;
 
         /// <summary>The height a cancellation sent now is judged at: the next block's.</summary>
         private static long NextHeight => (Globals.LastBlock?.Height ?? 0) + 1;

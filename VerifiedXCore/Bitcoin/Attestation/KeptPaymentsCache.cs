@@ -470,7 +470,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var payments = last == null || paying.Contains(last) ? paying : paying.Append(last).ToList();
             if (!of.TryGetValue(destination, out var sub) || sub.Payments.Count != payments.Count || !sub.Payments.SequenceEqual(payments))
                 of[destination] = sub = new KeptSet { Payments = payments };
-            return Reduced(sub, destination, ownScripts, set.Tokens != null && set.Tokens.TryGetValue(destination, out var token) ? Convert.FromHexString(token) : null);
+            return Reduced(sub, destination, ownScripts, set.Tokens != null && set.Tokens.TryGetValue(destination, out var token) ? TryBytes(token) : null);
         }
 
         /// <summary>Tests only: the most a large vault's turn has held of its payments since the last <see cref="ClearForTests"/>.</summary>

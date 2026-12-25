@@ -540,7 +540,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// block being applied (<see cref="StateWriteContext.StampHeight"/>), which is what the snapshot diff copies by.
     /// Methods take the database so a replay into a scratch database uses the same code as the live node.
     /// </summary>
-    public static class BtcAttestStore
+    public static partial class BtcAttestStore
     {
         public const string Headers = "btc_attested_headers";
         public const string Scripts = "btc_vault_scripts";
@@ -1299,10 +1299,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             NoteWritten();
             var payments = (db ?? Db).GetCollection<VaultPaymentRow>(Payments);
             var built = PaymentSizesBuilt(db ?? Db);
-            var stored = !built ? null : was is { } known ? (known.New ? null : new VaultPaymentRow { SmartContractUID = row.SmartContractUID, SeenAtVfxHeight = known.SeenAtVfxHeight, Outputs = row.Outputs, Inputs = row.Inputs })
-                : payments.FindById(row.Id);
+            (string Vault, long SeenAt, long Items)? stored = !built ? null
+                : was is { } known ? (known.New ? null : (row.SmartContractUID, known.SeenAtVfxHeight, PaymentItems(row)))
+                : payments.FindById(row.Id) is { } before ? (before.SmartContractUID, before.SeenAtVfxHeight, PaymentItems(before)) : null;
             payments.Upsert(row);
-            if (built) NotePaymentSize(db ?? Db, stored, row); // in the same transaction as the row
+            if (built) NotePaymentSize(db ?? Db, stored, (row.SmartContractUID, row.SeenAtVfxHeight, PaymentItems(row))); // in the same transaction as the row
             KeptPaymentsCache.NoteWritten(row, db); // and after: a read between the two is not kept, and what is kept of it changes
             NoteWritten(); // and after, as for a coin
         }
@@ -1347,6 +1348,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal const string PaymentSeenIndexExpression = "IIF(LENGTH($.SmartContractUID) <= 200, $.SmartContractUID, '|long') + '|' + FORMAT($.SeenAtVfxHeight, 'D19')";
         internal const string PaymentSeenIndexName = "PaymentVaultSeen";
 
+        /// <summary>How many outputs and coins a kept payment holds as stored (the vaults' sums, <see cref="PaymentSizes"/>).</summary>
+        private static long PaymentItems(VaultPaymentRow row) => (row.Outputs?.Count ?? 0) + (row.Inputs?.Count ?? 0);
+
+        /// <summary>Every kept payment's vault, when it was seen and how many outputs and coins it holds: what the vaults' sums are built from.</summary>
+        private static IEnumerable<(string Vault, long SeenAt, long Items)> EachPaymentSize(LiteDatabase d) =>
+            d.GetCollection<VaultPaymentRow>(Payments).FindAll().Where(p => !string.IsNullOrEmpty(p.SmartContractUID)).Select(p => (p.SmartContractUID, p.SeenAtVfxHeight, PaymentItems(p)));
+
         /// <summary>The index on a payment's vault and the block it was last written in (as <see cref="PaymentSeenIndexExpression"/>): those changed since a height.</summary>
         internal const string PaymentChangedIndexExpression = "IIF(LENGTH($.SmartContractUID) <= 200, $.SmartContractUID, '|long') + '|' + FORMAT($.LastModifiedHeight, 'D19')";
         internal const string PaymentChangedIndexName = "PaymentVaultChanged";
@@ -1369,112 +1377,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     yield return row;
         }
 
-        // ── Each vault's kept payments by size: node-local, derived from the payments, never in a snapshot or a commitment ──────────
 
-        /// <summary>
-        /// Per vault and per <see cref="SizeBucketBlocks"/> blocks of the height a payment was seen at, how many payments and how many outputs
-        /// and coins they hold as stored: what tells a large vault from an ordinary one (BtcWithdrawals.IsLargeVault) without reading its
-        /// payments. Built whole from the payments when its marker is missing (at start, after a restore or a wipe, never in a block), and
-        /// kept in step by every write of a payment, in the same transaction (<see cref="SavePayment"/>).
-        /// </summary>
-        public const string PaymentSizes = "btc_vault_payment_sizes";
-        internal const long SizeBucketBlocks = 1_000;
-        private const string SizesBuiltMarker = "~built";
-
-        internal sealed class PaymentSizeRow
-        {
-            [BsonId] public string Id { get; set; } = "";
-            public long Payments { get; set; }
-            public long Items { get; set; }
-        }
-
-        /// <summary>A vault's key in the sums: the same for every spelling the store takes for one vault (its collation), as payments are read by it.</summary>
-        private static string SizeVaultKey(LiteDatabase d, string uid) =>
-            Convert.ToBase64String(d.Collation.Culture.CompareInfo.GetSortKey(uid, d.Collation.SortOptions).KeyData);
-
-        private static string SizeId(LiteDatabase d, string uid, long bucket) => SizeVaultKey(d, uid) + "|" + bucket.ToString("D12", System.Globalization.CultureInfo.InvariantCulture);
-
-        private static bool PaymentSizesBuilt(LiteDatabase d) => d.GetCollection<PaymentSizeRow>(PaymentSizes).FindById(SizesBuiltMarker) != null;
-
-        private static void AddSize(LiteDatabase d, string uid, long seenAt, long payments, long items)
-        {
-            var col = d.GetCollection<PaymentSizeRow>(PaymentSizes);
-            var id = SizeId(d, uid, Math.Max(0, seenAt) / SizeBucketBlocks);
-            var row = col.FindById(id) ?? new PaymentSizeRow { Id = id };
-            row.Payments += payments;
-            row.Items += items;
-            if (row.Payments == 0 && row.Items == 0) col.Delete(id); else col.Upsert(row);
-        }
-
-        private static long ItemsOf(VaultPaymentRow row) => (row.Outputs?.Count ?? 0) + (row.Inputs?.Count ?? 0);
-
-        private static void NotePaymentSize(LiteDatabase d, VaultPaymentRow? was, VaultPaymentRow now)
-        {
-            if (!PaymentSizesBuilt(d) || string.IsNullOrEmpty(now.SmartContractUID)) return;
-            if (was != null) AddSize(d, was.SmartContractUID, was.SeenAtVfxHeight, -1, -ItemsOf(was));
-            AddSize(d, now.SmartContractUID, now.SeenAtVfxHeight, 1, ItemsOf(now));
-        }
-
-        /// <summary>Builds the sums whole from the payments when their marker is missing; nothing when they are built.</summary>
-        internal static void EnsurePaymentSizes(LiteDatabase? db = null)
-        {
-            var d = db ?? Db;
-            if (d == null || PaymentSizesBuilt(d)) return;
-            var col = d.GetCollection<PaymentSizeRow>(PaymentSizes);
-            col.DeleteAll();
-            var sums = new Dictionary<string, PaymentSizeRow>(StringComparer.Ordinal);
-            foreach (var payment in d.GetCollection<VaultPaymentRow>(Payments).FindAll())
-            {
-                if (string.IsNullOrEmpty(payment.SmartContractUID)) continue;
-                var id = SizeId(d, payment.SmartContractUID, Math.Max(0, payment.SeenAtVfxHeight) / SizeBucketBlocks);
-                if (!sums.TryGetValue(id, out var row)) sums[id] = row = new PaymentSizeRow { Id = id };
-                row.Payments++;
-                row.Items += ItemsOf(payment);
-            }
-            if (sums.Count > 0) col.Insert(sums.Values);
-            col.Insert(new PaymentSizeRow { Id = SizesBuiltMarker });
-            PaymentSizesBuildsForTests++;
-        }
-
-        /// <summary>Tests only: how many times the sums were built whole.</summary>
-        internal static long PaymentSizesBuildsForTests;
-
-        /// <summary>The sums are let go (their marker with them) and built again: the payments were written under them (a restore, a wipe).</summary>
-        internal static void RebuildPaymentSizes(LiteDatabase? db = null)
-        {
-            var d = db ?? Db;
-            if (d == null) return;
-            d.GetCollection<PaymentSizeRow>(PaymentSizes).DeleteAll();
-            EnsurePaymentSizes(d);
-        }
-
-        /// <summary>
-        /// How many payments, and outputs and coins, the vault's kept payments hold over every bucket the window from <paramref name="seenFrom"/>
-        /// touches. Built whole first if the sums are missing (they are not, after start).
-        /// </summary>
-        internal static (long Payments, long Items) PaymentSizeSince(string scUID, long seenFrom, LiteDatabase? db = null)
-        {
-            var d = db ?? Db;
-            if (d == null || string.IsNullOrEmpty(scUID)) return (0, 0);
-            EnsurePaymentSizes(d);
-            var key = SizeVaultKey(d, scUID);
-            long payments = 0, items = 0;
-            foreach (var row in d.GetCollection<PaymentSizeRow>(PaymentSizes).Find(DbQuery.Between("_id", key + "|" + (Math.Max(0, seenFrom) / SizeBucketBlocks).ToString("D12", System.Globalization.CultureInfo.InvariantCulture), key + "|" + new string('9', 12))))
-                (payments, items) = (payments + row.Payments, items + row.Items);
-            return (payments, items);
-        }
-
-        /// <summary>Tests only: the sums as a count of the payments now gives them, against those kept (vault key|bucket, payments, items).</summary>
-        internal static (string Kept, string Counted) PaymentSizesForTests(LiteDatabase? db = null)
-        {
-            var d = db ?? Db;
-            static string Text(IEnumerable<PaymentSizeRow> rows) => string.Join("\n", rows.Where(r => r.Id != SizesBuiltMarker).OrderBy(r => r.Id, StringComparer.Ordinal).Select(r => $"{r.Id}|{r.Payments}|{r.Items}"));
-            var kept = Text(d.GetCollection<PaymentSizeRow>(PaymentSizes).FindAll());
-            var counted = d.GetCollection<VaultPaymentRow>(Payments).FindAll().Where(p => !string.IsNullOrEmpty(p.SmartContractUID))
-                .GroupBy(p => SizeId(d, p.SmartContractUID, Math.Max(0, p.SeenAtVfxHeight) / SizeBucketBlocks), StringComparer.Ordinal)
-                .Select(g => new PaymentSizeRow { Id = g.Key, Payments = g.Count(), Items = g.Sum(ItemsOf) });
-            return (kept, Text(counted));
-        }
 
         /// <summary>
         /// The vault's kept payments seen at or above <paramref name="seenFrom"/>: those <see cref="PaymentsOf"/> returns

@@ -642,6 +642,25 @@ namespace VerifiedXCore.Bitcoin.Attestation
             vfxHeight >= Globals.ExitPartTakeoverHeight ? parts.Where(p => !ClosedAsNeverPayable(p, vfxHeight, db)).ToList() : parts.ToList();
 
         /// <summary>A part of an exit closed void and refunded to the burner by rule (Globals.ExitPartRefundHeight).</summary>
+        /// <summary>The exit's cancel applied: every part cancelled, its coins and locks back, the record failed so the burn is refunded.</summary>
+        private static void CancelExitNow(VBTCBridgeBtcExitState exit, List<VaultWithdrawalRow> allParts, long vfxHeight, LiteDatabase? db)
+        {
+            foreach (var part in allParts.OrderBy(p => p.Ref, StringComparer.Ordinal))
+            {
+                OnClosingForTests?.Invoke(part, db);
+                part.State = VaultWithdrawalState.Cancelled;
+                part.ClosedAtVfxHeight = vfxHeight;
+                part.WaitingReason = "its holder cancelled the exit before any of its transactions could be signed";
+                BtcAttestStore.SaveWithdrawal(part, db);
+                ReleasePinnedCoins(part, db);
+                CloseWhatRestedOnItsOtherTransactions(part, null, vfxHeight, db);
+            }
+            VBTCBridgeLockState.RestoreUnlocks(GiveBacksOf(LessSharesGivenBack(GivenBackAllocationsOf(exit, vfxHeight), allParts)), vfxHeight,
+                outstandingByVault: OutstandingOnVaults(exit, allParts, vfxHeight));
+            MarkExitCancelled(exit, vfxHeight);
+            SCLogUtility.Log($"Bridge exit for burn {exit.BaseBurnTxHash} cancelled by its holder at block {vfxHeight}; its coins and locks came back, and the burn is refunded.", "BtcWithdrawals.CancelExit()");
+        }
+
         private static bool RefundedByRule(VaultWithdrawalRow part) => part.ExitRefundedAtVfxHeight > 0;
 
         /// <summary>
