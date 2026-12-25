@@ -341,14 +341,13 @@ namespace VerifiedXCore.Data
 			}
 
 			// Check for smart contracts where this address has a tokenization balance
-			var allContracts = scStateTrei.Query().ToEnumerable();
-			var contractsWithBalance = allContracts.Where(contract =>
+			var contractsWithBalance = scStateTrei.Query().ToEnumerable().Where(contract =>
 				VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.HasLedger(contract) &&
-				VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Names(contract, address));
+				VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Names(contract, address)).Select(contract => contract.Id).ToList();
 
 			if (contractsWithBalance.Any())
 			{
-				foreach (var sc in contractsWithBalance)
+				foreach (var sc in SmartContractStateTrei.OneByOne(contractsWithBalance))
 				{
 					// Skip only if actually restored as owner above — a minter-matched contract
 					// that was transferred away must still fall through to the balance check.

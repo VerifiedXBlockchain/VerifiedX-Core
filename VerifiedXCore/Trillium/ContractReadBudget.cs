@@ -288,22 +288,7 @@ namespace VerifiedXCore.Trillium
         /// Whether this node is judging or applying a block now, on any flow, or reading as one does (<see cref="Suspend"/>): what it reads
         /// for a request gives way to that (ContractRequestReads).
         /// </summary>
-        internal static bool BlockAtWork => Volatile.Read(ref _blocks) > 0 && Volatile.Read(ref _waits) == 0;
-
-        private static int _waits; // the steps that wait for the queries this node has open
-
-        /// <summary>
-        /// For a step that waits until every query is read to its end (DbContext.CheckPoint): until disposed nothing gives way to a block.
-        /// A request may be reading contracts within a query, and it and the block would wait for each other.
-        /// </summary>
-        internal static IDisposable WaitsForQueries() => new QueryWait();
-
-        private sealed class QueryWait : IDisposable
-        {
-            private int _ended;
-            public QueryWait() => Interlocked.Increment(ref _waits);
-            public void Dispose() { if (Interlocked.Exchange(ref _ended, 1) == 0) Interlocked.Decrement(ref _waits); }
-        }
+        internal static bool BlockAtWork => Volatile.Read(ref _blocks) > 0;
 
         private volatile bool _disposed;
 

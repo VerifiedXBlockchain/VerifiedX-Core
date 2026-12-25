@@ -44,7 +44,9 @@ namespace VerifiedXCore.Tests
         private readonly int _nftTimeout = Globals.NFTTimeout;
         private readonly Account? _signer = Globals.ArbiterSigningAddress;
         private readonly (long, long) _heights = (Globals.PathAuditRulesHeight, Globals.StoredReadBudgetHeight);
-        private readonly (int, int, int, int, int) _limits = (ContractRequestReads.Places, ContractRequestReads.MostInside, ContractRequestReads.MostAtDoor, ContractRequestReads.DoorWaitMs, ContractRequestReads.GivesWayMs);
+        private readonly (int, int, int, int, int, int) _limits = (ContractRequestReads.Places, ContractRequestReads.MostInside, ContractRequestReads.MostAtDoor, ContractRequestReads.DoorWaitMs, ContractRequestReads.GivesWayMs, ContractRequestReads.QuietMs);
+        private readonly Func<long> _passClock = VBTCChainView.PassShare.ClockMs;
+        private readonly ThreadPoolFloor _floor = ThreadPoolFloor.Now;
 
         private readonly ManualResetEventSlim _release = new();
         private readonly ConcurrentDictionary<string, bool> _held = new(); // bodies whose read stays until released
@@ -74,7 +76,8 @@ namespace VerifiedXCore.Tests
             _release.Set();
             SpinWait.SpinUntil(() => ContractRequestReads.NowForTests == default, 10_000);
             SmartContractMain.DecompileForTests = null;
-            (ContractRequestReads.Places, ContractRequestReads.MostInside, ContractRequestReads.MostAtDoor, ContractRequestReads.DoorWaitMs, ContractRequestReads.GivesWayMs) = _limits;
+            (ContractRequestReads.Places, ContractRequestReads.MostInside, ContractRequestReads.MostAtDoor, ContractRequestReads.DoorWaitMs, ContractRequestReads.GivesWayMs, ContractRequestReads.QuietMs) = _limits;
+            VBTCChainView.PassShare.ClockMs = _passClock;
             (Globals.PathAuditRulesHeight, Globals.StoredReadBudgetHeight) = _heights;
             Globals.ArbiterSigningAddress = _signer;
             Startup.APIEnabled = _api;
@@ -82,17 +85,32 @@ namespace VerifiedXCore.Tests
             base.Dispose();
         }
 
+        private readonly record struct ThreadPoolFloor(int Workers, int Io)
+        {
+            public static ThreadPoolFloor Now { get { ThreadPool.GetMinThreads(out var workers, out var io); return new(workers, io); } }
+        }
+
         private static int _uids;
         private static string NewUid() => $"5e{Interlocked.Increment(ref _uids):x30}:{TimeUtil.GetTime()}";
 
         private string Body(string uid, List<SmartContractFeatures>? features = null) => VbtcTestContracts.BuildContractData(uid, Casters[0].Address, features);
 
-        private string Stored(string? body = null, string? uid = null)
+        private string Stored(string? body = null, string? uid = null, string? holder = null)
         {
             uid ??= NewUid();
-            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = body ?? Body(uid), MinterAddress = Casters[0].Address, OwnerAddress = Casters[0].Address });
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+            {
+                SmartContractUID = uid, ContractData = body ?? Body(uid), MinterAddress = Casters[0].Address, OwnerAddress = Casters[0].Address,
+                SCStateTreiTokenizationTXes = holder == null ? null : new List<SmartContractStateTreiTokenizationTX> { new() { FromAddress = "+", ToAddress = holder, Amount = 1M } },
+            });
             return uid;
         }
+
+        private string Vault(string uid) => VbtcTestContracts.VaultContractData(uid, Casters[0].Address, "bc1q" + uid[..32].PadLeft(38, '4'));
+
+        private static void Watched(string uid) => BtcAttestStore.SaveScript(new VaultDepositScriptRow { ScriptHex = uid[..32], SmartContractUID = uid, KeyUID = uid, Holders = new List<string>(), MinSigners = 1, CreatedAtVfxHeight = 1 });
+
+        private static string KeyOf(V account) => account.Key.secret.ToString("x").TrimStart('0').PadLeft(64, '0');
 
         private static string BodyOf(string uid) => SmartContractStateTrei.GetSmartContractState(uid)!.ContractData;
 
@@ -193,12 +211,19 @@ namespace VerifiedXCore.Tests
             await Until(() => Now == default, "nothing is left behind");
         }
 
-        /// <summary>Each way a request has contract code run or parsed waits for a place, whatever scope the read opens.</summary>
+        /// <summary>
+        /// Each way a request has contract code run or parsed waits for a place, whatever scope the read opens. Meanwhile it keeps no query
+        /// open: a block at a height where it waits for every query (each 150th) is judged.
+        /// </summary>
         [Theory]
         [InlineData("a contract")]
         [InlineData("a vault the chain watches")]
         [InlineData("a wallet's vault record")]
+        [InlineData("a watched vault")]
+        [InlineData("a wallet's vaults")]
+        [InlineData("a wallet's V1 balances")]
         [InlineData("a wallet's restore")]
+        [InlineData("a wallet's restore of what it holds")]
         [InlineData("an evolution")]
         [InlineData("a contract taken from the network")]
         [InlineData("the arbiter's signature")]
@@ -208,7 +233,9 @@ namespace VerifiedXCore.Tests
             using var api = Host<Startup>();
             using var arbiter = Host<ArbiterStartup>();
             var uid = NewUid();
-            var vault = VbtcTestContracts.VaultContractData(uid, Casters[0].Address, "bc1q" + uid[..32].PadLeft(38, '4'));
+            var vault = Vault(uid);
+            using var electrum = new ElectrumCertificateTests.TlsServer("localhost", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[\"a\",\"1.4\"]}\n");
+            var servers = Globals.ClientSettings;
             var (host, path, json, answer) = (api, "/scapi/SCV1/GetSmartContractData/" + uid, (string?)null, $"\"SmartContractUID\":\"{uid}\"");
             switch (what)
             {
@@ -217,7 +244,7 @@ namespace VerifiedXCore.Tests
                     break;
                 case "a vault the chain watches":
                     Stored(vault, uid);
-                    BtcAttestStore.SaveScript(new VaultDepositScriptRow { ScriptHex = uid[..32], SmartContractUID = uid, KeyUID = uid, Holders = new List<string>(), MinSigners = 1, CreatedAtVfxHeight = 1 });
+                    Watched(uid);
                     Assert.True(VBTCService.IsKnownVault(uid, Tip + 1));
                     break;
                 case "a wallet's vault record":
@@ -226,9 +253,27 @@ namespace VerifiedXCore.Tests
                     Assert.True(VBTCService.IsVbtcV2Contract(SmartContractStateTrei.GetSmartContractState(uid))); // kept: what is read now is its record
                     (path, answer) = ("/vbtcapi/VBTC/ResyncVBTCContracts", "\"Success\":true");
                     break;
+                case "a watched vault":
+                    Stored(vault, uid);
+                    Watched(uid);
+                    (path, answer) = ("/vbtcapi/VBTC/GetVaultBitcoin/" + uid, uid);
+                    break;
+                case "a wallet's vaults":
+                    Stored(vault, uid, holder: Casters[1].Address);
+                    (path, answer) = ("/wallet/api/vbtc/" + Casters[1].Address, uid);
+                    break;
+                case "a wallet's V1 balances":
+                    Stored(uid: uid, holder: Casters[1].Address);
+                    Globals.ClientSettings = new() { new() { Host = "localhost", Port = electrum.Port, UseSsl = true, CertSha256 = electrum.Fingerprint } };
+                    (path, answer) = ("/btcapi/BTCV2/GetAllvBTCBalances/" + Casters[0].Address, uid);
+                    break;
                 case "a wallet's restore":
                     Stored(uid: uid);
-                    (path, answer) = ("/api/V1/ImportPrivateKey/" + Casters[0].Key.secret.ToString("x").TrimStart('0').PadLeft(64, '0'), Casters[0].Address);
+                    (path, answer) = ("/api/V1/ImportPrivateKey/" + KeyOf(Casters[0]), Casters[0].Address);
+                    break;
+                case "a wallet's restore of what it holds":
+                    Stored(uid: uid, holder: Casters[1].Address);
+                    (path, answer) = ("/api/V1/ImportPrivateKey/" + KeyOf(Casters[1]), Casters[1].Address);
                     break;
                 case "an evolution":
                     Stored(Body(uid, new() { new() { FeatureName = FeatureName.Evolving, FeatureFeatures = JArray.FromObject(new[] { new EvolvingFeature { EvolutionState = 1, Name = "one", Description = "first" }, new EvolvingFeature { EvolutionState = 2, Name = "two", Description = "second" } }) } }), uid);
@@ -257,10 +302,14 @@ namespace VerifiedXCore.Tests
 
             var asked = Ask(host, path, json);
             await Until(() => Now.Waiting == 1 || asked.IsCompleted, "the read waits");
+            Globals.ClientSettings = servers;
             await Task.Delay(200);
             Assert.False(asked.IsCompleted);
             Assert.Equal((2, 1), (Now.Reading, Now.Waiting));
             Assert.Empty(_read);
+            var block = Relayed(NextBlock(null, null));
+            block.Height = (Tip / 150 + 1) * 150;
+            await Task.Run(() => BlockValidatorService.ValidateBlock(block, false)).WaitAsync(TimeSpan.FromSeconds(20));
             _release.Set();
             Assert.Contains(answer, (await asked.WaitAsync(TimeSpan.FromSeconds(30))).Text);
             await held;
@@ -346,34 +395,103 @@ namespace VerifiedXCore.Tests
             }
         }
 
-        /// <summary>
-        /// Every 150 blocks a block first waits until the queries this node has open are read to their end. A request that reads contracts
-        /// within one does not wait for that block meanwhile.
-        /// </summary>
+        /// <summary>The requests that wait in line keep no thread from a block: their threads are the pool's to give at once besides those it had.</summary>
         [Fact]
-        public async Task ABlockThatWaitsForARequestsQuery_IsNotWaitedForByIt()
+        public async Task RequestsInLine_KeepNoThreadFromABlock()
         {
             await Start();
-            ContractRequestReads.GivesWayMs = 600_000;
-            var named = Enumerable.Range(0, 3).Select(_ => Stored()).ToList();
-            _held[BodyOf(named[0])] = true;
-            using var host = HostOf(context =>
-            {
-                foreach (var state in SmartContractStateTrei.GetSCST().Query().ToEnumerable())
-                    if (named.Contains(state.SmartContractUID)) SmartContractMain.ReadStored(state);
-                return context.Response.WriteAsync("read");
-            });
-            var asked = Ask(host, "/");
-            await Until(() => _running == 1, "the first is read");
-            var block = Relayed(NextBlock(null, null));
-            block.Height = (Tip / 150 + 1) * 150;
-            var judged = Task.Run(() => BlockValidatorService.ValidateBlock(block, false));
-            await Task.Delay(500);
-            Assert.False(judged.IsCompleted); // it waits for the query
+            using var api = Host<Startup>();
+            ContractRequestReads.Places = 1;
+            var held = await TakeEveryPlace(api);
+            var many = Enumerable.Range(0, 40).Select(i => AskFor(api, Stored(), $"10.{2 + i}.0.1")).ToList();
+            await Until(() => Now.Waiting == 40, "forty more wait");
+            Assert.Equal(_floor.Workers + 40, ThreadPoolFloor.Now.Workers);
             _release.Set();
-            Assert.Equal("read", (await asked.WaitAsync(TimeSpan.FromSeconds(30))).Text);
-            await judged.WaitAsync(TimeSpan.FromSeconds(30));
-            Assert.Equal(3, _read.Count);
+            await Task.WhenAll(many.Append(held));
+            await Until(() => Now == default, "nothing is left behind");
+            Assert.Equal(_floor, ThreadPoolFloor.Now);
+        }
+
+        /// <summary>A request that waits for a vault's code waits before it takes what a block needs to read the same vault.</summary>
+        [Fact]
+        public async Task AVaultARequestWaitsToRead_IsReadForABlockMeanwhile()
+        {
+            await Start();
+            var priorLimits = Globals.ContractRunLimitsHeight;
+            try
+            {
+                using var api = Host<Startup>();
+                var uid = NewUid();
+                Stored(Vault(uid), uid);
+                Watched(uid);
+                Globals.ContractRunLimitsHeight = 2; // made before it: read behind the vault's lock
+                var held = await TakeEveryPlace(api);
+                var asked = Ask(api, "/vbtcapi/VBTC/GetVaultBitcoin/" + uid);
+                await Until(() => Now.Waiting == 1 || asked.IsCompleted, "the request waits");
+                Assert.Equal(1, Now.Waiting);
+                var vault = await Task.Run(() =>
+                {
+                    using var asABlock = ContractReadScope.Suspend();
+                    using var clock = ContractClock.ForBlock(null, Tip + 1);
+                    return VBTCChainView.GetVault(uid);
+                }).WaitAsync(TimeSpan.FromSeconds(20));
+                Assert.NotNull(vault);
+                _release.Set();
+                Assert.Contains(uid, (await asked.WaitAsync(TimeSpan.FromSeconds(30))).Text);
+                await held;
+            }
+            finally { Globals.ContractRunLimitsHeight = priorLimits; }
+        }
+
+        /// <summary>A read a request makes of a watched vault is no block at work: other requests do not give way to it.</summary>
+        [Fact]
+        public async Task ARequestsReadOfAWatchedVault_IsNoBlock()
+        {
+            await Start();
+            using var api = Host<Startup>();
+            var uid = NewUid();
+            Stored(Vault(uid), uid);
+            Watched(uid);
+            _held[BodyOf(uid)] = true;
+            var asked = Ask(api, "/vbtcapi/VBTC/GetVaultBitcoin/" + uid);
+            await Until(() => _running == 1, "the vault is read");
+            Assert.False(ContractReadScope.BlockAtWork);
+            _release.Set();
+            Assert.Contains(uid, (await asked.WaitAsync(TimeSpan.FromSeconds(30))).Text);
+        }
+
+        // ── Answers ─────────────────────────────────────────────────────────────────────────────────────────────
+
+        /// <summary>The time an answer may take of a pass over an address's vaults is its own reads', not its wait for a place or a block.</summary>
+        [Fact]
+        public async Task WaitingForAPlace_CostsAnAnswerNoneOfItsTime()
+        {
+            await Start();
+            using var api = Host<Startup>();
+            VBTCChainView.PassShare.ClockMs = () => Environment.TickCount64; // as production has it
+            for (var i = 0; i < 3; i++) { var uid = NewUid(); Stored(Vault(uid), uid, holder: Casters[1].Address); }
+            var held = await TakeEveryPlace(api);
+            var asked = Ask(api, "/vbtcapi/VBTC/GetAllVBTCBalances/" + Casters[1].Address);
+            await Until(() => Now.Waiting == 1, "the first read waits");
+            await Task.Delay(VBTCChainView.PassShare.MostMs + 500);
+            _release.Set();
+            var answer = JObject.Parse((await asked.WaitAsync(TimeSpan.FromSeconds(30))).Text);
+            Assert.True((bool)answer["Complete"]!, answer.ToString());
+            Assert.Equal(3M, (decimal)answer["TotalBalance"]!);
+            await held;
+        }
+
+        /// <summary>The view of the transactions that wait is that, and no pass a producer makes over them, which reads the code of each.</summary>
+        [Fact]
+        public async Task TheViewOfThePool_ReadsNoCode()
+        {
+            await Start();
+            using var api = Host<Startup>();
+            var (mint, body) = Mint(Casters[0]);
+            Assert.Contains("Transaction has been broadcasted.", (await Ask(api, "/txapi/TXV1/SendRawTransaction", Raw(mint))).Text);
+            _read.Clear();
+            Assert.Contains(mint.Hash, (await Ask(api, "/txapi/TXV1/TestMempool")).Text);
+            Assert.DoesNotContain(body, _read);
         }
 
         // ── The door ────────────────────────────────────────────────────────────────────────────────────────────
@@ -413,6 +531,55 @@ namespace VerifiedXCore.Tests
             Assert.Contains(first, (await held).Text);
             Assert.Contains(third, (await waits.WaitAsync(TimeSpan.FromSeconds(30))).Text);
             await Until(() => Now == default, "nothing is left behind");
+        }
+
+        /// <summary>A request that reads nothing for a while, one that waits for a key ceremony say, leaves its room to others until it reads again.</summary>
+        [Fact]
+        public async Task ARequestThatWaitsForSomethingElse_LeavesItsRoom()
+        {
+            await Start();
+            var (goesOn, uid) = (new TaskCompletionSource(), Stored());
+            using var host = HostOf(async context =>
+            {
+                SmartContractMain.ReadStored(SmartContractStateTrei.GetSmartContractState(uid)!);
+                if (context.Request.Query.ContainsKey("long"))
+                {
+                    await goesOn.Task;
+                    SmartContractMain.ReadStored(SmartContractStateTrei.GetSmartContractState(uid)!);
+                }
+                await context.Response.WriteAsync("done");
+            });
+            await Ask(host, "/"); // the route was seen to read
+            (ContractRequestReads.MostInside, ContractRequestReads.QuietMs) = (1, 300);
+            var waits = Ask(host, "/?long=1");
+            await Until(() => Now.Inside == 1 && Now.Reading == 0, "the first waits for something else");
+            Assert.Equal("done", (await Ask(host, "/", from: "10.2.0.1").WaitAsync(TimeSpan.FromSeconds(8))).Text);
+            Assert.False(waits.IsCompleted);
+            goesOn.SetResult();
+            Assert.Equal("done", (await waits.WaitAsync(TimeSpan.FromSeconds(8))).Text);
+            await Until(() => Now == default, "nothing is left behind");
+        }
+
+        /// <summary>The wallet of this machine is answered however many others ask, and first of those that wait.</summary>
+        [Fact]
+        public async Task ThisMachinesOwnRequests_FindRoomAndAPlace()
+        {
+            await Start();
+            using var api = Host<Startup>();
+            ContractRequestReads.Places = 1;
+            var held = await TakeEveryPlace(api);
+            var others = Enumerable.Range(0, 5).Select(i => AskFor(api, Stored(), $"10.{2 + i}.0.1")).ToList();
+            await Until(() => Now.Waiting == 5, "five others wait");
+            ContractRequestReads.MostInside = ContractRequestReads.MostAtDoor = 0;
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, (await AskFor(api, Stored(), from: "10.9.0.1")).Status);
+            var uid = Stored();
+            var own = AskFor(api, uid, from: "127.0.0.1");
+            await Until(() => Now.Waiting == 6, "its own waits");
+            _read.Clear();
+            _release.Set();
+            Assert.Contains(uid, (await own.WaitAsync(TimeSpan.FromSeconds(30))).Text);
+            await Task.WhenAll(others.Append(held));
+            Assert.Equal(BodyOf(uid), _read.First());
         }
 
         /// <summary>One caller's many waiting reads do not keep another's waiting.</summary>
@@ -481,8 +648,10 @@ namespace VerifiedXCore.Tests
             {
                 "EvolvingFeature.cs", "EvolvingFeature.cs", "EvolvingFeature.cs",
                 "LedgerIntegrityRules.cs",                                           // FactsOf, which parses it
+                "SCV1Controller.cs",                                                 // AddNFTDataFromNetwork, before its time to answer in runs
                 "SmartContractMain.cs", "SmartContractMain.cs",
-            }, FilesWith(@"ContractRequestReads\.Place\(\)"));
+                "VBTCChainView.cs",                                                  // FromState, before the vault's lock
+            }, FilesWith(@"ContractRequestReads\.Place\("));
         }
 
         /// <summary>
@@ -499,7 +668,7 @@ namespace VerifiedXCore.Tests
                 "StateData.cs", "StateData.cs",
                 "TransactionValidatorService.cs", "TransactionValidatorService.cs",  // VerifyTX, on both sides of the height
                 "VBTCWithdrawalStoreRebuildService.cs",
-            }, FilesWith(@"ContractReadScope\.(Begin|Suspend)\((?![^;]*ForItself\))"));
+            }, FilesWith(@"ContractReadScope\.(Begin|Suspend)\((?![^;]*[Ff]orItself\))"));
         }
 
         private static IEnumerable<string> FilesWith(string code, [CallerFilePath] string here = "")

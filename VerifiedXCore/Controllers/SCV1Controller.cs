@@ -1310,6 +1310,7 @@ namespace VerifiedXCore.Controllers
             {
                 // On a task of its own: the read runs before the save's first wait, and the wait below must start at once.
                 var chainUid = scState.SmartContractUID; // the chain's spelling, not the caller's
+                using var place = VerifiedXCore.Trillium.ContractRequestReads.Place(); // before that task: waiting for it is not reading
                 var create = Task.Run(() => SmartContractMain.SmartContractData.CreateReadCopyAsync(scState.ContractData, chainUid));
                 if (await Task.WhenAny(create, Task.Delay(TimeSpan.FromSeconds(Globals.NFTTimeout))) != create)
                 {
