@@ -225,7 +225,7 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// How many members of <paramref name="set"/> are here as far as this node can tell: those whose votes it heard, those whose
-        /// heartbeat waited in its mempool, and of those that have no vote yet (back in P since the last justified checkpoint)
+        /// heartbeat waited in its mempool, and of those that have no vote yet (in P only since the last final checkpoint)
         /// the ones whose next heartbeat is not overdue by what blocks carry. They can name others too, so they count with the rest.
         /// </summary>
         private static int Here(SeatSetRow set, HashSet<string> heard, long height)
