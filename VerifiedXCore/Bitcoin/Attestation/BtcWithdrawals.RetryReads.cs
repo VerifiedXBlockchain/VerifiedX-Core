@@ -459,15 +459,36 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static void ChargePaymentsRead(string scUID, long units) => ChargeMatch(scUID, units);
 
         /// <summary>
-        /// What matching a row counts besides <see cref="PinMatchCharge"/>: one for each open kept payment to its address. For a close, once a
-        /// block for each vault and address: the closes after it to the same address go through the same list, read once and kept.
+        /// What matching a row counts besides <see cref="PinMatchCharge"/>: one for each open kept payment to its address, and from
+        /// Globals.WithdrawalMatchBudgetHeight one more for every <see cref="OutputsPerUnit"/> outputs of at least dust they pay it
+        /// (<see cref="OutputsTo"/>): the views a row is matched to are made output by output, and rows to two addresses by turns made them
+        /// again for every row, 21 million outputs in a block counted as 50,000. For a close, once a block for each vault and address: the
+        /// closes after it to the same address go through the same list, read once and kept.
         /// </summary>
         private static long OpenPaymentsCharge(VaultWithdrawalRow row, List<VaultPaymentRow> kept, LiteDatabase? db)
         {
             if (_chargingCloses && _pinBudget != null
                 && !(_pinBudget.ClosedAddresses ??= new HashSet<string>(StringComparer.Ordinal)).Add($"{row.SmartContractUID}|{row.DestinationScriptHex?.ToLowerInvariant()}"))
                 return 0;
-            return OpenPaymentsTo(row, kept, db);
+            var outputs = _pinBudget is { HeldVaults: not null } ? OutputsTo(row.DestinationScriptHex, kept) / OutputsPerUnit : 0;
+            return OpenPaymentsTo(row, kept, db) + outputs;
+        }
+
+        /// <summary>
+        /// The outputs of at least dust the open kept payments pay <paramref name="destination"/>: what a view of each is made of, and
+        /// every node counts alike, from the payments alone, whatever it kept of them (a view and a whole row hold the same such outputs).
+        /// </summary>
+        internal static long OutputsTo(string? destination, IEnumerable<VaultPaymentRow> kept)
+        {
+            if (string.IsNullOrEmpty(destination)) return 0;
+            long outputs = 0;
+            foreach (var payment in kept)
+            {
+                if (payment.ClaimedByRef != null || payment.Dropped || payment.Outputs == null) continue;
+                foreach (var output in payment.Outputs)
+                    if (output.Sats >= BtcCanonicalWithdrawal.DustSats && string.Equals(output.ScriptHex, destination, StringComparison.OrdinalIgnoreCase)) outputs++;
+            }
+            return outputs;
         }
 
         /// <summary>

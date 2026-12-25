@@ -37,8 +37,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>The most work a part does matching its rows: payments gone through for each, the wide check included; at least one row a part.</summary>
         public const long TurnWork = 100_000;
         /// <summary>
-        /// What a part counts for the block's budget: one for every <see cref="PartUnitsPerCharge"/> units it read and every
-        /// <see cref="PartWorkPerCharge"/> steps of its work, so the tries after it have that much less (a part and a full budget's tries
+        /// What a part counts for the block's budget: one for every <see cref="PartUnitsPerCharge"/> units it read, every
+        /// <see cref="PartWorkPerCharge"/> steps of its work and every <see cref="OutputsPerUnit"/> outputs to its rows' addresses it made views
+        /// of, so the tries after it have that much less (a part and a full budget's tries
         /// together take about what a full budget does).
         /// </summary>
         public const int PartUnitsPerCharge = 2, PartWorkPerCharge = 20;
@@ -353,7 +354,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var finished = 0;
             VaultShortfall? current = null;
             var outerScripts = _settlingScripts;
-            long Counted() => units / PartUnitsPerCharge + work / PartWorkPerCharge + (_partCharges ?? 0);
+            long outputsViewed = 0;
+            long Counted() => units / PartUnitsPerCharge + work / PartWorkPerCharge + outputsViewed / OutputsPerUnit + (_partCharges ?? 0);
             long counted;
             _partCharges = 0;
             try
@@ -368,8 +370,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     _settlingScripts = LargeTurnReadsAfreshForTests ? null : (vault, db, own, BtcAttestStore.ScriptsVersion);
                     VaultShortfall? at = current ??= ShortfallOf(vault, vfxHeight, db);
                     // Only the part's payments after where this row stopped (rows ahead of the furthest behind have been matched to the earlier ones).
-                    var kept = KeptPaymentsCache.Reduced(set, row.DestinationScriptHex!, own)
-                        .Where(v => placeOf.TryGetValue(v.Id, out var place) && After(place, mark.UptoHeight, mark.UptoId)).ToList();
+                    var views = KeptPaymentsCache.Reduced(set, row.DestinationScriptHex!, own);
+                    // The outputs to its address the views are made of count too (one for every OutputsPerUnit), as a match outside a part counts them.
+                    outputsViewed += OutputsTo(row.DestinationScriptHex, views);
+                    var kept = views.Where(v => placeOf.TryGetValue(v.Id, out var place) && After(place, mark.UptoHeight, mark.UptoId)).ToList();
                     work += 1 + 2L * kept.Count;
                     finished++;
                     if (ClaimRememberedPaymentIndexed(row, kept, vfxHeight, db, ref at)) { current = null; continue; }
