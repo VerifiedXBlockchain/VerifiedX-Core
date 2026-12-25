@@ -2320,6 +2320,11 @@ namespace VerifiedXCore.Services
                                 }
                                 catch { }
                             }
+
+                            // Each reserve of this wallet the block names, as sender or receiver: its figures worked out once from the
+                            // state the block left, after both passes (the receive pass adds an incoming amount to what the send
+                            // pass set, and a record of a send says nothing of what the pool's upkeep gave back meanwhile).
+                            await TransactionData.ReconcileReserveWallets(block.Transactions.SelectMany(t => new[] { t.FromAddress, t.ToAddress }));
                         }
 
                     }
