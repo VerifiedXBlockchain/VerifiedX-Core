@@ -355,6 +355,33 @@ namespace VerifiedXCore.Tests
                 Assert.Null(BtcAttestTxValidator.FirstCopyRefusal(otherBlock));
             });
 
+        /// <summary>
+        /// A held stalled report is parsed once at a tip, however many of its block arrive, and judged anew when a block has moved
+        /// the state: once its signers have their credit it brings nothing, and holds out no report that brings one more.
+        /// </summary>
+        [Fact]
+        public async Task AHeldStalledReport_IsReadOnceATip_AndBringsNothingOnceItsSignersAreCredited() =>
+            await WithEvidenceRule(H1, async () =>
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                var at = Deposited(vault.Script);
+                var held = Stalled(ReportOf(at), _seats.Skip(5));                                         // two signers
+                Assert.True(VerifiedXCore.Utilities.MempoolEvictionUtility.TryAdmitAndInsert(held, VerifiedXCore.Data.TransactionData.GetPool(), out var why), why);
+                var one = Stalled(ReportOf(at), _seats.Take(1));
+                var two = Stalled(ReportOf(at), _seats.Take(2));
+
+                var before = BtcAttestTxValidator.HeldStalledReadsForTests;
+                foreach (var arriving in new[] { one, two, one, two })
+                    Assert.Equal("This stalled Bitcoin report is already in the mempool.", BtcAttestTxValidator.FirstCopyRefusal(arriving));
+                Assert.Null(BtcAttestTxValidator.FirstCopyRefusal(Stalled(ReportOf(at), Honest)));
+                Assert.Equal(1, BtcAttestTxValidator.HeldStalledReadsForTests - before);
+
+                await Mine(BtcAttestTxValidator.Create(Models.TransactionType.VBTC_V2_BTC_STALLED_REPORT, held.Data, held.Timestamp + 1));
+                Assert.Null(BtcAttestTxValidator.FirstCopyRefusal(one));
+                Assert.Equal(2, BtcAttestTxValidator.HeldStalledReadsForTests - before);
+            });
+
         private static List<Models.Transaction> BlockLane(params Models.Transaction[] pool)
         {
             foreach (var tx in pool) tx.TransactionRating = Models.TransactionRating.A;

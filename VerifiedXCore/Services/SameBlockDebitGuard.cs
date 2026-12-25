@@ -415,6 +415,25 @@ namespace VerifiedXCore.Services
             }
 
             /// <summary>
+            /// Whether a waiting transaction that debits <paramref name="debits"/> alone takes more of any balance than state holds,
+            /// so no block takes it now. A reserve's own calls need not leave it the 0.5 VFX its balance here is less: a Recover()
+            /// that is still good must count. The balance of a vault's owner that rests on an Electrum answer is not judged: without the
+            /// answer it reads too low, and a debit that is still good would not be counted.
+            /// </summary>
+            internal bool TakesMoreThanHeld(TransactionType type, List<(DebitKey Key, decimal Amount)> debits) =>
+                type != TransactionType.RESERVE && debits.GroupBy(d => Canonical(d.Key, CanonicalUids)).Any(d => HeldInState(d.Key) is { } held && d.Sum(x => x.Amount) > held);
+
+            private decimal? HeldInState(DebitKey key)
+            {
+                if (key.Kind != LedgerKind.VbtcV2) return BalanceOf(key);
+                if (!_restsOnElectrum.TryGetValue(key, out var asked))
+                    _restsOnElectrum[key] = asked = CommittedBalance(key) == null && AttestedOwnerBalance(key) == null;
+                return asked ? null : BalanceOf(key);
+            }
+
+            private readonly Dictionary<DebitKey, bool> _restsOnElectrum = new();
+
+            /// <summary>
             /// The owner of a vault whose Bitcoin is attested has a balance in state like any holder, so its debits within
             /// one block are added up in block validation too (for other vaults the owner is judged at admission and
             /// proposal only, see <see cref="PolicyBalance"/>). Null for every other key.
@@ -898,48 +917,68 @@ namespace VerifiedXCore.Services
                 if (recovering && listed.TransactionType != TransactionType.RESERVE)
                     continue;
                 bool Shares(List<(DebitKey Key, decimal Amount)> d) => d.Any(x => keys.Contains(Canonical(x.Key, state.CanonicalUids)));
+                bool TakesTooMuch(List<(DebitKey Key, decimal Amount)> d) => state.TakesMoreThanHeld(listed.TransactionType, d);
                 if (whole == null)
                 {
                     if (recovering && (!IsReserveRecover(listed) || ReplacesWaitingRecover(tx, listed)))
                         continue;
                     var read = DataFacts.Of(listed, state.BlockHeight);
-                    if (!Shares(read.Debits))
+                    if (!Shares(read.Debits) || TakesTooMuch(read.Debits))
                         continue;
                     // A pending transaction that itself no longer fits is left for the proposal to drop. Judged from what was
                     // read, as below: one whose Data does not read still counts with the VFX it takes.
                     TryRegister(listed, state, read);
                     continue;
                 }
-                DataFacts facts;
-                if (!JudgingReadsData(listed.TransactionType))
-                    facts = DataFacts.Of(listed, state.BlockHeight); // read from what it was passed with
-                else
-                {
-                    // When this one debits VFX alone, the VFX debit is all the two could share, and a pending one's VFX debit is
-                    // read from its data only for a sale: one that shares nothing is passed over unread.
-                    if (vfxOnly && listed.TransactionType != TransactionType.NFT_SALE && !Shares(JudgedDebits(listed, state.BlockHeight)))
-                        continue;
-                    if (WaitingFacts.Get(listed.Hash, out var readAt) is { } known)
-                        facts = known;
-                    else
-                    {
-                        if (whole(listed) is not { } wholeRow)
-                            continue;
-                        facts = DataFacts.Of(wholeRow, state.BlockHeight);
-                        WaitingFacts.Put(listed.Hash, facts, readAt);
-                    }
-                }
+                // When this one debits VFX alone, the VFX debit is all the two could share, and a pending one's VFX debit is
+                // read from its data only for a sale: one that shares nothing is passed over unread.
+                if (JudgingReadsData(listed.TransactionType) && vfxOnly && listed.TransactionType != TransactionType.NFT_SALE && !Shares(JudgedDebits(listed, state.BlockHeight)))
+                    continue;
+                if (FactsOf(listed, state, whole) is not { } facts)
+                    continue;
                 if (recovering && !facts.IsSweep)
                     continue;
                 // A waiting Recover() this one outranks gives way to it at insertion (MempoolEvictionUtility.GiveWayToRecover).
                 if (recovering && whole(listed) is { } waitingRecover && ReplacesWaitingRecover(tx, waitingRecover))
                     continue;
-                if (!Shares(facts.Debits))
+                // One that alone takes more than its holder now has is refused by every block: it takes nothing from what this one may.
+                if (!Shares(facts.Debits) || TakesTooMuch(facts.Debits))
                     continue;
                 // A pending transaction that itself no longer fits is left for the proposal to drop.
                 TryRegister(listed, state, facts);
             }
             return TryRegister(tx, state);
+        }
+
+        /// <summary>What judging a waiting transaction passed without its Data reads of it, its Data read once for each tip; null when it has left the pool.</summary>
+        private static DataFacts? FactsOf(Transaction listed, State state, Func<Transaction, Transaction?> whole)
+        {
+            if (!JudgingReadsData(listed.TransactionType))
+                return DataFacts.Of(listed, state.BlockHeight); // read from what it was passed with
+            if (WaitingFacts.Get(listed.Hash, out var readAt) is { } known)
+                return known;
+            if (whole(listed) is not { } wholeRow)
+                return null;
+            var facts = DataFacts.Of(wholeRow, state.BlockHeight);
+            WaitingFacts.Put(listed.Hash, facts, readAt);
+            return facts;
+        }
+
+        /// <summary>
+        /// Those of <paramref name="waiting"/> (a sender's transactions in <paramref name="pool"/>, read without their Data) whose
+        /// sender still holds what each alone takes (<see cref="State.TakesMoreThanHeld"/>). No block takes the others, so they
+        /// neither count against what the sender may still send nor fill a limit on how many of its transactions wait. They stay
+        /// in the pool and count again when a deposit covers them. Node-local.
+        /// </summary>
+        internal static List<TransactionData.WaitingRow> StillCovered(IReadOnlyCollection<TransactionData.WaitingRow> waiting, LiteDB.ILiteCollection<Transaction> pool, State? held = null)
+        {
+            var state = held ?? State.ForPolicy();
+            bool Covered(TransactionData.WaitingRow row)
+            {
+                try { return FactsOf(row.WithoutData(), state, x => pool.FindById(x.Id)) is { } facts && !state.TakesMoreThanHeld(row.TransactionType, facts.Debits); }
+                catch (OverflowException) { return false; } // more than any balance can hold
+            }
+            return waiting.Where(Covered).ToList();
         }
     }
 }

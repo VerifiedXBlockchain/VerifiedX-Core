@@ -393,8 +393,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if (tx.TransactionRating == TransactionRating.F || TransactionData.IsPoolConflict(tx)) refusal = $"{tx.Hash} is not one the mempool takes";
             }
             // As the last of them is rated beside the others, here and by every peer.
-            var waiting = TransactionData.WaitingRows(pool, t => t.FromAddress == owner && t.TransactionType == TransactionType.TX).Count(t => parts.All(tx => tx.Hash != t.Hash));
-            if (waiting + parts.Count - 1 > TransactionRatingService.MostTransfersWaiting)
+            var waiting = TransactionData.WaitingRows(pool, t => t.FromAddress == owner && t.TransactionType == TransactionType.TX).Where(t => parts.All(tx => tx.Hash != t.Hash)).ToList();
+            if (waiting.Count + parts.Count - 1 > TransactionRatingService.MostTransfersWaiting)
+                waiting = SameBlockDebitGuard.StillCovered(waiting, pool);
+            if (waiting.Count + parts.Count - 1 > TransactionRatingService.MostTransfersWaiting)
                 refusal = "too many of the owner's transactions wait to be mined";
             // Each beside those before it, by the check a peer makes that is sent them: what is admitted here is what it takes. All of them, as
             // the check passes over a waiting one that no longer fits: the last alone can pass where one before it does not.
