@@ -97,10 +97,10 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>Seats bonded long ago, in P from the first change point, and registered in the first block.</summary>
-        private async Task Network(int seats, long ruleFrom)
+        private async Task Network(int seats, long ruleFrom, long epochBlocks = 10)
         {
             _seats = Enumerable.Range(0, seats).Select(_ => NewSeat()).ToList();
-            Write(new[] { Start, Start, 10L, Start, Start, Term, long.MaxValue, long.MaxValue, 1_800L, 100_000L, 1L, 1L, 1L, Start, 1_800L, 60L, ruleFrom });
+            Write(new[] { Start, Start, epochBlocks, Start, Start, Term, long.MaxValue, long.MaxValue, 1_800L, 100_000L, 1L, 1L, 1L, Start, 1_800L, 60L, ruleFrom });
             BlockchainData.GetBlocks().InsertSafe(new Block { Height = 0, Hash = Hex(0), Transactions = new List<Transaction>() });
             Globals.LastBlock = new Block { Height = Start - 1, Hash = Hex(Start - 1) };
             SeatRows.Upsert(new ValidatorSeatRow { Address = ValidatorSeats.SeededMarkerForTests, EnteredAtHeight = Start });
