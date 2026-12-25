@@ -40,6 +40,7 @@ namespace VerifiedXCore.Data
         private readonly long _height;
         private readonly Dictionary<string, bool> _paused = new(StringComparer.Ordinal);
         private readonly Dictionary<string, string?> _creations = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string?> _inexact = new(StringComparer.Ordinal);
 
         /// <param name="height">The height of the block the proposal is for.</param>
         public ProposalPrecheck(long height) => _height = height;
@@ -82,6 +83,10 @@ namespace VerifiedXCore.Data
             // full check refuses it before any code is read (LedgerIntegrityRules.CreationRefusedByState), read once a contract and sender.
             if (CreationRefused(tx, facts) is { } created)
                 return created;
+            // A contract it names in another spelling than the stored one (minted since it came): the full check refuses it for
+            // good (LedgerIntegrityRules.ContractUids), with the same look-up of each id, one indexed row an id.
+            if (NamesAContractInAnotherSpelling(tx, facts) is { } inexact)
+                return inexact;
             // A bridge transaction whose Allocations the block's guard cannot read, or that names a lock it does not draw on, is
             // evicted by the producer's own loop before any claim (TransactionData.ProcessTxPool).
             if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.AppliesTo(tx.TransactionType) && (facts.BridgeUnreadable ?? facts.BridgeNamesLockNotDrawn) is { } bridge)
@@ -97,6 +102,30 @@ namespace VerifiedXCore.Data
             tx.FromAddress.StartsWith("xRBX") && tx.TransactionType is TransactionType.TX or TransactionType.RESERVE or TransactionType.NFT_TX
                 or TransactionType.FTKN_TX or TransactionType.TKNZ_TX or TransactionType.SC_TX or TransactionType.VBTC_V2_TRANSFER
             && !(tx.TransactionType == TransactionType.RESERVE && facts.Clock.Function is "Register()" or "CallBack()" or "Recover()");
+
+        /// <summary>The most of a row's named contract ids the precheck asks; its others are left to its full check.</summary>
+        internal const int MostNamedIdsAsked = 8;
+
+        /// <summary>
+        /// Why the full check refuses <paramref name="tx"/> for a contract id it names in another spelling than the stored
+        /// contract's (LedgerIntegrityRules.InexactReference, which the full check asks of each id but the one it creates), or
+        /// null: asked of at most <see cref="MostNamedIdsAsked"/> of the ids its facts keep, each id once a proposal.
+        /// </summary>
+        private string? NamesAContractInAnotherSpelling(Transaction tx, CandidateFacts facts)
+        {
+            if (facts.NamedUids.Length == 0) return null;
+            var created = facts.CreatedAt(tx, _height);
+            var asked = 0;
+            foreach (var uid in facts.NamedUids)
+            {
+                if (uid == created) continue;
+                if (asked++ == MostNamedIdsAsked) return null;
+                if (!_inexact.TryGetValue(uid, out var refusal))
+                    _inexact[uid] = refusal = LedgerIntegrityRules.InexactReference(uid);
+                if (refusal != null) return refusal;
+            }
+            return null;
+        }
 
         private string? CreationRefused(Transaction tx, CandidateFacts facts)
         {

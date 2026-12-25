@@ -2322,17 +2322,42 @@ namespace VerifiedXCore.Tests
             return tx;
         }
 
+        private static int _minted;
+
+        /// <summary>A contract id (lowercase, as every creation's is), minted since: its contract written to the state.</summary>
+        private static string MintedSince()
+        {
+            var uid = $"ab{Interlocked.Increment(ref _minted):x30}:1790600003";
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, MinterAddress = _otherAddressFor, OwnerAddress = _otherAddressFor, ContractData = "x" });
+            return uid;
+        }
+
+        private static readonly string _otherAddressFor = AccountData.GetHumanAddress(NewKey().Pub); // the minter
+
+        /// <summary>A payment of a funded sender whose Data names <paramref name="uid"/> in capitals.</summary>
+        private static Transaction APaymentNamingInCapitals(string uid, long at)
+        {
+            var from = Funded();
+            return Sign(new Transaction
+            {
+                FromAddress = from.Address, ToAddress = AccountData.GetHumanAddress(NewKey().Pub), Amount = (0.1M).ToNormalizeDecimal(), Nonce = 0, TransactionType = TransactionType.TX,
+                Data = JsonConvert.SerializeObject(new { n = new { ContractUID = uid.ToUpperInvariant() } }),
+            }, (from.Key, from.Pub), at);
+        }
+
         /// <summary>
         /// A transaction valid when it came, made invalid for good by a change of the state another of its sender's transactions
         /// made: the producer's precheck finds it dead with the very refusal its full check gives.
         /// </summary>
         [Theory]
         [InlineData("a reserve's send left under its floor")]
+        [InlineData("a payment naming a contract minted since in another spelling")]
         public async Task ARowTheStateMadeInvalid_IsFoundDeadByThePrecheck_AsItsFullCheckFindsIt(string shape)
         {
             var tx = shape switch
             {
                 "a reserve's send left under its floor" => AReserveSendLeftUnderItsFloor(TimeUtil.GetTime() - 30),
+                "a payment naming a contract minted since in another spelling" => APaymentNamingInCapitals(MintedSince(), TimeUtil.GetTime() - 30),
                 _ => throw new ArgumentOutOfRangeException(nameof(shape)),
             };
             var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
@@ -2407,6 +2432,69 @@ namespace VerifiedXCore.Tests
                 Assert.InRange(checkedInFull, 1, 40); // at most one a proposal
             }
             finally { TransactionData.FullCheckingForTests = seam; }
+        }
+
+        /// <summary>
+        /// 300 payments of 300 senders naming one contract in capitals before it was minted, valid when they came and dead for
+        /// good once it is (the full check's id rule), dated before fifteen honest payments, with room for 200 full checks: the
+        /// precheck finds them dead with one look-up of the id, and the honest payments are proposed at once.
+        /// </summary>
+        [Fact]
+        public async Task PaymentsNamingAContractMintedSinceInAnotherSpelling_AreRemovedUnchecked_AndHonestPaymentsGoIn()
+        {
+            var prior = MempoolSizeUtility.MaxCandidatesCheckedPerBlock;
+            MempoolSizeUtility.MaxCandidatesCheckedPerBlock = 200;
+            var (seam, reads) = (TransactionData.FullCheckingForTests, SmartContractStateTrei.HeaderReadForTests);
+            try
+            {
+                var now = TimeUtil.GetTime();
+                var uid = $"ab{Interlocked.Increment(ref _minted):x30}:1790600003";
+                var dead = Enumerable.Range(0, 300).Select(i => APaymentNamingInCapitals(uid, now - 3000 + i)).ToList();
+                foreach (var tx in dead) Assert.True(await PeerTakes(tx)); // valid: no such contract yet
+                SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, MinterAddress = _otherAddressFor, OwnerAddress = _otherAddressFor, ContractData = "x" });
+                var honest = Enumerable.Range(0, 15).Select(i => Paying(Funded(), now - 10 + i)).ToList();
+                foreach (var tx in honest) Assert.True(await PeerTakes(tx));
+                var checkedInFull = 0;
+                var looked = 0;
+                TransactionData.FullCheckingForTests = t => { seam?.Invoke(t); if (dead.Any(d => d.Hash == t.Hash)) Interlocked.Increment(ref checkedInFull); };
+                SmartContractStateTrei.HeaderReadForTests = u => { reads?.Invoke(u); if (string.Equals(u, uid, StringComparison.OrdinalIgnoreCase)) Interlocked.Increment(ref looked); };
+
+                var chosen = (await TransactionData.ProcessTxPool()).Select(t => t.Hash).ToHashSet();
+
+                Assert.All(honest, h => Assert.Contains(h.Hash, chosen));
+                Assert.Equal(0, checkedInFull);
+                Assert.Equal(1, looked); // one look-up of the id for all of them
+                Assert.All(dead, d => Assert.False(InPool(d)));
+            }
+            finally
+            {
+                MempoolSizeUtility.MaxCandidatesCheckedPerBlock = prior;
+                (TransactionData.FullCheckingForTests, SmartContractStateTrei.HeaderReadForTests) = (seam, reads);
+            }
+        }
+
+        /// <summary>A row naming twenty contracts: the precheck asks the id rule of at most ProposalPrecheck.MostNamedIdsAsked of them, once each.</summary>
+        [Fact]
+        public void ThePrecheck_AsksTheIdRuleOfABoundedNumberOfARowsIds()
+        {
+            var from = Funded();
+            var tx = Sign(new Transaction
+            {
+                FromAddress = from.Address, ToAddress = AccountData.GetHumanAddress(NewKey().Pub), Amount = (0.1M).ToNormalizeDecimal(), Nonce = 0, TransactionType = TransactionType.TX,
+                Data = JsonConvert.SerializeObject(new { n = Enumerable.Range(0, 20).Select(i => new { ContractUID = $"cd{i:x30}:1790600004" }).ToArray() }),
+            }, (from.Key, from.Pub));
+            var reads = SmartContractStateTrei.HeaderReadForTests;
+            var looked = 0;
+            SmartContractStateTrei.HeaderReadForTests = u => { reads?.Invoke(u); if (u.StartsWith("cd", StringComparison.Ordinal)) Interlocked.Increment(ref looked); };
+            try
+            {
+                Assert.Equal(20, CandidateFacts.Of(tx).NamedUids.Length);
+                var precheck = new ProposalPrecheck(Globals.LastBlock.Height + 1);
+                Assert.Null(precheck.DeadReason(tx));
+                Assert.Null(precheck.DeadReason(tx));
+                Assert.Equal(ProposalPrecheck.MostNamedIdsAsked, looked);
+            }
+            finally { SmartContractStateTrei.HeaderReadForTests = reads; }
         }
 
         /// <summary>
