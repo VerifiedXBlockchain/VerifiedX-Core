@@ -595,11 +595,11 @@ namespace VerifiedXCore.Bitcoin.Controllers
         /// them, the owner's address pays the priority fee they ask for (1 VFX), once.
         /// When owners that paid or hold more keep those places, GetCeremonyStatus names the fee that would win one
         /// (PriorityFeeThatWins): all its fees over the last 50 blocks. It is paid only if the owner begins again with it as
-        /// <paramref name="priorityFee"/>, less what it paid already.
+        /// <paramref name="priorityFee"/>, less the priority fees it paid already.
         /// </summary>
         /// <param name="ownerAddress">Address requesting the ceremony</param>
         /// <param name="forcePublic"></param>
-        /// <param name="priorityFee">Optional: the priority fee in VFX the owner agrees to pay if it is needed, 1 at least and 20 at most, with what it paid in fees over the last blocks; 1 when not given</param>
+        /// <param name="priorityFee">Optional: the priority fee in VFX the owner agrees to pay if it is needed, 1 at least and 20 at most, with the priority fees it paid over the last blocks; 1 when not given</param>
         /// <returns>Ceremony ID for tracking progress</returns>
         [HttpPost("InitiateMPCCeremony/{ownerAddress}")]
         [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
@@ -4525,7 +4525,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
                             payPriorityFee: signedFee == null ? null
                                 : () => VerifiedXCore.Bitcoin.FROST.DkgPriorityFee.SendAndWaitAsync(signedFee, begunAt, () => StillHeld(payload.CeremonyId, ceremony)),
                             stillWanted: () => StillHeld(payload.CeremonyId, ceremony),
-                            priorityFee: signedFee?.Sum(tx => tx.Fee));
+                            priorityFee: signedFee?.Sum(tx => tx.Fee),
+                            feeGoodFor: signedFee == null ? null : () => signedFee.Min(tx => tx.Timestamp) + Globals.MaxTxAgeSeconds - TimeUtil.GetTime());
                         ceremony.ExcludedValidators = dkgRun.Excluded.Count > 0 ? dkgRun.Excluded : null;
                         ceremony.PriorityFeeThatWins = dkgRun.PriorityFeeThatWins;
 
@@ -6776,7 +6777,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
         /// <summary>
         /// Optional: the priority fee in VFX the owner chooses to sign, 1 at least and 20 at most, for example the one GetCeremonyStatus named
         /// (PriorityFeeThatWins) after its last creation was outbid. Of a fee above 1 only the first transactions are sent, for what the owner
-        /// did not pay in the last blocks. 1 when not given.
+        /// did not pay in priority fees in the last blocks. 1 when not given.
         /// </summary>
         public decimal? PriorityFee { get; set; }
     }

@@ -632,6 +632,7 @@ namespace VerifiedXCore.Config
 
 		// Base Bridge: apply config.txt (three providers + contract). A provider setting that is left out is noted, and
 		// filled from the network's default providers when the bridge's configuration is loaded (BaseBridgeService.LoadConfig).
+		// So is a contract that is left out.
 		Bitcoin.Services.BaseBridgeService.ProvidersLeftOut = new[]
 		{
 			string.IsNullOrWhiteSpace(config.BaseBridgeRpcUrl), string.IsNullOrWhiteSpace(config.BaseBridgeRpcUrl2), string.IsNullOrWhiteSpace(config.BaseBridgeRpcUrl3),
@@ -713,7 +714,7 @@ namespace VerifiedXCore.Config
                     File.AppendAllText(path + "config.txt", Environment.NewLine + "BaseBridgeRpcUrl=" + Bitcoin.Services.BaseRpc.MainnetDefaultProviders[0]
                         + Environment.NewLine + "BaseBridgeRpcUrl2=" + Bitcoin.Services.BaseRpc.MainnetDefaultProviders[1]
                         + Environment.NewLine + "BaseBridgeRpcUrl3=" + Bitcoin.Services.BaseRpc.MainnetDefaultProviders[2]);
-                    File.AppendAllText(path + "config.txt", Environment.NewLine + "BaseBridgeContract=0x09096c6eBf35F0aDAEeC02D06a0dE77E790F132D");
+                    File.AppendAllText(path + "config.txt", Environment.NewLine + "BaseBridgeContract=" + Bitcoin.Services.BaseBridgeService.MainnetContract);
                     File.AppendAllText(path + "config.txt", Environment.NewLine + "BaseBridgeChainId=8453");
                 }
                 else if(Globals.IsCustomTestNet) //devnet
@@ -729,7 +730,7 @@ namespace VerifiedXCore.Config
                     File.AppendAllText(path + "config.txt", Environment.NewLine + "BaseBridgeRpcUrl=" + Bitcoin.Services.BaseRpc.TestnetDefaultProviders[0]
                         + Environment.NewLine + "BaseBridgeRpcUrl2=" + Bitcoin.Services.BaseRpc.TestnetDefaultProviders[1]
                         + Environment.NewLine + "BaseBridgeRpcUrl3=" + Bitcoin.Services.BaseRpc.TestnetDefaultProviders[2]);
-                    File.AppendAllText(path + "config.txt", Environment.NewLine + "BaseBridgeContract=0xcb19DFF4Fa8B0B02D5551B2DB801f8814b976D0D");
+                    File.AppendAllText(path + "config.txt", Environment.NewLine + "BaseBridgeContract=" + Bitcoin.Services.BaseBridgeService.DevnetContract);
                     File.AppendAllText(path + "config.txt", Environment.NewLine + "BaseBridgeChainId=84532");
                 }
                 else //testnet
@@ -744,7 +745,7 @@ namespace VerifiedXCore.Config
                     File.AppendAllText(path + "config.txt", Environment.NewLine + "BaseBridgeRpcUrl=" + Bitcoin.Services.BaseRpc.TestnetDefaultProviders[0]
                         + Environment.NewLine + "BaseBridgeRpcUrl2=" + Bitcoin.Services.BaseRpc.TestnetDefaultProviders[1]
                         + Environment.NewLine + "BaseBridgeRpcUrl3=" + Bitcoin.Services.BaseRpc.TestnetDefaultProviders[2]);
-                    File.AppendAllText(path + "config.txt", Environment.NewLine + "BaseBridgeContract=0xF683163F8B1f7EC5bE070D9ad949C252Fb9ADfBc");
+                    File.AppendAllText(path + "config.txt", Environment.NewLine + "BaseBridgeContract=" + Bitcoin.Services.BaseBridgeService.TestnetContract);
                     File.AppendAllText(path + "config.txt", Environment.NewLine + "BaseBridgeChainId=84532");
                 }
 				
