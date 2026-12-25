@@ -399,10 +399,15 @@ namespace VerifiedXCore.Utilities
             public void Checked(Lane lane) => _checks[(int)lane]++;
             public void Took(Lane lane, long ms) => _ms[(int)lane] += Math.Max(0, ms);
 
-            /// <summary>Time the proposal spent for all lanes at once (their orders): each lane counts its part of it.</summary>
+            /// <summary>
+            /// Time the proposal spent for all lanes at once (loading the pool, reading facts, the lanes' orders): each lane counts
+            /// its part of it, and never more than half its own part of <see cref="ProposalTimeMs"/>, so that however long that
+            /// took each lane, and the lanes together, keep at least half their time (the whole proposal's limit,
+            /// <see cref="MostProposalMs"/>, still stops them all).
+            /// </summary>
             public void TookBeforeTheLanes(long ms)
             {
-                foreach (var lane in Lanes) Took(lane, PartOf(Math.Max(0, ms), lane));
+                foreach (var lane in Lanes) Took(lane, Math.Min(PartOf(Math.Max(0, ms), lane), PartOf(ProposalTimeMs, lane) / 2));
             }
 
             /// <summary>Time a lane spent on a precheck that led to no full check, or on removing a candidate found dead.</summary>

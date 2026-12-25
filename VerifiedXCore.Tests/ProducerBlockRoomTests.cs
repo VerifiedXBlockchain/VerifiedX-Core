@@ -1159,5 +1159,38 @@ namespace VerifiedXCore.Tests
             await TransactionData.ProcessTxPool();
             Assert.All(late, t => Assert.False(InPool(t))); // gone from the pool
         }
+
+        /// <summary>
+        /// Loading the pool alone took 4 s, or 6 s, of the proposal's clock (all of the lanes' checking time, or more): each lane
+        /// still keeps half its own part, so a waiting payment, a Recover() and a rest-lane row are each checked and taken; the
+        /// whole proposal's limit (MempoolSizeUtility.MostProposalMs) is what bounds them.
+        /// </summary>
+        [Theory]
+        [InlineData(4_000)]
+        [InlineData(6_000)]
+        public async Task ALongLoadOfThePool_LeavesEachLaneTimeForItsCandidates(long loadMs)
+        {
+            await Start();
+            var (priorClock, priorLoaded, priorChecking) = (TransactionData.ProposalMilliseconds, TransactionData.LoadedForTests, TransactionData.FullCheckingForTests);
+            long clock = 0;
+            try
+            {
+                var payment = Pay(Funded(), 0);
+                var owners = Recover(AReserve());
+                var reserveRow = ReserveRow(AReserve(1M), 0, Now, 0);
+                foreach (var tx in new[] { payment, owners, reserveRow }) Assert.True(await PeerTakes(tx));
+                TransactionData.ProposalMilliseconds = () => Interlocked.Read(ref clock);
+                TransactionData.LoadedForTests = () => Interlocked.Add(ref clock, loadMs);
+                TransactionData.FullCheckingForTests = _ => Interlocked.Add(ref clock, 50);
+
+                var chosen = await TransactionData.ProcessTxPool();
+
+                Assert.Contains(chosen, t => t.Hash == payment.Hash);
+                Assert.Contains(chosen, t => t.Hash == owners.Hash);
+                Assert.Contains(chosen, t => t.Hash == reserveRow.Hash);
+                Assert.True(Interlocked.Read(ref clock) <= MempoolSizeUtility.MostProposalMs + 50);
+            }
+            finally { (TransactionData.ProposalMilliseconds, TransactionData.LoadedForTests, TransactionData.FullCheckingForTests) = (priorClock, priorLoaded, priorChecking); }
+        }
     }
 }

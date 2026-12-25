@@ -877,6 +877,9 @@ namespace VerifiedXCore.Data
         /// </summary>
         internal static Func<Transaction, string?>? FullCheckRefusalForTests;
 
+        /// <summary>Test seam: runs once a proposal has loaded the pool.</summary>
+        internal static Action? LoadedForTests;
+
         /// <summary>Test seam: runs as the producer's precheck judges whether a candidate can still be valid (an exception from it is the precheck's).</summary>
         internal static Action<Transaction>? PrecheckingForTests;
 
@@ -923,6 +926,7 @@ namespace VerifiedXCore.Data
             var collection = DbContext.DB_Mempool.GetCollection<Transaction>(DbContext.RSRV_TRANSACTION_POOL);
 
             var memPoolTxList = collection.FindAll().ToList();
+            LoadedForTests?.Invoke();
             // What the producer read of each row's text, kept while the row waits: the rest are dropped.
             CandidateFacts.KeepOnly(new HashSet<string>(memPoolTxList.Where(x => x.Hash != null).Select(x => x.Hash), StringComparer.Ordinal));
 
