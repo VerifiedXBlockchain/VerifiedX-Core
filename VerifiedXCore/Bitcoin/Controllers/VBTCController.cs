@@ -4580,7 +4580,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
                             payPriorityFee: signedFee == null ? null
                                 : () => VerifiedXCore.Bitcoin.FROST.DkgPriorityFee.SendAndWaitAsync(signedFee, begunAt, () => StillHeld(payload.CeremonyId, ceremony)),
                             stillWanted: () => StillHeld(payload.CeremonyId, ceremony),
-                            priorityFee: signedFee?.Sum(tx => tx.Fee));
+                            priorityFee: signedFee?.Sum(tx => tx.Fee),
+                            feeGoodFor: signedFee == null ? null : () => signedFee.Min(tx => tx.Timestamp) + Globals.MaxTxAgeSeconds - TimeUtil.GetTime());
                         ceremony.ExcludedValidators = dkgRun.Excluded.Count > 0 ? dkgRun.Excluded : null;
                         ceremony.PriorityFeeThatWins = dkgRun.PriorityFeeThatWins;
 

@@ -109,6 +109,9 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>The same for the tests of another class.</summary>
+        internal static Task<JObject> CreateFromAWebWallet(EllipticCurve.PrivateKey key, string pub, string address, int feeSignedAgo) => CreateFromAWebWallet(new V(key, pub, address), feeSignedAgo: feeSignedAgo);
+
         /// <summary>A web wallet's creation, prepared here, signed by its owner and executed.</summary>
         private static async Task<JObject> CreateFromAWebWallet(V owner, bool delegated = true, int? feeSignedAgo = null)
         {

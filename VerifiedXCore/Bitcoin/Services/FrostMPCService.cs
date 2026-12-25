@@ -600,6 +600,13 @@ namespace VerifiedXCore.Bitcoin.Services
         internal const int StartsLeftToRunSeconds = 300;
 
         /// <summary>
+        /// What is left of the time a fee signed beforehand can be sent in, in seconds, when it is asked for whatever number of attempts there is.
+        /// It is looked at between attempts, of some six minutes at their longest: a validator may ask for it in the first one that ends after that
+        /// only, and one more is made without it before the fee is paid.
+        /// </summary>
+        internal const int FeeLeftToRunSeconds = 1_200;
+
+        /// <summary>
         /// The least that the owner's signatures must still be good for, in seconds, to send a fee again whose block the chain dropped: for it to be
         /// mined and the start after it to be sent. Less than for the first payment (<see cref="StartsLeftToRunSeconds"/>): this fee is paid already,
         /// and is most often mined again in the next block. Settable for tests only.
@@ -702,6 +709,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// then is a fee also paid for validators where the owner paid the priority fee and is outbid: left to itself the ceremony pays the
         /// priority fee and no more. Neither is paid while the floor needs validators that say it would not win a place there. A ceremony that
         /// falls short names the fee that would have been enough (<see cref="FrostDkgRun.PriorityFeeThatWins"/>).
+        ///
+        /// <paramref name="feeGoodFor"/>: for how many seconds yet a fee that its owner signed beforehand can be sent; null for one that is signed when it is paid.
         /// </summary>
         public static async Task<FrostDkgRun> CoordinateDKGCeremony(
             string ceremonyId,
@@ -715,7 +724,8 @@ namespace VerifiedXCore.Bitcoin.Services
             Func<string>? newContractUid = null,
             Func<Task<bool>>? payPriorityFee = null,
             Func<bool>? stillWanted = null,
-            decimal? priorityFee = null)
+            decimal? priorityFee = null,
+            Func<long>? feeGoodFor = null)
         {
             var run = new FrostDkgRun();
             if (!FrostLibraryGate.Ready) { run.Error = FrostLibraryGate.Unavailable; return run; }
@@ -828,8 +838,12 @@ namespace VerifiedXCore.Bitcoin.Services
             bool NoneToSpareOf(int count) => !fewAttempts && count - run.Attempts - 1 - Math.Max(0, spare - Dropped() - sittingOut.Keys.Count(CountsAsLost)) <= (feeAsked ? 0 : 2);
             bool NoneToSpare() => NoneToSpareOf(attempts);
             // The fee is asked for as soon as in a ceremony of 64 attempts, by those it wins a place at: all that a large one has may take hours, and one
-            // that its owner signed beforehand is good for an hour. Only that: whoever else has no room may come back while there are attempts.
-            bool FeeIsDue() => NoneToSpareOf(feeAsked ? attempts : Math.Min(attempts, LeastDkgAttempts));
+            // that its owner signed beforehand is good for an hour. Nor is that one left to lapse while attempts remain, each of which may take
+            // minutes: it is due as its time runs out, once an attempt without those that ask for it has failed too.
+            // Only that: whoever else has no room may come back while there are attempts.
+            bool FeeLapsesSoon() => !feeAsked && feeGoodFor?.Invoke() is > 0 and < FeeLeftToRunSeconds;
+            bool FeeIsDue() => NoneToSpareOf(feeAsked ? attempts : Math.Min(attempts, LeastDkgAttempts))
+                || (FeeLapsesSoon() && sittingOut.Values.Any(sits => sits.Why == DkgSitsOut.AskedForFee && sits.Attempt < run.Attempts));
             // Missing in the end, or as often as it is asked, because its network has as many there as it may: no fee wins a place then.
             bool FullForItsNetwork(string address) => saidAtItsMost.Contains(address) && (run.Excluded.ContainsKey(address) || CountsAsLost(address));
             // The least fee with which those that refused for want of a place, and were won with it, would have met the floor. Those that name
@@ -1152,6 +1166,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
                 refusedSinceAWait = outcome.Began ? null : refusedSinceAWait + 1;
                 foreach (var address in tookPartLast) if (!outcome.Failed.ContainsKey(address)) waitedOn.Remove(address);
+                feeIsDue |= FeeLapsesSoon();                                   // one that gave its place away in this attempt waits for the fee then
                 run.Error = outcome.Error ?? "The key ceremony failed.";
                 if (auth is { Coordinator: null } && outcome.SomeTookTheStart) place?.IsLeft();
                 // No fee wins a place for a start that a web wallet's owner signed alone (FrostSessionStorage.DkgPlaceToTake).
