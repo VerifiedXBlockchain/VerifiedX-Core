@@ -361,14 +361,15 @@ namespace VerifiedXCore.Tests
             Assert.False(_ended.Task.IsCompleted);
         }
 
-        /// <summary>A store's log file, on a disk that takes this much longer for every flush.</summary>
-        private sealed class SlowDisk : Stream
+        /// <summary>A store's log file, on a disk that takes this much longer for every flush, and for every page.</summary>
+        internal sealed class SlowDisk : Stream
         {
             private readonly Stream _file;
             private readonly TimeSpan _slower;
-            public SlowDisk(Stream file, TimeSpan slower) => (_file, _slower) = (file, slower);
+            private readonly TimeSpan _aPage;
+            private SlowDisk(Stream file, TimeSpan slower, TimeSpan aPage) => (_file, _slower, _aPage) = (file, slower, aPage);
             public override void Flush() { Thread.Sleep(_slower); _file.Flush(); }
-            public override void Write(byte[] buffer, int offset, int count) => _file.Write(buffer, offset, count);
+            public override void Write(byte[] buffer, int offset, int count) { if (_aPage > TimeSpan.Zero) Thread.Sleep(_aPage); _file.Write(buffer, offset, count); }
             public override int Read(byte[] buffer, int offset, int count) => _file.Read(buffer, offset, count);
             public override long Seek(long offset, SeekOrigin origin) => _file.Seek(offset, origin);
             public override void SetLength(long value) => _file.SetLength(value);
@@ -379,14 +380,14 @@ namespace VerifiedXCore.Tests
             public override bool CanWrite => _file.CanWrite;
 
             /// <summary>The store writes its log to one from here on, until the returned action.</summary>
-            public static Action Under(LiteDatabase db, TimeSpan slower)
+            public static Action Under(LiteDatabase db, TimeSpan slower, TimeSpan aPage = default)
             {
                 Assert.Null(StoreCheckpoint.OnDisk(db));
                 var queue = Get(Disk(db), "Queue");
                 var stream = queue.GetType().GetField("_stream", Any)!;
                 var file = (Stream)stream.GetValue(queue)!;
-                stream.SetValue(queue, new SlowDisk(file, slower));
-                return () => { Assert.Null(StoreCheckpoint.OnDisk(db)); stream.SetValue(queue, file); };
+                stream.SetValue(queue, new SlowDisk(file, slower, aPage));
+                return () => { Assert.Null(StoreCheckpoint.OnDisk(db, TimeSpan.FromSeconds(60))); stream.SetValue(queue, file); };
             }
         }
 

@@ -85,7 +85,7 @@ namespace VerifiedXCore.Services
                     LastFailureReason = null
                 };
 
-                try { ReplaceRecord(db, col, status); }
+                try { ReplaceRecord(db, col, status, wait); }
                 catch
                 {
                     // What this process reads, and what a failure recorded after this copies its stops from, is the earlier
@@ -130,7 +130,7 @@ namespace VerifiedXCore.Services
             var status = col.FindOne(x => true) ?? new StateTreiStatus { Id = 1, IsSynced = false, LastSyncTime = DateTime.UtcNow };
             status.RestoreDestroyed = destroyed;
             col.Upsert(status);
-            StoreCheckpoint.Require(db);
+            StoreCheckpoint.Require(db, StoreCheckpoint.RepairWait);
         }
 
         /// <summary>
@@ -154,7 +154,7 @@ namespace VerifiedXCore.Services
             };
             col.Upsert(status);
             col.DeleteMany(x => x.Id != 1);
-            StoreCheckpoint.Require(db);
+            StoreCheckpoint.Require(db, StoreCheckpoint.RepairWait);
             Volatile.Write(ref _outvotedInProcess, null); // a rebuild starts a new record: the outvoted mark goes with the old one
         }
 
@@ -208,11 +208,11 @@ namespace VerifiedXCore.Services
         /// One write replaces the record, made durable before it returns: a delete then an insert left no record (and no
         /// restore stop) if interrupted between them.
         /// </summary>
-        private static void ReplaceRecord(LiteDB.LiteDatabase db, LiteDB.ILiteCollection<StateTreiStatus> col, StateTreiStatus status)
+        private static void ReplaceRecord(LiteDB.LiteDatabase db, LiteDB.ILiteCollection<StateTreiStatus> col, StateTreiStatus status, TimeSpan? wait = null)
         {
             col.Upsert(status);
             col.DeleteMany(x => x.Id != 1);
-            StoreCheckpoint.Require(db);
+            StoreCheckpoint.Require(db, wait);
         }
 
         /// <summary>
@@ -342,7 +342,7 @@ namespace VerifiedXCore.Services
             if (status == null) return;
             status.RebuildInProgress = null;
             col.Upsert(status);
-            StoreCheckpoint.Require(db);
+            StoreCheckpoint.Require(db, StoreCheckpoint.RepairWait);
         }
     }
 }

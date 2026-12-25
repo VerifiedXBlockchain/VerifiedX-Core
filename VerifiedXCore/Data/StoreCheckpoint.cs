@@ -330,16 +330,19 @@ namespace VerifiedXCore.Data
         /// it is there, or why that is not known. It never throws. The exit does not use it: what is open there may be a
         /// write that was not finished, and the shutdown is then not clean.
         /// </summary>
-        internal static string? Secure(LiteDatabase? db) =>
-            Try(db, DurableWait, StepWait, out var heldByRead, HoldUp) is { } why ? heldByRead ? OnDisk(db) : why : null;
+        internal static string? Secure(LiteDatabase? db, TimeSpan? wait = null) =>
+            Try(db, wait ?? DurableWait, StepWait, out var heldByRead, HoldUp) is { } why ? heldByRead ? OnDisk(db, wait) : why : null;
 
-        /// <summary>As <see cref="Secure"/>, for a write nothing may go on without.</summary>
-        internal static void Require(LiteDatabase? db)
+        /// <summary>
+        /// As <see cref="Secure"/>, for a write nothing may go on without. Where the state is wiped, restored, rebuilt or rolled
+        /// back it is given <see cref="RepairWait"/>: to give up there because the disk is slow leaves the state in pieces.
+        /// </summary>
+        internal static void Require(LiteDatabase? db, TimeSpan? wait = null)
         {
-            if (Secure(db) is { } why) throw new IOException($"The write is not known to be on disk: {why}.");
+            if (Secure(db, wait) is { } why) throw new IOException($"The write is not known to be on disk: {why}.");
         }
 
-        /// <summary>How long a state that was restored or rebuilt waits for its last writes before it is not taken for whole.</summary>
+        /// <summary>How long a state that is wiped, restored, rebuilt or rolled back waits for its writes before it is not taken for whole.</summary>
         internal static TimeSpan RepairWait = TimeSpan.FromSeconds(60);
 
         /// <summary>

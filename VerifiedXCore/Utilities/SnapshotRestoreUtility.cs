@@ -152,7 +152,7 @@ namespace VerifiedXCore.Utilities
                 //    canonical replacements. Crash case: target == tip, nothing to delete.
                 var blockStore = Block.GetBlocks();
                 blockStore.DeleteManySafe(x => x.Height > targetHeight);
-                StoreCheckpoint.Require(DbContext.DB);
+                StoreCheckpoint.Require(DbContext.DB, StoreCheckpoint.RepairWait);
                 // Slots and deletion records above the target came from the removed blocks. Dropped now, while the state is
                 // still marked dirty, so no exit from here on leaves them behind a synced status.
                 StateSnapshotService.InvalidateAbove(targetHeight);

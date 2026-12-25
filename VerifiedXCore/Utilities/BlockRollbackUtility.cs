@@ -397,8 +397,8 @@ namespace VerifiedXCore.Utilities
                 // Step 4: Delete the blocks from the block store
                 var blockStore = Block.GetBlocks();
                 blockStore.DeleteManySafe(x => x.Height > targetHeight);
-                StoreCheckpoint.Require(DbContext.DB);
-                StoreCheckpoint.Require(DbContext.DB_AccountStateTrei);
+                StoreCheckpoint.Require(DbContext.DB, StoreCheckpoint.RepairWait);
+                StoreCheckpoint.Require(DbContext.DB_AccountStateTrei, StoreCheckpoint.RepairWait);
 
                 // Snapshot slots above the target hold state from the removed blocks; keep them out of any restore.
                 try { StateSnapshotService.InvalidateAbove(targetHeight); }
@@ -835,8 +835,8 @@ namespace VerifiedXCore.Utilities
             }
 
             // Checkpoint all touched databases
-            StoreCheckpoint.Require(DbContext.DB_AccountStateTrei);
-            StoreCheckpoint.Require(DbContext.DB_WorldStateTrei);
+            StoreCheckpoint.Require(DbContext.DB_AccountStateTrei, StoreCheckpoint.RepairWait);
+            StoreCheckpoint.Require(DbContext.DB_WorldStateTrei, StoreCheckpoint.RepairWait);
             StoreCheckpoint.Try(DbContext.DB_SmartContractStateTrei);
             StoreCheckpoint.Try(DbContext.DB_DecShopStateTrei);
             StoreCheckpoint.Try(DbContext.DB_TopicTrei);
@@ -934,7 +934,7 @@ namespace VerifiedXCore.Utilities
                 WipeChainDerivedState();
                 StateWipedForTests?.Invoke();
 
-                StoreCheckpoint.Require(DbContext.DB);
+                StoreCheckpoint.Require(DbContext.DB, StoreCheckpoint.RepairWait);
                 StoreCheckpoint.Try(DbContext.DB_Mempool);
 
                 Console.WriteLine("[ResetTreis] Step 1 complete — all state databases wiped.");

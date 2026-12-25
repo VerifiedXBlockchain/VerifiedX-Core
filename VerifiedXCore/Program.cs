@@ -475,7 +475,7 @@ namespace VerifiedXCore
                         // Trim blockchain headers to match the reverted block store.
                         var revertBlockchain = Blockchain.GetBlockchain();
                         var deletedHeaders = revertBlockchain?.DeleteManySafe(x => x.Height > revertToHeight.Value) ?? 0;
-                        StoreCheckpoint.Require(DbContext.DB_Blockchain);
+                        StoreCheckpoint.Require(DbContext.DB_Blockchain, StoreCheckpoint.RepairWait);
 
                         Console.WriteLine($"[REVERT] State restored from snapshot at height {revertToHeight.Value} ({deletedHeaders} header(s) trimmed). Continuing normal startup...");
                     }
@@ -486,11 +486,11 @@ namespace VerifiedXCore
 
                         var revertBlocks = Block.GetBlocks();
                         var deletedBlocks = revertBlocks.DeleteManySafe(x => x.Height > revertToHeight.Value);
-                        StoreCheckpoint.Require(DbContext.DB);
+                        StoreCheckpoint.Require(DbContext.DB, StoreCheckpoint.RepairWait);
 
                         var revertBlockchain = Blockchain.GetBlockchain();
                         var deletedHeaders = revertBlockchain?.DeleteManySafe(x => x.Height > revertToHeight.Value) ?? 0;
-                        StoreCheckpoint.Require(DbContext.DB_Blockchain);
+                        StoreCheckpoint.Require(DbContext.DB_Blockchain, StoreCheckpoint.RepairWait);
 
                         Console.WriteLine($"[REVERT] Deleted {deletedBlocks} block(s) and {deletedHeaders} header(s) above height {revertToHeight.Value}. Rebuilding state from genesis (this may take a long time)...");
                         var resetResult = await BlockRollbackUtility.ResetTreis();

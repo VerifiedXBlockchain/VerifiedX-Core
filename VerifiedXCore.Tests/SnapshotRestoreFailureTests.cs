@@ -136,6 +136,42 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// On a disk that is behind by far longer than a write is usually given, a restore, a rebuild and a rollback wait for it: one
+        /// that gave up after the wipe would leave the node with no state.
+        /// </summary>
+        [Theory]
+        [InlineData("restore")]
+        [InlineData("rebuild")]
+        [InlineData("rollback")]
+        public async Task OnADiskThatIsFarBehind_TheStateIsRepairedAllTheSame(string how)
+        {
+            StateData.GetAccountStateTrei().InsertBulk(Enumerable.Range(0, 3_000).Select(i => new AccountStateTrei { Key = $"xAccount{i}", Balance = i, StateRoot = new string('s', 100) }));
+            await ChainWithSlotAt45_ThatFailsToReplay();
+            Globals.ValidatorBondHeight = _priorBondHeight;
+            BlockchainData.GetBlocks().DeleteManySafe(x => x.Height > 45);
+            for (long h = 46; h <= 48; h++) AddBlock(h);
+            Globals.LastBlock = BlockchainData.GetLastBlock()!;
+            Assert.Null(StoreCheckpoint.AllOnDisk(TimeSpan.FromSeconds(10)));
+            var priorDurable = StoreCheckpoint.DurableWait;
+            StoreCheckpoint.DurableWait = TimeSpan.FromMilliseconds(300);
+            var end = StoreCheckpointTests.SlowDisk.Under(how == "rollback" ? DbContext.DB : DbContext.DB_AccountStateTrei, TimeSpan.Zero, TimeSpan.FromMilliseconds(how == "rollback" ? 300 : 15));
+            try
+            {
+                Assert.True(how switch
+                {
+                    "restore" => await SnapshotRestoreUtility.TryRestoreAsync(48),
+                    "rebuild" => await BlockRollbackUtility.ResetTreis(),
+                    _ => await BlockRollbackUtility.RollbackBlocksFast(2, manageIsResyncing: false),
+                });
+            }
+            finally { StoreCheckpoint.DurableWait = priorDurable; end(); }
+            Assert.False(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+            if (how == "rollback") Assert.Equal(46, BlockchainData.GetHeight());
+            else Assert.True(StateTreiStatusService.IsSynced());
+            if (how == "restore") Assert.Equal(3_000, StateData.GetAccountStateTrei().Count());
+        }
+
+        /// <summary>
         /// The state's stops go only with a synced record that is on disk. When that is not known, this process and the next
         /// start still find them, also after another failure was recorded.
         /// </summary>
