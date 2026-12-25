@@ -1189,37 +1189,29 @@ namespace VerifiedXCore.Data
             var readBudget = proposedHeight >= Globals.ContractBlockReadBudgetHeight;
             var mayRead = new Dictionary<Transaction, bool>(ReferenceEqualityComparer.Instance);
             var readers = new List<Transaction>();
-            HashSet<Transaction>? longPayments = null; // the payments with more than ShortDataChars of Data, read once a proposal
             // The readers' order, made once a proposal (and again only when the lane found more readers since), in the lane's time.
             List<Transaction>? readersOrder = null;
             var readersOrdered = -1;
             IEnumerable<(Transaction Tx, bool ReadersTurn)> OrderOf(MempoolSizeUtility.Lane lane)
             {
-                if (lane == MempoolSizeUtility.Lane.Payments)
+                // A row marked as one that waited for a reason of its own goes behind its lane's others, and is still reached: one
+                // look in MarkedRowsLookEvery goes to the marked rows, oldest first, so new rows coming in never keep it out.
+                var order = cut.Order(lane);
+                var marked = order.Where(t => CandidateFacts.Known(t)?.WaitedAt != null).OrderBy(MempoolSizeUtility.ArrivalKey).ToList();
+                var markedSet = new HashSet<Transaction>(marked, ReferenceEqualityComparer.Instance);
+                var (nextMarked, sinceMarked) = (0, 0);
+                foreach (var tx in order)
                 {
-                    // Once the short payments used ShortPaymentsTimeQuarters of the lane's time, those still to come wait behind the
-                    // long ones left, so that dense payments keep a quarter of it and neither shuts out the other.
-                    var order = cut.Order(lane);
-                    longPayments ??= new HashSet<Transaction>(order.Where(x => CandidateFacts.Of(x).DataChars > MempoolSizeUtility.ShortDataChars), ReferenceEqualityComparer.Instance);
-                    var longLeft = order.Count(x => longPayments.Contains(x) && cut.IsOpen(x));
-                    var deferred = new List<Transaction>();
-                    foreach (var tx in order)
-                    {
-                        var isLong = longPayments.Contains(tx);
-                        if (isLong) longLeft--;
-                        else if (longLeft > 0 && budget.Ms(lane) >= MempoolSizeUtility.PartOf(MempoolSizeUtility.ProposalTimeMs, lane) * MempoolSizeUtility.ShortPaymentsTimeQuarters / 4)
-                        {
-                            deferred.Add(tx);
-                            continue;
-                        }
-                        yield return (tx, false);
-                    }
-                    foreach (var tx in deferred)
-                        yield return (tx, false);
-                    yield break;
-                }
-                foreach (var tx in cut.Order(lane))
+                    if (markedSet.Contains(tx)) continue;
                     yield return (tx, false);
+                    if (++sinceMarked >= MempoolSizeUtility.MarkedRowsLookEvery - 1 && nextMarked < marked.Count)
+                    {
+                        yield return (marked[nextMarked++], false);
+                        sinceMarked = 0;
+                    }
+                }
+                while (nextMarked < marked.Count)
+                    yield return (marked[nextMarked++], false);
                 if (lane != MempoolSizeUtility.Lane.Rest || !readBudget)
                     yield break;
                 if (readersOrder == null || readersOrdered != readers.Count)

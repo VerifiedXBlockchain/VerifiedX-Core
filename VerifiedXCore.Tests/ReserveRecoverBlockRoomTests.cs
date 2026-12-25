@@ -1625,14 +1625,14 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Payments with dense Data of 28 KB, older and more than the payments lane's time can check at 250 ms each, beside five
-        /// honest payments: a payment with at most MempoolSizeUtility.ShortDataChars of Data goes before longer ones, so the five are
-        /// proposed; the long ones keep at least a quarter of the lane's time, so some of them are proposed too.
+        /// Payments with dense Data of 28 KB, older than five honest payments, each full check costing 69 ms: three times what a
+        /// dense payment's full check measured once its text is read once a way (23 ms). The payments lane's room is used before
+        /// its time, so the five are proposed beside some of the dense ones, in arrival order and with no order of their own.
         /// </summary>
         [Fact]
-        public async Task DensePaymentsAhead_DoNotShutOutShortOnes_AndKeepAQuarterOfTheLane()
+        public async Task DensePaymentsAhead_AtThreeTimesTheirMeasuredCheck_LeaveTheHonestOnesTheirPlaces()
         {
-            using var slow = SlowRemovalsAndChecks(precheckMs: 1, fullCheckMs: 250, removalMs: 1);
+            using var slow = SlowRemovalsAndChecks(precheckMs: 1, fullCheckMs: 69, removalMs: 1);
             var now = TimeUtil.GetTime();
             var dense = Enumerable.Range(0, 120).Select(i => Paying(Funded(), now - 3000 + i, 28_000)).ToList();
             foreach (var tx in dense) { Pooled(tx); CandidateFacts.Note(tx); }
@@ -1753,6 +1753,81 @@ namespace VerifiedXCore.Tests
             Assert.True(CandidateFacts.Holds(tx.Hash));
             await TransactionData.ProcessTxPool();
             Assert.False(CandidateFacts.Holds(tx.Hash));
+        }
+
+        /// <summary>
+        /// A transfer or withdrawal request drawing on several vaults, as the wallet's own builders write it (Inputs[].SCUID),
+        /// takes its turns in each vault it draws on, read as its full check reads them; in its facts its text is read once.
+        /// </summary>
+        [Fact]
+        public void TransfersAndWithdrawalsOfManyVaults_TakeTheirTurnsInEachVaultTheyDrawOn()
+        {
+            var height = Globals.LastBlock.Height + 1;
+            var (a, b) = ("0123456789abcdef0123456789abcd01:1790600001", "0123456789abcdef0123456789abcd02:1790600002");
+            var transfer = new Transaction
+            {
+                Hash = Guid.NewGuid().ToString("N"), FromAddress = "xHolder", ToAddress = "xTo", TransactionType = TransactionType.VBTC_V2_TRANSFER, Timestamp = 1,
+                Data = VerifiedXCore.Bitcoin.Services.VBTCService.BuildMultiTransferTxData("xHolder", "xTo", 0.3M,
+                    new List<VerifiedXCore.Bitcoin.Models.VBTCV2MultiTransferInput> { new() { SCUID = a, Amount = 0.1M }, new() { SCUID = b, Amount = 0.2M } }),
+            };
+            var withdrawal = new Transaction
+            {
+                Hash = Guid.NewGuid().ToString("N"), FromAddress = "xHolder", ToAddress = "xTo", TransactionType = TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, Timestamp = 1,
+                Data = VerifiedXCore.Bitcoin.Services.VBTCService.BuildMultiWithdrawalTxData("xHolder", "bc1qexample", 0.3M, 5,
+                    new List<VerifiedXCore.Bitcoin.Models.VBTCV2MultiWithdrawalInput> { new() { SCUID = b, Amount = 0.2M }, new() { SCUID = a, Amount = 0.1M } }),
+            };
+            Assert.Equal(new[] { a, b }, MempoolSizeUtility.GroupsOf(transfer, height));
+            Assert.Equal(new[] { b, a }, MempoolSizeUtility.GroupsOf(withdrawal, height));
+            Assert.Equal(new[] { a, b }, CandidateFacts.Of(transfer).Groups);
+        }
+
+        /// <summary>
+        /// A payment that waited for a reason of its own (its Data reads as Mint() of a contract a waiting call names) is marked
+        /// and goes behind its lane's others. The call leaves, and 100 new payments come each block while the lane has time for
+        /// 20 checks: one look in MempoolSizeUtility.MarkedRowsLookEvery goes to the marked rows, so it is taken in the first
+        /// proposal after its reason went, within 8 looks of the lane.
+        /// </summary>
+        [Fact]
+        public async Task AMarkedRow_IsReachedAgain_WhileNewRowsKeepComing()
+        {
+            var prior = Globals.TypeDefinedFieldsHeight;
+            Globals.TypeDefinedFieldsHeight = long.MaxValue;
+            try
+            {
+                var now = TimeUtil.GetTime();
+                Transaction Pay(long at, object? data = null)
+                {
+                    var from = Funded();
+                    var tx = new Transaction { FromAddress = from.Address, ToAddress = AccountData.GetHumanAddress(NewKey().Pub), Amount = (1M).ToNormalizeDecimal(), Nonce = 0, TransactionType = TransactionType.TX, Timestamp = at, Data = data == null ? null : JsonConvert.SerializeObject(data) };
+                    tx.Fee = FeeCalcService.CalculateTXFee(tx);
+                    tx.Build();
+                    tx.Signature = SignatureService.CreateSignature(tx.Hash, from.Key, from.Pub);
+                    tx.TransactionRating = TransactionRating.A;
+                    return tx;
+                }
+                var call = TokenCall(Funded(), "0123456789abcdef0123456789abcd77:1790600001", "xSomeone", now - 500, TransactionType.NFT_TX, "Transfer()", asArray: true);
+                var waiting = Pay(now - 400, new[] { new { Function = "Mint()", ContractUID = "0123456789abcdef0123456789abcd77:1790600001" } });
+                foreach (var tx in new[] { call, waiting }) { Pooled(tx); CandidateFacts.Note(tx); }
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+                var first = await TransactionData.ProcessTxPool();
+                Assert.DoesNotContain(first, t => t.Hash == waiting.Hash);
+                Assert.NotNull(CandidateFacts.Of(waiting).WaitedAt); // marked: it waits for the call
+
+                TransactionData.GetPool().DeleteManySafe(x => x.Hash == call.Hash); // the call leaves: the reason is gone
+                Assert.True((await TransactionValidatorService.VerifyTX(waiting)).Item1); // valid now
+                using var slow = SlowRemovalsAndChecks(precheckMs: 1, fullCheckMs: MempoolSizeUtility.PartOf(MempoolSizeUtility.ProposalTimeMs, MempoolSizeUtility.Lane.Payments) / 20, removalMs: 1);
+                for (var block = 1; block <= 3; block++)
+                {
+                    foreach (var tx in Enumerable.Range(0, 100).Select(i => Pay(now - 100 + i))) { Pooled(tx); CandidateFacts.Note(tx); }
+                    MempoolEvictionUtility.InvalidateAdmissionStats();
+                    Globals.LastBlock = new Block { Height = Globals.LastBlock.Height, Hash = $"after the call {block}" };
+                    var chosen = await TransactionData.ProcessTxPool();
+                    if (chosen.Any(t => t.Hash == waiting.Hash)) { Assert.Equal(1, block); return; }
+                    foreach (var t in chosen) TransactionData.GetPool().DeleteManySafe(x => x.Hash == t.Hash);
+                }
+                Assert.True(false, "the marked payment was not taken");
+            }
+            finally { Globals.TypeDefinedFieldsHeight = prior; }
         }
     }
 }

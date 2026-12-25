@@ -167,20 +167,14 @@ namespace VerifiedXCore.Utilities
         /// </summary>
         public const long FactsReadMsPerProposal = 500;
 
+        /// <summary>One look in this many of a lane goes to the rows marked as ones that waited, oldest first (TransactionData.ProcessTxPool).</summary>
+        public const int MarkedRowsLookEvery = 8;
+
         /// <summary>
         /// The least room the votes, burn attestations and exit controls have ahead of the Recover()s: the largest honest burn
         /// attestation (512 seats, 131,711 bytes) and the largest finality votes (about 33 KB), with room to spare.
         /// </summary>
         public const long AheadOfRecoversLeastBytes = 168 * 1024;
-
-        /// <summary>The most characters of Data a payment has to go before those with more in its half of the payments lane.</summary>
-        public const int ShortDataChars = 1_000;
-
-        /// <summary>
-        /// The payments lane's time (in quarters) after which the short payments wait while long ones are left to check, so that the
-        /// long ones keep at least a quarter of the lane (TransactionData.ProcessTxPool).
-        /// </summary>
-        public const int ShortPaymentsTimeQuarters = 3;
 
         /// <summary>
         /// Bitcoin reports and rewinds (a report, a rewind, a stalled report), and vault re-keys: signed by the validators, one a
@@ -211,7 +205,18 @@ namespace VerifiedXCore.Utilities
         public static List<string> GroupsOf(Transaction tx, long height)
         {
             var keys = new List<string>(1);
-            if (tx.Data != null && (LedgerIntegrityRules.ContractCallTypes.Contains(tx.TransactionType)
+            // A vBTC transfer or withdrawal request draws on the vaults its inputs name (Inputs[].SCUID for one of many vaults),
+            // read as its full check reads them; in a row's facts its text is read once (TextReads).
+            var drawn = tx.TransactionType switch
+            {
+                TransactionType.VBTC_V2_TRANSFER => VerifiedXCore.Bitcoin.Services.VBTCService.GetVbtcV2TransferOutflows(tx, height),
+                TransactionType.VBTC_V2_WITHDRAWAL_REQUEST => VerifiedXCore.Bitcoin.Services.VBTCService.GetVbtcV2WithdrawalOutflows(tx),
+                _ => null,
+            };
+            if (drawn != null)
+                foreach (var (uid, _) in drawn)
+                    if (keys.Count < MaxGroupsPerCandidate && !keys.Contains(uid, StringComparer.OrdinalIgnoreCase)) keys.Add(uid);
+            if (drawn == null && tx.Data != null && (LedgerIntegrityRules.ContractCallTypes.Contains(tx.TransactionType)
                 || tx.TransactionType.ToString().StartsWith("VBTC_V2_", StringComparison.Ordinal)))
                 foreach (var uid in ContractUidsIn(tx.Data))
                     if (!keys.Contains(uid, StringComparer.OrdinalIgnoreCase)) keys.Add(uid); // LiteDB lookups ignore case
@@ -372,9 +377,6 @@ namespace VerifiedXCore.Utilities
             public void Checked(Lane lane) => _checks[(int)lane]++;
             public void Took(Lane lane, long ms) => _ms[(int)lane] += Math.Max(0, ms);
 
-            /// <summary>The time a lane has used, in milliseconds.</summary>
-            public long Ms(Lane lane) => _ms[(int)lane];
-
             /// <summary>Time the proposal spent for all lanes at once (their orders): each lane counts its part of it.</summary>
             public void TookBeforeTheLanes(long ms)
             {
@@ -503,14 +505,8 @@ namespace VerifiedXCore.Utilities
                 bool Behind(Transaction x) => Data.CandidateFacts.Of(x).WaitedAt != null
                     || (x.TransactionType == TransactionType.TX && Data.CandidateFacts.Of(x).CreatedAt(x, next) is { } uid && _namedByCalls.Contains(uid));
                 var payments = others.Where(x => x.TransactionType == TransactionType.TX).ToList();
-                // In each half of the payments lane (those that did not wait, then those that did), a payment with at most
-                // ShortDataChars of Data before those with more: dense Data costs its full check time, not the short ones' places
-                // (and the long ones keep a part of the lane's time, LongPaymentsTimeQuarters).
-                static bool IsShort(Transaction x) => Data.CandidateFacts.Of(x).DataChars <= ShortDataChars;
-                var first = payments.Where(x => !Behind(x)).ToList();
-                var behind = payments.Where(Behind).ToList();
                 Assign(Lane.Priority, priority);
-                Assign(Lane.Payments, first.Where(IsShort).Concat(first.Where(x => !IsShort(x))).Concat(behind.Where(IsShort)).Concat(behind.Where(x => !IsShort(x))));
+                Assign(Lane.Payments, payments.Where(x => !Behind(x)).Concat(payments.Where(Behind)));
                 var inTurns = TakeInTurns(restLane, next, seed);
                 Assign(Lane.Rest, inTurns.Where(x => !Behind(x)).Concat(inTurns.Where(Behind)));
             }
