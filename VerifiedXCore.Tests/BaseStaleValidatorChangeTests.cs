@@ -727,6 +727,31 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Two new seats are there, but the validator in turn reaches neither, and the list holds without them. It asks the validators that check, whether
+        /// it holds what they signed ahead of time or nothing, and those that reach them hand back what it lacks: also one that signs what it is asked.
+        /// </summary>
+        [Theory]
+        [InlineData(true, 5)]
+        [InlineData(true, 1)]
+        [InlineData(false, 5)]
+        [InlineData(false, 1)]
+        public async Task NewSeatsThatTheSenderDoesNotReach_GoOn_WhereOthersReachThem(bool signedAhead, int reachedBy)
+        {
+            var (listed, late) = (New(7), New(2));
+            await Start(listed, late);
+            for (var day = 0; day < 2; day++) await NextChangePoint(listed.Concat(late.Take(day + 1)));
+            var sender = SenderOf(listed);
+            var others = listed.Where(v => v != sender).ToList();
+            Down(others.Skip(5));       // the contract needs five: a sixth would still be answering, as the process's one ValidatorAddress, when the sender goes on
+            if (signedAhead) await Loops(late, hours: 0);
+            var reach = others.Take(reachedBy).Select(v => v.Vfx).ToHashSet();
+            _network.Refuses = (ip, _) => late.Any(v => v.Ip == ip) && !(BaseSignerSetTests.ValidatorNetwork.AskedWhileAnsweringBy is { } by && reach.Contains(by));
+            await Loops(new[] { sender }, hours: 0);
+            Assert.Equal(new[] { "proposeValidatorChange" }, _contract.Calls);
+            Assert.Equal(Bases(late), _contract.Add);
+        }
+
+        /// <summary>
         /// Four validators, and four new seats: two of the others' that signed ahead of time and are away until they are suspended, and two of a
         /// group's that answer nobody until one of the four leaves. Then the two go on, as the floor needs them, and the one that left stays:
         /// a list of five is blocked by the group's two, one of six is not and needs as many signatures.

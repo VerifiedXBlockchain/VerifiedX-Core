@@ -518,9 +518,11 @@ namespace VerifiedXCore.Tests
             /// separate processes would answer it at once. Such asks take their own turn, one at a time.
             /// </summary>
             private readonly System.Threading.SemaphoreSlim _oneAskedWhileAnswering = new(1, 1);
-            private static readonly System.Threading.AsyncLocal<bool> _answering = new();
+            private static readonly System.Threading.AsyncLocal<string?> _answering = new();
             /// <summary>In <see cref="Refuses"/>: a node asks while it answers another, not of its own accord.</summary>
-            public static bool AskedWhileAnswering => _answering.Value;
+            public static bool AskedWhileAnswering => _answering.Value != null;
+            /// <summary>In <see cref="Refuses"/>: the VFX address of the node that asks while it answers another, else null.</summary>
+            public static string? AskedWhileAnsweringBy => _answering.Value;
             private static int _answeringCount;
             /// <summary>How many requests the nodes of any such network are still answering.</summary>
             public static int Answering => System.Threading.Volatile.Read(ref _answeringCount);
@@ -542,9 +544,9 @@ namespace VerifiedXCore.Tests
                     if (_net.Silent.Contains(ip)) await Task.Delay(System.Threading.Timeout.Infinite, ct);
                     if (_net.Refuses?.Invoke(ip, Globals.ValidatorAddress) == true) throw new System.Net.Http.HttpRequestException("refused");
                     var body = await request.Content!.ReadAsStringAsync(ct);
-                    var turn = _answering.Value ? _net._oneAskedWhileAnswering : _net._oneAnswering;
+                    var turn = AskedWhileAnswering ? _net._oneAskedWhileAnswering : _net._oneAnswering;
                     await turn.WaitAsync(ct);
-                    _answering.Value = true;
+                    _answering.Value = address;
                     System.Threading.Interlocked.Increment(ref _answeringCount);
                     var caller = Globals.ValidatorAddress;
                     Globals.ValidatorAddress = address;                           // the node at that IP answers

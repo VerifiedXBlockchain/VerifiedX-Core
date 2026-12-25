@@ -110,7 +110,9 @@ namespace VerifiedXCore.Controllers
                         return Ok(JsonConvert.SerializeObject(new { Success = false, Message = reason, LeftOutSignatures = leftOutSigned, Here = here }));
                     return StatusCode(403, JsonConvert.SerializeObject(new { Success = false, Message = reason }));
                 }
-                return Ok(here.Count > 0 ? JsonConvert.SerializeObject(new { Success = true, Signature = signature, Here = here })
+                // One that signs hands the same back for those in the request that are not shown to be there: the asker may hold nothing of them.
+                return Ok(leftOutSigned.Count > 0 ? JsonConvert.SerializeObject(new { Success = true, Signature = signature, LeftOutSignatures = leftOutSigned, Here = here })
+                    : here.Count > 0 ? JsonConvert.SerializeObject(new { Success = true, Signature = signature, Here = here })
                     : JsonConvert.SerializeObject(new { Success = true, Signature = signature }));
             }
             catch (Exception ex)
