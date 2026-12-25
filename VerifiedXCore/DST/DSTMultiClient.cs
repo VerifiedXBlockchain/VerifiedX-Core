@@ -1149,6 +1149,7 @@ namespace VerifiedXCore.DST
 
                                     foreach (var listing in listings)
                                     {
+                                        if (token.IsCancellationRequested) break;
                                         if (!AssetDownloadQueue.TryGetValue(listing.SmartContractUID, out var value))
                                         {
                                             Message message = new Message

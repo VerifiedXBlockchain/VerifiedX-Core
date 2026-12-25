@@ -143,17 +143,19 @@ namespace VerifiedXCore.Tests
             app.UseEndpoints(routes => routes.MapGet("/", route));
         }));
 
-        private static async Task<(HttpStatusCode Status, string Text)> Ask(TestServer host, string path, string? json = null, string from = "10.1.0.1", string? named = null)
+        private static async Task<(HttpStatusCode Status, string Text)> Ask(TestServer host, string path, string? json = null, string from = "10.1.0.1", string? named = null, string? passedOnFor = null)
         {
             using var request = new HttpRequestMessage(json == null ? HttpMethod.Get : HttpMethod.Post, path);
             request.Headers.Add("From-Address", from);
             if (named != null) request.Headers.Host = named;
+            if (passedOnFor != null) request.Headers.Add("X-Forwarded-For", passedOnFor);
             if (json != null) request.Content = new StringContent(json, Encoding.UTF8, "application/json");
             using var answer = await host.CreateClient().SendAsync(request);
             return (answer.StatusCode, await answer.Content.ReadAsStringAsync());
         }
 
-        private static Task<(HttpStatusCode Status, string Text)> AskFor(TestServer api, string uid, string from = "10.1.0.1", string? named = null) => Ask(api, "/scapi/SCV1/GetSmartContractData/" + uid, from: from, named: named);
+        private static Task<(HttpStatusCode Status, string Text)> AskFor(TestServer api, string uid, string from = "10.1.0.1", string? named = null, string? passedOnFor = null) =>
+            Ask(api, "/scapi/SCV1/GetSmartContractData/" + uid, from: from, named: named, passedOnFor: passedOnFor);
 
         private static async Task Until(Func<bool> so, string what)
         {
@@ -716,15 +718,17 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>What a proxy on this machine passes on for others comes from this machine's address too, and takes none of the room kept for its owner's wallet.</summary>
-        [Fact]
-        public async Task ThisMachinesOwnRequests_FindRoomBesideAProxysOnIt()
+        [Theory]
+        [InlineData("node.example", null)]
+        [InlineData(null, "10.9.0.1")] // it names this machine as the host, and says whom it asks for
+        public async Task ThisMachinesOwnRequests_FindRoomBesideAProxysOnIt(string? named, string? passedOnFor)
         {
             await Start();
             using var api = Host<Startup>();
             Globals.OpenAPI = true;
             (ContractRequestReads.MostInside, ContractRequestReads.DoorWaitMs) = (40, 500);
             var held = await TakeEveryPlace(api);
-            var passedOn = Enumerable.Range(0, 40).Select(_ => AskFor(api, Stored(), from: "127.0.0.1", named: "node.example")).ToList();
+            var passedOn = Enumerable.Range(0, 40).Select(_ => AskFor(api, Stored(), from: "127.0.0.1", named: named, passedOnFor: passedOnFor)).ToList();
             await Until(() => passedOn.Any(a => a.IsCompleted), "the proxy's find no more room"); // more than the eight rooms of this machine's own
             Assert.True(Now.Inside >= 8, Now.ToString());
             var uid = Stored();
@@ -738,16 +742,21 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A signature or a new address reads no contract code, and is given however many of its caller's requests wait for something else.
+        /// In an HD wallet a new address's contracts are looked for, as they are for a restore: that is held back.
         /// </summary>
         [Fact]
         public async Task ARouteThatReadsNoCode_IsNotHeldBack()
         {
+            var hd = Globals.HDWallet;
             await Start();
             using var api = Host<Startup>();
             ContractRequestReads.MostInside = ContractRequestReads.MostAtDoor = 0;
             Assert.Equal(HttpStatusCode.ServiceUnavailable, (await AskFor(api, Stored())).Status);
             Assert.Equal(HttpStatusCode.OK, (await Ask(api, "/api/V1/GetNewAddress")).Status);
             Assert.Equal(HttpStatusCode.OK, (await Ask(api, $"/api/V1/CreateSignatureFromPrivateKey/{KeyOf(Casters[0])}/a%20text")).Status);
+            Globals.HDWallet = true;
+            try { Assert.Equal(HttpStatusCode.ServiceUnavailable, (await Ask(api, "/api/V1/GetNewAddress")).Status); }
+            finally { Globals.HDWallet = hd; }
         }
 
         /// <summary>One caller's many waiting reads do not keep another's waiting.</summary>
@@ -798,13 +807,15 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The loop that fetches the pictures of a shop's listings goes on after the request that connected to the shop, over as many
-        /// contracts as the shop names. Its reads take places in turn with the requests'. A contract that cannot be read is not read again
-        /// in each round, and does not keep the loop from the listings after it.
+        /// contracts as the shop names. Its reads take places in turn with the requests', and none of their rooms. A contract that cannot be
+        /// read is not read again in each round, and does not keep the loop from the listings after it.
         /// </summary>
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task AShopsListings_AreReadInTurn_AndOneThatFailsNotInEachRound(bool oneOfSeveralShops)
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        [InlineData(true, true)]
+        public async Task AShopsListings_AreReadInTurn_AndOneThatFailsNotInEachRound(bool oneOfSeveralShops, bool disconnected)
         {
             await Start();
             using var api = Host<Startup>();
@@ -833,10 +844,17 @@ namespace VerifiedXCore.Tests
                     fetched[fails] = fetched[reads] = true;
                     return Now.Waiting == 1 || _read.Count > 0;
                 }, "the loop's read waits for a place");
-                Assert.Equal((2, 1), (Now.Reading, Now.Waiting));
+                Assert.Equal((2, 2, 1), (Now.Inside, Now.Reading, Now.Waiting));
                 Assert.Empty(_read);
+                if (disconnected) stop.Cancel();
                 _release.Set();
                 await held;
+                if (disconnected)
+                {
+                    await loop!.WaitAsync(TimeSpan.FromSeconds(30));
+                    Assert.Equal(BodyOf(fails), Assert.Single(_read)); // the one it waited for, and no other
+                    return;
+                }
                 await Task.Delay(3_500); // a round begins a second after the last
                 Assert.Equal(new[] { BodyOf(fails), BodyOf(reads) }, _read.ToArray());
                 Assert.Equal(default, Now);
@@ -858,6 +876,7 @@ namespace VerifiedXCore.Tests
         [InlineData("/vbtcapi/VBTC/GetContractList/")]
         [InlineData("/scapi/SCV1/GetMintedSmartContracts/1")]
         [InlineData("/scapi/SCV1/GetAllSmartContracts/1")]
+        [InlineData("/scapi/SCV1/GetAllSmartContracts/1/false/false")]
         public async Task ARequestWhoseCallerWentAway_BeginsNoFurtherRead(string path)
         {
             await Start();
@@ -867,11 +886,12 @@ namespace VerifiedXCore.Tests
             for (var i = 0; i < 6; i++)
             {
                 var uid = NewUid();
-                Stored(path.Contains("VBTC") ? Vault(uid) : Body(uid, Evolves()), uid);
+                Stored(path.Contains("VBTC") ? Vault(uid) : Body(uid, path.EndsWith("/false") ? null : Evolves()), uid);
                 if (path.Contains("VBTC")) continue;
                 var copy = SmartContractMain.GenerateSmartContractInMemory(BodyOf(uid));
                 copy.IsMinter = true;
-                SmartContractMain.SmartContractData.SaveSmartContract(copy, null);
+                if (path.EndsWith("/false")) SmartContractMain.SmartContractData.GetSCs().InsertSafe(SmartContractMain.SmartContractData.Stub(copy, uid)); // kept without its texts: what it is, its code says
+                else SmartContractMain.SmartContractData.SaveSmartContract(copy, null);
             }
             if (path.EndsWith('/')) path += Casters[0].Address;
             var held = await TakeEveryPlace(api, "10.2.0.1");

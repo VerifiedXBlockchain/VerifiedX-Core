@@ -27,8 +27,8 @@ namespace VerifiedXCore.Tests
             "VBTC.InitiateMPCCeremony", "VBTC.StartS3CAutoBridge", "WebShopV1.ConnectToDecShop",
             // a check beside their work: what a sender's waiting transactions spend, whether this validator still keeps its bond or a vault's share
             "PrivacyV1.SendRawPrivateTx", "TXV1.SendRawTransaction", "V1.GetDecryptWallet", "Wallet.VBTCBridgeRefund", "Wallet.VBTCBridgeRefundSignatures", "Wallet.VBTCBridgeRetry",
-            // a restore of the wallet's contracts that one never makes (it saves nothing), and the other only in an HD wallet
-            "V1.CreateSignatureFromPrivateKey", "V1.GetNewAddress",
+            // a restore of the wallet's contracts that it never makes: it saves nothing
+            "V1.CreateSignatureFromPrivateKey",
         };
 
         /// <summary>

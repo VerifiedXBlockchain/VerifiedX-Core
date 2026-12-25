@@ -283,6 +283,7 @@ namespace VerifiedXCore.Controllers
 
                 foreach (var sc in scs)
                 {
+                    if (VerifiedXCore.Trillium.ContractRequestReads.CallerGone) throw new OperationCanceledException(); // as in ReadForList
                     var scState = scStateTrei.FindOne(x => x.SmartContractUID == sc.SmartContractUID);
                     if (scState != null)
                     {

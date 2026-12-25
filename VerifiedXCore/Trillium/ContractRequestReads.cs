@@ -105,7 +105,7 @@ namespace VerifiedXCore.Trillium
 
         /// <summary>
         /// Does a read as a request of <paramref name="caller"/>'s does its own, so that it takes a place in turn with the others: for work that
-        /// goes on after the request that began it, over as many contracts as somebody else names.
+        /// goes on after the request that began it, over as many contracts as somebody else names. It takes no request's room.
         /// </summary>
         internal static T As<T>(string caller, Func<T> read)
         {
@@ -133,8 +133,11 @@ namespace VerifiedXCore.Trillium
             lock (Gate)
             {
                 if (request.Ended) return null; // work a request began and left running: a validator's block loop, say
-                if (request.Route != null) Routes.Add(request.Route);
-                CountInside(request);
+                if (request.Route != null)
+                {
+                    Routes.Add(request.Route);
+                    CountInside(request);
+                } // (who has none did not come by the door: As)
                 var caller = Of(request.Caller);
                 if (caller.Reading == 0 && caller.Waiting == 0) caller.Served = _turn;
                 if (_reading < Places) Give(caller);
@@ -266,10 +269,13 @@ namespace VerifiedXCore.Trillium
             if (Callers.TryGetValue(caller, out var c) && c is { Inside: 0, AtDoor: 0, Reading: 0, Waiting: 0 }) Callers.Remove(caller);
         }
 
+        /// <summary>What a proxy adds to a request it passes on: one on this machine may name this machine as its host too.</summary>
+        private static readonly string[] PassedOn = { "X-Forwarded-For", "Forwarded", "X-Real-IP" };
+
         /// <summary>Works on a request once there is room for it, its reads taking places; false when it was not worked on (<see cref="Busy"/>).</summary>
         private static async Task<bool> RunAsync(HttpContext context, Func<Task> work)
         {
-            var own = OperatorRoutes.NotFromThisMachine(context) == null;
+            var own = OperatorRoutes.NotFromThisMachine(context) == null && !PassedOn.Any(context.Request.Headers.ContainsKey);
             var request = new Request
             {
                 Caller = own ? "own" : RemoteIp.Group(context.Connection.RemoteIpAddress) ?? "", Own = own, Route = context.GetEndpoint(), Aborted = context.RequestAborted,

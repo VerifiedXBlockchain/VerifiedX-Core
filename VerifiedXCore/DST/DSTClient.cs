@@ -1451,6 +1451,7 @@ namespace VerifiedXCore.DST
 
                                     foreach (var listing in listings)
                                     {
+                                        if (token.IsCancellationRequested) break;
                                         /////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
                                         var scUIDs = listing.SmartContractUID;
                                         if (scUIDs != null)
