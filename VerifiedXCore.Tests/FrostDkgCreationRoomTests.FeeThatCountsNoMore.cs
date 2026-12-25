@@ -25,7 +25,7 @@ namespace VerifiedXCore.Tests
         /// <paramref name="starts"/> is told of each attempt as it begins, with its number. None begins with fewer than are <paramref name="needed"/> then.
         /// </summary>
         private static Task<FrostMPCService.FrostDkgRun> CreationThatNeedsTheFee(V owner, Func<int, Task>? starts = null, IReadOnlyList<Transaction>? signed = null, Func<bool>? stillWanted = null,
-            int? signedAttempts = null, Func<bool>? hasRoom = null, Action? progress = null, decimal? chosen = null, Func<int>? needed = null)
+            int? signedAttempts = null, Func<bool>? hasRoom = null, Action? progress = null, decimal? chosen = null, Func<int>? needed = null, long? signedAt = null)
         {
             var validators = Enumerable.Range(0, 20).Select(i => new VBTCValidator { ValidatorAddress = $"xV{i:D2}", IPAddress = "127.0.0.1" }).ToList();
             var full = validators.Take(6).Select(v => v.ValidatorAddress).ToHashSet();
@@ -50,7 +50,7 @@ namespace VerifiedXCore.Tests
             var coordinator = signedAttempts == null ? null : FrostCoordinatorKeys.NewFor(Guid.NewGuid().ToString());
             return FrostMPCService.CoordinateDKGCeremony("c", owner.Address, validators, 51, participantShortfall: n => n >= needed() ? null : $"Only {n} validator(s) are reachable",
                 progressCallback: progress == null ? null : (_, _) => progress(),
-                preSignedAuths: signedAttempts is { } count ? Enumerable.Range(0, count).Select(i => new PreSignedLeaderAuth { SessionId = "s" + i, StartSignature = "x", StartTimestamp = VerifiedXCore.Utilities.TimeUtil.GetTime(), Coordinator = coordinator }).ToList() : null,
+                preSignedAuths: signedAttempts is { } count ? Enumerable.Range(0, count).Select(i => new PreSignedLeaderAuth { SessionId = "s" + i, StartSignature = "x", StartTimestamp = signedAt ?? VerifiedXCore.Utilities.TimeUtil.GetTime(), Coordinator = coordinator }).ToList() : null,
                 payPriorityFee: signed == null ? null : () => DkgPriorityFee.SendAndWaitAsync(signed, begunAt, stillWanted), stillWanted: stillWanted, priorityFee: chosen);
         }
 
@@ -353,6 +353,37 @@ namespace VerifiedXCore.Tests
                 Assert.InRange(minedAgainAt, 1, droppedAt + 3);
             }
             finally { FrostMPCService.AttemptRunnerForTests = null; }
+        }
+
+        /// <summary>
+        /// The chain drops the fee's block when the starts that a web wallet's owner signed are good for seconds only (<paramref name="nearlyOver"/>): no
+        /// start would follow the fee once it is mined again, so it is not sent again and stays the owner's. Else it is, once.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ADroppedFee_IsNotSentAgain_ForStartsThatAreNearlyOver(bool nearlyOver)
+        {
+            FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
+            var owner = NewKey();
+            Holds(owner.Address, 10M);
+            using var chain = new Miner(owner.Address) { Steadily = true };
+            const int goodFor = 320;                                                             // more than the first payment asks for
+            var (signedAt, prior, dropped) = (VerifiedXCore.Utilities.TimeUtil.GetTime() - FrostSessionStorage.DKG_START_MAX_AGE_SECONDS + goodFor, FrostMPCService.StartsLeftToSendAgainSeconds, 0);
+            Assert.True(Globals.CeremonyLivenessHeight > Globals.LastBlock.Height + 1_000);      // validators judge the starts by the time their owner signed
+            try
+            {
+                var run = await chain.Until(CreationThatNeedsTheFee(owner, attempt =>
+                {
+                    if (attempt != 2) return Task.CompletedTask;
+                    if (nearlyOver) FrostMPCService.StartsLeftToSendAgainSeconds = goodFor + 1;
+                    while (chain.Mined.Count > 0) dropped += chain.Drop(1).Count;
+                    return Task.CompletedTask;
+                }, SignedFee(owner), signedAttempts: 6, signedAt: signedAt));
+                Assert.Equal((2, !nearlyOver), (dropped, run.Result != null));
+                Assert.Equal((nearlyOver ? 0M : 1M, 0), (chain.Paid, chain.Waiting().Count));
+            }
+            finally { (FrostMPCService.AttemptRunnerForTests, FrostMPCService.StartsLeftToSendAgainSeconds) = (null, prior); }
         }
 
         /// <summary>
