@@ -279,9 +279,13 @@ namespace VerifiedXCore.Services
                 && BsonMapper.Global.ToDocument(type, Activator.CreateInstance(type)).TryGetValue("_id", out var id) && id.IsNumber)
                 ? NumberOrder : TextOrder;
 
-        /// <summary>The rows of a collection with text ids whose id is too long for a place, written after <paramref name="above"/> through <paramref name="through"/>.</summary>
-        private static BsonExpression LongIdsWritten(long above, long through) =>
-            BsonExpression.Create(FoldOrderOfText + " BETWEEN @0 AND @1", AbovePlaces + HeightPlace(above + 1), AbovePlaces + HeightPlace(through));
+        /// <summary>
+        /// The rows of a collection with text ids whose id is too long for a place, written after <paramref name="above"/>: with
+        /// no upper end, as the read of the other rows after the folds' last run (a rollback that undoes blocks stamps the rows
+        /// it puts back one above the tip, which can be above the checkpoint).
+        /// </summary>
+        private static BsonExpression LongIdsWritten(long above) =>
+            BsonExpression.Create(FoldOrderOfText + " >= @0", AbovePlaces + HeightPlace(above + 1));
         private static string HeightPlace(long height) => height.ToString("D20", CultureInfo.InvariantCulture);
 
         /// <summary>
@@ -794,7 +798,7 @@ namespace VerifiedXCore.Services
                     // written since the value's checkpoint.
                     var listed = checkpoint >= Globals.CheckpointFoldHeight
                         ? Unfolded(coll, OrderOf(tag), KeptSources.Select(x => x.Tag).ToList().IndexOf(tag), regions, sdb.Collation)
-                            .Concat(OrderOf(tag).Text == FoldOrderOfText ? coll.Find(LongIdsWritten(keptThrough, checkpoint)) : Enumerable.Empty<BsonDocument>())
+                            .Concat(OrderOf(tag).Text == FoldOrderOfText ? coll.Find(LongIdsWritten(keptThrough)) : Enumerable.Empty<BsonDocument>())
                         : coll.Find(WrittenAbove(through));
                     // From the fold height every row's key in that order, a key again for each row of it (a key with one row, as nearly
                     // all, comes once): folds take rows a part at a time and know nothing of the parts before, so keys the collation

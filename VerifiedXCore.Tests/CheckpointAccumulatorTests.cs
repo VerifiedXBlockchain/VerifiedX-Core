@@ -1665,6 +1665,32 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A ledger row with an id of 300 or 301 characters (the longest with a place in the folds' order, and the shortest
+        /// without), written in blocks 3 and 8 of an epoch; blocks 8 to 10 taken back, the row put back as it was, stamped as
+        /// it was or one above the tip (as a rollback that undoes blocks stamps what it puts back); blocks 8 to 10 applied
+        /// again without it. The checkpoint reads the row either way and is the one built whole.
+        /// </summary>
+        [Theory]
+        [InlineData(300, false)]
+        [InlineData(300, true)]
+        [InlineData(301, false)]
+        [InlineData(301, true)]
+        public void ARowPutBackAboveTheCheckpoint_IsReadByIt_WhateverItsIdsLength(int chars, bool stampedAboveTheTip)
+        {
+            var id = new string('z', chars);
+            var ledger = DbContext.DB_SmartContractStateTrei.GetCollection(VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.CollectionName);
+            void Write(decimal balance, long stamp) => At(stamp, () => ledger.Upsert(new BsonDocument { ["_id"] = id, ["ContractUid"] = "u", ["Address"] = "x", ["Balance"] = balance, ["LastModifiedHeight"] = stamp }));
+            Write(1M, Gate - 40);
+            Checkpoint(Gate);
+            void Block(long h, decimal? balance) { Start(h); if (balance is { } b) Write(b, h); StateData.NoteStateAppliedThrough(h); }
+            for (var h = Gate + 2; h <= Gate + 10; h++) Block(h, h == Gate + 3 ? 3M : h == Gate + 8 ? 8M : null);
+            StateData.NoteStateAppliedThrough(Gate + 7);                                          // blocks 8 to 10 taken back
+            Write(3M, stampedAboveTheTip ? Gate + 11 : Gate + 3);
+            for (var h = Gate + 8; h <= Gate + 10; h++) Block(h, null);
+            Checkpoint(Gate + 10);                                                               // the one built whole
+        }
+
+        /// <summary>
         /// The names the set hash meets, in the spellings a store can hold: their sort keys under the attestation store's
         /// collation are equal exactly when the collation compares them as equal, so a long name's stored id (a digest of its
         /// sort key) is one for the spellings the store takes as one id when kept as they are, and two for others.
