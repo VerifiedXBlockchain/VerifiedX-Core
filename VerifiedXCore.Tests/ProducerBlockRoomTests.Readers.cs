@@ -357,13 +357,48 @@ namespace VerifiedXCore.Tests
             MempoolEvictionUtility.InvalidateAdmissionStats();
         }
 
+        /// <summary>The chain moves on by an empty block: the next proposal is for the next height.</summary>
+        private async Task NextTip()
+        {
+            var tip = Tip;
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null)), false));
+            Assert.Equal(tip + 1, Tip);
+        }
+
+        /// <summary>Proposals, the tip moving on after each and <paramref name="refill"/> run before each, until all of <paramref name="rows"/> are in one: the last proposal's number, or 0 after <paramref name="most"/>.</summary>
+        private async Task<int> BlocksUntilIn(IReadOnlyCollection<Transaction> rows, int most, Action refill)
+        {
+            var waiting = rows.Select(t => t.Hash).ToHashSet();
+            for (var proposal = 1; proposal <= most; proposal++)
+            {
+                refill();
+                var chosen = await Proposed();
+                waiting.ExceptWith(chosen.Select(t => t.Hash));
+                if (waiting.Count == 0) return proposal;
+                foreach (var t in chosen) TransactionData.GetPool().DeleteManySafe(x => x.Hash == t.Hash); // a block takes them
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+                await NextTip();
+            }
+            return 0;
+        }
+
+        /// <summary>A mint of a contract of its own at <paramref name="times"/> the smallest fee.</summary>
+        private static Transaction AMintAt(decimal times, long? at = null)
+        {
+            var minter = Funded();
+            var uid = NewContractUid();
+            return SignAtFee(new Transaction { FromAddress = minter.Address, ToAddress = minter.Address, Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.NFT_MINT,
+                Data = JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = uid, Data = VbtcTestContracts.BuildContractData(uid, minter.Address, null, name: "Plain"), MD5List = "NA" } }) }, minter, times, at ?? Now - 20);
+        }
+
         /// <summary>
         /// Two vault creations of about 200 KB, beside 100 KB of rest-lane rows that read no code and a full payments lane, all
         /// filled up again before every proposal: by the lane's order they come after those rows and never fit what they leave
-        /// of the lane's part. One place a proposal goes first to the best paid reader, so both are in within two proposals.
+        /// of the lane's part. The first place goes to the best paid reader, one larger than half the lane's part in blocks of
+        /// even height, so both are in within four proposals.
         /// </summary>
         [Fact]
-        public async Task LargeVaultCreations_BesideRowsThatReadNoCode_AreProposedWithinTwoBlocks()
+        public async Task LargeVaultCreations_BesideRowsThatReadNoCode_AreProposedWithinFourBlocks()
         {
             var priorSize = Globals.VbtcVaultTxSizeHeight;
             try
@@ -373,21 +408,171 @@ namespace VerifiedXCore.Tests
                 Globals.VbtcVaultTxSizeHeight = 1; // a vault's creation may be up to 256 KB
                 var vaults = new[] { AVaultCreation(440), AVaultCreation(440) };
                 foreach (var v in vaults) Assert.True(await PeerTakes(v), "a vault creation is taken");
-                Assert.True(PooledBytes(vaults[0]) > 190_000);
-                var waiting = vaults.Select(v => v.Hash).ToHashSet();
-                var proposal = 0;
-                for (var p = 1; p <= 2 && waiting.Count > 0; p++)
+                Assert.True(PooledBytes(vaults[0]) > MempoolSizeUtility.PartOf(MempoolSizeUtility.PriorityLaneBytes, MempoolSizeUtility.Lane.Rest) / 2);
+                Assert.InRange(await BlocksUntilIn(vaults, 4, () => Crowd(100, 1_100)), 1, 4);
+            }
+            finally { Globals.VbtcVaultTxSizeHeight = priorSize; RestoreLanes(); }
+        }
+
+        /// <summary>
+        /// A vault creation of about 256 KB at 1.2 times the smallest fee comes in every block, beside a full payments lane and 40
+        /// token transfers that wait: one larger than half the rest lane's part takes the first place only in blocks of even
+        /// height, so the lane's others keep half their part in every block, and the transfers are in within two blocks.
+        /// </summary>
+        [Fact]
+        public async Task ALargeReaderEveryBlock_LeavesTheRestLanesOthersTheirPart()
+        {
+            var priorSize = Globals.VbtcVaultTxSizeHeight;
+            try
+            {
+                ClockStandsStill();
+                await Start();
+                Globals.VbtcVaultTxSizeHeight = 1;
+                var token = TokenUid(9);
+                Token(token);
+                var transfers = new List<Transaction>();
+                for (var i = 0; i < 40; i++) { var t = Transfer(Holder(token), token, AKey().Address, Now - 100 + i); Assert.True(await PeerTakes(t)); transfers.Add(t); }
+                var vaultsTaken = 0;
+                var proposal = await BlocksUntilIn(transfers, 2, () =>
                 {
-                    Crowd(100, 1_100);
-                    var chosen = await Proposed();
-                    waiting.ExceptWith(chosen.Select(t => t.Hash));
-                    foreach (var t in chosen) TransactionData.GetPool().DeleteManySafe(x => x.Hash == t.Hash); // a block takes them
-                    proposal = p;
-                }
-                Assert.Empty(waiting);
+                    var vault = AVaultCreation(560, 1.2M);
+                    if (PeerTakes(vault).GetAwaiter().GetResult()) vaultsTaken++;
+                    Crowd(0, 1_100);
+                    for (var i = 0; i < 400; i++) { var small = Pay(Funded(), 0, Now - 200); Pooled(small); MempoolEvictionUtility.NoteInserted(small); }
+                    MempoolEvictionUtility.InvalidateAdmissionStats();
+                });
+                Assert.True(vaultsTaken > 0);
                 Assert.InRange(proposal, 1, 2);
             }
             finally { Globals.VbtcVaultTxSizeHeight = priorSize; RestoreLanes(); }
+        }
+
+        /// <summary>
+        /// A hundred token transfers carrying packed text at twice the smallest fee, each a full check of 40 ms, whose senders the
+        /// token's owner has banned since, come in every block beside 20 honest transfers of another token: the first place
+        /// gives one full check a proposal, so the honest transfers are in the first block.
+        /// </summary>
+        [Fact]
+        public async Task RefusedReadersAtTheFirstPlace_TakeOneCheckAProposal_AndTheHonestGoIn()
+        {
+            try
+            {
+                await Start();
+                var (token, bad) = (TokenUid(7), TokenUid(8));
+                Token(token);
+                Token(bad);
+                var honest = new List<Transaction>();
+                for (var i = 0; i < 20; i++) { var t = Transfer(Holder(token), token, AKey().Address, Now - 100 + i); Assert.True(await PeerTakes(t)); honest.Add(t); }
+                var slow = new List<Transaction>();
+                for (var i = 0; i < 100; i++)
+                {
+                    var from = Holder(bad);
+                    var to = AKey().Address;
+                    var call = JObject.FromObject(new { Function = "TokenTransfer()", ContractUID = bad, FromAddress = from.Address, ToAddress = to, Amount = 1M });
+                    foreach (var (key, k) in new[] { "Data", "data", "DATA", "dATA" }.Select((x, k) => (x, k))) call[key] = NEW29_ContractCodeTests.Body(new string('#', 60_000 + i * 4 + k));
+                    var tx = SignAtFee(new Transaction { FromAddress = from.Address, ToAddress = to, Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.FTKN_TX, Data = call.ToString(Formatting.None) }, from, 2M);
+                    Assert.True(await PeerTakes(tx), "a transfer carrying text is taken");
+                    slow.Add(tx);
+                }
+                var contract = SmartContractStateTrei.GetSmartContractState(bad)!; // its owner bans their senders since
+                contract.TokenDetails!.AddressBlackList = (contract.TokenDetails.AddressBlackList ?? new List<string>()).Concat(slow.Select(t => t.FromAddress)).ToList();
+                SmartContractStateTrei.UpdateSmartContract(contract);
+                var hashes = slow.Select(t => t.Hash).ToHashSet();
+                long clock = 0;
+                var slowChecked = 0;
+                TransactionData.ProposalMilliseconds = () => System.Threading.Interlocked.Read(ref clock);
+                TransactionData.FullCheckingForTests = t => { if (hashes.Contains(t.Hash)) { System.Threading.Interlocked.Add(ref clock, 40); slowChecked++; } };
+
+                var chosen = (await Proposed()).Select(t => t.Hash).ToHashSet();
+
+                Assert.All(honest, t => Assert.Contains(t.Hash, chosen));
+                Assert.True(slowChecked >= 1); // one at the first place; others in the readers' turn, after the lane's others
+            }
+            finally { RestoreLanes(); }
+        }
+
+        /// <summary>
+        /// Right after a restart, when this node has counted no row's reads: two mints at 50 and 20 times the smallest fee beside
+        /// 270 KB of rows that read no code and a full payments lane, filled up again before every proposal, compete for the
+        /// first place by their text's length, and both are in within two proposals.
+        /// </summary>
+        [Fact]
+        public async Task AfterARestart_ReadersStillTakeTheFirstPlace()
+        {
+            try
+            {
+                ClockStandsStill();
+                await Start();
+                var mints = new[] { AMintAt(50M), AMintAt(20M) };
+                foreach (var m in mints) Assert.True(await PeerTakes(m));
+                ContractAdmissionReads.Forget();
+                CandidateFacts.ForgetAllForTests();
+                Assert.InRange(await BlocksUntilIn(mints, 2, () => Crowd(270, 1_100)), 1, 2);
+            }
+            finally { RestoreLanes(); }
+        }
+
+        /// <summary>
+        /// Each rule that keeps a reader from the first place: marked, its counted reads more than a quarter of the allowance, or
+        /// its sender's refused reads a quarter of what this node reads for one. The reader at a hundred times the smallest fee is
+        /// passed over, and the one at ten times takes the place.
+        /// </summary>
+        [Theory]
+        [InlineData("marked")]
+        [InlineData("reads more than a quarter of the allowance")]
+        [InlineData("its sender's refused reads")]
+        public async Task AReaderThatMayNotTakeTheFirstPlace_IsPassedOver(string why)
+        {
+            try
+            {
+                ClockStandsStill();
+                await Start();
+                var (barred, next) = (AMintAt(100M), AMintAt(10M));
+                foreach (var m in new[] { barred, next }) Assert.True(await PeerTakes(m));
+                Crowd(270, 1_100);
+                switch (why)
+                {
+                    case "marked": CandidateFacts.Of(TransactionData.GetPool().FindOne(x => x.Hash == barred.Hash)).WaitedAt = "an earlier tip"; break;
+                    case "reads more than a quarter of the allowance": ContractAdmissionReads.NoteBlockUnits(barred.Hash, Globals.MaxBlockContractReadWork / 10 * 9 / 4 + 1, false); break;
+                    default: ContractAdmissionReads.ChargeRefused(barred.FromAddress, ContractAdmissionReads.MostUnitsPerSender / 4); break;
+                }
+
+                var chosen = (await Proposed()).Select(t => t.Hash).ToList();
+
+                Assert.Contains(next.Hash, chosen);
+                Assert.DoesNotContain(barred.Hash, chosen);
+            }
+            finally { RestoreLanes(); }
+        }
+
+        /// <summary>
+        /// The search for the first place runs once a proposal, its time in the lane's: when it takes a quarter of the rest lane's
+        /// time, the place is given no more in that proposal, and the mint waits behind the rows that read no code.
+        /// </summary>
+        [Fact]
+        public async Task TheSearchForTheFirstPlace_RunsOnceAProposal_InTheLanesTime()
+        {
+            try
+            {
+                await Start();
+                var mint = AMintAt(50M);
+                Assert.True(await PeerTakes(mint));
+                Crowd(270, 1_100);
+                long clock = 0;
+                var searches = 0;
+                TransactionData.ProposalMilliseconds = () => System.Threading.Interlocked.Read(ref clock);
+                TransactionData.FirstReadersSearchForTests = () =>
+                {
+                    searches++;
+                    System.Threading.Interlocked.Add(ref clock, MempoolSizeUtility.PartOf(MempoolSizeUtility.ProposalTimeMs, MempoolSizeUtility.Lane.Rest) / 4);
+                };
+
+                var chosen = (await Proposed()).Select(t => t.Hash).ToList();
+
+                Assert.Equal(1, searches);
+                Assert.DoesNotContain(mint.Hash, chosen);
+            }
+            finally { TransactionData.FirstReadersSearchForTests = null; RestoreLanes(); }
         }
 
         /// <summary>
@@ -422,8 +607,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A reader at a hundred times the smallest fee that its full check refuses for now (it stays in the pool) takes the first
-        /// place once: given a full check there and not taken, it is marked, and the place moves on to the next best paid reader
-        /// in the same proposal; it is not first again.
+        /// place once: given a full check there and not taken, it is marked, and the place goes to the next best paid reader in
+        /// the next proposal; it is not first again.
         /// </summary>
         [Fact]
         public async Task AReaderRefusedAtTheFirstPlace_IsMarked_AndThePlaceMovesOn()
@@ -432,22 +617,12 @@ namespace VerifiedXCore.Tests
             {
                 ClockStandsStill();
                 await Start();
-                Transaction MintAt(decimal times)
-                {
-                    var minter = Funded();
-                    var uid = NewContractUid();
-                    return SignAtFee(new Transaction { FromAddress = minter.Address, ToAddress = minter.Address, Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.NFT_MINT,
-                        Data = JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = uid, Data = VbtcTestContracts.BuildContractData(uid, minter.Address, null, name: "Plain"), MD5List = "NA" } }) }, minter, times, Now - 20);
-                }
-                var refused = MintAt(100M);
-                var next = MintAt(10M);
+                var (refused, next) = (AMintAt(100M), AMintAt(10M));
                 foreach (var m in new[] { refused, next }) Assert.True(await PeerTakes(m));
                 TransactionData.FullCheckRefusalForTests = t => t.Hash == refused.Hash ? "refused for now" : null;
-                Crowd(270, 1_100);
 
-                var chosen = (await Proposed()).Select(t => t.Hash).ToList();
+                Assert.InRange(await BlocksUntilIn(new[] { next }, 2, () => Crowd(270, 1_100)), 2, 2); // one full check a proposal
 
-                Assert.Contains(next.Hash, chosen);
                 Assert.True(InPool(refused));
                 Assert.NotNull(CandidateFacts.Of(TransactionData.GetPool().FindOne(x => x.Hash == refused.Hash)).WaitedAt);
             }

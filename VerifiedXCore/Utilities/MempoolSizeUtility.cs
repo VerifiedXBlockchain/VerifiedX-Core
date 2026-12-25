@@ -391,6 +391,7 @@ namespace VerifiedXCore.Utilities
             private long _totalBytes, _beforeTheParts, _aheadOfRecovers;
 
             public long Checks(Lane lane) => _checks[(int)lane];
+            public long Ms(Lane lane) => _ms[(int)lane];
 
             /// <summary>Whether a lane may look at no more candidates: in its own part, or (<paramref name="ownPart"/> false) in what all lanes left.</summary>
             /// <summary>Whether the whole proposal's time for looking at candidates is gone (<see cref="MostProposalMs"/>); set by the proposal.</summary>

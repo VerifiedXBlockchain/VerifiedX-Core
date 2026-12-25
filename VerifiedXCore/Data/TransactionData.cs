@@ -1009,6 +1009,9 @@ namespace VerifiedXCore.Data
         /// </summary>
         internal static Func<Transaction, string?>? FullCheckRefusalForTests;
 
+        /// <summary>Test seam: runs as a proposal searches for the reader of the rest lane's first place, within the search's time.</summary>
+        internal static Action? FirstReadersSearchForTests;
+
         /// <summary>Test seam: runs once a proposal has loaded the pool.</summary>
         internal static Action? LoadedForTests;
 
@@ -1123,6 +1126,7 @@ namespace VerifiedXCore.Data
             var leftOutForClaims = new List<Transaction>();
             // Those of leftOutForClaims the proposal held before their full check (Settle offers them again).
             var heldUnchecked = new HashSet<string>(StringComparer.Ordinal);
+            CandidateFacts? firstTaken = null; // the facts of the reader the first place took (OrderOf)
             // Takes those left out whose claims are free now, in their order: each only at a sender and nonce no selected
             // transaction holds, and none at the one reserved for a replacement about to take its place.
             void TakeLeftOut(string? reservedSender, long reservedNonce)
@@ -1294,6 +1298,7 @@ namespace VerifiedXCore.Data
                         if (claim.BtcAddress != null) btcNameAddressList.Remove(claim.BtcAddress);
                     }
                     contractReads.LeftOut(tx);
+                    if (firstTaken != null && CandidateFacts.Known(tx) == firstTaken) firstTaken.WaitedAt = CandidateFacts.TipNow(); // not first again
                 }
                 var again = leftOutForClaims.Where(t => !approvedMemPoolList.Any(a => a.FromAddress == t.FromAddress && a.Nonce == t.Nonce) // its nonce is free (TakeLeftOut)
                     && VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(t, poolBridgeState.Clone(), proposedHeight, CandidateFacts.Known(t)?.BridgeData).Ok).ToList();
@@ -1353,41 +1358,49 @@ namespace VerifiedXCore.Data
             // The readers' order, made once a proposal (and again only when the lane found more readers since), in the lane's time.
             List<Transaction>? readersOrder = null;
             var readersOrdered = -1;
-            // One place a proposal before the rest lane's other rows, until the block takes a reader there: the reader that pays the
-            // highest fee (by its price for its reads, one that reads nothing would always hold it), among those whose counted reads
-            // are at most a quarter of the producer's allowance, not marked, whose sender's refused reads have not used a quarter
-            // of what this node reads for it, and with no earlier transaction of its sender waiting. So rows that read no code do
-            // not keep out one that does not fit what they leave of the lane's part. Each row it offers meets the lane's limits as
-            // any other; one given a full check there and not taken is marked, and goes behind its lane's others from then on.
+            // One place a proposal before the rest lane's other rows: the reader that pays the highest fee (by its price for its
+            // reads, one that reads nothing would always hold it; one whose reads are not counted yet, right after a restart,
+            // after the counted, by its text's length for the fee, as BestPaidReadsFirst), among those whose reads (or that
+            // length) are at most a quarter of the producer's allowance, not marked, whose sender's refused reads have not used a
+            // quarter of what this node reads for it, with no earlier transaction of its sender waiting, and, if it is larger
+            // than half the lane's part, only in blocks of even height. So rows that read no code do not keep out one that does
+            // not fit what they leave, and the lane's others keep half their part in every block. The place gives at most one
+            // full check a proposal and none once a quarter of the lane's time is used; one checked there and not taken, or
+            // that the closing passes leave out, is marked, and goes behind its lane's others from then on.
             List<Transaction>? firstReaders = null;
-            var firstReaderTaken = false;
+            var firstPlaceDone = false;
             List<Transaction> FirstReaders()
             {
                 var started = ProposalMilliseconds();
+                FirstReadersSearchForTests?.Invoke();
                 var taken = new HashSet<Transaction>(approvedMemPoolList, ReferenceEqualityComparer.Instance);
                 var lowest = new Dictionary<string, long>(StringComparer.Ordinal); // each sender's lowest nonce still waiting
                 foreach (var tx in MempoolSizeUtility.Lanes.SelectMany(cut.Order))
                     if (!taken.Contains(tx) && SenderOf(tx) is { } sender && (!lowest.TryGetValue(sender, out var nonce) || tx.Nonce < nonce))
                         lowest[sender] = tx.Nonce;
-                var first = cut.Order(MempoolSizeUtility.Lane.Rest).Where(t => cut.IsOpen(t) && CandidateFacts.Of(t) is { MayReadCode: true, WaitedAt: null }
+                var first = cut.Order(MempoolSizeUtility.Lane.Rest).Where(t => cut.IsOpen(t) && CandidateFacts.Of(t) is { MayReadCode: true, WaitedAt: null } facts
                         && SenderOf(t) is { } sender
-                        && VerifiedXCore.Trillium.ContractAdmissionReads.BlockUnitsOf(t.Hash) <= Globals.MaxBlockContractReadWork / 10 * 9 / 4
+                        && (VerifiedXCore.Trillium.ContractAdmissionReads.BlockUnitsOf(t.Hash) ?? facts.DataChars) <= Globals.MaxBlockContractReadWork / 10 * 9 / 4
                         && VerifiedXCore.Trillium.ContractAdmissionReads.UnitsOf(sender) < VerifiedXCore.Trillium.ContractAdmissionReads.MostUnitsPerSender / 4
-                        && t.Nonce <= lowest.GetValueOrDefault(sender, t.Nonce))
-                    .OrderByDescending(t => t.Fee).ToList();
+                        && t.Nonce <= lowest.GetValueOrDefault(sender, t.Nonce)
+                        && (proposedHeight % 2 == 0 || cut.SizeOf(t) <= MempoolSizeUtility.PartOf(MempoolSizeUtility.PriorityLaneBytes, MempoolSizeUtility.Lane.Rest) / 2))
+                    .OrderBy(t => VerifiedXCore.Trillium.ContractAdmissionReads.BlockUnitsOf(t.Hash) == null) // not counted yet: after the counted, as BestPaidReadsFirst
+                    .ThenByDescending(t => VerifiedXCore.Trillium.ContractAdmissionReads.BlockUnitsOf(t.Hash) == null ? -CandidateFacts.Of(t).DataChars / (double)Math.Max(t.Fee, 0.000001M) : (double)t.Fee).ToList();
                 budget.Took(MempoolSizeUtility.Lane.Rest, ProposalMilliseconds() - started);
                 return first;
             }
             IEnumerable<(Transaction Tx, bool ReadersTurn)> OrderOf(MempoolSizeUtility.Lane lane)
             {
-                if (lane == MempoolSizeUtility.Lane.Rest && !firstReaderTaken)
+                if (lane == MempoolSizeUtility.Lane.Rest && !firstPlaceDone)
                     foreach (var tx in firstReaders ??= FirstReaders())
                     {
+                        if (budget.Ms(lane) >= MempoolSizeUtility.PartOf(MempoolSizeUtility.ProposalTimeMs, lane) / 4) break;
                         if (!cut.IsOpen(tx)) continue;
-                        var checks = budget.Checks(lane);
+                        var (facts, checks) = (CandidateFacts.Of(tx), budget.Checks(lane));
                         yield return (tx, true);
-                        if (firstReaderTaken = Approved(tx)) break;
-                        if (budget.Checks(lane) > checks) CandidateFacts.Of(tx).WaitedAt = CandidateFacts.TipNow(); // checked and not taken: not first again
+                        if (Approved(tx)) firstTaken = facts;
+                        else if (budget.Checks(lane) > checks) facts.WaitedAt = CandidateFacts.TipNow(); // checked and not taken: not first again
+                        if (firstPlaceDone = budget.Checks(lane) > checks) break; // one full check a proposal, taken or not
                     }
                 // A row marked as one that waited for a reason of its own goes behind its lane's others, and is still reached: one
                 // look in MarkedRowsLookEvery goes to the marked rows, oldest first, so new rows coming in never keep it out.

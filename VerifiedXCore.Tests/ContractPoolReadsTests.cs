@@ -844,10 +844,12 @@ function NftMain(q : string) : string {{ if q == ""getroyaltydata"" {{ return ""
 
                 var chosen = await Chosen();
                 Assert.Equal(Hashes(new[] { second, other }), Hashes(chosen));
-                Assert.False(Pooled(first));
                 var tip = Tip;
                 Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, chosen.ToArray())), false));
                 Assert.Equal(tip + 1, Tip);
+                // Replaced in the proposal, or (offered after its replacement, which the first place takes by its fee) refused at its spent nonce by the next.
+                await Chosen();
+                Assert.False(Pooled(first));
             }
             finally { Globals.TXHeightRule4 = prior; }
         }
