@@ -329,6 +329,23 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A lack of memory while code is read is this node's only for code a body may be: not for a text that is no packed code, or is longer
+        /// packed than a body is unpacked, which is told without decoding it.
+        /// </summary>
+        [Fact]
+        public void ALackOfMemory_IsThisNodesOnlyForPackedCodeABodyMayBe()
+        {
+            var lack = new OutOfMemoryException();
+            Assert.True(LedgerIntegrityRules.TextFaultIsThisNodes(lack, Pack("let a = 1")));
+            Assert.False(LedgerIntegrityRules.TextFaultIsThisNodes(lack, "no packed code!"));
+            var longer = new string('A', 4 * (2 * LedgerIntegrityRules.MaxContractBodyChars / 3 + 2));
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            Assert.False(LedgerIntegrityRules.TextFaultIsThisNodes(lack, longer));
+            Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - before, 0, LedgerIntegrityRules.MaxContractBodyChars);
+            Assert.True(LedgerIntegrityRules.TextFaultIsThisNodes(new System.IO.IOException("the disk"), longer));             // the disk's fault is no text's
+        }
+
+        /// <summary>
         /// Below the limits of a body a block can carry a text no node need have the memory for. A node that has not is not stopped at that block
         /// for good: it answers as it always did, and keeps nothing of it.
         /// </summary>

@@ -1667,7 +1667,10 @@ namespace VerifiedXCore.Services
             {
                 if (packed)
                 {
-                    if (SmartContractUtility.DecompressAtMost(Convert.FromBase64String(code), 2 * MaxContractBodyChars) is not { } unpacked) return false;
+                    byte[] data;
+                    try { data = BoundedDecode.Base64(code, 2 * MaxContractBodyChars); }
+                    catch (FormatException) { return false; } // longer than a body is, or no packed code: that is the text's, on every node
+                    if (SmartContractUtility.DecompressAtMost(data, 2 * MaxContractBodyChars) is not { } unpacked) return false;
                     code = System.Text.Encoding.Unicode.GetString(unpacked);
                 }
                 return code.Length <= MaxContractBodyChars && global::Trillium.Syntax.SyntaxTree.CountTokens(code, MaxContractBodyTokens) <= MaxContractBodyTokens;
