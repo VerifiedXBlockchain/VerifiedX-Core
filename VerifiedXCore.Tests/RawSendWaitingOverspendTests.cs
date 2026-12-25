@@ -262,6 +262,7 @@ namespace VerifiedXCore.Tests
 
             Assert.Equal("Fail", (string?)answer["Result"]);
             IsNotBroadcast((string?)answer["Message"]);
+            Assert.StartsWith("Not broadcast: by itself it would overspend", (string?)answer["Message"]); // not "submit it again"
         }
 
         [Fact]

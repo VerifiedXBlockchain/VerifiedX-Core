@@ -1169,7 +1169,10 @@ namespace VerifiedXCore.Controllers
                         if (waitingOverspend != null)
                         {
                             VerifiedXCore.Privacy.MempoolNullifierTracker.ReleaseClaimsIfNotPooled(transaction.Hash); // refused: claims nothing (round 27)
-                            return JsonConvert.SerializeObject(new { Result = "Fail", Message = $"Not broadcast: together with this address's transactions still waiting to be mined it would overspend ({waitingOverspend}). Submit it again once they are mined." });
+                            var notBroadcast = TransactionData.AnotherOfItsSenderWaits(transaction)
+                                ? $"Not broadcast: together with this address's transactions still waiting to be mined it would overspend ({waitingOverspend}). Submit it again once they are mined."
+                                : $"Not broadcast: by itself it would overspend ({waitingOverspend}).";
+                            return JsonConvert.SerializeObject(new { Result = "Fail", Message = notBroadcast });
                         }
 
                         if (TransactionData.IsPoolConflict(transaction))

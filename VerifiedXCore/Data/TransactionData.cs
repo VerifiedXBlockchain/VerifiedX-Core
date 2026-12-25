@@ -1850,6 +1850,10 @@ namespace VerifiedXCore.Data
             catch { return null; }
         }
 
+        /// <summary>Whether another transaction of this one's sender waits in the mempool.</summary>
+        internal static bool AnotherOfItsSenderWaits(Transaction tx) =>
+            WaitingRows(GetPool(), x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash).Count > 0;
+
         /// <summary>Reads a row passed to the debit guard without its Data whole, by its id (null when it is gone).</summary>
         private static Func<Transaction, Transaction?> WholeRowOf(LiteDB.ILiteCollection<Transaction> pool) => row => pool.FindById(row.Id);
 

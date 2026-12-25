@@ -155,6 +155,27 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Sorted(recover, other), Pooled());
         }
 
+        /// <summary>The route that submits a transaction signed elsewhere answers as peers do: what its reserve's waiting sends spend is not added to a Recover().</summary>
+        [Fact]
+        public async Task ARecoverSubmittedRaw_BesideSendsThatNoLongerFitTogether_IsSent_AndTakesTheirPlace()
+        {
+            Waiting(ReserveSend(0, 600M), ReserveSend(1, 300M));
+            var accounts = StateData.GetAccountStateTrei();
+            var reserve = accounts.FindOne(x => x.Key == _reserve);
+            reserve.Balance = 700M;
+            accounts.UpdateSafe(reserve);
+            Assert.True(await TransactionData.DoubleSpendReplayCheck(ReserveSend(2)));
+            var recover = Recover(2);
+            Assert.False(await TransactionData.DoubleSpendReplayCheck(recover));
+
+            // As a wallet submits it: Data as the JSON value it is.
+            var body = JsonConvert.SerializeObject(recover).Replace(JsonConvert.ToString(recover.Data), recover.Data);
+            var answer = await new VerifiedXCore.Controllers.TXV1Controller().SendRawTransaction(body);
+
+            Assert.Contains("\"Result\":\"Success\"", answer);
+            Assert.Equal(Sorted(recover), Pooled());
+        }
+
         [Fact]
         public async Task OnceARecoverWaits_ANewSendOfItsReserve_IsRefused()
         {
