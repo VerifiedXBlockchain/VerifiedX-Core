@@ -931,6 +931,8 @@ namespace VerifiedXCore.Data
             // does every later one of its sender. Applied only after the whole pool was verified, a pool of heavy contract bodies
             // cost every producer the reading of all of them, on every block.
             using var contractReads = new PoolContractReads(approvedMemPoolList, (Globals.LastBlock?.Height ?? 0) + 1);
+            // What the senders hold, each balance read once for the pass: a sender's waiting transactions may draw on many vaults.
+            var held = SameBlockDebitGuard.State.ForPolicy();
 
             if(sizedMempoolList.Count() > 0)
             {
@@ -1417,7 +1419,7 @@ namespace VerifiedXCore.Data
                                 {
                                     // NEW-07: the proposal applies the same-block debit guard itself (DropSameBlockOverspends,
                                     // which defers); here it would DELETE a valid transaction whose sibling overspends.
-                                    var dblspndChk = await DoubleSpendReplayCheck(tx, skipDebitGuard: true);
+                                    var dblspndChk = await DoubleSpendReplayCheck(tx, skipDebitGuard: true, held: held);
                                     var isCraftedIntoBlock = await HasTxBeenCraftedIntoBlock(tx);
                                     using var reading = contractReads.Begin(tx); // settled at the end of this turn, by whether it was taken
                                     // One already in a block, or spent twice, is deleted below whatever its code says.
@@ -2024,10 +2026,12 @@ namespace VerifiedXCore.Data
         /// <summary>
         /// Whether a transaction overspends, alone or with its sender's waiting transactions (<paramref name="txs"/>, without
         /// their Data): the reason, or null. The one check behind what a peer admits (<see cref="DoubleSpendReplayCheck"/>) and
-        /// what a raw route answers (<see cref="PendingOverspendReason"/>), so the two cannot differ.
+        /// what a raw route answers (<see cref="PendingOverspendReason"/>), so the two cannot differ. <paramref name="held"/>
+        /// keeps the balances read, for a caller that asks this of many transactions at one time.
         /// </summary>
-        private static string? OverspendWithWaiting(Transaction tx, List<WaitingRow> txs, LiteDB.ILiteCollection<Transaction> mempool, bool skipDebitGuard = false)
+        private static string? OverspendWithWaiting(Transaction tx, List<WaitingRow> txs, LiteDB.ILiteCollection<Transaction> mempool, bool skipDebitGuard = false, SameBlockDebitGuard.State? held = null)
         {
+            held ??= SameBlockDebitGuard.State.ForPolicy();
             // A reserve's Recover() takes the place of its reserve's other waiting transactions when it enters the pool
             // (MempoolEvictionUtility.GiveWayToRecover): what they spend is not added to it. The debit guard below still
             // judges it beside a waiting Recover() of its reserve.
@@ -2045,8 +2049,15 @@ namespace VerifiedXCore.Data
                     var takesNothing = bonded > 0M && tx.Amount + tx.Fee == 0M;
                     txs = StillPayable(txs, stateTreiAcct, spendable);
                     var amount = txs.Sum(x => x.Amount + x.Fee);
-                    var amountTotal = amount + tx.Amount + tx.Fee;
-                    if (!takesNothing && amountTotal > spendable)
+                    if (!takesNothing && amount + tx.Amount + tx.Fee > spendable)
+                    {
+                        // Nor is the fee of one taken whose vBTC or tokens its sender no longer holds. That is read from its Data, so only when it decides.
+                        // When this node can not read what one draws on they all count; a producer, which would delete the payment, then gets no verdict.
+                        try { txs = SameBlockDebitGuard.StillCovered(txs, mempool, held); }
+                        catch when (!skipDebitGuard) { }
+                        amount = txs.Sum(x => x.Amount + x.Fee);
+                    }
+                    if (!takesNothing && amount + tx.Amount + tx.Fee > spendable)
                         return $"{SameBlockDebitGuard.ReasonPrefix}: {tx.FromAddress} has {amount} VFX waiting to be spent and this transaction takes {tx.Amount + tx.Fee}; it can spend {spendable}.";
                 }
             }
@@ -2066,7 +2077,7 @@ namespace VerifiedXCore.Data
                         // More than may wait are here only when some are no longer covered (VbtcTransfersAhead): those are not read.
                         var otherVbtcRows = txs.Where(x => x.TransactionType == TransactionType.VBTC_V2_TRANSFER).ToList();
                         if (otherVbtcRows.Count > MempoolEvictionUtility.MaxPendingVbtcTransfersPerSender)
-                            otherVbtcRows = SameBlockDebitGuard.StillCovered(otherVbtcRows, mempool);
+                            otherVbtcRows = SameBlockDebitGuard.StillCovered(otherVbtcRows, mempool, held);
                         var otherVbtcTxs = WholeRows(mempool, otherVbtcRows);
 
                         // Each waiting transfer read once, not once per vault this one draws on.
@@ -2092,7 +2103,7 @@ namespace VerifiedXCore.Data
                                     {
                                         // A waiting transfer that alone draws more than its sender now holds is refused by every block: it takes nothing.
                                         onlyThoseThatFit = true;
-                                        var covered = SameBlockDebitGuard.StillCovered(otherVbtcRows, mempool).Select(x => x.Hash).ToHashSet(StringComparer.Ordinal);
+                                        var covered = SameBlockDebitGuard.StillCovered(otherVbtcRows, mempool, held).Select(x => x.Hash).ToHashSet(StringComparer.Ordinal);
                                         waitingOutflows = Bitcoin.Services.VBTCService.TransferOutflowsByVault(otherVbtcTxs.Where(x => covered.Contains(x.Hash)).ToList());
                                         pendingTotal = PendingTotal();
                                     }
@@ -2115,7 +2126,7 @@ namespace VerifiedXCore.Data
         }
 
         /// <param name="beside">Plain transfers of the sender's that a peer is sent before it and that are not in this node's mempool yet: counted as waiting ones.</param>
-        public static async Task<bool> DoubleSpendReplayCheck(Transaction tx, bool skipDebitGuard = false, IEnumerable<Transaction>? beside = null)
+        public static async Task<bool> DoubleSpendReplayCheck(Transaction tx, bool skipDebitGuard = false, IEnumerable<Transaction>? beside = null, SameBlockDebitGuard.State? held = null)
         {
             bool result = false;
 
@@ -2141,7 +2152,7 @@ namespace VerifiedXCore.Data
                 txs.AddRange(beside.Where(x => txs.All(waits => waits.Hash != x.Hash)).ToList()
                     .Select(x => new WaitingRow(x.Id, x.Hash, x.FromAddress, x.TransactionType, x.Amount, x.Fee, x.Nonce, x.Signature, x.TransactionRating)));
 
-            return OverspendWithWaiting(tx, txs, mempool, skipDebitGuard) != null;//double spend or overspend has occurred
+            return OverspendWithWaiting(tx, txs, mempool, skipDebitGuard, held) != null;//double spend or overspend has occurred
         }
 
         public static async Task<Transaction?> GetNetworkTXByHash(string txHash, int startAtBlock = 0, bool startAtBeginning = false, bool forcedRun = false)

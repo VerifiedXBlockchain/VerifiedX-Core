@@ -415,12 +415,13 @@ namespace VerifiedXCore.Services
             }
 
             /// <summary>
-            /// Whether a transaction that debits <paramref name="debits"/> alone takes more of any balance than state holds, so no
-            /// block takes it now. The balance of a vault's owner that rests on an Electrum answer is not judged: without the
+            /// Whether a waiting transaction that debits <paramref name="debits"/> alone takes more of any balance than state holds,
+            /// so no block takes it now. A reserve's own calls need not leave it the 0.5 VFX its balance here is less: a Recover()
+            /// that is still good must count. The balance of a vault's owner that rests on an Electrum answer is not judged: without the
             /// answer it reads too low, and a debit that is still good would not be counted.
             /// </summary>
-            internal bool TakesMoreThanHeld(List<(DebitKey Key, decimal Amount)> debits) =>
-                debits.GroupBy(d => Canonical(d.Key, CanonicalUids)).Any(d => HeldInState(d.Key) is { } held && d.Sum(x => x.Amount) > held);
+            internal bool TakesMoreThanHeld(TransactionType type, List<(DebitKey Key, decimal Amount)> debits) =>
+                type != TransactionType.RESERVE && debits.GroupBy(d => Canonical(d.Key, CanonicalUids)).Any(d => HeldInState(d.Key) is { } held && d.Sum(x => x.Amount) > held);
 
             private decimal? HeldInState(DebitKey key)
             {
@@ -916,8 +917,7 @@ namespace VerifiedXCore.Services
                 if (recovering && listed.TransactionType != TransactionType.RESERVE)
                     continue;
                 bool Shares(List<(DebitKey Key, decimal Amount)> d) => d.Any(x => keys.Contains(Canonical(x.Key, state.CanonicalUids)));
-                // A reserve's own calls need not leave it the 0.5 VFX its balance here is less: a Recover() that is still good must count.
-                bool TakesTooMuch(List<(DebitKey Key, decimal Amount)> d) => listed.TransactionType != TransactionType.RESERVE && state.TakesMoreThanHeld(d);
+                bool TakesTooMuch(List<(DebitKey Key, decimal Amount)> d) => state.TakesMoreThanHeld(listed.TransactionType, d);
                 if (whole == null)
                 {
                     if (recovering && (!IsReserveRecover(listed) || ReplacesWaitingRecover(tx, listed)))
@@ -970,12 +970,12 @@ namespace VerifiedXCore.Services
         /// neither count against what the sender may still send nor fill a limit on how many of its transactions wait. They stay
         /// in the pool and count again when a deposit covers them. Node-local.
         /// </summary>
-        internal static List<TransactionData.WaitingRow> StillCovered(IReadOnlyCollection<TransactionData.WaitingRow> waiting, LiteDB.ILiteCollection<Transaction> pool)
+        internal static List<TransactionData.WaitingRow> StillCovered(IReadOnlyCollection<TransactionData.WaitingRow> waiting, LiteDB.ILiteCollection<Transaction> pool, State? held = null)
         {
-            var state = State.ForPolicy();
+            var state = held ?? State.ForPolicy();
             bool Covered(TransactionData.WaitingRow row)
             {
-                try { return FactsOf(row.WithoutData(), state, x => pool.FindById(x.Id)) is { } facts && !state.TakesMoreThanHeld(facts.Debits); }
+                try { return FactsOf(row.WithoutData(), state, x => pool.FindById(x.Id)) is { } facts && !state.TakesMoreThanHeld(row.TransactionType, facts.Debits); }
                 catch (OverflowException) { return false; } // more than any balance can hold
             }
             return waiting.Where(Covered).ToList();

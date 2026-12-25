@@ -189,6 +189,65 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A transfer of vBTC or tokens its sender no longer holds is not mined, so its fee is not taken either: added to a payment
+        /// in VFX, it kept out one that fits. While it is covered its fee counts.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task TheFeeOfAWaitingTransferItsSenderNoLongerCovers_DoesNotKeepItsPaymentsOut(bool vbtc)
+        {
+            var transfer = vbtc ? SendVbtc(0.6M, 0) : SendTokens(60M, 0);
+            transfer.Fee = 20.5M;
+            transfer.Build();
+            transfer.Signature = SignatureService.CreateSignature(transfer.Hash, _sender.Key, _sender.Pub);
+            await Waits(transfer);
+            var payment = Pay(110M, 1);         // of 120
+            await IsRefusedHereAndByAPeer(payment);
+
+            var accounts = StateData.GetAccountStateTrei();
+            var account = accounts.FindOne(x => x.Key == _sender.Address);
+            account.TokenAccounts!.Single().Balance = 50M;
+            accounts.UpdateSafe(account);
+            SaveVault(Vault, VbtcTestContracts.VbtcV2ContractData, 0.5M);
+
+            await IsSentAndAPeerTakesIt(payment);
+            await IsRefusedHereAndByAPeer(Pay(15M, 2)); // the payment counts
+            Assert.False(await TransactionData.DoubleSpendReplayCheck(payment, skipDebitGuard: true)); // a producer deleted it
+            Assert.Equal(payment.Hash, Assert.Single(await TransactionData.ProcessTxPool()).Hash);
+        }
+
+        /// <summary>A vault whose record this node can not read: its transfer still counts, and a payment that does not fit beside it is not answered as sent.</summary>
+        [Fact]
+        public async Task APaymentThatDoesNotFit_IsRefused_WhenWhatAWaitingTransferDrawsOnCanNotBeRead()
+        {
+            await Waits(SendVbtc(0.1M, 0));
+            await Waits(Pay(60M, 1));
+            var records = DbContext.DB_SmartContractStateTrei.GetCollection(DbContext.RSRV_SCSTATE_TREI);
+            var record = records.FindOne(LiteDB.Query.EQ(nameof(SmartContractStateTrei.SmartContractUID), Vault));
+            record[nameof(SmartContractStateTrei.Nonce)] = "no number";
+            records.Update(record);
+            Assert.ThrowsAny<Exception>(() => SmartContractStateTrei.GetSmartContractState(Vault));
+
+            await IsRefusedHereAndByAPeer(Pay(70M, 2));
+            await Assert.ThrowsAnyAsync<Exception>(() => TransactionData.DoubleSpendReplayCheck(Pay(70M, 2), skipDebitGuard: true)); // a producer gets no verdict
+        }
+
+        /// <summary>A producer asks it of every transaction in its pool: what their sender holds is read once for all of them, however many overspend.</summary>
+        [Fact]
+        public async Task WhatASenderHolds_IsReadOnce_ForAllItsTransactionsAskedAtOneTime()
+        {
+            await Waits(SendVbtc(0.1M, 0));
+            await Waits(SendTokens(10M, 1));
+            var reads = new List<SameBlockDebitGuard.DebitKey>();
+            var held = new SameBlockDebitGuard.State(key => { reads.Add(key); return SameBlockDebitGuard.PolicyBalance(key); });
+
+            for (var i = 2; i < 6; i++) Assert.True(await TransactionData.DoubleSpendReplayCheck(Pay(120M, i), skipDebitGuard: true, held: held)); // with a fee more than it holds
+
+            Assert.Equal(3, reads.Count); // its VFX, its vBTC on the vault, its tokens
+        }
+
+        /// <summary>
         /// A reserve account keeps 0.5 VFX, so a waiting payment that would leave it less can not be mined; its Recover() and other
         /// reserve calls are not held to that here. From the nonce rule a waiting transaction below its sender's nonce can not be.
         /// </summary>
@@ -210,6 +269,7 @@ namespace VerifiedXCore.Tests
             Assert.NotNull(With(Row(9.5M, 5)));
             Assert.Null(With(Row(9.6M, 5)));
             Assert.NotNull(With(Row(9.6M, 5, TransactionType.RESERVE)));
+            Assert.True(TransactionData.DoubleSpendReplayCheck(Row(5M, 6), skipDebitGuard: true).Result); // a producer reads it so too
 
             var prior = Globals.TXHeightRule4;
             try
