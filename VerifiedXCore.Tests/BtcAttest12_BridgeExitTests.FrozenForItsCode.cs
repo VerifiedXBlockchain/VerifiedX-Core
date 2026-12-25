@@ -4,6 +4,7 @@ using System.Threading.Tasks;
 using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Bitcoin.Services;
+using VerifiedXCore.Data;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
 using Xunit;
@@ -74,6 +75,33 @@ namespace VerifiedXCore.Tests
                 Assert.True(ok, refused);
                 await Mine(paid);
             }
+        }
+
+        /// <summary>
+        /// What a vault's code reads as is kept by its digest. A lack of memory over the longest code there can be (past the limits of a body
+        /// too, as a block could once carry) is no answer, and none is kept: the vault is asked again.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AVaultWhoseCodeCannotBeReadNow_IsNotKeptAsFrozen(bool pastTheLimits)
+        {
+            using var gates = new UnplannableGates();
+            using var heights = new ReadHeights();
+            await StartWithVaultMinimums();
+            Globals.StoredReadBudgetHeight = Tip + 1;
+            var (vault, _) = await VaultWithOneLock(500_000);
+            var state = SmartContractStateTrei.GetSmartContractState(vault)!;
+            if (pastTheLimits) state.ContractData = NEW29_ContractCodeTests.Body(NEW29_ContractCodeTests.Source(state.ContractData) + new string('\n', LedgerIntegrityRules.MaxContractBodyChars));
+            SmartContractStateTrei.UpdateSmartContract(state);
+            Globals.BitcoinAttestationHeight = Globals.ContractTextReadCountHeight = Tip + 1;
+            LedgerIntegrityRules.ForgetStoredFeatureReads();
+            var faults = 0;
+            LedgerIntegrityRules.ParseFactsForTests = read => { if (read == state.ContractData) { faults++; throw new OutOfMemoryException(); } };
+            try { Assert.Throws<NodeStateFaultException>(() => BtcLegacyFreeze.IsFrozenForItsCode(vault, Tip + 1)); }
+            finally { LedgerIntegrityRules.ParseFactsForTests = null; }
+            Assert.True(faults > 0);
+            Assert.False(BtcLegacyFreeze.IsFrozenForItsCode(vault, Tip + 1));
         }
 
         /// <summary>
