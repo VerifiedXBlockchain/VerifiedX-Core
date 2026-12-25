@@ -306,8 +306,9 @@ namespace VerifiedXCore.Data
             var waiting = GetAll().Find(x => x.FromAddress == address)
                 .Where(x => x.TransactionStatus is null or TransactionStatus.Pending && x.Hash != null && pool.Exists(p => p.Hash == x.Hash)
                     && !MempoolEvictionUtility.PastItsDeadline(x, now)).ToList();
-            // (The wallet keeps a sent transaction's amount and fee as negative figures.)
-            reserve.AvailableBalance = state.Balance - waiting.Sum(x => Math.Abs(x.Amount) + Math.Abs(x.Fee));
+            // (The wallet keeps a sent transaction's amount and fee as negative figures.) Never below nothing: a second Recover()
+            // still waiting when the first is mined, which took the whole balance, cannot pay its fee and is never mined.
+            reserve.AvailableBalance = Math.Max(0M, state.Balance - waiting.Sum(x => Math.Abs(x.Amount) + Math.Abs(x.Fee)));
             reserve.LockedBalance = state.LockedBalance + waiting.Where(x => x.TransactionType != TransactionType.RESERVE).Sum(x => Math.Abs(x.Amount));
             if (BeforeReconcileSaveForTests is { } beforeSave) await beforeSave();
             await ReserveAccount.SaveReserveAccount(reserve);

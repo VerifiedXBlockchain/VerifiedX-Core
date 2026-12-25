@@ -2232,6 +2232,29 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Two of this node's Recover()s of one reserve: the first is mined and takes the whole balance, the second still waits.
+        /// The wallet shows nothing, not less by the second one's fee.
+        /// </summary>
+        [Fact]
+        public async Task AReconcile_ShowsNothing_WhenASecondRecoverWaitsAfterTheFirstIsMined()
+        {
+            var state = StateData.GetSpecificAccountStateTrei(_owner.Address)!;
+            await ReserveAccount.SaveReserveAccount(new ReserveAccount { Address = _owner.Address, PublicKey = _owner.Vault.Pub, RecoveryAddress = _owner.RecoveryAddress, AvailableBalance = state.Balance });
+            var second = Recover(_owner, 1);
+            Pooled(second);
+            var record = JsonConvert.DeserializeObject<Transaction>(JsonConvert.SerializeObject(second))!;
+            (record.TransactionStatus, record.Fee) = (TransactionStatus.Pending, -second.Fee);
+            TransactionData.GetAll().InsertSafe(record);
+            (state.Balance, state.LockedBalance) = (0M, 0M); // the first Recover() is mined
+            StateData.GetAccountStateTrei().UpdateSafe(state);
+
+            await TransactionData.ReconcileReserveWallet(_owner.Address);
+
+            Assert.True(InPool(second));
+            Assert.Equal(0M, ReserveAccount.GetReserveAccountSingle(_owner.Address)!.AvailableBalance);
+        }
+
+        /// <summary>
         /// The deadline check of the pool's passes asks no facts of a row that is no reserve transaction: a waiting payment with no
         /// Data, handed in stripped of its other fields after a rule's height, has its facts not read again from that copy.
         /// </summary>
