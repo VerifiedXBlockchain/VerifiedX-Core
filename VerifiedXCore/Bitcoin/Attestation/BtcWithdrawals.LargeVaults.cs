@@ -182,12 +182,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var turn = KeptPaymentsCache.TurnSet(chosen, vfxHeight - BtcAttestRules.RememberedPaymentBlocks,
                 rows.Select(w => w.DestinationScriptHex!).Distinct(StringComparer.OrdinalIgnoreCase).ToList(), own, db);
             var keys = KeyRowsOf(chosen, db);
+            // The vault's figures read once, and again after each settlement (it moves them): what a row is matched and marked on.
+            VaultShortfall? current = null;
             foreach (var row in rows)
             {
                 if (row.State != VaultWithdrawalState.Waiting) continue;
-                VaultShortfall? figure = ShortfallOf(chosen, vfxHeight, db); // as it stands after the rows settled before it
+                VaultShortfall? figure = current ??= ShortfallOf(chosen, vfxHeight, db);
                 var kept = KeptPaymentsCache.TurnViews(turn, row.DestinationScriptHex!, own);
-                if (ClaimRememberedPaymentIndexed(row, kept, vfxHeight, db, ref figure)) continue;
+                if (ClaimRememberedPaymentIndexed(row, kept, vfxHeight, db, ref figure)) { current = null; continue; }
                 var at = figure ?? ShortfallOf(chosen, vfxHeight, db);
                 var (shortSats, backing) = (ShortSatsOf(at), at.BackingSats);
                 var (markShort, markBacking) = (shortSats, backing);
