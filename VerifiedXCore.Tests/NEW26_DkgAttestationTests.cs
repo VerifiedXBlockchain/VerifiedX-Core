@@ -479,6 +479,7 @@ namespace VerifiedXCore.Tests
                     },
                 },
             });
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = bad.Address, Balance = 5_000M, Nonce = 0 });
             Globals.IsChainSynced = true;
             VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.InvalidateCache();
             var validators = VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidators();

@@ -751,7 +751,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                     await context.Response.WriteAsync(JsonConvert.SerializeObject(new
                                     {
                                         Success = false,
-                                        Message = $"Participant {participantAddr} is not a registered active vBTC validator"
+                                        Message = $"Participant {participantAddr} {FrostDkgAttestation.NotActiveRefusal}"
                                     }));
                                     return;
                                 }
@@ -917,7 +917,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new
                                 {
                                     Success = false,
-                                    Message = $"Participant {notEligible} is not a vBTC validator that counts for a key ceremony (active, funded and bonded for the minimum age)"
+                                    Message = $"Participant {notEligible} {FrostDkgAttestation.NotCountedRefusal} (active, funded and bonded for the minimum age)"
                                 }));
                                 return;
                             }
