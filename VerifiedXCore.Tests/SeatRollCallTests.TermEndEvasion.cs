@@ -560,6 +560,27 @@ namespace VerifiedXCore.Tests
             Assert.Equal((782, theirs[782].Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
         }
 
+        /// <summary>A node goes back twice for one election that does not hold, the second time further up and late: the wait for the ratified one counts from the first time.</summary>
+        [Fact]
+        public async Task GoingFurtherUpABranch_DoesNotPutTheNextOneOff()
+        {
+            var (theirs, mine, _) = await TwoBranches(781, 0, 2);
+            var few = new Dictionary<long, Block>(theirs) { [782] = ElectedByFew(theirs[782], theirs[782].MembershipRecord!) };
+            var asked = 0;
+            await WithSeats(async _ => Assert.False(await TermEndService.TakeElectedAsync(TermEnd.Unanswered()[0], few[782], AddressOf(6))),
+                (_, path, _) => path == "GetBlock/780" && asked++ > 0 ? "0" : path.StartsWith("GetBlock/") ? JsonConvert.SerializeObject(few[long.Parse(path[9..])]) : "0");
+            Assert.True((await Takes(RealBlock(Office, made: theirs[780].Timestamp + 1))).Taken);
+
+            _seconds += TermEndService.BackAgainSeconds - 2 * TermEndService.PullSeconds;
+            await PullFrom(few);
+            Assert.Equal((781, theirs[781].Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+
+            Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(778));
+            for (var h = 779L; h <= 781; h++) Assert.True((await Takes(mine[h])).Taken);
+            await PullFrom(theirs);
+            Assert.Equal((782, theirs[782].Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+        }
+
         /// <summary>What is asked before a node goes over: distinct seats' own signatures, of a third of the seats and four at least. A signer that is no seat here is not counted.</summary>
         [Fact]
         public async Task BeforeANodeGoesOver_EnoughSeatsMustHaveSigned()

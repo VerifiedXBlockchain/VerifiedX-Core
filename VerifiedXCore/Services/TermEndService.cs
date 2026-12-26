@@ -294,10 +294,11 @@ namespace VerifiedXCore.Services
                 if (DbBackgroundWork.CloseRequested || await Named(height, hash) is not { } block) return false;
                 if (Globals.LastBlock.Height >= height)
                 {
-                    if (_wentBack is { } last && TermEnd.Seconds() - last.At < BackAgainSeconds && (last.For != elected.PrevHash || height <= last.Height)) return false;
+                    var last = _wentBack is { } went && TermEnd.Seconds() - went.At < BackAgainSeconds ? went : null;
+                    if (last != null && (last.For != elected.PrevHash || height <= last.Height)) return false;
                     var times = StateData.TimesTakenBack;
                     await ForkRecoveryUtility.DeepReorgAsync(height, hash, ip, "TermEnd", block);
-                    if (StateData.TimesTakenBack != times) _wentBack = new WentBack(elected.PrevHash, height, TermEnd.Seconds());
+                    if (StateData.TimesTakenBack != times) _wentBack = new WentBack(elected.PrevHash, height, last?.At ?? TermEnd.Seconds()); // the time counts from the first, or one branch would keep the others out
                 }
                 else
                 {
