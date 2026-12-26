@@ -151,7 +151,7 @@ namespace VerifiedXCore.Utilities
             else if (besideCount == 0 && NoRoomForDeadline(rating, paysFee, SizeOf(tx)))
                 return (false, canAdd.reason, none);
 
-            var victims = PlanEviction(
+            var victims = PlanEviction(out var room,
                 targetCount: (int)(Globals.MaxMempoolEntries * 0.95),
                 targetSize: (long)(Globals.MaxMempoolSizeBytes * 0.95),
                 onlyRatedBelow: rating,
@@ -171,7 +171,7 @@ namespace VerifiedXCore.Utilities
                     }
                 }
                 else if (besideCount == 0)
-                    NoteNoRoomForDeadline(rating, paysFee, SizeOf(tx));
+                    lock (AdmissionStatsLock) _noRoomForDeadline[(rating, paysFee)] = (room, DateTime.UtcNow + AdmissionSizeCacheTtl);
                 return (false, canAdd.reason, none);
             }
 
@@ -180,26 +180,19 @@ namespace VerifiedXCore.Utilities
         }
 
         /// <summary>
-        /// What a full pool just had no room for among the transactions with a deadline, which may displace more than others: by
-        /// rating and whether it pays a fee, the size of the smallest refused. One for each kind, so that two sent in turn do not
-        /// take each other's place. Under <see cref="AdmissionStatsLock"/>.
+        /// The room a full pool just had to give a transaction with a deadline that it refused, all that such a one may displace gone:
+        /// by rating and whether it pays a fee, which say what it may displace. Whatever its size, one no larger was looked for, so
+        /// many of ever smaller sizes cost one read. One for each kind, so that two sent in turn do not take each other's place.
+        /// Under <see cref="AdmissionStatsLock"/>.
         /// </summary>
-        private static readonly Dictionary<(TransactionRating Rating, bool PaysFee), (long Bytes, DateTime UntilUtc)> _noRoomForDeadline = new();
+        private static readonly Dictionary<(TransactionRating Rating, bool PaysFee), (long Room, DateTime UntilUtc)> _noRoomForDeadline = new();
 
-        /// <summary>Whether one that could displace no less, and was no larger, was refused a moment ago: the pool is not read again for this one.</summary>
+        /// <summary>Whether a moment ago one that could displace no less was refused, and the room there was does not take this one: the pool is not read again for it.</summary>
         private static bool NoRoomForDeadline(TransactionRating rating, bool paysFee, long bytes)
         {
             var now = DateTime.UtcNow;
             lock (AdmissionStatsLock)
-                return _noRoomForDeadline.Any(x => x.Value.UntilUtc > now && rating >= x.Key.Rating && (x.Key.PaysFee || !paysFee) && bytes >= x.Value.Bytes);
-        }
-
-        private static void NoteNoRoomForDeadline(TransactionRating rating, bool paysFee, long bytes)
-        {
-            var now = DateTime.UtcNow;
-            lock (AdmissionStatsLock)
-                _noRoomForDeadline[(rating, paysFee)] = _noRoomForDeadline.TryGetValue((rating, paysFee), out var refused) && refused.UntilUtc > now
-                    ? (Math.Min(refused.Bytes, bytes), refused.UntilUtc) : (bytes, now + AdmissionSizeCacheTtl);
+                return _noRoomForDeadline.Any(x => x.Value.UntilUtc > now && rating >= x.Key.Rating && (x.Key.PaysFee || !paysFee) && bytes > x.Value.Room);
         }
 
         private static void Evict(List<Transaction> victims)
@@ -810,7 +803,7 @@ namespace VerifiedXCore.Utilities
         /// leaves room for it under both caps, so honest entries are never removed for a transaction that is then refused.</param>
         internal static List<string> EvictLowestPriority(int targetCount, long targetSize, TransactionRating? onlyRatedBelow, long? knownTotalSize, out long freedBytes, long? mustFitBytes = null)
         {
-            var victims = PlanEviction(targetCount, targetSize, onlyRatedBelow, knownTotalSize, mustFitBytes);
+            var victims = PlanEviction(out _, targetCount, targetSize, onlyRatedBelow, knownTotalSize, mustFitBytes);
             return ExecuteEviction(TransactionData.GetPool(), victims ?? new List<Transaction>(), out freedBytes);
         }
 
@@ -824,8 +817,10 @@ namespace VerifiedXCore.Utilities
         /// <param name="sameRatedOrdinaryToo">Entries rated the same as <paramref name="onlyRatedBelow"/> may go too, unless
         /// they are themselves deadline-bound and among their sender's first <see cref="ProtectedPerSender"/> such entries.</param>
         /// <param name="feeFreeLifecycleToo">Fee-free registrations, heartbeats and exits may go too, whatever their rating.</param>
-        private static List<Transaction>? PlanEviction(int targetCount, long targetSize, TransactionRating? onlyRatedBelow, long? knownTotalSize, long? mustFitBytes, bool sameRatedOrdinaryToo = false, bool feeFreeLifecycleToo = false)
+        /// <param name="room">The largest that fits once the entries it may displace are gone; 0 when the pool stays full by its number of entries.</param>
+        private static List<Transaction>? PlanEviction(out long room, int targetCount, long targetSize, TransactionRating? onlyRatedBelow, long? knownTotalSize, long? mustFitBytes, bool sameRatedOrdinaryToo = false, bool feeFreeLifecycleToo = false)
         {
+            room = 0;
             System.Threading.Interlocked.Increment(ref WholePoolReadsForTests);
             var mempool = TransactionData.GetPool();
             var allTxs = mempool.FindAll().ToList();
@@ -881,9 +876,9 @@ namespace VerifiedXCore.Utilities
             if (mustFitBytes != null)
             {
                 var total = knownTotalSize ?? allTxs.Sum(SizeOf);
-                var fits = allTxs.Count - victims.Count < Globals.MaxMempoolEntries
-                    && total - plannedBytes + mustFitBytes.Value <= Globals.MaxMempoolSizeBytes;
-                if (!fits)
+                if (allTxs.Count - victims.Count < Globals.MaxMempoolEntries)
+                    room = Globals.MaxMempoolSizeBytes - (total - plannedBytes);
+                if (mustFitBytes.Value > room)
                     return null;
             }
 
