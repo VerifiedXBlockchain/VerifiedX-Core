@@ -2434,12 +2434,17 @@ namespace VerifiedXCore.Tests
                 var cut = LaneOrder(lane);
                 Assert.Equal(2, cut.Count(h => h == earlier.Hash || h == later.Hash));
                 using var slow = SlowRemovalsAndChecks(precheckMs: 1, fullCheckMs: measured ? MempoolSizeUtility.PartOf(MempoolSizeUtility.ProposalTimeMs, lane) / 8 : 1);
+                // Closing passes may rearrange the approved rows. Observe offers before that happens.
+                var offers = new List<string>();
+                var tick = TransactionData.PrecheckingForTests;
+                TransactionData.PrecheckingForTests = tx => { tick?.Invoke(tx); offers.Add(tx.Hash); };
                 var chosen = (await TransactionData.ProcessTxPool()).Select(t => t.Hash).ToList();
                 Assert.Contains(earlier.Hash, chosen);
                 Assert.DoesNotContain(later.Hash, chosen);
                 Assert.True(InPool(later));
                 Assert.True(cut.IndexOf(earlier.Hash) < cut.IndexOf(later.Hash));
-                Assert.Equal(MempoolSizeUtility.MarkedRowsLookEvery - 1, chosen.IndexOf(earlier.Hash));
+                Assert.Equal(MempoolSizeUtility.MarkedRowsLookEvery - 1, offers.IndexOf(earlier.Hash));
+                Assert.DoesNotContain(later.Hash, offers.Take(MempoolSizeUtility.MarkedRowsLookEvery));
             }
             finally { Globals.TypeDefinedFieldsHeight = prior; }
         }
