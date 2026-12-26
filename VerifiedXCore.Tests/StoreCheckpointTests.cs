@@ -357,10 +357,16 @@ namespace VerifiedXCore.Tests
             using var two = new TwoThreads();
             try { await two.Run(async () => { await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null)), false); return 0; }); }
             finally { StateData.SettleRowForTests = null; }
-            Assert.False(StateTreiStatusService.IsSynced());
-            Assert.Contains("were settled", StateTreiStatusService.GetStatus()!.LastFailureReason);
-            Assert.True(StateTreiStatusService.GetStatus()!.WriterFailed == true);
-            Assert.Equal(1, await Ended());
+            // The shutdown also posts to these threads. Wait for it even when an assertion fails.
+            int exit;
+            try
+            {
+                Assert.False(StateTreiStatusService.IsSynced());
+                Assert.Contains("were settled", StateTreiStatusService.GetStatus()!.LastFailureReason);
+                Assert.True(StateTreiStatusService.GetStatus()!.WriterFailed == true);
+            }
+            finally { exit = await Ended(); }
+            Assert.Equal(1, exit);
             Assert.False(MarkedCleanAtTheEnd());
         }
 
@@ -391,12 +397,19 @@ namespace VerifiedXCore.Tests
             writers.ForEach(t => { t.IsBackground = true; t.Start(); });
             try
             {
+                long atLastTick = 0;
                 for (var i = 0; i < 100; i++)
                 {
                     if (i % 10 == 0) StoreCheckpoint.Tick();
                     if (i % 25 == 0) TheApplyChangesThreads();
                     Assert.True(await BlockValidatorService.ValidateBlock(Relayed(i % 25 == 0 ? NextBlock(null, null, Transfer(i / 25)) : NextBlock(null, null)), false));
                     Assert.Equal(Tip, StateData.StateAppliedThrough);
+                    if (i % 10 == 9)
+                    {
+                        // Keep at least 101 writes between ticks even when the blocks finish quickly.
+                        Assert.True(SpinWait.SpinUntil(() => Interlocked.Read(ref written) - atLastTick >= 101, 10_000), $"{written} writes");
+                        atLastTick = Interlocked.Read(ref written);
+                    }
                 }
             }
             finally { stop.Cancel(); writers.ForEach(t => t.Join(10_000)); }
@@ -444,7 +457,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A commit that finds the log long runs LiteDB's own checkpoint, which throws while the log writer is late: with
-        /// LiteDB's setting the block is stored, and its state is marked as failed or lacks the write unmarked. With the stores
+        /// LiteDB's setting the block is stored, and its state is marked as needing repair. With the stores
         /// as they are opened now the same block, on the same log, is applied in full, in the files too.
         /// </summary>
         [Theory]
@@ -474,8 +487,11 @@ namespace VerifiedXCore.Tests
                 // What the setting is for: the block is stored, and its state is not taken as whole.
                 Assert.Equal(block.Height, BlockchainData.GetHeight());
                 Assert.True(accepted);
-                // Late: the write landed, and its state is marked as lacking it. Not given back: nothing is marked, and the write is not read.
-                Assert.Equal(state == "queued" ? (1M, false, true) : (0M, true, false), (Received(), StateTreiStatusService.IsSynced(), StateTreiStatusService.NeedsRepair()));
+                // With the writer late the write landed. With a page still held it cannot be read.
+                // Both interrupted applications must leave the node waiting for repair.
+                Assert.Equal(state == "queued" ? 1M : 0M, Received());
+                Assert.False(StateTreiStatusService.IsSynced());
+                Assert.True(StateTreiStatusService.NeedsRepair());
                 return;
             }
             Assert.True(accepted);
@@ -1848,9 +1864,10 @@ namespace VerifiedXCore.Tests
             var told = new List<string>();
             TestStores.CloseAll(told.Add);
             late.Wait();
+            // Reopen the set as a node does. The fixture also checks its rows before it closes the stores.
+            DbContext.Initialize();
             Assert.Contains("DB_DNR closed only after", Assert.Single(told));
-            using var again = new TestStore(FileOf(DbContext.RSRV_DB_DNR));
-            Assert.Equal(5, Rows(again).Count());
+            Assert.Equal(5, Rows(DbContext.DB_DNR).Count());
         }
 
         /// <summary>A store of the tests' own keeps what it writes in its log, as the node's do: none of its commits runs a checkpoint.</summary>
