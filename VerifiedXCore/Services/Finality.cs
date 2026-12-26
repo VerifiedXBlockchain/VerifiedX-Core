@@ -427,8 +427,9 @@ namespace VerifiedXCore.Services
             if (tipHeight + 1 < Globals.FinalityEnforceHeight) return null;
             lock (CensorshipLock)
             {
-                // Read before the judging: what changes during it makes the next caller judge again.
-                var on = (CacheTip.Current(), StateData.TimesTakenBack, StateData.StateAppliedThrough, tipHeight, CasterMembershipStore.GetCurrent()?.RecordHash, SeatRollCallService.TakenBack);
+                // Read before the judging: what changes during it makes the next caller judge again. The record itself and not its hash:
+                // one put back after another was judged by is a new one here.
+                var on = (CacheTip.Current(), StateData.TimesTakenBack, StateData.StateAppliedThrough, tipHeight, CasterMembershipStore.GetCurrent(), SeatRollCallService.TakenBack);
                 if (_censorship is { } known && known.On.Equals(on)) return known.Proof;
                 var proof = JudgeCensorship(tipHeight);
                 _censorship = new Censorship(on, proof);
@@ -437,7 +438,7 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>An answer of <see cref="CommitteeCensorsVotes"/>, and what it stands on.</summary>
-        private sealed record Censorship((CacheTip Tip, long StateTakenBack, long AppliedThrough, long TipHeight, string? Record, long TakenBack) On, string? Proof);
+        private sealed record Censorship((CacheTip Tip, long StateTakenBack, long AppliedThrough, long TipHeight, CasterMembershipRecord? Record, long TakenBack) On, string? Proof);
         private static Censorship? _censorship;
         private static readonly object CensorshipLock = new();
 
