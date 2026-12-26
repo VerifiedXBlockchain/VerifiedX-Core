@@ -910,6 +910,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         private static void NoteOnLocalRecord(VBTCWithdrawalRequest request, bool completed)
         {
+            using var own = NodeStateFaultException.ReadingOwnRecord();
             try
             {
                 var local = VBTCContractV2.GetContract(request.SmartContractUID);

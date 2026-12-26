@@ -64,6 +64,7 @@ namespace VerifiedXCore.Tests
             ["Services/CasterDiscoveryService.cs"] = 8,
             ["Services/ChainProgressWatchdog.cs"] = 1,
             ["Services/ClientCallService.cs"] = 6,
+            ["Services/FinalityVoteService.cs"] = 1,
             ["Services/MembershipHistorySwitch.cs"] = 1,
             ["Services/MonitorLoop.cs"] = 1,
             ["Services/MonitoringService.cs"] = 2,
