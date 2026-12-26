@@ -675,8 +675,12 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Tokenization feature and not TokenizationV2 (a V2 vault is never treated as V1). Same reading as
         /// <see cref="IsVbtcV2Contract"/>; missing or undecompilable contract data is not a V1 contract.
         /// </summary>
-        public static bool IsVbtcV1Contract(SmartContractStateTrei? scState)
+        public static bool IsVbtcV1Contract(SmartContractStateTrei? scState) => IsVbtcV1Contract(scState, out _);
+
+        /// <summary><see cref="IsVbtcV1Contract(SmartContractStateTrei?)"/>. <paramref name="failed"/>: the answer is a read that failed, which a later one may not.</summary>
+        internal static bool IsVbtcV1Contract(SmartContractStateTrei? scState, out bool failed)
         {
+            failed = false;
             if (scState == null || string.IsNullOrEmpty(scState.SmartContractUID) || string.IsNullOrEmpty(scState.ContractData))
                 return false;
 
@@ -709,7 +713,10 @@ namespace VerifiedXCore.Bitcoin.Services
             // A settled failure is held for the height the code failed at (or every height, when it was handed none): the
             // answer at another height is the code's own there.
             if (!budgeted && DecompileFailureHeld(failureKey, heightBefore))
+            {
+                failed = true;
                 return false; // a settled failure, until its hold lapses
+            }
             var mark = VerifiedXCore.Services.ContractClock.HeightMark;
             bool isV1;
             VerifiedXCore.Trillium.ContractReadUnits units = default;
@@ -725,6 +732,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (failedAt == null || (failedAt == heightBefore && VerifiedXCore.Services.ContractClock.HeightNow() == heightBefore))
                     DecompileFailureSettled(failureKey, failedAt);
                 VerifiedXCore.Services.LedgerIntegrityRules.CountStoredRead(units, onceKey, false); // the work a failed read spent counts too
+                failed = true;
                 return false; // not cached: asked again next time, or once a settled failure's hold lapses
             }
             DecompileSucceeded(failureKey);

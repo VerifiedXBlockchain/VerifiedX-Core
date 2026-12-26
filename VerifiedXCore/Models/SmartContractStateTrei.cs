@@ -21,8 +21,8 @@ namespace VerifiedXCore.Models
         };
     }
 
-    /// <summary>What a list of contracts goes by to pick those it shows (<see cref="SmartContractStateTrei.GetSmartContractHolding"/>).</summary>
-    internal sealed record SmartContractHolding(string SmartContractUID, string OwnerAddress, string? NextOwner, bool? IsToken, long LastModifiedHeight);
+    /// <summary>What a list of contracts goes by to pick those it shows (<see cref="SmartContractStateTrei.GetSmartContractHolding"/>). TimesTakenBack: the state's (StateData) as it was read.</summary>
+    internal sealed record SmartContractHolding(string SmartContractUID, string OwnerAddress, string? NextOwner, bool? IsToken, long LastModifiedHeight, long TimesTakenBack);
 
     public class SmartContractStateTrei
     {
@@ -130,9 +130,10 @@ namespace VerifiedXCore.Models
         {
             var scs = GetSCST();
             if (scs == null || smartContractUID == null) return null;
+            var takenBack = StateData.TimesTakenBack; // before the row is read
             var h = scs.Query().Where(x => x.SmartContractUID == smartContractUID).OrderBy(x => x.Id)
                 .Select(x => new { x.SmartContractUID, x.OwnerAddress, x.NextOwner, x.IsToken, x.LastModifiedHeight }).FirstOrDefault();
-            return h == null ? null : new SmartContractHolding(h.SmartContractUID, h.OwnerAddress, h.NextOwner, h.IsToken, h.LastModifiedHeight);
+            return h == null ? null : new SmartContractHolding(h.SmartContractUID, h.OwnerAddress, h.NextOwner, h.IsToken, h.LastModifiedHeight, takenBack);
         }
 
         /// <summary>

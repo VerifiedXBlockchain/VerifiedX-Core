@@ -219,19 +219,22 @@ namespace VerifiedXCore.Controllers
         /// Whether a copy that names no vault feature is a vault's all the same, which the NFT list leaves out: a copy an ownership
         /// transfer left without its features, or one kept without texts. What the wallet already holds answers first (its
         /// vault record or V1 record, or the chain's watch of the vault). Only for a copy kept without texts is the chain's contract
-        /// asked, once: the answer is noted on the copy, so a wallet that was sent any number of them does not run their code at each request.
+        /// asked, once for each change of the contract: the answer is noted on the copy, so a wallet that was sent any number of them does not
+        /// run their code at each request.
         /// </summary>
-        internal static bool NamesNoFeatureButIsAVault(SmartContractMain copy, string uid, Lazy<HashSet<string>> recordIds)
+        internal static bool NamesNoFeatureButIsAVault(SmartContractMain copy, SmartContractHolding scState, Lazy<HashSet<string>> recordIds)
         {
+            var uid = scState.SmartContractUID;
             if (!copy.TextsOnChain && copy.Features is { Count: > 0 }) return false; // its features say what it is
             // recordIds: the ids of the wallet's vault and V1 records (VaultRecordIds), read once a request.
             if (recordIds.Value.Contains(uid) || VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(uid))
                 return true;
             if (!copy.TextsOnChain) return false;
-            if (copy.OfAVault is { } known) return known;
+            if (copy.VaultAskedAt == scState.LastModifiedHeight && copy.OfAVault is { } known) return known;
             var code = SmartContractStateTrei.GetSmartContractHeader(uid)?.CodeOnly();
-            var vault = VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV2Contract(code, out var failed) || VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV1Contract(code);
-            if (code != null && !failed) SmartContractMain.SmartContractData.NoteVault(copy.Id, vault); // a read that failed is asked again
+            var failedV1 = false;
+            var vault = VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV2Contract(code, out var failedV2) || VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV1Contract(code, out failedV1);
+            if (code != null && !failedV2 && !failedV1) SmartContractMain.SmartContractData.NoteVault(copy.Id, scState, vault); // a read that failed is asked again
             return vault;
         }
 
@@ -297,7 +300,7 @@ namespace VerifiedXCore.Controllers
                         }
                         if (rExist)
                             rExist = scState.NextOwner != null ? ReserveAccount.GetReserveAccountSingle(scState.NextOwner) != null ? true : false : true;
-                        if (!(exist || rExist) || NamesNoFeatureButIsAVault(sc, scState.SmartContractUID, recordIds))
+                        if (!(exist || rExist) || NamesNoFeatureButIsAVault(sc, scState, recordIds))
                             continue;
 
                         var isToken = scState.IsToken != null ? scState.IsToken.Value : false;
@@ -410,10 +413,10 @@ namespace VerifiedXCore.Controllers
                 foreach (var (copy, scState) in page)
                 {
                     var scMain = ReadForList(scState, out var isDynamic);
-                    // The code in state is what counts, if the note was wrong after all (it was minted with other code than the copy's).
-                    if (scMain.Features == null || isDynamic)
+                    // Changed since it was picked, or its code says another thing now than when it was asked.
+                    if (scMain.Features == null || isDynamic == true)
                     {
-                        SmartContractMain.SmartContractData.NotePhases(copy.Id, scState.LastModifiedHeight, true);
+                        SmartContractMain.SmartContractData.NotePhases(copy.Id, scState, true);
                         count--;
                         continue;
                     }
@@ -437,13 +440,14 @@ namespace VerifiedXCore.Controllers
         /// <summary>
         /// Whether a contract the wallet minted evolves by itself, or names no feature any more: the minted list leaves it out. As noted on the
         /// wallet's copy, if the contract was not changed since. Otherwise its code in state is asked, and the answer noted: once for each change,
-        /// whoever made it (its owner, the one who minted it too, can write other code over it).
+        /// whoever made it (its owner, the one who minted it too, can write other code over it). Code that cannot be read is listed, and that
+        /// is noted too; a read this node failed itself is not, and asked again.
         /// </summary>
         private static bool EvolvesByItself(SmartContractMain copy, SmartContractHolding scState)
         {
             if (copy.PhasesAskedAt == scState.LastModifiedHeight && copy.EvolvesByItself is { } known) return known;
-            var evolves = ReadForList(scState, out var isDynamic).Features == null || isDynamic;
-            SmartContractMain.SmartContractData.NotePhases(copy.Id, scState.LastModifiedHeight, evolves);
+            var evolves = ReadForList(scState, out var isDynamic).Features == null || isDynamic == true;
+            if (isDynamic != null) SmartContractMain.SmartContractData.NotePhases(copy.Id, scState, evolves);
             return evolves;
         }
 
@@ -457,9 +461,9 @@ namespace VerifiedXCore.Controllers
         /// whole list. The note is this node's own; why a read failed can repeat a text the code made. Texts that are more than an entry
         /// gives are cut here (<see cref="ContractListEntry"/>), so no list holds them while it reads the others.
         /// <paramref name="isDynamic"/> says whether the contract evolves by itself. It is asked of the contract as read: the phases that
-        /// tell it can be among what is cut.
+        /// tell it can be among what is cut. False for code that cannot be read, null where this node failed to read it (its disk, its memory).
         /// </summary>
-        private static SmartContractMain ReadForList(SmartContractHolding scState, out bool isDynamic)
+        private static SmartContractMain ReadForList(SmartContractHolding scState, out bool? isDynamic)
         {
             isDynamic = false;
             if (VerifiedXCore.Trillium.ContractRequestReads.CallerGone) throw new OperationCanceledException(); // ends the list: nobody waits for it
@@ -474,8 +478,9 @@ namespace VerifiedXCore.Controllers
                 isDynamic = evolves;
                 return scMain;
             }
-            catch (Exception)
+            catch (Exception ex)
             {
+                if (header == null || VerifiedXCore.Services.LedgerIntegrityRules.TextFaultIsThisNodes(ex, header.ContractData)) isDynamic = null;
                 return new SmartContractMain
                 {
                     SmartContractUID = scState.SmartContractUID,

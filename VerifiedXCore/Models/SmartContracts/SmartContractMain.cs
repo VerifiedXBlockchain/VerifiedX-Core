@@ -53,16 +53,22 @@ namespace VerifiedXCore.Models.SmartContracts
         [JsonIgnore]
         public bool? OfAVault { get; set; }
 
+        /// <summary>The height the contract had last been changed at when <see cref="OfAVault"/> was noted, as <see cref="PhasesAskedAt"/>.</summary>
+        [JsonIgnore]
+        public long? VaultAskedAt { get; set; }
+
         /// <summary>
         /// Whether the contract evolves by itself, or names no feature any more, as its code in state said when it was last asked
-        /// (<see cref="PhasesAskedAt"/>). The list of minted contracts leaves such a one out.
+        /// (<see cref="PhasesAskedAt"/>). The list of minted contracts leaves such a one out. Never taken from this copy, which other code can
+        /// have been written over since, or minted in place of.
         /// </summary>
         [JsonIgnore]
         public bool? EvolvesByItself { get; set; }
 
         /// <summary>
         /// The height the contract had last been changed at when <see cref="EvolvesByItself"/> was noted; null if it was not. Whoever owns the
-        /// contract can write other code over it, the one who minted it too, so the note holds only while that is still its last change.
+        /// contract can write other code over it, the one who minted it too, so the note holds only while that is still its last change, and
+        /// the block of that height stands (SmartContractData.ForgetNotesAbove).
         /// </summary>
         [JsonIgnore]
         public long? PhasesAskedAt { get; set; }
@@ -117,31 +123,59 @@ namespace VerifiedXCore.Models.SmartContracts
                 ReceivedTextBytes = sc.ReceivedTextBytes,
                 TextsOnChain = sc.TextsOnChain,
                 OfAVault = sc.OfAVault,
+                VaultAskedAt = sc.VaultAskedAt,
                 Features = sc.Features?.Where(f => f != null).Select(f => new SmartContractFeatures { FeatureName = f.FeatureName }).ToList(),
                 PhasesAskedAt = sc.PhasesAskedAt,
                 EvolvesByItself = sc.EvolvesByItself,
             };
 
             /// <summary>
-            /// Whether a phase of the copy has a date or a height at which the contract goes over to it. The code is read by those two
-            /// (EvolvingFeature.GetEvolveFeature); IsDynamic in the wallet's own copy is what the one who minted it wrote there.
+            /// Notes on the copy with the record id <paramref name="id"/> what the contract's code in state, as of <paramref name="state"/>, says of its phases.
             /// </summary>
-            internal static bool PhasesComeByThemselves(SmartContractMain sc) =>
-                sc.Features?.FirstOrDefault(f => f?.FeatureName == FeatureName.Evolving)?.FeatureFeatures is System.Collections.IEnumerable phases
-                && phases.OfType<EvolvingFeature>().Any(phase => phase.EvolveDate != null || phase.EvolveBlockHeight != null);
+            internal static void NotePhases(long id, SmartContractHolding state, bool evolvesByItself)
+            {
+                var changedAt = state.LastModifiedHeight;
+                Note(id, state, x => new SmartContractMain { PhasesAskedAt = changedAt, EvolvesByItself = evolvesByItself });
+            }
+
+            /// <summary>Notes on the copy with the record id <paramref name="id"/> whether the contract's code in state, as of <paramref name="state"/>, makes it a vault's.</summary>
+            internal static void NoteVault(long id, SmartContractHolding state, bool ofAVault)
+            {
+                var changedAt = state.LastModifiedHeight;
+                Note(id, state, x => new SmartContractMain { VaultAskedAt = changedAt, OfAVault = ofAVault });
+            }
 
             /// <summary>
-            /// Notes on the copy with the record id <paramref name="id"/> what the contract's code in state, last changed at <paramref name="changedAt"/>,
-            /// says of its phases.
+            /// Writes the fields <paramref name="set"/> names over those of the wallet's copy, in one update of the store: whatever else is
+            /// written to the copy meanwhile stays. Only where nothing else can get the height of the contract's last change any more: the
+            /// block of that height was applied in full, and the state was not taken back since it was read.
             /// </summary>
-            internal static void NotePhases(long id, long changedAt, bool evolvesByItself) =>
-                Note(id, x => new SmartContractMain { PhasesAskedAt = changedAt, EvolvesByItself = evolvesByItself });
+            private static void Note(long id, SmartContractHolding state, System.Linq.Expressions.Expression<Func<SmartContractMain, SmartContractMain>> set)
+            {
+                lock (NotesGate)
+                    if (state.LastModifiedHeight <= StateData.StateAppliedThrough && state.TimesTakenBack == StateData.TimesTakenBack)
+                        GetSCs().UpdateManySafe(set, x => x.Id == id);
+            }
 
-            /// <summary>Notes on the copy with the record id <paramref name="id"/> whether the chain's code makes the contract a vault's.</summary>
-            internal static void NoteVault(long id, bool ofAVault) => Note(id, x => new SmartContractMain { OfAVault = ofAVault });
+            private static readonly object NotesGate = new();
 
-            /// <summary>Writes the fields <paramref name="set"/> names over those of the wallet's copy, in one update of the store: whatever else is written to the copy meanwhile stays.</summary>
-            private static void Note(long id, System.Linq.Expressions.Expression<Func<SmartContractMain, SmartContractMain>> set) => GetSCs().UpdateManySafe(set, x => x.Id == id);
+            /// <summary>
+            /// The state was taken back to block <paramref name="height"/> (StateData.NoteStateAppliedThrough): what was noted of a change above it
+            /// goes, as another block can change the contract at the same height. Never stops the rollback or restore it is part of.
+            /// </summary>
+            internal static void ForgetNotesAbove(long height)
+            {
+                try
+                {
+                    if (DbContext.DB_Assets == null) return;
+                    lock (NotesGate)
+                        GetSCs().UpdateManySafe(x => new SmartContractMain { PhasesAskedAt = null, VaultAskedAt = null }, x => x.PhasesAskedAt > height || x.VaultAskedAt > height);
+                }
+                catch (Exception ex)
+                {
+                    ErrorLogUtility.LogError($"What the wallet's copies of contracts note of the state above block {height} could not be cleared: {ex.Message}", "SmartContractData.ForgetNotesAbove()");
+                }
+            }
 
             public static SmartContractMain? GetSmartContract(string smartContractUID)
             {
@@ -157,11 +191,7 @@ namespace VerifiedXCore.Models.SmartContracts
 
                 return null;
             }
-            /// <remarks>
-            /// The contract was minted in the block <paramref name="mintedAt"/> with the code of this copy. Where its phases do not come by themselves that is
-            /// noted, so the list of minted contracts need not ask its code; where they do, the list asks it once, as it leaves out nothing on the copy's word.
-            /// </remarks>
-            public static void SetSmartContractIsPublished(string scUID, long mintedAt)
+            public static void SetSmartContractIsPublished(string scUID)
             {
                 var scs = GetSCs();
 
@@ -170,7 +200,6 @@ namespace VerifiedXCore.Models.SmartContracts
                 if(scMain != null)
                 {
                     scMain.IsPublished = true;
-                    if (!PhasesComeByThemselves(scMain)) (scMain.PhasesAskedAt, scMain.EvolvesByItself) = (mintedAt, false);
                     SCLogUtility.Log($"Smart Contract Has Been Minted to Network : {scMain.SmartContractUID}", "SmartContractMain.SetSmartContractIsPublished(string scUID)");
                     scs.UpdateSafe(scMain);
                 }              
@@ -373,9 +402,6 @@ namespace VerifiedXCore.Models.SmartContracts
                     FileSize = read.SmartContractAsset.FileSize,
                 },
                 TextsOnChain = true,
-                OfAVault = read.OfAVault,
-                EvolvesByItself = read.EvolvesByItself,
-                PhasesAskedAt = read.PhasesAskedAt,
                 // A token's name, ticker and decimals, cut, which the balances route shows for it.
                 // At most one: code can list the feature as often as it likes, and a copy without texts has a fixed most size.
                 Features = read.Features?.Where(f => f?.FeatureName == FeatureName.Token && f.FeatureFeatures is TokenFeature).Take(1).Select(f => new SmartContractFeatures
