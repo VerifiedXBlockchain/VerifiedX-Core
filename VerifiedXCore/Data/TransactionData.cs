@@ -675,12 +675,7 @@ namespace VerifiedXCore.Data
         /// </summary>
         public static int RemoveRefusedFromPool(LiteDB.ILiteCollection<Transaction> mempool, Transaction received, string? verdict = null)
         {
-            var removed = 0;
-            foreach (var row in mempool.Find(x => x.Hash == received.Hash && x.Signature == received.Signature).ToList())
-            {
-                if (SameHashedFields(row, received) && mempool.DeleteSafe(row.Id))
-                    removed++;
-            }
+            var removed = RowsIdenticalTo(received, mempool).Count(row => mempool.DeleteSafe(row.Id));
             if (removed > 0)
             {
                 ReleasePrivateMempoolNullifiersForTx(received.Hash);
@@ -688,6 +683,9 @@ namespace VerifiedXCore.Data
             }
             return removed;
         }
+
+        private static List<Transaction> RowsIdenticalTo(Transaction received, LiteDB.ILiteCollection<Transaction> mempool) =>
+            mempool.Find(x => x.Hash == received.Hash && x.Signature == received.Signature).ToList().Where(row => SameHashedFields(row, received)).ToList();
 
         // Field by field and case-sensitive: the hash preimage concatenates fields without separators, so two transactions
         // can share it, and the mempool lookup ignores case.
@@ -1935,7 +1933,8 @@ namespace VerifiedXCore.Data
         /// the admission lock only when none of its sender's has come in since; when one has, it is judged again: two arriving at the
         /// same moment were each judged without the other, and both waited although no block takes them together. As
         /// <see cref="AdmitSubmitted"/> does for one submitted here. One that came in from another peer while it was judged waits
-        /// already and is not judged again: its own arrival is no reason to, and a caller deletes the copy that was refused.
+        /// already, whatever came in after it, and is not judged again: its own arrival is no reason to, and a caller deletes the copy
+        /// that was refused.
         /// </summary>
         internal static async Task<Received> AdmitReceived(Transaction tx, LiteDB.ILiteCollection<Transaction> pool, bool twSkipVerify = false)
         {
@@ -1948,12 +1947,20 @@ namespace VerifiedXCore.Data
                     var (verified, why) = await TransactionValidatorService.VerifyTX(tx, false, false, twSkipVerify);
                     if (!verified) return new(false, false, false, why);
                 }
+                BeforeReceivedComparedForTests?.Invoke();
                 var doubleSpend = await DoubleSpendReplayCheck(tx);
                 var crafted = await HasTxBeenCraftedIntoBlock(tx);
                 var rating = await TransactionRatingService.GetTransactionRating(tx);
                 tx.TransactionRating = rating;
                 if (doubleSpend || crafted || rating == TransactionRating.F)
+                {
+                    // Refused beside what waits by now, while its other copy is among that: what came in after that copy was judged
+                    // beside it, and says nothing against it (what the rules above refuse beside a waiting one, they refuse in either
+                    // order). One that is in a block by now goes out of the pool.
+                    lock (MempoolEvictionUtility.AdmitLock)
+                        if (!crafted && RowsIdenticalTo(tx, pool).Any()) return new(true, true, true, "");
                     return new(true, false, false, $"Rating {rating}, DoubleSpend {doubleSpend}, Crafted {crafted}");
+                }
                 BeforeReceivedAdmittedForTests?.Invoke();
                 lock (MempoolEvictionUtility.AdmitLock)
                 {
@@ -1964,6 +1971,9 @@ namespace VerifiedXCore.Data
             }
             return new(true, true, false, "Other transactions of its sender kept coming in while it was judged.");
         }
+
+        /// <summary>Tests only: runs once the rules took a transaction a peer sent, before it is compared with what waits.</summary>
+        internal static Action? BeforeReceivedComparedForTests;
 
         /// <summary>Tests only: runs once a transaction a peer sent is judged, before it is put in the pool.</summary>
         internal static Action? BeforeReceivedAdmittedForTests;

@@ -468,24 +468,49 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Two peers bring one transaction, and another of its sender's comes in after the first copy: the second copy is the one that
-        /// waits already. Judged again it was refused beside the other one, and the hub then deleted the copy that waited.
+        /// waits already. Judged again, or compared with what waits only then, it was refused beside the other one, and the hub deleted
+        /// the copy that waited.
         /// </summary>
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task ASecondCopyArrivingWhileItsSendersNextComesIn_LeavesTheFirstWaiting(bool atTheValidatorHub)
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        [InlineData(true, true)]
+        public async Task ASecondCopyArrivingWhileItsSendersNextComesIn_LeavesTheFirstWaiting(bool atTheValidatorHub, bool beforeItIsCompared)
         {
             var update = CallNft("Update()", TransactionType.NFT_TX, 0);
             var next = CallNft("Transfer()", TransactionType.NFT_TX, 1);
-            TransactionData.BeforeReceivedAdmittedForTests = () =>
+            void BothComeIn()
             {
-                TransactionData.BeforeReceivedAdmittedForTests = null;
+                (TransactionData.BeforeReceivedComparedForTests, TransactionData.BeforeReceivedAdmittedForTests) = (null, null);
                 foreach (var tx in new[] { update, next }) Assert.True(ArrivesFromAPeer(tx, atTheValidatorHub).GetAwaiter().GetResult());
-            };
+            }
+            if (beforeItIsCompared) TransactionData.BeforeReceivedComparedForTests = BothComeIn;
+            else TransactionData.BeforeReceivedAdmittedForTests = BothComeIn;
             try { Assert.True(await ArrivesFromAPeer(update, atTheValidatorHub)); }
-            finally { TransactionData.BeforeReceivedAdmittedForTests = null; }
+            finally { (TransactionData.BeforeReceivedComparedForTests, TransactionData.BeforeReceivedAdmittedForTests) = (null, null); }
 
             Assert.Equal(new[] { update.Hash, next.Hash }.OrderBy(h => h, StringComparer.Ordinal), Pooled());
+        }
+
+        /// <summary>One that got into a block while its second copy was compared with what waits is not taken for a waiting one: it goes out of the pool, as before.</summary>
+        [Fact]
+        public async Task ASecondCopyOfOneMinedMeanwhile_IsRefused_AndTheFirstLeavesThePool()
+        {
+            var update = CallNft("Update()", TransactionType.NFT_TX, 0);
+            TransactionData.BeforeReceivedComparedForTests = () =>
+            {
+                TransactionData.BeforeReceivedComparedForTests = null;
+                Assert.True(ArrivesFromAPeer(update).GetAwaiter().GetResult());
+                Globals.MemBlocks[update.Hash] = Globals.LastBlock.Height;
+            };
+            try { Assert.False(await ArrivesFromAPeer(update)); }
+            finally
+            {
+                TransactionData.BeforeReceivedComparedForTests = null;
+                Globals.MemBlocks.TryRemove(update.Hash, out _);
+            }
+            Assert.Empty(Pooled());
         }
 
         /// <summary>One this node sends itself, put in the pool while a peer's is judged, is judged beside too.</summary>
