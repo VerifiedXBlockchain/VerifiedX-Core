@@ -647,7 +647,7 @@ namespace VerifiedXCore.Data
         /// </summary>
         internal static string? StoredBlockHashAt(long height)
         {
-            var held = DbContext.DB.GetCollection(DbContext.RSRV_BLOCKS).Query().Where(LiteDB.Query.EQ("Height", height)).Select("{ h: $.Hash }").Limit(1).ToList();
+            var held = DbContext.DB.GetCollection(DbContext.RSRV_BLOCKS).Query().Where(DbQuery.EQ("Height", height)).Select("{ h: $.Hash }").Limit(1).ToList();
             if (held.Count == 0) return null;
             var hash = held[0]["h"];
             if (hash.IsNull) return null;
