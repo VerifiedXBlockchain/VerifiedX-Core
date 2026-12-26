@@ -540,8 +540,10 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         /// <summary>
         /// A held raise of a withdrawal's Bitcoin fee (or its release): let go once the withdrawal is paid or released, or has a
-        /// transaction of that kind at the rate asked or a higher one; otherwise put back until then. The operator is told when
-        /// it cannot go in any more: it is too old for a block, or the withdrawal is closed. Returns the hash put back, or null.
+        /// payment at the rate asked or a higher one, or the release at that rate: a payment is taken for the withdrawal's own
+        /// when it pays at least the least of them, a release only when it is that transaction. Otherwise put back until then. The
+        /// operator is told when it cannot go in any more: it is too old for a block, or the withdrawal is closed. Returns the
+        /// hash put back, or null.
         /// </summary>
         private static async Task<string?> ResubmitFeeRaiseAsync(ILiteCollection<Carried> c, Carried row, Transaction held)
         {
@@ -550,7 +552,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalRow? Withdrawal() =>
                 VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.FeeBumpRef(held) is { } reference ? VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Withdrawal(reference) : null;
             bool Stands() => Withdrawal() is { } w && (w.State is VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Settled or VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Released
-                || (w.State == VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Pinned && w.Pins.Any(p => !p.Dead && p.IsRelease == asked.IsRelease && p.FeeRate >= asked.FeeRate)));
+                || (w.State == VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Pinned && w.Pins.Any(p => !p.Dead && p.IsRelease == asked.IsRelease && (asked.IsRelease ? p.FeeRate == asked.FeeRate : p.FeeRate >= asked.FeeRate))));
             if (Stands())
             {
                 if (LetGo(c, row, Stands))
@@ -565,7 +567,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                 var now = Withdrawal();
                 var closed = now is { State: not (VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Waiting or VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Pinned) };
                 NotPutBack(c, row, name, why, now != null && (closed || HeldTooLong(row) || await GoneOldAsync(held, why)),
-                    closed ? $"The withdrawal is closed on this chain ({now!.State}): a Bitcoin transaction signed at {asked.FeeRate} sat/vB that confirms pays it although it was refunded."
+                    asked.IsRelease ? $"The release signed at {asked.FeeRate} sat/vB may confirm: this chain does not know it, refunds the withdrawal in full, and its Bitcoin fee is left to the vault."
+                    : closed ? $"The withdrawal is closed on this chain ({now!.State}): a Bitcoin transaction signed at {asked.FeeRate} sat/vB that confirms pays it although it was refunded."
                     : $"A Bitcoin transaction signed at {asked.FeeRate} sat/vB may confirm: without a raise to at least that rate this chain does not take it for the withdrawal's own, and refunds the withdrawal. Its requester can raise the fee again.");
                 return null;
             }
@@ -671,14 +674,18 @@ namespace VerifiedXCore.Bitcoin.FROST
                 return null;
             }
             if (letGoOnly || VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitControlInMempool(asked.BurnHash, null)) return null;
+            // A rate waits for the exit: recorded before it, the last of several is what the exit starts at, and one it cannot bear
+            // would keep it from being fixed on coins at all.
+            var rate = asked.Action == VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.RateAction;
+            var exit = VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.LiveExitOf(asked.BurnHash);
             var tx = VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.Create(held.TransactionType, held.Data);
-            var why = await PutBackAsync(tx);
+            var why = rate && exit == null ? "its exit is not on this chain yet" : await PutBackAsync(tx);
             if (why != null)
             {
-                // A cancellation is not taken once the exit's transactions are fixed on coins: the operator is told at once.
-                var rate = asked.Action == VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.RateAction;
-                NotPutBack(c, row, name, why, HeldTooLong(row) || !rate && VBTCBridgeBtcExitState.GetByBurnHash(asked.BurnHash) is { IsFailedRecord: false },
-                    rate ? "A Bitcoin transaction of the exit signed at that rate may confirm: until this chain has the rate it does not take it for the exit's own, and pays or refunds the burn again."
+                // Told at once where it can come no more: a cancellation once the exit's transactions are fixed on coins, and a rate
+                // once a higher one is recorded that the exit has no transaction at.
+                NotPutBack(c, row, name, why, HeldTooLong(row) || (rate ? VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitRateShutOut(asked) : exit != null),
+                    rate ? "A Bitcoin transaction of the exit signed at that rate may confirm: this chain has none at that rate, does not take it for the exit's own, and pays or refunds the burn again."
                     : "The burn may have been given back on Base for the cancellation, and this chain can pay its exit in Bitcoin as well.");
                 return null;
             }

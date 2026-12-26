@@ -73,16 +73,38 @@ namespace VerifiedXCore.Bitcoin.Attestation
             ExitControlActive(height) && ExitControlOf(burnHash, db)?.Cancelled == true;
 
         /// <summary>
-        /// Whether the chain has what a control asks for, or needs it no more: that rate or a higher one is recorded, or the exit
-        /// is cancelled, paid, or its burn refunded. Throws when the records cannot be read.
+        /// Whether the chain has what a control asks for, or needs it no more: the exit is cancelled, paid, or its burn refunded, or
+        /// each of its parts has a transaction at the rate asked or a higher one, or cannot bear that rate. The rate recorded alone
+        /// does not say so: an exit that cannot bear it keeps the transactions it has (<see cref="RaiseExitTo"/>). Throws when
+        /// the records cannot be read.
         /// </summary>
         internal static bool ExitControlStands(ExitControl asked)
         {
             var burn = BurnKey(asked.BurnHash);
-            return ExitControlOf(burn) is { } recorded && (recorded.Cancelled || asked.Action == RateAction && recorded.FeeRate >= asked.FeeRate)
-                || VBTCBridgeRefundState.IsBurnRefunded(burn)
-                || VBTCBridgeBtcExitState.GetByBurnHash(burn) is { IsFailedRecord: false, IsComplete: true };
+            var recorded = ExitControlOf(burn);
+            if (recorded?.Cancelled == true || VBTCBridgeRefundState.IsBurnRefunded(burn)) return true;
+            if (LiveExitOf(burn) is not { } exit) return false;
+            return exit.IsComplete || asked.Action == RateAction && recorded?.FeeRate >= asked.FeeRate
+                && BtcAttestStore.ExitParts(exit.ExitTxHash, exit.ExitVfxHeight).All(p => p.State != VaultWithdrawalState.Waiting && !LacksRate(p, asked.FeeRate));
         }
+
+        /// <summary>
+        /// Whether a rate can come no more although a part of the exit lacks a transaction at it: the chain has recorded that rate or
+        /// a higher one, and takes only a higher one still.
+        /// </summary>
+        internal static bool ExitRateShutOut(ExitControl asked) =>
+            asked.Action == RateAction && ExitControlOf(asked.BurnHash)?.FeeRate >= asked.FeeRate && LiveExitOf(asked.BurnHash) is { } exit
+            && BtcAttestStore.ExitParts(exit.ExitTxHash, exit.ExitVfxHeight).Any(p => LacksRate(p, asked.FeeRate));
+
+        /// <summary>The burn's exit as this chain has it, or null while it has none (or only one that failed).</summary>
+        internal static VBTCBridgeBtcExitState? LiveExitOf(string burnHash) =>
+            VBTCBridgeBtcExitState.GetByBurnHash(BurnKey(burnHash)) is { IsFailedRecord: false } exit ? exit : null;
+
+        /// <summary>Whether an exit part fixed on coins could bear a rate and has no live transaction at it or a higher one.</summary>
+        private static bool LacksRate(VaultWithdrawalRow part, long rate) =>
+            part.State == VaultWithdrawalState.Pinned && part.Pins.LastOrDefault(p => !p.Dead) is { } newest
+            && !part.Pins.Any(p => !p.Dead && (p.FeeRate > 0 ? p.FeeRate : part.FeeRate) >= rate)
+            && RaisedTo(part, rate, newest, out _, null) != null;
 
         /// <summary>The 32-byte digest the burner signs (as an EIP-191 message): keccak-256 of the control's text, on this chain.</summary>
         public static byte[] ExitControlDigest(string burnHash, string action, long feeRate) =>
@@ -206,6 +228,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             ExitControlActive(vfxHeight) && ExitControlOf(exit.BaseBurnTxHash, db) is { FeeRate: > ExitFeeRate } asked
                 ? Math.Min(asked.FeeRate, BtcCanonicalWithdrawal.MaxFeeRate) : ExitFeeRate;
 
+        /// <summary>An exit part's transaction at a rate, on the coins of its newest; null, with the reason it has one, when the part cannot bear it.</summary>
+        private static BtcCanonicalTx? RaisedTo(VaultWithdrawalRow part, long rate, VaultPin newest, out string? why, LiteDatabase? db)
+        {
+            var replacement = BtcCanonicalWithdrawal.BuildReplacement(part.SmartContractUID, part.DestinationScriptHex, PayableSats(part), rate, newest.Inputs, part.Ref, out why, db);
+            return replacement == null || part.MinPayoutShareSats > 0 && replacement.DestinationSats < part.MinPayoutShareSats ? null : replacement;
+        }
+
         /// <summary>
         /// The holder asked for <paramref name="rate"/>: each pinned part whose newest transaction pays less gets a replacement at
         /// it now (same coins, fee out of the amount paid, not below its share of the least payout, at most MaxPins transactions);
@@ -223,8 +252,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (part.State != VaultWithdrawalState.Pinned || !HasRoomForPayment(part)) continue;
                 var newest = part.Pins.LastOrDefault(p => !p.Dead);
                 if (newest == null || (newest.FeeRate > 0 ? newest.FeeRate : part.FeeRate) >= rate) continue;
-                var replacement = BtcCanonicalWithdrawal.BuildReplacement(part.SmartContractUID, part.DestinationScriptHex, PayableSats(part), rate, newest.Inputs, part.Ref, out var why, db);
-                if (replacement == null || part.MinPayoutShareSats > 0 && replacement.DestinationSats < part.MinPayoutShareSats)
+                var replacement = RaisedTo(part, rate, newest, out var why, db);
+                if (replacement == null)
                 {
                     SCLogUtility.Log($"Bridge exit for burn {exit.BaseBurnTxHash}: the part on vault {part.SmartContractUID} cannot bear {rate} sat/vB ({why ?? "below the holder's least payout"}); it keeps its transactions.", "BtcWithdrawals.RaiseExitTo()");
                     continue;

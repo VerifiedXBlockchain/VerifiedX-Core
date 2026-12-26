@@ -56,13 +56,13 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>A request mined and signed for, a snapshot after it, and its fee raised in a block a restore then removes. The payment is the raised one.</summary>
-        private async Task<(string Vault, VfxTx Request, VfxTx Raise, BtcTx Payment)> ARaiseARewindRemoved(long ageSeconds = 0)
+        private async Task<(string Vault, VfxTx Request, VfxTx Raise, BtcTx Payment)> ARaiseARewindRemoved(long ageSeconds = 0, bool release = false)
         {
             var vault = await StoredChainWithAVaultTheValidatorsHold();
             var request = await MineStored(RequestTx(vault.Uid, 0.0003M));
             Assert.True(FrostSignedWithdrawalEvidence.Record(vault.Uid, request.Hash, Assert.Single(Row(request, vault.Uid).Pins).Txid, Array.Empty<string>()));
             var slot = await Snapshot();
-            var raise = Raise(vault.Uid, request.Hash, 40, ageSeconds);
+            var raise = Raise(vault.Uid, request.Hash, 40, ageSeconds, release);
             var (ok, why) = await TransactionValidatorService.VerifyTX(raise, false, true, false, null, false, Tip + 1, raise.Timestamp + 5);
             Assert.True(ok, why);
             await Apply(Tip + 1, raise);
@@ -156,6 +156,26 @@ namespace VerifiedXCore.Tests
             HoldersWallet();
             Assert.Equal(0, Hold("a request it did not sign for", true));
             Assert.Equal(1, Hold("a request it did not sign for", false));
+        }
+
+        /// <summary>
+        /// A release is taken for the withdrawal's own only as the transaction it is. With another at a higher rate on the new chain the
+        /// signed one cannot go in, and when it confirms the withdrawal is refunded in full, its Bitcoin fee left to the vault: it
+        /// stays held, and the operator is told.
+        /// </summary>
+        [Fact]
+        public async Task AHeldRelease_IsNotLetGo_ForAnotherAtAHigherRate()
+        {
+            using var node = new Resending();
+            var (vault, request, _, released) = await ARaiseARewindRemoved(ageSeconds: 2 * 3_600, release: true);
+            await MineStored(Raise(vault, request.Hash, 60, release: true));
+            Assert.Empty(await SignedRequestCarry.ResubmitDueAsync());
+            Assert.True(Assert.Single(SignedRequestCarry.Held()).Reported);
+
+            await MineAndReport(released);
+            Assert.Equal(VaultWithdrawalState.Void, Row(request, vault).State);
+            await SignedRequestCarry.ResubmitDueAsync();
+            Assert.Single(SignedRequestCarry.Held());
         }
 
         private void HoldersWallet() =>

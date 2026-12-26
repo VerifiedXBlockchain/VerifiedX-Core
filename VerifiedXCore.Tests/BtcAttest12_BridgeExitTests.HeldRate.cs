@@ -145,6 +145,94 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A rate asked before its exit was on the chain, or removed with it, goes in only after the exit: recorded before, the exit
+        /// would start at the last of them. The new chain takes the exit at the rule's rate, then each rate as the first chain had it.
+        /// </summary>
+        [Fact]
+        public async Task RatesRemovedWithTheirExit_GoInAfterIt_AndThePaymentSignedAtOne_SettlesTheExit()
+        {
+            var prior = (Globals.ExitHolderControlHeight, Globals.TakeoverPayoutBoundHeight, SignedRequestCarry.AtNetworkHeight, SignedRequestCarry.Broadcast);
+            try
+            {
+                Globals.TakeoverPayoutBoundHeight = 1;
+                SignedRequestCarry.AtNetworkHeight = () => true;
+                SignedRequestCarry.Broadcast = _ => Task.CompletedTask;
+                var (vault, lockId, burn) = await AHoldersBurn();
+                foreach (var block in AppliedBlocks) BlockchainData.GetBlocks().InsertSafe(block);
+                StateTreiStatusService.SetSynced(Tip);
+                var slot = Tip;
+                await StateSnapshotService.UpdateCycleAsync(slot, Globals.LastBlock.Hash);
+                var exit = HoldersExit(burn, (lockId, vault, 0.004M));
+                foreach (var tx in new[] { exit, Control(burn, BtcWithdrawals.RateAction, 50), Control(burn, BtcWithdrawals.RateAction, 5_000) })
+                {
+                    await Mine(tx);
+                    BlockchainData.GetBlocks().InsertSafe(AppliedBlocks.Last());
+                }
+                var signed = Part(burn, vault).Pins.Single(p => p.FeeRate == 50);
+                Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(slot));
+                Globals.LastBlock = BlockchainData.GetBlockByHeight(slot)!;
+
+                Assert.Empty(await SignedRequestCarry.ResubmitDueAsync());
+                Assert.All(SignedRequestCarry.Held(), h => Assert.Equal((false, "its exit is not on this chain yet"), (h.Reported, h.LastRefusal)));
+                await Mine(exit);
+                foreach (var _ in new[] { 50, 5_000 })
+                {
+                    var back = Assert.Single(await SignedRequestCarry.ResubmitDueAsync());
+                    await Mine(TransactionData.GetPool().FindOne(x => x.Hash == back)!);
+                    TransactionData.GetPool().DeleteAll();
+                }
+                Assert.Equal(new[] { BtcWithdrawals.ExitFeeRate, 50 }, Part(burn, vault).Pins.Select(p => p.FeeRate));
+                await SignedRequestCarry.ResubmitDueAsync();
+                Assert.Empty(SignedRequestCarry.Held());
+                await SignAndConfirm(signed);
+                Assert.Equal(VaultWithdrawalState.Settled, Part(burn, vault).State);
+            }
+            finally
+            {
+                (Globals.ExitHolderControlHeight, Globals.TakeoverPayoutBoundHeight, SignedRequestCarry.AtNetworkHeight, SignedRequestCarry.Broadcast) = prior;
+                SnapshotRestoreUtility.ClearStateDestroyed();
+                TransactionData.GetPool().DeleteAll();
+            }
+        }
+
+        /// <summary>
+        /// The holder asked for a higher rate on the new chain before the held one is back, and the held one is taken no more. Where the
+        /// exit has a transaction at the higher rate, the held one is let go; where it cannot bear it, the payment signed at the
+        /// held one is not the exit's own: it stays held, and the operator is told at once.
+        /// </summary>
+        [Theory]
+        [InlineData(60, true)]
+        [InlineData(5_000, false)]
+        public async Task AHeldRate_BehindAHigherOne_IsLetGo_OnlyWhenTheExitHasATransactionAtIt(long higher, bool letGo)
+        {
+            var prior = (Globals.ExitHolderControlHeight, SignedRequestCarry.AtNetworkHeight, SignedRequestCarry.Broadcast);
+            try
+            {
+                SignedRequestCarry.AtNetworkHeight = () => true;
+                SignedRequestCarry.Broadcast = _ => Task.CompletedTask;
+                var (vault, lockId, burn) = await AHoldersBurn();
+                await Mine(HoldersExit(burn, (lockId, vault, 0.004M)));
+                Assert.Equal(1, SignedRequestCarry.Hold(new[] { new VfxBlock { Height = Tip, Transactions = new List<VfxTx> { Control(burn, BtcWithdrawals.RateAction, 50) } } }));
+                await Mine(Control(burn, BtcWithdrawals.RateAction, higher));
+                Assert.Equal(letGo ? 2 : 1, Part(burn, vault).Pins.Count);
+
+                Assert.Empty(await SignedRequestCarry.ResubmitDueAsync());
+                Assert.Equal(letGo, SignedRequestCarry.Held().Count == 0);
+                if (letGo) return;
+                var held = Assert.Single(SignedRequestCarry.Held());
+                Assert.True(held.Reported);
+                Assert.Contains("asked for 5000 sat/vB already", held.LastRefusal);
+                // One the exit cannot bear either was never signed: nothing is lost with it.
+                Assert.True(BtcWithdrawals.ExitControlStands(BtcWithdrawals.ParseExitControl(Control(burn, BtcWithdrawals.RateAction, 4_900).Data, Tip)!));
+            }
+            finally
+            {
+                (Globals.ExitHolderControlHeight, SignedRequestCarry.AtNetworkHeight, SignedRequestCarry.Broadcast) = prior;
+                TransactionData.GetPool().DeleteAll();
+            }
+        }
+
+        /// <summary>
         /// A held rate is let go once the exit is cancelled, paid, or its burn refunded, and not for a lower one; a cancellation not
         /// for a rate. Once the exit has its transactions on coins no chain takes the cancellation, and the operator is told at
         /// once. A node that sends only its wallet's own sends none of them, and lets them go as well.
@@ -165,12 +253,9 @@ namespace VerifiedXCore.Tests
 
                 Assert.Equal(1, Hold(Asked(50)));
                 await Mine(Asked(40));
-                Assert.Equal((true, false, false), (Stands(Asked(40)), Stands(Asked(50)), Stands(cancellation)));
+                Assert.Equal((false, false, false), (Stands(Asked(40)), Stands(Asked(50)), Stands(cancellation)));
                 await SignedRequestCarry.OwnPassAsync();
-                Assert.Empty(TransactionData.GetPool().FindAll());
                 Assert.Single(SignedRequestCarry.Held());
-                Assert.Single(await SignedRequestCarry.ResubmitDueAsync());
-                TransactionData.GetPool().DeleteAll();
                 await Mine(Control(burn, BtcWithdrawals.CancelAction));
                 Assert.True(Stands(cancellation));
                 await SignedRequestCarry.OwnPassAsync();
@@ -181,7 +266,11 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(1, Hold(Control(other, BtcWithdrawals.RateAction, 50)));
                 Assert.Equal(1, Hold(Control(other, BtcWithdrawals.CancelAction)));
                 await Mine(HoldersExit(other, (lockId, vault, 0.004M)));
-                await Apply(Tip + 1);
+                await Mine(Control(other, BtcWithdrawals.RateAction, 40));
+                Assert.Equal((true, false), (Stands(Control(other, BtcWithdrawals.RateAction, 40)), Stands(Control(other, BtcWithdrawals.RateAction, 50))));
+                await SignedRequestCarry.OwnPassAsync();
+                Assert.Empty(TransactionData.GetPool().FindAll());
+                Assert.Equal(2, SignedRequestCarry.Held().Count);
                 Assert.Single(await SignedRequestCarry.ResubmitDueAsync());                     // the rate; the cancellation comes too late
                 TransactionData.GetPool().DeleteAll();
                 var late = Assert.Single(SignedRequestCarry.Held(), h => h.Reported);
