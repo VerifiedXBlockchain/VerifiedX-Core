@@ -26,7 +26,7 @@ namespace VerifiedXCore.Tests
     /// shortened here; the peers answer through the recovery's test hook.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class FrostAutoRecoveryTests : IDisposable
+    public class FrostAutoRecoveryTests : IAsyncLifetime
     {
         private readonly string _tempRoot;
         private readonly string? _priorCustomPath = Globals.CustomPath;
@@ -77,21 +77,33 @@ namespace VerifiedXCore.Tests
             AddBlock(Register("xPeerA"), Register("xPeerB"));
         }
 
-        public void Dispose()
+        public Task InitializeAsync() => Task.CompletedTask;
+
+        public async Task DisposeAsync()
         {
             Globals.IsFrostValidator = false;   // a loop still running ends at its next turn
-            Task.WhenAll(_loops).Wait(TimeSpan.FromSeconds(5));
-            FrostKeyBackupService.FetchFromPeerForTests = null;
-            (FrostServer.AutoRecoveryFirstDelay, FrostServer.AutoRecoveryInactivePoll, FrostServer.AutoRecoveryFirstRetry, FrostServer.AutoRecoveryMaxRetry) = _priorWaits;
-            Globals.IsFrostValidator = _priorFrostValidator;
-            Globals.FrostValidatorPort = _priorPort;
-            Globals.IsChainSynced = _priorSynced;
-            Globals.LastBlock = _priorLastBlock!;
-            Globals.ValidatorAddress = _priorValidator!;
-            VBTCValidatorRegistry.InvalidateCache();
-            try { DbContext.CloseDB(); } catch { }
-            Globals.CustomPath = _priorCustomPath;
-            try { Directory.Delete(_tempRoot, recursive: true); } catch { }
+            var ending = Task.WhenAll(_loops);
+            bool inTime;
+            try
+            {
+                inTime = await Within(ending, 5_000);
+                await ending; // never close the stores under a delayed loop
+            }
+            finally
+            {
+                FrostKeyBackupService.FetchFromPeerForTests = null;
+                (FrostServer.AutoRecoveryFirstDelay, FrostServer.AutoRecoveryInactivePoll, FrostServer.AutoRecoveryFirstRetry, FrostServer.AutoRecoveryMaxRetry) = _priorWaits;
+                Globals.IsFrostValidator = _priorFrostValidator;
+                Globals.FrostValidatorPort = _priorPort;
+                Globals.IsChainSynced = _priorSynced;
+                Globals.LastBlock = _priorLastBlock!;
+                Globals.ValidatorAddress = _priorValidator!;
+                VBTCValidatorRegistry.InvalidateCache();
+                try { DbContext.CloseDB(); } catch { }
+                Globals.CustomPath = _priorCustomPath;
+                try { Directory.Delete(_tempRoot, recursive: true); } catch { }
+            }
+            Assert.True(inTime, "auto-recovery did not stop within five seconds");
         }
 
         private VfxTx Register(string address) => new()

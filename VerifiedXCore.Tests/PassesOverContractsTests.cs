@@ -1656,6 +1656,8 @@ namespace VerifiedXCore.Tests
             var bound = StoredVault(owner, groupKey: Key('7'));
             for (var i = 0; i < 6; i++) StoredNft(owner);
             AskUntilAllAreRead();                                                      // (and the share is bound to its vault)
+            // The relabel queues a backup. Let its local reads finish before counting the cleanup's own reader.
+            Assert.True(SpinWait.SpinUntil(() => DbBackgroundWork.InsideForTests == 0, TimeSpan.FromSeconds(10)));
             var rows = 0;
             ChangeOrder.RowReadForTests = () => rows++;
             Assert.Equal(0, await FrostKeyBackupService.DeleteAbandonedKeyPackagesAsync(TimeUtil.GetTime()));

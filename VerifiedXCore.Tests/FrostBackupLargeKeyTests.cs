@@ -160,6 +160,43 @@ namespace VerifiedXCore.Tests
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
+        public async Task A_close_waits_for_the_registry_read_queued_by_a_save_or_relabel(bool relabel)
+        {
+            var share = Share("vault-original:1", 3);
+            if (relabel)
+            {
+                Assert.True(FrostValidatorKeyStore.SaveKeyPackage(share));
+                using var drained = DbBackgroundWork.BeginClose();
+                Assert.Equal(0, DbBackgroundWork.InsideForTests);
+            }
+
+            // Hold the actual registry lookup at its cache lock. Neither caller may return with
+            // the queued read unaccounted for, even if its worker has not started yet.
+            var cache = typeof(VBTCValidatorRegistry).GetField("_cacheLock",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetValue(null)!;
+            Task closing;
+            bool waited;
+            int inside;
+            lock (cache)
+            {
+                Assert.True(relabel
+                    ? FrostValidatorKeyStore.UpdateSmartContractUID(share.Id, "vault-relabeled:1")
+                    : FrostValidatorKeyStore.SaveKeyPackage(share));
+                inside = DbBackgroundWork.InsideForTests;
+                closing = Task.Run(() => { using var close = DbBackgroundWork.BeginClose(); });
+                waited = SpinWait.SpinUntil(() => DbBackgroundWork.CloseRequested || closing.IsCompleted, TimeSpan.FromSeconds(5))
+                    && !closing.IsCompleted && DbBackgroundWork.CloseRequested;
+            }
+            await closing.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(1, inside);
+            Assert.True(waited);
+            Assert.Equal(0, DbBackgroundWork.InsideForTests);
+            Assert.False(DbBackgroundWork.CloseRequested);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
         public async Task A_broadcast_during_close_does_not_start_its_store_reads_or_send(bool periodic)
         {
             var share = Share("vault-closing:1", 3);
