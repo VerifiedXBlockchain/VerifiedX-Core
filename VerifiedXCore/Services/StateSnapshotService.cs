@@ -399,9 +399,9 @@ namespace VerifiedXCore.Services
                     // Meanwhile the oldest slot that can be rolled forward is, while a newer one stays below it: a fork
                     // into the last cycle's blocks still finds a slot at or below its target.
                     var rebuilding = slot.SlotId;
-                    var rollable = slots.Where(x => x.SlotId != rebuilding && x.SlotId != kept && !NeedsFullCopy(x)).OrderBy(x => x.Height).ToList();
+                    var rollable = slots.Where(x => x.SlotId != rebuilding && !NeedsFullCopy(x)).OrderBy(x => x.Height).ToList();
                     if (rollable.Count < 2) return Task.CompletedTask;
-                    slot = rollable[0];
+                    slot = rollable.First(x => x.SlotId != kept);
                     fullCopy = false;
                 }
                 else if (rebuildInBackground && _rebuild == null)

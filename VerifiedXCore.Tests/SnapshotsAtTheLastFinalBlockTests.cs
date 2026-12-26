@@ -45,7 +45,13 @@ namespace VerifiedXCore.Tests
 
         private static void Chain(long to)
         {
-            BlockchainData.GetBlocks().InsertBulk(Enumerable.Range(0, (int)to + 1).Select(h => BlockAt(h)));
+            var blocks = BlockchainData.GetBlocks();
+            do
+            {
+                blocks.DeleteAll();
+                blocks.InsertBulk(Enumerable.Range(0, (int)to + 1).Select(h => BlockAt(h)));
+            }
+            while (BlockchainData.GetLastBlock().Height != to); // the store's own ids start over once in 16 million, and the last block is read by them
             Globals.LastBlock = BlockAt(to);
             StateTreiStatusService.SetSynced(to);
         }
@@ -70,7 +76,7 @@ namespace VerifiedXCore.Tests
         public async Task OneSlotAlwaysLiesAtOrBelowTheLastFinalBlock_AndNotFarBelow(long behind, bool synced, bool stops)
         {
             const long to = 4_400;
-            BlockchainData.GetBlocks().InsertBulk(Enumerable.Range(0, (int)to + 1).Select(h => BlockAt(h)));
+            Chain(to);
             Globals.IsChainSynced = synced;
             long final = 0;
             var (late, taken) = (0, 0);
@@ -97,6 +103,57 @@ namespace VerifiedXCore.Tests
             Assert.Equal(to, Globals.LastBlock.Height);
             Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(final));
             Assert.Equal((final, $"hash-{final}"), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+        }
+
+        /// <summary>Below the finality enforce height the anchors are taken as ever, whatever is final, and a node that catches up takes none.</summary>
+        [Theory]
+        [InlineData(true, 1_000, SnapshotManifest.AnchorSlot1000)]
+        [InlineData(true, 1_100, SnapshotManifest.AnchorSlot100)]
+        [InlineData(true, 1_110, 0)]
+        [InlineData(false, 1_000, 0)]
+        [InlineData(false, 1_100, 0)]
+        public async Task BelowTheEnforceHeight_TheAnchorsAreTakenInTurn(bool synced, long height, int slot)
+        {
+            Chain(1_100);
+            Final(1_000);
+            foreach (var anchor in new[] { SnapshotManifest.AnchorSlot1000, SnapshotManifest.AnchorSlot100 }) await StateSnapshotService.UpdateAnchorCycleAsync(900, "hash-900", anchor);
+            (Globals.FinalityEnforceHeight, Globals.IsChainSynced) = (2_000, synced);
+            Assert.Equal(slot, StateSnapshotService.AnchorDue(height));
+        }
+
+        /// <summary>One fine slot is copied whole in the background, for as long as it takes, and another is the one that stays: the third goes on alone.</summary>
+        [Fact]
+        public async Task WhileAFineSlotIsCopied_AndAnotherOneStays_TheThirdGoesOn()
+        {
+            using var release = new System.Threading.ManualResetEventSlim();
+            StateSnapshotService.BackgroundCopyDoneForTests = _ => release.Wait(TimeSpan.FromSeconds(60));
+            try
+            {
+                Chain(200);
+                Final(150);
+                foreach (var tip in new[] { 130, 140, 150 }) await StateSnapshotService.UpdateCycleAsync(tip, $"hash-{tip}");
+                SnapshotManifest.GetManifest()!.Upsert(new SnapshotManifest { SlotId = 1, Status = SnapshotSlotStatus.Invalid });
+                foreach (var tip in new[] { 160, 170, 180 }) await StateSnapshotService.UpdateCycleAsync(tip, $"hash-{tip}", rebuildInBackground: true);
+                Assert.Equal(new[] { 150L, 180 }, Slots().OrderBy(h => h));
+            }
+            finally
+            {
+                release.Set();
+                StateSnapshotService.StopRebuild();
+                StateSnapshotService.BackgroundCopyDoneForTests = null;
+                StateSnapshotService.ForgetRebuildForTests();
+            }
+        }
+
+        /// <summary>A target far past the tip, as an operator may mistype it, ends the restore at the tip and does not look for each block up to it.</summary>
+        [Fact]
+        public async Task ATargetFarPastTheTip_EndsSoon()
+        {
+            Chain(60);
+            await StateSnapshotService.UpdateCycleAsync(50, "hash-50");
+            var restore = Task.Run(() => SnapshotRestoreUtility.TryRestoreAsync(1_000_000_000_000));
+            Assert.Same(restore, await Task.WhenAny(restore, Task.Delay(TimeSpan.FromSeconds(30))));
+            Assert.False(await restore);
         }
 
         /// <summary>

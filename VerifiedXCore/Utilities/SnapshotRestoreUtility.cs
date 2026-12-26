@@ -48,7 +48,11 @@ namespace VerifiedXCore.Utilities
                 _stateDestroyed = true;
         }
 
-        /// <summary>How far below the last final block a restore may start. More blocks than this to apply again is a rebuild, which only an operator starts.</summary>
+        /// <summary>
+        /// How far below the last final block a restore may start. A slot is kept nearer than that, so one further off is what an older release or a fault left, and
+        /// applying everything since is a rebuild, which only an operator starts. The blocks above the last final one do not count: they are as many as finality
+        /// stood still for, and going back late is better than not at all.
+        /// </summary>
         internal const long MostBelowFinal = 10 * SnapshotManifest.AnchorCadence1000;
 
         /// <summary>
@@ -67,12 +71,18 @@ namespace VerifiedXCore.Utilities
             return held == targetHeight - slotHeight ? null : $"the block store holds {held} of the {targetHeight - slotHeight} blocks from {slotHeight + 1} to {targetHeight}";
         }
 
-        /// <summary>The stored blocks above a height up to another, in order: ten a query, as a query keeps every page it read until it ends.</summary>
+        /// <summary>
+        /// The stored blocks above a height up to another, in order: ten a query, as a query keeps every page it read until it ends. It ends where ten in a row
+        /// are missing, as past the tip for a target an operator mistyped.
+        /// </summary>
         private static IEnumerable<Block> BlocksAbove(long height, long upTo)
         {
             for (var from = height + 1; from <= upTo; from += 10)
-                foreach (var block in Block.GetBlocks().Find(DbQuery.Between(nameof(Block.Height), from, Math.Min(from + 9, upTo))).OrderBy(x => x.Height).ToList())
-                    yield return block;
+            {
+                var ten = Block.GetBlocks().Find(DbQuery.Between(nameof(Block.Height), from, Math.Min(from + 9, upTo))).OrderBy(x => x.Height).ToList();
+                if (ten.Count == 0) yield break;
+                foreach (var block in ten) yield return block;
+            }
         }
 
         /// <summary>
