@@ -325,7 +325,7 @@ namespace VerifiedXCore.Services
 
         private static void Save(ValidatorBondRow row, LiteDatabase? db)
         {
-            row.LastModifiedHeight = StateWriteContext.StampHeight;
+            row.LastModifiedHeight = StateWriteContext.WriteHeight;
             Rows(db).Upsert(row);
             NoteWritten();
         }

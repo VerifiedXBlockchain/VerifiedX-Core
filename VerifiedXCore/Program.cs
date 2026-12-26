@@ -684,6 +684,10 @@ namespace VerifiedXCore
             }
 
             await StartupService.RunSettingChecks(skipStateSync);
+            // The checkpoint set hash, built whole from the state on disk before this node judges, votes on or signs anything:
+            // after the check of the last stop, which marks a state a crash may have left for a rebuild, so that none is built
+            // from that state and thrown away.
+            VerifiedXCore.Services.CheckpointAccumulator.BuildAtStart();
 
             //This is for consensus start.
 
