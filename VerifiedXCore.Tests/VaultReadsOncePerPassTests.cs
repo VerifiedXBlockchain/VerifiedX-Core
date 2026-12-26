@@ -625,7 +625,10 @@ namespace VerifiedXCore.Tests
             await MineAndReport(Pay(null, Enumerable.Range(0, rounds).Select(_ => (b.Script, 20_000L)).ToArray()));
             var a = await CreateVault(Tip + 1, keyHolders: Signers);
             await MineAndReport(Pay(null, Enumerable.Range(0, rounds).Select(_ => (a.Script, 50_000L)).ToArray()));
-            await MineAndReport(BtcAttestStore.FreeCoinsOf(a.Uid).Select(c => PaysTheAddress(c, a.Script, 10_000)).ToArray());
+            // The same-height tie breaker is the paying transaction's id, which changes between
+            // the two runs. Give the payments successive heights in funding output order.
+            foreach (var coin in BtcAttestStore.FreeCoinsOf(a.Uid).OrderBy(c => c.Outpoint, StringComparer.Ordinal).ToArray())
+                await MineAndReport(PaysTheAddress(coin, a.Script, 10_000));
             Assert.Equal(rounds, BtcAttestStore.PaymentsOf(a.Uid).Count(p => p.ClaimedByRef == null));
             while ((Tip + 1) % BtcAttestRules.TakeRetryBlocks == 0 || (Tip + 2) % BtcAttestRules.TakeRetryBlocks == 0) await Apply(Tip + 1);
 
