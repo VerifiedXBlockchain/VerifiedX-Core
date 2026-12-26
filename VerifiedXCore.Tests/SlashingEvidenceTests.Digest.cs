@@ -458,8 +458,8 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// The outvoted mark is written in one write with the failure it brings (IsSynced=false, the reason, the mark and
         /// its height): no stop can leave the failure without the mark, which a restart would restore on its own. A write
-        /// that fails changes nothing on disk, yet this process holds the mark: it judges no block, signs nothing and rolls
-        /// nothing back. Written later, the mark holds across a restart, and the state stays held below the tip.
+        /// that fails changes nothing on disk, yet this process holds the mark, and the failure with it: it judges no block, signs
+        /// nothing and rolls nothing back. Written later, the mark holds across a restart, and the state stays held below the tip.
         /// </summary>
         [Fact]
         public async Task AnOutvotedMark_IsOneWrite_AndOneThatCannotBeWritten_StillStopsThisProcess()
@@ -477,15 +477,16 @@ namespace VerifiedXCore.Tests
             try
             {
                 // The write fails: nothing on disk changed (no failure written apart from the mark), and the process holds it.
-                StateTreiStatusService.BeforeOutvotedWriteForTests = s => { writes.Add(s); throw new IOException("disk gone"); };
+                StateTreiStatusService.BeforeMarkWriteForTests = s => { writes.Add(s); throw new IOException("disk gone"); };
                 var tip = Tip;
                 Assert.False(await Take(block));
                 var written = Assert.Single(writes);
                 var mark = StateTreiStatusService.SlashDigestOutvoted();
                 Assert.NotNull(mark);
                 Assert.Contains($"outvoted at block {block.Height}", mark);
-                Assert.True(StateTreiStatusService.GetStatus()!.IsSynced);
-                Assert.Null(StateTreiStatusService.GetStatus()!.SlashDigestOutvoted);
+                var stored = DbContext.DB_AccountStateTrei.GetCollection<StateTreiStatus>("state_trei_status").FindOne(x => true);
+                Assert.Equal((true, (string?)null), (stored.IsSynced, stored.SlashDigestOutvoted));
+                Assert.Equal((false, mark), (StateTreiStatusService.GetStatus()!.IsSynced, StateTreiStatusService.GetStatus()!.SlashDigestOutvoted));
                 StateData.NoteStateAppliedThrough(Tip + 1);
                 Assert.Equal(Tip, StateData.StateAppliedThrough); // held: nothing raises it
 
@@ -507,7 +508,7 @@ namespace VerifiedXCore.Tests
                 // Written once the storage is back: the record holds the mark, and a restart keeps it, takes no restore
                 // (startup's first check is the mark) and holds the state below the tip.
                 writes.Clear();
-                StateTreiStatusService.BeforeOutvotedWriteForTests = s => writes.Add(s);
+                StateTreiStatusService.BeforeMarkWriteForTests = s => writes.Add(s);
                 Assert.True(StateTreiStatusService.SetSlashDigestOutvoted(block.Height, mark!));
                 Assert.Single(writes);
                 var status = StateTreiStatusService.GetStatus()!;
@@ -523,7 +524,7 @@ namespace VerifiedXCore.Tests
             }
             finally
             {
-                StateTreiStatusService.BeforeOutvotedWriteForTests = null;
+                StateTreiStatusService.BeforeMarkWriteForTests = null;
                 StateTreiStatusService.SetSynced(Tip);
                 AttestationGuard.ResetForTests();
                 ForkRecoveryUtility.ResetTracking();
@@ -595,6 +596,67 @@ namespace VerifiedXCore.Tests
             {
                 Globals.CertEnforceHeight = priorEnforce;
                 ConsensusAttestationStore.Prune(long.MaxValue);
+                AttestationGuard.ResetForTests();
+            }
+        }
+
+        /// <summary>
+        /// A start that cannot read the record of the state leaves open what the state is applied through: it settles no digest, and no block
+        /// is signed or taken. Once the record reads, at the start's check or later, it is as after a start that read it. A record that says
+        /// a restore did not end stops the node then.
+        /// </summary>
+        [Theory]
+        [InlineData(true, "synced")]
+        [InlineData(false, "synced")]
+        [InlineData(false, "missing writes")]
+        [InlineData(false, "destroyed by a restore")]
+        public async Task AStartThatCannotReadTheRecordOfTheState_SettlesTheDigest_OnceItReads(bool byTheStartsCheck, string says)
+        {
+            await StartTheChain(3);
+            await Advance(2);
+            Assert.True(await Take(Next(Offence(Signers[0], _members[^1], Tip - 1))));
+            SignAs(_members[0]);
+            AttestationGuard.ResetForTests();
+            var (priorEnforce, readAgain, resyncing) = (Globals.CertEnforceHeight, StateTreiStatusService.ReadAgainMs, Globals.IsResyncing);
+            Globals.CertEnforceHeight = Tip + 1;
+            try
+            {
+                StateTreiStatusService.ReadAgainMs = 5;
+                var block = Next();
+                StateTreiStatusService.SetSynced(Tip);
+                if (says == "missing writes") StateTreiStatusService.SetIncompleteApply("missing writes");
+                else if (says != "synced") { StateTreiStatusService.SetFailed("a restore"); StateTreiStatusService.SetRestoreDestroyed(true); }
+                var repair = ProbationWhileRunningTests.DamageTheRecord();
+                ProbationWhileRunningTests.StartAgain();
+                StateData.NoteStateAppliedThrough(-1);
+                StartupService.SetLastBlock();
+                Assert.Equal(-1, StateData.StateAppliedThrough);
+                Assert.Equal(SlashDigest.Unsettled, SlashDigest.ForBlock(block));
+                if (byTheStartsCheck) repair();
+                Globals.IsResyncing = true;                                                 // the catch-up with peers is left out
+                await StartupService.DownloadBlocksOnStart();
+                Globals.IsResyncing = resyncing;
+                var tip = Tip;
+                if (!byTheStartsCheck)
+                {
+                    Assert.Null(AttestationGuard.SignFor(block, out var why));
+                    Assert.Contains("not settled", why);
+                    Assert.False(await Take(block));
+                    Assert.Equal((-1, tip), (StateData.StateAppliedThrough, Tip));
+                    repair();
+                    if (says == "synced") Assert.True(await ConsensusCertificateHelper.TakesAtTip(Relayed(block))); // asked before this node signs
+                }
+                if (says == "synced") Assert.Equal(Tip, StateData.StateAppliedThrough);
+                Assert.Equal(says == "synced", await Take(block));
+                Assert.Equal(says == "synced" ? tip + 1 : tip, Tip);
+                Assert.Equal(says switch { "synced" => tip + 1, "missing writes" => tip - 1, _ => -1 }, StateData.StateAppliedThrough);
+                Assert.Equal(says == "destroyed by a restore", SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+            }
+            finally
+            {
+                (Globals.CertEnforceHeight, StateTreiStatusService.ReadAgainMs, Globals.IsResyncing) = (priorEnforce, readAgain, resyncing);
+                SnapshotRestoreUtility.ClearStateDestroyed();
+                StateTreiStatusService.SetSynced(Tip);
                 AttestationGuard.ResetForTests();
             }
         }

@@ -1384,7 +1384,8 @@ namespace VerifiedXCore.Services
                     ConsoleWriterService.Output($"Only {reporting} peer(s) reporting a height for {waitedSeconds}s with an old tip — measuring against the network height alone.");
                     LogUtility.Log($"DownloadBlocksOnStart: {reporting} peer(s) reporting for {waitedSeconds}s, tip {lastBlock.Height} is {TimeUtil.GetTime() - lastBlock.Timestamp}s old — measuring against network height {networkHeight} alone.", "DownloadBlocksOnStart()-fewPeers");
                 }
-                if((tipIsFresh || (trustedRole && (reporting >= 3 || fewPeersWaitOver))) && (lastBlock.Height + 2 >= networkHeight))
+                // Peers ahead of a node that waits at the end of a committee's term (TermEnd) are on a branch it does not follow.
+                if(TermEnd.StillWaits() || ((tipIsFresh || (trustedRole && (reporting >= 3 || fewPeersWaitOver))) && (lastBlock.Height + 2 >= networkHeight)))
                 {
                     DateTime endTime = DateTime.UtcNow;
                     ConsoleWriterService.Output($"Block downloads finished on: {endTime.ToLocalTime()}");
@@ -1428,6 +1429,17 @@ namespace VerifiedXCore.Services
                 var blockCount = BlockchainData.GetBlocks().Count();
                 if (blockCount > 0)
                 {
+                    if (StateData.StateAppliedThrough < 0)
+                    {
+                        // The record of the state could not be read when the tip was (or says a repair did not end): asked again.
+                        await StateTreiStatusService.WaitForTheRecordAsync();
+                        if (await BlockValidatorService.ValidateBlockSemaphore.WaitAsync(0)) // no block is being applied meanwhile; else the next one sets it
+                        {
+                            try { StateData.SeedStateAppliedThroughAtStart(); }
+                            finally { BlockValidatorService.ValidateBlockSemaphore.Release(); }
+                        }
+                    }
+
                     StateSnapshotService.ResetAfterFormatChange();
                     var storedTip = BlockchainData.GetLastBlock()?.Height;
                     if (storedTip != null)
@@ -1440,8 +1452,16 @@ namespace VerifiedXCore.Services
                     // it, or restored from a slot without it, is not): otherwise the state is flagged for a restore or rebuild.
                     SlashDigest.CheckAgainstEvidence("at startup");
 
+                    var unread = StateTreiStatusService.CannotBeRead(); // (asked first: once it reads, so does what follows)
                     var treiStatus = StateTreiStatusService.GetStatus();
-                    if (treiStatus?.SlashDigestOutvoted is { } outvoted)
+                    if (unread)
+                    {
+                        // It may say the state is good, or hold a mark that leaves the choice to the operator: nothing is restored.
+                        ConsoleWriterService.Output("[STARTUP] ERROR: This node's record of its state cannot be read. Nothing is restored, and its state counts as one that misses writes until the record reads or the state is rebuilt ('rebuildstate').");
+                        ErrorLogUtility.LogError("[STARTUP] The record of the state cannot be read; not restored automatically.", "StartupService.DownloadBlocksOnStart");
+                        if (StateSnapshotService.HasValidSlot()) StateTreiStatusService.KeepFailureForTheNextStart();
+                    }
+                    else if (treiStatus?.SlashDigestOutvoted is { } outvoted)
                     {
                         // Outvoted on the slashing digest: the mark holds across the restart. No restore is chosen here; the
                         // operator rebuilds the state or restores a snapshot, and the node judges no block until then.

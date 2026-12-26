@@ -48,19 +48,20 @@ namespace VerifiedXCore.Services
         public const string UndoCollection = "finality_commit_undo";
         /// <summary>
         /// Rows a fold met that are larger than <see cref="LargeRowWork"/>, one entry a row: the row's collection, its id, its
-        /// key and its State in this epoch (<see cref="LaterState"/>). A fold does not fold such a row where it meets it; it marks
-        /// its entry Pending and goes on, so small rows behind it keep the budget, and a row with an entry is passed again without
-        /// being read whole (its entry looked up by id). The checkpoint takes in the key of every Pending entry (<see cref="BringTo"/>).
+        /// key and its State in this epoch (<see cref="LaterState"/>). A fold passes such a row where it meets it and goes
+        /// on, so small rows behind it keep the budget, and marks its entry Pending if it does not fold it at its end; a row with
+        /// an entry is passed again without being read whole (its entry looked up by id). The checkpoint takes in the key of every Pending entry (<see cref="BringTo"/>).
         /// With budget left a fold folds Pending keys, those not yet folded this epoch first, then the longest waiting, read a
-        /// page at a time through an index of their order (Queue). Entries are otherwise read only by id or key, and by the
+        /// page at a time through an index of their order (Queue), and then the rows it passed itself; the rows of the block
+        /// before, when that fits the budget, it folds all, with no entry left Pending. Entries are otherwise read only by id or key, and by the
         /// checkpoint by State, so what a fold or a checkpoint reads of them is what was written since, whatever their number.
         /// </summary>
         public const string LaterCollection = "finality_commit_later";
         /// <summary>
         /// The work one block start's fold does (<see cref="FoldTo"/>), the same on every node, from the chain alone: at most this
-        /// many units of rows' work folded (<see cref="WorkOf"/>; a small row is <see cref="RowUnit"/>) and about as many read to
-        /// choose them; the entries of an earlier epoch's folds deleted, and the elements put back when folds are taken back, are
-        /// counted in small rows (<see cref="FoldEntries"/>). It holds the dearest full block ordinary transfers write, with
+        /// many units of rows' work folded, a quarter as many more while rows are behind a block that fits, and a row's more
+        /// (<see cref="WorkOf"/>; a small row is <see cref="RowUnit"/>), about as many read to choose them, and at most as many again read to find whether the block before fits; the entries of an
+        /// earlier epoch's folds deleted, and the elements put back when folds are taken back, are counted in small rows (<see cref="FoldEntries"/>). It holds the dearest full block ordinary transfers write, with
         /// everything in it, written again in every block of an epoch, and a tenth to spare: 380 transfers over 25 vaults each, a
         /// megabyte, write 19,000 ledger rows (16 units each), the contract rows of up to 9,500 vaults (20 each, a vault of three
         /// validators) and 380 payers' accounts (16 each), 500,080 units; plain transfers, 1,756 a block, write 3,512 accounts,
@@ -92,8 +93,10 @@ namespace VerifiedXCore.Services
         /// The work of a key's rows up to which a fold folds a row where it meets it though its key was folded already in the
         /// epoch (above it the row is passed for a small row's work and its key folded once later): a small row and a half.
         /// It keeps the starts cheap: rows blocks write again in numbers and that cost more are not folded again at each start,
-        /// only once with budget to spare or at the checkpoint. Vault rows of up to 3 validators (20 units) are folded where
-        /// they are met: beside the 19,000 ledger rows and 380 payers' accounts of a full block of transfers the budget leaves
+        /// only once with budget to spare or at the checkpoint. That is for blocks over the budget: a block whose rows' work fits
+        /// <see cref="FoldBudget"/> leaves nothing when the next start's fold is made, whatever its rows weigh
+        /// (<see cref="FoldTo"/>), and one over it leaves keys of
+        /// rows above this line. Vault rows of up to 3 validators (20 units) are folded where they are met: beside the 19,000 ledger rows and 380 payers' accounts of a full block of transfers the budget leaves
         /// 26 units for each of up to 9,500 vaults. A higher line leaves fewer keys in most mixes of large rows, but starts cost
         /// more, and the epochs that leave the checkpoint the most work (contracts of many vote topics written anew beside
         /// vaults written again) leave it more. The ledger rows do not depend on it: a fold takes them before the contracts.
@@ -107,7 +110,7 @@ namespace VerifiedXCore.Services
         internal static long FoldsForTests;
         internal static long KeysFoldedForTests;
         /// <summary>Test seams: the large rows folds passed (LaterCollection), the later keys folds folded with budget left, and those the checkpoint took in.</summary>
-        internal static long RowsPassedForTests, LaterFoldedForTests, LaterTakenInForTests;
+        internal static long RowsPassedForTests, LaterFoldedForTests, LaterTakenInForTests, LaterRowsReadForTests;
         /// <summary>Test seam: runs as a fold writes a later entry.</summary>
         internal static Action? NoteStepForTests;
         internal static long FoldsTakenInForTests;
@@ -200,20 +203,20 @@ namespace VerifiedXCore.Services
         internal const int LongestStoredName = 1_000;
 
         /// <summary>
-        /// A name as an id of the set hash's own collections: as it is, or, when longer than <see cref="LongestStoredName"/>
-        /// bytes, the collection, "\u0001#" and the SHA-256 in hex of the name's sort key under <paramref name="own"/>, the
-        /// collation of the store that keeps it (a name as it is never has "#" there). So no key a row's store takes gives an
-        /// id this store refuses, and the spellings the collation takes as one name, which that store finds as one id when
-        /// kept as they are, give one id when long too: with ICU, equal sort keys are the names the collation compares as
-        /// equal. In the invariant globalization mode some letters are an exception (U+025C and U+A7AB, for one, have equal
-        /// sort keys there but compare as different), so two such long names would share an id; no key the chain admits is
+        /// From the fold height store all contract names, and at every height store names over <see cref="LongestStoredName"/> bytes as the collection,
+        /// "\u0001#" and the SHA-256 in hex of the name's sort key under the store's collation. The chosen
+        /// spelling of a contract can change when another row is written. Equivalent spellings can lie on
+        /// opposite sides of the byte limit, so they must use the same form of id even for the first row.
+        /// With ICU, equal sort keys are the names the collation compares as equal.
+        /// In the invariant globalization mode some letters are an exception (U+025C and U+A7AB, for one, have equal
+        /// sort keys there but compare as different), so two such names would share an id; no key the chain admits is
         /// such a name. Where the platform gives no sort keys, of the name in capitals, as a comparison that ignores case
         /// without them takes it. The stored name is not hashed into the value, nor does it set the element's bucket
         /// (<see cref="BucketOf"/>): an element's hash is of its collection, key and rows.
         /// </summary>
-        private static string Stored(string tag, string name, Collation own)
+        private static string Stored(string tag, string name, Collation own, bool asOne = true)
         {
-            if (Encoding.UTF8.GetByteCount(name) <= LongestStoredName) return name;
+            if ((!asOne || tag != "scstate") && Encoding.UTF8.GetByteCount(name) <= LongestStoredName) return name;
             byte[] sortKey;
             try { sortKey = own.Culture.CompareInfo.GetSortKey(name, own.SortOptions).KeyData; }
             catch (Exception ex) when (ex is PlatformNotSupportedException or NotSupportedException) { sortKey = Encoding.UTF8.GetBytes(name.ToUpperInvariant()); }
@@ -448,15 +451,13 @@ namespace VerifiedXCore.Services
 
         /// <summary>A key's element name as it is, before it is shortened to an id (<see cref="Stored"/>).</summary>
         internal static string ElementName(string tag, BsonValue key) => tag + "\u0001" + CheckpointCommitment.Canonical(key);
-        internal static string ElementId(string tag, BsonValue key, Collation own) => Stored(tag, ElementName(tag, key), own);
+        internal static string ElementId(string tag, BsonValue key, Collation own, bool asOne = true) => Stored(tag, ElementName(tag, key), own, asOne);
         /// <summary>For tests: an element's id in the attestation store.</summary>
         internal static string ElementId(string tag, BsonValue key) => ElementId(tag, key, BtcAttestStore.Db!.Collation);
 
         /// <summary>
-        /// The bucket of an element, from its name as it is (<see cref="ElementName"/>), not the id it is kept under, which for a
-        /// long name is a digest of the platform's sort key: so the bucket is the same on every node, whatever its culture data.
-        /// The name is of the key's spelling the element is taken under (<see cref="SpelledAs"/>), one spelling for all those the
-        /// collation takes as one key, from the rows alone; a short name is its id, so its bucket is the one it always was.
+        /// Use the spelling chosen by <see cref="SpelledAs"/> and the full <see cref="ElementName"/> to
+        /// keep each element in the same bucket on every node, independent of platform sort keys.
         /// </summary>
         internal static int BucketOf(string elementName) => BitConverter.ToUInt16(PlaceOf(elementName), 0) % Buckets;
 
@@ -539,7 +540,6 @@ namespace VerifiedXCore.Services
             var n = keys.Count;
             var keyCollation = sdb.Collation;                        // built anew each time it is asked for: asked once
             var idCollation = d.Collation;
-            var ids = keys.Select(k => (BsonValue)ElementId(tag, k, idCollation)).ToArray();
             var read = keys.Select(k => k.IsString).ToArray();
             List<int> InOrder(Func<int, BsonValue> of, Collation collation)
             {
@@ -550,19 +550,11 @@ namespace VerifiedXCore.Services
                 return order;
             }
             var byKey = InOrder(i => keys[i], keyCollation);
-            var byId = InOrder(i => ids[i], idCollation);
             byKey.RemoveAll(i => !read[i]);
-            byId.RemoveAll(i => !read[i]);
             var now = new byte[]?[n];
             var old = new byte[]?[n];
             var spelt = keys.ToArray();                                  // the spelling each element is taken under (SpelledAs)
             var elements = Elements(d);
-
-            // The rows are read by a seek a key: how many rows a collection holds is kept nowhere, and counting them walks its
-            // index. The kept elements are read by a seek a key too, or in one pass from their start when they are no more than
-            // ScansPerSeek a key (their number is the kept value's count): so the reads cost at most about two seeks a key.
-            var elementsInOnePass = SweepForTests ?? kept <= (long)ScansPerSeek * byId.Count;
-            if (elementsInOnePass) SweepsForTests++;
 
             // The rows' reads in one read transaction, not one each, ended and begun again by the reads made and the work of the
             // rows read, so that what it holds stays small however many keys there are and however large their rows.
@@ -577,6 +569,16 @@ namespace VerifiedXCore.Services
                 now[i] = ElementOf(tag, spelt[i], rows, defaults);
             }
             reads.End();
+
+            // Use the spelling selected from the source rows for both the lookup and the write.
+            var ids = spelt.Select(k => (BsonValue)ElementId(tag, k, idCollation, spell)).ToArray();
+            var byId = InOrder(i => ids[i], idCollation);
+            byId.RemoveAll(i => !read[i]);
+            // The rows are read by a seek a key: how many rows a collection holds is kept nowhere, and counting them walks its
+            // index. The kept elements are read by a seek a key too, or in one pass from their start when they are no more than
+            // ScansPerSeek a key (their number is the kept value's count): so the reads cost at most about two seeks a key.
+            var elementsInOnePass = SweepForTests ?? kept <= (long)ScansPerSeek * byId.Count;
+            if (elementsInOnePass) SweepsForTests++;
 
             if (!elementsInOnePass)
             {
@@ -717,7 +719,7 @@ namespace VerifiedXCore.Services
                     value = MulMod(value, Widen(element));
                     count++;
                     if (keep == null) continue;
-                    var id = ElementId(tag, key, keep.Collation);
+                    var id = ElementId(tag, key, keep.Collation, asOne);
                     batch.Add(Element(id, element, tag, key, byPlace: asOne));
                     if (batch.Count >= 5_000) Flush();
                 }
@@ -851,7 +853,7 @@ namespace VerifiedXCore.Services
                 Flush();
                 var rows = RowsUnder(coll, tag, key);
                 var spelt = spell ? SpelledAs(tag, key, rows, defaults) : key;
-                var id = ElementId(tag, spelt, own);
+                var id = ElementId(tag, spelt, own, spell);
                 var kept = elements.FindById(id);
                 Apply(tag, spelt, id, kept?["Hash"].AsBinary, ElementOf(tag, spelt, rows, defaults), healing);
                 return rows;
@@ -896,7 +898,9 @@ namespace VerifiedXCore.Services
                 }
 
                 var sources = KeptSources.ToDictionary(s => s.Tag, s => s, StringComparer.Ordinal);
-                var listedKeys = new HashSet<string>(StringComparer.Ordinal);           // taken in from the rows the folds left
+                // Only a source with later entries needs this lookup. Use the same comparison as its
+                // index: a listed row refreshes the entire group, including other spellings of its key.
+                var listedKeys = new Dictionary<string, Lazy<SortedSet<BsonValue>>>(StringComparer.Ordinal);
 
                 foreach (var (tag, sourceDb, collName) in sources.Values)
                 {
@@ -912,26 +916,33 @@ namespace VerifiedXCore.Services
                         ? Unfolded(coll, OrderOf(tag), KeptSources.Select(x => x.Tag).ToList().IndexOf(tag), regions, sdb.Collation)
                             .Concat(OrderOf(tag).Text == FoldOrderOfText ? coll.Find(LongIdsWritten(keptThrough)) : Enumerable.Empty<BsonDocument>())
                         : coll.Find(WrittenAbove(through));
-                    // From the fold height every row's key in that order, a key again for each row of it (a key with one row, as nearly
-                    // all, comes once): folds take rows a part at a time and know nothing of the parts before, so keys the collation
-                    // takes as one are taken in the same order by folds and the update only if neither leaves out a later row of a key
-                    // it took before. Below the height each key once, at its first row, as before.
+                    // From the fold height keep every spelling for the later entries. When the source's index
+                    // groups several of them together, one refresh reads all their rows and chooses the spelling.
+                    // Below the height each exact spelling is taken once at its first row, as before.
                     var folding = checkpoint >= Globals.CheckpointFoldHeight;
                     var keys = listed.Select(doc => { RowsListedForTests++; return KeyOf(doc, tag); }).ToList() // the keys, not the rows
                         .Where(key => folding || seen.Add(CheckpointCommitment.Canonical(key))).ToList();
-                    foreach (var key in keys) listedKeys.Add(tag + "\u0001" + CheckpointCommitment.Canonical(key));
+                    if (folding && keys.Count > 0)
+                        listedKeys[tag] = new Lazy<SortedSet<BsonValue>>(() =>
+                            new SortedSet<BsonValue>(keys, Comparer<BsonValue>.Create(sdb.Collation.Compare)));
                     var (read, olds, nows, spelt) = ReadKeys(d, sdb, coll, tag, keys, defaults, count, spell: folding);
                     var (pn, pd) = Products(read, olds, nows);
+                    SortedSet<BsonValue>? refreshed = null;
                     (num, den) = (MulMod(num, pn), MulMod(den, pd));
                     for (var i = 0; i < keys.Count; i++)
                     {
                         if (read[i])
                         {
                             KeyReadStepForTests?.Invoke();
-                            Apply(tag, spelt[i], ElementId(tag, spelt[i], own), olds[i], nows[i], healing: false, held: true);
+                            Apply(tag, spelt[i], ElementId(tag, spelt[i], own, folding), olds[i], nows[i], healing: false, held: true);
                         }
                         else
                         {
+                            if (folding)
+                            {
+                                refreshed ??= new SortedSet<BsonValue>(Comparer<BsonValue>.Create(sdb.Collation.Compare));
+                                if (!refreshed.Add(keys[i])) continue;
+                            }
                             KeysReadAloneForTests++;
                             Refresh(tag, coll, keys[i], defaults, healing: false, spell: folding);
                         }
@@ -951,24 +962,27 @@ namespace VerifiedXCore.Services
                 var laterRows = Later(d);
                 using var reads = new ReadTransactions();                    // of the rows' stores: from here every key is read on its own
                 // Of each key taken in, only which of its rows are still large is kept, not the rows: one key's rows at a time.
-                var takenLater = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+                var takenLater = new Dictionary<string, SortedDictionary<BsonValue, HashSet<string>>>(StringComparer.Ordinal);
                 foreach (var e in laterRows.Find(BsonExpression.Create("State > @0", LaterState.Idle)).OrderBy(e => e["_id"].AsString, StringComparer.Ordinal).ToList())
                 {
                     if (!sources.TryGetValue(e["Tag"].AsString, out var ls) || ls.Db() is not { } ldb) continue;
                     var pending = e["State"].AsInt32 is LaterState.Pending or LaterState.PendingAgain;
-                    var named = e["Tag"].AsString + "\u0001" + CheckpointCommitment.Canonical(e["Key"]);
                     bool keep;
-                    if (listedKeys.Contains(named)) keep = false;
+                    if (listedKeys.TryGetValue(ls.Tag, out var listed) && listed.Value.Contains(e["Key"])) keep = false;
                     else if (!pending) keep = true;
                     else
                     {
-                        if (!takenLater.TryGetValue(named, out var stillLarge))
+                        // Every spelling in the source index's group reads the same rows and chooses the same element.
+                        if (!takenLater.TryGetValue(ls.Tag, out var byKey))
+                            takenLater[ls.Tag] = byKey = new SortedDictionary<BsonValue, HashSet<string>>(Comparer<BsonValue>.Create(ldb.Collation.Compare));
+                        if (!byKey.TryGetValue(e["Key"], out var stillLarge))
                         {
                             LaterTakenInForTests++;
                             reads.Next(ldb);
                             var rowsNow = Refresh(ls.Tag, Source(ldb, ls.Coll, ls.Tag), e["Key"], CheckpointCommitment.DefaultFields(ls.Tag, ldb), healing: false, spell: spelling);
+                            LaterRowsReadForTests += rowsNow.Count;
                             reads.Took(rowsNow.Sum(WorkOf));
-                            takenLater[named] = stillLarge = LargeIds(rowsNow);
+                            byKey[e["Key"]] = stillLarge = LargeIds(rowsNow);
                         }
                         keep = stillLarge.Contains(CheckpointCommitment.Canonical(e["RowId"]));
                     }
@@ -1396,21 +1410,30 @@ namespace VerifiedXCore.Services
         /// and multiplies in its new one, so the products are those of its element at the checkpoint before and its last one: the
         /// value at the checkpoint is the one the checkpoint's update alone gives (the value is a product modulo a prime, in any
         /// order). Each fold is one transaction of the store, so a stop leaves the one before.
-        /// <para>At most <see cref="FoldBudget"/> units of work a fold (<see cref="WorkOf"/>), in the folds' order (by write
-        /// height, then collection (<see cref="FoldRank"/>), then id) within each run of rows it takes. When rows are left behind, the rows of the block
-        /// before are taken first, up to three quarters of the budget, and the rows behind with the rest, so a large backlog
-        /// does not hold back the rows written after it. What is folded is then several runs, each from the start of a height
-        /// to where its folds stopped, possibly inside a height (<see cref="RegionsOf"/>); the next folds go on from each, a run
-        /// whose gap is all folded is joined to the next, and the checkpoint reads only the gaps and what follows the last run.
-        /// Keys the collation takes as one may so be taken out of that order: their element is taken under one spelling,
-        /// whichever row's key is taken (<see cref="SpelledAs"/>). What is read to choose is about the budget's work, row by row,
-        /// and the next row of each collection.</para>
-        /// <para>A row larger than <see cref="LargeRowWork"/> is not folded where a run meets it: its entry in
-        /// <see cref="LaterCollection"/> is marked Pending and the run goes on, so large rows written again in every block do not
-        /// use up the budget of the small rows beside them. A row known there is passed on its place alone, without being read
-        /// whole. With budget left the fold folds Pending keys, those not yet folded this epoch first; a key so folded and
-        /// written again is Pending again; the checkpoint takes in every Pending key. A row in a run is so either folded at its value now or Pending: the entries change in the fold's transaction,
-        /// with the runs, and taking the fold back puts them back.</para>
+        /// <para>When all rows of the changed keys (including unchanged siblings) fit <see cref="FoldBudget"/> by
+        /// <see cref="WorkOf"/>, the block adds nothing to what is left to the
+        /// checkpoint when the fold at the next block's start is made (a start that only takes folds back makes none, nor does one
+        /// that fails; the block is then behind): it folds all the block's rows, whatever they are and whatever is behind. Rows and
+        /// waiting keys (Pending, below) that are behind get the greater of the remaining budget and a quarter of the budget.
+        /// This clears older work even when the blocks that follow it use the whole budget. A
+        /// block over the budget may leave rows and waiting keys for the next folds or the checkpoint.</para>
+        /// <para>A fold takes rows in the folds' order (by write height, then collection (<see cref="FoldRank"/>), then id) within
+        /// each run of rows, those of the block before first. When that block does not fit and rows are left behind, it has three
+        /// quarters of the budget and the rows behind the rest, so a large backlog does not hold back the rows written after it.
+        /// What is folded is then several runs, each from the start of a height to where its folds stopped, possibly inside a
+        /// height (<see cref="RegionsOf"/>); the next folds go on from each, a run whose gap is all folded is joined to the next,
+        /// and the checkpoint reads only the gaps and what follows the last run. Keys the collation takes as one may so be taken
+        /// out of that order: their element is taken under one spelling, whichever row's key is taken (<see cref="SpelledAs"/>).
+        /// What is read to choose is about the budget's work, row by row, and the next row of each collection.</para>
+        /// <para>A row sharing a key, one larger than <see cref="LargeRowWork"/>, or one whose key was folded this epoch and weighed more than
+        /// <see cref="FoldWhereMetWork"/>, is passed where a run meets it, for less than its work, so such rows written again
+        /// in every block do not use up the budget of the small rows beside them; one known in <see cref="LaterCollection"/> is
+        /// passed on its place alone. When the run has reached the end of the block, the rows passed are weighed as they are now,
+        /// each key once with all its rows (one the block did not write counts too, since it is read with the key), and all folded
+        /// if the block fits. Otherwise the budget left goes to the keys Pending from before, those not yet folded
+        /// this epoch first, then to the rows passed in this fold; the others are marked Pending. A key so folded and written again
+        /// is Pending again; the checkpoint takes in every Pending key. The entries change in the fold's transaction, with the runs,
+        /// and taking the fold back puts them back.</para>
         /// <para>Removal notes are left to the checkpoint. Only a state applied in full through the block is folded. A fold made
         /// at the start of a block above the height the state was taken back to, or of one no longer on the chain, is taken back
         /// before the next fold or the checkpoint (<see cref="SettleFolds"/>); the folds made before stay. Never throws: a fold
@@ -1454,9 +1477,14 @@ namespace VerifiedXCore.Services
                     colls[s] = Source(sdb, sources[s].Coll, sources[s].Tag);
                     collations[s] = sdb.Collation;
                 }
-                var written = new List<(long Height, int Source, BsonValue Key, string Place, long Work)>();
-                // The large rows a run passed (LaterCollection): the row's collection, id, and its key when first met.
-                var passed = new List<(int Source, BsonValue RowId, BsonValue? Key)>();
+                var byKey = Comparer<(int Source, BsonValue Key)>.Create((a, b) =>
+                    a.Source != b.Source ? a.Source.CompareTo(b.Source) : collations[a.Source].Compare(a.Key, b.Key));
+                var written = new List<(int Source, BsonValue Key)>();
+                // The rows a run passed (LaterCollection): the row's collection, id, its key, what the pass
+                // counted, and what the whole key weighs if it was read to be passed (0 if it was not).
+                var passed = new List<(int Source, BsonValue RowId, BsonValue Key, long Work, long Weighs)>();
+                // Where the run of the block before stood when it had used three quarters of the budget (see "The budget" below).
+                (Region Cursor, int Written, int Passed, long Work)? shared = null;
                 var later = Later(d);
                 // A row's place, id and write height (and key), read through the folds' index: the store opens the row's document
                 // and skips the other fields, without building them (about 0.05 ms for a row of a megabyte, against 4 ms whole).
@@ -1470,15 +1498,17 @@ namespace VerifiedXCore.Services
                 // height, then collection, then id), taken while their work stays within the allowance (at least one). A large
                 // row is passed, not folded (passed above): one known as large is passed on its place alone, for a small row's work;
                 // one read whole and found large is passed for an eighth of its work and a small row's, about what reading it costs.
-                (Region Cursor, bool Exhausted, long Work) Run(Region region, long upTo, long allowance)
+                (Region Cursor, bool Exhausted, long Work) Run(Region region, long upTo, long allowance, long shareFrom)
                 {
-                    var buffers = new Queue<(long Height, string Place, BsonValue RowId, BsonDocument? Row, BsonValue? Key, long Work, bool Pass)>[sources.Count];
+                    var buffers = new Queue<(long Height, string Place, BsonValue RowId, BsonValue Key, long Work, bool Pass, long Weighs)>[sources.Count];
+                    // Each run can stop part way through a block. Keep the cost, never the documents.
+                    var sharedKeys = new SortedDictionary<(int Source, BsonValue Key), long>(byKey);
                     var places = new string?[sources.Count];                  // the last row read of each, to read on after it
                     var done = new bool[sources.Count];
                     for (var s = 0; s < sources.Count; s++) buffers[s] = new();
                     long work = 0;                                           // of the rows taken
                     long ahead = 0;                                          // of the rows read and not yet taken
-                    // Places a part at a time, then each row not known as large read whole by its id, each read ended before the
+                    // Places a part at a time, then each key not known as large read whole, each read ended before the
                     // next, so no two reads of one store are open at once. A part stops after the row that brings what is taken and
                     // held to the allowance, or a collection's held rows to PartWork: what is read beyond what is taken is the
                     // allowance's worth at most, and the next row of each collection (whose height orders it among the others).
@@ -1511,34 +1541,36 @@ namespace VerifiedXCore.Services
                             if (height > upTo) { done[s] = true; stopped = true; break; }
                             long rowWork;
                             var atKey = at.TryGetValue("k", out var listedKey) ? listedKey : at["id"];
-                            // Passed on its place: a row with an entry, or one whose key this epoch's folds folded already (a row
-                            // written again in every block is so folded once an epoch where it is met, whatever its size).
+                            // Passed on its place: a row with an entry, or one whose key this epoch's folds folded already (such a
+                            // row written again in every block is so folded where it is met once an epoch at most).
                             reads.Next(d);
                             if (later.FindById(LaterId(sources[s].Tag, at["id"], atKey, own)) != null
                                 || keptElements.FindById(ElementId(sources[s].Tag, atKey, own)) is { } e && e.TryGetValue("Folded", out var f) && f.IsInt64 && f.AsInt64 == through
                                     && e.TryGetValue("W", out var foldedWork) && foldedWork.IsInt64 && foldedWork.AsInt64 > FoldWhereMetWork)
                             {
                                 rowWork = RowUnit;                                  // a pass costs about a small row
-                                buffers[s].Enqueue((height, atPlace, at["id"], null, atKey, rowWork, true));
+                                buffers[s].Enqueue((height, atPlace, at["id"], atKey, rowWork, true, 0));
+                            }
+                            else if (sharedKeys.TryGetValue((s, atKey), out var known))
+                            {
+                                rowWork = RowUnit;
+                                buffers[s].Enqueue((height, atPlace, at["id"], atKey, rowWork, true, known));
                             }
                             else
                             {
+                                // A change to one row commits all the rows the source considers its peers,
+                                // including ones outside this run. Give shared keys the same turn as large
+                                // rows. Reserve a small row for every peer so all their passes still fit.
                                 reads.Next(sdb);
-                                var row = colls[s].FindById(at["id"]);
-                                RowsChosenFromForTests++;
-                                if (row == null) continue;
-                                var full = WorkOf(row);
+                                var rows = RowsUnder(colls[s], sources[s].Tag, atKey);
+                                RowsChosenFromForTests += rows.Count;
+                                if (rows.Count == 0) continue;
+                                var full = rows.Sum(WorkOf);
                                 reads.Took(full);
-                                if (full > LargeRowWork)
-                                {
-                                    rowWork = full / 8 + RowUnit;
-                                    buffers[s].Enqueue((height, atPlace, at["id"], null, KeyOf(row, sources[s].Tag), rowWork, true));
-                                }
-                                else
-                                {
-                                    rowWork = full;
-                                    buffers[s].Enqueue((height, atPlace, at["id"], row, null, rowWork, false));
-                                }
+                                if (rows.Count > 1) sharedKeys.Add((s, atKey), full);
+                                var pass = rows.Count > 1 || full > LargeRowWork;
+                                rowWork = pass ? RowUnit + Math.Min(full / 8, full - (long)rows.Count * RowUnit) : full;
+                                buffers[s].Enqueue((height, atPlace, at["id"], atKey, rowWork, pass, full));
                             }
                             held += rowWork;
                             ahead += rowWork;
@@ -1546,8 +1578,8 @@ namespace VerifiedXCore.Services
                         }
                         if (!stopped && listed.Count < limit) done[s] = true;  // fewer rows than asked for: none left
                     }
-                    (long Height, int Source, string Place)? lastTaken = null;
-                    while (work < allowance)
+                    Region stoppedAt = region;
+                    while (work <= allowance)                                // at the allowance itself: only to see whether a row is left
                     {
                         var next = -1;
                         for (var s = 0; s < sources.Count; s++)
@@ -1556,41 +1588,86 @@ namespace VerifiedXCore.Services
                             if (buffers[s].Count > 0 && (next < 0 || buffers[s].Peek().Height < buffers[next].Peek().Height)) next = s;
                         }
                         if (next < 0) return (new Region(region.From, Math.Max(upTo, region.To), null), true, work);
+                        if (work == allowance) break;
                         var item = buffers[next].Dequeue();
                         ahead -= item.Work;
-                        if (item.Pass) { passed.Add((next, item.RowId, item.Key)); RowsPassedForTests++; }
-                        else written.Add((item.Height, next, KeyOf(item.Row!, sources[next].Tag), item.Place, item.Work));
-                        lastTaken = (item.Height, next, item.Place);
+                        if (item.Pass) passed.Add((next, item.RowId, item.Key, item.Work, item.Weighs));
+                        else written.Add((next, item.Key));
+                        stoppedAt = new Region(region.From, item.Height - 1, (item.Height, sources[next].Tag, (BsonValue)item.Place));
                         work += item.Work;
+                        if (shared == null && work >= shareFrom) shared = (stoppedAt, written.Count, passed.Count, work);
                     }
-                    var stop = lastTaken!.Value;
-                    return (new Region(region.From, stop.Height - 1, (stop.Height, sources[stop.Source].Tag, (BsonValue)stop.Place)), false, work);
+                    return (stoppedAt, false, work);
                 }
 
-                // The budget: when rows are behind, the run of the block before first, up to three quarters of it; then the
+                // Every pass pays part of its key's cost. The weight on each is the whole
+                // group, so count it once. If only the index was read, get the current weight.
+                long? RestOfPassed(long left)
+                {
+                    if (passed.Count == 0) return 0;
+                    var keys = new SortedDictionary<(int Source, BsonValue Key), (long Counted, long Weighs)>(byKey);
+                    foreach (var (s, _, key, counted, weighs) in passed)
+                    {
+                        keys.TryGetValue((s, key), out var was);
+                        keys[(s, key)] = (was.Counted + counted, Math.Max(was.Weighs, weighs));
+                    }
+                    var rest = keys.Values.Sum(k => Math.Max(0, k.Weighs - k.Counted));
+                    foreach (var (at, k) in keys)
+                    {
+                        if (rest > left) return null;
+                        if (k.Weighs > 0) continue;
+                        reads.Next(sources[at.Source].Db()!);
+                        var rows = RowsUnder(colls[at.Source], sources[at.Source].Tag, at.Key);
+                        RowsChosenFromForTests += rows.Count;
+                        var now = rows.Sum(WorkOf);
+                        reads.Took(now);
+                        rest += Math.Max(0, now - k.Counted);
+                    }
+                    return rest <= left ? rest : null;
+                }
+
+                // The budget: the block before first. When all its rows fit, those passed counted as they weigh, they are all
+                // folded now, so such a block adds nothing to what is left, whatever its rows are and whatever is behind; and what is
+                // behind, rows and Pending keys, gets a quarter of the budget at least, on top when the block leaves less. When they
+                // do not and rows are behind, its run goes back to where it had used three quarters of the budget; then the
                 // backlog, shared among its gaps, the earliest first, what one leaves going to the next; then the run of the block
                 // before again with what is left. So one large backlog neither holds back the rows written after it nor, behind
                 // another, those written before.
                 var cursors = regions.ToList();
                 var exhausted = new bool[regions.Count];
                 long spent = 0;
-                void Take(int r, long allowance)
+                void Take(int r, long allowance, long shareFrom = long.MaxValue)
                 {
                     if (allowance <= 0 || exhausted[r]) return;
                     var upTo = r + 1 < regions.Count ? regions[r + 1].From - 1 : height;
                     if (cursors[r].To >= upTo) { exhausted[r] = true; return; }
-                    var (cursor, isDone, work) = Run(cursors[r], upTo, allowance);
+                    var (cursor, isDone, work) = Run(cursors[r], upTo, allowance, shareFrom);
                     (cursors[r], exhausted[r]) = (cursor, isDone);
                     spent += work;
                 }
                 var newest = regions.Count - 1;
-                Take(newest, FoldBudget - (newest > 0 ? Math.Max(1, FoldBudget / 4) : 0));
+                long budget = FoldBudget;
+                var quarter = Math.Max(1, FoldBudget / 4);
+                Take(newest, budget, newest > 0 ? budget - quarter : long.MaxValue);
+                var foldedNow = 0;                                           // the rows passed that this fold folds all the same, the first ones
+                if (exhausted[newest] && RestOfPassed(budget - spent) is { } rest)
+                {
+                    (foldedNow, spent) = (passed.Count, spent + rest);
+                    budget = Math.Max(budget, spent + quarter);
+                }
+                else if (shared is { } back)
+                {
+                    written.RemoveRange(back.Written, written.Count - back.Written);
+                    passed.RemoveRange(back.Passed, passed.Count - back.Passed);
+                    (cursors[newest], exhausted[newest], spent) = (back.Cursor, false, back.Work);
+                }
                 for (var r = 0; r < newest; r++)
                 {
                     var gapsLeft = newest - r;
-                    Take(r, (FoldBudget - spent + gapsLeft - 1) / gapsLeft);
+                    Take(r, (budget - spent + gapsLeft - 1) / gapsLeft);
                 }
-                Take(newest, FoldBudget - spent);
+                Take(newest, budget - spent);
+                RowsPassedForTests += passed.Count;
                 reads.End();                                                 // before the fold's own transaction begins
                 // A run whose gap is all folded is joined to the next.
                 var merged = new List<Region>();
@@ -1602,13 +1679,13 @@ namespace VerifiedXCore.Services
                 // With budget left, the Pending entries in their order (Queued), read through its index a page at a time: as many
                 // as what is left could fold were each row still large, the next page from after the last entry read, while budget
                 // is left. A key folded so and written again is Pending again. Not those passed in this block.
-                var passedNow = passed.Select(p => LaterId(sources[p.Source].Tag, p.RowId, p.Key!, own)).ToHashSet(StringComparer.Ordinal);
+                var passedNow = passed.Select(p => LaterId(sources[p.Source].Tag, p.RowId, p.Key, own)).ToHashSet(StringComparer.Ordinal);
                 var readAfter = "";
                 List<BsonDocument> NextPending()
                 {
-                    if (spent >= FoldBudget) return new List<BsonDocument>();
+                    if (spent >= budget) return new List<BsonDocument>();
                     var page = later.Query().Where(BsonExpression.Create("Queue > @0", readAfter)).OrderBy("Queue")
-                        .Limit((int)Math.Max(1, (FoldBudget - spent) / (LargeRowWork + 1) + 1)).ToList();
+                        .Limit((int)Math.Max(1, (budget - spent) / (LargeRowWork + 1) + 1)).ToList();
                     RowsChosenFromForTests += page.Count;
                     if (page.Count > 0) readAfter = page[^1]["Queue"].AsString;
                     return page;
@@ -1626,7 +1703,9 @@ namespace VerifiedXCore.Services
                 var began = d.BeginTrans();
                 try
                 {
-                    // Folds a key's element from its rows now; the rows' work. The rows read are left in lastRows.
+                    // Several passed rows can share a key. The first fold reads every row under it.
+                    // Keep only the ids still large for the later entries, never the rows themselves.
+                    var multiple = new SortedDictionary<(int Source, BsonValue Key), HashSet<string>>(byKey);
                     IReadOnlyList<BsonDocument> lastRows = Array.Empty<BsonDocument>();
                     long Fold(int source, ILiteCollection<BsonDocument> coll, BsonValue taken, BsonDocument? defaults)
                     {
@@ -1637,6 +1716,7 @@ namespace VerifiedXCore.Services
                         var rows = RowsUnder(coll, tag, taken);
                         RowsFoldReadForTests += rows.Count;
                         lastRows = rows;
+                        if (rows.Count > 1) multiple[(source, taken)] = LargeIds(rows);
                         var rowsWork = rows.Sum(WorkOf);
                         reads.Took(rowsWork);
                         var key = SpelledAs(tag, taken, rows, defaults);
@@ -1668,36 +1748,17 @@ namespace VerifiedXCore.Services
                         return rowsWork;
                     }
 
-                    // The key of every row taken, a key again for each row of it (as the update from the fold height): what is left
-                    // the next block's fold goes on with, from where each run stopped.
                     var byTag = new Dictionary<int, (ILiteCollection<BsonDocument> Coll, BsonDocument? Defaults)>();
-                    // A key's rows are read whole when it is folded, all those the collation takes as one key together: so such
-                    // a key is folded once (the rows do not change within the fold), and what its rows cost beyond what the rows
-                    // taken were charged is charged too, leaving that much less to spare.
-                    var groups = new Dictionary<int, SortedDictionary<BsonValue, (long Charged, bool Folded)>>();
-                    foreach (var (_, s, key, _, work) in written)
-                    {
-                        if (!groups.TryGetValue(s, out var ofSource))
-                        {
-                            var collation = collations[s];
-                            groups[s] = ofSource = new SortedDictionary<BsonValue, (long, bool)>(Comparer<BsonValue>.Create((a, b) => collation.Compare(a, b)));
-                        }
-                        var charged = (ofSource.TryGetValue(key, out var was) ? was.Charged : 0) + work;
-                        ofSource[key] = (charged, false);
-                    }
-                    foreach (var (_, s, key, _, _) in written)
+                    // Only single-row keys whose whole cost the run paid are folded directly.
+                    foreach (var (s, key) in written)
                     {
                         var tag = sources[s].Tag;
-                        var group = groups[s];
-                        if (group[key].Folded) continue;
                         if (!byTag.TryGetValue(s, out var src))
                         {
                             var sdb = sources[s].Db()!;
                             byTag[s] = src = (Source(sdb, sources[s].Coll, tag), CheckpointCommitment.DefaultFields(tag, sdb));
                         }
-                        var read = Fold(s, src.Coll, key, src.Defaults);
-                        spent += Math.Max(0, read - group[key].Charged);
-                        group[key] = (group[key].Charged, true);
+                        Fold(s, src.Coll, key, src.Defaults);
                     }
                     // The later entries, each change kept beside it for taking the fold back.
                     void Drop(string id)
@@ -1715,37 +1776,54 @@ namespace VerifiedXCore.Services
                         undo.Insert(new BsonDocument { ["Fold"] = seq, ["N"] = entries++, ["Coll"] = LaterCollection, ["Id"] = id, ["Old"] = was == null ? BsonValue.Null : was });
                         later.Upsert(Queued(entry));
                     }
-                    foreach (var (s, rowId, key) in passed)
+                    // Folds the key of a row passed, in this fold or before; its rows' work.
+                    long FoldPassed(int s, BsonDocument e)
                     {
-                        var id = LaterId(sources[s].Tag, rowId, key!, own);
-                        var was = later.FindById(id);
-                        var state = was?["State"].AsInt32 ?? LaterState.Idle;
-                        if (state is LaterState.Pending or LaterState.PendingAgain) continue;          // Pending already
-                        Note(new BsonDocument
+                        if (!byTag.TryGetValue(s, out var src))
                         {
-                            ["_id"] = id, ["Tag"] = sources[s].Tag, ["RowId"] = rowId, ["Key"] = key!,
-                            ["State"] = state == LaterState.Folded ? LaterState.PendingAgain : LaterState.Pending, ["Since"] = height,
-                        });
+                            var sdb = sources[s].Db()!;
+                            byTag[s] = src = (Source(sdb, sources[s].Coll, sources[s].Tag), CheckpointCommitment.DefaultFields(sources[s].Tag, sdb));
+                        }
+                        var at = (Source: s, Key: e["Key"]);
+                        var work = multiple.ContainsKey(at) ? 0 : Fold(s, src.Coll, at.Key, src.Defaults);
+                        LaterFoldedForTests++;
+                        // Each passed row keeps its own entry even when the key was already folded.
+                        var large = multiple.TryGetValue(at, out var ids)
+                            ? ids.Contains(CheckpointCommitment.Canonical(e["RowId"]))
+                            : StillLarge(lastRows, e);
+                        if (large) Note(new BsonDocument(e.ToDictionary(x => x.Key, x => x.Value)) { ["State"] = LaterState.Folded });
+                        else Drop(e["_id"].AsString);
+                        return work;
                     }
+                    BsonDocument Entry(int i)
+                    {
+                        var (s, rowId, key, _, _) = passed[i];
+                        return new BsonDocument { ["_id"] = LaterId(sources[s].Tag, rowId, key, own), ["Tag"] = sources[s].Tag, ["RowId"] = rowId, ["Key"] = key, ["Since"] = height };
+                    }
+                    // The whole cost of these keys has been charged. Fold them before the
+                    // queue so an older entry for a sibling advances without paying twice.
+                    for (var i = 0; i < foldedNow; i++) FoldPassed(passed[i].Source, Entry(i));
                     for (var page = fromLater; page.Count > 0; page = NextPending())
                     {
                         foreach (var e in page)
                         {
-                            if (spent >= FoldBudget) break;
+                            if (spent >= budget) break;
                             if (passedNow.Contains(e["_id"].AsString)) continue;
                             var s = sources.FindIndex(x => x.Tag == e["Tag"].AsString);
                             if (s < 0) continue;
-                            if (!byTag.TryGetValue(s, out var src))
-                            {
-                                var sdb = sources[s].Db()!;
-                                byTag[s] = src = (Source(sdb, sources[s].Coll, sources[s].Tag), CheckpointCommitment.DefaultFields(sources[s].Tag, sdb));
-                            }
-                            spent += Fold(s, src.Coll, e["Key"], src.Defaults);
-                            LaterFoldedForTests++;
-                            // An entry whose row is gone, or is no longer large, is dropped; another is Folded this epoch.
-                            if (StillLarge(lastRows, e)) Note(new BsonDocument(e.ToDictionary(x => x.Key, x => x.Value)) { ["State"] = LaterState.Folded });
-                            else Drop(e["_id"].AsString);
+                            spent += FoldPassed(s, e);
                         }
+                    }
+                    // Give the remaining passes what is left after the queue.
+                    for (var i = foldedNow; i < passed.Count; i++)
+                    {
+                        var (s, _, _, counted, _) = passed[i];
+                        var e = Entry(i);
+                        if (spent < budget) { spent += Math.Max(0, FoldPassed(s, e) - counted); continue; }
+                        var state = later.FindById(e["_id"])?["State"].AsInt32 ?? LaterState.Idle;
+                        if (state is LaterState.Pending or LaterState.PendingAgain) continue;          // Pending already
+                        e["State"] = state == LaterState.Folded ? LaterState.PendingAgain : LaterState.Pending;
+                        Note(e);
                     }
                     var to = merged[0].To;
                     var stop = merged[0].Partial;

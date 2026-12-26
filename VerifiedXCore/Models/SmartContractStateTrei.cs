@@ -21,6 +21,12 @@ namespace VerifiedXCore.Models
         };
     }
 
+    /// <summary>
+    /// What a list of contracts goes by to pick those it shows (<see cref="SmartContractStateTrei.GetSmartContractHolding"/>). TimesTakenBack and
+    /// AppliedThrough: those of the state (StateData), as they were before it was read.
+    /// </summary>
+    internal sealed record SmartContractHolding(string SmartContractUID, string OwnerAddress, string? NextOwner, bool? IsToken, long LastModifiedHeight, long TimesTakenBack, long AppliedThrough);
+
     public class SmartContractStateTrei
     {
         public long Id { get; set; }
@@ -120,6 +126,21 @@ namespace VerifiedXCore.Models
         }
 
         /// <summary>
+        /// Who holds the contract, who gets it next, whether it is a token and when it was last changed, of the same document as <see cref="GetSmartContractHeader"/>: for
+        /// who goes over any number of contracts to pick a few. The code can be most of a megabyte, and is not built here.
+        /// </summary>
+        internal static SmartContractHolding? GetSmartContractHolding(string smartContractUID)
+        {
+            var scs = GetSCST();
+            if (scs == null || smartContractUID == null) return null;
+            var takenBack = StateData.TimesTakenBack; // before the row is read, and in this order
+            var applied = StateData.StateAppliedThrough;
+            var h = scs.Query().Where(x => x.SmartContractUID == smartContractUID).OrderBy(x => x.Id)
+                .Select(x => new { x.SmartContractUID, x.OwnerAddress, x.NextOwner, x.IsToken, x.LastModifiedHeight }).FirstOrDefault();
+            return h == null ? null : new SmartContractHolding(h.SmartContractUID, h.OwnerAddress, h.NextOwner, h.IsToken, h.LastModifiedHeight, takenBack, applied);
+        }
+
+        /// <summary>
         /// The indexes (name and expression) contracts are read by in the order they were last changed (<see cref="ChangeOrder"/>): an
         /// owner's, a token owner's, a minter's, and those that keep a ledger in their document.
         /// </summary>
@@ -136,11 +157,13 @@ namespace VerifiedXCore.Models
         /// <summary>
         /// The index (name and expression) of the contracts that keep a ledger in their document by the addresses its rows name. One with
         /// more rows than <see cref="MostRowsNamed"/> has the key <see cref="ManyRows"/> instead, which is no address: a write compares each
-        /// of a contract's keys with every other. A text that is no address has no key, as in <see cref="ChangeOrder.IndexBy"/>.
+        /// of a contract's keys with every other. A text that is no address has no key, as in <see cref="ChangeOrder.IndexBy"/>. The database
+        /// reads the text of each index again at every look-up of a contract, and this one is the longest: one condition, not one each for the
+        /// characters and the length. (The last of it keeps out a text that ends in a line break, which $ alone lets pass.)
         /// </summary>
-        internal const string NamedIndexName = "NamedInLedger";
+        internal const string NamedIndexName = "NamedInItsLedger";
         internal static readonly string NamedIndexExpression = $"ITEMS(IIF(COUNT($.SCStateTreiTokenizationTXes[*]) > {MostRowsNamed}, ['{ManyRows}'], ARRAY(FILTER("
-            + "CONCAT($.SCStateTreiTokenizationTXes[*].FromAddress, $.SCStateTreiTokenizationTXes[*].ToAddress) => IS_MATCH(@, '[^0-9A-Za-z]') = false AND LENGTH(@) > 0 AND LENGTH(@) <= 128))))";
+            + "CONCAT($.SCStateTreiTokenizationTXes[*].FromAddress, $.SCStateTreiTokenizationTXes[*].ToAddress) => IS_MATCH(@, '^[0-9A-Za-z]{1,128}(?![^0-9A-Za-z])$')))))";
         internal const string ManyRows = "+";
         internal const int MostRowsNamed = 16;
 
@@ -227,6 +250,17 @@ namespace VerifiedXCore.Models
             var row = scs.Query().Where(x => x.SmartContractUID == smartContractUID).OrderBy(x => x.Id)
                 .Select(x => new { x.PurchaseKeys }).FirstOrDefault();
             return row?.PurchaseKeys?.Count ?? 0;
+        }
+
+        /// <summary>Whom a contract is being sold to (null when no sale is in progress) and the purchase key of that sale, read without its ledger; null when there is no contract.</summary>
+        internal static (string? Buyer, string? Key)? GetSale(string smartContractUID)
+        {
+            var scs = GetSCST();
+            if (scs == null || smartContractUID == null) return null;
+            var row = scs.Query().Where(x => x.SmartContractUID == smartContractUID).OrderBy(x => x.Id)
+                .Select(x => new { x.IsLocked, x.NextOwner, x.SaleKey }).FirstOrDefault();
+            if (row == null) return null;
+            return row.IsLocked ? (row.NextOwner, row.SaleKey) : (null, null);
         }
 
         /// <summary>Where the contract's files are and their checksums (nulls when there is no contract), read without its ledger.</summary>

@@ -36,6 +36,21 @@ namespace VerifiedXCore.Bitcoin.Services
         internal const string TestnetContract = "0xF683163F8B1f7EC5bE070D9ad949C252Fb9ADfBc";
         internal const string DevnetContract = "0xcb19DFF4Fa8B0B02D5551B2DB801f8814b976D0D";
 
+        /// <summary>
+        /// Every address Core itself has written into a new config.txt on a test network. A test network's contract was replaced several times,
+        /// and a devnet node's file is written before the network's name is in it. So on a test network one of these is not the operator's choice.
+        /// Each is written out here, the present ones too, so that it stays when the constant above names another.
+        /// </summary>
+        private static readonly HashSet<string> WrittenOnTestNetworks = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "0xF683163F8B1f7EC5bE070D9ad949C252Fb9ADfBc", "0xcb19DFF4Fa8B0B02D5551B2DB801f8814b976D0D",
+            "0x0000000000000000000000000000000000000000", "0xd2bB4BdA89A23c63eaaD464F15658845a2114Ffa",
+            "0x1154DDB476A38c01A389E1324121E15Df6703D19", "0x3669EE313f9Aa14b9eBb787DfdB0E97Ca67A0510",
+            "0x08f21A694e3Bd1daBC3Ba26Ef8177A410Be6f562", "0x9B067738b2Dd3ECC9A315ACf6a1701196888eE19",
+            "0x19e41519CE1Dbe9cED703E406B8a6C728D2B7a30", "0x9a922F72d5F3c51690C76eACaeBB25258e71b538",
+            "0x4798D1A558052c06e6432115ACF0Ef10C34a8DbC", "0x4AEA219993cF1B0f8a7FC1CEb61242D33689f784",
+        };
+
         /// <summary>This network's: what a new config.txt names, and what <see cref="LoadConfig"/> takes where an older one names none.</summary>
         internal static string DefaultContractAddress => !Globals.IsTestNet ? MainnetContract : Globals.IsCustomTestNet ? DevnetContract : TestnetContract;
 
@@ -184,8 +199,9 @@ namespace VerifiedXCore.Bitcoin.Services
         public static void LoadConfig()
         {
             // The line was first written to a new config.txt with 6.0. A node set up before that has none, and as a validator it would
-            // never sign, nor get on the Base list, until its operator added it. An address the operator wrote is not touched.
-            if (!IsBridgeConfigured) ContractAddress = DefaultContractAddress;
+            // never sign, nor get on the Base list, until its operator added it. So it is on a test network with an address Core wrote for
+            // an earlier contract. An address the operator wrote is not touched.
+            if (!IsBridgeConfigured || (Globals.IsTestNet && WrittenOnTestNetworks.Contains(ContractAddress))) ContractAddress = DefaultContractAddress;
             Globals.VBTCbContractAddress = ContractAddress.Trim();
             // A provider setting the configuration left out takes one of the network's default providers, so a node
             // whose config.txt names one provider (or none) still has three to ask. Nothing is written to config.txt.

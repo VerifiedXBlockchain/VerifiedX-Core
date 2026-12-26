@@ -141,6 +141,43 @@ namespace VerifiedXCore.Tests
             Assert.Equal(own, Started("BaseBridgeV2Contract=" + own));
         }
 
+        /// <summary>
+        /// An address Core itself wrote into a test network's config.txt, for a contract that was replaced since or before it could know which of the two
+        /// networks it is on, is not the operator's choice: the node takes its network's contract now. On mainnet every address in the file is kept.
+        /// </summary>
+        [Theory]
+        [InlineData("0xd2bB4BdA89A23c63eaaD464F15658845a2114Ffa")]
+        [InlineData("0x1154DDB476A38c01A389E1324121E15Df6703D19")]
+        [InlineData("0x3669EE313f9Aa14b9eBb787DfdB0E97Ca67A0510")]
+        [InlineData("0x08f21A694e3Bd1daBC3Ba26Ef8177A410Be6f562")]
+        [InlineData("0x9B067738b2Dd3ECC9A315ACf6a1701196888eE19")]
+        [InlineData("0x19e41519CE1Dbe9cED703E406B8a6C728D2B7a30")]
+        [InlineData("0x9a922F72d5F3c51690C76eACaeBB25258e71b538")]
+        [InlineData("0x4798D1A558052c06e6432115ACF0Ef10C34a8DbC")]
+        [InlineData("0x4AEA219993cF1B0f8a7FC1CEb61242D33689f784")]
+        [InlineData("0xF683163F8B1f7EC5bE070D9ad949C252Fb9ADfBc")]
+        [InlineData("0xcb19DFF4Fa8B0B02D5551B2DB801f8814b976D0D")]
+        [InlineData("0x0000000000000000000000000000000000000000")]
+        public void AnAddressCoreWroteOnATestNetwork_GivesWayToTheNetworksOwn(string written)
+        {
+            string Started(bool testNet, params string[] more)
+            {
+                (Globals.IsTestNet, Globals.IsCustomTestNet) = (testNet, false);                               // as the process starts, before the file is read
+                BaseBridgeService.ContractAddress = "";
+                var file = string.Join(Environment.NewLine, new[] { "Port=3338", "TestNet=" + testNet.ToString().ToLowerInvariant() }.Concat(more));
+                File.WriteAllText(ConfigFile, file);
+                StartNode();
+                Assert.Equal(file, File.ReadAllText(ConfigFile));
+                Assert.Equal(BaseBridgeService.ContractAddress, Globals.VBTCbContractAddress);
+                return BaseBridgeService.ContractAddress;
+            }
+            Assert.Equal("0xF683163F8B1f7EC5bE070D9ad949C252Fb9ADfBc", Started(true, "BaseBridgeContract=" + written));
+            Assert.Equal("0xF683163F8B1f7EC5bE070D9ad949C252Fb9ADfBc", Started(true, "BaseBridgeV2Contract=" + written.ToLowerInvariant()));
+            Assert.Equal("0xcb19DFF4Fa8B0B02D5551B2DB801f8814b976D0D", Started(true, "BaseBridgeContract=" + written, "TestNetName=marigold"));
+            Assert.True(Globals.IsCustomTestNet);
+            Assert.Equal(written, Started(false, "BaseBridgeContract=" + written));
+        }
+
         [Fact]
         public void TheProvidersAnOperatorWrote_AreKept_AndOnlyTheOnesLeftOutAreFilledIn()
         {

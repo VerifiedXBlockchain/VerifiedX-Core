@@ -828,13 +828,13 @@ namespace VerifiedXCore.P2P
                             if (!isTxStale)
                             {
                                 var twSkipVerify = txReceived.TransactionType == TransactionType.TKNZ_WD_OWNER ? true : false;
-                                var txResult = !twSkipVerify ? await TransactionValidatorService.VerifyTX(txReceived) : await TransactionValidatorService.VerifyTX(txReceived, false, false, true); //sends tx to connected peers
-                                if (txResult.Item1 == false)
+                                var received = await TransactionData.AdmitReceived(txReceived, mempool, twSkipVerify); //sends tx to connected peers
+                                if (received.Verified == false)
                                 {
                                     EvidenceAdmission.PenaliseRelayer(GetIP(Context), txReceived, evidenceVerdict, "P2PValidatorServer.SendTxToMempoolVals()");
                                     try
                                     {
-                                        TransactionData.RemoveRefusedFromPool(mempool, txReceived, txResult.Item2); // only the row identical to this copy
+                                        TransactionData.RemoveRefusedFromPool(mempool, txReceived, received.Why); // only the row identical to this copy
                                     }
                                     catch (Exception ex)
                                     {
@@ -842,13 +842,7 @@ namespace VerifiedXCore.P2P
                                     }
                                     return "TFVP";
                                 }
-                                var dblspndChk = await TransactionData.DoubleSpendReplayCheck(txReceived);
-                                var isCraftedIntoBlock = await TransactionData.HasTxBeenCraftedIntoBlock(txReceived);
-                                var rating = await TransactionRatingService.GetTransactionRating(txReceived);
-                                txReceived.TransactionRating = rating;
-
-                                if (txResult.Item1 == true && dblspndChk == false && isCraftedIntoBlock == false && rating != TransactionRating.F
-                                    && MempoolEvictionUtility.TryAdmitAndInsert(txReceived, mempool))
+                                if (received.Admitted)
                                 {
                                 
                                 // HAL-16 Fix: Broadcast guard - check if we should broadcast
@@ -952,25 +946,19 @@ namespace VerifiedXCore.P2P
                         var isTxStale = await TransactionData.IsTxTimestampStale(txReceived);
                         if (!isTxStale)
                         {
-                            var txResult = await TransactionValidatorService.VerifyTX(txReceived);
-                            if (!txResult.Item1)
+                            var received = await TransactionData.AdmitReceived(txReceived, mempool);
+                            if (!received.Verified)
                             {
                                 EvidenceAdmission.PenaliseRelayer(GetIP(Context), txReceived, evidenceVerdict, "P2PValidatorServer.SendTxToMempoolVals()");
                                 try
                                 {
-                                    TransactionData.RemoveRefusedFromPool(mempool, txReceived, txResult.Item2); // only the row identical to this copy
+                                    TransactionData.RemoveRefusedFromPool(mempool, txReceived, received.Why); // only the row identical to this copy
                                 }
                                 catch { }
 
                                 return "TFVP";
                             }
-                            var dblspndChk = await TransactionData.DoubleSpendReplayCheck(txReceived);
-                            var isCraftedIntoBlock = await TransactionData.HasTxBeenCraftedIntoBlock(txReceived);
-                            var rating = await TransactionRatingService.GetTransactionRating(txReceived);
-                            txReceived.TransactionRating = rating;
-
-                            if (txResult.Item1 == true && dblspndChk == false && isCraftedIntoBlock == false && rating != TransactionRating.F
-                                    && MempoolEvictionUtility.TryAdmitAndInsert(txReceived, mempool))
+                            if (received.Admitted)
                             {
                                 
                                 // HAL-16 Fix: Broadcast guard - check if we should broadcast

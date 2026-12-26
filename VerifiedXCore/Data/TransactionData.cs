@@ -407,12 +407,19 @@ namespace VerifiedXCore.Data
                     LogUtility.Log($"[Mempool] Not adding {transaction.Hash}: {waits}", "TransactionData.AddToPool()");
                     return false;
                 }
+                if (MempoolNullifierTracker.ClaimForPool(transaction) is { } spent)
+                {
+                    LogUtility.Log($"[Mempool] Not adding {transaction.Hash}: {spent}", "TransactionData.AddToPool()");
+                    return false;
+                }
                 if (TransactionPool.InsertSafe(transaction) == null)
                     return false;
-                MempoolSizeUtility.ReadAhead(transaction);
-                VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(transaction);
-                VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.DropCopiesReplacedBy(transaction);
-                MempoolEvictionUtility.GiveWayToRecover(transaction, TransactionPool);
+                MempoolEvictionUtility.OnceItWaits(transaction,
+                    () => MempoolEvictionUtility.NoteArrival(transaction),
+                    () => MempoolSizeUtility.ReadAhead(transaction),
+                    () => VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(transaction),
+                    () => VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.DropCopiesReplacedBy(transaction),
+                    () => MempoolEvictionUtility.GiveWayToRecover(transaction, TransactionPool));
                 return true;
             }
         }
@@ -668,12 +675,7 @@ namespace VerifiedXCore.Data
         /// </summary>
         public static int RemoveRefusedFromPool(LiteDB.ILiteCollection<Transaction> mempool, Transaction received, string? verdict = null)
         {
-            var removed = 0;
-            foreach (var row in mempool.Find(x => x.Hash == received.Hash && x.Signature == received.Signature).ToList())
-            {
-                if (SameHashedFields(row, received) && mempool.DeleteSafe(row.Id))
-                    removed++;
-            }
+            var removed = RowsIdenticalTo(received, mempool).Count(row => mempool.DeleteSafe(row.Id));
             if (removed > 0)
             {
                 ReleasePrivateMempoolNullifiersForTx(received.Hash);
@@ -681,6 +683,9 @@ namespace VerifiedXCore.Data
             }
             return removed;
         }
+
+        private static List<Transaction> RowsIdenticalTo(Transaction received, LiteDB.ILiteCollection<Transaction> mempool) =>
+            mempool.Find(x => x.Hash == received.Hash && x.Signature == received.Signature).ToList().Where(row => SameHashedFields(row, received)).ToList();
 
         // Field by field and case-sensitive: the hash preimage concatenates fields without separators, so two transactions
         // can share it, and the mempool lookup ignores case.
@@ -1842,16 +1847,13 @@ namespace VerifiedXCore.Data
         /// Why a transaction would be dropped by every peer for overspending, alone or together with its sender's
         /// transactions already waiting in the mempool; null when it would not. The check peers make on receipt
         /// (<see cref="OverspendWithWaiting"/>, which DoubleSpendReplayCheck asks too), for a route that submits a
-        /// transaction signed elsewhere: without it the route answered "broadcast" for a transaction nobody kept.
+        /// transaction signed elsewhere: without it the route answered "broadcast" for a transaction nobody kept. It throws
+        /// when this node can not read what it judges by: that says nothing of the transaction.
         /// </summary>
         public static string? PendingOverspendReason(Transaction tx)
         {
-            try
-            {
-                var pool = GetPool();
-                return OverspendWithWaiting(tx, WaitingRows(pool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash), pool);
-            }
-            catch { return null; }
+            var pool = GetPool();
+            return OverspendWithWaiting(tx, WaitingRows(pool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash), pool);
         }
 
         /// <summary>
@@ -1874,6 +1876,7 @@ namespace VerifiedXCore.Data
                 var answer = await JudgeAndAdmit(tx, verified);
                 return answer.Refused != null && WasSubmitted(tx) ? (null, false) : answer;
             }
+            catch (Exception) when (WasSubmitted(tx)) { return (null, false); } // nor does a fault on the way make it unsent
             finally
             {
                 MempoolNullifierTracker.ReleaseClaimsIfNotPooled(tx.Hash); // refused: claims nothing
@@ -1883,19 +1886,27 @@ namespace VerifiedXCore.Data
         private static async Task<(string? Refused, bool Added)> JudgeAndAdmit(Transaction tx, Func<Task<string?>> verified)
         {
             var pool = GetPool();
-            for (var judged = 0; judged < MostSubmittedJudgements; judged++)
+            for (var judged = 0; judged < MostJudgements; judged++)
             {
                 // Read before anything is judged: what comes in from here on may not have been judged with.
-                var beside = OthersOfItsSender(tx, pool);
+                var mark = MempoolEvictionUtility.ArrivalMark;
                 if (await verified() is { } refused) return (refused, false);
                 tx.TransactionRating = await TransactionRatingService.GetTransactionRating(tx); // the node's own; one supplied by the caller is ignored
                 if (tx.TransactionRating == TransactionRating.F) return ("Transaction was rated F and cannot be added to the mempool.", false);
-                if (PendingOverspendReason(tx) is { } overspend) return (NotBroadcast(tx, overspend, pool), false);
+                try
+                {
+                    if (PendingOverspendReason(tx) is { } overspend) return (NotBroadcast(tx, overspend, pool), false);
+                }
+                catch (Exception ex)
+                {
+                    ErrorLogUtility.LogError($"{tx.Hash} could not be judged beside its sender's waiting transactions: {ex.Message}", "TransactionData.JudgeAndAdmit()");
+                    return ("Not broadcast: this node could not check it against this address's balance and waiting transactions just now. It was not sent. Submit it again.", false);
+                }
                 BeforeSubmittedAdmittedForTests?.Invoke();
                 lock (MempoolEvictionUtility.AdmitLock)
                 {
                     if (WasSubmitted(tx)) return (null, false);
-                    if (!OthersOfItsSender(tx, pool).IsSubsetOf(beside)) continue;
+                    if (MempoolEvictionUtility.CameInSince(tx, mark)) continue;
                     if (IsPoolConflict(tx)) return ("Transaction conflicts with one already in the mempool.", false);
                     return MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason) ? (null, true) : ($"Transaction was not admitted to the mempool: {reason}", false);
                 }
@@ -1904,15 +1915,68 @@ namespace VerifiedXCore.Data
         }
 
         /// <summary>Each judgement after the first follows another transaction of the sender's that got in, so this is not reached but by a sender that never stops.</summary>
-        private const int MostSubmittedJudgements = 100;
+        private const int MostJudgements = 100;
 
         /// <summary>Tests only: runs once a submitted transaction is judged, before it is put in the pool.</summary>
         internal static Action? BeforeSubmittedAdmittedForTests;
 
-        /// <summary>The hashes of its sender's other waiting transactions; none for one whose sender is a name that others share (the shielded pool's).</summary>
-        private static HashSet<string> OthersOfItsSender(Transaction tx, LiteDB.ILiteCollection<Transaction> pool) =>
-            LedgerIntegrityRules.ProposalCutSender(tx) == null ? new HashSet<string>()
-            : WaitingRows(pool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash).Select(x => x.Hash).ToHashSet(StringComparer.Ordinal);
+        /// <summary>What became of a transaction a peer sent (<see cref="AdmitReceived"/>).</summary>
+        /// <param name="Verified">The rules take it.</param>
+        /// <param name="Stands">So do its sender's waiting transactions, the blocks and its rating.</param>
+        /// <param name="Admitted">It is in the pool.</param>
+        /// <param name="Why">The reason when it is not.</param>
+        internal sealed record Received(bool Verified, bool Stands, bool Admitted, string Why);
+
+        /// <summary>
+        /// Judges a transaction a peer sent and puts it in the pool when it stands. Every path a peer's transaction comes in by goes
+        /// through here. It is judged beside its sender's waiting transactions, which can ask the network, and put in the pool under
+        /// the admission lock only when none of its sender's has come in since; when one has, it is judged again: two arriving at the
+        /// same moment were each judged without the other, and both waited although no block takes them together. As
+        /// <see cref="AdmitSubmitted"/> does for one submitted here. One that came in from another peer while it was judged waits
+        /// already, whatever came in after it, and is not judged again: its own arrival is no reason to, and a caller deletes the copy
+        /// that was refused.
+        /// </summary>
+        internal static async Task<Received> AdmitReceived(Transaction tx, LiteDB.ILiteCollection<Transaction> pool, bool twSkipVerify = false)
+        {
+            for (var judged = 0; judged < MostJudgements; judged++)
+            {
+                var mark = MempoolEvictionUtility.ArrivalMark; // before anything is judged
+                // Nothing the rules say of a plain payment depends on what waits: judged again, it is only compared with that.
+                if (judged == 0 || tx.TransactionType != TransactionType.TX)
+                {
+                    var (verified, why) = await TransactionValidatorService.VerifyTX(tx, false, false, twSkipVerify);
+                    if (!verified) return new(false, false, false, why);
+                }
+                BeforeReceivedComparedForTests?.Invoke();
+                var doubleSpend = await DoubleSpendReplayCheck(tx);
+                var crafted = await HasTxBeenCraftedIntoBlock(tx);
+                var rating = await TransactionRatingService.GetTransactionRating(tx);
+                tx.TransactionRating = rating;
+                if (doubleSpend || crafted || rating == TransactionRating.F)
+                {
+                    // Refused beside what waits by now, while its other copy is among that: what came in after that copy was judged
+                    // beside it, and says nothing against it (what the rules above refuse beside a waiting one, they refuse in either
+                    // order). One that is in a block by now goes out of the pool.
+                    lock (MempoolEvictionUtility.AdmitLock)
+                        if (!crafted && RowsIdenticalTo(tx, pool).Any()) return new(true, true, true, "");
+                    return new(true, false, false, $"Rating {rating}, DoubleSpend {doubleSpend}, Crafted {crafted}");
+                }
+                BeforeReceivedAdmittedForTests?.Invoke();
+                lock (MempoolEvictionUtility.AdmitLock)
+                {
+                    if (MempoolEvictionUtility.CameInSince(tx, mark) && !pool.Exists(x => x.Hash == tx.Hash)) continue;
+                    var admitted = MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason);
+                    return new(true, true, admitted, reason);
+                }
+            }
+            return new(true, true, false, "Other transactions of its sender kept coming in while it was judged.");
+        }
+
+        /// <summary>Tests only: runs once the rules took a transaction a peer sent, before it is compared with what waits.</summary>
+        internal static Action? BeforeReceivedComparedForTests;
+
+        /// <summary>Tests only: runs once a transaction a peer sent is judged, before it is put in the pool.</summary>
+        internal static Action? BeforeReceivedAdmittedForTests;
 
         /// <summary>
         /// Records and sends a transaction a raw route has put in the pool. It goes out whatever fails here (a waiting transaction

@@ -1,0 +1,356 @@
+using VerifiedXCore.Data;
+using VerifiedXCore.Models;
+using VerifiedXCore.Utilities;
+
+namespace VerifiedXCore.Services
+{
+    /// <summary>
+    /// Two thirds of the electors say that the term of the committee in office ends with the block before
+    /// <see cref="EndsAt"/>. It names a checkpoint every node holds, not the tip: the tip of a committee that goes on making
+    /// blocks is another one by the time the signatures are together.
+    /// </summary>
+    public sealed class TermEndOrder
+    {
+        /// <summary>The height of the checkpoint it was signed at.</summary>
+        public long Checkpoint { get; set; }
+        /// <summary>The hash of the block there.</summary>
+        public string CheckpointHash { get; set; } = "";
+        /// <summary>The first block the committee no longer makes (<see cref="TermEnd.EndsAtFor"/>).</summary>
+        public long EndsAt { get; set; }
+        [JsonBound(ListSize.Validators)]
+        public List<RecordSignature> Signatures { get; set; } = new();
+    }
+
+    /// <summary>
+    /// The early end of a committee's term: the rules. A validator that holds the proof that the committee keeps finality
+    /// standing still acknowledges it no more, and a committee that lost two thirds of the validators stands down; the chain stalls and
+    /// the electors choose another (VreeElection). One that runs altered software goes on instead, and as its chain never
+    /// stalls no election opens. So the electors end its term themselves, at a block that is still ahead: from there every
+    /// node takes only a block that carries an election, the chain stands still for whoever holds the order, and the
+    /// ordinary emergency election follows.
+    ///
+    /// <list type="bullet">
+    /// <item><b>No new power.</b> The same two thirds of the same electors can replace a stalled committee today.</item>
+    /// <item><b>No block means anything else.</b> The first block after the term carries an ordinary election and is valid by
+    /// the rules every node has. An order decides which valid branch a node follows, as fork choice does; it is never read
+    /// to judge what a block does.</item>
+    /// <item><b>Sooner where the chain stalls sooner.</b> From the moment an order stands nothing the committee shows keeps the electors
+    /// from replacing it (<see cref="IsReplaced"/>), so stopping short of the end puts nothing off.</item>
+    /// <item><b>Never below a final block.</b> An order whose end is at or below one counts for nothing.</item>
+    /// <item><b>Never for good.</b> A node that waited <see cref="WaitsSeconds"/> for the election gives the order up and follows the chain again.</item>
+    /// </list>
+    /// The network side is TermEndService.
+    /// </summary>
+    public static class TermEnd
+    {
+        /// <summary>How long a node waits at the end of a term for the election before it gives the order up.</summary>
+        public const long WaitsSeconds = 1_800;
+        /// <summary>The orders a node keeps, the newest: one it no longer needs itself is still served to a node that does.</summary>
+        internal const int MostKept = 16;
+        public const string Collection = "rsrv_term_end_orders";
+        /// <summary>This node's own clock, in seconds: it only goes forward. Test seam.</summary>
+        internal static Func<long> Seconds = () => Environment.TickCount64 / 1000;
+
+        /// <summary>An order this node keeps.</summary>
+        public sealed class KeptOrder
+        {
+            [LiteDB.BsonId] public string Id { get; set; } = "";
+            public long Checkpoint { get; set; }
+            /// <summary>This node waited for the election in vain, and follows the chain past the order.</summary>
+            public bool GivenUp { get; set; }
+            public TermEndOrder Order { get; set; } = new();
+        }
+
+        /// <summary>Whether a term may be ended at a height (Globals.EarlyTermEndHeight).</summary>
+        public static bool Active(long endsAt) => endsAt >= Globals.EarlyTermEndHeight;
+
+        /// <summary>
+        /// Where an order for a checkpoint ends the term: two checkpoints after the one it names has its votes. The signatures are
+        /// asked for in the first one and a half (<see cref="SignRefusal"/>), so the order is with the nodes before the
+        /// chain is there, and a node it reached later has a few blocks to take back, not a day's.
+        /// </summary>
+        public static long EndsAtFor(long checkpoint) => checkpoint + Globals.FinalityVoteDelayBlocks + 2 * Globals.FinalityEpochBlocks;
+
+        /// <summary>The text an elector signs.</summary>
+        public static string Text(long checkpoint, string checkpointHash) =>
+            $"VFX_TERM_END_V1|{ConsensusMessageFormatter.ChainIdAt(checkpoint)}|{checkpoint}|{checkpointHash.ToLowerInvariant()}|{EndsAtFor(checkpoint)}";
+
+        /// <summary>The term this chain's committee serves at a height, by the records its blocks carry; null where they do not say.</summary>
+        private static CasterMembershipRecord? TermAt(long height) =>
+            MembershipChain.RecordFor(height) is { } record ? VreeElection.TermOf(record, MembershipChain.BySeqAt(height)) : null;
+
+        /// <summary>Whether the committee of the block after the tip is still in the term it was in at <paramref name="checkpoint"/>: no election, rotation or reset since.</summary>
+        private static bool SameTerm(long checkpoint, long tip, out CasterMembershipRecord? term)
+        {
+            term = TermAt(checkpoint);
+            return term != null && TermAt(tip + 1)?.RecordSeq == term.RecordSeq;
+        }
+
+        // ── The electors ────────────────────────────────────────────────────────────────────────
+
+        /// <summary>Who signs an order for a checkpoint: the electors of an emergency election there, less those whose signature no longer counts.</summary>
+        internal sealed record Electors(VreeElection.ElectionEpoch Epoch, HashSet<string> Counted);
+        private sealed record KnownElectors((long Checkpoint, string Hash, long StateTakenBack) For, Electors Electors);
+        private static KnownElectors[] _electors = Array.Empty<KnownElectors>();
+
+        /// <summary>
+        /// The electors at a checkpoint of this chain: the seats in force there less the committee that made it, as for an election at a
+        /// stalled tip (VreeElection.EpochForStall). Null when this chain cannot say. The last few are kept, as every
+        /// request and every order asks.
+        /// </summary>
+        internal static Electors? ElectorsAt(long checkpoint, string checkpointHash)
+        {
+            var key = (checkpoint, checkpointHash, StateData.TimesTakenBack);
+            if (Array.Find(Volatile.Read(ref _electors), e => e.For == key) is { } known) return known.Electors;
+            var committee = MembershipChain.RecordFor(checkpoint)?.Casters.Select(c => c.Address).ToHashSet(StringComparer.Ordinal);
+            if (committee == null) return null;
+            // Read aside: a checkpoint lies below the tip, and the registry's window would lose the tip's blocks to it.
+            using var aside = Bitcoin.Services.VBTCValidatorRegistry.ReadingAside();
+            var epoch = VreeElection.EpochForStall(checkpoint, checkpointHash, committee);
+            if (epoch == null) return null;
+            var electors = new Electors(epoch, VreeElection.SignersCounted(epoch, checkpoint + 1));
+            Volatile.Write(ref _electors, _electors.Prepend(new KnownElectors(key, electors)).Take(4).ToArray());
+            return electors;
+        }
+
+        // ── Signing ─────────────────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// Why this validator does not sign the end of the term at <paramref name="checkpoint"/>, or null. It signs when it holds
+        /// the proof that the committee in office keeps finality standing still (Finality.CommitteeStopsFinality), while the
+        /// end is far enough ahead for the order to spread and before the term's own rotation opens. A signature given twice
+        /// for one checkpoint is the same one, and those for two checkpoints do not contradict each other: the earlier end counts.
+        /// </summary>
+        internal static string? SignRefusal(long checkpoint, string self, out Electors? electors)
+        {
+            electors = null;
+            var tip = Globals.LastBlock;
+            if (tip == null || !Globals.IsChainSynced || Globals.IsResyncing || Globals.IsBootstrapMode) return "this node does not follow the chain";
+            var endsAt = EndsAtFor(checkpoint);
+            if (!Active(endsAt)) return "a term is not ended early at this height";
+            if (checkpoint <= 0 || checkpoint % Globals.FinalityEpochBlocks != 0) return "no checkpoint";
+            if (tip.Height < checkpoint + Globals.FinalityVoteDelayBlocks || tip.Height > checkpoint + Globals.FinalityVoteDelayBlocks + Globals.FinalityEpochBlocks * 3 / 2) return $"not signed at tip {tip.Height}";
+            if (StateTreiStatusService.SlashDigestOutvoted() is { } outvoted) return $"this node was outvoted on the slashing digest: {outvoted}";
+            if (Standing() != null) return "an order ends this term already";
+            if (!SameTerm(checkpoint, tip.Height, out var term)) return "another committee is in office";
+            if (endsAt > VreeElection.RotationOpensAt(term!)) return "the term's own rotation opens before";
+            if (Finality.CommitteeStopsFinality(tip.Height) == null) return "no proof against the committee";
+            if (BlockchainData.GetBlockHashByHeight(checkpoint) is not { Length: > 0 } hash) return "the checkpoint is not held";
+            electors = ElectorsAt(checkpoint, hash);
+            if (electors == null || electors.Epoch.Dark) return "too few electors";
+            return electors.Counted.Contains(self) ? null : "this validator is no elector";
+        }
+
+        // ── Judging ─────────────────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// Why an order is not one this node keeps, or null. Anyone may send one, so what costs least is looked at first: its shape
+        /// and place on this chain, then whether every signer is a seat that signed it, up to the first that is not, and only
+        /// then who the electors are.
+        /// </summary>
+        internal static string? Refusal(TermEndOrder? order)
+        {
+            if (order?.Signatures == null || string.IsNullOrEmpty(order.CheckpointHash)) return "no order";
+            if (order.Checkpoint <= 0 || order.Checkpoint % Globals.FinalityEpochBlocks != 0 || order.EndsAt != EndsAtFor(order.Checkpoint)) return "it ends no term at a checkpoint";
+            if (!Active(order.EndsAt)) return "a term is not ended early at this height";
+            if (Math.Min(Globals.LastBlock?.Height ?? -1, StateData.StateAppliedThrough) < order.Checkpoint) return "its checkpoint is above this node's tip";
+            if (!OnThisChain(order)) return "its checkpoint is another chain's";
+            if (Finality.FinalThrough() is not long final || final >= order.EndsAt) return "a block at or above its end is final";
+            if (TermAt(order.Checkpoint) is not { } term || order.EndsAt > VreeElection.RotationOpensAt(term)) return "the term's own rotation opens before its end";
+
+            if (order.Signatures.Count < VreeElection.MinElectors) return "too few signatures";
+            if (ValidatorSeats.SetInForceAt(order.Checkpoint) is not { } seats || order.Signatures.Count > seats.Members.Count) return "more signatures than seats";
+            var text = Text(order.Checkpoint, order.CheckpointHash);
+            var signers = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var s in order.Signatures)
+            {
+                if (string.IsNullOrEmpty(s?.SignerAddress) || seats.Members.BinarySearch(s.SignerAddress, StringComparer.Ordinal) < 0 || !signers.Add(s.SignerAddress)) return "a signer is no seat, or named twice";
+                if (!SignatureService.VerifySignature(s.SignerAddress, text, s.Signature ?? "")) return "a signature does not verify";
+            }
+
+            if (ElectorsAt(order.Checkpoint, order.CheckpointHash) is not { } electors || electors.Epoch.Dark) return "too few electors";
+            if (signers.Count != electors.Epoch.RatifyNeeded) return $"{signers.Count} signatures, not {electors.Epoch.RatifyNeeded}";
+            return signers.All(electors.Counted.Contains) ? null : "a signer is no elector";
+        }
+
+        private static bool OnThisChain(TermEndOrder order) =>
+            string.Equals(BlockchainData.GetBlockHashByHeight(order.Checkpoint), order.CheckpointHash, StringComparison.OrdinalIgnoreCase);
+
+        // ── The orders kept ─────────────────────────────────────────────────────────────────────
+
+        private static readonly object Sync = new();
+        /// <summary>The collection's rows; null until they are read.</summary>
+        private static List<KeptOrder>? _kept;
+        private static long _changes;
+        private sealed record Found((long Height, string Hash, long Applied, long Changes) On, TermEndOrder? Order);
+        private static Found? _found;
+
+        private static LiteDB.ILiteCollection<KeptOrder>? Rows() => DbContext.DB_Config?.GetCollection<KeptOrder>(Collection);
+
+        private static List<KeptOrder> KeptUnsafe() => _kept ??= Rows()?.FindAll().ToList() ?? new List<KeptOrder>();
+
+        /// <summary>The orders this node keeps, the newest first.</summary>
+        internal static List<KeptOrder> Kept()
+        {
+            lock (Sync) return KeptUnsafe().OrderByDescending(k => k.Checkpoint).ToList();
+        }
+
+        private static string IdOf(TermEndOrder order) => $"{order.Checkpoint}|{order.CheckpointHash.ToLowerInvariant()}";
+
+        /// <summary>Whether an order for the same end is kept: another one says nothing new, whoever signed it.</summary>
+        internal static bool Holds(TermEndOrder order)
+        {
+            lock (Sync) return KeptUnsafe().Any(k => k.Id == IdOf(order));
+        }
+
+        /// <summary>
+        /// Judges an order and keeps it. It is on disk before it counts: a node that restarts at the end of the term must not
+        /// follow the committee it no longer follows. True when it is kept and was not before.
+        /// </summary>
+        internal static bool Keep(TermEndOrder? order, out string refusal)
+        {
+            refusal = "";
+            if (order != null && !string.IsNullOrEmpty(order.CheckpointHash) && Holds(order)) { refusal = "known"; return false; }
+            if (Refusal(order) is { } not) { refusal = not; return false; }
+            lock (Sync)
+            {
+                var kept = KeptUnsafe();
+                if (kept.Any(k => k.Id == IdOf(order!))) { refusal = "known"; return false; }
+                if (Rows() is not { } rows) { refusal = "the orders cannot be written"; return false; }
+                var row = new KeptOrder { Id = IdOf(order!), Checkpoint = order!.Checkpoint, Order = order };
+                rows.Upsert(row);
+                kept.Add(row);
+                foreach (var old in kept.OrderByDescending(k => k.Checkpoint).Skip(MostKept).ToList())
+                {
+                    rows.Delete(old.Id);
+                    kept.Remove(old);
+                }
+                _changes++;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// The order that ends the term of the committee in office on this node's chain, or null: of those that stand, the one that ends it
+        /// first. One stands while its checkpoint is this chain's, nothing at or above its end is final, and the committee of the next
+        /// block is the one it was signed against: a chain that carries the election has answered it. Asked for every block and
+        /// probe, so the answer is kept until the tip or the orders change.
+        /// </summary>
+        internal static TermEndOrder? Standing()
+        {
+            lock (Sync)
+            {
+                var kept = KeptUnsafe();
+                if (kept.Count == 0 || Globals.LastBlock is not { } tip) return null;
+                var on = (tip.Height, tip.Hash ?? "", StateData.StateAppliedThrough, _changes);
+                if (_found is { } found && found.On == on) return found.Order;
+                var order = kept.Where(k => !k.GivenUp && Stands(k.Order, tip.Height)).OrderBy(k => k.Order.EndsAt).FirstOrDefault()?.Order;
+                _found = new Found(on, order);
+                return order;
+            }
+        }
+
+        private static bool Stands(TermEndOrder order, long tip) =>
+            Active(order.EndsAt) && order.Checkpoint <= tip && OnThisChain(order) && Finality.FinalThrough() is long final && final < order.EndsAt
+            && SameTerm(order.Checkpoint, tip, out _);
+
+        /// <summary>
+        /// The kept orders against the committee this node's chain is still under, whether it follows them or gave them up: a branch
+        /// that answers one with an election is the one to be on.
+        /// </summary>
+        internal static List<TermEndOrder> Unanswered()
+        {
+            var tip = Globals.LastBlock?.Height ?? -1;
+            return Kept().Select(k => k.Order).Where(o => Stands(o, tip)).ToList();
+        }
+
+        /// <summary>Since when this node waits at the end of a term; one clock over all orders, so that one after another never makes the wait longer.</summary>
+        private static long? _waitingSince;
+
+        /// <summary>
+        /// Whether this node waits at the end of a term or past it. Looked at by whatever would take the next block, so that the
+        /// wait ends whether or not the loops run (they stand still while a node that starts catches up): after <see cref="WaitsSeconds"/>
+        /// it gives up every order that stands. All of them, as the next one would hold it a few blocks on for the same
+        /// reason. The order the electors sign after that is a new one.
+        /// </summary>
+        internal static bool StillWaits()
+        {
+            lock (Sync)
+            {
+                if (!Waiting) { _waitingSince = null; return false; }
+                var now = Seconds();
+                if (now - (_waitingSince ??= now) < WaitsSeconds) return true;
+                var tip = Globals.LastBlock?.Height ?? -1;
+                foreach (var k in KeptUnsafe().Where(k => !k.GivenUp && Stands(k.Order, tip)))
+                {
+                    k.GivenUp = true;
+                    Rows()?.Upsert(k);
+                }
+                _changes++;
+                _waitingSince = null;
+            }
+            CasterLogUtility.Log($"TERM-END: no election came in {WaitsSeconds}s; this node follows the chain again.", "VREE");
+            return false;
+        }
+
+        // ── What an order changes ───────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// Why this node does not take a block above its tip, or null: the term of the committee that made it ended before it, and
+        /// it carries no election (or seed reset) that starts another. The block may be valid all the same: this chooses a
+        /// branch, and blames nobody.
+        /// </summary>
+        internal static string? BlockRefusal(Block? block)
+        {
+            if (block == null || Standing() is not { } order || block.Height < order.EndsAt) return null;
+            if (VreeElection.JudgeCarried(block) == VreeElection.CarriedVerdict.Valid) return null;
+            if (Waiting && !StillWaits()) return null;
+            return $"the committee's term ended before block {order.EndsAt} by order of the electors, and block {block.Height} carries no election";
+        }
+
+        /// <summary>Whether this node's tip is at the end of the term or past it: it takes no more of this committee's blocks, though its peers go on.</summary>
+        internal static bool Waiting => Standing() is { } order && (Globals.LastBlock?.Height ?? -1) >= order.EndsAt - 1;
+
+        /// <summary>
+        /// Whether the committee that sits by <paramref name="record"/> makes no block at <paramref name="height"/> any more, as its term
+        /// ended before. One elected (or put back by the seeds) at the end or after it does.
+        /// </summary>
+        internal static bool Ended(long height, CasterMembershipRecord? record) =>
+            Standing() is { } order && height >= order.EndsAt && !StartsATermAfter(order, record);
+
+        /// <summary>
+        /// Whether the committee that sits by <paramref name="record"/> is the one the electors ended the term of, from the moment the
+        /// order stands. It makes blocks up to the end, but no longer keeps the electors from replacing it: where the chain
+        /// stalls before, they elect there. It could otherwise stop short of the end, or show the certificate of a last
+        /// block it gives nobody, and no election would open.
+        /// </summary>
+        internal static bool IsReplaced(CasterMembershipRecord? record) => Standing() is { } order && !StartsATermAfter(order, record);
+
+        private static bool StartsATermAfter(TermEndOrder order, CasterMembershipRecord? record) =>
+            record != null && record.EffectiveFromHeight > order.Checkpoint && MembershipChain.IsCarriedType(record.ChangeType);
+
+        /// <summary>The first block above a height that carried an election (or a seed reset) on this node's chain, or null.</summary>
+        internal static long? ElectionAbove(long height) =>
+            MembershipChain.ChainAt((Globals.LastBlock?.Height ?? -1) + 1)?.Find(r => r.EffectiveFromHeight > height && MembershipChain.IsCarriedType(r.ChangeType))?.EffectiveFromHeight;
+
+        /// <summary>
+        /// Whether the network may be on two branches by an order this node keeps, as nothing at or above its end is final: nodes on one
+        /// are then no less honest for being behind those on the other.
+        /// </summary>
+        internal static bool BranchesMayDiffer
+        {
+            get
+            {
+                lock (Sync) if (KeptUnsafe().Count == 0) return false;
+                return Finality.FinalThrough() is long final && Kept().Any(k => k.Order.EndsAt > final);
+            }
+        }
+
+        internal static void ResetForTests()
+        {
+            lock (Sync) { _kept = null; _found = null; _changes = 0; _waitingSince = null; }
+            Seconds = () => Environment.TickCount64 / 1000;
+            _electors = Array.Empty<KnownElectors>();
+        }
+    }
+}

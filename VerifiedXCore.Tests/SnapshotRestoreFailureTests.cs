@@ -97,6 +97,91 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A store that is full for a moment while a block is replayed delays the restore, which then succeeds. One that stays full fails
+        /// it, as any fault of this node's storage does.
+        /// </summary>
+        [Theory]
+        [InlineData(500, true)]
+        [InlineData(4_000, false)]
+        public async Task AStoreFullWhileABlockIsReplayed_FailsTheRestore_OnlyWhenItStaysFull(int fullMs, bool good)
+        {
+            await ChainWithSlotAt45_ThatFailsToReplay();
+            Globals.ValidatorBondHeight = _priorBondHeight;
+            BlockchainData.GetBlocks().DeleteManySafe(x => x.Height > 45);
+            for (long h = 46; h <= 48; h++) AddBlock(h);
+            var patience = StoreRoom.PatienceMs;
+            StoreRoom.PatienceMs = good ? 20_000 : 200;
+            var full = 0;
+            StateData.ApplyStepForTests = height =>
+            {
+                if (height != 47) return;
+                full++;
+                var store = new FullStoreTests.Full(DbContext.DB_WorldStateTrei);
+                _ = Task.Run(async () => { await Task.Delay(fullMs); store.Dispose(); });
+            };
+            try
+            {
+                Assert.Equal(good, await SnapshotRestoreUtility.TryRestoreAsync(48));
+                Assert.Equal(1, full);
+                Assert.Equal(good, StateTreiStatusService.IsSynced());
+                Assert.Equal(!good, SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+            }
+            finally
+            {
+                StateData.ApplyStepForTests = null;
+                StoreRoom.PatienceMs = patience;
+                if (!good) await Task.Delay(fullMs); // (the store closes with no query open)
+            }
+        }
+
+        /// <summary>What a restore, a rebuild of the state and one of the withdrawal store read beside the blocks' own apply is waited for too.</summary>
+        [Theory]
+        [InlineData("restored")]
+        [InlineData("rebuilt")]
+        [InlineData("withdrawals rebuilt")]
+        public async Task WhatReplaysBlocks_WaitsForAStoreThatIsFullForAMoment(string done)
+        {
+            await ChainWithSlotAt45_ThatFailsToReplay();
+            Globals.ValidatorBondHeight = _priorBondHeight;
+            BlockchainData.GetBlocks().DeleteManySafe(x => x.Height > 45);
+            for (long h = 46; h <= 48; h++) AddBlock(h);
+            Globals.LastBlock = BlockchainData.GetLastBlock()!;
+            var patience = StoreRoom.PatienceMs;
+            StoreRoom.PatienceMs = 20_000;
+            var ended = Task.CompletedTask;
+            void FullForAMoment(LiteDB.LiteDatabase db)
+            {
+                var store = new FullStoreTests.Full(db);
+                ended = Task.Run(async () => { await Task.Delay(400); store.Dispose(); });
+            }
+            try
+            {
+                if (done == "restored")
+                {
+                    StateData.ApplyStepForTests = height => { if (height == 46) FullForAMoment(DbContext.DB_Reserve); }; // asked for what falls due, after the apply
+                    Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(48));
+                }
+                else if (done == "rebuilt")
+                {
+                    StateData.ApplyStepForTests = height => { if (height == 48) FullForAMoment(DbContext.DB_Wallet); }; // asked for the accounts, after the last block
+                    Assert.True(await BlockRollbackUtility.ResetTreis());
+                }
+                else
+                {
+                    FullForAMoment(DbContext.DB); // the blocks
+                    Assert.True((await VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.RebuildFromChainAsync("test")) is { Success: true, Errors: 0 });
+                }
+                Assert.True(StateTreiStatusService.IsSynced());
+            }
+            finally
+            {
+                StateData.ApplyStepForTests = null;
+                StoreRoom.PatienceMs = patience;
+                await ended;
+            }
+        }
+
+        /// <summary>
         /// A restore brings the withdrawal store back as the slot held it: it does not clear a rebuild left unfinished
         /// (blocks stay held until a rebuild finishes).
         /// </summary>
@@ -305,6 +390,61 @@ namespace VerifiedXCore.Tests
             Assert.True(await BlockRollbackUtility.ResetTreis());
             Assert.False(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
             Assert.True(StateTreiStatusService.IsSynced());
+        }
+
+        /// <summary>
+        /// A record that cannot be read may hold a restore's stop: a rebuild over it has to find a block of every height, as one over that stop
+        /// has. A failure the chain itself causes strands no node after it either.
+        /// </summary>
+        [Theory]
+        [InlineData("every block", true)]
+        [InlineData("a block is missing", false)]
+        [InlineData("a transaction fails on every node", false)]
+        public async Task ARebuildOverARecordThatCannotBeRead_NeedsABlockOfEveryHeight(string store, bool rebuilt)
+        {
+            var missing = store == "a block is missing";
+            for (long h = 0; h <= 5; h++)
+            {
+                if (missing && h == 3) continue;
+                if (h != 4) { AddBlock(h); continue; }
+                BlockchainData.GetBlocks().InsertSafe(new Block
+                {
+                    Height = 4, Hash = "hash-4", PrevHash = "hash-3", StateRoot = "root-4", Timestamp = TimeUtil.GetTime(),
+                    Transactions = new List<Transaction> { new Transaction { Hash = "tx-4", FromAddress = "xA", ToAddress = "xB", Amount = 0M, TransactionType = TransactionType.TX, Timestamp = TimeUtil.GetTime() } },
+                });
+            }
+            StateTreiStatusService.SetFailed("Snapshot restore failed after wiping the state (restore to 5).");
+            StateTreiStatusService.SetRestoreDestroyed(true);
+            ProbationWhileRunningTests.DamageTheRecord();
+            ProbationWhileRunningTests.StartAgain();
+            if (store.StartsWith("a transaction"))
+                StateData.ApplyStepForTests = h => { if (h == 4) throw new ArgumentException("unreadable field"); }; // what the data causes, on every node
+            try { Assert.Equal(rebuilt, await BlockRollbackUtility.ResetTreis()); }
+            finally { StateData.ApplyStepForTests = null; }
+
+            Assert.Equal(rebuilt, StateTreiStatusService.IsSynced());
+            var status = StateTreiStatusService.GetStatus()!;
+            Assert.Equal((missing, missing), (status.RestoreDestroyed == true, status.RebuildInProgress == true));
+            SnapshotRestoreUtility.RecallStateDestroyed(); // the next start
+            Assert.Equal(missing, SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+        }
+
+        /// <summary>A rebuild of a destroyed state that replays every block, with failures the chain itself causes alone, lets the node go on at once.</summary>
+        [Fact]
+        public async Task ARebuildOfADestroyedState_WithFailuresTheChainCauses_LiftsTheStopAtOnce()
+        {
+            for (long h = 0; h <= 5; h++) AddBlock(h);
+            StateTreiStatusService.SetFailed("Snapshot restore failed after wiping the state (restore to 5).");
+            StateTreiStatusService.SetRestoreDestroyed(true);
+            SnapshotRestoreUtility.RecallStateDestroyed();
+            Assert.True(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+            StateData.ApplyStepForTests = h => { if (h == 4) throw new ArgumentException("unreadable field"); };
+            try { Assert.False(await BlockRollbackUtility.ResetTreis()); }
+            finally { StateData.ApplyStepForTests = null; }
+
+            Assert.False(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+            var status = StateTreiStatusService.GetStatus()!;
+            Assert.Equal((false, false, false), (status.IsSynced, status.RestoreDestroyed == true, status.RebuildInProgress == true));
         }
 
         [Fact]

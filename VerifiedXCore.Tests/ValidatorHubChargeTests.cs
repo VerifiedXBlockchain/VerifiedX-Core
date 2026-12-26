@@ -2,6 +2,9 @@ using System.Net;
 using System.Reflection;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.SignalR;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Moq;
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
@@ -150,22 +153,27 @@ namespace VerifiedXCore.Tests
             Assert.True(await TransactionData.HasTxBeenCraftedIntoBlock(Tx("next")));
         }
 
-        private static string Source(string file)
-        {
-            var dir = new DirectoryInfo(AppContext.BaseDirectory);
-            while (dir != null && !File.Exists(Path.Combine(dir.FullName, "VerifiedXCore", "P2P", file)))
-                dir = dir.Parent;
-            Assert.NotNull(dir);
-            return File.ReadAllText(Path.Combine(dir!.FullName, "VerifiedXCore", "P2P", file));
-        }
-
-        [Theory]
+        /// <summary>
+        /// A hub method that takes a transaction charges it by its fields' lengths before anything else is done with it, and writes
+        /// it out as text nowhere: that would be a second copy of up to a megabyte for each request that waits.
+        /// </summary>
+        [Fact]
         [Trait("Category", "CodeRules")]
-        [InlineData("P2PServer.cs")]
-        [InlineData("P2PValidatorServer.cs")]
-        public void A_peers_transaction_is_not_copied_while_it_is_handled(string file)
+        public void A_peers_transaction_is_not_copied_while_it_is_handled()
         {
-            Assert.DoesNotContain("JsonConvert.SerializeObject(txReceived)", Source(file));
+            var handlers = new List<string>();
+            foreach (var (file, source) in PreAuthenticationDoSTests.NodeSource().Where(x => x.Key is "P2P/P2PServer.cs" or "P2P/P2PValidatorServer.cs"))
+                foreach (var method in CSharpSyntaxTree.ParseText(source).GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>()
+                    .Where(m => m.Modifiers.Any(SyntaxKind.PublicKeyword) && !m.Modifiers.Any(SyntaxKind.StaticKeyword) && m.ParameterList.Parameters.Any(p => p.Type?.ToString().TrimEnd('?') == "Transaction")))
+                {
+                    var tx = method.ParameterList.Parameters.First(p => p.Type?.ToString().TrimEnd('?') == "Transaction").Identifier.Text;
+                    var calls = method.DescendantNodes().OfType<InvocationExpressionSyntax>().OrderBy(x => x.SpanStart).Select(x => x.ToString()).ToList();
+                    Assert.True(calls[0].StartsWith($"SignalRQueue(Context, TransactionQueueCost({tx}),", StringComparison.Ordinal), $"{file}, {method.Identifier.Text}: starts with {calls[0].Split('\n')[0]}");
+                    Assert.DoesNotContain(calls, x => x.Contains("SerializeObject(", StringComparison.Ordinal) && x.EndsWith($"({tx})", StringComparison.Ordinal));
+                    handlers.Add(method.Identifier.Text);
+                }
+            Assert.Contains("SendTxToMempool", handlers);
+            Assert.Contains("SendTxToMempoolVals", handlers);
         }
     }
 }

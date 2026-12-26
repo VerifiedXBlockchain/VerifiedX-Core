@@ -183,6 +183,41 @@ namespace VerifiedXCore.Tests
             Assert.True(okDummy, msgDummy);
         }
 
+        /// <summary>
+        /// Two submissions of one unshield, the second with a wrong signature and refused while the first is judged: claims are held
+        /// by the hash, so its refusal released the first one's, which then waited beside another spend of its note.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ARefusedCopyOfAnUnshield_DoesNotLetItsNoteBeSpentTwice(bool otherSpendComesFirst)
+        {
+            static Task<(string? Refused, bool Added)> Submit(Transaction tx) => TransactionData.AdmitSubmitted(tx, async () =>
+            {
+                var (ok, why) = await TransactionValidatorService.VerifyTX(tx, skipPrivatePlonkProofVerification: true);
+                return ok ? null : why;
+            });
+            var note = Nullifier();
+            var (unshield, other) = (Unshield(note, Nullifier()), Unshield(note, Nullifier()));
+            var wrongCopy = Newtonsoft.Json.JsonConvert.DeserializeObject<Transaction>(Newtonsoft.Json.JsonConvert.SerializeObject(unshield))!;
+            wrongCopy.Signature = "wrong";
+            TransactionData.BeforeSubmittedAdmittedForTests = () =>
+            {
+                TransactionData.BeforeSubmittedAdmittedForTests = null;
+                Assert.NotNull(Submit(wrongCopy).GetAwaiter().GetResult().Refused);
+                if (otherSpendComesFirst) Assert.Equal((null, true), Submit(other).GetAwaiter().GetResult());
+            };
+            (string? Refused, bool Added) first;
+            try { first = await Submit(unshield); }
+            finally { TransactionData.BeforeSubmittedAdmittedForTests = null; }
+
+            var second = otherSpendComesFirst ? first : await Submit(other);
+
+            Assert.Equal("A pending transaction already spends this nullifier.", second.Refused?.Replace("Transaction was not admitted to the mempool: ", ""));
+            Assert.Equal((otherSpendComesFirst ? other : unshield).Hash, Assert.Single(TransactionData.GetPool().FindAll()).Hash);
+            foreach (var tx in new[] { unshield, other }) MempoolNullifierTracker.ReleaseClaimsForTxHash(tx.Hash);
+        }
+
         [Fact]
         public void ProofRules_FeeLegNullifier_MustBeCanonicalAndDistinctFromTheSpends()
         {

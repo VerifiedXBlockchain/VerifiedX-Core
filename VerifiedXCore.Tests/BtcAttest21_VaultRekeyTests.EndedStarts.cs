@@ -698,6 +698,127 @@ namespace VerifiedXCore.Tests
             });
         }
 
+        /// <summary>
+        /// A paid start is given the place of the creation that ranks lowest, which gets its last shares just then and goes on. The next in line gives its place, as
+        /// where the shares came a moment sooner; and the one after that, where that one has its shares by then too. Where none is left the start is refused,
+        /// and all is as it was: also the finished creation that was to go for the memory it takes.
+        /// </summary>
+        [Theory]
+        [InlineData(0)]
+        [InlineData(1)]
+        [InlineData(2)]
+        [InlineData(int.MaxValue)]
+        public async Task AStartWhosePlaceIsKeptByItsShares_TakesTheNextInLine(int getTheirShares)
+        {
+            await InAnS3CMovesRekeyRoom((vault, key, pool, client) =>
+            {
+                var (now, priorFees) = (TimeUtil.GetTime(), FrostSessionStorage.TicketFeesForTests);
+                try
+                {
+                    DKGSession Of(string leader) => new()
+                    {
+                        SessionId = Guid.NewGuid().ToString(), SmartContractUID = "uid-" + leader, LeaderAddress = leader, LeaderSigned = true, LeaderSignedTime = now, StartNamesTime = now,
+                        ParticipantAddresses = pool.ToList(), RequiredThreshold = 51, StartTimestamp = now, LastProgressTimestamp = now,
+                    };
+                    FrostSessionStorage.TicketFeesForTests = l => l == "xMe" ? 50M : 1M + int.Parse(l[2..]) * 0.01M;           // xF0 ranks lowest, xF1 next
+                    var dealers = pool.Where(p => p != Globals.ValidatorAddress).ToList();
+                    var others = Enumerable.Range(0, FrostSessionStorage.DkgPlaces(rekey: false)).Select(i => Of("xF" + i)).ToList();
+                    var finished = Of("xF999");
+                    var large = new string('x', 1_000_000);
+                    for (var i = 0; i < 2_000; i++) finished.ReceivedSharesJson["x" + i] = large;                               // one text, counted each time
+                    Assert.True(FrostSessionStorage.FinishDkg(finished));
+                    foreach (var s in others.Append(finished)) Assert.True(FrostSessionStorage.DKGSessions.TryAdd(s.SessionId, s));
+                    int UnderWay() => FrostSessionStorage.DkgPlaceHolders().Count(s => string.IsNullOrEmpty(s.RekeyOf) && FrostSessionStorage.DkgIsUnderWay(s, now));
+                    Assert.Equal(others.Count, UnderWay());
+
+                    var (start, chosen, given) = (Of("xMe"), FrostSessionStorage.DkgPlaceToTake(FrostSessionStorage.DkgPlaceHolders(), now, "xMe"), new List<DKGSession>());
+                    Assert.Same(others[0], chosen);
+                    var outcome = FrostSessionStorage.KeepDkgStart(start, s =>
+                    {
+                        var settled = FrostSessionStorage.SettleDkgPlace(chosen, s, now, out var gaveUp);
+                        if (gaveUp != null) given.Add(gaveUp);
+                        if (gaveUp != null && given.Count <= getTheirShares) foreach (var d in dealers) Assert.True(FrostSessionStorage.TakeDkgShare(gaveUp, d, "share"));
+                        return settled;
+                    }, now, out _);
+
+                    var taken = getTheirShares < others.Count;
+                    Assert.Equal(taken ? FrostSessionStorage.DkgKeep.Kept : FrostSessionStorage.DkgKeep.RoomFull, outcome);
+                    Assert.Equal(others.Take(taken ? getTheirShares + 1 : others.Count), given);
+                    for (var i = 0; i < others.Count; i++)
+                    {
+                        var ended = taken && i == getTheirShares;
+                        Assert.Equal((i, !ended, ended), (i, FrostSessionStorage.DKGSessions.ContainsKey(others[i].SessionId), others[i].IsAborted));
+                    }
+                    Assert.Equal((taken, !taken), (FrostSessionStorage.DKGSessions.ContainsKey(start.SessionId), start.IsAborted));
+                    Assert.Equal(!taken, FrostSessionStorage.DKGSessions.ContainsKey(finished.SessionId));
+                    Assert.Equal(others.Count, UnderWay());
+                    foreach (var on in given.Where(s => !s.IsAborted)) Assert.True(FrostSessionStorage.FinishDkg(on));
+                }
+                finally { FrostSessionStorage.TicketFeesForTests = priorFees; }
+                return Task.CompletedTask;
+            });
+        }
+
+        /// <summary>
+        /// The leader's signed start is to replace what an unsigned copy opened under its id, and is refused. The copy goes on as before, unless it was ended
+        /// meanwhile: that one is not put back, as whoever ended it is done with it.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ACopyEndedWhileItWasToBeReplaced_IsNotPutBack(bool endedMeanwhile)
+        {
+            await InAnS3CMovesRekeyRoom((vault, key, pool, client) =>
+            {
+                var now = TimeUtil.GetTime();
+                DKGSession Of(bool signed, string id) => new()
+                {
+                    SessionId = id, SmartContractUID = "uid-o", LeaderAddress = "xOwner", LeaderSigned = signed, LeaderSignedTime = now, StartNamesTime = now, StartBodyHash = signed ? "signed" : "unsigned",
+                    ParticipantAddresses = pool.ToList(), RequiredThreshold = 51, StartTimestamp = now, LastProgressTimestamp = now,
+                };
+                var held = Of(false, Guid.NewGuid().ToString());
+                Assert.True(FrostSessionStorage.DKGSessions.TryAdd(held.SessionId, held));
+                Assert.False(FrostSessionStorage.ReplaceWithSignedStart(Of(true, held.SessionId), "signed", _ => { if (endedMeanwhile) FrostSessionStorage.AbortDkg(held); return false; }, now, out var outcome));
+                Assert.Equal(FrostSessionStorage.DkgKeep.RoomFull, outcome);
+                Assert.Equal((endedMeanwhile, !endedMeanwhile), (held.IsAborted, FrostSessionStorage.DKGSessions.TryGetValue(held.SessionId, out var there)));
+                if (!endedMeanwhile) Assert.Same(held, there);
+                return Task.CompletedTask;
+            });
+        }
+
+        /// <summary>
+        /// The start of a re-key whose key has been due for three days is kept with the lower floor it is held to by then: how long its place stays its own goes by it.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ARekeysStart_IsKeptWithTheFloorOfItsTurn(bool dueForThreeDays)
+        {
+            await InAPublicVaultsRekeyRoom(async (vault, key, order, client) =>
+            {
+                var (priorTip, priorStep) = (Globals.LastBlock, Globals.RekeyFloorStepHeight);
+                try
+                {
+                    if (dueForThreeDays)
+                    {
+                        await Apply(key.RekeyDueSinceVfxHeight + FrostDkgAttestation.RekeyStepAfterBlocks);
+                        await ToNextEpoch(Signers.Take(3));
+                    }
+                    Globals.RekeyFloorStepHeight = key.RekeyDueSinceVfxHeight;
+                    var tip = Globals.LastBlock.Height;
+                    var leader = order.Single(a => BtcVaultKeyService.HoldsTurn(vault, a, tip));
+                    Globals.ValidatorAddress = order.First(a => a != leader);
+                    VBTCValidatorRegistry.InvalidateCache();
+                    var start = RekeyStartOf(key, vault, Signer(leader), order);
+                    var (status, body) = await Send(client, "start", start);
+                    Assert.True(status == HttpStatusCode.OK, body);
+                    var kept = FrostSessionStorage.DKGSessions[start.SessionId];
+                    Assert.Equal((BtcVaultKeyService.TurnHeldSince(vault, leader, tip)?.Since, dueForThreeDays ? 0.80 : FrostDkgAttestation.RekeyParticipation(tip)), (kept.TurnSince, kept.RekeyFloor));
+                }
+                finally { (Globals.LastBlock, Globals.RekeyFloorStepHeight) = (priorTip, priorStep); }
+            });
+        }
+
         private async Task InAnS3CMovesRekeyRoom(Func<string, VaultDepositScriptRow, List<string>, HttpClient, Task> run)
         {
             var (priorMove, priorSynced, priorValidator) = (Globals.S3CVaultMoveHeight, Globals.IsChainSynced, Globals.ValidatorAddress);

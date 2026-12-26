@@ -809,6 +809,7 @@ namespace VerifiedXCore.Services
             // Judged with no read budget of an API request this work may have been started from (each transaction's judgment
             // opens its own): every node judges a block's reads alike.
             using var noRequestBudget = VerifiedXCore.Trillium.ContractReadScope.Suspend();
+            using var room = StoreRoom.ForABlock(); // from its first look-up on: a store that is full for a moment is waited for
             var refusal = new CommitteeRefusal();
             var result = await ValidateBlockOnce(block, ignoreAdjSignatures, blockDownloads, validateOnly, updateCLI, skipCasterCheck, source, refusal);
             if (result || !refusal.Noted || validateOnly)
@@ -928,6 +929,10 @@ namespace VerifiedXCore.Services
                     NoteOutvotedRefusal(block, outvoted);
                     return false;
                 }
+
+                // Left open by a start that could not read the record of the state: set once it reads.
+                StateData.SeedStateAppliedThroughAtStart();
+                if (SnapshotRestoreUtility.StateDestroyedByFailedRestore) return false;
 
                 if (block?.Height % 150 == 0)
                 {
@@ -1090,6 +1095,14 @@ namespace VerifiedXCore.Services
                 // hold for this block, that record is put back, and the block is judged as its committee signed it.
                 if (!validateOnly)
                     CarriedRecordCompletion.TryComplete(block);
+
+                // The electors ended the term of the committee before this block: only a block that carries an election follows here.
+                // Which branch this node is on, never what a block does: it blames nobody and counts towards no recovery.
+                if (!validateOnly && TermEnd.BlockRefusal(block) is { } termEnded)
+                {
+                    DbContext.Rollback("BlockValidatorService.ValidateBlock()-termEnd", termEnded);
+                    return result;
+                }
 
                 // Certificates are attached after local craft (TryAttachCertificateAsync) and before broadcast.
                 // validateOnly preflight must not require a cert yet; full acceptance paths use validateOnly=false.
@@ -2349,21 +2362,20 @@ namespace VerifiedXCore.Services
                     // Roll the oldest snapshot slot forward every SnapshotCadence blocks so fork/crash
                     // recovery can restore from a near-tip snapshot instead of a full genesis replay.
                     // Runs synchronously inside the block-processing path (no concurrent UpdateTreis);
-                    // typical cost is well under a second. Gated off during initial download/resync.
+                    // typical cost is well under a second. Gated off during initial download/resync, but for the few anchors
+                    // a node needs near its last final block (StateSnapshotService.AnchorDue).
                     if (block.Height % StateSnapshotService.SnapshotCadence == 0
-                        && Globals.IsChainSynced
                         && !Globals.IsResyncing
                         && !BlockRollbackUtility.IsResetTreisRunning)
                     {
                         // Wave 5 deep anchors: coarse-cadence slots so even a deep fork restores in
                         // minutes (never a genesis rebuild). Anchor refresh runs INSTEAD of the fine
                         // cycle on its heights — it snapshots the same state, one copy is enough.
-                        // A slot to be retaken whole is copied in the background, never while this block waits.
-                        if (block.Height % SnapshotManifest.AnchorCadence1000 == 0)
-                            await StateSnapshotService.UpdateAnchorCycleAsync(block.Height, block.Hash, SnapshotManifest.AnchorSlot1000, rebuildInBackground: true);
-                        else if (block.Height % SnapshotManifest.AnchorCadence100 == 0)
-                            await StateSnapshotService.UpdateAnchorCycleAsync(block.Height, block.Hash, SnapshotManifest.AnchorSlot100, rebuildInBackground: true);
-                        else
+                        // A slot to be retaken whole is copied in the background, never while a synced node's block waits.
+                        var anchor = StateSnapshotService.AnchorDue(block.Height);
+                        if (anchor != 0)
+                            await StateSnapshotService.UpdateAnchorCycleAsync(block.Height, block.Hash, anchor, rebuildInBackground: Globals.IsChainSynced);
+                        else if (Globals.IsChainSynced)
                             await StateSnapshotService.UpdateCycleAsync(block.Height, block.Hash, rebuildInBackground: true);
                     }
 
@@ -2425,6 +2437,7 @@ namespace VerifiedXCore.Services
         public static async Task<bool> ValidateBlockForTask(Block block, bool ignoreAdjSignatures, bool blockDownloads = false)
         {
             using var noRequestBudget = VerifiedXCore.Trillium.ContractReadScope.Suspend(); // as ValidateBlock
+            using var room = StoreRoom.ForABlock();
             using var judging = MembershipChain.Judging(block);
             using var nodeFaults = NodeStateFaultException.Watching();
             // A vault's figures, read once per vault for the block's transactions (VaultFigureReads), not once per transaction.

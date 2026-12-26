@@ -49,6 +49,43 @@ namespace VerifiedXCore.Utilities
         }
 
         /// <summary>
+        /// How far below the last final block a restore may start. A slot is kept nearer than that, so one further off is what an older release or a fault left, and
+        /// applying everything since is a rebuild, which only an operator starts. The blocks above the last final one do not count: they are as many as finality
+        /// stood still for, and going back late is better than not at all.
+        /// </summary>
+        internal const long MostBelowFinal = 10 * SnapshotManifest.AnchorCadence1000;
+
+        /// <summary>
+        /// Why a restore to <paramref name="targetHeight"/> from a slot of <paramref name="slotHeight"/> does not start, or null; asked before anything
+        /// is wiped. Only the blocks above the target are removed, so that is what the last final block is held against
+        /// (Finality.RollbackRefusal), whatever path asked for the restore. Those from the slot up to the target are this node's own, applied again:
+        /// the slot may lie below the last final block, when it is near and every block in between is held.
+        /// </summary>
+        private static string? Refusal(long slotHeight, long targetHeight)
+        {
+            if (VerifiedXCore.Services.Finality.RollbackRefusal(targetHeight) is { } belowFinal) return belowFinal;
+            if (VerifiedXCore.Services.Finality.RollbackRefusal(slotHeight) == null) return null;
+            if (VerifiedXCore.Services.Finality.FinalThrough() is not long final || final - slotHeight > MostBelowFinal)
+                return $"the nearest snapshot is of block {slotHeight}, too far below the last final block";
+            var held = Block.GetBlocks().Query().Where(DbQuery.Between(nameof(Block.Height), slotHeight + 1, targetHeight)).Select(x => x.Height).ToEnumerable().Count();
+            return held == targetHeight - slotHeight ? null : $"the block store holds {held} of the {targetHeight - slotHeight} blocks from {slotHeight + 1} to {targetHeight}";
+        }
+
+        /// <summary>
+        /// The stored blocks above a height up to another, in order: ten a query, as a query keeps every page it read until it ends. It ends where ten in a row
+        /// are missing, as past the tip for a target an operator mistyped.
+        /// </summary>
+        private static IEnumerable<Block> BlocksAbove(long height, long upTo)
+        {
+            for (var from = height + 1; from <= upTo; from += 10)
+            {
+                var ten = Block.GetBlocks().Find(DbQuery.Between(nameof(Block.Height), from, Math.Min(from + 9, upTo))).OrderBy(x => x.Height).ToList();
+                if (ten.Count == 0) yield break;
+                foreach (var block in ten) yield return block;
+            }
+        }
+
+        /// <summary>
         /// Attempts a snapshot restore so that state matches the chain at <paramref name="targetHeight"/>.
         /// Blocks above the target are deleted (fork case — callers re-download the correct tip via
         /// BlockDownloadService.GetAllBlocks). For crash recovery pass the current tip height.
@@ -58,7 +95,8 @@ namespace VerifiedXCore.Utilities
         /// <param name="targetHeight">Chain height state should be restored to (inclusive).</param>
         /// <param name="manageFlags">If true, sets/restores Globals.IsResyncing + StopAllTimers.
         /// Pass false when the caller manages those flags itself.</param>
-        public static async Task<bool> TryRestoreAsync(long targetHeight, bool manageFlags = true)
+        /// <param name="askedByOperator">The operator asked for it: a record of the state that cannot be read is replaced with the state.</param>
+        public static async Task<bool> TryRestoreAsync(long targetHeight, bool manageFlags = true, bool askedByOperator = false)
         {
             if (_isRestoreRunning)
             {
@@ -71,30 +109,28 @@ namespace VerifiedXCore.Utilities
                 return false;
             }
 
+            if (!askedByOperator && StateTreiStatusService.CannotBeRead())
+            {
+                // The state may be good, or its record hold a mark that leaves the choice to the operator.
+                Console.WriteLine("[SnapshotRestore] REFUSED: this node's record of its state cannot be read. Nothing was changed; 'revertblock=<height>' restores and 'rebuildstate' rebuilds the state without it.");
+                ErrorLogUtility.LogError($"[SnapshotRestore] The record of the state cannot be read; the restore to {targetHeight} is not started.", "SnapshotRestoreUtility.TryRestoreAsync");
+                return false;
+            }
+
+            using var room = StoreRoom.ForABlock(); // from the choice of the slot on: a full store is waited for, whatever is read, wiped or replayed
+
             // Verified picker: a slot must not only sit at/below the rollback target, its recorded
             // block hash must match the local block store at that height. This rejects snapshots
             // taken on a fork branch that ran deeper than the detector's rollback target.
             var slot = StateSnapshotService.PickVerifiedSlotForRestore(targetHeight);
-            // The blocks above the slot are removed and fetched again: from the finality enforce height never below the last
-            // final checkpoint (Finality.RollbackRefusal), whatever path asked for the restore.
-            if (slot != null && VerifiedXCore.Services.Finality.RollbackRefusal(slot.Height) is { } belowFinal)
+            if (slot != null && Refusal(slot.Height, targetHeight) is { } refusal)
             {
-                ErrorLogUtility.LogError($"[SnapshotRestore] Refused: {belowFinal}.", "SnapshotRestoreUtility.TryRestoreAsync");
+                ErrorLogUtility.LogError($"[SnapshotRestore] Refused: {refusal}.", "SnapshotRestoreUtility.TryRestoreAsync");
                 return false;
             }
             if (slot == null)
             {
                 LogUtility.Log($"[SnapshotRestore] No usable, anchor-verified snapshot slot at or below height {targetHeight} — caller should fall back to ResetTreis.", "SnapshotRestoreUtility");
-                return false;
-            }
-
-            // The withdrawal requests this validator signed for go with the blocks above the target. They are held first
-            // (SignedRequestCarry), before anything is wiped or deleted. A restore that cannot hold them, or cannot read
-            // whether it signed for them, does not start: the chain stays as it is and the caller tries again.
-            try { VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.Hold(Block.GetBlocks().Query().Where(x => x.Height > targetHeight).ToEnumerable()); }
-            catch (Exception ex)
-            {
-                ErrorLogUtility.LogError($"[SnapshotRestore] The signed-for withdrawal requests in the blocks above {targetHeight} could not be held ({ex.Message}); the restore is not started.", "SnapshotRestoreUtility");
                 return false;
             }
 
@@ -113,6 +149,18 @@ namespace VerifiedXCore.Utilities
             var replayedButUnverified = false;
             try
             {
+                // The withdrawal requests this validator signed for go with the blocks above the target. They are held first
+                // (SignedRequestCarry), before anything is wiped or deleted. A restore that cannot hold them, or cannot read
+                // whether it signed for them, does not start: the chain stays as it is and the caller tries again. The restore
+                // counts as running by now, so no block is added after they were read and nothing held is let go
+                // (SignedRequestCarry.LetGo).
+                try { VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.HoldAbove(targetHeight); }
+                catch (Exception ex)
+                {
+                    ErrorLogUtility.LogError($"[SnapshotRestore] The signed-for withdrawal requests in the blocks above {targetHeight} could not be held ({ex.Message}); the restore is not started.", "SnapshotRestoreUtility");
+                    return false;
+                }
+
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 Console.WriteLine($"[SnapshotRestore] Restoring state from slot {slot.SlotId} (height {slot.Height}) to target height {targetHeight}...");
                 LogUtility.Log($"[SnapshotRestore] Start: slot={slot.SlotId} slotHeight={slot.Height} target={targetHeight}", "SnapshotRestoreUtility");
@@ -170,11 +218,6 @@ namespace VerifiedXCore.Utilities
                 long replayFails = 0;
                 int walletTxInserts = 0;
 
-                var replayBlocks = blockStore.Query()
-                    .Where(x => x.Height > slot.Height && x.Height <= targetHeight)
-                    .OrderBy(x => x.Height)
-                    .ToEnumerable();
-
                 // Reserve rows must be finalized per replayed block (mirroring ReserveService's
                 // live cadence) so replayed CallBack()/Recover() TXs see the same row statuses
                 // the network did — a single finalize at the end let a replayed Recover()
@@ -183,7 +226,7 @@ namespace VerifiedXCore.Utilities
                 // contain Pending rows that mature during the window.
                 bool reservePendingPossible = true;
 
-                foreach (var block in replayBlocks)
+                foreach (var block in BlocksAbove(slot.Height, targetHeight))
                 {
                     try
                     {

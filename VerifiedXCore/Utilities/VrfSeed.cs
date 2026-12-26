@@ -18,11 +18,11 @@ namespace VerifiedXCore.Utilities
     /// </summary>
     public static class VrfSeed
     {
-        /// <summary>Block hash at a height, from block storage (never Globals.BlockHashes). Test seam.</summary>
-        internal static Func<long, string?> BlockHashAt = height => BlockchainData.GetBlockByHeight(height)?.Hash;
+        /// <summary>Block hash at a height, from block storage (never Globals.BlockHashes), read without the rest of the block. Test seam.</summary>
+        internal static Func<long, string?> BlockHashAt = BlockchainData.GetBlockHashByHeight;
 
-        /// <summary>A block's VRF mix (BlockVrf), from block storage. Test seam.</summary>
-        internal static Func<long, string?> MixAt = height => BlockchainData.GetBlockByHeight(height)?.VrfMix;
+        /// <summary>A block's VRF mix (BlockVrf), from block storage, read without the rest of the block. Test seam.</summary>
+        internal static Func<long, string?> MixAt = BlockchainData.GetBlockVrfMixByHeight;
 
         /// <summary>
         /// What a block at <paramref name="height"/> gives as a seed to whatever is drawn from it (the producers of an epoch,

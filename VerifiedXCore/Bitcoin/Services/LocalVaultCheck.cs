@@ -77,9 +77,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 var kept = Rows().FindById(Hash(scUid));
                 if (kept == null || kept.Of != of) return false;
                 if (kept.Failed == 0) return true;
-                // (A wait longer than any there is comes of a clock that was set back.)
-                var left = kept.AgainAt - Now() - (asked ? WaitAfter(kept.Failed) - FirstWaitSeconds : 0);
-                return failed = left is > 0 and <= LongestWaitSeconds;
+                // (More left than the whole wait comes of a clock that was set back.)
+                var (whole, wait) = (WaitAfter(kept.Failed), asked ? FirstWaitSeconds : WaitAfter(kept.Failed));
+                var left = kept.AgainAt - whole + wait - Now();
+                return failed = left > 0 && left <= wait;
             }
             catch (Exception ex) { ErrorLogUtility.LogError($"What was found of contract {scUid} could not be read: {ex.Message}", "LocalVaultCheck.Stands()"); return false; }
         }

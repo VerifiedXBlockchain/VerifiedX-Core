@@ -47,6 +47,17 @@ namespace VerifiedXCore.Nodes
         static long _lastStartingOverLogTicks;
     /// <summary>Height-based deduplication: tracks the highest block height currently being processed or already accepted via ReceiveConfirmedBlock.</summary>
     private static long _acceptedHeight = -1;
+
+    /// <summary>The chain went back to <paramref name="tip"/>: the blocks above it are taken anew when they are pushed.</summary>
+    internal static void ForgetAcceptedAbove(long tip)
+    {
+        for (var was = Interlocked.Read(ref _acceptedHeight); was > tip;)
+        {
+            var now = Interlocked.CompareExchange(ref _acceptedHeight, tip, was);
+            if (now == was) return;
+            was = now;
+        }
+    }
     /// <summary>Timestamp (Environment.TickCount64) of the last successful block acceptance. Used for desync recovery.</summary>
     private static long _lastBlockAcceptedTick = Environment.TickCount64;
     internal const int DESYNC_RECOVERY_TIMEOUT_MS = 45000; // 45 seconds without a new block → trigger reconcile (A4: no longer a gate bypass)
@@ -3698,17 +3709,11 @@ namespace VerifiedXCore.Nodes
                             var twSkipVerify = transaction.TransactionType == TransactionType.TKNZ_WD_OWNER ? true : false;
                             // Evidence refused for good costs the peer that relayed it (EvidenceAdmission).
                             using var evidenceVerdict = EvidenceAdmission.Watch();
-                            var txResult = !twSkipVerify ? await TransactionValidatorService.VerifyTX(transaction) : await TransactionValidatorService.VerifyTX(transaction, false, false, true);
-                            if (!txResult.Item1) EvidenceAdmission.PenaliseRelayer(ipAddress, transaction, evidenceVerdict, "BlockcasterNode.TxMessage()");
-                            if (txResult.Item1 == true)
+                            var received = await TransactionData.AdmitReceived(transaction, mempool, twSkipVerify);
+                            if (!received.Verified) EvidenceAdmission.PenaliseRelayer(ipAddress, transaction, evidenceVerdict, "BlockcasterNode.TxMessage()");
+                            if (received.Verified == true)
                             {
-                                var dblspndChk = await TransactionData.DoubleSpendReplayCheck(transaction);
-                                var isCraftedIntoBlock = await TransactionData.HasTxBeenCraftedIntoBlock(transaction);
-                                var rating = await TransactionRatingService.GetTransactionRating(transaction);
-                                transaction.TransactionRating = rating;
-
-                                if (dblspndChk == false && isCraftedIntoBlock == false && rating != TransactionRating.F
-                                    && MempoolEvictionUtility.TryAdmitAndInsert(transaction, mempool))
+                                if (received.Admitted)
                                 {
                                     _ = Broadcast("7777", data, "SendTxToMempoolVals");
 
@@ -3743,17 +3748,11 @@ namespace VerifiedXCore.Nodes
                         var twSkipVerify = transaction.TransactionType == TransactionType.TKNZ_WD_OWNER ? true : false;
                         // Evidence refused for good costs the peer that relayed it (EvidenceAdmission).
                         using var evidenceVerdict = EvidenceAdmission.Watch();
-                        var txResult = !twSkipVerify ? await TransactionValidatorService.VerifyTX(transaction) : await TransactionValidatorService.VerifyTX(transaction, false, false, true);
-                        if (!txResult.Item1) EvidenceAdmission.PenaliseRelayer(ipAddress, transaction, evidenceVerdict, "BlockcasterNode.TxMessage()");
-                        if (txResult.Item1 == true)
+                        var received = await TransactionData.AdmitReceived(transaction, mempool, twSkipVerify);
+                        if (!received.Verified) EvidenceAdmission.PenaliseRelayer(ipAddress, transaction, evidenceVerdict, "BlockcasterNode.TxMessage()");
+                        if (received.Verified == true)
                         {
-                            var dblspndChk = await TransactionData.DoubleSpendReplayCheck(transaction);
-                            var isCraftedIntoBlock = await TransactionData.HasTxBeenCraftedIntoBlock(transaction);
-                            var rating = await TransactionRatingService.GetTransactionRating(transaction);
-                            transaction.TransactionRating = rating;
-
-                            if (dblspndChk == false && isCraftedIntoBlock == false && rating != TransactionRating.F
-                                && MempoolEvictionUtility.TryAdmitAndInsert(transaction, mempool))
+                            if (received.Admitted)
                             {
                             }
                             else

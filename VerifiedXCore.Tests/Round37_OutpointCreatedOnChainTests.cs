@@ -50,6 +50,8 @@ namespace VerifiedXCore.Tests
         private readonly Dictionary<long, string> _headerHex = new();   // headers the servers answer blockchain.block.headers with
         private readonly Dictionary<string, int?> _confirmsAnswer = new(StringComparer.OrdinalIgnoreCase); // what every server says of a txid's confirmations (null: unknown)
         private readonly List<NBitcoin.Transaction> _inMempool = new(); // unconfirmed transactions on the address
+        private readonly List<string> _read = new(); // the transactions given, as text
+        private readonly long _priorLimit = LookupAllowance.MostOfAnAddress;
 
         public Round37_OutpointCreatedOnChainTests()
         {
@@ -77,6 +79,7 @@ namespace VerifiedXCore.Tests
         public void Dispose()
         {
             foreach (var s in _servers) s.Dispose();
+            LookupAllowance.MostOfAnAddress = _priorLimit;
             Globals.ClientSettings = _priorServers;
             Globals.BTCNetwork = _priorNetwork;
             Globals.BitcoinAttestationRecordHeight = _priorRecordHeight;
@@ -105,7 +108,10 @@ namespace VerifiedXCore.Tests
                     case "blockchain.scripthash.get_history": return new JArray(history);
                     case "blockchain.transaction.get" when p!.Count > 1 && (bool)p[1]! && _confirmsAnswer.TryGetValue((string)p[0]!, out var confirms):
                         return confirms.HasValue ? new JObject { ["confirmations"] = confirms.Value } : null;
-                    case "blockchain.transaction.get": return raw.TryGetValue((string)p![0]!, out var hex) ? hex : null;
+                    case "blockchain.transaction.get":
+                        if (!raw.TryGetValue((string)p![0]!, out var hex)) return null;
+                        lock (_read) _read.Add(hex);
+                        return hex;
                     // Each confirmed transaction is the only one in its block: an empty branch, position 0.
                     case "blockchain.transaction.get_merkle": return new JObject { ["merkle"] = new JArray(), ["block_height"] = (int)p![1]!, ["pos"] = 0 };
                     case "blockchain.block.headers":
@@ -893,6 +899,42 @@ namespace VerifiedXCore.Tests
             Server(new[] { Coin1 }, confirmed);
             var (verdict, detail) = await Verdict();
             Assert.True(verdict == (spendIsRecent ? BitcoinTransactionService.OutpointSpendVerdict.SpentByConfirmed : BitcoinTransactionService.OutpointSpendVerdict.Inconclusive), detail);
+        }
+
+        /// <summary>
+        /// Someone sends long transactions to the address, that wait or were mined after the spend. A look reads only so much of them, and one that ends for it
+        /// is Inconclusive, never "not spent"; with room for them all it finds the spend.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task LongTransactionsOnTheAddress_EndALook_AndItSaysNothing(bool waiting)
+        {
+            var many = Enumerable.Range(0, 12).Select(_ => Unrelated()).ToArray();
+            foreach (var tx in many) tx.Inputs[0].WitScript = new WitScript(new[] { new byte[50_000] });
+            if (waiting) _inMempool.AddRange(many);
+            var confirmed = waiting ? new[] { _spender } : many.Prepend(_spender).ToArray();
+            Recording(Id(_spender));
+            Server(new[] { Coin1 }, confirmed);
+            Server(new[] { Coin1 }, confirmed);
+            LookupAllowance.MostOfAnAddress = 700_000;
+            var (verdict, detail) = await Verdict();
+            Assert.True(verdict == BitcoinTransactionService.OutpointSpendVerdict.Inconclusive, detail);
+            Assert.InRange(_read.Sum(hex => (long)hex.Length), 1, 2 * (700_000 + 101_000)); // of two servers
+            LookupAllowance.MostOfAnAddress = _priorLimit;
+            (verdict, detail) = await Verdict();
+            Assert.True(verdict == BitcoinTransactionService.OutpointSpendVerdict.SpentByConfirmed, detail);
+        }
+
+        /// <summary>Two of the coins are not in the unspent set and nothing shows a spend: the address's transactions are read once for both.</summary>
+        [Fact]
+        public async Task SeveralMissingCoins_ReadTheHistoryOnce()
+        {
+            var others = Enumerable.Range(0, 5).Select(_ => Unrelated()).ToArray();
+            Server(Array.Empty<string>(), others);
+            var (verdict, detail) = await Verdict(null, Coin0, Coin1);
+            Assert.True(verdict == BitcoinTransactionService.OutpointSpendVerdict.NotSpentByConfirmed, detail);
+            Assert.Equal(others.Length + 1, _read.Count);
         }
 
         [Theory]

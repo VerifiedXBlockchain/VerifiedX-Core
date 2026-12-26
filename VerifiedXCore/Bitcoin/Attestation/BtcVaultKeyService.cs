@@ -34,7 +34,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>The validators counted for a ceremony judged in the next block, as a vault's creation counts them. Replaceable for tests.</summary>
         internal static Func<long, List<string>> Eligible = tip =>
-            VerifiedXCore.Services.ValidatorBond.CeremonyEligible(VBTCValidatorRegistry.GetActiveValidatorsAt(tip), tip + 1)
+            FrostDkgAttestation.EligibleAt(tip)
                 .Where(v => v.IsActive && !v.IsS3C && !string.IsNullOrEmpty(v.ValidatorAddress))
                 .Select(v => v.ValidatorAddress).Distinct(StringComparer.Ordinal).OrderBy(a => a, StringComparer.Ordinal).ToList();
 
@@ -164,7 +164,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var tip = Globals.LastBlock?.Height ?? 0;
             var vault = VBTCChainView.GetVault(vaultUid);
             if (vault == null) return (false, "the vault is not in state");
-            var all = VerifiedXCore.Services.ValidatorBond.CeremonyEligible(VBTCValidatorRegistry.GetPublicValidators(), tip + 1);
+            var all = FrostDkgAttestation.PublicAtTip();
             var reachable = await FrostMPCService.ProbeValidatorReachability(all);
             // The 80% step only when a key from the reachable validators would leave the vault better off (BtcVaultKeys.RekeySteppedDown,
             // as block validation judges it); the result is checked again on who actually took part.

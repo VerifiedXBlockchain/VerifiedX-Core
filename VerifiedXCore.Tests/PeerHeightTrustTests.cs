@@ -78,9 +78,10 @@ namespace VerifiedXCore.Tests
         public void Lag_eviction_measures_against_the_network_height(string file, string peers)
         {
             var source = Source(file.Split('/'));
-            var eviction = source.IndexOf("if (node.NodeHeight < MaxHeight - 3)", StringComparison.Ordinal);
-            var measure = source.LastIndexOf($"var MaxHeight = Math.Max(Globals.LastBlock.Height, P2PClient.NetworkHeight({peers}.Select(x => x.NodeHeight)));", eviction, StringComparison.Ordinal);
+            var eviction = source.IndexOf("if (node.NodeHeight < behindBelow)", StringComparison.Ordinal);
+            var measure = eviction < 0 ? -1 : source.LastIndexOf($"var behindBelow = P2PClient.BehindBelow({peers}.Select(x => x.NodeHeight));", eviction, StringComparison.Ordinal);
             Assert.True(eviction > 0 && measure > 0 && eviction - measure < 400, "the eviction's height is the network height, read just before it");
+            Assert.Equal(P2PClient.NetworkHeight(new[] { long.MaxValue / 2, long.MaxValue }) - 3, P2PClient.BehindBelow(new[] { long.MaxValue / 2, long.MaxValue }));
         }
 
         [Fact]

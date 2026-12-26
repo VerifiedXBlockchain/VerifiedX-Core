@@ -383,6 +383,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
                 await VerifiedXCore.Services.BlockValidatorService.ValidateBlockSemaphore.WaitAsync();
                 holdingBlocks = true;
+                using var room = StoreRoom.ForABlock();
                 if (StateBeingRewritten())
                 {
                     result.Message = "A state rebuild or snapshot restore started; rebuild the withdrawal store after it.";

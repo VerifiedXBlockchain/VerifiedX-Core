@@ -216,6 +216,7 @@ namespace VerifiedXCore.Utilities
         /// <returns>True if rollback succeeded, false otherwise.</returns>
         public static async Task<bool> RollbackBlocksFast(int numBlocksRollback, bool manageIsResyncing = true)
         {
+            using var room = StoreRoom.ForABlock();
             if (manageIsResyncing)
             {
                 Globals.IsResyncing = true;
@@ -459,6 +460,7 @@ namespace VerifiedXCore.Utilities
                 Globals.LastBlock = new Block { Height = -1 };
             }
             VreeElection.ForgetArrivalsFrom(Globals.LastBlock.Height);
+            Nodes.BlockcasterNode.ForgetAcceptedAbove(Globals.LastBlock.Height);
 
             var queueKeysToRemove = Globals.NetworkBlockQueue.Keys.Where(k => k > targetHeight).ToList();
             var removedQueueCount = 0;
@@ -646,6 +648,8 @@ namespace VerifiedXCore.Utilities
         {
             // From here the state is applied through no block until a slot is copied back or blocks are replayed.
             StateData.NoteStateAppliedThrough(-1);
+            // Also where that took nothing back: a state marked for repair before the tip was loaded is held at no height at all.
+            Models.SmartContracts.SmartContractMain.SmartContractData.ForgetNotesAbove(-1);
             // Core state treis (state_trei_status in the same file is intentionally preserved —
             // it is managed by StateTreiStatusService, not derived from blocks)
             var stateTrei = StateData.GetAccountStateTrei();
@@ -873,6 +877,7 @@ namespace VerifiedXCore.Utilities
 
         public static async Task<bool> ResetTreis()
         {
+            using var room = StoreRoom.ForABlock();
             // RE-ENTRANCY GUARD: If ResetTreis is already running, reject the new request.
             // This prevents the infinite wipe→replay→wipe loop that occurs when TX-validation
             // failures keep triggering ResetTreis while a previous ResetTreis is still replaying 6.6M blocks.

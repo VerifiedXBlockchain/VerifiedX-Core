@@ -851,18 +851,25 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
-        /// A coin a Bitcoin reorganisation put in another block: the rows of the withdrawals fixed on it say its new height too
-        /// (<see cref="VaultWithdrawalRow.CoinHeights"/>). Its value and script are its transaction's, and never change.
+        /// Coins a Bitcoin reorganisation put in another block: the rows of the withdrawals fixed on them say their new heights too
+        /// (<see cref="VaultWithdrawalRow.CoinHeights"/>), each row read and written once for all of its coins. A coin's value and
+        /// script are its transaction's, and never change.
         /// </summary>
-        private static void NoteCoinHeight(VaultCoinRow coin, LiteDatabase db)
+        internal static void NoteCoinHeights(IReadOnlyCollection<VaultCoinRow> coins, LiteDatabase? db)
         {
-            foreach (var reference in (coin.AlsoPinnedTo ?? new List<string>()).Prepend(coin.PinnedToRef ?? "").Where(r => r != "").Distinct(StringComparer.Ordinal))
+            foreach (var ofRow in coins.SelectMany(c => (c.AlsoPinnedTo ?? new List<string>()).Prepend(c.PinnedToRef ?? "").Where(r => r != "")
+                         .Distinct(StringComparer.Ordinal).Select(r => (Ref: r, Coin: c))).GroupBy(x => x.Ref, StringComparer.Ordinal))
             {
-                if (Withdrawal(reference, db) is not { CoinHeights: { } heights } row) continue;
-                var at = row.LiveCoins().IndexOf(coin.Outpoint);
-                if (at < 0 || at >= heights.Count || heights[at] == coin.CreatedInHeight) continue;
-                heights[at] = coin.CreatedInHeight;
-                SaveWithdrawal(row, db);
+                if (Withdrawal(ofRow.Key, db) is not { CoinHeights: { } heights } row) continue;
+                var placeOf = row.LiveCoins().Select((outpoint, at) => (outpoint, at)).ToDictionary(x => x.outpoint, x => x.at, StringComparer.Ordinal);
+                var changed = false;
+                foreach (var (_, coin) in ofRow)
+                {
+                    if (!placeOf.TryGetValue(coin.Outpoint, out var at) || at >= heights.Count || heights[at] == coin.CreatedInHeight) continue;
+                    heights[at] = coin.CreatedInHeight;
+                    changed = true;
+                }
+                if (changed) SaveWithdrawal(row, db);
             }
         }
 
@@ -872,9 +879,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// Writes a coin and moves its vault's totals by the difference between the coin's previous and new status, so the
         /// totals can never drift from the coins. <paramref name="previous"/> is the row as read before the change (null
-        /// for a new coin).
+        /// for a new coin). <paramref name="newHeights"/>: a coin now made in another Bitcoin block is added to it, for a caller that
+        /// writes several and then calls <see cref="NoteCoinHeights"/> for all of them; without it that is done here.
         /// </summary>
-        public static void SaveCoin(VaultCoinRow coin, VaultCoinRow? previous, LiteDatabase? db = null)
+        public static void SaveCoin(VaultCoinRow coin, VaultCoinRow? previous, LiteDatabase? db = null, List<VaultCoinRow>? newHeights = null)
         {
             var d = db ?? Db;
             coin.Outpoint = coin.Outpoint.ToLowerInvariant();
@@ -886,7 +894,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             d.GetCollection<VaultCoinRow>(Coins).Upsert(coin);
             VaultFigures.OnCoinSaved(coin, previous, d);
             NoteWritten(pinsOnly); // and after: a figure read meanwhile by another flow is read again
-            if (previous != null && previous.CreatedInHeight != coin.CreatedInHeight) NoteCoinHeight(coin, d);
+            if (previous != null && previous.CreatedInHeight != coin.CreatedInHeight)
+            {
+                if (newHeights != null) newHeights.Add(coin);
+                else NoteCoinHeights(new[] { coin }, d);
+            }
 
             long unspent = 0, pinned = 0, unbacked = 0;
             if (previous != null)
@@ -1040,6 +1052,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static void SaveWithdrawal(VaultWithdrawalRow row, LiteDatabase? db, bool reasonOnly)
         {
+            if (row.Pins == null) throw new ArgumentException($"Withdrawal {row.Ref} was read without its transactions; saved, it would lose them."); // WithdrawalsInShort
             GiveBackLocks.PartWritten(row);
             if (!reasonOnly) BtcWithdrawals.DropNote(row.Ref);
             BtcWithdrawals.RowSaved(row);
@@ -1197,6 +1210,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         public static List<VaultWithdrawalRow> WithdrawalsInState(VaultWithdrawalState state, LiteDatabase? db = null) =>
             (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Find(x => x.State == state).ToList();
+
+        /// <summary>How many there are, none of them read.</summary>
+        public static int CountInState(VaultWithdrawalState state) => Db.GetCollection<VaultWithdrawalRow>(Withdrawals).Count(x => x.State == state);
 
         // ── Payments nothing was open for ───────────────────────────────────────────────────────────────────
 

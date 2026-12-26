@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Reflection;
 using System.Text;
@@ -78,10 +79,21 @@ namespace VerifiedXCore.Tests
 
         private static string NewUid() => Guid.NewGuid().ToString("N") + ":" + TimeUtil.GetTime();
         private static string Source(string body) => NEW29_ContractCodeTests.Source(body);
-        private static string Pack(string source) => NEW29_ContractCodeTests.Body(source);
+
+        /// <summary>
+        /// Code packed as small as it gets. How much a copy may take and whether a mint fits go by the packed size, and at the node's
+        /// own level .NET packs text that repeats to several times the size on Windows that it has elsewhere (one character 160,000
+        /// times: 1,912 characters against 464), so these tests found another limit there than on the build server.
+        /// </summary>
+        private static string Pack(string source)
+        {
+            using var packed = new MemoryStream();
+            using (var gzip = new GZipStream(packed, CompressionLevel.SmallestSize, leaveOpen: true)) gzip.Write(Encoding.Unicode.GetBytes(source));
+            return Convert.ToBase64String(packed.ToArray());
+        }
 
         private static string Plain(string uid, string description = "fixture", string name = "Plain") =>
-            VbtcTestContracts.BuildContractData(uid, Minter, null, name: name, description: description);
+            Pack(Source(VbtcTestContracts.BuildContractData(uid, Minter, null, name: name, description: description)));
 
         /// <summary>Code lines that compute a text of 1,024 x 2^<paramref name="doublings"/> characters into <paramref name="name"/>.</summary>
         private static string Computed(string name, int doublings)
@@ -336,12 +348,12 @@ namespace VerifiedXCore.Tests
             var source = Source(VbtcTestContracts.VaultContractData(vaultUid, Minter, "tb1qfixture"));
             const string written = "let Name = \"vBTC\"";
             Assert.Contains(written, source);
-            var vault = Pack(source.Replace(written, computed ? Computed("Name", 9) : $"let Name = \"{new string('v', 160_000)}\""));
+            var vault = Pack(source.Replace(written, computed ? Computed("Name", 9) : $"let Name = \"{new string('v', 320_000)}\""));
             State(vaultUid, vault);
             Assert.NotNull(VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(vaultUid));
             Assert.True(Stored(SmartContractMain.GenerateSmartContractInMemory(vault)) > LimitFor(vault));
             var plainUid = NewUid();
-            var plain = Plain(plainUid, name: new string('v', 160_000));
+            var plain = Plain(plainUid, name: new string('v', 320_000));
             State(plainUid, plain);
 
             switch (route)
@@ -382,7 +394,7 @@ namespace VerifiedXCore.Tests
             Assert.Contains(written, source);
             var shared = new string('k', 1_100);
             var properties = new Dictionary<string, string> { [shared + "1"] = "one", [shared + "2"] = "two", ["short"] = "three" };
-            var vault = Pack(source.Replace(written, $"let Name = \"{new string('v', 160_000)}\"\r\nlet Properties = \"{properties.ToTrilliumStringFromDict()}\""));
+            var vault = Pack(source.Replace(written, $"let Name = \"{new string('v', 320_000)}\"\r\nlet Properties = \"{properties.ToTrilliumStringFromDict()}\""));
             State(uid, vault);
             Assert.NotNull(VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(uid));
             Assert.Equal(3, SmartContractMain.GenerateSmartContractInMemory(vault).Properties?.Count);
@@ -499,8 +511,8 @@ namespace VerifiedXCore.Tests
                     }).ToList()),
                 },
             }, name: "Collection", description: "An evolving collectible");
-            if (current == null) return body;
             var source = Source(body);
+            if (current == null) return Pack(source);
             var line = source.Split('\n').First(l => l.StartsWith("var EvolutionaryState =", StringComparison.Ordinal)).TrimEnd('\r');
             return Pack(source.Replace(line, $"var EvolutionaryState = \"{{*{current}}}\""));
         }
@@ -1234,7 +1246,7 @@ namespace VerifiedXCore.Tests
             {
                 Globals.PathAuditRulesHeight = 0;
                 LocalOwner();
-                string CutVault(string uid) => Pack(Source(VbtcTestContracts.VaultContractData(uid, "xSender", "tb1qfixture")).Replace("let Name = \"vBTC\"", $"let Name = \"{new string('v', 160_000)}\""));
+                string CutVault(string uid) => Pack(Source(VbtcTestContracts.VaultContractData(uid, "xSender", "tb1qfixture")).Replace("let Name = \"vBTC\"", $"let Name = \"{new string('v', 320_000)}\""));
                 var vaults = new List<string>();
                 long each = 0;
                 for (var i = 0; i < 3; i++)

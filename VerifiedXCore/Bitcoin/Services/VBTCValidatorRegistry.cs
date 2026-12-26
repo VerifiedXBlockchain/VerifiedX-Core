@@ -17,7 +17,7 @@ namespace VerifiedXCore.Bitcoin.Services
     /// guarantees we see every active validator at least once (REGISTER or HEARTBEAT).
     /// EXIT TXs within the window mark validators as inactive.
     /// 
-    /// Results are cached per block height — the 1000-block scan runs at most once per new block.
+    /// Results are cached per tip (its height and hash) — the 1000-block scan runs at most once per new block.
     /// </summary>
     public static class VBTCValidatorRegistry
     {
@@ -27,35 +27,36 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         public const int SCAN_WINDOW = 1000;
 
-        // Cached result + the height it was computed at
+        // Cached result + the tip it was computed at: by its hash too, another block can take its place at the same height
         private static List<VBTCValidator>? _cachedValidators;
-        private static long _cachedAtHeight = -1;
+        private static (long Height, string? Hash) _cachedAt = (-1, null);
         private static readonly object _cacheLock = new object();
 
         /// <summary>
         /// Returns the current active validator set by scanning the last 1000 blocks
         /// for REGISTER, HEARTBEAT, and EXIT transactions.
-        /// Cached per block height — recomputed only when a new block arrives.
+        /// Cached per tip — recomputed only when a new block arrives, or another one takes the last one's place.
         /// </summary>
         public static List<VBTCValidator> GetActiveValidators()
         {
             if (!Globals.IsChainSynced)
                 return new List<VBTCValidator>();
 
-            var currentHeight = Globals.LastBlock.Height;
+            var last = Globals.LastBlock;
+            var tip = (last.Height, last.Hash);
 
             lock (_cacheLock)
             {
-                if (_cachedValidators != null && _cachedAtHeight == currentHeight)
+                if (_cachedValidators != null && _cachedAt == tip)
                     return _cachedValidators;
             }
 
-            var validators = ScanBlocks(currentHeight);
+            var validators = ScanBlocks(tip.Height);
 
             lock (_cacheLock)
             {
                 _cachedValidators = validators;
-                _cachedAtHeight = currentHeight;
+                _cachedAt = tip;
             }
 
             return validators;
@@ -195,7 +196,7 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             lock (_cacheLock)
             {
-                _cachedAtHeight = -1;
+                _cachedAt = (-1, null);
                 _cachedValidators = null;
             }
         }

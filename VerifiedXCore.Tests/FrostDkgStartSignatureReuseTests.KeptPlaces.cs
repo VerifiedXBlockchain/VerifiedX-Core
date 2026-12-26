@@ -1752,6 +1752,87 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>The ceremony's result waits, once <see cref="From"/> says so, until <see cref="Until"/>.</summary>
+        private sealed class ResultWaits : DelegatingHandler
+        {
+            public Func<bool> From = () => false;
+            public Task Until = Task.CompletedTask;
+            public ResultWaits(HttpMessageHandler inner) : base(inner) { }
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel)
+            {
+                if (From() && request.RequestUri!.AbsolutePath.Contains("/result", StringComparison.Ordinal)) await Until;
+                return await base.SendAsync(request, cancel);
+            }
+        }
+
+        /// <summary>
+        /// The validator that holds a place beside the last attempt took its start, restarts before its answer is out, and refuses the start as used when it is asked
+        /// again. Once the creation has its key it is told so of each start once: its one place is free then, and the place of its owner's other creation stays.
+        /// </summary>
+        [Fact]
+        public async Task AValidatorThatRestartsAsItTakesAPlace_FreesThatOneAlone()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var (owner, me, uid) = (Signers[3], Signers.Single(s => s.Address == Globals.ValidatorAddress), FrostDkgAttestation.NewContractUid(Signers[3].Address));
+            using var room = new FewPlaces(owner.Address) { Paid = 2 * FrostSessionStorage.DkgPriorityFeePerPlace };
+            using var here = new HttpMessageInvoker(server.CreateHandler());
+            var signed = Attempts(owner, uid, 8);
+            var other = NextStart(false, owner).Start;
+            await Taken(server, other);                                                     // the owner's other creation, with a paid place
+            var (starts, askedAgain, told) = (0, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new System.Collections.Concurrent.ConcurrentQueue<string>());
+            var (prior, priorCeremony, priorLibrary, priorNetwork, priorAgain) = (FrostMPCService.SigningHttpForTests, FrostMPCService.CeremonyHttpForTests, Globals.FrostFFIAvailable, Globals.BTCNetwork, FrostMPCService.AskedAgainAfter);
+            try
+            {
+                var ceremony = new AWholeCeremony(Signers.Where(s => s != me), me, busyAt: "result")
+                {
+                    Here = async (request, cancel) =>
+                    {
+                        var body = await request.Content!.ReadAsStringAsync(cancel);
+                        var ofTheLast = request.RequestUri!.AbsolutePath.EndsWith("/start", StringComparison.Ordinal) && body.Contains(signed[2].SessionId, StringComparison.Ordinal);
+                        if (ofTheLast && ++starts == 1)
+                        {
+                            Assert.True(FrostSessionStorage.AbortDkg(FrostSessionStorage.DKGSessions[other.SessionId]));    // the other creation's attempt failed, its next comes
+                            foreach (var p in KeptPlaces().Where(p => p.TakenBy == other.SessionId)) p.TakenAt -= 5;
+                        }
+                        var answer = await here.SendAsync(new HttpRequestMessage(HttpMethod.Post, request.RequestUri) { Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json") }, cancel);
+                        if (JsonConvert.DeserializeObject<FrostDKGAbortRequest>(body) is { Finished: true } word) told.Enqueue(word.SessionId);
+                        if (ofTheLast && starts == 1)
+                        {
+                            Assert.Equal(HttpStatusCode.OK, answer.StatusCode);
+                            Restart(0);
+                            throw new HttpRequestException("reset: it restarts");
+                        }
+                        if (ofTheLast && starts >= 12) askedAgain.TrySetResult();           // as often as one asking goes on: its answer counts then
+                        return answer;
+                    },
+                };
+                (Globals.FrostFFIAvailable, Globals.BTCNetwork) = (true, FrostDkgAttestation.ConsensusNetwork);
+                FrostMPCService.RecentDkgFailures.Clear();
+                FrostMPCService.UnshownDkgFailures.Clear();
+                FrostMPCService.RecentDkgFailures[me.Address] = (long.MaxValue, "did not finish the key ceremony");
+                FrostMPCService.AskedAgainAfter = TimeSpan.FromMilliseconds(20);
+                FrostMPCService.SigningHttpForTests = FrostMPCService.CeremonyHttpForTests = new HttpClient(new ResultWaits(ceremony) { From = () => starts > 0, Until = askedAgain.Task }) { Timeout = TimeSpan.FromSeconds(25) };
+                var run = await FrostMPCService.CoordinateDKGCeremony(uid, owner.Address, ceremony.Validators(), 51, preSignedAuths: signed, participantShortfall: k => k >= 3 ? null : $"Only {k}", payPriorityFee: () => Task.FromResult(true));
+                Assert.True(run.Result != null, $"{run.Error} {string.Join("; ", run.Excluded.Values)}");
+                Assert.True(SpinWait.SpinUntil(() => told.Count > 0, TimeSpan.FromSeconds(10)));
+                SpinWait.SpinUntil(() => told.Count > 2, TimeSpan.FromSeconds(4));                // each is on its way for a while
+                Assert.Equal(told.Distinct(), told);
+                Assert.Single(KeptPlaces());                                                    // whichever of its starts had it: they serve any of its leader's
+                OthersTakeEveryFreePlace();
+                room.Paid = 0M;
+                await Taken(server, NextStart(false, owner).Start);                             // the other creation's next start
+            }
+            finally
+            {
+                (FrostMPCService.SigningHttpForTests, FrostMPCService.CeremonyHttpForTests, FrostMPCService.AskedAgainAfter) = (prior, priorCeremony, priorAgain);
+                (Globals.FrostFFIAvailable, Globals.BTCNetwork) = (priorLibrary, priorNetwork);
+                FrostMPCService.RecentDkgFailures.Clear();
+                FrostMPCService.UnshownDkgFailures.Clear();
+            }
+        }
+
         /// <summary>What the owner of a web wallet signs for a creation of so many attempts, and its coordinator's key.</summary>
         private List<PreSignedLeaderAuth> Attempts(V owner, string uid, int count)
         {

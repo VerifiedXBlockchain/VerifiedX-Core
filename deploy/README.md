@@ -59,19 +59,32 @@ else approves anything. No owner, admin or pause key. Every message is EIP-712 t
   validator has nothing to set, to sign or to enter by hand, also after a restart.
   - While it runs, a new validator signs for its place ahead of time: every half hour it gives the validators on the list its
     signatures for the next change points, about five days on mainnet. When a change is made it also signs that it is there now.
-    A validator on the list that restarts gets them again from those that are running.
+    A validator on the list keeps them on disk, so it has them after a restart too.
   - All that are there go on. One that is away goes on only where the list needs it, by what it signed ahead of time, for it cannot
-    sign for the list yet. With more than a third of all seats away at once the list can stand still until enough of them are
-    back, as it would with all seats on it. If they do not come back, a majority of the list takes them off by hand (below).
-  - Two or more that never signed, not ahead of time either, can make up to two of the others wait, drawn anew at every
-    change point, until enough of the silent ones sign or another validator comes or goes: with those two on it the list would be
-    no harder to block. One alone holds nobody back.
+    sign for the list yet. Only where some have to wait (next point) does it make no difference who is there. With more than a third
+    of all seats away at once the list can stand still until enough of them are back, as it would with all seats on it. If they do
+    not come back, a majority of the list takes them off by hand (below).
+  - Two or more that never signed, not ahead of time either, can make up to two of the others wait, until enough of the silent ones
+    sign or another validator comes or goes: with those two on it the list would be no harder to block. One alone holds nobody back.
+    Who waits is drawn, by the block at which the newest of the validators that are not on the list became one, and one that is away
+    just then, but signed ahead of time, has the same chance as one that is there. Another new validator brings another draw, and when
+    the newest goes on the list or gives up its place, the draw from before it holds again. Keeping silent brings none, and neither
+    does being suspended and coming back.
   - One that has left goes off without waiting for the silent ones, with two exceptions: the list, with those that come on in the
     same change, would fall under two thirds of the seats; or seats are missing from the list, and without the one that left fewer
-    could block it while as many signatures were needed. So keep the node of a validator that leaves running until it is off the
-    list.
+    could block it while as many signatures were needed. Which of those that left stays is then drawn, by a block that comes after
+    they asked to leave. So keep the node of a validator that leaves running until it is off the list.
   - If more than 130 validators are due to come on and leave at once, none that is there waits for the silent ones: they go on, up to
     130 in one change, and with them those that are away where the list needs them.
+  - From `ExitClockTimeAwayHeight` a validator that has been away can still have its seat and yet not be in the number of seats: its
+    clock has run out, and a new validator can have its place in that number. While nothing else is due it stays on the list. When
+    others come on or go off, such validators make room for them: all of them, or all but one where the list is no easier to block
+    with that one, and never below two thirds of the seats. Once it signs again it takes its turn to be back in the number, and is
+    put back on the list then. Nobody has to do anything for it.
+  - If such validators are missing and validators come off the list, less than a third of all that have a seat could block the shorter
+    list once they are back. Then the change waits for them: at the most until one that has left has waited for seven days, or until a
+    new validator that goes on has. The 48 hours of the contract come after that. So look at the list, not at the days, before you
+    stop the node of a validator that has left.
   - While nodes run the release before this one, a new validator on it counts as away, and the validators can judge a change beside
     silent ones differently. It then waits until two thirds of the list run the same release.
   While more than a third of the list is silent or refuses, nothing that needs 2/3 passes, not even taking off validators
@@ -99,9 +112,10 @@ The proxy, balances, used lock ids, validators and admin nonce all stay. Upgrade
   a network to a block mined after the upgrade executes there. Mints asked for between the two are refused by the
   contract and retried; none is lost.
 - **The list has to catch up with the seats.** The first change of the list is made at the first change point after the V6 height, up to
-  a day later: until then every new validator that is running signs for its place ahead of time. One that is away the whole time counts as
-  silent, and with several of those the first change can give a group with just under a third of the seats enough to block the list. So
-  see that the validators that are due are running then. The nodes bring the list to all the seats, 130 in one change.
+  a day later: until then every new validator that is running signs for its place ahead of time. So set the V6 height soon after a
+  change point (one every 7,200 blocks from `SeatPopulationHeight` on), not just before one: that leaves them most of a day for it, not
+  minutes. One that is away the whole time counts as silent, and with several of those the first change can give a group with just under
+  a third of the seats enough to block the list. So see that the validators that are due are running then. The nodes bring the list to all the seats, 130 in one change.
   More than 130 behind, the draw says who goes first, and a group with just under a third of the seats can be lucky: with it on the
   list and enough of the others still off, it could block everything from then on, the second change too.
   So `BaseBridgeV6Height` goes to a block at which no more than 130 are due: the seats that are not on the contract, and the
@@ -190,9 +204,9 @@ npx hardhat test
    set CASTERS=0xD...,0xE...,0xF...
    npx hardhat run scripts/deploy.js --network baseSepolia
    ```
-3. On every VFX node of that network set `BaseBridgeContract=<proxy>` in `config.txt` and restart.
-   Note: Core writes the default address into `config.txt` only when the file is first created, so existing
-   nodes keep the old address until edited.
+3. Put the proxy into `BaseBridgeService` as that network's contract, and leave the old one in `WrittenOnTestNetworks`. A node that runs
+   the release then uses the new one, whichever address Core wrote into its `config.txt` earlier; an address of the
+   operator's own is kept. To try the proxy before a release, set `BaseBridgeContract=<proxy>` in `config.txt` and restart.
 4. Commit the updated `.openzeppelin/base-sepolia.json`.
 
 ## Upgrade an existing proxy (Base mainnet)

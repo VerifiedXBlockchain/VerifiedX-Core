@@ -47,6 +47,7 @@ namespace VerifiedXCore.Tests
             (Globals.ContractTextReadCountHeight, Globals.PathAuditRulesHeight, Globals.ContractRunLimitsHeight) = (long.MaxValue, 1, 1);
             SmartContractMain.ForgetRefusedReads();
             FrostKeyShareBinding.ResetForTests();
+            VBTCService.BackfillWorkedMs = 0;
             VBTCChainView.PassShare.ClockMs = VaultKeyDirectory.ClockMs = VBTCService.DecompileClockMs = () => Interlocked.Read(ref _now);
             ChangeOrder.RowReadForTests = () => Interlocked.Add(ref _now, RowMs);
             SmartContractMain.DecompileForTests = body =>
@@ -295,6 +296,46 @@ namespace VerifiedXCore.Tests
             Assert.True(withdrawal.Ok, withdrawal.Error);
             Assert.Equal(held, Assert.Single(withdrawal.Allocations).SCUID);
             Assert.All(others, uid => Assert.False(_reads.ContainsKey(BodyOf(uid))));
+        }
+
+        /// <summary>
+        /// The ledgers move one contract after another, and a move that was cut short goes on at the next block. In between, balances and
+        /// plans have every vault an address holds, those that have moved and those that have not.
+        /// </summary>
+        [Fact]
+        public async Task WhileTheLedgersAreMoved_EveryVaultAnAddressHolds_IsFound()
+        {
+            await Start();
+            var holder = Casters[1].Address;
+            var held = Enumerable.Range(0, 3).Select(_ => StoredVault(Casters[0].Address, holder)).ToList();
+            var failedAt = StateData.BlockStartFailedAtHeight;
+            async Task AllAreFound()
+            {
+                var balances = await Balances(holder);
+                Assert.True((bool)balances["Complete"]!);
+                Assert.Equal(held.OrderBy(u => u), Listed(balances).OrderBy(u => u));
+                var transfer = await VBTCService.BuildTransferAllocationPlan(holder, 3M);
+                Assert.True(transfer.Ok, transfer.Error);
+                var withdrawal = await VBTCService.BuildWithdrawalAllocationPlan(holder, 3M);
+                Assert.True(withdrawal.Ok, withdrawal.Error);
+            }
+            Task<bool> ABlock() => StateData.UpdateTreis(new Models.Block { Height = Tip + 1, Hash = "moves", StateRoot = "r", Timestamp = TimeUtil.GetTime(), Transactions = new List<Models.Transaction>() });
+            try
+            {
+                await AllAreFound();
+                Globals.VaultLedgerHeight = Tip + 1;
+                SmartContractStateTrei.HeaderReadForTests = uid => { if (uid == held[1]) throw new System.IO.IOException("the disk"); };
+                try { await ABlock(); }
+                finally { SmartContractStateTrei.HeaderReadForTests = null; }
+                Assert.Equal(new[] { true, false, false }, held.Select(uid => SmartContractStateTrei.GetSmartContractState(uid)!.LedgerMoved == true));
+                Assert.False(VaultLedgerStore.MovedInThisState());
+                await AllAreFound();
+
+                await ABlock();
+                Assert.True(VaultLedgerStore.MovedInThisState());
+                await AllAreFound();
+            }
+            finally { StateData.BlockStartFailedAtHeight = failedAt; }
         }
 
         /// <summary>Contracts anyone sends an address are read a few an answer, and never before the vaults the chain watches.</summary>
@@ -1755,6 +1796,119 @@ namespace VerifiedXCore.Tests
             }
             finally { FrostKeyShareBinding.OnChainVaultKeys = priorKeys; }
             Assert.Equal(new[] { vault, "a session of its", "a session of the unread one's" }, SharesLeft());
+        }
+
+        /// <summary>
+        /// A state that is replaced as the last list of abandoned shares is made can have a vault under a number that was read before, and its
+        /// text was not: the contracts are gone over again from the first, and the vault's share is kept though its code fails.
+        /// </summary>
+        [Fact]
+        public async Task TheShareOfAVault_IsKept_WhenTheStateIsReplacedAsTheLastLookIsTaken()
+        {
+            await Start();
+            Globals.IsResyncing = false;
+            var (owner, key, vault) = (Casters[0].Address, RealKey(), NewUid());
+            for (var i = 0; i < 3; i++) StoredNft(owner);
+            LookAtAll();
+            var before = SmartContractStateTrei.HeadersAfter(0).Select(c => (c.Id, c.SmartContractUID, c.ContractData)).ToList();
+            var body = VbtcTestContracts.VaultContractData(vault, owner, AddressOf(key), key);
+            _failing.Add(body);
+            OldShare("a session of the vault's", key);
+            OldShare("an abandoned one", RealKey());
+            var (priorKeys, asked) = (FrostKeyShareBinding.OnChainVaultKeys, 0);
+            try
+            {
+                FrostKeyShareBinding.OnChainVaultKeys = () =>
+                {
+                    Interlocked.Add(ref _now, 10_000);
+                    var keys = priorKeys();
+                    if (++asked != 2) return keys;
+                    StateTreiStatusService.SetIncompleteApply("the state is wiped");
+                    BlockRollbackUtility.WipeChainDerivedState();
+                    foreach (var (id, uid, data) in before.Skip(1).Prepend((before[0].Id, vault, body)))
+                        SmartContractStateTrei.GetSCST().Insert(new SmartContractStateTrei { Id = id, SmartContractUID = uid, ContractData = data, MinterAddress = owner, OwnerAddress = owner });
+                    StateTreiStatusService.SetSynced(Tip);
+                    return keys;
+                };
+                Assert.Equal(1, await FrostKeyBackupService.DeleteAbandonedKeyPackagesAsync(TimeUtil.GetTime(), askAgainMs: 1));
+                Assert.True(asked >= 4, $"asked {asked} times");
+            }
+            finally { FrostKeyShareBinding.OnChainVaultKeys = priorKeys; }
+            Assert.Equal(new[] { "a session of the vault's" }, SharesLeft());
+        }
+
+        /// <summary>A close of the stores that comes while the clean-up looks its shares up, or as it is about to delete the first, ends it there.</summary>
+        [Theory]
+        [InlineData(1)]
+        [InlineData(2)]
+        public async Task ACloseOfTheStores_EndsTheCleanUp_WhereItIs(int look)
+        {
+            await Start();
+            Globals.IsResyncing = false;
+            StoredNft(Casters[0].Address);
+            LookAtAll();
+            for (var i = 0; i < 5; i++) OldShare($"session {i}", RealKey());
+            var (priorKeys, asked, steps, closing) = (FrostKeyShareBinding.OnChainVaultKeys, 0, 0, Task.CompletedTask);
+            void Close()
+            {
+                closing = Task.Run(() => { using (DbBackgroundWork.BeginClose()) { } });
+                Assert.True(SpinWait.SpinUntil(() => DbBackgroundWork.CloseRequested, 10_000));
+            }
+            VBTCChainView.PassShare.ClockMs = () =>                                    // asked as a step over the contracts' text begins
+            {
+                if (++steps == 1 && asked == 2) Close();                               // (the step after the last list: it has nothing left to read)
+                return Interlocked.Read(ref _now);
+            };
+            try
+            {
+                FrostKeyShareBinding.OnChainVaultKeys = () =>
+                {
+                    var keys = priorKeys();
+                    asked++;
+                    steps = 0;
+                    if (look == 1) Close();
+                    return keys;
+                };
+                Assert.Equal(0, await FrostKeyBackupService.DeleteAbandonedKeyPackagesAsync(TimeUtil.GetTime(), askAgainMs: 1));
+                await closing;
+            }
+            finally { FrostKeyShareBinding.OnChainVaultKeys = priorKeys; }
+            Assert.Equal((look, 5), (asked, SharesLeft().Count()));
+            if (look == 1) Assert.Equal(0, steps);                                     // it looked none of them up, so there was no text to read for them
+            else Assert.InRange(steps, 1, 2);
+        }
+
+        /// <summary>
+        /// A clean-up that does not get to the end of the contracts' text in its time ends all the same, and deletes nothing. The next one
+        /// goes on from there with what is known by then: the vault named on the first day keeps its share.
+        /// </summary>
+        [Fact]
+        public async Task ACleanUpThatRunsOutOfTime_Ends_AndTheNextGoesOnFromThere()
+        {
+            await Start();
+            Globals.IsResyncing = false;
+            var (owner, key, vault) = (Casters[0].Address, RealKey(), NewUid());
+            var body = VbtcTestContracts.VaultContractData(vault, owner, AddressOf(key), key);
+            _failing.Add(body);
+            Stored(body, vault, owner);
+            for (var i = 0; i < 6; i++) StoredNft(owner);
+            var contracts = SmartContractStateTrei.GetSCST().Count();
+            LookAtAll();
+            OldShare("a session of the vault's", key);
+            OldShare("an abandoned one", RealKey());
+            ChangeOrder.RowReadForTests = () => Interlocked.Add(ref _now, FrostKeyBackupService.MostTextMs / 2); // so a step reads one contract, and a run ends after a few
+
+            var (deleted, runs) = (0, 0);
+            while (deleted == 0 && runs < 2 * contracts)
+            {
+                Assert.Equal(2, SharesLeft().Count());
+                deleted = await FrostKeyBackupService.DeleteAbandonedKeyPackagesAsync(TimeUtil.GetTime(), askAgainMs: 1);
+                Assert.Equal(deleted == 0 ? TimeSpan.FromMinutes(10) : TimeSpan.FromDays(1), FrostKeyBackupService.UntilNextCleanUp);
+                runs++;
+            }
+            Assert.Equal(1, deleted);
+            Assert.InRange(runs, 2, contracts);
+            Assert.Equal(new[] { "a session of the vault's" }, SharesLeft());
         }
 
         [Fact]

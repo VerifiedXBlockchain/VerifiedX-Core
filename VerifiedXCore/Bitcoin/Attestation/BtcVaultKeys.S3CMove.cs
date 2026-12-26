@@ -77,7 +77,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// Whether a re-key held to be sent again (SignedRequestCarry) is waiting for its move: its vault's move is still open,
         /// and its key was made by a set named for that move before the set named last. The chain takes such a key only once
         /// the key it replaces is retired (a key from another branch, BtcVaultKeys.SiblingTarget), which may be later than a held
-        /// request is otherwise kept: given up then, the Bitcoin paid to its key on the other branch would wait for an operator.
+        /// re-key is otherwise reported to the operator: there is nothing for one to do while the move is open.
         /// </summary>
         public static bool HeldForItsMove(BtcRekey rekey, LiteDatabase? db = null)
         {

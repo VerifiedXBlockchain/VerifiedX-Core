@@ -2,20 +2,22 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using NBitcoin;
 using VerifiedXCore.Bitcoin.Services;
+using VerifiedXCore.Utilities;
 
 namespace VerifiedXCore.Bitcoin.ElectrumX
 {
-    /// <summary>A deposit address's confirmed BTC balance, or the fact that no server answered.</summary>
-    public readonly record struct DepositBalanceAnswer(bool Answered, decimal ConfirmedBtc, string? Server, bool NoOtherServer)
+    /// <summary>A deposit address's confirmed BTC balance, with when its server was asked for it (<see cref="RunningTime"/>), or the fact that no server answered.</summary>
+    public readonly record struct DepositBalanceAnswer(bool Answered, decimal ConfirmedBtc, string? Server, bool NoOtherServer, DateTime AtUtc = default)
     {
         public static DepositBalanceAnswer NoAnswer(bool noOtherServer = false) => new(false, 0M, null, noOtherServer);
     }
 
     /// <summary>
     /// The transactions of one address, those that pay it and those that spend its coins, as one server has them: the txid (lower
-    /// case) with the height of its block, 0 or less while it is in none.
+    /// case) with the height of its block, 0 or less while it is in none. With <paramref name="PutBacks"/>, how often servers had been put back when it was
+    /// asked for (<see cref="CompletedWithdrawalConfirmation.PutBackSince"/>).
     /// </summary>
-    public sealed record DepositHistory(string Server, DateTime AtUtc, int? TipHeight, IReadOnlyDictionary<string, int> Heights)
+    public sealed record DepositHistory(string Server, DateTime AtUtc, int? TipHeight, IReadOnlyDictionary<string, int> Heights, long PutBacks = 0)
     {
         /// <summary>Of a text that is no address on this network: nothing can pay it.</summary>
         public static readonly DepositHistory None = new(string.Empty, DateTime.MinValue, null, new Dictionary<string, int>());
@@ -58,26 +60,26 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         /// <param name="address">The Bitcoin address.</param>
         /// <param name="bypassCache">Ask the network even when a recent answer is remembered.</param>
         /// <param name="excludeServer">Label of a server not to ask (the one whose answer is being double-checked).</param>
-        /// <param name="after">The balance is to go with this history: from the same server, and asked for after it.</param>
+        /// <param name="of">The balance has to be of one of these servers, by label, and asked for after this time. Null: of any.</param>
         /// <param name="allowance">What the question counts in. When it is used up nobody is asked.</param>
-        public static async Task<DepositBalanceAnswer> GetConfirmedBalanceAsync(string address, bool bypassCache = false, string? excludeServer = null, DepositHistory? after = null,
+        public static async Task<DepositBalanceAnswer> GetConfirmedBalanceAsync(string address, bool bypassCache = false, string? excludeServer = null, IReadOnlyDictionary<string, DateTime>? of = null,
             LookupAllowance? allowance = null)
         {
             if (string.IsNullOrEmpty(address))
                 return DepositBalanceAnswer.NoAnswer();
 
             if (!bypassCache && _cache.TryGetValue(address, out var hit) && IsRecent(hit.AtUtc)
-                && (after == null || (hit.Server == after.Server && hit.AtUtc >= after.AtUtc)))
-                return new DepositBalanceAnswer(true, hit.Btc, hit.Server, false);
+                && (of == null || (of.TryGetValue(hit.Server, out var since) && hit.AtUtc >= since)))
+                return new DepositBalanceAnswer(true, hit.Btc, hit.Server, false, hit.AtUtc);
 
-            var candidates = ElectrumServerPool.GetCandidates().Where(s => after == null ? s.Label != excludeServer : s.Label == after.Server).ToList();
+            var candidates = ElectrumServerPool.GetCandidates().Where(s => of == null ? s.Label != excludeServer : of.ContainsKey(s.Label)).ToList();
             if (candidates.Count == 0)
                 return DepositBalanceAnswer.NoAnswer(noOtherServer: NoneBesides(excludeServer));
 
             if (allowance is { Another: false })
                 return DepositBalanceAnswer.NoAnswer();
 
-            var (askedAt, from) = (DateTime.UtcNow, Environment.TickCount64);
+            var (askedAt, from) = (RunningTime.UtcNow, Environment.TickCount64);
             var found = await ElectrumServerPool.FirstSuccessAsync(candidates, s => QueryServer(s, address));
             allowance?.TookABalance(Environment.TickCount64 - from);
             if (found == null)
@@ -86,10 +88,10 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             var (server, btc) = found.Value;
             if (excludeServer == null) // a second opinion does not take the place of the first: that one goes with the remembered history
                 Remember(address, (btc, server.Label, askedAt));
-            return new DepositBalanceAnswer(true, btc, server.Label, false);
+            return new DepositBalanceAnswer(true, btc, server.Label, false, askedAt);
         }
 
-        private static bool IsRecent(DateTime atUtc) => DateTime.UtcNow - atUtc < CacheTtl;
+        private static bool IsRecent(DateTime atUtc) => RunningTime.UtcNow - atUtc < CacheTtl;
 
         /// <summary>
         /// How many addresses <see cref="AskAheadAsync"/> asks for at once, and how many of its calls beside each caller's first are open on
@@ -166,7 +168,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         /// The transactions of an address from the best server that gives them, remembered as long as a balance is. Null when none does:
         /// a server gives no history that is longer than it allows (500 transactions with some, 10,000 or more with most). One is asked
         /// after the other: a history can be long, and of several at once all but the first would be read for nothing. A second
-        /// opinion (asked for anew, without a server) is not remembered.
+        /// opinion (asked for anew, without a server) is not remembered, and one of a server that was put back to an earlier state since it was asked is not taken again.
         /// </summary>
         /// <param name="allowance">What each question counts in. When it is used up nobody else is asked: <see cref="DepositHistory.NoAnswer"/>.</param>
         /// <param name="exclude">Labels of servers not to ask.</param>
@@ -178,18 +180,19 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             var candidates = ElectrumServerPool.GetCandidates().Where(s => !exclude.Contains(s.Label)).ToList();
             if (!bypassCache)
                 lock (_histories)
-                    if (_histories.TryGetValue(address, out var kept) && IsRecent(kept.AtUtc) && candidates.Any(s => s.Label == kept.Server))
+                    if (_histories.TryGetValue(address, out var kept) && IsRecent(kept.AtUtc) && candidates.Any(s => s.Label == kept.Server)
+                        && !CompletedWithdrawalConfirmation.PutBackSince(kept.Server, kept.PutBacks))
                         return kept;
 
             lock (_histories)
-                candidates.RemoveAll(s => _refused.TryGetValue((address, s.Label), out var at) && DateTime.UtcNow - at < RefusedTtl);
+                candidates.RemoveAll(s => _refused.TryGetValue((address, s.Label), out var at) && RunningTime.UtcNow - at < RefusedTtl);
             var destination = VerifiedXCore.Utilities.BoundedDecode.BitcoinAddress(address, Globals.BTCNetwork);
             var silent = 0;
             foreach (var server in candidates)
             {
                 if (silent == MostSilent || allowance is { Another: false })
                     return DepositHistory.NoAnswer;
-                var (bytes, heard, from) = (0, false, Environment.TickCount64);
+                var (bytes, heard, from, putBacks) = (0, false, Environment.TickCount64, CompletedWithdrawalConfirmation.PutBacks);
                 var (ok, rows) = await ElectrumServerPool.AttemptAsync(server, async c =>
                 {
                     try { return await c.GetHistory(destination); }
@@ -197,14 +200,14 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                 });
                 allowance?.TookAHistory(bytes, Environment.TickCount64 - from);
                 if (ok)
-                    return Keep(address, server, rows, remember: !bypassCache || exclude.Length == 0);
+                    return Keep(address, server, rows, putBacks, remember: !bypassCache || exclude.Length == 0);
                 Refused(address, server.Label);
                 if (!heard) silent++; // it did not say no, nor begin one that is longer than is read here
             }
             return null;
         }
 
-        private static DepositHistory Keep(string address, ClientSettings server, List<Results.BlockchainScripthashGetHistoryResult> rows, bool remember)
+        private static DepositHistory Keep(string address, ClientSettings server, List<Results.BlockchainScripthashGetHistoryResult> rows, long putBacks, bool remember)
         {
             var heights = new Dictionary<string, int>(StringComparer.Ordinal);
             foreach (var tx in rows)
@@ -213,7 +216,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                 if (tx?.TxHash?.ToLowerInvariant() is { } txid)
                     heights[txid] = Math.Max(tx.Height, heights.GetValueOrDefault(txid, int.MinValue));
             }
-            var history = new DepositHistory(server.Label, DateTime.UtcNow, server.TipHeight, heights);
+            var history = new DepositHistory(server.Label, RunningTime.UtcNow, server.TipHeight, heights, putBacks);
             if (!remember)
                 return history;
             lock (_histories)
@@ -231,11 +234,11 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         {
             lock (_histories)
             {
-                foreach (var old in _refused.Where(r => DateTime.UtcNow - r.Value >= RefusedTtl).Select(r => r.Key).ToList())
+                foreach (var old in _refused.Where(r => RunningTime.UtcNow - r.Value >= RefusedTtl).Select(r => r.Key).ToList())
                     _refused.Remove(old);
                 if (_refused.Count >= MostRefusals)
                     _refused.Clear();
-                _refused[(address, server)] = DateTime.UtcNow;
+                _refused[(address, server)] = RunningTime.UtcNow;
             }
         }
 
@@ -256,7 +259,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         /// </summary>
         internal static bool IsSteady(string address, DepositBalanceAnswer balance, DepositHistory history)
         {
-            var now = DateTime.UtcNow;
+            var now = RunningTime.UtcNow;
             lock (_histories)
             {
                 foreach (var old in _steady.Where(s => now - s.Value.LastUtc >= SteadyTtl).Select(s => s.Key).ToList())

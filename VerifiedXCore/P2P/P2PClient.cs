@@ -359,6 +359,14 @@ namespace VerifiedXCore.P2P
             return highest.Count == 0 ? -1 : highest[highest.Count - 1];
         }
 
+        /// <summary>
+        /// The height below which a peer is dropped for being behind: three blocks under the network's. While the network may be on two
+        /// branches because the electors ended a committee's term (TermEnd), only a peer that gave no height is: the branch that
+        /// goes on without them is the higher one, and dropping the others would leave this node with that branch alone.
+        /// </summary>
+        internal static long BehindBelow(IEnumerable<long> reported) =>
+            Services.TermEnd.BranchesMayDiffer ? 0 : Math.Max(Globals.LastBlock.Height, NetworkHeight(reported)) - 3;
+
         #endregion
 
         #region Hub Dispose

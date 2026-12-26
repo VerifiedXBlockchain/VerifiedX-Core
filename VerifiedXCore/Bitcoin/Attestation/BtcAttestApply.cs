@@ -306,6 +306,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     }
             }
 
+            // Coins confirmed again in another block: the row of a withdrawal fixed on many of them is read once, and their new heights
+            // are written on it once, after the last of them.
+            using var rowReads = BtcWithdrawals.RowReadsOnce(db);
+            var newHeights = new List<VaultCoinRow>();
             foreach (var effect in outcome.Effects)
             {
                 var existing = BtcAttestStore.Coin(effect.Outpoint, db);
@@ -353,9 +357,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     created.BacksNothing = vfxHeight >= Globals.CoinBacksHeight
                         && !BtcVaultKeys.Backs(created, BtcAttestStore.ScriptRowOfCoin(created, db), created.VaultMade && MadeFromBacking(outcome.Effects, effect, db), vfxHeight);
                     created.Status = BtcWithdrawals.SetHolders(created, db) ? VaultCoinStatus.Pinned : VaultCoinStatus.Unspent;
-                    BtcAttestStore.SaveCoin(created, existing, db);
+                    BtcAttestStore.SaveCoin(created, existing, db, newHeights);
                 }
             }
+            BtcAttestStore.NoteCoinHeights(newHeights, db);
 
             meta.TipHeight = outcome.NewTipHeight;
             meta.TipHash = outcome.NewTipHash;

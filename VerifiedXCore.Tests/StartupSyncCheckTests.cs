@@ -61,7 +61,7 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>Console lines written while it is set, kept and passed on.</summary>
-        private sealed class ConsoleTap : TextWriter
+        internal sealed class ConsoleTap : TextWriter
         {
             private readonly TextWriter _inner;
             public readonly System.Collections.Concurrent.ConcurrentQueue<string> Lines = new();
@@ -78,7 +78,7 @@ namespace VerifiedXCore.Tests
         /// dropping them while the loop runs), <see cref="Start"/> starts the loop, <see cref="Synced"/> waits for it to find
         /// the node at the network's height. Disposing stops it as a resync would and puts every global back.
         /// </summary>
-        private sealed class SyncRun : IAsyncDisposable
+        internal sealed class SyncRun : IAsyncDisposable
         {
             private readonly Microsoft.AspNetCore.Hosting.IWebHost _host;
             private readonly int _port;
@@ -351,8 +351,8 @@ namespace VerifiedXCore.Tests
             foreach (var (file, peers) in new[] { (new[] { "Program.cs" }, "Globals.Nodes.Values"), (new[] { "Services", "ValidatorService.cs" }, "Globals.ValidatorNodes.Values") })
             {
                 var source = Source(file);
-                var eviction = source.IndexOf("if (node.NodeHeight < MaxHeight - 3)", StringComparison.Ordinal);
-                var measure = source.LastIndexOf($"var MaxHeight = Math.Max(Globals.LastBlock.Height, P2PClient.NetworkHeight({peers}.Select(x => x.NodeHeight)));", eviction, StringComparison.Ordinal);
+                var eviction = source.IndexOf("if (node.NodeHeight < behindBelow)", StringComparison.Ordinal);
+                var measure = eviction < 0 ? -1 : source.LastIndexOf($"var behindBelow = P2PClient.BehindBelow({peers}.Select(x => x.NodeHeight));", eviction, StringComparison.Ordinal);
                 Assert.True(eviction > 0 && measure > 0 && eviction - measure < 400, $"{string.Join('/', file)}: the eviction's height is the network height");
             }
         }

@@ -46,6 +46,41 @@ namespace VerifiedXCore.Models.SmartContracts
         /// <summary>A copy of a contract this wallet asked for or bought (SmartContractData.SaveReadCopy): never counted against the budget.</summary>
         public bool KeptOnRequest { get; set; }
 
+        /// <summary>
+        /// On a copy that keeps no texts (SmartContractData.Stub), whose features do not tell it: whether the contract is a vault's (vBTC V1 or V2), as
+        /// the chain's code said when a list asked (SCV1Controller.NamesNoFeatureButIsAVault). Null until then.
+        /// </summary>
+        [JsonIgnore]
+        public bool? OfAVault { get; set; }
+
+        /// <summary>The height the contract had last been changed at when <see cref="OfAVault"/> was noted, as <see cref="PhasesAskedAt"/>.</summary>
+        [JsonIgnore]
+        public long? VaultAskedAt { get; set; }
+
+        /// <summary>
+        /// Whether the contract evolves by itself, or names no feature any more, as its code in state said when it was last asked
+        /// (<see cref="PhasesAskedAt"/>). The list of minted contracts leaves such a one out. Never taken from this copy, which other code can
+        /// have been written over since, or minted in place of.
+        /// </summary>
+        [JsonIgnore]
+        public bool? EvolvesByItself { get; set; }
+
+        /// <summary>
+        /// The height the contract had last been changed at when <see cref="EvolvesByItself"/> was noted; null if it was not. Whoever owns the
+        /// contract can write other code over it, the one who minted it too, so the note holds only while that is still its last change, and
+        /// the block of that height stands (SmartContractData.ForgetNotesAbove).
+        /// </summary>
+        [JsonIgnore]
+        public long? PhasesAskedAt { get; set; }
+
+        /// <summary>
+        /// When <see cref="EvolvesByItself"/> was asked (unix time), of code that can answer otherwise later with no change of the contract: it reads
+        /// the clock, or is handed the chain's height. The note then holds for <see cref="SmartContractData.PhasesHoldSeconds"/>. Null for other
+        /// code. (Code that reads the clock is no vault's, whatever the time, so <see cref="OfAVault"/> needs none.)
+        /// </summary>
+        [JsonIgnore]
+        public long? PhasesAskedTime { get; set; }
+
         public class SmartContractData
         {
             public static LiteDB.ILiteCollection<SmartContractMain> GetSCs()
@@ -85,7 +120,7 @@ namespace VerifiedXCore.Models.SmartContracts
             /// <summary>Whether <paramref name="scUID"/> is an id a contract on the chain can have (<see cref="MaxChainIdBytes"/>).</summary>
             public static bool IdTheChainCanHold(string? scUID) => scUID != null && Encoding.UTF8.GetByteCount(scUID) <= MaxChainIdBytes;
 
-            /// <summary>A copy's record id, id, flags and the names of its features, without their texts.</summary>
+            /// <summary>A copy's record id, id, flags and the names of its features, without their texts, and what is noted on it.</summary>
             public static SmartContractMain Summary(SmartContractMain sc) => new SmartContractMain
             {
                 Id = sc.Id,
@@ -95,8 +130,75 @@ namespace VerifiedXCore.Models.SmartContracts
                 IsToken = sc.IsToken,
                 ReceivedTextBytes = sc.ReceivedTextBytes,
                 TextsOnChain = sc.TextsOnChain,
+                OfAVault = sc.OfAVault,
+                VaultAskedAt = sc.VaultAskedAt,
                 Features = sc.Features?.Where(f => f != null).Select(f => new SmartContractFeatures { FeatureName = f.FeatureName }).ToList(),
+                PhasesAskedAt = sc.PhasesAskedAt,
+                PhasesAskedTime = sc.PhasesAskedTime,
+                EvolvesByItself = sc.EvolvesByItself,
             };
+
+            /// <summary>How long a note holds of what code says of its phases that can answer otherwise later (<see cref="PhasesAskedTime"/>).</summary>
+            internal const int PhasesHoldSeconds = 60 * 60;
+
+            /// <summary>What is noted on the copy of the contract's phases, null when its code in state (<paramref name="state"/>) is to be asked.</summary>
+            internal static bool? NotedPhases(SmartContractMain copy, SmartContractHolding state) =>
+                copy.PhasesAskedAt == state.LastModifiedHeight
+                && (copy.PhasesAskedTime is not { } asked || Math.Abs(TimeUtil.GetTime() - asked) < PhasesHoldSeconds) ? copy.EvolvesByItself : null;
+
+            /// <summary>
+            /// Notes on the copy with the record id <paramref name="id"/> what the contract's code in state (<paramref name="code"/>), as of
+            /// <paramref name="state"/>, says of its phases.
+            /// </summary>
+            internal static void NotePhases(long id, SmartContractHolding state, string? code, bool evolvesByItself)
+            {
+                var changedAt = state.LastModifiedHeight;
+                long? asked = LedgerIntegrityRules.CanAnswerOtherwiseLater(code) ? TimeUtil.GetTime() : null;
+                Note(id, state, x => new SmartContractMain { PhasesAskedAt = changedAt, PhasesAskedTime = asked, EvolvesByItself = evolvesByItself });
+            }
+
+            /// <summary>Notes on the copy with the record id <paramref name="id"/> whether the contract's code in state, as of <paramref name="state"/>, makes it a vault's.</summary>
+            internal static void NoteVault(long id, SmartContractHolding state, bool ofAVault)
+            {
+                var changedAt = state.LastModifiedHeight;
+                Note(id, state, x => new SmartContractMain { VaultAskedAt = changedAt, OfAVault = ofAVault });
+            }
+
+            /// <summary>
+            /// Writes the fields <paramref name="set"/> names over those of the wallet's copy, in one update of the store: whatever else is
+            /// written to the copy meanwhile stays. Only where the answer is of the code the height of the contract's last change names from now
+            /// on. The block of that height was applied in full before <paramref name="state"/> was read, so none of its other transactions
+            /// wrote code after that. The contract still has that height now that its code was asked, so no later block wrote the code that
+            /// was asked. And the state was not taken back in between.
+            /// </summary>
+            private static void Note(long id, SmartContractHolding state, System.Linq.Expressions.Expression<Func<SmartContractMain, SmartContractMain>> set)
+            {
+                if (state.LastModifiedHeight > state.AppliedThrough
+                    || SmartContractStateTrei.GetSmartContractHolding(state.SmartContractUID)?.LastModifiedHeight != state.LastModifiedHeight) return;
+                lock (NotesGate)
+                    if (state.LastModifiedHeight <= StateData.StateAppliedThrough && state.TimesTakenBack == StateData.TimesTakenBack)
+                        GetSCs().UpdateManySafe(set, x => x.Id == id);
+            }
+
+            private static readonly object NotesGate = new();
+
+            /// <summary>
+            /// The state was taken back to block <paramref name="height"/> (StateData.NoteStateAppliedThrough, and the wipe): what was noted of a change above it
+            /// goes, as another block can change the contract at the same height. Never stops the rollback or restore it is part of.
+            /// </summary>
+            internal static void ForgetNotesAbove(long height)
+            {
+                try
+                {
+                    if (DbContext.DB_Assets == null) return;
+                    lock (NotesGate)
+                        GetSCs().UpdateManySafe(x => new SmartContractMain { PhasesAskedAt = null, VaultAskedAt = null }, x => x.PhasesAskedAt > height || x.VaultAskedAt > height);
+                }
+                catch (Exception ex)
+                {
+                    ErrorLogUtility.LogError($"What the wallet's copies of contracts note of the state above block {height} could not be cleared: {ex.Message}", "SmartContractData.ForgetNotesAbove()");
+                }
+            }
 
             public static SmartContractMain? GetSmartContract(string smartContractUID)
             {
@@ -1028,7 +1130,8 @@ namespace VerifiedXCore.Models.SmartContracts
             if (RefusedReads.TryGet(key, out var refused) && refused.Until > VerifiedXCore.Utilities.TimeUtil.GetTime())
                 throw new VerifiedXCore.Trillium.ContractReadLimitException(refused.Why);
             using var budget = VerifiedXCore.Trillium.ContractReadBudget.Begin();
-            try { return ReadInMemory(scText, budget); }
+            TrilliumRepl? runs = null;
+            try { return ReadInMemory(scText, budget, ref runs); }
             catch (Exception ex) when (ex is VerifiedXCore.Trillium.ContractReadLimitException
                 || (ex is global::Trillium.CodeAnalysis.EvaluationLimitException && budget.RunHadLess))
             {
@@ -1045,15 +1148,34 @@ namespace VerifiedXCore.Models.SmartContracts
         /// code (<see cref="VerifiedXCore.Trillium.ContractReadUnits"/>): none when no judgement's budget was open.
         /// <paramref name="readUnits"/> is set to the work spent also when the read fails with anything but a limit's stop,
         /// before that is thrown on: a body can run a long while and then fail, and that work counts as a finished read's.
+        /// <para>Where a transaction is judged or a block applied, a fault of this node while the code runs (its memory, its disk:
+        /// LedgerIntegrityRules.RunFaultIsThisNodes) is no answer about the code, as one while its text is read is none: the read is made
+        /// again, three times in all, and a fault that lasts is thrown as NodeStateFaultException.</para>
         /// </summary>
         internal static SmartContractMain GenerateSmartContractInMemory(string scText, out VerifiedXCore.Trillium.ContractReadUnits readUnits)
         {
             readUnits = default;
             if (VerifiedXCore.Trillium.ContractReadScope.ReadsForItself)
                 return ReadForItself(scText);
+            for (var tries = 1; ; tries++)
+            {
+                TrilliumRepl? runs = null;
+                try { return ReadForTheChain(scText, out readUnits, ref runs); }
+                catch (Exception ex) when (VerifiedXCore.Services.LedgerIntegrityRules.RunFaultIsThisNodes(ex, scText, runs))
+                {
+                    // (Within a budget its caller opened the failed run is counted already, and a second read would count again: not made.)
+                    if (tries >= 3 || VerifiedXCore.Trillium.ContractReadBudget.Active != null) throw VerifiedXCore.Services.LedgerIntegrityRules.CodeNotRead(ex);
+                }
+            }
+        }
+
+        /// <summary>One read of <see cref="GenerateSmartContractInMemory(string, out VerifiedXCore.Trillium.ContractReadUnits)"/>. <paramref name="runs"/>: what ran the code, set once it is about to.</summary>
+        private static SmartContractMain ReadForTheChain(string scText, out VerifiedXCore.Trillium.ContractReadUnits readUnits, ref TrilliumRepl? runs)
+        {
+            readUnits = default;
             using var budget = VerifiedXCore.Trillium.ContractReadScope.BudgetForRead();
             if (budget == null)
-                return ReadInMemory(scText, null);
+                return ReadInMemory(scText, null, ref runs);
             // Each read has a budget of its own, so whether one is stopped depends on the body and the height it is judged
             // for. At admission (no block clock) a stop is kept a short while (RefusedReadSeconds), for every reader of the
             // body: the same stop refuses the transaction again without reading, where each refused call against an
@@ -1095,7 +1217,7 @@ namespace VerifiedXCore.Models.SmartContracts
             var heightMark = VerifiedXCore.Services.ContractClock.HeightMark;
             try
             {
-                var read = ReadInMemory(scText, budget);
+                var read = ReadInMemory(scText, budget, ref runs);
                 readUnits = VerifiedXCore.Trillium.ContractReadUnits.Of(budget, budget.BodyText); // what the read itself counted: the text is not read again for it
                 VerifiedXCore.Trillium.CraftReads.Keep(craftKey, new(read, null, readUnits, VerifiedXCore.Services.ContractClock.HeightHandedSince(heightMark) != null));
                 return read;
@@ -1185,7 +1307,7 @@ namespace VerifiedXCore.Models.SmartContracts
         /// <summary>Tests only: forgets every kept stop and failure.</summary>
         internal static void ForgetRefusedReads() { RefusedReads.Clear(); FailedReads.Clear(); }
 
-        private static SmartContractMain ReadInMemory(string scText, VerifiedXCore.Trillium.ContractReadBudget? budget)
+        private static SmartContractMain ReadInMemory(string scText, VerifiedXCore.Trillium.ContractReadBudget? budget, ref TrilliumRepl? runs)
         {
             using var place = VerifiedXCore.Trillium.ContractRequestReads.Place(); // for a request: a few are read at a time
             DecompileForTests?.Invoke(scText);
@@ -1215,6 +1337,7 @@ namespace VerifiedXCore.Models.SmartContracts
             }
 
             var repl = new TrilliumRepl { ContractCode = textFromByte }; // new, so there is nothing to #reset, which looks for a folder on disk each time
+            runs = repl;
             repl.Run(VerifiedXCore.Services.LedgerIntegrityRules.ReadText(textFromByte, packed: false, () => VerifiedXCore.Services.ContractClock.Prepare(textFromByte))); // in a block: the block's time, not this node's clock
 
             var scUID = repl.Run(@"GetNFTId()").Value.ToString();

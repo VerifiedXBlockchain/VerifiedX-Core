@@ -28,7 +28,7 @@ namespace VerifiedXCore.Tests
     /// are on probation at once a round passes over only the first few of them, and the chain goes on.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class ProbationWhileRunningTests : BtcAttestTestBase
+    public partial class ProbationWhileRunningTests : BtcAttestTestBase
     {
         private readonly bool _priorSynced = Globals.IsChainSynced, _priorCaster = Globals.IsBlockCaster;
         private readonly string _priorAddress = Globals.ValidatorAddress, _priorChainRef = BlockchainData.ChainRef;

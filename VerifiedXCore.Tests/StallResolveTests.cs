@@ -225,7 +225,6 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void SourcePolicy_Inactive_EverythingEligible()
         {
-            RecoverySourcePolicy.Clear();
             Assert.False(RecoverySourcePolicy.IsActive);
             Assert.True(RecoverySourcePolicy.IsEligible("1.2.3.4"));
             Assert.True(RecoverySourcePolicy.IsEligible((string?)null));
@@ -234,9 +233,8 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void SourcePolicy_AllowList_And_Quarantine()
         {
-            try
+            using (RecoverySourcePolicy.Hold(new[] { "10.0.0.1", "::ffff:10.0.0.2" }, new[] { "10.0.0.9", "10.0.0.1" }))
             {
-                RecoverySourcePolicy.Set(new[] { "10.0.0.1", "::ffff:10.0.0.2" }, new[] { "10.0.0.9", "10.0.0.1" });
                 Assert.True(RecoverySourcePolicy.IsActive);
                 Assert.True(RecoverySourcePolicy.IsEligible("10.0.0.1"));      // allowed wins over quarantine
                 Assert.True(RecoverySourcePolicy.IsEligible("::ffff:10.0.0.2")); // normalized
@@ -246,25 +244,32 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(2, RecoverySourcePolicy.AllowedCount);
                 Assert.Equal(1, RecoverySourcePolicy.QuarantinedCount);
             }
-            finally
-            {
-                RecoverySourcePolicy.Clear();
-            }
+            Assert.False(RecoverySourcePolicy.IsActive);
+        }
+
+        /// <summary>One recovery's sources at a time, and each takes back its own only. The one that holds the interlock may put its own in place of another's.</summary>
+        [Fact]
+        public void SourcePolicy_IsTakenBackByTheRecoveryThatSetIt()
+        {
+            using var first = RecoverySourcePolicy.Hold(new[] { "10.0.0.1" }, Array.Empty<string>());
+            Assert.Null(RecoverySourcePolicy.Hold(new[] { "10.0.0.2" }, Array.Empty<string>()));
+            Assert.True(RecoverySourcePolicy.IsEligible("10.0.0.1"));
+            var second = RecoverySourcePolicy.Hold(new[] { "10.0.0.3" }, Array.Empty<string>(), replace: true);
+            first!.Dispose();
+            Assert.True(RecoverySourcePolicy.IsEligible("10.0.0.3") && !RecoverySourcePolicy.IsEligible("10.0.0.1"));
+            second!.Dispose();
+            second.Dispose();
+            Assert.False(RecoverySourcePolicy.IsActive);
         }
 
         [Fact]
         public void SourcePolicy_QuarantineOnly_AllowsEveryoneElse()
         {
-            try
+            using (RecoverySourcePolicy.Hold(Array.Empty<string>(), new[] { "10.0.0.9" }))
             {
-                RecoverySourcePolicy.Set(Array.Empty<string>(), new[] { "10.0.0.9" });
                 Assert.True(RecoverySourcePolicy.IsActive);
                 Assert.False(RecoverySourcePolicy.IsEligible("10.0.0.9"));
                 Assert.True(RecoverySourcePolicy.IsEligible("10.0.0.1"));
-            }
-            finally
-            {
-                RecoverySourcePolicy.Clear();
             }
         }
 

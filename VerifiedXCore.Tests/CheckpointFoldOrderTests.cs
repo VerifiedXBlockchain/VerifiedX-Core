@@ -97,6 +97,8 @@ namespace VerifiedXCore.Tests
             SeedAccounts(holders);
             SeedVaults(vaults, holders);
             for (var h = Gate + 1; h < Gate + Epoch - blocks; h++) await Apply(h);
+            var built = CheckpointAccumulator.BuiltWholeForTests;
+            var folded = CheckpointAccumulator.KeysFoldedForTests;
             for (var i = 0; i < blocks; i++)
             {
                 var h = Gate + Epoch - blocks + i;
@@ -110,16 +112,18 @@ namespace VerifiedXCore.Tests
             Assert.Equal(blocks * transfers * 25 * 2, VaultLedgerStore.Entries().Count(x => x.LastModifiedHeight > Gate));
             var last = await ApplyCheckpoint(Gate + Epoch);
             Print("contracts there and back", last);
+            Assert.True(CheckpointAccumulator.KeysFoldedForTests > folded);
+            Assert.Equal(built, CheckpointAccumulator.BuiltWholeForTests);
             Assert.InRange(last.Listed, 0, contracts + vaults.Count);
         }
 
         /// <summary>
-        /// A large contract whose entry waits, then a small row under the same id: a start folds the key where it meets the small
-        /// row, and once more from the entry, after 2,500 other contracts. The second fold finds the element the first wrote,
-        /// though look-ups share a transaction, and counts nothing twice: the commitment is the one built whole.
+        /// A large contract waits, then a small row arrives under the same id. One fold covers both.
+        /// After 2,500 other contracts, the pending entry advances without folding its key again.
+        /// The commitment must still match a whole build.
         /// </summary>
         [Fact]
-        public async Task AKeyFoldedTwiceInOneStart_IsReadAsTheFirstFoldLeftIt()
+        public async Task AKeySeenInTheBlockAndPending_IsFoldedOnceAndItsEntryAdvances()
         {
             CheckpointAccumulator.LargeRowWork = 2 * CheckpointAccumulator.RowUnit;
             CheckpointAccumulator.FoldBudget = 16;                                                   // one small row: nothing to spare
@@ -134,9 +138,11 @@ namespace VerifiedXCore.Tests
             At(Gate + 3, () => { scs.InsertSafe(Twice("small", 100)); scs.InsertBulkSafe(Contracts(Address("owner"), 2_500)); });
             CheckpointAccumulator.FoldBudget = 10_000 * CheckpointAccumulator.RowUnit;
             var (folded, spare) = (CheckpointAccumulator.KeysFoldedForTests, CheckpointAccumulator.LaterFoldedForTests);
+            var visits = CheckpointAccumulator.RowsFoldReadForTests;
             await Apply(Gate + 4);
-            Assert.Equal(1, CheckpointAccumulator.LaterFoldedForTests - spare);
-            Assert.Equal(2_502, CheckpointAccumulator.KeysFoldedForTests - folded);                  // the key twice, each other contract once
+            Assert.Equal(2, CheckpointAccumulator.LaterFoldedForTests - spare);                     // the small row and its queued sibling
+            Assert.Equal(2_502, CheckpointAccumulator.RowsFoldReadForTests - visits);                // each row read once
+            Assert.Equal(2_501, CheckpointAccumulator.KeysFoldedForTests - folded);                  // the shared key and each other contract once
             Assert.Equal(2, Assert.Single(later.FindAll())["State"].AsInt32);                        // Folded: the entry written in that start
             for (var h = Gate + 5; h <= Gate + Epoch; h++) await Apply(h);
             await ApplyCheckpoint(Gate + Epoch);
@@ -204,7 +210,9 @@ namespace VerifiedXCore.Tests
         private static bool HeldAlone(LiteDatabase db)
         {
             object Inside(object of, string name) => of.GetType().GetField(name, System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(of)!;
-            var held = (System.Threading.ReaderWriterLockSlim)Inside(Inside(Inside(db, "_engine"), "_locker"), "_transaction");
+            var engine = Inside(db, "_engine");
+            if (engine is StoreRoom) engine = Inside(engine, "_store");
+            var held = (System.Threading.ReaderWriterLockSlim)Inside(Inside(engine, "_locker"), "_transaction");
             if (!held.TryEnterWriteLock(TimeSpan.FromSeconds(20))) return false;
             held.ExitWriteLock();
             return true;

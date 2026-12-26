@@ -23,7 +23,12 @@ namespace VerifiedXCore.Utilities
         /// <param name="read">Gives the answer for a Data, and nothing else goes into it. It is kept, so it is short whatever the Data holds.</param>
         public WaitingDataReads(Func<string, string> read) => _read = read;
 
-        public string Of(string data) => _inMemory.GetValue(data, Kept);
+        /// <summary>The answer for a Data; none when this node could not read it just now (it is out of memory), which is not kept: it is read again when it is next asked.</summary>
+        public string Of(string data)
+        {
+            try { return _inMemory.GetValue(data, Kept); }
+            catch (Exception ex) when (Data.StateData.IsNodeLocalFault(ex)) { return ""; }
+        }
 
         private string Kept(string data)
         {

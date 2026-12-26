@@ -40,6 +40,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private readonly string _uid;
             private readonly long _height;
             private readonly IEqualityComparer<string> _asStored;
+            private readonly Dictionary<string, HashSet<string>> _keptBy;
             private long _tip;
             private readonly Dictionary<string, Part> _parts;                                  // by reference
             private readonly Dictionary<string, (int Parts, HashSet<string> Locks)> _burns;    // the exits those are parts of, and what each drew
@@ -48,18 +49,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private readonly SortedSet<string> _free = new(StringComparer.Ordinal);
             private SortedSet<(bool Blacklisted, string LockId)>? _closed;
 
-            internal OfVault(string uid, long height, long tip, IEqualityComparer<string> asStored)
+            /// <param name="keptBy">By a part's reference, the vaults that keep it here: this one adds and removes itself.</param>
+            internal OfVault(string uid, long height, long tip, IEqualityComparer<string> asStored, Dictionary<string, HashSet<string>> keptBy)
             {
                 _uid = uid;
                 _height = height;
                 _tip = tip;
                 _asStored = asStored;
+                _keptBy = keptBy;
                 _parts = new(asStored);
                 _burns = new(asStored);
-                foreach (var row in BtcAttestStore.WithdrawalsOf(uid, VaultWithdrawalState.Waiting)
-                             .Concat(BtcAttestStore.WithdrawalsOf(uid, VaultWithdrawalState.Pinned))
-                             .Concat(BtcAttestStore.SharesStillOwed(uid)))
-                    Set(row.Ref, row, null);
+                foreach (var row in WithdrawalsInShort.OpenExitPartsOf(uid)) Set(row.Ref, row, null);
                 // The paid ones are found from the vault's coins spent in the window, not from all its history.
                 foreach (var spent in BtcAttestStore.CoinsOfVaultSpentAbove(uid, tip - BtcAttestRules.RewindWindowBlocks)
                              .SelectMany(c => ExitPartsOn(c).Select(r => (Ref: r, Coin: c))).GroupBy(x => x.Ref, asStored))
@@ -84,10 +84,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     if (_closed == null)
                     {
-                        var locks = VBTCBridgeLockState.LocksOf(_uid); // before anything is kept: a failed read leaves none, not an empty set
-                        _closed = new(Comparer<(bool Blacklisted, string LockId)>.Create((a, b) =>
+                        var closed = new SortedSet<(bool Blacklisted, string LockId)>(Comparer<(bool Blacklisted, string LockId)>.Create((a, b) =>
                             a.Blacklisted != b.Blacklisted ? a.Blacklisted.CompareTo(b.Blacklisted) : string.CompareOrdinal(a.LockId, b.LockId)));
-                        foreach (var rec in locks) Set(rec);
+                        foreach (var rec in VBTCBridgeLockState.LocksOf(_uid))
+                            if (VBTCBridgeLockState.RoomOf(rec) > 0 && (rec.IsUnlocked || rec.IsBlacklisted)) closed.Add((rec.IsBlacklisted, rec.LockId));
+                        _closed = closed; // once all are read: a lock that can't be leaves none kept, not some of them
                     }
                     return _closed.Select(x => x.LockId);
                 }
@@ -103,6 +104,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (now is { } n && !CanGiveBack(n)) now = null;
                 var was = _parts.TryGetValue(reference, out var before) ? before.Burn : null;
                 if (now is { } part) _parts[reference] = part; else _parts.Remove(reference);
+                if (was == null != (now == null)) NoteKept(reference, now != null);
                 if (was == now?.Burn) return; // the exit counts, or does not, as before
                 if (now?.Burn is { } burn) _burns[burn] = _burns.TryGetValue(burn, out var exit) ? (exit.Parts + 1, exit.Locks) : (1, Draw(burn));
                 if (was != null) Leave(was);
@@ -137,8 +139,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 foreach (var (reference, part) in _parts.Where(p => !CanGiveBack(p.Value)).ToList())
                 {
                     _parts.Remove(reference);
+                    NoteKept(reference, false);
                     Leave(part.Burn);
                 }
+            }
+
+            private void NoteKept(string reference, bool kept)
+            {
+                if (kept) (_keptBy.TryGetValue(reference, out var by) ? by : _keptBy[reference] = new(_asStored)).Add(_uid);
+                else if (_keptBy.TryGetValue(reference, out var vaults) && vaults.Remove(_uid) && vaults.Count == 0) _keptBy.Remove(reference);
             }
 
             internal long Tip => _tip;
@@ -190,6 +199,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             /// <summary>Equal as the database compares ids and vault UIDs.</summary>
             public readonly StringComparer AsStored;
             public readonly Dictionary<string, OfVault> Vaults;
+            /// <summary>By a part's reference, the vaults that keep it.</summary>
+            public readonly Dictionary<string, HashSet<string>> KeptBy;
             /// <summary>What was written since it was last looked at: its id and, for a lock, its vault.</summary>
             public readonly ConcurrentQueue<(Written What, string Vault, string Id)> Notes = new();
 
@@ -198,6 +209,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 Height = height;
                 AsStored = Attested.Collation.Culture.CompareInfo.GetStringComparer(Attested.Collation.SortOptions);
                 Vaults = new(AsStored);
+                KeptBy = new(AsStored);
             }
 
             /// <summary>Reads again what was written, each once, for the vaults that are kept.</summary>
@@ -216,8 +228,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     var row = BtcAttestStore.Withdrawal(reference);
                     var coins = row is { State: VaultWithdrawalState.Settled, SettledTxid: { } txid }
                         ? BtcAttestStore.CoinsSpentBy(txid).Where(c => ExitPartsOn(c).Contains(reference, AsStored)).ToList() : new List<VaultCoinRow>();
-                    foreach (var vault in Vaults.Values)
-                        vault.Set(reference, row, PaidInOf(row, coins.Where(c => AsStored.Equals(c.SmartContractUID, vault.Uid))));
+                    // Its own vault, those of the coins that paid it and those that keep it already: to any other it is nothing.
+                    var of = new HashSet<string>(coins.Select(c => c.SmartContractUID).Append(row?.SmartContractUID ?? ""), AsStored);
+                    if (KeptBy.TryGetValue(reference, out var keptBy)) of.UnionWith(keptBy);
+                    foreach (var uid in of)
+                        if (Vaults.TryGetValue(uid, out var vault))
+                        {
+                            PartsLookedAt++;
+                            vault.Set(reference, row, PaidInOf(row, coins.Where(c => AsStored.Equals(c.SmartContractUID, vault.Uid))));
+                        }
                 }
                 foreach (var burn in burns)
                     foreach (var vault in Vaults.Values) vault.ReadAgain(burn);
@@ -227,6 +246,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         private static volatile Kept? _kept;
+
+        /// <summary>Tests only: how often a written part was looked at for a vault, on this thread.</summary>
+        [ThreadStatic] internal static long PartsLookedAt;
 
         /// <summary>Tests only: called with each answer given, to be compared with one read from the store alone.</summary>
         internal static Action<OfVault, string, long>? AnsweredForTests;
@@ -242,7 +264,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 kept.CatchUp();
                 var tip = BtcAttestStore.GetMeta()?.TipHeight ?? 0;
                 if (kept.Vaults.TryGetValue(uid, out var vault) && vault.Tip <= tip) vault.GrowTo(tip);
-                else kept.Vaults[uid] = vault = new OfVault(uid, height, tip, kept.AsStored);
+                else kept.Vaults[uid] = vault = new OfVault(uid, height, tip, kept.AsStored, kept.KeptBy);
                 AnsweredForTests?.Invoke(vault, uid, height);
                 return vault;
             }

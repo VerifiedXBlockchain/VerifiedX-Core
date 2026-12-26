@@ -55,6 +55,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             _retryReadsDb = db;
             _chargedVaults = _chargedTakeable = null;
             _triedExits = null;
+            _triedInVain = null;
             return new RetryReadsScope(true);
         }
 
@@ -73,6 +74,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     _rowReadsOpen = false;
                     _chargedVaults = _chargedTakeable = null;
                     _triedExits = null;
+                    _triedInVain = null;
                 }
             }
         }
@@ -83,6 +85,39 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Whether the open pass has yet to try this part's exit; it is counted as tried.</summary>
         private static bool FirstTryOfExit(VaultWithdrawalRow part) =>
             _retryReads == null || (_triedExits ??= new HashSet<string>(StringComparer.Ordinal)).Add($"{part.RequestHash}@{part.RequestVfxHeight}");
+
+        /// <summary>
+        /// Below Globals.CoinsInValueOrderHeight: the exits the open pass has tried without fixing or settling anything, with the free
+        /// coins each try counted for the block's budget; and the store's version they hold at.
+        /// </summary>
+        [ThreadStatic] private static Dictionary<string, long>? _triedInVain;
+        [ThreadStatic] private static long _triedInVainAt;
+
+        /// <summary>
+        /// <see cref="TryPinExit"/> for a pass below Globals.CoinsInValueOrderHeight, where an exit is tried once for each of its waiting
+        /// parts and is tried whole every time: an exit on many vaults cost every node all of its vaults as often as it has parts, in
+        /// one block. A try that fixed and settled nothing finds the same until something is written, and writes nothing the
+        /// second time, so it is not made again; it counts for the block's budget as if it were. (What it reads is read outside the
+        /// pass's kept reads, so it counts every time and leaves no vault marked as counted.)
+        /// </summary>
+        private static bool TryPinExitUnlessInVain(VaultWithdrawalRow part, long vfxHeight, LiteDatabase? db)
+        {
+            EndRowReads(); // an exit writes as it is tried
+            if (_retryReads == null || !ReferenceEquals(_retryReadsDb, db) || ReadExitForEachPartForTests) return TryPinExit(part, vfxHeight, db);
+            var version = BtcAttestStore.WritesVersion;
+            if (_triedInVain == null || _triedInVainAt != version)
+                (_triedInVain, _triedInVainAt) = (new Dictionary<string, long>(StringComparer.Ordinal), version);
+            var exit = $"{part.RequestHash}@{part.RequestVfxHeight}";
+            if (_triedInVain.TryGetValue(exit, out var counted))
+            {
+                if (_pinBudget != null) _pinBudget.Used += counted;
+                return false;
+            }
+            var used = _pinBudget?.Used ?? 0;
+            var done = TryPinExit(part, vfxHeight, db);
+            if (BtcAttestStore.WritesVersion == version) _triedInVain[exit] = (_pinBudget?.Used ?? 0) - used;
+            return done;
+        }
 
         /// <summary>The waiting rows of the open pass whose reason changed, yet to be written (from Globals.CoinsInValueOrderHeight).</summary>
         [ThreadStatic] private static Dictionary<string, VaultWithdrawalRow>? _notes;

@@ -400,7 +400,16 @@ namespace VerifiedXCore.Bitcoin.FROST
                 var filedUnder = k.SmartContractUID ?? string.Empty;
                 var isContractUid = FrostDkgGuard.IsContractUid(filedUnder);
                 SmartContractStateTrei? onChain = null;
-                try { onChain = string.IsNullOrEmpty(filedUnder) ? null : SmartContractStateTrei.GetSmartContractState(filedUnder); } catch { }
+                // An id that no contract has is a later key's, which never is a contract, or one that is not on chain here. Only a word for the reader.
+                var filed = "filed under its contract";
+                try
+                {
+                    onChain = string.IsNullOrEmpty(filedUnder) ? null : SmartContractStateTrei.GetSmartContractState(filedUnder);
+                    var vault = onChain == null && isContractUid ? VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.VaultOf(filedUnder) ?? "" : filedUnder;
+                    if (vault != filedUnder)
+                        filed = vault != "" ? $"filed under a later key of vault {vault}" : "filed under an id that no contract and no vault's key has on chain here: not recorded yet, or never";
+                }
+                catch { }
                 var (carrying, carriers) = (new List<string>(), new List<Carrier>());
                 try
                 {
@@ -417,8 +426,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                     var others = carrying.Where(c => !string.Equals(c, filedUnder, StringComparison.Ordinal)).ToList();
                     state = others.Count > 0 ? StateUnderContractKeyCopied : StateUnderContract;
                     status = others.Count > 0
-                        ? $"filed under its contract; {string.Join(", ", others)} carries the same key and gets nothing from this record"
-                        : "filed under its contract";
+                        ? $"{filed}; {string.Join(", ", others)} carries the same key and gets nothing from this record"
+                        : filed;
                 }
                 else if (carrying.Count == 1) { state = StateSessionPendingBind; status = "under a session id; will be filed under " + carrying[0]; }
                 else if (carrying.Count == 0) { state = StateSessionNoVault; status = "under a session id; no contract carries its key (its ceremony's contract was never created); nothing to do"; }

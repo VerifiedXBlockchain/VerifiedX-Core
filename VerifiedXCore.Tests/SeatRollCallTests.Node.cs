@@ -113,6 +113,46 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Blocks carry none of the votes this node heard. However many they are, it has begun to pass on all of them within ten turns of its
+        /// loop, evenly: up to 160 as before, sixteen a turn.
+        /// </summary>
+        [Theory]
+        [InlineData(100, 16, 7)]
+        [InlineData(300, 30, 10)]
+        public async Task HoweverManyVotesWait_AllAreBegunWithinTenTurns(int seats, int aTurn, int turns)
+        {
+            await Network(seats, Start);
+            foreach (var target in new[] { 61L, 62L })
+            {
+                await Through(Opens(target) - 1);
+                await Apply(Opens(target), _seats.Take(Finality.Need(seats)).Chunk(50).Select(c => VotesTx(c.Select(s => Vote(s, target - 1, target)), Opens(target))).ToArray());
+            }
+            var tip = Opens(70);
+            while (Globals.LastBlock.Height < tip) { await FinalityVoteService.StepAsync(); await Apply(Globals.LastBlock.Height + 1); }
+            var votes = _seats.Select(s => Vote(s, 62, 70)).ToList();
+            await Task.WhenAll(votes.Chunk(50).Select(c => Task.Run(() => { foreach (var v in c) Assert.Null(FinalityVotePool.Receive(v.Vote.Text, v.Signature)); })));
+            await Through(tip + Globals.FinalityEpochBlocks / 2);
+            var sent = new List<string>();
+            FinalityVoteService.Post = (_, json) => { lock (sent) sent.Add(JObject.Parse(json).Value<string>("Text")!.Split('|')[^1]); return Task.FromResult<string?>("held"); };
+            Globals.ValidatorAddress = _seats[0].Address;
+            Globals.BlockCasters = new System.Collections.Concurrent.ConcurrentBag<Peers>(Enumerable.Range(1, 5).Select(i => new Peers { PeerIP = $"5.5.5.{i}", ValidatorAddress = _seats[i].Address }));
+            try
+            {
+                var begun = new HashSet<string>();
+                for (var turn = 1; turn <= turns; turn++)
+                {
+                    sent.Clear();
+                    await FinalityVoteService.StepAsync();
+                    Assert.True(sent.Distinct().Count() <= aTurn, $"{sent.Distinct().Count()} in turn {turn}");
+                    Assert.Equal(sent.Distinct().Count() * SeatRollCallService.RelayTargets, sent.Count);
+                    begun.UnionWith(sent);
+                    Assert.Equal(turn == turns, begun.Count == seats);
+                }
+            }
+            finally { Globals.BlockCasters = new System.Collections.Concurrent.ConcurrentBag<Peers>(); }
+        }
+
+        /// <summary>
         /// Two of ten seats are away. A node names them as silent once the change point could suspend them, unless a heartbeat of
         /// theirs waits in its mempool. A node that has not listened long enough, or that hears no more than half of the
         /// reference, names nobody: it is the one that is cut off.

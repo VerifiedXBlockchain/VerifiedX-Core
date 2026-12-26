@@ -48,7 +48,8 @@ namespace VerifiedXCore.Utilities
         public IEnumerable<TransactionData.WaitingRow> Naming(TransactionType type, string key, string? exceptHash = null) =>
             Naming(type, new HashSet<string>(StringComparer.Ordinal) { key }, exceptHash);
 
-        private string[] Of(string? hash, Func<Transaction?> whole)
+        /// <summary>What the transaction in the pool with <paramref name="hash"/> names, read from <paramref name="whole"/> (null when it has left) if it is not kept.</summary>
+        public string[] Of(string? hash, Func<Transaction?> whole)
         {
             var height = (Globals.LastBlock?.Height ?? 0) + 1;
             var key = (hash ?? "", ConsensusData.IsStrict(height), height >= Globals.DataDatesAsTextHeight);

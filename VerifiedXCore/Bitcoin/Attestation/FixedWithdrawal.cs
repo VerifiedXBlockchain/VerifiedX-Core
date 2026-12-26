@@ -39,6 +39,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public List<string> Coins { get; set; } = new();
         /// <summary>The coins the newest live one spends; null when they are <see cref="Coins"/>, as they nearly always are.</summary>
         public List<string>? NewestCoins { get; set; }
+        /// <summary>The newest live one's id, and whether it is a release.</summary>
+        public string? NewestTxid { get; set; }
+        public bool NewestIsRelease { get; set; }
+        /// <summary>The releases the row holds, dead ones too (BtcWithdrawals.HasRoomForRelease), and whether one can still confirm.</summary>
+        public int Releases { get; set; }
+        public bool LiveRelease { get; set; }
         /// <inheritdoc cref="VaultWithdrawalRow.CoinSats"/>
         public List<long>? CoinSats { get; set; }
         /// <inheritdoc cref="VaultWithdrawalRow.CoinSats"/>
@@ -64,6 +70,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 MovingSince = BtcWithdrawals.MovingSince(row),
                 Coins = coins,
                 NewestCoins = newest == null || newest.Inputs.SequenceEqual(coins, StringComparer.Ordinal) ? null : newest.Inputs.ToList(),
+                NewestTxid = newest?.Txid,
+                NewestIsRelease = newest?.IsRelease == true,
+                Releases = row.Pins.Count(p => p.IsRelease),
+                LiveRelease = row.Pins.Any(p => !p.Dead && p.IsRelease),
                 CoinSats = row.CoinSats,
                 CoinHeights = row.CoinHeights,
                 CoinsKeyScriptHex = row.CoinsKeyScriptHex,

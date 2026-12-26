@@ -587,6 +587,47 @@ function getProperties(p : string) : any
             finally { SmartContractMain.DecompileForTests = null; }
         }
 
+        /// <summary>
+        /// A block's apply that cannot run a vault's code for a fault of this node writes nothing made of that: a creation is not left out as no
+        /// vault's, and a check block counts no key by the wrong class. The apply says that it is not whole, for which its caller marks the state.
+        /// </summary>
+        [Theory]
+        [InlineData(true, "memory")]
+        [InlineData(true, "disk")]
+        [InlineData(false, "memory")]
+        [InlineData(false, "disk")]
+        public async Task AnApplyThatCannotRunAVaultsCode_IsFlagged_AndTakesItForNoOther(bool itsCreation, string fault)
+        {
+            using var gates = new KeyShareHoldGates();
+            using var heights = new ReadHeights();
+            string uid;
+            string? code;
+            VfxTx[] txs;
+            if (itsCreation)
+            {
+                await Start();
+                txs = new[] { CreationOf(1, out uid, out code) };
+            }
+            else
+            {
+                (uid, var stillHere) = await VaultWithAHolderGone(PastWhatAJudgedReadHas);
+                await ToTheBlockBeforeACheck(stillHere);
+                (txs, code) = (Array.Empty<VfxTx>(), SmartContractStateTrei.GetSmartContractState(uid)!.ContractData);
+            }
+            Globals.ContractTextReadCountHeight = Tip + 1;
+            Restart();
+            ForgetTexts();
+            var faults = 0;
+            try
+            {
+                SmartContractMain.DecompileForTests = read => { if (read == code) { faults++; throw fault == "memory" ? new OutOfMemoryException() : new System.IO.IOException("the disk"); } };
+                var block = new Block { Height = Tip + 1, Hash = $"b{Tip + 1}", StateRoot = "root", Timestamp = TimeUtil.GetTime(), Transactions = txs.ToList() };
+                Assert.False(await StateData.UpdateTreis(block));
+                Assert.True(faults > 0);
+            }
+            finally { SmartContractMain.DecompileForTests = null; }
+        }
+
         /// <summary>Forgets what the texts of contract bodies say, as a start does.</summary>
         private static void ForgetTexts()
         {
@@ -596,8 +637,8 @@ function getProperties(p : string) : any
 
         /// <summary>
         /// A vault's code that cannot be read at one moment on one node, for its memory, its disk or a race, is read again: a lock is judged there
-        /// as on every other node, of an ordinary vault and of an S3C one. A node whose memory or disk fails for longer refuses no lock of an
-        /// ordinary vault for it.
+        /// as on every other node, of an ordinary vault and of an S3C one. A node whose memory or disk fails for longer while the code runs judges
+        /// neither lock: it says nothing of them. (Where only the read of the text fails, the run, which reads it for itself, answers.)
         /// </summary>
         [Theory]
         [InlineData(false, "memory", 2)]
@@ -631,14 +672,17 @@ function getProperties(p : string) : any
             try
             {
                 if (theText) LedgerIntegrityRules.ParseFactsForTests = Fail; else SmartContractMain.DecompileForTests = Fail;
+                if (!theText && times > 2)
+                {
+                    foreach (var vault in vaults) await Assert.ThrowsAsync<NodeStateFaultException>(() => Verify(LockOf(vault.Uid), Tip + 1));
+                    Assert.All(faults, count => Assert.True(count >= 3));
+                    if (fault == "disk") Assert.Throws<NodeStateFaultException>(() => VBTCChainView.GetVault(vaults[1].Uid));    // passed on, as before
+                    else Assert.Null(VBTCChainView.GetVault(vaults[1].Uid));                                          // a read of this node's own: not now
+                    return;
+                }
                 var (ok, why) = await Verify(LockOf(vaults[0].Uid), Tip + 1);
                 Assert.True(ok, why);
                 Assert.True(faults[0] > 0);
-                if (!theText && times > 2)                                                                            // of an S3C vault it is not answered rightly then
-                {
-                    if (fault == "disk") Assert.ThrowsAny<System.IO.IOException>(() => VBTCChainView.GetVault(vaults[1].Uid));    // passed on: a block's apply is not done by it
-                    return;
-                }
                 await Refused(LockOf(vaults[1].Uid), "bridge is not available for S3C contracts");
                 Assert.True(faults[1] > 0);
             }
@@ -768,7 +812,7 @@ function getProperties(p : string) : any
             finally { LedgerIntegrityRules.ParseFactsForTests = null; }
         }
 
-        /// <summary>A lack of memory is over when it is over: however often a block's reads failed for it, the next is made, and a lock is judged by it.</summary>
+        /// <summary>A lack of memory is over when it is over: however often a block's reads failed for it, with no answer, the next is made, and a lock is judged by it.</summary>
         [Fact]
         public async Task AfterALackOfMemory_AVaultsCodeIsReadAtOnce()
         {
@@ -784,7 +828,7 @@ function getProperties(p : string) : any
                 SmartContractMain.DecompileForTests = _ => throw new OutOfMemoryException();
                 using (ContractClock.ForBlock(TimeUtil.GetTime(), Tip + 1))
                 using (ContractReadScope.Suspend())
-                    for (var i = 0; i < 4; i++) Assert.All(vaults, v => Assert.Null(VBTCChainView.GetVault(v.Uid)));
+                    for (var i = 0; i < 4; i++) Assert.All(vaults, v => Assert.Throws<NodeStateFaultException>(() => VBTCChainView.GetVault(v.Uid)));
             }
             finally { SmartContractMain.DecompileForTests = null; }
             await Refused(LockOf(vaults[1].Uid), "bridge is not available for S3C contracts");

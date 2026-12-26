@@ -196,6 +196,7 @@ namespace VerifiedXCore.Tests
                 Assert.True(BridgeStoreReads.Full(signed, filtered: false).Count == 0, told);
                 Assert.Contains(read, r => r.Collection == VBTCBridgeBtcExitState.CollectionName);
                 Assert.True(signed.Count > 0 && signed.Sum(r => r.Records) == 0, told);
+                BridgeStoreReads.AllByThePayment(signed);
                 foreach (var (txid, because) in new[] { (paidAnExit, "paid a bridge exit"), (completedAnother.ToUpperInvariant(), "already completed withdrawal done-" + completedAnother) })
                 {
                     var (ok, why) = await TransactionValidatorService.VerifyTX(Naming(txid));

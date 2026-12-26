@@ -37,6 +37,7 @@ namespace VerifiedXCore.Tests
         private readonly string _tempRoot;
         private readonly string? _priorCustomPath;
         private readonly bool _priorApiEnabled = Startup.APIEnabled;
+        private readonly long _priorApplied = StateData.StateAppliedThrough;
 
         public GetAllSmartContractsRouteTests()
         {
@@ -46,11 +47,13 @@ namespace VerifiedXCore.Tests
             Globals.CustomPath = _tempRoot;
             DbContext.Initialize();
             Startup.APIEnabled = true;
+            StateData.NoteStateAppliedThrough(StateWriteContext.StampHeight); // what a test stores is stamped with this block: it was applied
         }
 
         public void Dispose()
         {
             Startup.APIEnabled = _priorApiEnabled;
+            StateData.NoteStateAppliedThrough(_priorApplied);
             try { DbContext.CloseDB(); } catch { }
             Globals.CustomPath = _priorCustomPath;
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
@@ -535,21 +538,22 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A contract that evolves by itself is not in the minted list, nor in its count, whatever of its phases its entry has room for:
-        /// none, or only the first, which has no height of its own. The rest is taken by the address of a token's icon, which is given whole.
+        /// none, or only the first, which has no height of its own; and also where only the code in state says so, not the copy. The rest is taken by the address of a token's icon, which is given whole.
         /// </summary>
         [Theory]
-        [InlineData("GetMintedSmartContracts/1", 0)]
-        [InlineData("GetMintedSmartContracts/1/contract", 0)]
-        [InlineData("GetMintedSmartContracts/1", 1)]
-        [InlineData("GetMintedSmartContracts/1/contract", 1)]
-        public async Task AContractThatEvolvesByItself_IsNotInTheMintedList_WhereItsPhasesAreCut(string path, int phasesLeft)
+        [InlineData("GetMintedSmartContracts/1", 0, false)]
+        [InlineData("GetMintedSmartContracts/1/contract", 0, false)]
+        [InlineData("GetMintedSmartContracts/1", 1, false)]
+        [InlineData("GetMintedSmartContracts/1/contract", 1, false)]
+        [InlineData("GetMintedSmartContracts/1", 1, true)]
+        public async Task AContractThatEvolvesByItself_IsNotInTheMintedList_WhereItsPhasesAreCut(string path, int phasesLeft, bool theCopySaysSo)
         {
             var phases = Phases(true);
             var first = ((JArray)phases[0].FeatureFeatures)[0]!;
             (first["IsDynamic"], first["EvolveBlockHeight"]) = (false, null);
             var token = new SmartContractFeatures { FeatureName = FeatureName.Token, FeatureFeatures = new TokenFeature { TokenName = "Token", TokenTicker = "TKN", TokenSupply = 1, TokenImageURL = "https://example.org/icon.png" } };
             var ordinary = Hold(1, false, false, null);
-            var uid = Hold(2, false, true, _ => Computing(VbtcTestContracts.BuildContractData($"{2:x32}:1700000000", Owner, phases.Prepend(token).ToList()), "TokenImageURL", new string('u', phasesLeft == 0 ? 6_379 : 6_370), 6));
+            var uid = Hold(2, false, theCopySaysSo, _ => Computing(VbtcTestContracts.BuildContractData($"{2:x32}:1700000000", Owner, phases.Prepend(token).ToList()), "TokenImageURL", new string('u', phasesLeft == 0 ? 6_379 : 6_370), 6));
             var entry = SmartContractMain.ReadStored(SmartContractStateTrei.GetSmartContractState(uid));
             Assert.Equal(new[] { false, true }, Assert.IsType<List<EvolvingFeature>>(entry.Features![1].FeatureFeatures).Select(p => p.IsDynamic));
             ContractListEntry.Fit(entry);
@@ -651,6 +655,540 @@ namespace VerifiedXCore.Tests
                 Assert.True(answer["Results"] is JArray { Count: 0 }, $"page {page}: {answer}");
                 Assert.Equal(0, (int)answer["Count"]!);
             }
+        }
+
+        /// <summary>Counts the runs of contract code while <paramref name="ask"/> runs, and tells the first of them.</summary>
+        private static async Task<int> RunsOfCode(Func<Task> ask, Action? atTheFirst = null)
+        {
+            var runs = 0;
+            SmartContractMain.DecompileForTests = _ => { if (System.Threading.Interlocked.Increment(ref runs) == 1) atTheFirst?.Invoke(); };
+            try { await ask(); }
+            finally { SmartContractMain.DecompileForTests = null; }
+            return runs;
+        }
+
+        /// <summary>
+        /// The apply of its owner's Update() of contract <paramref name="number"/> in the next block, which is then applied in full, or in the block
+        /// <paramref name="height"/>, which is not yet.
+        /// </summary>
+        private static void OwnerWrites(int number, string code, long? height = null)
+        {
+            var at = height ?? StateData.StateAppliedThrough + 1;
+            var tx = new Transaction { Hash = $"u{number}", Height = at, FromAddress = "xBuyer", ToAddress = "xBuyer", TransactionType = TransactionType.NFT_TX,
+                Data = JsonConvert.SerializeObject(new[] { new { Function = "Update()", ContractUID = $"{number:x32}:1700000000", Data = code } }) };
+            StateWriteContext.SetHeight(at);
+            try { typeof(StateData).GetMethod("UpdateSmartContract", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.Invoke(null, new object[] { tx, at }); }
+            finally { StateWriteContext.Clear(); }
+            if (height == null) StateData.NoteStateAppliedThrough(at);
+        }
+
+        private static string Code(int number, bool dynamic) => VbtcTestContracts.BuildContractData($"{number:x32}:1700000000", Owner, Phases(dynamic), name: $"Contract {number}");
+
+        /// <summary>Code whose phases have a height to evolve at until <paramref name="date"/> and none after it, or the other way round.</summary>
+        private static string GoesByDate(int number, DateTime date, bool untilTheDate) =>
+            NEW29_ContractCodeTests.Body(NEW29_ContractCodeTests.Source(Code(number, false)).Replace("var evolveAtBlock = \"\"", "var evolveAtBlock = AtBlock()")
+                + $"\nfunction AtBlock() : string\n{{\n   if(dateProc(\"{date.Ticks}\") == {(untilTheDate ? "false" : "true")})\n   {{\n      return \"20\"\n   }}\n   return \"\"\n}}\n");
+
+        /// <summary>A page of the minted list: the runs of code it took, its count and the numbers of the contracts it shows.</summary>
+        private static async Task<(int Runs, int Count, int[] Shown)> MintedPage(int page)
+        {
+            JObject? answer = null;
+            var runs = await RunsOfCode(async () => answer = await List($"/scapi/SCV1/GetMintedSmartContracts/{page}"));
+            return (runs, (int)answer!["Count"]!, answer["Results"]!.Select(r => Convert.ToInt32(((string)r["SmartContractUID"]!)[..32], 16)).ToArray());
+        }
+
+        private static int[] Down(int from, int to) => Enumerable.Range(to, from - to + 1).Reverse().ToArray();
+
+        /// <summary>
+        /// A wallet that holds 400 contracts of 300,000 characters of code each: when the page's first contract is read, the list holds none
+        /// of the others, which take 240 MB. The page and the count are those of all of them.
+        /// </summary>
+        [Theory]
+        [InlineData("GetAllSmartContracts/1")]
+        [InlineData("GetAllSmartContracts/1/false/false")]
+        public async Task APageOfAWalletWithManyLargeContracts_HoldsOnlyWhatItShows(string path)
+        {
+            var large = Enumerable.Range(1_000, 400).Select(i => $"{i:x32}:1700000000").ToList();
+            SmartContractStateTrei.GetSCST().InsertBulk(large.Select(uid => new SmartContractStateTrei { SmartContractUID = uid, ContractData = new string('c', 300_000), MinterAddress = Owner, OwnerAddress = Owner }));
+            SmartContractMain.SmartContractData.GetSCs().InsertBulk(large.Select(uid => new SmartContractMain { SmartContractUID = uid, Name = "large", Description = "", IsPublished = true }));
+            var page = Enumerable.Range(1, 9).Select(i => Hold(i, false, null, null)).ToList();
+
+            JObject? answer = null;
+            long before = GC.GetTotalMemory(true), held = 0;
+            var runs = await RunsOfCode(async () => answer = await List("/scapi/SCV1/" + path), () => held = GC.GetTotalMemory(true) - before);
+
+            Assert.Equal(9, runs);
+            Assert.True(held < 120_000_000, $"{held}"); // some 50 MB of it is the server this test starts
+            Assert.Equal(409, (int)answer!["Count"]!);
+            Assert.Equal(Enumerable.Reverse(page), answer["Results"]!.Select(r => (string)r["SmartContractUID"]!));
+        }
+
+        /// <summary>
+        /// A wallet that minted 180 contracts, a third of which evolve by themselves: each page of its minted list runs the code of the nine it
+        /// shows, and the pages together give the others once each, newest first, under the same count. The first request after they were minted
+        /// asks the code of each, once.
+        /// </summary>
+        [Theory]
+        [InlineData("")]
+        [InlineData("/contract")]
+        public async Task TheMintedList_RunsTheCodeOfItsPageOnly(string search)
+        {
+            var uids = Enumerable.Range(1, 180).Select(i => Hold(i, false, i % 3 == 0, null)).ToList();
+            var expected = uids.Where((_, i) => (i + 1) % 3 != 0).Reverse().ToList();
+            var listed = new List<string>();
+
+            foreach (var (page, first) in new[] { (1, true), (1, false), (2, false), (14, false) })
+            {
+                JObject? answer = null;
+                var runs = await RunsOfCode(async () => answer = await List($"/scapi/SCV1/GetMintedSmartContracts/{page}{search}"));
+
+                var results = answer!["Results"]!.Select(r => (string)r["SmartContractUID"]!).ToList();
+                Assert.Equal(expected.Skip((page - 1) * 9).Take(9), results);
+                Assert.Equal(120, (int)answer["Count"]!);
+                Assert.Equal(results.Count + (first ? 180 : 0), runs);
+            }
+            var past = await List($"/scapi/SCV1/GetMintedSmartContracts/15{search}");
+            Assert.Equal(0, (int)past["Count"]!);
+            Assert.Empty(past["Results"]!);
+        }
+
+        /// <summary>
+        /// Whether a contract evolves by itself is told by its code: by a date or a height a phase has, whatever the one who minted it wrote as
+        /// IsDynamic, which the wallet's copy has. The list has just those whose code, as it is read, says they do not, and asks each once.
+        /// </summary>
+        [Fact]
+        public async Task TheMintedList_HasWhatTheCodeSaysDoesNotEvolveByItself()
+        {
+            var second = new (bool IsDynamic, DateTime? Date, long? Height)[]
+            {
+                (false, null, null), (true, null, null), (true, new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc), null), (false, new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc), null),
+                (true, null, 10), (false, null, 10), (false, null, 0),
+            };
+            var expected = new List<string>();
+            foreach (var (phase, i) in second.Select((phase, i) => (phase, i + 1)))
+            {
+                var uid = $"{i:x32}:1700000000";
+                List<EvolvingFeature> Minted() => new[] { 1, 2 }.Select(state => new EvolvingFeature
+                {
+                    EvolutionState = state, Name = $"Phase {state}", Description = "a phase", IsDynamic = phase.IsDynamic, IsCurrentState = state == 1,
+                    EvolveDate = state == 2 ? phase.Date : null, EvolveBlockHeight = state == 2 ? phase.Height : null,
+                }).ToList();
+                Hold(i, false, false, _ => VbtcTestContracts.BuildContractData(uid, Owner, new() { new() { FeatureName = FeatureName.Evolving, FeatureFeatures = JArray.FromObject(Minted()) } }));
+                var copies = SmartContractMain.SmartContractData.GetSCs();
+                var copy = copies.FindOne(x => x.SmartContractUID == uid);
+                copy.Features = new() { new() { FeatureName = FeatureName.Evolving, FeatureFeatures = Minted() } }; // as the wallet that minted it keeps it
+                Assert.True(copies.Update(copy));
+                var code = SmartContractMain.ReadStored(SmartContractStateTrei.GetSmartContractState(uid));
+                if (!((List<EvolvingFeature>)code.Features![0].FeatureFeatures).Any(p => p.IsDynamic)) expected.Insert(0, uid);
+            }
+            Assert.Equal(2, expected.Count);
+
+            foreach (var asked in new[] { second.Length, 0 })
+            {
+                JObject? answer = null;
+                var runs = await RunsOfCode(async () => answer = await List("/scapi/SCV1/GetMintedSmartContracts/1"));
+
+                Assert.Equal(expected, answer!["Results"]!.Select(r => (string)r["SmartContractUID"]!));
+                Assert.Equal(expected.Count, (int)answer["Count"]!);
+                Assert.Equal(expected.Count + asked, runs);
+            }
+        }
+
+        /// <summary>
+        /// Contracts the wallet minted and sold, some of which their owner writes other code over: the pages and the count are by the code in
+        /// state, that code is run once for each change of a contract, and after that a page runs the code of what it shows. Their copies are
+        /// restored, and the code of each is asked once.
+        /// </summary>
+        [Fact]
+        public async Task TheMintedList_GoesByCodeWrittenOverWhatWasMinted_AskedOnceForEachChange()
+        {
+            AccountData.GetAccounts().InsertSafe(new Account { Address = Owner });
+            for (var i = 1; i <= 20; i++)
+                SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = $"{i:x32}:1700000000", ContractData = Code(i, false), MinterAddress = Owner, OwnerAddress = "xBuyer", MinterManaged = true, Nonce = 1 });
+            await AccountData.RestoreSmartContractsForAddress(Owner);
+
+            Assert.Equal((20 + 9, 20, Down(20, 12)), await MintedPage(1), PageEquality);
+            Assert.Equal((9, 20, Down(20, 12)), await MintedPage(1), PageEquality);
+            for (var i = 12; i <= 20; i++) OwnerWrites(i, Code(i, true));
+            Assert.Equal((9 + 9, 11, Down(11, 3)), await MintedPage(1), PageEquality); // the nine that changed, and the page
+            Assert.Equal((9, 11, Down(11, 3)), await MintedPage(1), PageEquality);
+            Assert.Equal((2, 11, Down(2, 1)), await MintedPage(2), PageEquality);
+            Assert.Equal((0, 0, Array.Empty<int>()), await MintedPage(3), PageEquality);
+            OwnerWrites(15, Code(15, false));
+            OwnerWrites(16, "not code");
+            Assert.Equal((2 + 9, 13, new[] { 16, 15 }.Concat(Down(11, 5)).ToArray()), await MintedPage(1), PageEquality);
+            Assert.Equal((9, 13, new[] { 16, 15 }.Concat(Down(11, 5)).ToArray()), await MintedPage(1), PageEquality);
+        }
+
+        /// <summary>
+        /// The one who minted a contract and still owns it writes other code over it: the list goes by that at the next request, in both
+        /// directions, under the same count on every page. Twelve were minted, of which the newest evolves by itself.
+        /// </summary>
+        [Fact]
+        public async Task TheMintedList_GoesByCodeTheMinterWritesOverItsOwnContract()
+        {
+            for (var i = 1; i <= 12; i++) Hold(i, false, i == 12, null);
+            Assert.Equal((9 + 12, 11, Down(11, 3)), await MintedPage(1), PageEquality);
+            Assert.Equal((2, 11, Down(2, 1)), await MintedPage(2), PageEquality);
+
+            OwnerWrites(12, Code(12, false));
+            Assert.Equal((1 + 3, 12, Down(3, 1)), await MintedPage(2), PageEquality);
+            Assert.Equal((9, 12, Down(12, 4)), await MintedPage(1), PageEquality);
+
+            OwnerWrites(11, Code(11, true));
+            Assert.Equal((1 + 2, 11, Down(2, 1)), await MintedPage(2), PageEquality);
+            Assert.Equal((9, 11, Down(12, 3).Where(i => i != 11).ToArray()), await MintedPage(1), PageEquality);
+        }
+
+        /// <summary>
+        /// What is noted of a contract holds while the block of its last change stands. A block that is taken back can be followed by another
+        /// that changes the contract at the same height: the list goes by that one's code, in both directions.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task TheMintedList_ForgetsWhatABlockTakenBackHadChanged(bool firstDynamic)
+        {
+            for (var i = 1; i <= 3; i++) Hold(i, false, false, null);
+            var before = StateData.StateAppliedThrough;
+            OwnerWrites(3, Code(3, firstDynamic));
+            int[] With3(bool dynamic) => dynamic ? Down(2, 1) : Down(3, 1);
+            Assert.Equal(With3(firstDynamic), (await MintedPage(1)).Shown);
+
+            StateData.NoteStateAppliedThrough(before); // as a rollback does before it takes the state back
+            Assert.Equal(With3(firstDynamic), (await MintedPage(1)).Shown); // asked in between: the row is still that of the block taken back
+            OwnerWrites(3, Code(3, !firstDynamic));
+            Assert.Equal(before + 1, SmartContractStateTrei.GetSmartContractHolding($"{3:x32}:1700000000")!.LastModifiedHeight);
+
+            var shown = With3(!firstDynamic);
+            Assert.Equal((1 + shown.Length, shown.Length, shown), await MintedPage(1), PageEquality);
+            Assert.Equal((shown.Length, shown.Length, shown), await MintedPage(1), PageEquality);
+        }
+
+        /// <summary>
+        /// A state that misses writes is marked for repair with no work on the wallet's copies before the mark, which a stop must find: their notes
+        /// go with the wipe that every rebuild and restore begins with, also of a state marked at a start before the tip was loaded.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task WhatIsNotedOfTheState_GoesWithTheWipeOfARepair_NotAsTheStateIsMarkedForIt(bool tipLoaded)
+        {
+            var uid = Hold(1, false, false, null);
+            await MintedPage(1);
+            (long?, long?) Noted() => SmartContractMain.SmartContractData.GetSCs().FindOne(x => x.SmartContractUID == uid) is var copy ? (copy.PhasesAskedAt, copy.VaultAskedAt) : default;
+            var state = SmartContractStateTrei.GetSmartContractHolding(uid)!;
+            SmartContractMain.SmartContractData.NoteVault(SmartContractMain.SmartContractData.GetSmartContract(uid)!.Id, state, false);
+            var both = ((long?)state.LastModifiedHeight, (long?)state.LastModifiedHeight);
+            Assert.Equal(both, Noted());
+            var tip = Globals.LastBlock;
+            try
+            {
+                Globals.LastBlock = new Block { Height = tipLoaded ? state.LastModifiedHeight : -1 };
+                StateTreiStatusService.SetIncompleteApply("A write of a settlement was lost.");
+                Assert.True(StateTreiStatusService.NeedsRepair());
+                Assert.True(StateData.StateAppliedThrough < state.LastModifiedHeight);
+                Assert.Equal(both, Noted());
+
+                Utilities.BlockRollbackUtility.WipeChainDerivedState();
+                Assert.Equal((null, null), Noted());
+            }
+            finally
+            {
+                StateTreiStatusService.SetSynced(state.LastModifiedHeight);
+                Globals.LastBlock = tip;
+            }
+        }
+
+        /// <summary>
+        /// A change stamped with a block that is not applied yet (the settlement of a reserve's transfer) is not noted: that block can change the
+        /// contract again under the same height.
+        /// </summary>
+        [Fact]
+        public async Task TheMintedList_NotesNoChangeOfABlockThatIsNotAppliedYet()
+        {
+            for (var i = 1; i <= 3; i++) Hold(i, false, false, null);
+            var next = StateData.StateAppliedThrough + 1;
+            OwnerWrites(3, Code(3, true), next);
+            Assert.Equal((3 + 2, 2, Down(2, 1)), await MintedPage(1), PageEquality);
+            Assert.Equal((1 + 2, 2, Down(2, 1)), await MintedPage(1), PageEquality);
+
+            OwnerWrites(3, Code(3, false));
+            Assert.Equal((1 + 3, 3, Down(3, 1)), await MintedPage(1), PageEquality);
+            Assert.Equal((3, 3, Down(3, 1)), await MintedPage(1), PageEquality);
+        }
+
+        /// <summary>
+        /// A block with two Update() calls of a contract is being applied while a list asks the code: what the first of them wrote is not noted for
+        /// the block, also where the second one and the rest of the block are done before the answer is there.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task TheMintedList_NotesNoCodeReadBetweenTwoChangesOfOneBlock(bool firstDynamic)
+        {
+            for (var i = 1; i <= 2; i++) Hold(i, false, false, null);
+            await MintedPage(1); // asked, both
+            var block = StateData.StateAppliedThrough + 1;
+            OwnerWrites(2, Code(2, firstDynamic), block);
+            await RunsOfCode(() => List("/scapi/SCV1/GetMintedSmartContracts/1"), atTheFirst: () =>
+            {
+                OwnerWrites(2, Code(2, !firstDynamic), block);
+                StateData.NoteStateAppliedThrough(block);
+            });
+
+            var shown = firstDynamic ? Down(2, 1) : Down(1, 1);
+            Assert.Equal((1 + shown.Length, shown.Length, shown), await MintedPage(1), PageEquality);
+            Assert.Equal((shown.Length, shown.Length, shown), await MintedPage(1), PageEquality);
+        }
+
+        /// <summary>
+        /// A later block writes other code between a list's look at the contract and its read of the code: that code is not noted for the change
+        /// before it, which is the contract's last one again once the block is taken back.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task TheMintedList_NotesNoCodeOfALaterBlockForTheChangeBefore(bool laterDynamic)
+        {
+            for (var i = 1; i <= 2; i++) Hold(i, false, false, null);
+            await MintedPage(1); // asked, both
+            OwnerWrites(2, Code(2, !laterDynamic));
+            var before = StateData.StateAppliedThrough;
+            var written = false;
+            SmartContractStateTrei.HeaderReadForTests = uid =>
+            {
+                if (written || uid != $"{2:x32}:1700000000") return;
+                written = true; // the list knows the change before, and reads the code next
+                OwnerWrites(2, Code(2, laterDynamic));
+            };
+            try { await List("/scapi/SCV1/GetMintedSmartContracts/1"); }
+            finally { SmartContractStateTrei.HeaderReadForTests = null; }
+            Assert.True(written);
+
+            StateData.NoteStateAppliedThrough(before); // the later block is taken back
+            OwnerWrites(2, Code(2, !laterDynamic), before);
+            var shown = laterDynamic ? Down(2, 1) : Down(1, 1);
+            Assert.Equal((1 + shown.Length, shown.Length, shown), await MintedPage(1), PageEquality);
+            Assert.Equal((shown.Length, shown.Length, shown), await MintedPage(1), PageEquality);
+        }
+
+        /// <summary>
+        /// Code can give a phase a height to evolve at until a date, and none after it, or the other way round, with no change of the contract. What
+        /// such code said is asked again after a while, and the list and its count then go by what it says now. Code that says the same at any time
+        /// is not asked again.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task TheMintedList_AsksAgainAfterAWhile_WhereTheCodeGoesByTheDate(bool untilTheDate)
+        {
+            const int all = 11; // the one that goes by the date is on the second page, if any
+            int[] SecondPage(bool withIt) => withIt ? Down(2, 1) : Down(2, 2);
+            void AnHourPasses()
+            {
+                long? then = Utilities.TimeUtil.GetTime() - SmartContractMain.SmartContractData.PhasesHoldSeconds;
+                SmartContractMain.SmartContractData.GetSCs().UpdateMany(x => new SmartContractMain { PhasesAskedTime = then }, x => x.PhasesAskedTime != null);
+            }
+
+            for (var i = 1; i <= all; i++) Hold(i, false, false, null);
+            await MintedPage(1); // asked, all
+            DateTime date;
+            for (var lead = 3; ; lead *= 3) // the date is ahead as the code is asked, also on a busy machine
+            {
+                OwnerWrites(1, GoesByDate(1, date = DateTime.UtcNow.AddSeconds(lead), untilTheDate));
+                Assert.Equal((1 + 9, untilTheDate ? all - 1 : all, Down(all, 3)), await MintedPage(1), PageEquality);
+                if (DateTime.UtcNow < date) break;
+            }
+            while (DateTime.UtcNow <= date) await Task.Delay(50);
+            Assert.Equal((9, untilTheDate ? all - 1 : all, Down(all, 3)), await MintedPage(1), PageEquality); // not asked at each request
+
+            AnHourPasses();
+            var count = untilTheDate ? all : all - 1;
+            Assert.Equal((1 + 9, count, Down(all, 3)), await MintedPage(1), PageEquality);
+            Assert.Equal((9, count, Down(all, 3)), await MintedPage(1), PageEquality);
+            Assert.Equal((untilTheDate ? 2 : 1, count, SecondPage(untilTheDate)), await MintedPage(2), PageEquality);
+
+            OwnerWrites(1, Code(1, false)); // other code, that does not go by the date
+            Assert.Equal((1 + 9, all, Down(all, 3)), await MintedPage(1), PageEquality);
+            AnHourPasses();
+            Assert.Equal((9, all, Down(all, 3)), await MintedPage(1), PageEquality);
+        }
+
+        /// <summary>
+        /// The code of a page's nine contracts says from a date on that they evolve by themselves, while the list goes by what it said before: they
+        /// leave the list as the page is read, the page shows the ones after them, and the count is that of what is left.
+        /// </summary>
+        [Fact]
+        public async Task TheMintedList_FillsItsPage_WhereItsContractsLeaveTheListAsTheyAreRead()
+        {
+            for (var i = 1; i <= 14; i++) Hold(i, false, false, null);
+            await MintedPage(1); // asked, all
+            DateTime date;
+            for (var lead = 3; ; lead *= 3) // the date is ahead as the code is asked, also on a busy machine
+            {
+                date = DateTime.UtcNow.AddSeconds(lead);
+                for (var i = 6; i <= 14; i++) OwnerWrites(i, GoesByDate(i, date, untilTheDate: false));
+                Assert.Equal((9 + 9, 14, Down(14, 6)), await MintedPage(1), PageEquality);
+                if (DateTime.UtcNow < date) break;
+            }
+            while (DateTime.UtcNow <= date) await Task.Delay(50);
+
+            Assert.Equal((9 + 5, 5, Down(5, 1)), await MintedPage(1), PageEquality);
+            Assert.Equal((5, 5, Down(5, 1)), await MintedPage(1), PageEquality);
+            Assert.Equal((0, 0, Array.Empty<int>()), await MintedPage(2), PageEquality);
+            Assert.Equal((0, 0, Array.Empty<int>()), await MintedPage(0), PageEquality);
+        }
+
+        /// <summary>A contract from before changes were stamped with their height has none in its row: it is listed, asked once.</summary>
+        [Fact]
+        public async Task TheMintedList_HasAContractWhoseRowNamesNoHeight()
+        {
+            for (var i = 1; i <= 2; i++) Hold(i, false, false, null);
+            var rows = DbContext.DB_SmartContractStateTrei.GetCollection(DbContext.RSRV_SCSTATE_TREI);
+            foreach (var row in rows.FindAll().ToList())
+            {
+                Assert.True(row.Remove("LastModifiedHeight"));
+                rows.Update(row);
+            }
+            Assert.Equal((2 + 2, 2, Down(2, 1)), await MintedPage(1), PageEquality);
+            Assert.Equal((2, 2, Down(2, 1)), await MintedPage(1), PageEquality);
+        }
+
+        /// <summary>
+        /// A read this node fails for a lack of memory says nothing of the contract, and is asked again at the next request; code that does not run
+        /// says so to every node, and is noted.
+        /// </summary>
+        [Fact]
+        public async Task TheMintedList_AsksAgainWhereThisNodeFailedToRead_NotWhereTheCodeDoesNotRun()
+        {
+            for (var i = 1; i <= 11; i++) Hold(i, false, i == 1, i == 2 ? _ => NEW29_ContractCodeTests.Body("let broken = = (") : null);
+            var evolves = SmartContractStateTrei.GetSmartContractState($"{1:x32}:1700000000")!.ContractData;
+            JObject? answer = null;
+            SmartContractMain.DecompileForTests = code => { if (code == evolves) throw new OutOfMemoryException(); };
+            try { answer = await List("/scapi/SCV1/GetMintedSmartContracts/1"); }
+            finally { SmartContractMain.DecompileForTests = null; }
+            Assert.Equal(11, (int)answer["Count"]!); // listed, as one that cannot be read
+
+            Assert.Equal((1 + 9, 10, Down(11, 3)), await MintedPage(1), PageEquality);
+            Assert.Equal((9, 10, Down(11, 3)), await MintedPage(1), PageEquality);
+            Assert.Equal((1, 10, new[] { 2 }), await MintedPage(2), PageEquality);
+        }
+
+        private static readonly IEqualityComparer<(int Runs, int Count, int[] Shown)> PageEquality = new PagesEqual();
+        private sealed class PagesEqual : IEqualityComparer<(int Runs, int Count, int[] Shown)>
+        {
+            public bool Equals((int Runs, int Count, int[] Shown) a, (int Runs, int Count, int[] Shown) b) => (a.Runs, a.Count) == (b.Runs, b.Count) && a.Shown.SequenceEqual(b.Shown);
+            public int GetHashCode((int Runs, int Count, int[] Shown) page) => page.Count;
+        }
+
+        /// <summary>
+        /// Contracts sent to a wallet whose copies keep no texts: the first list asks the code of each whether it is a vault, and from then on a list
+        /// runs the code of the nine it shows. A vault among them stays out, also where its copy lacks the vault's feature, as that of a received
+        /// transfer does. The answer holds for that change of the contract, and is written in place: what else the copy got meanwhile stays. A read
+        /// this node fails for a lack of memory is no answer.
+        /// </summary>
+        [Fact]
+        public async Task CopiesThatKeepNoTexts_SayWhetherTheyAreVaults_WithoutTheirCode()
+        {
+            var (budget, rule) = (SmartContractMain.SmartContractData.ReceivedCopiesBudgetBytes, Globals.PathAuditRulesHeight);
+            string Vault(string kind, int number, bool withFeatures) =>
+                Sent(number, NEW29_ContractCodeTests.Body(NEW29_ContractCodeTests.Source(CodeOf(kind)).Replace($"{2:x32}:1700000000", $"{number:x32}:1700000000")), withFeatures);
+            JObject? answer = null;
+            async Task Ask() => answer = await List("/scapi/SCV1/GetAllSmartContracts/1/false/false");
+            SmartContractMain.SmartContractData.ReceivedCopiesBudgetBytes = 1; // every copy of a contract sent here keeps no texts
+            Globals.PathAuditRulesHeight = 0;
+            try
+            {
+                var plain = Enumerable.Range(1, 30).Select(i => Sent(i, VbtcTestContracts.BuildContractData($"{i:x32}:1700000000", "xSender", null))).ToList();
+                var vaults = new[] { Vault("V1", 101, true), Vault("vault", 102, true), Vault("vault", 103, false) };
+                void AssertThePlainOnes()
+                {
+                    Assert.Equal(30, (int)answer!["Count"]!);
+                    Assert.Equal(Enumerable.Reverse(plain).Take(9), answer["Results"]!.Select(r => (string)r["SmartContractUID"]!));
+                }
+
+                await Ask();
+                AssertThePlainOnes();
+                Assert.All(plain, uid => Assert.False(Copy(uid).OfAVault));
+                Assert.All(vaults, uid => Assert.True(Copy(uid).OfAVault));
+
+                Assert.Equal(9, await RunsOfCode(Ask));
+                AssertThePlainOnes();
+
+                var noted = Copy(vaults[0]);
+                noted.IsPublished = !noted.IsPublished;
+                Assert.True(SmartContractMain.SmartContractData.GetSCs().Update(noted));
+                SmartContractMain.SmartContractData.NoteVault(noted.Id, SmartContractStateTrei.GetSmartContractHolding(vaults[0])!, false);
+                Assert.Equal((noted.IsPublished, false, noted.Name), (Copy(vaults[0]).IsPublished, Copy(vaults[0]).OfAVault, Copy(vaults[0]).Name));
+
+                // Its code changes from a V1 vault's to an ordinary contract's and back, and the second time this node has no memory for the V1 check.
+                var v1 = SmartContractStateTrei.GetSmartContractState(vaults[0])!.ContractData;
+                OwnerWrites(101, VbtcTestContracts.BuildContractData(vaults[0], "xSender", null));
+                await Ask();
+                Assert.Equal((31, vaults[0]), ((int)answer!["Count"]!, (string)answer["Results"]![0]!["SmartContractUID"]!));
+                OwnerWrites(101, v1);
+                var reads = 0;
+                SmartContractMain.DecompileForTests = code => { if (code == v1 && ++reads == 2) throw new OutOfMemoryException(); };
+                try { await Ask(); }
+                finally { SmartContractMain.DecompileForTests = null; }
+                Assert.True(reads >= 2, $"{reads}");
+                Assert.Equal(31, (int)answer!["Count"]!);
+                await Ask();
+                AssertThePlainOnes();
+            }
+            finally { (SmartContractMain.SmartContractData.ReceivedCopiesBudgetBytes, Globals.PathAuditRulesHeight) = (budget, rule); }
+        }
+
+        private static SmartContractMain Copy(string uid) => SmartContractMain.SmartContractData.GetSCs().FindOne(x => x.SmartContractUID == uid);
+
+        /// <summary>A contract sent to the wallet, whose copy keeps no texts (ReceivedCopiesBudgetBytes is down).</summary>
+        private static string Sent(int number, string body, bool withFeatures = true)
+        {
+            var uid = $"{number:x32}:1700000000";
+            var copy = SmartContractMain.GenerateSmartContractInMemory(body);
+            if (!withFeatures) copy.Features = new();
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = body, MinterAddress = "xSender", OwnerAddress = Owner });
+            Assert.NotNull(SmartContractMain.SmartContractData.SaveReadCopy(copy, uid, body));
+            Assert.True(Copy(uid).TextsOnChain);
+            Assert.Null(Copy(uid).Features);
+            return uid;
+        }
+
+        /// <summary>
+        /// Code that has the feature of a vault and reads the clock counts as a vault's below Globals.PathAuditRulesHeight only, and nothing of the
+        /// contract changes at that height. The list goes by the rule of the block that is next, whatever it said before.
+        /// </summary>
+        [Theory]
+        [InlineData("vault")]
+        [InlineData("V1")]
+        public async Task ACopyThatKeepsNoTexts_IsAVaultsByTheRuleThatStands_AlsoWhenAnotherWasAsked(string kind)
+        {
+            var (budget, rule) = (SmartContractMain.SmartContractData.ReceivedCopiesBudgetBytes, Globals.PathAuditRulesHeight);
+            var next = VerifiedXCore.Bitcoin.Services.VBTCService.RuleHeight;
+            async Task<int> RunsToSay(bool listed)
+            {
+                JObject? answer = null;
+                var runs = await RunsOfCode(async () => answer = await List("/scapi/SCV1/GetAllSmartContracts/1/false/false"));
+                Assert.Equal(listed ? 1 : 0, (int)answer!["Count"]!);
+                return runs;
+            }
+            SmartContractMain.SmartContractData.ReceivedCopiesBudgetBytes = 1;
+            try
+            {
+                Globals.PathAuditRulesHeight = next + 1;
+                var uid = Sent(2, NEW29_ContractCodeTests.Body(NEW29_ContractCodeTests.Source(CodeOf(kind)) + "\nfunction Later() : bool\n{\nreturn dateProc(\"1\")\n}\n"));
+                await RunsToSay(listed: false);
+                Assert.Equal(0, await RunsToSay(listed: false)); // the process keeps the answer meanwhile, with the rule it was given by
+
+                Globals.PathAuditRulesHeight = next;
+                Assert.Equal(1, await RunsToSay(listed: true)); // the entry
+                Assert.False(Copy(uid).OfAVault);
+
+                Globals.PathAuditRulesHeight = next + 1; // the state was taken back to before the height
+                await RunsToSay(listed: false);
+            }
+            finally { (SmartContractMain.SmartContractData.ReceivedCopiesBudgetBytes, Globals.PathAuditRulesHeight) = (budget, rule); }
         }
     }
 }

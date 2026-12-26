@@ -170,6 +170,42 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// The index of the addresses a ledger names has the keys it had under its old name, with a longer text, for every text a row can
+        /// have. A store that has the old index opens with the new one.
+        /// </summary>
+        [Fact]
+        public void TheShorterTextOfTheIndexOfNamedAddresses_GivesTheSameKeys_AndTakesTheOldOnesPlace()
+        {
+            var was = $"ITEMS(IIF(COUNT($.SCStateTreiTokenizationTXes[*]) > {SmartContractStateTrei.MostRowsNamed}, ['{SmartContractStateTrei.ManyRows}'], ARRAY(FILTER("
+                + "CONCAT($.SCStateTreiTokenizationTXes[*].FromAddress, $.SCStateTreiTokenizationTXes[*].ToAddress) => IS_MATCH(@, '[^0-9A-Za-z]') = false AND LENGTH(@) > 0 AND LENGTH(@) <= 128))))";
+            var texts = Spellings(_reserve).Concat(new[] { "\n", "a\n", "a\r\n", "\na", "a\nb", "\u0661\u0662", "\u00e9", new string('z', 127) + "\n", new string('z', 128) + "\n", new string('z', 127) + "\u200b" }).ToList();
+            AnyContracts(new Random(1159), texts, 700, "k");
+            LiteDB.ILiteCollection<LiteDB.BsonDocument> Contracts() => DbContext.DB_SmartContractStateTrei.GetCollection(DbContext.RSRV_SCSTATE_TREI);
+            var (before, now, keys) = (LiteDB.BsonExpression.Create(was), LiteDB.BsonExpression.Create(SmartContractStateTrei.NamedIndexExpression), new HashSet<LiteDB.BsonValue>());
+            foreach (var contract in Contracts().FindAll())
+            {
+                var given = now.Execute(contract).ToList();
+                Assert.Equal(before.Execute(contract).ToList(), given);
+                keys.UnionWith(given);
+            }
+            Assert.True(keys.Count > 10, $"{keys.Count} keys");
+            Assert.True(now.Source.Length < before.Source.Length);
+
+            Assert.True(Contracts().DropIndex(SmartContractStateTrei.NamedIndexName));
+            Assert.True(Contracts().EnsureIndex("NamedInLedger", was));
+            List<SmartContractStateTrei> Holding() => VaultLedgerStore.ContractsHolding(_reserve);
+            var held = Ids(Holding()).ToList();
+            Assert.NotEmpty(held);
+            DbContext.CloseDB();
+            DbContext.Initialize();
+            var names = DbContext.DB_SmartContractStateTrei.GetCollection("$indexes").FindAll().Where(d => d["collection"] == DbContext.RSRV_SCSTATE_TREI).Select(d => d["name"].AsString).ToList();
+            Assert.Contains(SmartContractStateTrei.NamedIndexName, names);
+            Assert.DoesNotContain("NamedInLedger", names);
+            Assert.Equal(SmartContractStateTrei.NamedIndexName, (string)Contracts().Query().Where(DbQuery.AnyEQ(SmartContractStateTrei.NamedIndexExpression, _reserve)).GetPlan()["index"]["name"]);
+            Assert.Equal(held, Ids(Holding()));
+        }
+
         private static readonly Func<List<SmartContractStateTrei>, IEnumerable<long>> Ids = found => found.Select(s => s.Id);
 
         /// <summary>

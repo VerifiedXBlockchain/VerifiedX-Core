@@ -112,16 +112,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         public static bool Active(long vfxHeight) => vfxHeight >= Globals.OrphanedPaymentBookingHeight;
 
+        /// <summary>The withdrawal request a booking carries, read as <see cref="Refusal"/> reads it; null when it does not read.</summary>
+        public static Transaction? RequestOf(BtcPaymentBooking booking)
+        {
+            if (!ConsensusData.TryRead(booking.Request, out var token, out _) || token is not JObject) return null;
+            try { return ConsensusData.ToObject<Transaction>(token); }
+            catch { return null; }
+        }
+
         /// <summary>
         /// Who a booking debits on its vault and how much, read from its request as <see cref="Refusal"/> reads it; null when
         /// the request does not read as a withdrawal from that vault.
         /// </summary>
         public static (string Requester, decimal Amount)? DebitOf(BtcPaymentBooking booking)
         {
-            if (!ConsensusData.TryRead(booking.Request, out var token, out _) || token is not JObject) return null;
-            Transaction? request;
-            try { request = ConsensusData.ToObject<Transaction>(token); }
-            catch { return null; }
+            var request = RequestOf(booking);
             if (request == null || string.IsNullOrEmpty(request.FromAddress)) return null;
             return OneVaultRequest(request, booking.ContractUID) is { } one ? (request.FromAddress, one.Amount) : null;
         }

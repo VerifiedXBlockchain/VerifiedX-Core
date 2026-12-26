@@ -86,10 +86,12 @@ namespace VerifiedXCore.Tests
                 var told = string.Join(Environment.NewLine, read);
                 Assert.True(BridgeStoreReads.Full(read, filtered: false).Count == 0, told);
                 Assert.True(read.Count > 0 && read.Sum(r => r.Records) <= most, told);
+                BridgeStoreReads.AllByThePayment(read);
             }
             var again = reads.During(() => Assert.True(FrostSignedWithdrawalEvidence.Record("sc", Request(4), "tx4", null)));
             Assert.Equal(1, again.Sum(r => r.Records));
             Assert.Empty(BridgeStoreReads.Full(again, filtered: false));
+            BridgeStoreReads.AllByThePayment(again);
         }
 
         /// <summary>A payment's records are those that judging every record of the vault gives, for references of every form, with and without the index.</summary>
@@ -108,17 +110,19 @@ namespace VerifiedXCore.Tests
                 foreach (var (uid, vault) in new[] { ("sc", (string?)null), ("SC", null), ("other", "sc"), ("other", null), ("sc2", "sc2") })
                     records.Insert(new FrostSignedWithdrawalEvidence { ScUID = uid, VaultUID = vault, WithdrawalRequestHash = recorded!, BtcTxId = "t", Timestamp = 1 });
             var all = records.FindAll().ToList();
-            var found = 0;
+            var (found, without) = (0, 0);
+            if (!indexed) // taken away just before each of its queries: a look-up makes the index it does not find
+                BridgeStoreReads.OpenSigningRecords().BeforeQuery = _ => { if (DbContext.DB_vBTC.GetCollection(FrostSignedWithdrawalEvidence.CollectionName).DropIndex("RequestInAnySpelling")) without++; };
             foreach (var asked in references.Where(r => !string.IsNullOrEmpty(r)))
                 foreach (var uid in new[] { "sc", "SC", "sc2", "nobody" })
                 {
-                    if (!indexed) records.DropIndex("RequestInAnySpelling");
                     bool Is(string? of) => string.Equals(of, uid, StringComparison.OrdinalIgnoreCase); // as the database compares
                     var expected = all.Where(r => (Is(r.ScUID) || Is(r.VaultUID)) && FrostSignedWithdrawalEvidence.SamePayment(r.WithdrawalRequestHash, asked!)).Select(r => r.Id).OrderBy(i => i).ToList();
                     Assert.Equal(expected, FrostSignedWithdrawalEvidence.ForPayment(uid, asked!, throwIfUnreadable: true).Select(r => r.Id).OrderBy(i => i));
                     found += expected.Count;
                 }
             Assert.True(found > 100, $"{found}");
+            Assert.Equal(!indexed, without > 0);
         }
 
         [Fact]

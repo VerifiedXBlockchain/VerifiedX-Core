@@ -624,8 +624,20 @@ namespace VerifiedXCore.Data
             var block = GetBlocks().FindOne(x => true);
             return block;
         }
-        /// <summary>The hash of this node's block at <paramref name="height"/>, or null when it holds none: read without the block's transactions, so it costs the same for a full block as for an empty one.</summary>
-        public static string? GetBlockHashByHeight(long height) => GetBlocks().Query().Where(x => x.Height == height).Select(x => x.Hash).FirstOrDefault();
+        /// <summary>
+        /// The hash of this node's block at <paramref name="height"/>, or null when it holds none: read without the block's transactions, so it costs the same for a full block as for an empty one.
+        /// One that cannot be read (a stored block whose hash is no text, or is missing) is a fault of this node, thrown as one: no answer about what a transaction says of that block.
+        /// </summary>
+        public static string? GetBlockHashByHeight(long height) => NodeStateFaultException.OnRead($"The hash of block {height}", () =>
+        {
+            var held = GetBlocks().Query().Where(x => x.Height == height).Select(x => x.Hash).Limit(1).ToList();
+            if (held.Count == 0) return null;
+            return string.IsNullOrEmpty(held[0]) ? throw new InvalidDataException("the stored block has none") : held[0];
+        });
+
+        /// <summary>The VRF mix of this node's block at <paramref name="height"/> (BlockVrf), or null when it holds none or the block has none: read as <see cref="GetBlockHashByHeight"/> reads the hash.</summary>
+        public static string? GetBlockVrfMixByHeight(long height) => NodeStateFaultException.OnRead($"The VRF mix of block {height}", () =>
+            GetBlocks().Query().Where(x => x.Height == height).Select(x => x.VrfMix).Limit(1).ToList().FirstOrDefault());
 
         public static Block? GetBlockByHeight(long height)
         {

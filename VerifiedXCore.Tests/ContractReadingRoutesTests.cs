@@ -104,7 +104,7 @@ namespace VerifiedXCore.Tests
         private static readonly Dictionary<short, OpCode> Codes = typeof(OpCodes).GetFields(BindingFlags.Public | BindingFlags.Static).Select(f => (OpCode)f.GetValue(null)!).ToDictionary(c => c.Value);
 
         /// <summary>The methods of this assembly that a method's compiled code names: those it calls, and those it makes a delegate or a task of.</summary>
-        private static IEnumerable<MethodBase> Calls(MethodBase method)
+        internal static IEnumerable<MethodBase> Calls(MethodBase method)
         {
             if (method.GetCustomAttribute<StateMachineAttribute>() is { } machine) yield return machine.StateMachineType.GetMethod("MoveNext", Own)!;
             if (method.GetMethodBody()?.GetILAsByteArray() is not { } code) yield break;
