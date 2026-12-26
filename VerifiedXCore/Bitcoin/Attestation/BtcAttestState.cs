@@ -265,7 +265,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public long PendingLastPosition { get; set; }
         /// <summary>
         /// From Globals.WithdrawalMatchBudgetHeight: where the passes over the waiting rows (a 30th block's retry) and over the held rows
-        /// have got to, as the last key they tried in their index's order; null when none is running. Rolled back with the state.
+        /// have got to, as the last key tried in index order. Null means idle. The retry pass starts at "0" before
+        /// the first exit when a report leaves more exits to check. Rolled back with the state.
         /// </summary>
         public string? RetryPassAfter { get; set; }
         public string? HeldPassAfter { get; set; }

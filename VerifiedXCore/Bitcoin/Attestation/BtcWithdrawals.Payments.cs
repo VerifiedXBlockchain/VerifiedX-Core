@@ -223,8 +223,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private Dictionary<string, HashSet<string>>? _byDestination;
             private Dictionary<string, HashSet<string>>? _fixedByDestination;
             // Retained payments belong to this report even if its view of the rows has to be rebuilt.
-            private HashSet<string>? _keptDestinations;
-            private Dictionary<string, HashSet<string>>? _waitingExits;
+            private SortedSet<string>? _keptDestinations;
+            private Dictionary<string, SortedSet<string>>? _waitingExits;
             /// <summary>The fixed ones again, at each destination by the amounts each accepts (<see cref="FixedByAmount"/>).</summary>
             private Dictionary<string, FixedByAmount>? _fixedByAmount;
             public HashSet<string> OwnScripts { get; }
@@ -288,7 +288,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 if (_open != null && _byDestination != null) return;
                 (_open, _byDestination) = (new Dictionary<string, (VaultWithdrawalRow, long)>(StringComparer.Ordinal), new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase));
-                _waitingExits = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+                _waitingExits = new Dictionary<string, SortedSet<string>>(StringComparer.OrdinalIgnoreCase);
                 _fixedByDestination = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
                 _fixedByAmount = new Dictionary<string, FixedByAmount>(StringComparer.OrdinalIgnoreCase);
                 foreach (var row in BtcAttestStore.WithdrawalsOf(_vault, VaultWithdrawalState.Waiting, _db).Concat(BtcAttestStore.WithdrawalsOf(_vault, VaultWithdrawalState.Pinned, _db)))
@@ -312,7 +312,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public void NoteKept(IReadOnlyList<BtcTxOutput> outputs) =>
                 (_keptDestinations ??= new(StringComparer.OrdinalIgnoreCase)).UnionWith(PaymentOutputs.DestinationsOf(outputs));
 
-            // Look once per destination, even when many payments went there. Do not walk ordinary requests.
+            // The two sorted sets give ordinal address and reference order without sorting a whole
+            // destination again to take its first few parts. Ordinary requests are in neither set.
             public IEnumerable<string> WaitingExitsAtKeptDestinations()
             {
                 if (_keptDestinations == null) yield break;
@@ -332,7 +333,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (row.IsBridgeExit && row.State == VaultWithdrawalState.Waiting)
                 {
                     if (!_waitingExits!.TryGetValue(row.DestinationScriptHex, out var exits))
-                        _waitingExits[row.DestinationScriptHex] = exits = new HashSet<string>(StringComparer.Ordinal);
+                        _waitingExits[row.DestinationScriptHex] = exits = new SortedSet<string>(StringComparer.Ordinal);
                     exits.Add(row.Ref);
                 }
                 if (row.State != VaultWithdrawalState.Pinned) return;

@@ -590,12 +590,26 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static void HoldDeferredExitParts(Dictionary<string, ReportOpenRows> openRows, long height, LiteDatabase? db)
         {
             using var reads = RetryReadsOnce(db);
-            if (!MatchBudgeted(height, db)) return;
+            if (!MatchBudgeted(height, db) || _pinBudget!.ReportExitsDeferred) return;
+            const int maxReads = 32;
             foreach (var (vault, rows) in openRows.OrderBy(pair => pair.Key, StringComparer.Ordinal))
             {
                 if (!MatchSpent(vault, height, db)) continue;
-                foreach (var reference in rows.WaitingExitsAtKeptDestinations().OrderBy(r => r, StringComparer.Ordinal))
+                foreach (var reference in rows.WaitingExitsAtKeptDestinations())
                 {
+                    if (_pinBudget.ReportExitReads >= maxReads)
+                    {
+                        // Wake the stored retry next block. Never reset a pass in progress. Exit parts
+                        // go first there, and a refund still has to check kept payments before closing.
+                        _pinBudget.ReportExitsDeferred = true;
+                        if (BtcAttestStore.GetMeta(db) is { RetryPassAfter: null } meta)
+                        {
+                            meta.RetryPassAfter = RetryPassStart;
+                            BtcAttestStore.SaveMeta(meta, db);
+                        }
+                        return;
+                    }
+                    _pinBudget.ReportExitReads++;
                     var part = BtcAttestStore.Withdrawal(reference, db);
                     if (part is not { State: VaultWithdrawalState.Waiting, IsBridgeExit: true } || HeldSince(part) != null) continue;
                     NoteWaiting(part, PinBudgetWaitingReason, height, db);

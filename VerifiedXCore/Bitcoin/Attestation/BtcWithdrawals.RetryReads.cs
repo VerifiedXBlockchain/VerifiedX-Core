@@ -401,6 +401,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public Dictionary<string, long>? MatchByVault;
             // A report reaching a vault with no budget left can put its first request into the held queue once per block.
             public HashSet<string>? ReportHolds;
+            // Shared across vaults and reports. A stale candidate or one already held also costs a read.
+            public int ReportExitReads;
+            public bool ReportExitsDeferred;
             /// <summary>
             /// From Globals.WithdrawalMatchBudgetHeight: whether each vault asked about has a row the budget held back in an earlier block
             /// (<see cref="IsHeldVault"/>, once a block), and what the matching of such vaults has counted for the block's budget together.

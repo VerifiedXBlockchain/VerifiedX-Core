@@ -541,10 +541,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
         }
 
+        // The index starts at "0", before the first exit key. The mapper stores an empty string as null (idle).
+        private const string RetryPassStart = "0";
+
         /// <summary>
         /// From Globals.WithdrawalMatchBudgetHeight, the retry of every waiting row as one pass with its place kept in the state: a 30th block
-        /// starts it when none is running, and each block's start goes on from the kept place, in the retry's order (exit parts first, the
-        /// higher fee rate, the earlier request, the tag), one row at least, until the block's start has counted a quarter of the budget while
+        /// starts it when none is running. An overflow of the report's exit holds can start one earlier. Each block's start goes on
+        /// from the kept place, in the retry's order (exit parts first, the higher fee rate, the earlier request, the tag),
+        /// one row at least, until the block's start has counted a quarter of the budget while
         /// held rows or a large vault's rows wait to be tried in the block, and its half (<see cref="StartShare"/>) when nothing else waits;
         /// it ends at the last row. A pass still running at the next 30th block goes on. Rows this retry does not try (an exit part not
         /// reopened, before Globals.DepthAtCreditHeight) are passed over, no more read than four times the rows it may try. Read from the
@@ -557,14 +561,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var after = meta.RetryPassAfter;
             if (after == null && vfxHeight % BtcAttestRules.TakeRetryBlocks != 0) return;
             var everyExit = vfxHeight >= Globals.DepthAtCreditHeight;
-            bool Tried(VaultWithdrawalRow w) => !w.IsBridgeExit || w.ReopenedAtBitcoinHeight > 0 || everyExit;
+            // Before the depth rule a never-pinned part can still have a deferred payment.
+            // Check for those payments once per vault, after closing the waiting rows' reader.
+            bool OrdinaryTurn(VaultWithdrawalRow w) => !w.IsBridgeExit || w.ReopenedAtBitcoinHeight > 0 || everyExit;
+            bool Candidate(VaultWithdrawalRow w) => OrdinaryTurn(w) || Matchable(w, vfxHeight);
+            Dictionary<string, bool>? payments = null;
             // A quarter of the budget while rows of earlier blocks wait for the held rows' tries or a large vault's part in this block, so
             // neither starves the other within the start's half; the whole half when nothing else waits.
             var othersWait = vfxHeight % BtcAttestRules.TakeRetryBlocks != 0 && BtcAttestStore.HeldInOrder(1, db).Count > 0 || BtcAttestStore.FirstInTurns(1, db).Count > 0;
             var share = othersWait ? StartShareNow / 2 : StartShareNow;
             var most = (int)Math.Max(1, share / PinTryCharge);
-            var (rows, end) = BtcAttestStore.WaitingInRetryOrderAfter(string.IsNullOrEmpty(after) ? null : after, most, Tried, 4 * most, db);
-            string? last = after ?? "";
+            var from = string.IsNullOrEmpty(after) || after == RetryPassStart ? null : after;
+            var (rows, end) = BtcAttestStore.WaitingInRetryOrderAfter(from, most, Candidate, 4 * most, db);
+            string? last = after ?? RetryPassStart;
             var stopped = false;
             var budget = _pinBudget;
             if (budget != null) budget.InRetry = true;
@@ -575,7 +584,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     {
                         if (budget != null && budget.StartWork >= share) { stopped = true; break; }
                         last = BtcAttestStore.RetryOrderKey(waiting) ?? last;
-                        if (!Tried(waiting)) continue;
+                        if (!OrdinaryTurn(waiting))
+                        {
+                            if (!Matchable(waiting, vfxHeight)) continue;
+                            payments ??= new(StringComparer.Ordinal);
+                            if (!payments.TryGetValue(waiting.SmartContractUID, out var any))
+                                payments[waiting.SmartContractUID] = any = HasRememberedPayment(waiting, vfxHeight, db);
+                            if (!any) continue;
+                        }
                         BeginRowReads();
                         var before = budget?.Used ?? 0;
                         TryPin(waiting, vfxHeight, db);
