@@ -442,6 +442,7 @@ namespace VerifiedXCore.Utilities
                 }
                 OnceItWaits(tx,
                     () => NoteInserted(tx),
+                    () => VerifiedXCore.Services.SeatRollCallService.NoteArrived(tx),
                     () => VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(tx),
                     () => VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.DropCopiesReplacedBy(tx),
                     () => Evict(plan.victims),

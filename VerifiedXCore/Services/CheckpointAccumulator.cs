@@ -1325,6 +1325,7 @@ namespace VerifiedXCore.Services
         public static void FoldTo(long height, LiteDatabase? db = null)
         {
             if (FoldForTests == false) return;
+            using var answered = NodeStateFaultException.ReadingOwnRecord(); // a fold writes nothing of the state, and what it cannot read is left to the checkpoint
             try
             {
                 var d = db ?? BtcAttestStore.Db;
