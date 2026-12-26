@@ -475,6 +475,109 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Globals.MaxMempoolEntries, PoolCount());
         }
 
+        /// <summary>
+        /// A transaction with a deadline that a full pool has no room for is refused again without the pool being read again, also when
+        /// two kinds of them are sent in turn. One that could displace more is looked at, and enters when it finds room; so is the one
+        /// refused, once others have come into the pool.
+        /// </summary>
+        [Fact]
+        public void ADeadlineBoundTransactionThatFindsNoRoom_IsRefusedAgainWithoutReadingThePool_AndOneThatCanMakeRoomEnters()
+        {
+            FillPool(TransactionRating.B, TransactionType.RESERVE, JsonConvert.SerializeObject(new { Function = "CallBack()", Hash = "other" }), i => $"owner{i}");
+            var pool = TransactionData.GetPool();
+            var ttl = MempoolEvictionUtility.AdmissionSizeCacheTtl;
+            MempoolEvictionUtility.AdmissionSizeCacheTtl = TimeSpan.FromHours(1);
+            try
+            {
+                Transaction CallBack(TransactionRating rating, int more = 0)
+                {
+                    var tx = Reserve("CallBack()");
+                    (tx.TransactionRating, tx.Signature) = (rating, new string('s', more));
+                    return tx;
+                }
+                int ReadsFor(Transaction tx, bool admitted)
+                {
+                    var before = MempoolEvictionUtility.WholePoolReadsForTests;
+                    Assert.Equal(admitted, MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason));
+                    Assert.Equal(admitted ? "" : "Mempool at maximum entry capacity", reason);
+                    return MempoolEvictionUtility.WholePoolReadsForTests - before;
+                }
+                var (large, small) = (CallBack(TransactionRating.B, 500), CallBack(TransactionRating.C));
+
+                Assert.Equal(1, ReadsFor(large, admitted: false));
+                for (var less = 499; less > 0; less -= 100)
+                    Assert.Equal(0, ReadsFor(CallBack(TransactionRating.B, less), admitted: false)); // nor does a smaller one: nothing may go for it
+                for (var again = 0; again < 3; again++)
+                    Assert.Equal(0, ReadsFor(large, admitted: false) + ReadsFor(small, admitted: false));
+                Assert.Equal(0, ReadsFor(CallBack(TransactionRating.D), admitted: false)); // another that could displace no more
+                Assert.Equal(Globals.MaxMempoolEntries, PoolCount());
+
+                Assert.Equal(1, ReadsFor(CallBack(TransactionRating.A), admitted: true));
+
+                // The pool is full again, with ordinary ones that may go for it: the refusal of a moment ago says nothing of this pool.
+                pool.InsertBulk(Enumerable.Range(0, Globals.MaxMempoolEntries - PoolCount()).Select(i => new Transaction
+                {
+                    Hash = $"refill{i}", FromAddress = "x", ToAddress = "y", Amount = 1M, Fee = 1M, Timestamp = i, TransactionType = TransactionType.TX, TransactionRating = TransactionRating.B,
+                }));
+                Assert.Equal(1, ReadsFor(large, admitted: true));
+            }
+            finally
+            {
+                MempoolEvictionUtility.AdmissionSizeCacheTtl = ttl;
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+            }
+        }
+
+        /// <summary>A pool full by its bytes, whose one entry that may go makes room for a small one: a large one is refused, each larger or a little smaller too, with one read, and the small one enters. So does a larger one once another has left the pool, which by itself does not make room enough for it.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void ADeadlineBoundTransactionLargerThanTheRoomThatCanBeMade_IsRefusedWithoutReadingThePoolForEachSize_AndOneThatFitsEnters(bool oneLeaves)
+        {
+            var pool = TransactionData.GetPool();
+            Transaction Waiting(string from, int bytes, TransactionType type = TransactionType.RESERVE, TransactionRating rating = TransactionRating.B) => new()
+            {
+                Id = LiteDB.ObjectId.NewObjectId(), Hash = $"waits-{from}", FromAddress = from, ToAddress = "y", Amount = 1M, Fee = 1M, Timestamp = 1, TransactionType = type, TransactionRating = rating,
+                Data = JsonConvert.SerializeObject(new { Function = "CallBack()", Hash = "other", Pad = new string('p', bytes) }),
+            };
+            var filled = Enumerable.Range(0, 52).Select(i => Waiting($"owner{i}", 1_000_000)).Append(Waiting("leaves", 3_000)).Append(Waiting("payer", 2_000, TransactionType.TX, TransactionRating.D)).ToList();
+            var last = Waiting("last", 0);
+            filled.Add(Waiting("last", (int)(Globals.MaxMempoolSizeBytes - filled.Append(last).Sum(MempoolEvictionUtility.CalculateTransactionSize))));
+            pool.InsertBulk(filled);
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            var ttl = MempoolEvictionUtility.AdmissionSizeCacheTtl;
+            MempoolEvictionUtility.AdmissionSizeCacheTtl = TimeSpan.FromHours(1);
+            Assert.Equal(Globals.MaxMempoolSizeBytes, MempoolEvictionUtility.GetAdmissionStats().sizeBytes);
+            try
+            {
+                int ReadsFor(int more, bool admitted)
+                {
+                    var tx = Reserve("CallBack()");
+                    (tx.TransactionRating, tx.Signature) = (TransactionRating.B, new string('s', more));
+                    var before = MempoolEvictionUtility.WholePoolReadsForTests;
+                    Assert.Equal(admitted, MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason));
+                    Assert.True(admitted || reason.Contains("size", StringComparison.OrdinalIgnoreCase), reason);
+                    return MempoolEvictionUtility.WholePoolReadsForTests - before;
+                }
+
+                Assert.Equal(1, ReadsFor(5_000, admitted: false));
+                foreach (var size in new[] { 5_001, 4_999, 4_000, 3_000 })
+                    Assert.Equal(0, ReadsFor(size, admitted: false));
+                if (!oneLeaves) Assert.Equal(1, ReadsFor(100, admitted: true));
+                else
+                {
+                    pool.DeleteMany(x => x.Hash == "waits-leaves");
+                    MempoolEvictionUtility.AdmissionSizeCacheTtl = TimeSpan.Zero; // the pool's bytes are counted anew
+                    Assert.Equal(1, ReadsFor(4_000, admitted: true));
+                }
+            }
+            finally
+            {
+                MempoolEvictionUtility.AdmissionSizeCacheTtl = ttl;
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+            }
+        }
+
         [Fact]
         public void OneSendersCallbacksBeyondItsShare_CanBeDisplacedByAnotherOwners()
         {
@@ -566,6 +669,13 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task ASendersVbtcTransfers_WaitingInThePool_AreBounded()
         {
+            // Both hold vBTC on the vault: what its sender does not hold no block takes, and it fills no place.
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+            {
+                SmartContractUID = "vault:1", ContractData = VbtcTestContracts.VbtcV2ContractData, MinterAddress = "xVaultOwner", OwnerAddress = "xVaultOwner",
+                SCStateTreiTokenizationTXes = new[] { _sender.Address, _receiver.Address }
+                    .Select(to => new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = to, Amount = 1M }).ToList(),
+            });
             Transaction VbtcTransfer(string from, int i) => new()
             {
                 Hash = $"vbtc-{from}-{i}-{Guid.NewGuid():N}", FromAddress = from, ToAddress = _receiver.Address, Amount = 0M, Fee = 0.0001M,

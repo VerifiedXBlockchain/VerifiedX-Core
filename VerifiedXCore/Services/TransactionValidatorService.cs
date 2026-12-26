@@ -2298,6 +2298,8 @@ namespace VerifiedXCore.Services
                             (x.TransactionType == TransactionType.NFT_SALE ||
                             x.TransactionType == TransactionType.NFT_TX ||
                             x.TransactionType == TransactionType.NFT_BURN)).ToList();
+                            // The completion of an earlier sale of it, which no block takes any more, is no reason against this one.
+                            mempoolList.RemoveAll(x => WaitingInVain.Is(x, self => self));
 
                             if (mempoolList?.Count > 0)
                             {

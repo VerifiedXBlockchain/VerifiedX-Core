@@ -550,14 +550,14 @@ namespace VerifiedXCore.P2P
                             if (!isTxStale)
                             {
                                 var twSkipVerify = txReceived.TransactionType == TransactionType.TKNZ_WD_OWNER ? true : false;
-                                var txResult = !twSkipVerify ? await TransactionValidatorService.VerifyTX(txReceived) : await TransactionValidatorService.VerifyTX(txReceived, false, false, true); //sends tx to connected peers
-                                if (txResult.Item1 == false)
+                                var received = await TransactionData.AdmitReceived(txReceived, mempool, twSkipVerify); //sends tx to connected peers
+                                if (received.Verified == false)
                                 {
                                     EvidenceAdmission.PenaliseRelayer(GetIP(Context), txReceived, evidenceVerdict, "P2PServer.SendTxToMempool()");
                                     try
                                     {
-                                        ErrorLogUtility.LogError($"TX Failed From Remote Node: {txResult.Item2}", "P2PServer.SendTxToMempool()-3");
-                                        TransactionData.RemoveRefusedFromPool(mempool, txReceived, txResult.Item2); // only the row identical to this copy
+                                        ErrorLogUtility.LogError($"TX Failed From Remote Node: {received.Why}", "P2PServer.SendTxToMempool()-3");
+                                        TransactionData.RemoveRefusedFromPool(mempool, txReceived, received.Why); // only the row identical to this copy
                                     }
                                     catch (Exception ex)
                                     {
@@ -565,15 +565,10 @@ namespace VerifiedXCore.P2P
                                     }
                                     return "TFVP";
                                 }
-                                var dblspndChk = await TransactionData.DoubleSpendReplayCheck(txReceived);
-                                var isCraftedIntoBlock = await TransactionData.HasTxBeenCraftedIntoBlock(txReceived);
-                                var rating = await TransactionRatingService.GetTransactionRating(txReceived);
-                                txReceived.TransactionRating = rating;
-
-                                if (txResult.Item1 == true && dblspndChk == false && isCraftedIntoBlock == false && rating != TransactionRating.F)
+                                if (received.Stands)
                                 {
                                     // HAL-071 Fix: fee floor and mempool caps
-                                    if (!MempoolEvictionUtility.TryAdmitAndInsert(txReceived, mempool))
+                                    if (!received.Admitted)
                                     {
                                         VerifiedXCore.Privacy.MempoolNullifierTracker.ReleaseClaimsIfNotPooled(txReceived.Hash); // verified but not pooled: claims nothing (round 32)
                                         return "TFVP";
@@ -627,7 +622,7 @@ namespace VerifiedXCore.P2P
                                     VerifiedXCore.Privacy.MempoolNullifierTracker.ReleaseClaimsIfNotPooled(txReceived.Hash); // verified but not pooled: claims nothing (round 32)
                                     try
                                     {
-                                        ErrorLogUtility.LogError($"TX Failed From Remote Node. Rating {rating}, DoubleSpend {dblspndChk}, Crafted {isCraftedIntoBlock}", "P2PServer.SendTxToMempool()-1");
+                                        ErrorLogUtility.LogError($"TX Failed From Remote Node. {received.Why}", "P2PServer.SendTxToMempool()-1");
                                         TransactionData.RemoveRefusedFromPool(mempool, txReceived); // only the row identical to this copy
                                     }
                                     catch (Exception ex)
@@ -685,28 +680,23 @@ namespace VerifiedXCore.P2P
                         var isTxStale = await TransactionData.IsTxTimestampStale(txReceived);
                         if (!isTxStale)
                         {
-                            var txResult = await TransactionValidatorService.VerifyTX(txReceived);
-                            if (!txResult.Item1)
+                            var received = await TransactionData.AdmitReceived(txReceived, mempool);
+                            if (!received.Verified)
                             {
                                 EvidenceAdmission.PenaliseRelayer(GetIP(Context), txReceived, evidenceVerdict, "P2PServer.SendTxToMempool()");
                                 try
                                 {
-                                    ErrorLogUtility.LogError($"TX Failed From Remote Node: {txResult.Item2}", "P2PServer.SendTxToMempool()-4");
-                                    TransactionData.RemoveRefusedFromPool(mempool, txReceived, txResult.Item2); // only the row identical to this copy
+                                    ErrorLogUtility.LogError($"TX Failed From Remote Node: {received.Why}", "P2PServer.SendTxToMempool()-4");
+                                    TransactionData.RemoveRefusedFromPool(mempool, txReceived, received.Why); // only the row identical to this copy
                                 }
                                 catch { }
 
                                 return "TFVP";
                             }
-                            var dblspndChk = await TransactionData.DoubleSpendReplayCheck(txReceived);
-                            var isCraftedIntoBlock = await TransactionData.HasTxBeenCraftedIntoBlock(txReceived);
-                            var rating = await TransactionRatingService.GetTransactionRating(txReceived);
-                            txReceived.TransactionRating = rating;
-
-                            if (txResult.Item1 == true && dblspndChk == false && isCraftedIntoBlock == false && rating != TransactionRating.F)
+                            if (received.Stands)
                             {
                                 // HAL-071 Fix: fee floor and mempool caps
-                                if (!MempoolEvictionUtility.TryAdmitAndInsert(txReceived, mempool))
+                                if (!received.Admitted)
                                 {
                                     VerifiedXCore.Privacy.MempoolNullifierTracker.ReleaseClaimsIfNotPooled(txReceived.Hash); // verified but not pooled: claims nothing (round 32)
                                     return "TFVP";
@@ -760,7 +750,7 @@ namespace VerifiedXCore.P2P
                                 VerifiedXCore.Privacy.MempoolNullifierTracker.ReleaseClaimsIfNotPooled(txReceived.Hash); // verified but not pooled: claims nothing (round 32)
                                 try
                                 {
-                                    ErrorLogUtility.LogError($"TX Failed From Remote Node. Rating {rating}, DoubleSpend {dblspndChk}, Crafted {isCraftedIntoBlock}", "P2PServer.SendTxToMempool()-2");
+                                    ErrorLogUtility.LogError($"TX Failed From Remote Node. {received.Why}", "P2PServer.SendTxToMempool()-2");
                                     TransactionData.RemoveRefusedFromPool(mempool, txReceived); // only the row identical to this copy
                                 }
                                 catch { }
