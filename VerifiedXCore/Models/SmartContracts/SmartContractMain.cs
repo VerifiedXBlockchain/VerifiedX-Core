@@ -183,7 +183,7 @@ namespace VerifiedXCore.Models.SmartContracts
             private static readonly object NotesGate = new();
 
             /// <summary>
-            /// The state was taken back to block <paramref name="height"/> (StateData.NoteStateAppliedThrough): what was noted of a change above it
+            /// The state was taken back to block <paramref name="height"/> (StateData.NoteStateAppliedThrough, and the wipe): what was noted of a change above it
             /// goes, as another block can change the contract at the same height. Never stops the rollback or restore it is part of.
             /// </summary>
             internal static void ForgetNotesAbove(long height)

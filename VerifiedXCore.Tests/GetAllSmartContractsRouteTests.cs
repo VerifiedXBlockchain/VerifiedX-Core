@@ -867,10 +867,12 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A state that misses writes is marked for repair with no work on the wallet's copies before the mark, which a stop must find: their notes
-        /// go with the wipe that every rebuild and restore begins with.
+        /// go with the wipe that every rebuild and restore begins with, also of a state marked at a start before the tip was loaded.
         /// </summary>
-        [Fact]
-        public async Task WhatIsNotedOfTheState_GoesWithTheWipeOfARepair_NotAsTheStateIsMarkedForIt()
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task WhatIsNotedOfTheState_GoesWithTheWipeOfARepair_NotAsTheStateIsMarkedForIt(bool tipLoaded)
         {
             var uid = Hold(1, false, false, null);
             await MintedPage(1);
@@ -879,8 +881,10 @@ namespace VerifiedXCore.Tests
             SmartContractMain.SmartContractData.NoteVault(SmartContractMain.SmartContractData.GetSmartContract(uid)!.Id, state, false);
             var both = ((long?)state.LastModifiedHeight, (long?)state.LastModifiedHeight);
             Assert.Equal(both, Noted());
+            var tip = Globals.LastBlock;
             try
             {
+                Globals.LastBlock = new Block { Height = tipLoaded ? state.LastModifiedHeight : -1 };
                 StateTreiStatusService.SetIncompleteApply("A write of a settlement was lost.");
                 Assert.True(StateTreiStatusService.NeedsRepair());
                 Assert.True(StateData.StateAppliedThrough < state.LastModifiedHeight);
@@ -889,7 +893,11 @@ namespace VerifiedXCore.Tests
                 Utilities.BlockRollbackUtility.WipeChainDerivedState();
                 Assert.Equal((null, null), Noted());
             }
-            finally { StateTreiStatusService.SetSynced(state.LastModifiedHeight); }
+            finally
+            {
+                StateTreiStatusService.SetSynced(state.LastModifiedHeight);
+                Globals.LastBlock = tip;
+            }
         }
 
         /// <summary>
