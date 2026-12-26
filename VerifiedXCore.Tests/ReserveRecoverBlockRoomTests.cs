@@ -2545,26 +2545,38 @@ namespace VerifiedXCore.Tests
             finally { (MempoolSizeUtility.MaxCandidatesCheckedPerBlock, TransactionData.FullCheckRefusalForTests) = prior; }
         }
 
-        /// <summary>A row naming twenty contracts: the precheck asks the id rule of at most ProposalPrecheck.MostNamedIdsAsked of them, once each.</summary>
-        [Fact]
-        public void ThePrecheck_AsksTheIdRuleOfABoundedNumberOfARowsIds()
+        /// <summary>Rows over their kind's limit need no lookups. For the others each id is asked once per proposal, up to the precheck limit.</summary>
+        [Theory]
+        [InlineData(TransactionType.TX, 4, 4)]
+        [InlineData(TransactionType.TX, 20, 0)]
+        [InlineData(TransactionType.VBTC_V2_TRANSFER, 20, ProposalPrecheck.MostNamedIdsAsked)]
+        public void ThePrecheck_AsksTheIdRuleOfABoundedNumberOfARowsIds(TransactionType type, int count, int expected)
         {
             var from = Funded();
+            var to = AccountData.GetHumanAddress(NewKey().Pub);
+            var ids = Enumerable.Range(0, count).Select(i => $"cd{i:x30}:1790600004").ToArray();
+            var transfer = type == TransactionType.VBTC_V2_TRANSFER;
             var tx = Sign(new Transaction
             {
-                FromAddress = from.Address, ToAddress = AccountData.GetHumanAddress(NewKey().Pub), Amount = (0.1M).ToNormalizeDecimal(), Nonce = 0, TransactionType = TransactionType.TX,
-                Data = JsonConvert.SerializeObject(new { n = Enumerable.Range(0, 20).Select(i => new { ContractUID = $"cd{i:x30}:1790600004" }).ToArray() }),
+                FromAddress = from.Address, ToAddress = to, Amount = transfer ? 0M : (0.1M).ToNormalizeDecimal(), Nonce = 0, TransactionType = type,
+                Data = transfer
+                    ? VerifiedXCore.Bitcoin.Services.VBTCService.BuildMultiTransferTxData(from.Address, to, count * 0.001M,
+                        ids.Select(id => new VerifiedXCore.Bitcoin.Models.VBTCV2MultiTransferInput { SCUID = id, Amount = 0.001M }).ToList())
+                    : JsonConvert.SerializeObject(new { n = ids.Select(id => new { ContractUID = id }).ToArray() }),
             }, (from.Key, from.Pub));
             var reads = SmartContractStateTrei.HeaderReadForTests;
             var looked = 0;
             SmartContractStateTrei.HeaderReadForTests = u => { reads?.Invoke(u); if (u.StartsWith("cd", StringComparison.Ordinal)) Interlocked.Increment(ref looked); };
             try
             {
-                Assert.Equal(20, CandidateFacts.Of(tx).NamedUids.Length);
+                var facts = CandidateFacts.Of(tx);
+                Assert.Equal(count, facts.NamedUids.Length);
+                Assert.Equal(expected == 0, facts.OverContractsNamed);
                 var precheck = new ProposalPrecheck(Globals.LastBlock.Height + 1);
                 Assert.Null(precheck.DeadReason(tx));
+                Assert.Equal(expected, looked);
                 Assert.Null(precheck.DeadReason(tx));
-                Assert.Equal(ProposalPrecheck.MostNamedIdsAsked, looked);
+                Assert.Equal(expected, looked);
             }
             finally { SmartContractStateTrei.HeaderReadForTests = reads; }
         }
