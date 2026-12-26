@@ -1629,6 +1629,32 @@ namespace VerifiedXCore.Tests
             Assert.Same(open, DbContext.DB);
         }
 
+        [Fact]
+        public void AfterAWalletRebuild_TheNextSaveWaitsForTheCurrentLogWriter()
+        {
+            var db = DbContext.DB_Wallet;
+            Rows(db).Insert(Row(1, 100));
+            AllWritten(db);
+            DbContext.RebuildWallet();
+            Assert.Same(db, DbContext.DB_Wallet);
+
+            var release = HoldTheLogWriter(db);
+            try
+            {
+                Rows(db).Insert(Row(2, 200));
+                Assert.True(WaitingPages(db) > 0);
+                Assert.Contains("has not caught up", StoreCheckpoint.OnDisk(db, TimeSpan.FromMilliseconds(100)));
+            }
+            finally { release(); }
+            AllWritten(db);
+
+            // Read the files as a fresh start would, before a clean close can move the log.
+            _filesAtTheEnd = CopyOfTheFiles();
+            using var opened = new LiteDatabase(Path.Combine(_filesAtTheEnd, DbContext.RSRV_DB_WALLET_NAME));
+            Assert.Equal(100, Rows(opened).FindById(1)["V"].AsInt32);
+            Assert.Equal(200, Rows(opened).FindById(2)["V"].AsInt32);
+        }
+
         /// <summary>
         /// A rebuild of the wallet's file that fails after the rows were written anew: the store is opened again from its file,
         /// with every row, and takes writes.
