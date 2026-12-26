@@ -832,6 +832,13 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = rekeyForm }));
                                 return;
                             }
+                            // Nor is a new vault's UID dated ahead: this validator's attestation is what the chain knows its time by.
+                            if (string.IsNullOrEmpty(request.RekeyOf) && FrostDkgAttestation.UidDatedAheadRefusal(request.SmartContractUID, dkgNow) is { } datedAhead)
+                            {
+                                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = datedAhead }));
+                                return;
+                            }
                             // The leader's signed start replaces a session that a copy with other content opened first under the
                             // same leader, if nothing has been done in it yet. Only noted here: the held session is given up once
                             // every check below has passed (the leader's signature, the contract, the leader's limits and this

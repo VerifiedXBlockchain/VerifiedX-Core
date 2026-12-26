@@ -370,6 +370,16 @@ namespace VerifiedXCore.Bitcoin.FROST
             return string.Equals(BoundUidHash(owner, time, salt), uid[..BoundUidHashDigits], StringComparison.Ordinal);
         }
 
+        /// <summary>
+        /// Why no key ceremony of a new vault runs under <paramref name="uid"/> now, or null: it is dated further ahead than the chain
+        /// allows a creation's (<see cref="LedgerIntegrityRules.VaultUidAheadSeconds"/>). The chain takes a vault for hours after the time
+        /// its UID ends in (<see cref="LedgerIntegrityRules.VaultUidIsNew"/>) and knows of the ceremony's own time only that every participant
+        /// signed the UID: dated weeks ahead, it let a vault be created long after its ceremony, when no share of its key was left.
+        /// </summary>
+        public static string? UidDatedAheadRefusal(string? uid, long now) =>
+            LedgerIntegrityRules.VaultUidMadeAt(uid) > now + LedgerIntegrityRules.VaultUidAheadSeconds
+                ? "This UID is dated ahead: a vault's key ceremony runs under a UID made for it now." : null;
+
         /// <summary>The Bitcoin network consensus uses: fixed by the chain, not by configuration.</summary>
         public static Network ConsensusNetwork => Globals.IsTestNet ? Network.VfxSignet : Network.Main;
 
