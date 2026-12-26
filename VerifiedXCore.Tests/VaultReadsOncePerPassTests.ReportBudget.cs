@@ -778,9 +778,19 @@ namespace VerifiedXCore.Tests
                 var mine = Request(honest.Uid, 10_000, 2);
                 await ValidThenApply(Next(retry: false), mine);
                 Assert.Equal(VaultWithdrawalState.Pinned, Row(mine, honest.Uid).State);
-                // The plain vault's held request is tried too, though the held vaults spent their half: it has nothing to match.
+                // The plain request belongs to the starting half too. Its turn may fall after the cutoff.
+                if (fromTheHeight)
+                {
+                    Assert.True(BtcWithdrawals.StartWorkUsedForTests >= budget / 2, $"{BtcWithdrawals.StartWorkUsedForTests} counted for the held vaults");
+                    // Allow one ordinary block for each older row and the intervening periodic retries.
+                    var bound = held + held / (BtcAttestRules.TakeRetryBlocks - 1) + 2;
+                    for (var i = 0; i < bound && Row(plainRequest, plain.Uid).State != VaultWithdrawalState.Pinned; i++)
+                    {
+                        Assert.Equal(BtcWithdrawals.PinBudgetWaitingReason, Row(plainRequest, plain.Uid).WaitingReason);
+                        await Apply(Tip + 1);
+                    }
+                }
                 Assert.Equal(VaultWithdrawalState.Pinned, Row(plainRequest, plain.Uid).State);
-                if (fromTheHeight) Assert.True(BtcWithdrawals.StartWorkUsedForTests >= budget / 2, $"{BtcWithdrawals.StartWorkUsedForTests} counted for the held vaults");
             }
             finally { RestoreBudgetHeights(prior); }
         }

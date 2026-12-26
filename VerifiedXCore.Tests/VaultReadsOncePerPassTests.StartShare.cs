@@ -67,6 +67,13 @@ namespace VerifiedXCore.Tests
                     Assert.Equal(VaultWithdrawalState.Pinned, Row(fresh, other.Uid).State);
                     Assert.True(BtcWithdrawals.StartWorkUsedForTests >= budget / 2);
                     Assert.InRange(BtcWithdrawals.PinBudgetUsedForTests - BtcWithdrawals.StartWorkUsedForTests, 1L, budget / 2L);
+
+                    // With no new requests all of the work must count exactly once at the start.
+                    var pinned = held.Count(t => Row(t, earlier.Uid).State == VaultWithdrawalState.Pinned);
+                    await Apply(Next(retry: false));
+                    Assert.True(held.Count(t => Row(t, earlier.Uid).State == VaultWithdrawalState.Pinned) > pinned);
+                    Assert.True(BtcWithdrawals.StartWorkUsedForTests > 0);
+                    Assert.Equal(BtcWithdrawals.PinBudgetUsedForTests, BtcWithdrawals.StartWorkUsedForTests);
                 }
                 else
                 {
