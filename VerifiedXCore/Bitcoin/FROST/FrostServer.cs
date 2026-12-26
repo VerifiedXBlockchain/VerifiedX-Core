@@ -202,6 +202,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 {
                     await Task.Delay(TimeSpan.FromMinutes(5));
                     FrostSessionStorage.CleanupOldSessions();
+                    FrostSessionStorage.DropKeyCeremonyStartsPastTheirTime(VerifiedXCore.Utilities.TimeUtil.GetTime());
                     VerifiedXCore.Bitcoin.Services.FrostWithdrawalSigningTracker.CleanupExpiredRecords();
                     FrostStartup.PruneReclaimCache(VerifiedXCore.Utilities.TimeUtil.GetTime());
 
