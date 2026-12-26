@@ -165,6 +165,49 @@ namespace VerifiedXCore.Tests
             finally { RestoreLargeRekeyHeights(prior); }
         }
 
+        // The lookup for a newly added key has two units. One input and fifteen outputs fit
+        // with the payment itself. One more output needs a fresh pass from the first payment.
+        [Theory]
+        [InlineData(15, false)]
+        [InlineData(16, true)]
+        public async Task ARekeyCountsTheSizeOfThePaymentsItReads(int outputs, bool startsOver)
+        {
+            var prior = LargeRekeyHeights();
+            var limit = BtcWithdrawals.MarkUnitsForTests;
+            try
+            {
+                var vault = await LargeS3CVaultWithNoCoins();
+                await Mine(MoveBy(Minter, vault));
+                var (address, proof) = CeremonyOf(vault, NewSecrets(_pool.Count));
+                var script = ScriptOf(address).ToHex();
+                var other = "0014" + new string('b', 40);
+                for (var n = 1; n < 7; n++) KeptPaying(vault, n, (other, 19_000));
+                await Apply(Tip + 1);
+                var paying = KeptPaying(vault, 7, Enumerable.Range(0, outputs).Select(i => (i == 0 ? script : other, 1_000L)).ToArray());
+                Assert.Equal(paying, BtcAttestStore.PaymentsPayingKeyScript(script).Single().Txid);
+                await Apply(Tip + 1);
+                var request = await HeldRequest(vault);
+                VaultWithdrawalRow Row() => BtcAttestStore.Withdrawal(BtcWithdrawals.RefOf(request.Hash, vault))!;
+                for (var b = 0; b < 12 && Row().MatchMark is not { Pass: > 0, UptoHeight: > 0 }; b++) await Apply(Tip + 1);
+                var first = Row().MatchMark!;
+                Assert.True(first.Pass > 0 && first.UptoHeight > 0);
+                BtcWithdrawals.MarkUnitsForTests = 2;
+                await Mine(RekeyTx(vault, proof));
+                await Apply(Tip + 1);
+                var next = Row().MatchMark!;
+                Assert.True(next.KeyRows > first.KeyRows);
+                Assert.Equal(startsOver, (next.UptoHeight, next.UptoId) == (first.UptoHeight, first.UptoId));
+                for (var b = 0; b < 16 && Row().MatchMark is { Pass: > 0 }; b++) await Apply(Tip + 1);
+                Assert.True(Row().MatchMark is { Pass: 0 });
+                Assert.Equal(VaultWithdrawalState.Waiting, Row().State);
+            }
+            finally
+            {
+                BtcWithdrawals.MarkUnitsForTests = limit;
+                RestoreLargeRekeyHeights(prior);
+            }
+        }
+
         /// <summary>
         /// Rows matched across a re-key end as on a node whose pass of them starts after it, with the kept payment that the new key changes
         /// written before the rows' place (gone by under the old keys, matched again) or after it (met in turn). The vault is short, its coins
