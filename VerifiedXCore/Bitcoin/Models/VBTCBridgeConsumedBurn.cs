@@ -164,7 +164,7 @@ namespace VerifiedXCore.Bitcoin.Models
                     VfxTxHash = vfxTxHash ?? string.Empty,
                     BlockHeight = blockHeight,
                     Timestamp = TimeUtil.GetTime(),
-                    LastModifiedHeight = StateWriteContext.StampHeight,
+                    LastModifiedHeight = StateWriteContext.WriteHeight,
                 });
                 return true;
             }

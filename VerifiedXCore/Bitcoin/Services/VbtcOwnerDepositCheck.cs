@@ -80,7 +80,8 @@ namespace VerifiedXCore.Bitcoin.Services
     /// <summary>
     /// The history of a vault's deposit address for one look at the vault, asked for only when it is needed. The balance of the
     /// same look goes with it: a withdrawal counts as gone from the vault exactly when the balance is without it, so the two
-    /// are from one server and the balance was asked for later. While a block is filled, one look serves all of the vault's transactions.
+    /// are from one server and the balance was asked for later (<see cref="Of"/>). While a block is filled, one look serves all of the
+    /// vault's transactions.
     /// </summary>
     public sealed class VaultHistory
     {
@@ -88,28 +89,55 @@ namespace VerifiedXCore.Bitcoin.Services
         private readonly bool _bypassCache;
         private readonly string[] _exclude;
         private Task<DepositHistory?>? _asked;
-        private (DepositHistory? After, Task<DepositBalanceAnswer> Asked)? _balance;
+        private (IReadOnlyDictionary<string, DateTime>? Of, Task<DepositBalanceAnswer> Asked)? _balance;
 
         /// <param name="exclude">Labels of servers not to ask.</param>
         public VaultHistory(string? address, bool bypassCache = false, params string[] exclude) => (_address, _bypassCache, _exclude) = (address, bypassCache, exclude);
 
         public Task<DepositHistory?> GetAsync(LookupAllowance? allowance = null) => _asked ??= DepositBalanceLookup.GetHistoryAsync(_address, _bypassCache, allowance, _exclude);
 
+        /// <summary>How often servers had been put back when this look began. All it goes by was said since, or was kept until then: it holds for a server that was not put back since.</summary>
+        internal long PutBacks { get; } = CompletedWithdrawalConfirmation.PutBacks;
+
         /// <summary>The history a server gave for this look. Null when none was needed, or none was given.</summary>
         public DepositHistory? Used => _asked is { IsCompletedSuccessfully: true } asked && asked.Result is { Server.Length: > 0 } given ? given : null;
 
-        /// <summary>The balance that goes with the history (asked for again when the history came after it).</summary>
+        /// <summary>Asks one server alone for the history, which is that of this look then if it has all of these in blocks. False when it is not.</summary>
+        internal async Task<bool> AskAsync(ClientSettings server, IEnumerable<string> txids, LookupAllowance? allowance)
+        {
+            var others = Globals.ClientSettings.Select(s => s.Label).Where(l => l != server.Label);
+            var given = await DepositBalanceLookup.GetHistoryAsync(_address, _bypassCache, allowance, _exclude.Concat(others).ToArray()).ConfigureAwait(false);
+            if (given is not { Server.Length: > 0 } || !txids.All(t => given.Heights.GetValueOrDefault(t) > 0))
+                return false;
+            _asked = Task.FromResult<DepositHistory?>(given);
+            return true;
+        }
+
+        /// <summary>The servers this look may ask, best first.</summary>
+        internal List<ClientSettings> Servers() => ElectrumServerPool.GetCandidates().Where(s => !_exclude.Contains(s.Label)).ToList();
+
+        /// <summary>
+        /// The servers, by label, whose balances from a time on are without the withdrawals that count as gone from the vault: only from one of
+        /// them can the balance be. One that is behind has the coins still in it. Null when nothing counts as gone and no history was given.
+        /// </summary>
+        public IReadOnlyDictionary<string, DateTime>? Of { get; set; }
+
+        /// <summary>The balance that goes with what counts as gone (asked for again when the one there is does not).</summary>
         /// <param name="excludeServer">Label of a server not to ask.</param>
         /// <param name="allowance">What a question to a server counts in; null when it does not count.</param>
         public Task<DepositBalanceAnswer> BalanceAsync(string? excludeServer, LookupAllowance? allowance)
         {
-            var after = Used;
-            if (_balance is { } given && ReferenceEquals(given.After, after))
+            if (_balance is { } given && GoesWith(given.Of, given.Asked))
                 return given.Asked;
-            var asked = DepositBalanceLookup.GetConfirmedBalanceAsync(_address!, _bypassCache, excludeServer, after, allowance);
-            _balance = (after, asked);
+            var asked = DepositBalanceLookup.GetConfirmedBalanceAsync(_address!, _bypassCache, excludeServer, Of, allowance);
+            _balance = (Of, asked);
             return asked;
         }
+
+        private bool GoesWith(IReadOnlyDictionary<string, DateTime>? of, Task<DepositBalanceAnswer> asked) =>
+            Of == null || (asked is { IsCompletedSuccessfully: true, Result: { Answered: true, Server: { } server, AtUtc: var at } }
+                ? Of.TryGetValue(server, out var since) && at >= since
+                : of != null && Of.Keys.All(of.ContainsKey)); // none of them gave one
 
         /// <summary>The completed withdrawals counted as still in the vault that may have left it (<see cref="CompletedWithdrawalConfirmation.BtcTxFacts.MayHaveLeft"/>), in BTC.</summary>
         public decimal MayHaveLeft { get; set; }
@@ -117,9 +145,9 @@ namespace VerifiedXCore.Bitcoin.Services
 
     /// <summary>
     /// A vault's Bitcoin (<paramref name="Balance"/>), the completed withdrawals that count as still in it (<paramref name="NotCounted"/>), and
-    /// what of those may have left it.
+    /// what of those may have left it. With <paramref name="OfItsServer"/> these are so by what the server of the balance said, and go with no other's.
     /// </summary>
-    public readonly record struct DepositReading(DepositBalanceAnswer Balance, decimal NotCounted, bool ByHistory, decimal MayHaveLeft = 0M)
+    public readonly record struct DepositReading(DepositBalanceAnswer Balance, decimal NotCounted, bool OfItsServer, decimal MayHaveLeft = 0M)
     {
         /// <summary>What there is in any case.</summary>
         public decimal Btc => Balance.ConfirmedBtc - NotCounted;
@@ -197,6 +225,9 @@ namespace VerifiedXCore.Bitcoin.Services
             var second = await ReadAsync(scUID, currentHeight, depositAddress, secondTo: first);
             if (!second.Balance.Answered && !second.Balance.NoOtherServer)
                 return NoAnswer(mode);
+            // The look that left the first server out for its history can have the balance from it all the same: that is no second opinion.
+            if (second.Balance.Answered && second.Balance.Server == first.Balance.Server)
+                return NoAnswer(mode);
             var there = second.Balance.Answered ? Math.Max(first.Btc, second.Btc) : first.Btc;
             // Too little, but enough if a withdrawal that counts as still in the vault has left it: that is no shortfall yet.
             var most = Math.Max(first.MostBtc, second.MostBtc);
@@ -227,7 +258,7 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 VaultHistory NewLook() => new(depositAddress, bypassCache: first != null, not.ToArray());
                 var history = pass?.Looks?.GetOrAdd((depositAddress, string.Join("|", not)), _ => NewLook()) ?? NewLook();
-                var same = secondTo is { ByHistory: false } ? secondTo : null; // nothing that server said of the vault is in it
+                var same = secondTo is { OfItsServer: false } ? secondTo : null; // nothing that server said of the vault is in it
                 var notCounted = string.IsNullOrEmpty(scUID) ? 0M
                     : same != null ? same.Value.NotCounted
                     : await CompletedWithdrawalConfirmation.NotYetCountedAmountAsync(scUID, currentHeight, depositAddress, share, history);
@@ -239,11 +270,15 @@ namespace VerifiedXCore.Bitcoin.Services
                 var counts = first != null || mayHaveLeft > 0M;
                 var asked = history.BalanceAsync(first, counts ? LookupAllowance.OfACheck(pass, depositAddress) : null);
                 var balance = await (share?.NotCounting(asked) ?? asked);
+                // In that of a server that was put back meanwhile are the coins again that count as gone.
+                var putBack = history.Of != null && balance.Server is { } server && CompletedWithdrawalConfirmation.PutBackSince(server, history.PutBacks) ? server : null;
+                if (putBack != null)
+                    balance = DepositBalanceAnswer.NoAnswer();
                 if (mayHaveLeft > 0M && balance.Answered && history.Used is { } used && DepositBalanceLookup.IsSteady(depositAddress, balance, used))
                     mayHaveLeft = 0M;
-                if (balance.Answered || history.Used == null || tries == MostTries)
-                    return new DepositReading(balance, notCounted.Value, history.Used != null, mayHaveLeft);
-                not.Add(history.Used.Server); // it gives a history and no balance: another is asked for both
+                if (balance.Answered || same != null || history.Of == null || tries == MostTries)
+                    return new DepositReading(balance, notCounted.Value, same == null && history.Of != null, mayHaveLeft);
+                not.AddRange(putBack != null ? new[] { putBack } : history.Of.Keys); // they give no balance that goes with it: another is asked for both
             }
         }
 

@@ -309,6 +309,12 @@ namespace VerifiedXCore.Services
             public int RatifyNeeded => RatifyNeed(Electors.Count);
             public bool Dark => Electors.Count < MinElectors;
 
+            /// <summary>This epoch with its hash spelled as the caller did: who votes and who stands does not depend on it, a record built from the epoch names it as given.</summary>
+            internal ElectionEpoch SpelledAs(string epochHash) => string.Equals(epochHash, EpochHash, StringComparison.Ordinal) ? this : new ElectionEpoch
+            {
+                ChangeType = ChangeType, EpochHash = epochHash, Seed = Seed, Anchor = Anchor, BondHeight = BondHeight, Excluded = Excluded, Electors = Electors, Ranked = Ranked,
+            };
+
             /// <summary>
             /// The record of rung <paramref name="rung"/> as this node computes it. Under scheme 1 there is no other valid one;
             /// under scheme 2 it is the one passing over <paramref name="replaced"/> (<see cref="Composition"/>).
@@ -396,12 +402,17 @@ namespace VerifiedXCore.Services
         private sealed record CachedEpoch(string Key, long At, ElectionEpoch Epoch);
         /// <summary>
         /// The epochs computed last, newest first. A node is asked for more than one at a tip: the election open there, the
-        /// electorate it shows (a rounded height's), a caster's own reach set. With one kept, asking for two in turn computed each
-        /// again every time, from a row for every seat.
+        /// electorate it shows (a rounded height's), a caster's own reach set, and that of any block a record announced late may still
+        /// be carried after (MembershipChain.CarryWindowBlocks of them). With fewer kept, asking for them in turn computed each again
+        /// every time, from a row for every seat.
         /// </summary>
         private static volatile CachedEpoch[] _epochCache = Array.Empty<CachedEpoch>();
         private static readonly object _epochCacheLock = new();
-        private const int EpochsKept = 4;
+        private const int EpochsKept = 4 + MembershipChain.CarryWindowBlocks;
+        /// <summary>Held by the one that computes an epoch, so that those who ask for it meanwhile are given its answer.</summary>
+        private static readonly object _epochComputing = new();
+        /// <summary>The longest one of them waits: then it computes the epoch itself, so nothing ever stands still behind this lock.</summary>
+        private const int EpochWaitMilliseconds = 1_000;
         /// <summary>Seconds a computed epoch is reused: a signing tick and every collected signature read it.</summary>
         private const long EpochCacheSeconds = 30;
 
@@ -419,13 +430,27 @@ namespace VerifiedXCore.Services
             if (string.IsNullOrEmpty(seed) || anchor < 0)
                 return null;
             // With the state it is read from: a block is the tip before its state is applied, and seats and slashes are read as of the bond height.
+            // The hash in one spelling: a record may give its letters in either case, and the electorate is the same.
             var (takenBack, applied) = (StateData.TimesTakenBack, StateData.StateAppliedThrough);
-            var key = $"{changeType}|{epochHash}|{seed}|{anchor}|{bondHeight}|{CasterMembershipStore.ComputeCasterSetHash(excluded)}|{takenBack}|{Math.Min(applied, bondHeight)}";
-            var now = TimeUtil.GetTime();
-            var cached = Array.Find(_epochCache, e => e.Key == key && now - e.At < EpochCacheSeconds);
-            if (cached != null)
-                return cached.Epoch;
+            var key = $"{changeType}|{epochHash?.ToLowerInvariant()}|{seed}|{anchor}|{bondHeight}|{CasterMembershipStore.ComputeCasterSetHash(excluded)}|{takenBack}|{Math.Min(applied, bondHeight)}";
+            if (KeptEpoch(key) is { } kept) return kept.SpelledAs(epochHash!);
+            var alone = !VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.IsReadingAside && Monitor.TryEnter(_epochComputing, EpochWaitMilliseconds); // nothing read aside is kept
+            try
+            {
+                return KeptEpoch(key)?.SpelledAs(epochHash!) ?? ComputeEpoch(key, changeType, epochHash!, seed, anchor, bondHeight, excluded);
+            }
+            finally { if (alone) Monitor.Exit(_epochComputing); }
+        }
 
+        private static ElectionEpoch? KeptEpoch(string key)
+        {
+            var now = TimeUtil.GetTime();
+            return Array.Find(_epochCache, e => e.Key == key && now - e.At < EpochCacheSeconds)?.Epoch;
+        }
+
+        private static ElectionEpoch ComputeEpoch(string key, string changeType, string epochHash, string seed, long anchor, long bondHeight, HashSet<string> excluded)
+        {
+            var now = TimeUtil.GetTime();
             // The IP and key as of the bond height, for one that is still heartbeating; as of the anchor otherwise.
             var latest = VrfSeed.ActiveAt(bondHeight).Where(v => !string.IsNullOrEmpty(v.ValidatorAddress))
                 .GroupBy(v => v.ValidatorAddress, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
@@ -897,6 +922,8 @@ namespace VerifiedXCore.Services
             public HashSet<string> Down { get; init; } = new(StringComparer.Ordinal);
             /// <summary>This node holds the proof that the committee keeps finality votes out of blocks (Finality.CommitteeCensorsVotes).</summary>
             public bool FinalityCensored { get; init; }
+            /// <summary>The electors ended this committee's term (TermEnd): it is replaced where the chain stalls, reachable or not, and a hold it signed does not put that off.</summary>
+            public bool TermEnded { get; init; }
         }
 
         /// <summary>
@@ -917,7 +944,7 @@ namespace VerifiedXCore.Services
                 return "rule 8: survey of the network is not fresh yet";
             if (facts.VerifiedEvidenceAgainstTip)
                 return "rule 2: a certified block above or beside this tip was verified";
-            if (!view.IsRotation && !facts.CommitteeUnreachable && !view.GoverningLapsed && !facts.FinalityCensored)
+            if (!view.IsRotation && !facts.CommitteeUnreachable && !view.GoverningLapsed && !facts.FinalityCensored && !facts.TermEnded)
                 return "rule 3: the committee is reachable";
             if (facts.HoldActive)
                 return "rule 4: a maintenance hold is active";
@@ -1197,6 +1224,40 @@ namespace VerifiedXCore.Services
                 return EpochForStall(r.EffectiveFromHeight - 1, r.EpochHash, replaced.Casters.Select(c => c.Address).ToHashSet(StringComparer.Ordinal));
             }
             return TermOf(prev, MembershipChain.BySeqAt(r.EffectiveFromHeight)) is { } term ? EpochForRotation(term, prev) : null;
+        }
+
+        /// <summary>
+        /// The signatures a node asks for before it goes over to the branch below an election, of the <paramref name="seats"/> both branches
+        /// have: a third. Fewer than a third are dishonest, so an honest one stood at that parent. Never more than ratify there: seats may
+        /// be slashed on that branch alone, up to all the dishonest ones but one, which stays on the committee (a term lets two be taken
+        /// out, and three certify). That is one less than a third in networks of 13, 14, 16 and 19 seats: there the dishonest seats alone
+        /// can sign as many, and only the limit on how often a node goes back holds them (TermEndService.BackAgainSeconds).
+        /// </summary>
+        internal static int NeededBelow(int seats) =>
+            Math.Max(MinElectors, Math.Min((seats + 2) / 3, RatifyNeed(seats - RungSize - ((seats - 1) / 3 - 1))));
+
+        /// <summary>
+        /// Whether enough seats signed the emergency election a block carries, for the block's own parent, which this chain need not
+        /// hold. What a node judges before it goes over to the branch below such a block (TermEndService). Who exactly the electors are
+        /// there that branch's own blocks say: whom its committee took out or let in, and who was slashed. So nothing is read
+        /// from this node's chain above <paramref name="shared"/>, a block both branches have, and only <see cref="NeededBelow"/> of the seats
+        /// there are asked for. The electors, the two thirds, whom the record seats and who certified the block are judged with its parent
+        /// in place, as for every block (<see cref="JudgeCarried"/>).
+        /// </summary>
+        internal static bool SignedForItsParent(Block block, long shared)
+        {
+            var r = block.MembershipRecord;
+            if (r?.ChangeType != EmergencyElectionChangeType || !Active(block.Height) || r.EffectiveFromHeight != block.Height || r.Casters == null || r.Signatures == null) return false;
+            if (!string.Equals(r.EpochHash, block.PrevHash, StringComparison.OrdinalIgnoreCase)) return false;
+            if (CasterMembershipStore.FieldHoldingTheSeparator(r) != null || CasterMembershipStore.ComputeRecordHash(r) != r.RecordHash) return false;
+            var seats = ValidatorSeats.SetInForceAt(shared)?.Members.Where(a => !SlashedBy(a, shared)).ToHashSet(StringComparer.Ordinal);
+            if (seats == null || r.Signatures.Count > seats.Count) return false;
+            var needed = NeededBelow(seats.Count);
+            // One that is no seat here may be an elector there, by a later set: it is not counted.
+            var named = r.Signatures.Where(s => seats.Contains(s?.SignerAddress ?? "")).ToList();
+            if (named.Count < needed || named.Select(s => s.SignerAddress).Distinct(StringComparer.Ordinal).Count() != named.Count) return false;
+            var payload = CasterMembershipStore.CanonicalPayload(r);
+            return named.All(s => SignatureService.VerifySignature(s.SignerAddress, payload, s.Signature ?? ""));
         }
 
         /// <summary>

@@ -199,14 +199,30 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void Pool_LaggingServerIsUsedOnlyWhenNothingElseIs()
         {
-            var a = Server("a"); var b = Server("b");
-            Globals.ClientSettings = new List<ClientSettings> { a, b };
+            var a = Server("a"); var b = Server("b"); var c = Server("c");
+            Globals.ClientSettings = new List<ClientSettings> { a, b, c };
             a.IsLagging = true;
 
-            Assert.Equal(new[] { "b" }, ElectrumServerPool.GetCandidates().Select(s => s.Host));
+            Assert.Equal(new[] { "b", "c" }, ElectrumServerPool.GetCandidates().Select(s => s.Host));
 
             ElectrumServerPool.ReportFailure(b, "test");
+            Assert.Equal(new[] { "c", "a" }, ElectrumServerPool.GetCandidates().Select(s => s.Host));
+
+            ElectrumServerPool.ReportFailure(c, "test");
             Assert.Equal(new[] { "a" }, ElectrumServerPool.GetCandidates().Select(s => s.Host));
+        }
+
+        /// <summary>Two servers, one of them behind: it comes after the other, however fast it is, and is still there for what takes two answers.</summary>
+        [Fact]
+        public void Pool_LaggingServerComesAfterTheOnlyOneInStep()
+        {
+            var a = Server("a"); var b = Server("b");
+            Globals.ClientSettings = new List<ClientSettings> { a, b };
+            ElectrumServerPool.ReportSuccess(a, 1);
+            ElectrumServerPool.ReportSuccess(b, 900);
+            a.IsLagging = true;
+
+            Assert.Equal(new[] { "b", "a" }, ElectrumServerPool.GetCandidates().Select(s => s.Host));
         }
 
         [Fact]

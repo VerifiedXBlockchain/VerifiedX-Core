@@ -465,7 +465,7 @@ namespace VerifiedXCore
                 Console.WriteLine($"[REVERT] Reverting chain to height {revertToHeight.Value}...");
                 try
                 {
-                    var reverted = await SnapshotRestoreUtility.TryRestoreAsync(revertToHeight.Value);
+                    var reverted = await SnapshotRestoreUtility.TryRestoreAsync(revertToHeight.Value, askedByOperator: true);
                     if (reverted)
                     {
                         // Trim blockchain headers to match the reverted block store.
@@ -478,6 +478,8 @@ namespace VerifiedXCore
                     else if (rebuildStateRequested)
                     {
                         Console.WriteLine($"[REVERT] No snapshot covers height {revertToHeight.Value} — rebuildstate passed, running full revert + genesis replay...");
+                        // What the blocks hold for this node's shares and signatures, before they go. If it cannot be held, nothing is removed.
+                        VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.HoldAbove(revertToHeight.Value);
                         StateTreiStatusService.SetRebuildStarted(); // before the blocks go: a crash from here on leaves the node stopped
 
                         var revertBlocks = Block.GetBlocks();
@@ -682,6 +684,10 @@ namespace VerifiedXCore
             }
 
             await StartupService.RunSettingChecks(skipStateSync);
+            // The checkpoint set hash, built whole from the state on disk before this node judges, votes on or signs anything:
+            // after the check of the last stop, which marks a state a crash may have left for a rebuild, so that none is built
+            // from that state and thrown away.
+            VerifiedXCore.Services.CheckpointAccumulator.BuildAtStart();
 
             //This is for consensus start.
 
@@ -763,6 +769,9 @@ namespace VerifiedXCore
 
             // Finality (from FinalityVoteHeight): seats vote on checkpoints; casters gather the votes into blocks.
             _ = Task.Run(Services.FinalityVoteService.VoteLoop);
+
+            // The early end of a committee's term (from EarlyTermEndHeight): every node follows it, the electors sign it.
+            _ = Task.Run(Services.TermEndService.RunAsync);
 
             // V2 Bridge: Caster consensus for burn exits
             _ = Task.Run(() => Bitcoin.Services.BurnExitConsensusService.ConsensusLoop(CancellationToken.None));
@@ -1227,10 +1236,10 @@ namespace VerifiedXCore
                     _ = ChainProgressWatchdog.TickAsync("Program.BlockHeightCheck");
 
                     // Lag is measured against a height at least two peers report, not the highest one peer claims.
-                    var MaxHeight = Math.Max(Globals.LastBlock.Height, P2PClient.NetworkHeight(Globals.Nodes.Values.Select(x => x.NodeHeight)));
+                    var behindBelow = P2PClient.BehindBelow(Globals.Nodes.Values.Select(x => x.NodeHeight));
                     foreach (var node in Globals.Nodes.Values)
                     {
-                        if (node.NodeHeight < MaxHeight - 3)
+                        if (node.NodeHeight < behindBelow)
                         {
                             // CHURN-FIX: remember the eviction so ConnectToPeers does not re-dial this
                             // same lagging node 10 seconds later (a -1 height means the probe failed,

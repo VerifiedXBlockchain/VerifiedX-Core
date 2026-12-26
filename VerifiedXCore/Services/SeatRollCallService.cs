@@ -13,8 +13,13 @@ namespace VerifiedXCore.Services
     /// </summary>
     public static class SeatRollCallService
     {
-        /// <summary>The most votes this node begins to pass on in a turn of the loop, and to how many of the committee it sends each.</summary>
-        internal const int MostRelayed = 16;
+        /// <summary>
+        /// The votes this node begins to pass on in a turn of the loop, more when it takes that to begin all of them within
+        /// <see cref="BegunWithinTurns"/> turns, and to how many of the committee it sends each. A vote not sent in time counts for no
+        /// proof, so with hundreds of seats a fixed number a turn let a committee hold some back that no node had come to.
+        /// </summary>
+        internal const int RelayedATurn = 16;
+        internal const int BegunWithinTurns = 10;
         internal const int RelayTargets = 2;
         /// <summary>The most turns of the loop in which it sends one: the first, and again while members do not take it.</summary>
         internal const int RelayTries = 3;
@@ -31,6 +36,8 @@ namespace VerifiedXCore.Services
         private sealed record HeardVote(FinalityVote Vote, long AtTip);
         private static readonly ConcurrentDictionary<(string Voter, long Target), HeardVote[]> Votes = new();
         private static readonly ConcurrentDictionary<string, long> LifeSeen = new(StringComparer.Ordinal);
+        /// <summary>The seats any transaction of which waited in this node's mempool, and at which tip: life for the keys they hold only.</summary>
+        private static readonly ConcurrentDictionary<string, long> SentSeen = new(StringComparer.Ordinal);
         /// <summary>The checkpoints voted for while this node was behind.</summary>
         private static readonly ConcurrentDictionary<long, bool> Missed = new();
         /// <summary>
@@ -53,6 +60,8 @@ namespace VerifiedXCore.Services
         internal static void NoteTakenBack() => Interlocked.Increment(ref _takenBack);
         /// <summary>The votes for <see cref="_relayTarget"/> still to pass on, those begun first; null before they are chosen.</summary>
         private static List<Passing>? _toRelay;
+        /// <summary>How many of them are begun in a turn.</summary>
+        private static int _begunATurn;
 
         /// <summary>A vote being passed on: the members that took it, and the turns it was sent in.</summary>
         private sealed class Passing
@@ -67,6 +76,9 @@ namespace VerifiedXCore.Services
             ? TransactionData.WaitingRows(pool, x => x.TransactionType == TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT || x.TransactionType == TransactionType.VBTC_V2_VALIDATOR_REGISTER)
                 .Select(x => x.FromAddress)
             : Enumerable.Empty<string>();
+
+        /// <summary>Whether a transaction of <paramref name="address"/>, of any kind, waits in this node's mempool.</summary>
+        private static bool HasOneWaiting(string address) => TransactionData.GetPool() is { } pool && TransactionData.WaitingRows(pool, x => x.FromAddress == address).Count > 0;
 
         // ── Listening ───────────────────────────────────────────────────────────────────────────────────────
 
@@ -102,10 +114,14 @@ namespace VerifiedXCore.Services
             _highestTip = Math.Max(_highestTip, tip);
             foreach (var (target, passed) in PassedOn)
                 if (_highestTip < Finality.VotingLook.OpensAt(target + 1)) PassedOn[target] = (passed.At, Seconds());
-            if (tip != _mempoolReadAt && SeatRollCall.ChangePointJudged(tip + 1) != null)
+            if (tip != _mempoolReadAt && SeatRollCall.ChangePointJudged(tip + 1) is long changePoint)
             {
                 _mempoolReadAt = tip;
                 foreach (var address in WaitingLife()) if (!string.IsNullOrEmpty(address)) LifeSeen[address] = tip;
+                // A validator sends no heartbeat while another transaction of its own waits: blocks that leave that one out keep the heartbeat back.
+                // Also of a seat heard voting now: its vote may be too old by the time this node speaks, and the transaction gone.
+                if (changePoint >= Globals.KeyHoldersBySeatHeight && ValidatorSeats.SetInForceAt(changePoint) is { } set)
+                    foreach (var seat in set.Members) if (HasOneWaiting(seat)) SentSeen[seat] = tip;
             }
             var epoch = FinalityVote.EpochOf(tip);
             if (epoch == _prunedAtEpoch) return;
@@ -115,6 +131,7 @@ namespace VerifiedXCore.Services
             foreach (var target in PassedOn.Keys.Where(t => t < epoch - Finality.RegularVoteTargets - 3).ToList()) PassedOn.TryRemove(target, out _);
             foreach (var key in Offered.Keys.Where(k => k.Target < epoch - Finality.RegularVoteTargets - 3).ToList()) Offered.TryRemove(key, out _);
             foreach (var old in LifeSeen.Where(l => l.Value < tip - SeatRollCall.WindowBlocks).ToList()) LifeSeen.TryRemove(old);
+            foreach (var old in SentSeen.Where(l => l.Value < tip - SeatRollCall.WindowBlocks).ToList()) SentSeen.TryRemove(old);
         }
 
         /// <summary>
@@ -182,6 +199,8 @@ namespace VerifiedXCore.Services
         /// back, and a few of those together would be enough. With more than a third here it cannot tell the two apart.
         /// For its keys a seat is named only once its next regular heartbeat is overdue (<see cref="HeartbeatOverdueBlocks"/>): one
         /// that cannot vote yet is heard by its heartbeats alone, and the last may have been mined just before the window.
+        /// For the keys alone any transaction of a seat that waited in this node's mempool is a sign of life. Never for a suspension:
+        /// somebody may still send from the wallet of a validator that is gone.
         /// </summary>
         private static bool TryJudge(long height, out SeatRollCall.Statement? statement)
         {
@@ -203,7 +222,7 @@ namespace VerifiedXCore.Services
             var silent = set.Members.Where(m => !heard.Contains(m) && !LifeSeen.ContainsKey(m)
                 && ValidatorSeats.Row(m) is { State: SeatState.Seat } row
                 && (ValidatorSeats.QuietAt(row, changePoint) ? hearsMost
-                    : ValidatorSeats.QuietForItsKeysAt(row, changePoint) && height - row.LastSignOfLifeHeight > HeartbeatOverdueBlocks)).ToHashSet(StringComparer.Ordinal);
+                    : ValidatorSeats.QuietForItsKeysAt(row, changePoint) && height - row.LastSignOfLifeHeight > HeartbeatOverdueBlocks && !SentSeen.ContainsKey(m))).ToHashSet(StringComparer.Ordinal);
 
             string? notVoting = null;
             var final = Finality.LastFinal();
@@ -298,13 +317,14 @@ namespace VerifiedXCore.Services
                 var look = new Finality.VotingLook(target);
                 _toRelay = FinalityVotePool.ForTarget(target).Where(r => HeardInTime(r.Vote.Voter, target, look, countable) && countable.Counts(r.Vote))
                     .OrderBy(_ => Random.Shared.Next()).Select(r => new Passing { Vote = r }).ToList();
+                _begunATurn = Math.Max(RelayedATurn, (_toRelay.Count + BegunWithinTurns - 1) / BegunWithinTurns);
                 PassedOn[target] = (Seconds(), Seconds());
             }
             var turn = new List<Passing>();
             for (var begun = 0; turn.Count < _toRelay.Count;)
             {
                 var v = _toRelay[turn.Count];
-                if (v.Turns == 0 && begun == MostRelayed) break;
+                if (v.Turns == 0 && begun == _begunATurn) break;
                 if (Finality.VoteCarried(target, v.Vote.Vote.Voter)) { _toRelay.RemoveAt(turn.Count); continue; }
                 if (v.Turns++ == 0) { begun++; Offered[(v.Vote.Vote.Voter, target)] = Seconds(); }
                 turn.Add(v);
@@ -328,7 +348,8 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// The seconds a committee is given to carry votes passed on to it: casters gather every five, for one of the next blocks. A node
         /// catching up after it was cut off goes through the rest of the checkpoint faster than that: what it passes on by its
-        /// own tip comes too late, and counts for nothing.
+        /// own tip comes too late, and counts for nothing. At ten blocks a checkpoint, the custom testnet's, blocks at the
+        /// pace casters keep (Globals.BlockTimeMin) leave that time, and much faster ones do not.
         /// </summary>
         internal static long CarriedWithinSeconds => Math.Max(30, Globals.FinalityEpochBlocks);
 
@@ -351,7 +372,15 @@ namespace VerifiedXCore.Services
         /// </list>
         /// Judged at every call: <see cref="Finality.CommitteeCensorsVotes"/>, which asks, keeps the answer and knows when it no longer stands.
         /// </summary>
-        internal static string? CommitteeHoldsBackVotes(long tipHeight)
+        internal static string? CommitteeHoldsBackVotes(long tipHeight) => CommitteeHoldsBackVotes(tipHeight, orHurries: false);
+
+        /// <summary>
+        /// The same, and with <paramref name="orHurries"/> a checkpoint counts too when the committee made the blocks of its voting too
+        /// fast for votes to be heard, passed on and carried (<see cref="Hurried"/>): one that does so leaves no vote that it could
+        /// be shown to hold back. Read only for ending a term, which two thirds of the electors must agree on
+        /// (Finality.CommitteeStopsFinality).
+        /// </summary>
+        internal static string? CommitteeHoldsBackVotes(long tipHeight, bool orHurries)
         {
             if (!SeatRollCall.Active(tipHeight + 1) || Finality.LastFinal() is not { } final) return null;
             if (FinalityVote.EpochOf(tipHeight) - final.Epoch < Globals.FinalityCensorshipEpochs) return null;
@@ -360,14 +389,115 @@ namespace VerifiedXCore.Services
             var look = new Finality.VotingLook(Finality.NewestDueTarget(tipHeight));
             var voters = new Dictionary<long, List<string>>();
             var heldBack = new List<long>();
-            foreach (var target in look.Targets.TakeWhile(t => Finality.VotingLook.OpensAt(t) >= term).Where(WasPassedOn))
+            var hurried = orHurries ? Hurried(Finality.NewestDueTarget(tipHeight), final.Epoch, term) : new List<long>();
+            foreach (var target in look.Targets.TakeWhile(t => Finality.VotingLook.OpensAt(t) >= term))
             {
+                if (hurried.Contains(target) || !WasPassedOn(target)) continue;
                 var heard = Votes.Where(v => v.Key.Target == target && v.Value.Length == 1 && HeardInTime(v.Key.Voter, target, look, countable))
                     .Select(v => v.Value[0].Vote).ToList();
                 if (Finality.HeldBack(target, heard, voter => WasPassedOn(voter, target), tipHeight + 1, voters)) heldBack.Add(target);
             }
-            return heldBack.Count < HeldBackNeeded ? null
-                : $"nothing became final since epoch {final.Epoch}, and blocks held back votes this node heard in time that would have justified epochs {string.Join(", ", heldBack)}";
+            if (heldBack.Count + hurried.Count < HeldBackNeeded) return null;
+            var why = heldBack.Count == 0 ? "" : $", and blocks held back votes this node heard in time that would have justified epochs {string.Join(", ", heldBack)}";
+            return $"nothing became final since epoch {final.Epoch}{why}{(hurried.Count == 0 ? "" : $", and the blocks for the votes on epochs {string.Join(", ", hurried)} came too fast to carry them")}";
+        }
+
+        /// <summary>
+        /// The least time the blocks of half a checkpoint take at the pace casters keep: seven tenths of Globals.BlockTimeMin each. On
+        /// 80,000 blocks of the custom testnet five blocks never took less than 42 seconds by their own times, nor 25 less than 279.
+        /// </summary>
+        private static long HalfTakesSeconds => Globals.FinalityEpochBlocks / 2 * Globals.BlockTimeMin / 1000 * 7 / 10;
+
+        /// <summary>
+        /// The checkpoints after <paramref name="final"/>, of those voted for since <paramref name="term"/>, for whose votes the committee left no
+        /// time: the newest first, no more than are needed. Votes are heard in the first half of the blocks between two checkpoints and
+        /// passed on and carried in the second; one half that came in less than <see cref="HalfTakesSeconds"/>, and than a committee
+        /// needs to carry votes and half a minute, is enough. Read as far back as finality stands still: fast blocks and slow ones may
+        /// alternate over more checkpoints than votes are kept for. One that was justified in time, so that the next could make it
+        /// final, does not count. By when this node took the blocks and never by their own times, which each producer writes, up to a
+        /// minute ahead of the clock and as far behind it as it likes. What this node may have taken while it caught up counts once
+        /// (<see cref="WaitedSince"/>, <see cref="FellBehind"/>).
+        /// </summary>
+        internal static List<long> Hurried(long newest, long final, long term)
+        {
+            var (found, half) = (new List<long>(), Globals.FinalityEpochBlocks / 2);
+            bool Counts(long target) => target > final && Finality.VotingLook.OpensAt(target) >= term;
+            bool InTime(long target) => Finality.Checkpoint(target) is { Justified: true } row && row.JustifiedAtHeight <= Finality.VotingLook.OpensAt(target + 1);
+            for (var end = Finality.VotingLook.OpensAt(newest + 1); found.Count < HeldBackNeeded && Counts(FinalityVoteService.TargetEpochAt(end - half)); end -= half)
+            {
+                var (start, fast) = (end, new List<long>());
+                for (; Took(start - half, start) is long took && took < HalfTakesSeconds; start -= half)
+                {
+                    var target = FinalityVoteService.TargetEpochAt(start - half);
+                    if (took < CarriedWithinSeconds + 30 && fast.LastOrDefault(-1) != target && Counts(target) && !InTime(target)) fast.Add(target);
+                }
+                if (start == end) continue;
+                var since = fast.Count == 0 ? null : WaitedSince(start, end) ?? (FellBehind(start, end) ? start : null);
+                found.AddRange(since == null ? fast : fast.Take(1));
+                end = since ?? start;                                                               // and past the half before it, which was not fast
+            }
+            return found.Take(HeldBackNeeded).ToList();
+        }
+
+        /// <summary>When this node took a block, or the nearest before it that it noted: a rollback takes out the time of the block it goes back to.</summary>
+        private static long? Taken(long height)
+        {
+            for (var h = height; h > height - Globals.FinalityEpochBlocks / 2; h--)
+                if (VreeElection.ArrivalAt(h) is long at) return at;
+            return null;
+        }
+
+        /// <summary>The seconds between this node taking one block and a later one, or null when it noted none about there.</summary>
+        private static long? Took(long from, long to) => Taken(from) is long before && Taken(to) is long after ? after - before : null;
+
+        /// <summary>Whether a committee can have made the blocks from one to another in so many seconds: at its pace, less a tenth.</summary>
+        private static bool Suffices(long seconds, long from, long to) => seconds >= (to - from) * Globals.BlockTimeMin / 1000 * 9 / 10;
+
+        /// <summary>
+        /// Where this node began to catch up after nothing reached it, if it took the blocks from <paramref name="start"/> to <paramref name="end"/>,
+        /// which came faster than a committee makes them, while it did; or null. It waited so long for a block, or a few, that all since can have
+        /// been made meanwhile. A committee that makes them fast has kept nobody waiting: only a wait twice as long as an election needs
+        /// to open counts. A node that catches up may pause: that explains too little, and the look goes on to where it went along
+        /// with the chain, over no more than <see cref="Finality.RegularVoteTargets"/> pauses.
+        /// </summary>
+        private static long? WaitedSince(long start, long end)
+        {
+            var half = Globals.FinalityEpochBlocks / 2;
+            var spent = Took(start, end) ?? 0;                                                      // on taking them, and on waits no committee causes
+            for (var pauses = 0; pauses < Finality.RegularVoteTargets; start -= half)
+            {
+                if (Took(start - half, start) is not long took) return null;
+                if (took < HalfTakesSeconds) { spent += took; continue; }
+                pauses++;
+                var (stood, moved, last) = (0L, 0L, Taken(start - half) ?? 0);
+                for (var h = start - half + 1; h <= start; h++)
+                {
+                    if (VreeElection.ArrivalAt(h) is not long at) continue;
+                    var one = at - last;
+                    last = at;
+                    if (one >= 2 * VreeElection.ElectSeconds) stood += one;
+                    moved += Math.Min(one, Globals.BlockTimeMin / 1000);
+                }
+                if (Suffices(spent + stood, start, end)) return start;
+                if (moved >= HalfTakesSeconds) return null;
+                spent += moved + stood;
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Whether this node may have fallen behind bit by bit, as it took blocks slower than they were made, and then taken the blocks from
+        /// <paramref name="start"/> to <paramref name="end"/> as it caught up: with some of those before them they came no faster than a
+        /// committee makes blocks. Or it did not note when it took those before, as after a start or several rollbacks. A committee may make
+        /// slow blocks first and then fast ones, and all see it alike. So this explains no more than <see cref="Finality.RegularVoteTargets"/>
+        /// checkpoints, by what came over the <see cref="Globals.FinalityOutageEpochs"/> before.
+        /// </summary>
+        private static bool FellBehind(long start, long end)
+        {
+            if (end - start > Finality.RegularVoteTargets * Globals.FinalityEpochBlocks) return false;
+            for (var from = start; from >= start - Globals.FinalityOutageEpochs * Globals.FinalityEpochBlocks; from -= Globals.FinalityEpochBlocks / 2)
+                if (Took(from, end) is not long all || Suffices(all, from, end)) return true;
+            return false;
         }
 
         /// <summary>
@@ -386,6 +516,7 @@ namespace VerifiedXCore.Services
             NoteTakenBack();
             Votes.Clear();
             LifeSeen.Clear();
+            SentSeen.Clear();
             Missed.Clear();
             PassedOn.Clear();
             Offered.Clear();

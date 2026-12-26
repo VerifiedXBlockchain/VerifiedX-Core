@@ -154,12 +154,11 @@ namespace VerifiedXCore.Tests
         {
             // Fourth review: the legacy TCP beacon allocated a caller-chosen buffer (up to ~2 GB) per connection before
             // authorization; no client uses it. StartBeacon no longer starts it.
-            var repo = Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!;
-            var src = File.ReadAllText(Path.Combine(repo, "VerifiedXCore", "Services", "StartupService.cs"));
-            Assert.DoesNotContain("new BeaconServer(", src);
+            var source = PreAuthenticationDoSTests.NodeSource();
+            Assert.Contains("class " + nameof(VerifiedXCore.Beacon.BeaconServer), source["Beacon/BeaconServer.cs"]);
+            Assert.Contains("BeaconServerFast.StartBeaconServer()", source["Services/StartupService.cs"]); // what StartBeacon starts instead
+            Assert.Empty(source.Where(x => System.Text.RegularExpressions.Regex.IsMatch(x.Value, @"new\s+([\w.]+\.)?BeaconServer\s*\(")).Select(x => x.Key));
         }
-
-        private static string ThisFile([System.Runtime.CompilerServices.CallerFilePath] string path = "") => path;
 
         [Fact]
         public async Task NEW03_FollowUp_UnregisteredUpload_RefusedBeforeTheBodyIsUsed()

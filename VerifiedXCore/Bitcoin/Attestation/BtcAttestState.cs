@@ -596,7 +596,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static void SaveMeta(AttestationMetaRow meta, LiteDatabase? db = null)
         {
             meta.Id = AttestationMetaRow.TheId;
-            meta.LastModifiedHeight = StateWriteContext.StampHeight;
+            meta.LastModifiedHeight = StateWriteContext.WriteHeight;
             try { (db ?? Db).GetCollection<AttestationMetaRow>(Meta).Upsert(meta); }
             finally { NoteWritten(); }
         }
@@ -618,7 +618,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 (db ?? Db).GetCollection<AttestedHeaderRow>(Headers).Upsert(new AttestedHeaderRow
                 {
                     Height = height, Hash = header.Hash, Hex = header.Hex, Active = true,
-                    AttestedAtVfxHeight = attestedAtVfxHeight, LastModifiedHeight = StateWriteContext.StampHeight,
+                    AttestedAtVfxHeight = attestedAtVfxHeight, LastModifiedHeight = StateWriteContext.WriteHeight,
                 });
             }
             finally { NoteWritten(); }
@@ -661,7 +661,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static void SaveScript(VaultDepositScriptRow row, LiteDatabase? db = null)
         {
             row.ScriptHex = row.ScriptHex.ToLowerInvariant();
-            row.LastModifiedHeight = StateWriteContext.StampHeight;
+            row.LastModifiedHeight = StateWriteContext.WriteHeight;
             try { (db ?? Db).GetCollection<VaultDepositScriptRow>(Scripts).Upsert(row); }
             finally { NoteScriptsWritten(); }
         }
@@ -851,18 +851,25 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
-        /// A coin a Bitcoin reorganisation put in another block: the rows of the withdrawals fixed on it say its new height too
-        /// (<see cref="VaultWithdrawalRow.CoinHeights"/>). Its value and script are its transaction's, and never change.
+        /// Coins a Bitcoin reorganisation put in another block: the rows of the withdrawals fixed on them say their new heights too
+        /// (<see cref="VaultWithdrawalRow.CoinHeights"/>), each row read and written once for all of its coins. A coin's value and
+        /// script are its transaction's, and never change.
         /// </summary>
-        private static void NoteCoinHeight(VaultCoinRow coin, LiteDatabase db)
+        internal static void NoteCoinHeights(IReadOnlyCollection<VaultCoinRow> coins, LiteDatabase? db)
         {
-            foreach (var reference in (coin.AlsoPinnedTo ?? new List<string>()).Prepend(coin.PinnedToRef ?? "").Where(r => r != "").Distinct(StringComparer.Ordinal))
+            foreach (var ofRow in coins.SelectMany(c => (c.AlsoPinnedTo ?? new List<string>()).Prepend(c.PinnedToRef ?? "").Where(r => r != "")
+                         .Distinct(StringComparer.Ordinal).Select(r => (Ref: r, Coin: c))).GroupBy(x => x.Ref, StringComparer.Ordinal))
             {
-                if (Withdrawal(reference, db) is not { CoinHeights: { } heights } row) continue;
-                var at = row.LiveCoins().IndexOf(coin.Outpoint);
-                if (at < 0 || at >= heights.Count || heights[at] == coin.CreatedInHeight) continue;
-                heights[at] = coin.CreatedInHeight;
-                SaveWithdrawal(row, db);
+                if (Withdrawal(ofRow.Key, db) is not { CoinHeights: { } heights } row) continue;
+                var placeOf = row.LiveCoins().Select((outpoint, at) => (outpoint, at)).ToDictionary(x => x.outpoint, x => x.at, StringComparer.Ordinal);
+                var changed = false;
+                foreach (var (_, coin) in ofRow)
+                {
+                    if (!placeOf.TryGetValue(coin.Outpoint, out var at) || at >= heights.Count || heights[at] == coin.CreatedInHeight) continue;
+                    heights[at] = coin.CreatedInHeight;
+                    changed = true;
+                }
+                if (changed) SaveWithdrawal(row, db);
             }
         }
 
@@ -872,21 +879,26 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// Writes a coin and moves its vault's totals by the difference between the coin's previous and new status, so the
         /// totals can never drift from the coins. <paramref name="previous"/> is the row as read before the change (null
-        /// for a new coin).
+        /// for a new coin). <paramref name="newHeights"/>: a coin now made in another Bitcoin block is added to it, for a caller that
+        /// writes several and then calls <see cref="NoteCoinHeights"/> for all of them; without it that is done here.
         /// </summary>
-        public static void SaveCoin(VaultCoinRow coin, VaultCoinRow? previous, LiteDatabase? db = null)
+        public static void SaveCoin(VaultCoinRow coin, VaultCoinRow? previous, LiteDatabase? db = null, List<VaultCoinRow>? newHeights = null)
         {
             var d = db ?? Db;
             coin.Outpoint = coin.Outpoint.ToLowerInvariant();
             coin.FreeOf = coin.Status == VaultCoinStatus.Unspent ? coin.SmartContractUID : null;
-            coin.LastModifiedHeight = StateWriteContext.StampHeight;
+            coin.LastModifiedHeight = StateWriteContext.WriteHeight;
             GiveBackLocks.CoinWritten(coin, previous);
             var pinsOnly = PinsOnly(coin, previous, d);
             NoteWritten(pinsOnly);
             d.GetCollection<VaultCoinRow>(Coins).Upsert(coin);
             VaultFigures.OnCoinSaved(coin, previous, d);
             NoteWritten(pinsOnly); // and after: a figure read meanwhile by another flow is read again
-            if (previous != null && previous.CreatedInHeight != coin.CreatedInHeight) NoteCoinHeight(coin, d);
+            if (previous != null && previous.CreatedInHeight != coin.CreatedInHeight)
+            {
+                if (newHeights != null) newHeights.Add(coin);
+                else NoteCoinHeights(new[] { coin }, d);
+            }
 
             long unspent = 0, pinned = 0, unbacked = 0;
             if (previous != null)
@@ -904,7 +916,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             total.UnspentSats += unspent;
             total.PinnedSats += pinned;
             total.UnbackedSats += unbacked;
-            total.LastModifiedHeight = StateWriteContext.StampHeight;
+            total.LastModifiedHeight = StateWriteContext.WriteHeight;
             NoteWritten(pinsOnly);
             d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
             NoteWritten(pinsOnly); // and after: a figure read meanwhile by another flow is read again
@@ -929,7 +941,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
                 coin.Outpoint = coin.Outpoint.ToLowerInvariant();
                 coin.FreeOf = coin.Status == VaultCoinStatus.Unspent ? coin.SmartContractUID : null;
-                coin.LastModifiedHeight = StateWriteContext.StampHeight;
+                coin.LastModifiedHeight = StateWriteContext.WriteHeight;
                 GiveBackLocks.CoinWritten(coin, previous);
                 coins.Add(coin);
                 if (coin.Status == previous.Status || coin.ValueSats == 0) continue; // both held: the totals move only between free and pinned
@@ -945,7 +957,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var total = Total(vault, d);
                 total.UnspentSats += by.Unspent;
                 total.PinnedSats += by.Pinned;
-                total.LastModifiedHeight = StateWriteContext.StampHeight;
+                total.LastModifiedHeight = StateWriteContext.WriteHeight;
                 d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
             }
             NoteWritten(keepsHeldCoins: true); // and after, as for a coin
@@ -956,7 +968,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var d = db ?? Db;
             var total = Total(scUID, d);
             total.SettledExitSats += sats;
-            total.LastModifiedHeight = StateWriteContext.StampHeight;
+            total.LastModifiedHeight = StateWriteContext.WriteHeight;
             NoteWritten();
             d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
             NoteWritten(); // and after: a figure read meanwhile by another flow is read again
@@ -967,7 +979,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var d = db ?? Db;
             var total = Total(scUID, d);
             total.ReleaseFeeSats += sats;
-            total.LastModifiedHeight = StateWriteContext.StampHeight;
+            total.LastModifiedHeight = StateWriteContext.WriteHeight;
             NoteWritten();
             d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
             NoteWritten(); // and after: a figure read meanwhile by another flow is read again
@@ -978,7 +990,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var d = db ?? Db;
             var total = Total(scUID, d);
             total.ShareReturnSats += sats;
-            total.LastModifiedHeight = StateWriteContext.StampHeight;
+            total.LastModifiedHeight = StateWriteContext.WriteHeight;
             NoteWritten();
             d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
             NoteWritten(); // and after: a figure read meanwhile by another flow is read again
@@ -989,7 +1001,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var d = db ?? Db;
             var total = Total(scUID, d);
             total.ShareOwedSats += sats;
-            total.LastModifiedHeight = StateWriteContext.StampHeight;
+            total.LastModifiedHeight = StateWriteContext.WriteHeight;
             NoteWritten();
             d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
             NoteWritten(); // and after: a figure read meanwhile by another flow is read again
@@ -1007,7 +1019,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var d = db ?? Db;
             var total = Total(scUID, d);
             total.SweepFeeSats += sats;
-            total.LastModifiedHeight = StateWriteContext.StampHeight;
+            total.LastModifiedHeight = StateWriteContext.WriteHeight;
             NoteWritten();
             d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
             NoteWritten(); // and after: a figure read meanwhile by another flow is read again
@@ -1021,7 +1033,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static void SaveSignerSet(AttestationSignerSetRow row, LiteDatabase? db = null)
         {
             row.Addresses = row.Addresses.Distinct(StringComparer.Ordinal).OrderBy(a => a, StringComparer.Ordinal).ToList();
-            row.LastModifiedHeight = StateWriteContext.StampHeight;
+            row.LastModifiedHeight = StateWriteContext.WriteHeight;
             (db ?? Db).GetCollection<AttestationSignerSetRow>(SignerSets).Upsert(row);
             BtcReportSignatures.ForgetSignerSets();
         }
@@ -1040,6 +1052,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static void SaveWithdrawal(VaultWithdrawalRow row, LiteDatabase? db, bool reasonOnly)
         {
+            if (row.Pins == null) throw new ArgumentException($"Withdrawal {row.Ref} was read without its transactions; saved, it would lose them."); // WithdrawalsInShort
             GiveBackLocks.PartWritten(row);
             if (!reasonOnly) BtcWithdrawals.DropNote(row.Ref);
             BtcWithdrawals.RowSaved(row);
@@ -1051,7 +1064,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 row.CoinSats = row.CoinHeights = null;
                 row.CoinsKeyScriptHex = null;
             }
-            row.LastModifiedHeight = StateWriteContext.StampHeight;
+            row.LastModifiedHeight = StateWriteContext.WriteHeight;
             var col = (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals);
             var before = VaultFigures.Built(db) ? col.FindById(row.Ref) : null; // what it claimed, for the holder count (VaultClaims)
             var stillWaits = reasonOnly && row.State == VaultWithdrawalState.Waiting; // nothing is kept in short of a waiting row
@@ -1069,7 +1082,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         internal static void SaveWaitingReasons(IReadOnlyCollection<VaultWithdrawalRow> rows, LiteDatabase? db)
         {
-            foreach (var row in rows) row.LastModifiedHeight = StateWriteContext.StampHeight;
+            foreach (var row in rows) row.LastModifiedHeight = StateWriteContext.WriteHeight;
             BtcWithdrawals.RowsSaved();
             (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Update(rows);
         }
@@ -1198,6 +1211,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static List<VaultWithdrawalRow> WithdrawalsInState(VaultWithdrawalState state, LiteDatabase? db = null) =>
             (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Find(x => x.State == state).ToList();
 
+        /// <summary>How many there are, none of them read.</summary>
+        public static int CountInState(VaultWithdrawalState state) => Db.GetCollection<VaultWithdrawalRow>(Withdrawals).Count(x => x.State == state);
+
         // ── Payments nothing was open for ───────────────────────────────────────────────────────────────────
 
         public static VaultPaymentRow? Payment(string txid, string scUID, LiteDatabase? db = null) =>
@@ -1206,7 +1222,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static void SavePayment(VaultPaymentRow row, LiteDatabase? db = null)
         {
             row.Id = VaultPaymentRow.IdOf(row.Txid, row.SmartContractUID);
-            row.LastModifiedHeight = StateWriteContext.StampHeight;
+            row.LastModifiedHeight = StateWriteContext.WriteHeight;
             NoteWritten();
             (db ?? Db).GetCollection<VaultPaymentRow>(Payments).Upsert(row);
             NoteWritten(); // and after, as for a coin

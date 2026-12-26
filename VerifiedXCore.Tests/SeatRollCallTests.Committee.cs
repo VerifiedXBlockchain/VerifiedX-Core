@@ -28,6 +28,10 @@ namespace VerifiedXCore.Tests
             SomeLate,
             /// <summary>For every checkpoint all votes needed but one in time, and the last once voting for the next has begun: each is justified, from the last but one.</summary>
             LastVoteLate,
+            /// <summary>The votes for every second checkpoint, in time, and those for the others in the last block that takes them: finality goes on, far behind.</summary>
+            EveryOtherInTheLastBlock,
+            /// <summary>Of eight checkpoints none for the second, fourth and sixth, and all in time for the others: two in a row become final, then none for six.</summary>
+            StopAndGo,
         }
 
         /// <summary>The votes a committee carries of those cast for a checkpoint at a tip, each with the block that carries it.</summary>
@@ -44,18 +48,20 @@ namespace VerifiedXCore.Tests
             {
                 Carrying.EveryOther => target % 2 == 0 ? votes.Select(v => (v, inTime)) : votes.Take(0).Select(v => (v, 0L)),
                 Carrying.EveryOtherAndOneShort => votes.Take(target % 2 == 0 ? votes.Count : 6).Select(v => (v, inTime)),
+                Carrying.EveryOtherInTheLastBlock => votes.Select(v => (v, target % 2 == 0 ? inTime : FinalityVote.HeightOf(target + Globals.FinalityVoteKeepEpochs + 1) - 1)),
+                Carrying.StopAndGo => votes.Take((target - 61) % 8 is 2 or 4 or 6 ? 0 : votes.Count).Select(v => (v, inTime)),
                 Carrying.SomeLate => (target % 3) switch { 0 => votes.Select(v => (v, inTime)), 1 => votes.Take(0).Select(v => (v, 0L)), _ => votes.Select(v => (v, late)) },
                 _ => votes.Take(7).Select((v, i) => (v, i < 6 ? inTime : late)),
             };
         };
 
         /// <summary>A membership record that puts these seats in office from a block on.</summary>
-        private static void PutInOffice(IEnumerable<Seat> members, long seq, long from, string changeType)
+        private static void PutInOffice(IEnumerable<Seat> members, long seq, long from, string changeType, Func<Seat, string>? ip = null)
         {
             var record = new CasterMembershipRecord
             {
                 RecordSeq = seq, EffectiveFromHeight = from, PrevRecordHash = "prev" + seq, ChangeType = changeType,
-                Casters = members.Select(s => new CasterInfo { Address = s.Address, PeerIP = "8.8.8.8", PublicKey = s.Pub }).OrderBy(c => c.Address, StringComparer.Ordinal).ToList(),
+                Casters = members.Select(s => new CasterInfo { Address = s.Address, PeerIP = ip?.Invoke(s) ?? "8.8.8.8", PublicKey = s.Pub }).OrderBy(c => c.Address, StringComparer.Ordinal).ToList(),
             };
             record.RecordHash = CasterMembershipStore.ComputeRecordHash(record);
             DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership").Upsert(record.RecordSeq, record);
@@ -75,6 +81,7 @@ namespace VerifiedXCore.Tests
         {
             await Network(seats, Start);
             (Globals.VreeActivationHeight, Globals.VrfSeedHeight, Globals.CertEnforceHeight) = (1, Start + Globals.VrfAnchorLagBlocks, 1); // an election's seed is block Start's
+            Globals.CommitmentFormatV3Height = Start;                                             // a node deletes the votes no rule reads any more
             CasterMembershipStore.InvalidateCache();
             VreeService.ResetForTests();
             PutInOffice(Office, 0, Start, "Genesis");
@@ -111,6 +118,7 @@ namespace VerifiedXCore.Tests
                 var now = due.Where(d => d.At == h).Select(d => d.Vote).ToList();
                 _seconds += seconds?.Invoke(h) ?? 12;
                 await Apply(h, now.Count > 0 ? new[] { VotesTx(now, h) } : Array.Empty<Transaction>());
+                VreeElection.NoteArrival(h, _seconds);                                            // as the node does when it takes a block
                 atTip?.Invoke(h);
             }
             await FinalityVoteService.StepAsync();
@@ -143,7 +151,19 @@ namespace VerifiedXCore.Tests
             return VreeService.AnswerSignature(Globals.LastBlock.Height, 0);
         }
 
-        private static void NotBlamed(long tip) => Assert.Null(Finality.CommitteeCensorsVotes(tip));
+        /// <summary>The node holds no proof against the committee: it acknowledges it, and signs no early end of its term.</summary>
+        private static void NotBlamed(long tip)
+        {
+            Assert.Null(Finality.CommitteeCensorsVotes(tip));
+            Assert.Null(Finality.CommitteeStopsFinality(tip));
+        }
+
+        /// <summary>
+        /// For a node that was behind three times or more while finality stood still, and took the blocks it had missed a second each. It
+        /// acknowledges the committee. It would sign the early end of the term, as blocks that come so fast are what a committee
+        /// makes that leaves no time for votes: it is wrong alone, and two thirds of the electors must agree.
+        /// </summary>
+        private static void StillAcknowledged(long tip) => Assert.Null(Finality.CommitteeCensorsVotes(tip));
 
         /// <summary>
         /// The committee justifies checkpoint after checkpoint and lets none become final. Within twelve checkpoints a validator that
@@ -176,6 +196,29 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The committee lets a checkpoint become final now and then, so that finality goes on far behind the tip. A validator holds the proof
+        /// once votes it passed on were held back for three checkpoints, whichever became final since: it acknowledges the committee
+        /// no more, and signs the election of another.
+        /// </summary>
+        [Theory]
+        [InlineData(Carrying.EveryOtherInTheLastBlock, 70, 78, 70)]
+        [InlineData(Carrying.StopAndGo, 74, 77, 69)]
+        public async Task ACommitteeThatKeepsFinalityFarBehind_IsReplaced(Carrying how, long provenAfter, long until, long lastFinal)
+        {
+            await NetworkWithCommittee();
+            long? first = null;
+            await RunCommittee(Opens(until) - 1, _ => _seats, Dishonest(how), tip => first ??= Finality.CommitteeCensorsVotes(tip) != null ? tip : null);
+            Assert.Equal(Opens(provenAfter) + 1, first);
+            Assert.Equal(lastFinal, Finality.LastFinal()!.Epoch);                                 // it was 61 when the committee began
+
+            var answer = await Probe(Office);
+            Assert.False(answer.Ack);
+            Assert.StartsWith("finality:", answer.Reason);
+            var signed = Elect();
+            Assert.True(signed.Signature.Length > 0, signed.Refusal);
+        }
+
+        /// <summary>
         /// An honest committee carries every vote it gets. Four of ten seats are away, then back. At no block does a validator hold a
         /// proof against it: not in the outage, not as the votes return at once, and not when theirs come so late for a time that
         /// each checkpoint is justified after voting for the next began, and that one's voters are split over two sources.
@@ -194,6 +237,24 @@ namespace VerifiedXCore.Tests
             await RunCommittee(Opens(98), _ => _seats, Honest, NotBlamed);
             Assert.True(Finality.LastFinal()!.Epoch >= 96);
             Assert.True((await Probe(Office)).Ack);
+        }
+
+        /// <summary>
+        /// In an outage enough seats vote at every second checkpoint only. All are back for a few checkpoints and finality goes on,
+        /// then four go again. The committee carried every vote it got, also those for the checkpoints before the last final one,
+        /// which no rule reads any more: it is not blamed for them, at any block of the second outage.
+        /// </summary>
+        [Theory]
+        [InlineData(2)]
+        [InlineData(3)]
+        [InlineData(4)]
+        public async Task AnHonestCommittee_IsNotReplaced_InASecondOutageSoonAfterTheFirst(int checkpointsBetween)
+        {
+            await NetworkWithCommittee();
+            await RunCommittee(Opens(100), t => (t < 78 && t % 2 == 1) || t >= 78 + checkpointsBetween ? _seats.Take(6) : _seats, Honest, NotBlamed);
+            Assert.Equal(76 + checkpointsBetween, Finality.LastFinal()!.Epoch);
+            var answer = await Probe(Office);
+            Assert.True(answer.Ack, answer.Reason);
         }
 
         /// <summary>
@@ -336,13 +397,13 @@ namespace VerifiedXCore.Tests
             await NetworkWithCommittee();
             var cut = _seats.Skip(5).Select(s => s.Address).ToHashSet();
             static bool Behind(long tip) => FinalityVoteService.TargetEpochAt(tip) is var t && t % 2 == 1 && tip > Opens(t);
-            await RunCommittee(Opens(74), _ => _seats, (target, votes, tip) => votes.Where(v => target % 2 == 0 || !cut.Contains(v.Vote.Voter)).Select(v => (v, tip + 2)), NotBlamed,
+            await RunCommittee(Opens(74), _ => _seats, (target, votes, tip) => votes.Where(v => target % 2 == 0 || !cut.Contains(v.Vote.Voter)).Select(v => (v, tip + 2)), StillAcknowledged,
                 noTurn: tip => Behind(tip) && FinalityVoteService.TargetEpochAt(tip - 6) != FinalityVoteService.TargetEpochAt(tip), seconds: h => Behind(h - 1) ? 1 : 12);
             var tip = Globals.LastBlock;
             Globals.LastBlock = BlockchainData.GetBlockByHeight(Opens(67) - 1)!;                  // for one look of its loop
             await FinalityVoteService.StepAsync();
             Globals.LastBlock = tip;
-            await RunCommittee(tip.Height + 2, _ => _seats.Take(0), Honest, NotBlamed);
+            await RunCommittee(tip.Height + 2, _ => _seats.Take(0), Honest, StillAcknowledged);
         }
 
         /// <summary>
@@ -396,6 +457,18 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// At ten blocks a checkpoint, and blocks as fast as casters make them, the time left to carry what is passed on is short, and still
+        /// enough for a proof.
+        /// </summary>
+        [Fact]
+        public async Task AtTheFastestPaceOfCasters_WhatIsHeldBackIsProven()
+        {
+            await NetworkWithCommittee();
+            await RunCommittee(Opens(75), _ => _seats, Dishonest(Carrying.EveryOther), seconds: _ => Globals.BlockTimeMin / 1_000);
+            Assert.StartsWith("nothing became final", Finality.CommitteeCensorsVotes(Globals.LastBlock.Height));
+        }
+
+        /// <summary>
         /// Five seats, this node's among them, are cut off from the others at every second checkpoint until voting for the next has begun.
         /// They hear each other's votes in time, by their own tip, and the committee never gets them. This node had no turn to pass
         /// them on in, or one as the blocks it missed came in, a second each. It does not blame the committee.
@@ -408,7 +481,7 @@ namespace VerifiedXCore.Tests
             await NetworkWithCommittee();
             var cut = _seats.Skip(5).Select(s => s.Address).ToHashSet();
             static bool Behind(long tip) => FinalityVoteService.TargetEpochAt(tip) is var t && t % 2 == 1 && tip > Opens(t);
-            await RunCommittee(Opens(90), _ => _seats, (target, votes, tip) => votes.Where(v => target % 2 == 0 || !cut.Contains(v.Vote.Voter)).Select(v => (v, tip + 2)), NotBlamed,
+            await RunCommittee(Opens(90), _ => _seats, (target, votes, tip) => votes.Where(v => target % 2 == 0 || !cut.Contains(v.Vote.Voter)).Select(v => (v, tip + 2)), StillAcknowledged,
                 noTurn: tip => Behind(tip) && !(turnWhileCatchingUp && FinalityVoteService.TargetEpochAt(tip - 6) == FinalityVoteService.TargetEpochAt(tip)), seconds: h => Behind(h - 1) ? 1 : 12);
             Assert.Equal(61, Finality.LastFinal()!.Epoch);
         }

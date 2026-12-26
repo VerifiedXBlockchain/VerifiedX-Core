@@ -125,37 +125,46 @@ namespace VerifiedXCore.Bitcoin.FROST
                 await Task.Delay(AutoRecoveryFirstDelay);
 
                 // As a key holder: a holder that has stopped validating still recovers and backs up its shares.
-                var me = FrostHolderIdentity.Current;
-                if (!Globals.IsFrostValidator || string.IsNullOrEmpty(me))
-                    return;
-
-                var localKeys = FrostValidatorKeyStore.GetAllKeyPackages();
-                if (localKeys.Count > 0)
+                // What fails here (a read of the stores can) does not keep the shares it lacks from being asked for below.
+                try
                 {
-                    // Has local keys: make sure peers have copies of them. Shares it lacks are still asked for below.
-                    Console.WriteLine($"[FROST Backup] Auto-check: {localKeys.Count} local key package(s) found. Starting retroactive backup broadcast.");
-                    var validators = VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidators();
-                    if (validators != null && validators.Count > 1)
+                    var me = FrostHolderIdentity.Current;
+                    var localKeys = !Globals.IsFrostValidator || string.IsNullOrEmpty(me) ? new() : FrostValidatorKeyStore.GetAllKeyPackages();
+                    if (localKeys.Count > 0)
                     {
-                        await VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.BroadcastAllExistingBackups(
-                            me, validators);
+                        // Has local keys: make sure peers have copies of them.
+                        Console.WriteLine($"[FROST Backup] Auto-check: {localKeys.Count} local key package(s) found. Starting retroactive backup broadcast.");
+                        var validators = UnlistedSeats.WithListed();
+                        if (validators != null && validators.Count > 1)
+                        {
+                            await VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.BroadcastAllExistingBackups(
+                                me, validators);
+                        }
                     }
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[FROST Backup] Auto-check error: {ex.Message}");
                 }
 
                 var retry = AutoRecoveryFirstRetry;
                 var roundsWithoutNews = 0;
-                while (Globals.IsFrostValidator && !string.IsNullOrEmpty(me = FrostHolderIdentity.Current))
+                while (Globals.IsFrostValidator)
                 {
-                    var activeValidators = VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidators();
-                    if (activeValidators == null || (!activeValidators.Any(v => v.ValidatorAddress == me) && !FrostHolderIdentity.HoldsLiveKey(me)))
-                    {
-                        // Not active yet: peers would refuse. Checked again soon, without asking anyone.
-                        await Task.Delay(AutoRecoveryInactivePoll);
-                        continue;
-                    }
-
                     try
                     {
+                        var me = FrostHolderIdentity.Current;
+                        if (string.IsNullOrEmpty(me))
+                            return;
+
+                        var activeValidators = UnlistedSeats.WithListed();
+                        if (activeValidators == null || (!activeValidators.Any(v => v.ValidatorAddress == me) && !FrostHolderIdentity.HoldsLiveKey(me)))
+                        {
+                            // Not active yet: peers would refuse. Checked again soon, without asking anyone.
+                            await Task.Delay(AutoRecoveryInactivePoll);
+                            continue;
+                        }
+
                         var result = await VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.RecoverKeysFromPeersWithRetry(
                             me, activeValidators, onlyMissing: true);
                         if (result.Restored > 0)
@@ -202,6 +211,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 {
                     await Task.Delay(TimeSpan.FromMinutes(5));
                     FrostSessionStorage.CleanupOldSessions();
+                    FrostSessionStorage.DropKeyCeremonyStartsPastTheirTime(VerifiedXCore.Utilities.TimeUtil.GetTime());
                     VerifiedXCore.Bitcoin.Services.FrostWithdrawalSigningTracker.CleanupExpiredRecords();
                     FrostStartup.PruneReclaimCache(VerifiedXCore.Utilities.TimeUtil.GetTime());
 

@@ -313,7 +313,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// written on its row (<see cref="VaultWithdrawalRow.CoinSats"/>), once for as long as it is fixed on them. The oldest
         /// first, <see cref="NotedPerBlock"/> a block: long before any fixed from the height on stops moving, and those fixed before it
         /// in the blocks after it, their coins read from the store until then (<see cref="CoinsOfFixed"/>). What a coin is worth, and the script it pays, never change; the
-        /// Bitcoin height it was made at can, and is written again with the coin (BtcAttestStore.SaveCoin).
+        /// Bitcoin height it was made at can, and is written again with the coin (BtcAttestStore.NoteCoinHeights).
         /// </summary>
         private static void NoteCoins(long vfxHeight, LiteDatabase? db)
         {

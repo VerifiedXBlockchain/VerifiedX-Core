@@ -196,8 +196,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         private static string? OriginIp(string origin)
         {
             if (OriginIpForTests is { } forTests) return forTests(origin);
-            return VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidators()
-                .FirstOrDefault(v => string.Equals(v.ValidatorAddress, origin, StringComparison.Ordinal))?.IPAddress;
+            return UnlistedSeats.Find(origin) is { } known ? UnlistedSeats.WithAddress(known).IPAddress : null;
         }
 
         /// <summary>

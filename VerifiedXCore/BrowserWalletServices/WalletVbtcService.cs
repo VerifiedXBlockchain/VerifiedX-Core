@@ -144,27 +144,24 @@ namespace VerifiedXCore.BrowserWalletServices
         private static List<object> OpenWithdrawalsOf(string scUID, string address)
         {
             if (!Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(scUID)) return new List<object>();
-            return Bitcoin.Attestation.BtcAttestStore.WithdrawalsOf(scUID, Bitcoin.Attestation.VaultWithdrawalState.Waiting)
-                .Concat(Bitcoin.Attestation.BtcAttestStore.WithdrawalsOf(scUID, Bitcoin.Attestation.VaultWithdrawalState.Pinned))
-                .Where(w => !w.IsBridgeExit && w.Requester == address)
-                .OrderBy(w => w.RequestVfxHeight).ThenBy(w => w.Ref, StringComparer.Ordinal)
-                .Select(w =>
+            return Bitcoin.Attestation.WithdrawalsInShort.ForAList(scUID, w => !w.IsBridgeExit && w.Requester == address)
+                .Select(found =>
                 {
-                    var newest = w.Pins.LastOrDefault(p => !p.Dead);
+                    var (w, says) = found;
                     var pinned = w.State == Bitcoin.Attestation.VaultWithdrawalState.Pinned;
                     return (object)new
                     {
                         requestHash = w.RequestHash,
                         requester = w.Requester,
-                        state = !pinned ? "waiting for coins" : newest?.IsRelease == true ? "being given up, awaiting Bitcoin" : "awaiting Bitcoin",
+                        state = !pinned ? "waiting for coins" : says.NewestIsRelease ? "being given up, awaiting Bitcoin" : "awaiting Bitcoin",
                         amount = w.AmountSats / Bitcoin.Attestation.BtcAttestBalance.SatsPerBtc,
-                        feeRate = newest?.FeeRate > 0 ? newest.FeeRate : w.FeeRate,
-                        bitcoinTxid = newest?.Txid,
+                        feeRate = says.Pays ?? w.FeeRate,
+                        bitcoinTxid = says.NewestTxid,
                         waitingFor = pinned ? null : w.WaitingReason,
                         canCancel = !pinned,
-                        canRaiseFee = pinned && Bitcoin.Attestation.BtcWithdrawals.HasRoomForPayment(w) && !w.Pins.Any(p => !p.Dead && p.IsRelease),
-                        canRelease = pinned && Bitcoin.Attestation.BtcWithdrawals.HasRoomForRelease(w),
-                        releasing = pinned && w.Pins.Any(p => !p.Dead && p.IsRelease),
+                        canRaiseFee = pinned && Bitcoin.Attestation.BtcWithdrawals.HasRoomForPayment(says) && !says.LiveRelease,
+                        canRelease = pinned && Bitcoin.Attestation.BtcWithdrawals.HasRoomForRelease(says),
+                        releasing = pinned && says.LiveRelease,
                     };
                 }).ToList();
         }

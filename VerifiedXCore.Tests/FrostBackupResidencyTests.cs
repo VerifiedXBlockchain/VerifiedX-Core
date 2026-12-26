@@ -395,6 +395,47 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The chain takes a vault by the time its UID ends in, so a share's month counts from that time where it is later than the
+        /// ceremony: a share is deleted only once no block takes its vault. A re-key's UID has six digits after its time, which
+        /// make it no such time.
+        /// </summary>
+        [Fact]
+        public async Task A_shares_month_counts_from_the_time_its_vaults_uid_names_when_that_is_after_the_ceremony()
+        {
+            var now = TimeUtil.GetTime();
+            const long month = FrostKeyBackupService.AbandonedShareDays * 24L * 3600;
+            var old = now - month - 3600;
+            var records = DbContext.DB_vBTC.GetCollection<FrostValidatorKeyStore>("rsrv_frost_validator_keys");
+            string File(string uid, char key)
+            {
+                records.Insert(new FrostValidatorKeyStore { SmartContractUID = uid, ValidatorAddress = _me, KeyPackage = "share-of-" + uid, GroupPublicKey = "02" + new string(key, 64), CreatedTimestamp = old });
+                return uid;
+            }
+            string[] Left() => records.FindAll().Select(r => r.SmartContractUID).OrderBy(u => u, StringComparer.Ordinal).ToArray();
+            string[] Sorted(params string[] uids) => uids.OrderBy(u => u, StringComparer.Ordinal).ToArray();
+
+            File($"{Guid.NewGuid():N}{Guid.NewGuid().ToString("N")[..16]}:{old - 60}", '1');                       // dated when its ceremony ran
+            File($"{Guid.NewGuid():N}:{old}123456", '2');                                                           // a re-key's
+            var ahead = File($"{Guid.NewGuid():N}{Guid.NewGuid().ToString("N")[..16]}:{now + 5 * 86_400L}", '3');   // its vault can still be created
+            var since = File($"{Guid.NewGuid():N}:{now - 10 * 86_400L}", '4');
+            // As long as a re-key's, and read by the chain as the times they are.
+            var padded = File($"{Guid.NewGuid():N}:000000{now + 5 * 86_400L}", '5');
+            var twice = File($"{Guid.NewGuid():N}:x:{now + 5 * 86_400L}", '6');
+            Assert.All(new[] { padded, twice }, uid => Assert.True(VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.IsRekeyUidForm(uid)));
+
+            Assert.Equal(2, await FrostKeyBackupService.DeleteAbandonedKeyPackagesAsync(now));
+            Assert.Equal(Sorted(ahead, since, padded, twice), Left());
+
+            // A month after the time each names, as the chain's blocks count it.
+            Globals.LastBlock.Timestamp = now + 21 * 86_400L;
+            Assert.Equal(1, await FrostKeyBackupService.DeleteAbandonedKeyPackagesAsync(Globals.LastBlock.Timestamp));
+            Assert.Equal(Sorted(ahead, padded, twice), Left());
+            Globals.LastBlock.Timestamp = now + 5 * 86_400L + month + 1;
+            Assert.Equal(3, await FrostKeyBackupService.DeleteAbandonedKeyPackagesAsync(Globals.LastBlock.Timestamp));
+            Assert.Empty(Left());
+        }
+
+        /// <summary>
         /// The cleanup keeps every share whose group key the chain knows a vault by in any spelling, though no recorded vault
         /// key has it: a vault made before keys were recorded (only its contract row carries the key), and a key two
         /// contracts on chain carry (the share left filed under its session id for an operator to bind). A share whose key
@@ -446,13 +487,24 @@ namespace VerifiedXCore.Tests
                 var now = TimeUtil.GetTime();
                 for (var i = 0; i < 400; i++) Filed($"never-minted:{i}", now - FrostKeyBackupService.AwaitVaultSeconds - 3600 - i);
                 var first = FrostHolderIdentity.Current;
-                var before = GC.GetAllocatedBytesForCurrentThread();
-                for (var i = 0; i < 20; i++) Assert.Equal(first, FrostHolderIdentity.Current);
-                var perUse = (GC.GetAllocatedBytesForCurrentThread() - before) / 20;
+                long PerUse()
+                {
+                    var before = GC.GetAllocatedBytesForCurrentThread();
+                    for (var i = 0; i < 20; i++) Assert.Equal(first, FrostHolderIdentity.Current);
+                    return (GC.GetAllocatedBytesForCurrentThread() - before) / 20;
+                }
+
+                var perUse = PerUse();
+                // Counting the vault keys reads the index definitions. Isolate the cost of the
+                // fold index in this test's own store and keep the original bound without it.
+                var scripts = DbContext.DB_BtcAttest.GetCollection(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts);
+                Assert.True(scripts.DropIndex("FoldPlace"));
+                var withoutIndex = PerUse();
                 var filingsRead = GC.GetAllocatedBytesForCurrentThread();
                 FrostValidatorKeyStore.Filings();
                 filingsRead = GC.GetAllocatedBytesForCurrentThread() - filingsRead;
-                Assert.True(perUse * 4 < filingsRead, $"a use allocated {perUse} bytes; reading the filings {filingsRead}");
+                Assert.True(withoutIndex * 4 < filingsRead, $"a use without the fold index allocated {withoutIndex} bytes, reading the filings {filingsRead}");
+                Assert.True(perUse <= withoutIndex + 32 * 1024, $"a use allocated {perUse} bytes with the fold index, {withoutIndex} without it");
 
             }
             finally { Globals.ValidatorAddress = priorValidator!; }

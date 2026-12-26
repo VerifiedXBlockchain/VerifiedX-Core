@@ -297,6 +297,8 @@ namespace VerifiedXCore.Services
         /// address's confirmed BTC (ElectrumX) plus its owner ledger, the same figure the per-transaction admission check
         /// uses. Honest nodes therefore neither admit nor propose two owner debits that together exceed it; block
         /// validation keeps trusting the producer for owners (ElectrumX is not consensus state).
+        /// <para>A balance this node could not read (its own fault) is none of 0: at admission it is thrown, so there is no verdict. A
+        /// proposal goes on without it, and the transaction waits for a later block.</para>
         /// </summary>
         public static decimal? PolicyBalance(DebitKey key)
         {
@@ -307,11 +309,12 @@ namespace VerifiedXCore.Services
             // A plain node relaying a peer's transaction does not judge owners (validators do).
             if (!Bitcoin.Services.ElectrumCheckScope.MayQueryElectrum)
                 return null;
+            Exception? failed = null;
             try
             {
                 var admission = Bitcoin.Services.ElectrumCheckScope.Current == Bitcoin.Services.ElectrumCheckMode.PeerAdmission;
                 var more = 0M;
-                var (ok, available, error) = Bitcoin.Services.VBTCService.TryGetAvailableTransparentVbtcBalance(key.ContractUid, key.Holder, mayBeMore: btc => more = btc).GetAwaiter().GetResult();
+                var (ok, available, error) = Bitcoin.Services.VBTCService.TryGetAvailableTransparentVbtcBalance(key.ContractUid, key.Holder, mayBeMore: btc => more = btc, failed: ex => failed = ex).GetAwaiter().GetResult();
                 // What there may be besides counts when a validator admits a peer's transaction, and not in a block
                 // proposal: the transactions that wait for it are together no more than there can be.
                 if (ok)
@@ -320,9 +323,11 @@ namespace VerifiedXCore.Services
                 // will); otherwise use the ledger-only lower bound, so a debit the ledger covers is not dropped.
                 if (Bitcoin.Services.VbtcOwnerDeposit.IsUnverifiable(error))
                     return admission ? null : available;
-                return 0M;
             }
-            catch { return 0M; }
+            catch (Exception ex) { failed = ex; }
+            if (StateData.IsNodeLocalFault(failed) && Bitcoin.Services.ElectrumCheckScope.Current != Bitcoin.Services.ElectrumCheckMode.BlockProposal)
+                throw new NodeStateFaultException($"The balance of {key.Holder} on {key.ContractUid} could not be read on this node: {failed!.Message}", failed);
+            return 0M;
         }
 
         /// <summary>
@@ -814,6 +819,30 @@ namespace VerifiedXCore.Services
             catch (Exception) { return null; }
         }
 
+        /// <summary>
+        /// The call a waiting reserve transaction makes, for the checks its reserve's next one is put to: "Recover()" and when it was
+        /// signed (<see cref="IsPastRecover"/>), "Register()", or a CallBack() with the payment it names (<see cref="CallBackOf"/>). None for any other function. Read once while it waits,
+        /// whatever its Data holds and however many blocks come meanwhile.
+        /// </summary>
+        internal static readonly Utilities.WaitingKeys WaitingReserveCalls = new(static (tx, _) =>
+            tx.TransactionType != TransactionType.RESERVE ? null : ConsensusData.TextOf(tx.Data, "Function") switch
+            {
+                "Recover()" => new[] { "Recover()", RecoverSignedAt + ConsensusData.TextOf(tx.Data, "SignatureTime") },
+                "Register()" => new[] { "Register()" },
+                "CallBack()" => new[] { CallBackOf(ConsensusData.TextOf(tx.Data, "Hash")) },
+                _ => null,
+            });
+
+        /// <summary>A CallBack() of <paramref name="payment"/> as <see cref="WaitingReserveCalls"/> tells it: a payment is found by its hash in any case.</summary>
+        internal static string CallBackOf(string? payment) => "CallBack()" + payment?.ToUpperInvariant();
+
+        private const string RecoverSignedAt = "signed at ";
+
+        /// <summary>Whether the waiting transaction with <paramref name="hash"/> is a Recover() that was signed more than ten minutes ago: VerifyTX refuses it from then on.</summary>
+        internal static bool IsPastRecover(string? hash, Func<Transaction?> whole) =>
+            WaitingReserveCalls.Of(hash, whole).Any(call => call.StartsWith(RecoverSignedAt, StringComparison.Ordinal)
+                && long.TryParse(call[RecoverSignedAt.Length..], out var signedAt) && TimeUtil.GetTime(-600) > signedAt);
+
         public static bool IsReserveRecover(Transaction tx, long? blockHeight = null) =>
             ReadReserveFunction(tx, blockHeight, out var function) && function == "Recover()";
 
@@ -875,7 +904,8 @@ namespace VerifiedXCore.Services
         /// A pending transaction is read whole only when its Data is read: to learn its debits when they are read from it
         /// (<see cref="DebitsReadData"/>), unless <paramref name="tx"/> debits VFX alone and the pending one's VFX debit is not
         /// read from its data (only a sale's is); and when it shares a debit with <paramref name="tx"/> and the check that
-        /// judges it with <paramref name="tx"/> reads its data (<see cref="JudgingReadsData"/>). The rest are judged, or
+        /// judges it with <paramref name="tx"/> reads its data (<see cref="JudgingReadsData"/>), or what tells whether it waits
+        /// in vain does (<see cref="Data.WaitingInVain.ReadsData"/>). The rest are judged, or
         /// passed over, without it, as they are when read whole. Node-local: the pool's check, so its cost does not grow
         /// with what the sender's other waiting transactions carry.
         /// </summary>
@@ -927,7 +957,7 @@ namespace VerifiedXCore.Services
                     if (recovering && (!IsReserveRecover(listed) || ReplacesWaitingRecover(tx, listed)))
                         continue;
                     var read = DataFacts.Of(listed, state.BlockHeight);
-                    if (!Shares(read.Debits) || TakesTooMuch(read.Debits))
+                    if (!Shares(read.Debits) || TakesTooMuch(read.Debits) || Data.WaitingInVain.Is(listed, self => self))
                         continue;
                     // A pending transaction that itself no longer fits is left for the proposal to drop. Judged from what was
                     // read, as below: one whose Data does not read still counts with the VFX it takes.
@@ -945,8 +975,8 @@ namespace VerifiedXCore.Services
                 // A waiting Recover() this one outranks gives way to it at insertion (MempoolEvictionUtility.GiveWayToRecover).
                 if (recovering && whole(listed) is { } waitingRecover && ReplacesWaitingRecover(tx, waitingRecover))
                     continue;
-                // One that alone takes more than its holder now has is refused by every block: it takes nothing from what this one may.
-                if (!Shares(facts.Debits) || TakesTooMuch(facts.Debits))
+                // One that alone takes more than its holder now has, or waits in vain, is refused by every block: it takes nothing from what this one may.
+                if (!Shares(facts.Debits) || TakesTooMuch(facts.Debits) || Data.WaitingInVain.Is(listed, whole))
                     continue;
                 // A pending transaction that itself no longer fits is left for the proposal to drop.
                 TryRegister(listed, state, facts);
@@ -954,11 +984,16 @@ namespace VerifiedXCore.Services
             return TryRegister(tx, state);
         }
 
-        /// <summary>What judging a waiting transaction passed without its Data reads of it, its Data read once for each tip; null when it has left the pool.</summary>
+        /// <summary>
+        /// What judging a waiting transaction passed without its Data reads of it, its Data read once for each tip; null when it has
+        /// left the pool. Of a reserve's calls only a Recover() and a Register() are judged by their Data.
+        /// </summary>
         private static DataFacts? FactsOf(Transaction listed, State state, Func<Transaction, Transaction?> whole)
         {
             if (!JudgingReadsData(listed.TransactionType))
                 return DataFacts.Of(listed, state.BlockHeight); // read from what it was passed with
+            if (listed.TransactionType == TransactionType.RESERVE && !WaitingReserveCalls.Of(listed.Hash, () => whole(listed)).Any(call => call is "Recover()" or "Register()"))
+                return DataFacts.Of(listed, state.BlockHeight);
             if (WaitingFacts.Get(listed.Hash, out var readAt) is { } known)
                 return known;
             if (whole(listed) is not { } wholeRow)
@@ -970,7 +1005,8 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Those of <paramref name="waiting"/> (a sender's transactions in <paramref name="pool"/>, read without their Data) whose
-        /// sender still holds what each alone takes (<see cref="State.TakesMoreThanHeld"/>). No block takes the others, so they
+        /// sender still holds what each alone takes (<see cref="State.TakesMoreThanHeld"/>), less those that wait in vain for another
+        /// reason (<see cref="Data.WaitingInVain"/>). No block takes the others, so they
         /// neither count against what the sender may still send nor fill a limit on how many of its transactions wait. They stay
         /// in the pool and count again when a deposit covers them. Node-local.
         /// </summary>
@@ -979,7 +1015,9 @@ namespace VerifiedXCore.Services
             var state = held ?? State.ForPolicy();
             bool Covered(TransactionData.WaitingRow row)
             {
-                try { return FactsOf(row.WithoutData(), state, x => pool.FindById(x.Id)) is { } facts && !state.TakesMoreThanHeld(row.TransactionType, facts.Debits); }
+                Transaction? Whole(Transaction x) => pool.FindById(x.Id);
+                var waits = row.WithoutData();
+                try { return FactsOf(waits, state, Whole) is { } facts && !state.TakesMoreThanHeld(row.TransactionType, facts.Debits) && !Data.WaitingInVain.Is(waits, Whole); }
                 catch (OverflowException) { return false; } // more than any balance can hold
             }
             return waiting.Where(Covered).ToList();

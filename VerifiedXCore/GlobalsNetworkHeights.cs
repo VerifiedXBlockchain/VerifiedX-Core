@@ -191,9 +191,11 @@ namespace VerifiedXCore
             Globals.SeatReturnsUnpacedHeight = Globals.IsTestNet ? Globals.SeatReturnsUnpacedTestnetHeight : Globals.SeatReturnsUnpacedHeight;
             Globals.SeatRollCallHeight = Globals.IsTestNet ? Globals.SeatRollCallTestnetHeight : Globals.SeatRollCallHeight;
             Globals.KeyHoldersBySeatHeight = Globals.IsTestNet ? Globals.KeyHoldersBySeatTestnetHeight : Globals.KeyHoldersBySeatHeight;
+            Globals.EarlyTermEndHeight = Globals.IsTestNet ? Globals.EarlyTermEndTestnetHeight : Globals.EarlyTermEndHeight;
             Globals.RecoveryTokensNamedHeight = Globals.IsTestNet ? Globals.RecoveryTokensNamedTestnetHeight : Globals.RecoveryTokensNamedHeight;
             Globals.RecoveryOverflowStaysHeight = Globals.IsTestNet ? Globals.RecoveryOverflowStaysTestnetHeight : Globals.RecoveryOverflowStaysHeight;
             Globals.BtcEventProofHeight = Globals.IsTestNet ? Globals.BtcEventProofTestnetHeight : Globals.BtcEventProofHeight;
+            Globals.CheckpointFoldHeight = Globals.IsTestNet ? Globals.CheckpointFoldTestnetHeight : Globals.CheckpointFoldHeight;
             Globals.ContractSendsPerReadHeight = Globals.IsTestNet ? Globals.ContractSendsPerReadTestnetHeight : Globals.ContractSendsPerReadHeight;
             Globals.OutageRowsBoundHeight = Globals.IsTestNet ? Globals.OutageRowsBoundTestnetHeight : Globals.OutageRowsBoundHeight;
             Globals.CommitmentAccumulatorHeight = Globals.IsTestNet ? Globals.CommitmentAccumulatorTestnetHeight : Globals.CommitmentAccumulatorHeight;
@@ -314,6 +316,10 @@ namespace VerifiedXCore
             // ended by then: on any network.
             Globals.SeatRollCallHeight = Math.Max(Globals.SeatRollCallHeight, Math.Max(Globals.FinalityEnforceHeight,
                 Math.Max(Globals.SeatReturnsUnpacedHeight, Globals.BtcEventProofHeight)));
+            // A term is ended early on the proof the roll call's votes give, and only a drawn committee always has one. A node that goes over to
+            // the elected branch must let go of the committee records of the branch it leaves: on any network.
+            Globals.EarlyTermEndHeight = Math.Max(Globals.EarlyTermEndHeight, Math.Max(Globals.MembershipUncarriedReplaceHeight,
+                Math.Max(Globals.SeatRollCallHeight, Globals.DrawnCommitteeHeight)));
             // A key's holders count by the roll call only once it is taken, an S3C key is told apart from CeremonyLivenessHeight,
             // a seat's sign of life as a block found it is kept from SweepAndStepAgreeHeight, and who asked to leave is told from
             // MigrateFirstHeight (without it a leaving seat would count for its keys to its exit point): on any network.
@@ -811,9 +817,11 @@ namespace VerifiedXCore
             Globals.MarkedReportCountsOnHeight = CustomTestNetReportV4RulesHeight;
             Globals.SeatReturnsUnpacedHeight = CustomTestNetReportV4RulesHeight;
             Globals.SeatRollCallHeight = CustomTestNetReportV4RulesHeight;
+            Globals.EarlyTermEndHeight = CustomTestNetReportV4RulesHeight;
             Globals.RecoveryTokensNamedHeight = CustomTestNetReportV4RulesHeight;
             Globals.RecoveryOverflowStaysHeight = CustomTestNetReportV4RulesHeight;
             Globals.BtcEventProofHeight = CustomTestNetReportV4RulesHeight;
+            Globals.CheckpointFoldHeight = CustomTestNetReportV4RulesHeight;
             Globals.ContractSendsPerReadHeight = CustomTestNetReportV4RulesHeight;
             // END v2 marigold
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;

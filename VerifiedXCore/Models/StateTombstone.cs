@@ -44,7 +44,7 @@ namespace VerifiedXCore.Models
                 {
                     SourceColl = sourceColl,
                     Key = key,
-                    Height = StateWriteContext.StampHeight
+                    Height = StateWriteContext.WriteHeight
                 });
             }
             catch (Exception ex)

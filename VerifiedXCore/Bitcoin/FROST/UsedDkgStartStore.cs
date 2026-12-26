@@ -66,6 +66,17 @@ namespace VerifiedXCore.Bitcoin.FROST
             catch (Exception ex) { ErrorLogUtility.LogError($"A key ceremony start could not be deleted: {ex.Message}", "UsedDkgStartStore.Delete"); }
         }
 
+        /// <summary>
+        /// The same for many rows, in one write: one after another, a request that found 50,000 of them past their time kept every other start waiting for
+        /// eight seconds.
+        /// </summary>
+        internal static void Delete(IReadOnlyCollection<int> rows)
+        {
+            if (rows.Count <= 1) { foreach (var row in rows) Delete(row); return; }
+            try { Rows()?.DeleteManySafe(DbQuery.In("_id", rows.Select(row => new BsonValue(row)))); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Key ceremony starts could not be deleted: {ex.Message}", "UsedDkgStartStore.Delete"); }
+        }
+
         internal const string ForgottenCollection = "rsrv_frost_forgotten_dkg_starts";
 
         /// <summary>
@@ -83,13 +94,18 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         private static ILiteCollection<Forgotten>? ForgottenRows() => DbContext.DB_vBTC?.GetCollection<Forgotten>(ForgottenCollection);
 
-        /// <summary>The key that says which entry a leader has, the same after a restart. Where it cannot be read or written, one for as long as this validator runs.</summary>
+        /// <summary>
+        /// The key that says which entry a leader has, the same after a restart. Where its row holds none, or something else, a new one is written
+        /// there, and the times go: whose they are went with the key before it. Where the database cannot be read or written, one for as long as this validator runs.
+        /// </summary>
         internal static byte[] ForgottenKey()
         {
             try
             {
-                if (ForgottenRows()?.FindById(KeyRow)?.Key is { Length: > 0 } known) return known;
+                // As the database has it: read as a row of this class, one that holds something else fails like a database that cannot be read.
+                if (DbContext.DB_vBTC?.GetCollection(ForgottenCollection).FindById(KeyRow)?["Key"] is { IsBinary: true, AsBinary: { Length: > 0 } known }) return known;
                 var made = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+                ForgottenRows()?.DeleteAllSafe();
                 ForgottenRows()?.UpsertSafe(new Forgotten { Id = KeyRow, UpTo = long.MaxValue, Key = made });
                 return made;
             }

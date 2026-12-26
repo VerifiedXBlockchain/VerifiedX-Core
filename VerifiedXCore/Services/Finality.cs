@@ -199,7 +199,7 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// The oldest target epoch of a vote some rule can still read after checkpoint <paramref name="checkpoint"/>: one in
         /// the epochs kept for counting, or one after the last final checkpoint (the outage readers, VotedSince and
-        /// SomeVoteCountedSince, read those however old). Below it a vote is read by nothing. Both bounds only rise.
+        /// SomeVoteCountedSince, read those however old). Below it no rule reads a vote. Both bounds only rise.
         /// </summary>
         public static long LiveVoteFloor(long checkpoint, LiteDatabase? db = null)
         {
@@ -209,7 +209,16 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// Deletes the votes no rule reads any more (<see cref="LiveVoteFloor"/>). Not a rule: from CommitmentFormatV3Height the
+        /// The oldest target epoch of a vote this node keeps after checkpoint <paramref name="checkpoint"/>: those some rule can
+        /// still read, and those of the checkpoints its own proof against a committee looks back on
+        /// (SeatRollCallService.CommitteeHoldsBackVotes), also at or below the last final one. To that proof a vote deleted is a
+        /// vote no block carried, and an honest committee would be blamed for it.
+        /// </summary>
+        public static long KeptVoteFloor(long checkpoint, LiteDatabase? db = null) =>
+            Math.Min(LiveVoteFloor(checkpoint, db), FinalityVote.EpochOf(checkpoint) - RegularVoteTargets - 3);
+
+        /// <summary>
+        /// Deletes the votes nothing reads any more (<see cref="KeptVoteFloor"/>). Not a rule: from CommitmentFormatV3Height the
         /// commitment hashes live votes only, so whether a node still holds the others changes nothing another node sees.
         /// </summary>
         internal static void PruneVotesBelow(long floor, LiteDatabase? db = null) => Votes(db).DeleteMany(x => x.TargetEpoch < floor);
@@ -226,7 +235,8 @@ namespace VerifiedXCore.Services
         /// The checkpoints a seat's voting is judged over in an outage from Globals.SeatRollCallHeight, the last ones whose votes
         /// were due, and how many of them it must have voted for in time: two thirds. One vote now and then does not keep a
         /// seat: finality needs two thirds of the voters at two checkpoints in a row, so voters who each miss no more than a
-        /// third cannot hold it up unless they are half of all voters.
+        /// third cannot hold it up by that alone unless they are half of all voters. If the committee is theirs too, a little over a
+        /// third is enough: votes blocks leave out for a checkpoint or two are no proof (SeatRollCallService.HeldBackNeeded).
         /// </summary>
         public const int RegularVoteTargets = Globals.FinalityOutageEpochs / 2;
         public const int RegularVotesNeeded = RegularVoteTargets * 2 / 3;
@@ -417,8 +427,7 @@ namespace VerifiedXCore.Services
             if (tipHeight + 1 < Globals.FinalityEnforceHeight) return null;
             lock (CensorshipLock)
             {
-                // Read before the judging: what changes during it makes the next caller judge again.
-                var on = (CacheTip.Current(), StateData.TimesTakenBack, StateData.StateAppliedThrough, tipHeight, CasterMembershipStore.GetCurrent()?.RecordHash, SeatRollCallService.TakenBack);
+                var on = CensorshipStandsOn(tipHeight);
                 if (_censorship is { } known && known.On.Equals(on)) return known.Proof;
                 var proof = JudgeCensorship(tipHeight);
                 _censorship = new Censorship(on, proof);
@@ -426,9 +435,35 @@ namespace VerifiedXCore.Services
             }
         }
 
+        /// <summary>
+        /// This node's proof that the committee in office keeps finality standing still, whichever way, or null: the one above, or
+        /// checkpoints whose votes it held back or made the blocks for too fast (SeatRollCallService.CommitteeHoldsBackVotes). An elector
+        /// signs the early end of the committee's term on it (TermEnd); it takes no acknowledgement away.
+        /// </summary>
+        internal static string? CommitteeStopsFinality(long tipHeight)
+        {
+            if (CommitteeCensorsVotes(tipHeight) is { } proof) return proof;
+            if (tipHeight + 1 < Globals.FinalityEnforceHeight) return null;
+            lock (CensorshipLock)
+            {
+                var on = CensorshipStandsOn(tipHeight);
+                if (_hurry is { } known && known.On.Equals(on)) return known.Proof;
+                proof = SeatRollCallService.CommitteeHoldsBackVotes(tipHeight, orHurries: true);
+                _hurry = new Censorship(on, proof);
+                return proof;
+            }
+        }
+
+        /// <summary>
+        /// What an answer about the committee stands on. Read before the judging: what changes during it makes the next caller judge again. The
+        /// record itself and not its hash: one put back after another was judged by is a new one here.
+        /// </summary>
+        private static (CacheTip Tip, long StateTakenBack, long AppliedThrough, long TipHeight, CasterMembershipRecord? Record, long TakenBack) CensorshipStandsOn(long tipHeight) =>
+            (CacheTip.Current(), StateData.TimesTakenBack, StateData.StateAppliedThrough, tipHeight, CasterMembershipStore.GetCurrent(), SeatRollCallService.TakenBack);
+
         /// <summary>An answer of <see cref="CommitteeCensorsVotes"/>, and what it stands on.</summary>
-        private sealed record Censorship((CacheTip Tip, long StateTakenBack, long AppliedThrough, long TipHeight, string? Record, long TakenBack) On, string? Proof);
-        private static Censorship? _censorship;
+        private sealed record Censorship((CacheTip Tip, long StateTakenBack, long AppliedThrough, long TipHeight, CasterMembershipRecord? Record, long TakenBack) On, string? Proof);
+        private static Censorship? _censorship, _hurry;
         private static readonly object CensorshipLock = new();
 
         /// <summary><see cref="CommitteeCensorsVotes"/>, judged now.</summary>
@@ -520,7 +555,7 @@ namespace VerifiedXCore.Services
         /// <summary>Node-local: the tip at which this node first held an includable quorum for a target.</summary>
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<long, long> QuorumSeen = new();
 
-        internal static void ResetCensorshipForTests() { QuorumSeen.Clear(); _censorship = null; }
+        internal static void ResetCensorshipForTests() { QuorumSeen.Clear(); _censorship = _hurry = null; }
 
         /// <summary>The longest a node waits for a fresh block to be final: three checkpoints and the vote delay, with room.</summary>
         public static int WaitSeconds =>
@@ -566,7 +601,7 @@ namespace VerifiedXCore.Services
             Checkpoints(db).Upsert(new FinalityCheckpointRow
             {
                 Epoch = FirstEpoch, Hash = block.PrevHash ?? "", Justified = true, JustifiedBySource = FirstEpoch, JustifiedAtHeight = block.Height,
-                Final = true, FinalAtHeight = block.Height, LastModifiedHeight = StateWriteContext.StampHeight,
+                Final = true, FinalAtHeight = block.Height, LastModifiedHeight = StateWriteContext.WriteHeight,
             });
         }
 
@@ -674,7 +709,7 @@ namespace VerifiedXCore.Services
                     Id = $"{v.TargetEpoch}|{v.Voter}", Voter = v.Voter, SourceEpoch = v.SourceEpoch, SourceHash = v.SourceHash,
                     TargetEpoch = v.TargetEpoch, TargetHash = v.TargetHash, Commitment = v.TargetCommitment, Text = v.Text, Signature = c.Signature,
                     Counted = mine != null && string.Equals(mine, v.TargetCommitment, StringComparison.Ordinal),
-                    IncludedAtHeight = height, LastModifiedHeight = StateWriteContext.StampHeight,
+                    IncludedAtHeight = height, LastModifiedHeight = StateWriteContext.WriteHeight,
                 });
                 links.Add((v.SourceEpoch, v.TargetEpoch));
                 // From the enforce height a vote carried is a sign of life for the seat that cast it.
@@ -713,14 +748,14 @@ namespace VerifiedXCore.Services
                 targetRow.Justified = true;
                 targetRow.JustifiedBySource = source;
                 targetRow.JustifiedAtHeight = height;
-                targetRow.LastModifiedHeight = StateWriteContext.StampHeight;
+                targetRow.LastModifiedHeight = StateWriteContext.WriteHeight;
                 Checkpoints(db).Upsert(targetRow);
             }
             if (target == source + 1 && Checkpoints(db).FindById(source) is { Final: false } sourceRow)
             {
                 sourceRow.Final = true;
                 sourceRow.FinalAtHeight = height;
-                sourceRow.LastModifiedHeight = StateWriteContext.StampHeight;
+                sourceRow.LastModifiedHeight = StateWriteContext.WriteHeight;
                 Checkpoints(db).Upsert(sourceRow);
                 if (db == null) NoteFinal(FinalityVote.HeightOf(sourceRow.Epoch), sourceRow.Hash);
             }

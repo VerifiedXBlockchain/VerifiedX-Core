@@ -66,6 +66,10 @@ namespace VerifiedXCore.Services
         public static void OnBlockStart(Block block, LiteDatabase? db = null)
         {
             var checkpoint = (block?.Height ?? 0) - 1;
+            // Between checkpoints, from Globals.CheckpointFoldHeight (the block's own height), the keys the block before wrote are
+            // folded into the set hash's next value (never throws).
+            if (block != null && checkpoint > 0 && block.Height >= Globals.CheckpointFoldHeight && !IsCheckpoint(checkpoint) && CheckpointAccumulator.Active(checkpoint))
+                CheckpointAccumulator.FoldTo(checkpoint, db);
             if (block == null || !Active(checkpoint) || !IsCheckpoint(checkpoint)) return;
             if (Rows(db).FindById(checkpoint) != null) return;
             // No catch: these rows are consensus state, read by every vote. A failure fails the block's application.
@@ -82,16 +86,30 @@ namespace VerifiedXCore.Services
             Rows(db).Upsert(new CheckpointCommitmentRow
             {
                 Height = checkpoint, Commitment = commitment, Previous = previous, Rows = rows,
-                LastModifiedHeight = StateWriteContext.StampHeight,
+                LastModifiedHeight = StateWriteContext.WriteHeight,
             });
-            // From the format that hashes live votes only, the others are read by nothing: they go, so the votes kept stay
-            // bounded by the seats and the epochs a rule reads, not by every vote ever carried.
+            // From the format that hashes live votes only, those nothing reads any more go, so the votes kept stay
+            // bounded by the seats and the epochs read, not by every vote ever carried.
             if (checkpoint >= Globals.CommitmentFormatV3Height)
-                Finality.PruneVotesBelow(Finality.LiveVoteFloor(checkpoint, db), db);
+                Finality.PruneVotesBelow(Finality.KeptVoteFloor(checkpoint, db), db);
         }
 
-        /// <summary>The heights from which the commitment's format changed: a checkpoint chains only to one of its own format.</summary>
-        private static IEnumerable<long> FormatHeights => new[] { Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height, Globals.CommitmentAccumulatorHeight };
+        /// <summary>The lowest target epoch of the votes a commitment hashes (see ComposeV4).</summary>
+        internal static long VoteFloor(long checkpoint, LiteDatabase db)
+        {
+            var floor = Finality.LiveVoteFloor(checkpoint, db);
+            if (checkpoint < Globals.CheckpointFoldHeight || Globals.FinalityEpochBlocks <= 0) return floor;
+            var first = (Globals.CheckpointFoldHeight + Globals.FinalityEpochBlocks - 1) / Globals.FinalityEpochBlocks;   // the first checkpoint's epoch from it
+            return Math.Max(floor, first);
+        }
+
+        /// <summary>
+        /// The heights from which the commitment's format changed: a checkpoint chains only to one of its own format. From
+        /// Globals.CheckpointFoldHeight keys the collation takes as one are one element, under one spelling, and settlements
+        /// are stamped alike on every route: the commitments before it may differ between nodes that took different routes to
+        /// the same state, so the first one from it chains from nothing.
+        /// </summary>
+        private static IEnumerable<long> FormatHeights => new[] { Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height, Globals.CommitmentAccumulatorHeight, Globals.CheckpointFoldHeight };
 
         private static bool SameFormat(long a, long b) => FormatHeights.All(h => (a >= h) == (b >= h));
 
@@ -115,7 +133,7 @@ namespace VerifiedXCore.Services
         public static (string Commitment, int Rows) Compute(long checkpoint, string previous)
         {
             if (CheckpointAccumulator.Active(checkpoint))
-                return ComposeV4(checkpoint, previous, CheckpointAccumulator.FromScratch());
+                return ComposeV4(checkpoint, previous, CheckpointAccumulator.FromScratch(checkpoint));
             using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             void Add(string s) { var b = Encoding.UTF8.GetBytes(s); sha.AppendData(BitConverter.GetBytes(b.Length)); sha.AppendData(b); }
             Add(Domain);
@@ -159,6 +177,9 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// From Globals.CommitmentAccumulatorHeight: the domain, the checkpoint, <paramref name="previous"/>, the kept collections'
         /// set hash and element count, then each collection hashed whole (CheckpointAccumulator.WholeTags) as below the height.
+        /// From Globals.CheckpointFoldHeight the votes hashed are those that target a checkpoint from that height on: a vote
+        /// on an earlier checkpoint was counted against this node's commitment there, which nodes that reached one state by
+        /// different routes may hold differently (see FormatHeights), so its Counted field would carry that into the new chain.
         /// </summary>
         private static (string Commitment, int Rows) ComposeV4(long checkpoint, string previous, (string Digest, long Count) kept)
         {
@@ -175,7 +196,7 @@ namespace VerifiedXCore.Services
                 var db = sourceDb() ?? throw new NodeStateFaultException($"the state database of '{tag}' is not open, so checkpoint {checkpoint}'s commitment cannot be computed");
                 var defaults = DefaultFields(tag, db);
                 var source = tag == "fnvotes"
-                    ? db.GetCollection(coll).Find(DbQuery.GTE(nameof(FinalityVoteRow.TargetEpoch), Finality.LiveVoteFloor(checkpoint, db)))
+                    ? db.GetCollection(coll).Find(DbQuery.GTE(nameof(FinalityVoteRow.TargetEpoch), VoteFloor(checkpoint, db)))
                     : db.GetCollection(coll).FindAll();
                 Add(tag);
                 foreach (var (key, row) in source.Select(doc => (Key: Canonical(doc["_id"]), Row: CanonicalRow(doc, dropId: false, defaults, PathFieldsOf(tag))))

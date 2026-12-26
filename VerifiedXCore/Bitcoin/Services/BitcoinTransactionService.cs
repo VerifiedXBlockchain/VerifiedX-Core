@@ -32,7 +32,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Stable marker embedded in error messages for UTXO lookups that failed because no Bitcoin
         /// data source could be reached (as opposed to a corroborated-empty address). Callers that
         /// take punitive action on failure (e.g. contract blacklisting) must skip it when this marker
-        /// is present — the condition is transient and retryable.
+        /// is present — the condition is transient and retryable. A withdrawal whose coins are there and could not all be
+        /// read carries it too: that says nothing against the vault, which can pay others, or this one later or in parts.
         /// </summary>
         public const string TransientUtxoErrorMarker = "[TRANSIENT-UTXO]";
 
@@ -443,15 +444,28 @@ namespace VerifiedXCore.Bitcoin.Services
                 // The fee is deducted FROM the withdrawal amount (user receives amount - fee).
                 var ordered = OrderUtxosForSelection(spendable, amountToSend, preferredOutpoints,
                     smallestSufficientFirst: VBTCService.WithdrawalConcurrencyActive(VBTCService.NextBlockHeight));
+                // Coins that are not enough all together are not read.
+                var inAll = (ulong)ordered.Sum(u => (decimal)u.Value);
+                if (inAll < amountToSend)
+                    return (false, null, 0, new List<Coin>(), new List<BlockchainScripthashListunspentResult>(),
+                        ShortfallReason(utxos, spendable, inAll, amountToSend));
+
+                var allowance = LookupAllowance.OfAnAddress(looks: 4);
+                var read = new Dictionary<string, Dictionary<uint, TxOut>>(StringComparer.OrdinalIgnoreCase); // of each transaction, what it pays the address: nothing when the server did not give it, and it is not asked for again
                 foreach (var utxo in ordered)
                 {
-                    // Fetch the raw transaction to get the output
-                    var rawTx = await rawTxClient.GetRawTx(utxo.TxHash);
-                    if (rawTx?.RawTx == null)
-                        continue; // not counted: a coin we cannot reconstruct cannot fund the tx
+                    if (!read.TryGetValue(utxo.TxHash, out var paid) && !allowance.Another)
+                        return (false, null, 0, new List<Coin>(), new List<BlockchainScripthashListunspentResult>(),
+                            $"The coins this amount needs are in more, or longer, Bitcoin transactions than are read for one withdrawal: the {unspentCoins.Count} read so far hold {totalInputAmount * SatoshiMultiplier:F8} BTC. Withdraw a smaller amount at a time. {TransientUtxoErrorMarker}");
 
-                    var tx = NBitcoin.Transaction.Parse(rawTx.RawTx, Globals.BTCNetwork);
-                    var output = tx.Outputs[utxo.TxPos];
+                    // Fetch the raw transaction to get the output
+                    if (paid == null)
+                    {
+                        var made = await allowance.ReadOrAskAgainAsync(rawTxClient, utxo.TxHash);
+                        read[utxo.TxHash] = paid = made?.Tx.Outputs.AsIndexedOutputs().Where(o => o.TxOut.ScriptPubKey == fromAddress.ScriptPubKey).ToDictionary(o => o.N, o => o.TxOut) ?? new();
+                    }
+                    if (!paid.TryGetValue(utxo.TxPos, out var output))
+                        continue; // not counted: a coin we cannot reconstruct cannot fund the tx
 
                     OutPoint outPoint = new OutPoint(uint256.Parse(utxo.TxHash), utxo.TxPos);
                     unspentCoins.Add(new Coin(outPoint, output));
@@ -467,9 +481,10 @@ namespace VerifiedXCore.Bitcoin.Services
                         break;
                 }
 
+                // All coins together are enough (above), so this is no shortfall: some could not be read.
                 if (totalInputAmount < amountToSend)
                     return (false, null, 0, new List<Coin>(), new List<BlockchainScripthashListunspentResult>(),
-                        ShortfallReason(utxos, spendable, totalInputAmount, amountToSend));
+                        $"Not every coin this amount needs could be read from the Bitcoin server: the {unspentCoins.Count} read hold {totalInputAmount * SatoshiMultiplier:F8} BTC of {amountToSend * SatoshiMultiplier:F8} BTC. Try again. {TransientUtxoErrorMarker}");
 
                 // Safety check: the payout left after the fee must be a relayable output.
                 if (feeEstimate >= amountToSend || amountToSend - feeEstimate < (ulong)VBTCService.TaprootDustSats)
@@ -899,12 +914,15 @@ namespace VerifiedXCore.Bitcoin.Services
             public int? Confirmations { get; }
             public int ServersTried { get; }
             public string Detail { get; }
+            /// <summary>Label of the server that said there are enough confirmations; null when none did.</summary>
+            public string? EnoughBy { get; }
 
-            public TxConfirmationLookup(int? confirmations, int serversTried, string detail)
+            public TxConfirmationLookup(int? confirmations, int serversTried, string detail, string? enoughBy = null)
             {
                 Confirmations = confirmations;
                 ServersTried = serversTried;
                 Detail = detail;
+                EnoughBy = enoughBy;
             }
         }
 
@@ -942,13 +960,15 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         public static long WithdrawalFeeSats(int inputCount, long feeRate) => (int)(57.5 * inputCount + 43 * 2 + 10.5) * feeRate;
 
-        /// <param name="allowance">What the caller may still read; when it is used up nothing is asked and the answer is unknown.</param>
+        /// <param name="allowance">What the caller may still read; when it is used up nothing is asked and the answer is unknown. With one, a server that
+        /// says it does not know the transaction is not one of the three: who asks again and again would get no further than the same ones.</param>
         /// <param name="enough">The confirmations with which no further server is asked. When none says as many, the most that one said counts.</param>
         public static async Task<TxConfirmationLookup> GetTransactionConfirmationsResilient(string txHash, LookupAllowance? allowance = null, int enough = 1)
         {
             var answers = new List<int>();
             var details = new List<string>();
             int serversTried = 0;
+            string? enoughBy = null;
 
             if (allowance is { Another: false })
                 return new TxConfirmationLookup(null, 0, "not asked");
@@ -956,25 +976,34 @@ namespace VerifiedXCore.Bitcoin.Services
             if (!candidates.Any())
                 ErrorLogUtility.LogError("No Electrum server available", "BitcoinTransactionService.GetTransactionConfirmationsResilient()");
 
+            var withoutIt = 0;
             foreach (var server in candidates)
             {
-                if (serversTried >= MaxElectrumServersForUTXOQuery)
+                if (serversTried - withoutIt >= MaxElectrumServersForUTXOQuery || (serversTried >= MaxElectrumServersForUTXOQuery && allowance is { Another: false }))
                     break;
                 serversTried++;
 
                 // AttemptAsync records server health: a server that answers "unknown transaction" is up (it used to
                 // be penalized like a dead one, which could cool down the whole pool over one conflicted-away tx).
-                var (ok, answer) = await LookupAllowance.AskAsync(allowance, server, c => c.GetConfirms(txHash));
+                var (ok, answer) = await LookupAllowance.AskAsync(allowance, server, async c =>
+                {
+                    var said = await c.GetConfirms(txHash);
+                    if (allowance != null && c.LastCallAnswered && said < 0) withoutIt++;
+                    return said;
+                });
                 var confirms = ok ? answer : -1; // -1 = no answer, never 0 (0 means "known, unconfirmed")
                 answers.Add(confirms);
 
                 details.Add($"{server.Label}={(confirms >= 1 ? confirms : confirms == 0 ? "0 (mempool)" : "no-answer")}");
                 if (confirms >= enough)
+                {
+                    enoughBy = server.Label;
                     break;
+                }
             }
 
             return new TxConfirmationLookup(CombineConfirmationAnswers(answers.OrderByDescending(a => a).ToList()), serversTried,
-                details.Any() ? string.Join(", ", details) : "no servers tried");
+                details.Any() ? string.Join(", ", details) : "no servers tried", enoughBy);
         }
 
         /// <summary>Distinct Electrum hosts that must agree before an answer may release a pin or stop a signer.</summary>
@@ -1176,7 +1205,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// One server's answer for <see cref="GetOutpointSpendVerdict"/>. A spend is proven only from the Bitcoin attestation's
         /// recording height: before it the validators attest no headers, so a spend's confirmation could not be told from a
-        /// claim and nothing is declared dead (Inconclusive: evidence and pins are kept until then).
+        /// claim and nothing is declared dead (Inconclusive: evidence and pins are kept until then). Inconclusive too when the look
+        /// ends for what it has read (<see cref="LookupAllowance.MostOfAnAddress"/>).
         /// </summary>
         private static async Task<(OutpointSpendVerdict, string)> ServerOutpointVerdict(Client client, string depositAddress, Script depositScript, string scriptHash, List<string> ops, string excludeTxId)
         {
@@ -1189,17 +1219,19 @@ namespace VerifiedXCore.Bitcoin.Services
             var history = await client.GetHistory(depositAddress);
             if (history == null || history.Count == 0) return (OutpointSpendVerdict.Inconclusive, "address history unavailable");
 
-            // A transaction read from the server, checked against its txid (a server cannot substitute its contents).
-            var read = new Dictionary<string, NBitcoin.Transaction>(StringComparer.OrdinalIgnoreCase);
+            // Of a transaction read from the server is kept which of the missing outpoints it spends, and which of its outputs pay
+            // the address. Not the transaction itself, and only so much is read of them all: anyone can send long ones to the address.
+            var allowance = LookupAllowance.OfAnAddress();
+            var read = new Dictionary<string, (HashSet<string> Spends, HashSet<uint> Pays)>(StringComparer.OrdinalIgnoreCase);
             async Task<NBitcoin.Transaction?> Tx(string txid)
             {
-                if (read.TryGetValue(txid, out var known)) return known;
-                var raw = await client.GetRawTx(txid);
-                if (raw?.RawTx == null) return null;
-                var tx = NBitcoin.Transaction.Parse(raw.RawTx, Globals.BTCNetwork);
-                if (!string.Equals(tx.GetHash().ToString(), txid, StringComparison.OrdinalIgnoreCase)) return null;
-                return read[txid] = tx;
+                if (await allowance.ReadAsync(client, txid) is not { Tx: var tx }) return null;
+                read[txid] = (tx.Inputs.Select(i => $"{i.PrevOut.Hash}:{i.PrevOut.N}".ToLowerInvariant()).Where(missing.Contains).ToHashSet(),
+                    tx.Outputs.AsIndexedOutputs().Where(made => made.TxOut.ScriptPubKey == depositScript).Select(made => made.N).ToHashSet());
+                return tx;
             }
+            (OutpointSpendVerdict, string) NotRead(string what) => (OutpointSpendVerdict.Inconclusive,
+                allowance.Another ? $"{what} unavailable" : $"{what} not read: the address's transactions are longer than one look reads");
 
             // Electrum lists mempool transactions with height 0 (or -1 when they have unconfirmed parents).
             var unconfirmed = history.Where(h => h.Height <= 0).Select(h => h.TxHash).Distinct().ToList();
@@ -1207,9 +1239,8 @@ namespace VerifiedXCore.Bitcoin.Services
             var mempoolSpent = new HashSet<string>();
             foreach (var txid in unconfirmed)
             {
-                var tx = await Tx(txid);
-                if (tx == null) return (OutpointSpendVerdict.Inconclusive, $"mempool tx {txid} unavailable");
-                foreach (var input in tx.Inputs) mempoolSpent.Add($"{input.PrevOut.Hash}:{input.PrevOut.N}".ToLowerInvariant());
+                if (await Tx(txid) == null) return NotRead($"mempool tx {txid}");
+                mempoolSpent.UnionWith(read[txid].Spends);
             }
 
             // Newest first: the transaction that spends a coin is usually among the latest on the address.
@@ -1224,9 +1255,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 var creatorId = o[..colon];
                 // Created by a confirmed transaction at this address (else the signed transaction can still confirm later).
                 if (!confirmed.Contains(creatorId)) continue;
-                var creator = await Tx(creatorId);
-                if (creator == null) return (OutpointSpendVerdict.Inconclusive, $"funding tx {creatorId} unavailable");
-                if (n >= creator.Outputs.Count || creator.Outputs[(int)n].ScriptPubKey != depositScript) continue;
+                if (!read.ContainsKey(creatorId) && await Tx(creatorId) == null) return NotRead($"funding tx {creatorId}");
+                if (!read[creatorId].Pays.Contains(n)) continue;
 
                 // The confirmed transaction that spends it, validly signed over that output: in or after the coin's own block.
                 var sinceCreated = confirmed.Where(t => confirmedAt[t] >= confirmedAt[creatorId]).ToList();
@@ -1234,17 +1264,20 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (sinceCreated.Count > searchable.Count) searchCut = true;
                 foreach (var candidateId in searchable.Where(t => t != creatorId && t != excludeTxId))
                 {
+                    if (read.TryGetValue(candidateId, out var known) && !known.Spends.Contains(o)) continue;
                     var spender = await Tx(candidateId);
-                    if (spender == null) return (OutpointSpendVerdict.Inconclusive, $"history tx {candidateId} unavailable");
+                    if (spender == null) return NotRead($"history tx {candidateId}");
                     var index = spender.Inputs.FindIndex(i => $"{i.PrevOut.Hash}:{i.PrevOut.N}".ToLowerInvariant() == o);
                     if (index < 0) continue;
                     var spent = new TxOut[spender.Inputs.Count];
-                    for (var i = 0; i < spender.Inputs.Count; i++)
+                    foreach (var made in spender.Inputs.Select((input, i) => (input.PrevOut, Index: i)).GroupBy(x => x.PrevOut.Hash))
                     {
-                        var prev = await Tx(spender.Inputs[i].PrevOut.Hash.ToString());
-                        if (prev == null || spender.Inputs[i].PrevOut.N >= prev.Outputs.Count)
-                            return (OutpointSpendVerdict.Inconclusive, $"input {i} of {candidateId} unavailable");
-                        spent[i] = prev.Outputs[(int)spender.Inputs[i].PrevOut.N];
+                        var prev = await Tx(made.Key.ToString());
+                        foreach (var (prevOut, i) in made)
+                        {
+                            if (prev == null || prevOut.N >= prev.Outputs.Count) return NotRead($"input {i} of {candidateId}");
+                            spent[i] = prev.Outputs[(int)prevOut.N];
+                        }
                     }
                     if (spender.CreateValidator(spent).ValidateInput(index).Error != null)
                         continue;
