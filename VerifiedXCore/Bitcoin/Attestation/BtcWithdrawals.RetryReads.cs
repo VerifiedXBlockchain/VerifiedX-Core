@@ -406,10 +406,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public Dictionary<string, bool>? HeldVaults;
             /// <summary>
             /// From Globals.WithdrawalMatchBudgetHeight: what the block's start has counted of the work it does for rows of earlier blocks, all
-            /// together (<see cref="StartShare"/>): the retry pass, the held vaults' matching, a large vault's part, the refunds of exit parts.
+            /// together (<see cref="StartShare"/>): the retry pass, held rows' tries, a large vault's part, the refunds of exit parts.
             /// </summary>
             public long StartWork;
-            /// <summary>While the retry pass tries a row: all its work goes to <see cref="StartWork"/>, its matching with it.</summary>
+            /// <summary>While the retry pass or the held rows' pass tries a row: all its work goes to <see cref="StartWork"/>, its matching with it.</summary>
             public bool InRetry;
             /// <summary>Of the held vaults, whether each has kept payments to match (<see cref="HeldVaultsSpent"/>), once a block.</summary>
             public Dictionary<string, bool>? HeldVaultHasPayments;
@@ -461,9 +461,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// From Globals.WithdrawalMatchBudgetHeight: the most the block's start counts for rows of earlier blocks, all together (the 30th block's
-        /// retry pass, the matching of vaults with rows held from an earlier block, a large vault's part, the refunds of exit parts): half of the
+        /// retry pass, the tries of rows held from an earlier block, a large vault's part, the refunds of exit parts): half of the
         /// block's budget. The retry, which goes first, takes a quarter while held rows or a large vault's rows wait for this block, the half
-        /// otherwise; the part and the held vaults' matching then have what it left of the half, a quarter at least. Each stops once its share
+        /// otherwise; the part and the held rows' tries then have what it left of the half, a quarter at least. Each stops once its share
         /// is counted, the retry and a part after one row at least; a piece that cannot be cut
         /// (one row's try, one settlement) may pass the half once. What passes it comes off this half, never off the other: the block's own
         /// requests can always count the budget less what the start counted, and never less than the other half (<see cref="PinBudgetSpent"/>).
@@ -764,10 +764,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                             done.Add(close.Ref);
                         }
                     }
+                var start = MatchBudgeted(vfxHeight, db) ? _pinBudget : null;
                 foreach (var held in inTurn)
                 {
                     if (done.Contains(held.Ref)) continue;
                     EnterIfUnmarked(held, vfxHeight, db);
+                    if (start != null && start.StartWork >= StartShareNow) continue;
                     BeginRowReads();
                     if (!held.IsBridgeExit && PinBudgetSpent(vfxHeight, db))
                     {
@@ -777,7 +779,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
                             ClaimRememberedPayment(held, vfxHeight, db, ref figure);
                         continue;
                     }
-                    TryPin(held, vfxHeight, db);
+                    // Count the whole try as in RetryPass, even on a vault with no payments to match.
+                    // InRetry keeps ChargeMatch from counting the matching a second time.
+                    var before = start?.Used ?? 0;
+                    if (start != null) start.InRetry = true;
+                    try { TryPin(held, vfxHeight, db); }
+                    finally
+                    {
+                        if (start != null)
+                        {
+                            start.InRetry = false;
+                            start.StartWork += start.Used - before;
+                        }
+                    }
                 }
             }
         }
