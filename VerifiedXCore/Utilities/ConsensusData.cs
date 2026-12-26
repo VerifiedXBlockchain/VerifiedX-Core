@@ -145,13 +145,14 @@ namespace VerifiedXCore.Utilities
         /// <paramref name="name"/> holds; null too where that throws: Data that does not read as an object, or a field that holds an
         /// object or a list. For what a node decides for itself over many transactions. Numbers are converted all the same, so Data
         /// full of them takes nearly as long as built whole: a pass that comes back to the same transactions keeps the answers
-        /// (<see cref="WaitingDataReads"/>).
+        /// (<see cref="WaitingDataReads"/>). A fault of this node's own (it is out of memory) is thrown: it says nothing of the Data.
         /// </summary>
         public static string? TextOf(string? data, string name, string? inner = null)
         {
             if (string.IsNullOrEmpty(data)) return null;
             try
             {
+                BeforeTextReadForTests?.Invoke();
                 using var reader = new JsonTextReader(new StringReader(data)) { DateParseHandling = DateParseHandling.None };
                 if (!NextValue(reader) || reader.TokenType != JsonToken.StartObject) return null;
                 string? text = null;
@@ -175,8 +176,11 @@ namespace VerifiedXCore.Utilities
                 }
                 return ended ? text : null;
             }
-            catch (Exception) { return null; }
+            catch (Exception ex) when (!Data.StateData.IsNodeLocalFault(ex)) { return null; }
         }
+
+        /// <summary>Tests only: runs before <see cref="TextOf"/> reads a field.</summary>
+        internal static Action? BeforeTextReadForTests;
 
         /// <summary>Moves to the next token; false at the end of the text. A constructor without a name is refused, as when it is built.</summary>
         private static bool Next(JsonTextReader reader)

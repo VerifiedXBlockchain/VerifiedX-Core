@@ -107,14 +107,18 @@ namespace VerifiedXCore.Utilities
         /// Reads and keeps what a producer asks of its whole pool of one transaction, as it comes to wait in this node: from a
         /// peer, from this node itself, or left in the pool when the node last stopped. Read when it is first asked, a producer
         /// whose turn comes after the pool has filled would read every one of them for that block. Likewise what the look-ups for
-        /// copies ask of every waiting transaction of a kind.
+        /// copies ask of every waiting transaction of a kind. What this node can not read just now is read when it is asked.
         /// </summary>
         internal static void ReadAhead(Transaction tx)
         {
-            ReserveCallOf(tx);
-            if (tx.TransactionType == TransactionType.RESERVE) VerifiedXCore.Services.SameBlockDebitGuard.WaitingReserveCalls.Of(tx);
-            VerifiedXCore.Data.TransactionData.ClaimOf(tx);
-            VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.ReadAhead(tx);
+            try
+            {
+                ReserveCallOf(tx);
+                if (tx.TransactionType == TransactionType.RESERVE) VerifiedXCore.Services.SameBlockDebitGuard.WaitingReserveCalls.Of(tx);
+                VerifiedXCore.Data.TransactionData.ClaimOf(tx);
+                VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.ReadAhead(tx);
+            }
+            catch (Exception ex) when (VerifiedXCore.Data.StateData.IsNodeLocalFault(ex)) { }
         }
 
         /// <summary>Whether a RESERVE row is a Recover(): for a row of the pool from its facts, otherwise as ReserveCallOf reads it.</summary>
