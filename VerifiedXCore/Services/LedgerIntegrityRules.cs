@@ -3519,8 +3519,8 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// How old a withdrawal request may be in a key holder's block. An automatic rewind reaches at most the oldest
-        /// snapshot (about a thousand blocks), and the validator that holds the request gives up after three days
-        /// (SignedRequestCarry.GiveUpSeconds): past this a signed request is as expired as any other transaction.
+        /// snapshot (about a thousand blocks), and the validator that holds the request tells its operator after three days
+        /// (SignedRequestCarry.ReportAfterSeconds): past this a signed request is as expired as any other transaction.
         /// </summary>
         public const long AgedRequestMaxAgeSeconds = 4 * 24 * 60 * 60;
 

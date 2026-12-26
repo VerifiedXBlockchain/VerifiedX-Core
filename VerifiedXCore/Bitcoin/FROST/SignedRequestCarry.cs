@@ -17,9 +17,14 @@ namespace VerifiedXCore.Bitcoin.FROST
     /// out: the Bitcoin transaction stays payable whatever this chain does, so the request must stand on the chain the
     /// node ends up on, or its escrow is given back as if nothing had been paid. The request is the requester's own
     /// signed transaction; it is put back in the mempool, as a node does with what a replaced block held, and mined
-    /// again by the ordinary rules. A validator's rule, not a block's: a node that gave no share holds nothing.
-    /// A vault's re-key goes the same way on every validator: Bitcoin may already have been paid to the key it made (a
-    /// sweep, a fee bump's change, a released coin), and only a chain that records that key can move it again.
+    /// again by the ordinary rules. A validator's rule, not a block's: a node that gave no share holds nothing. Where the
+    /// removed block carried the booking of its payment instead (<see cref="TransactionType.VBTC_V2_PAYMENT_BOOKED"/>), the
+    /// request the booking carries is held, and its payment is booked again.
+    /// A vault's re-key goes the same way on every node: Bitcoin may already have been paid to the key it made (a sweep, a
+    /// fee bump's change, a released coin), and only a chain that records that key can move it again. It is held until one
+    /// does. The creation of a vault whose key this node has a share of is kept as well, but not sent again: people may
+    /// have paid Bitcoin to its address. While either is held, the clean-up of abandoned shares leaves its key's alone
+    /// (<see cref="HeldKeys"/>).
     /// </summary>
     public static class SignedRequestCarry
     {
@@ -32,7 +37,15 @@ namespace VerifiedXCore.Bitcoin.FROST
             public long HeldAt { get; set; }
             public int Attempts { get; set; }
             public string LastRefusal { get; set; } = string.Empty;
+            /// <summary>Whether the operator was told that this is not back on the chain after <see cref="ReportAfterSeconds"/>; it stays held.</summary>
+            public bool Reported { get; set; }
         }
+
+        /// <summary>
+        /// Taken where a row is held and where one is let go or written back by a pass: a rewind that holds a row while a pass
+        /// judges it, against the state the rewind is about to take away, had it deleted under it.
+        /// </summary>
+        private static readonly object Gate = new();
 
         public const string CollectionName = "rsrv_frost_signed_requests_carried";
 
@@ -61,8 +74,47 @@ namespace VerifiedXCore.Bitcoin.FROST
             try { return JsonConvert.DeserializeObject<Transaction>(row.TxJson); } catch { return null; }
         }
 
-        /// <summary>How long a request is held before this validator stops trying to put it back and reports it.</summary>
-        internal const long GiveUpSeconds = 3 * 24 * 60 * 60;
+        /// <summary>
+        /// How long a request or a re-key is held before the operator is told that the chain has not taken it back. It is tried
+        /// on: the payment this validator signed may confirm on Bitcoin at any time after, and is booked then. Only while
+        /// payments are not booked yet (<see cref="Globals.OrphanedPaymentBookingHeight"/>) a request is let go after it.
+        /// </summary>
+        internal const long ReportAfterSeconds = 3 * 24 * 60 * 60;
+
+        /// <summary>The id a held re-key's or vault creation's key shares are filed under, and the group key where the transaction's own fields name it.</summary>
+        private static (string Uid, string? GroupKey) KeyOf(Transaction tx, long height)
+        {
+            if (tx.TransactionType != TransactionType.VBTC_V2_VAULT_REKEY) return (LedgerIntegrityRules.CreatedContractUid(tx, height) ?? "", null);
+            var proof = VerifiedXCore.Bitcoin.Attestation.BtcRekey.TryParse(tx.Data, out var rekey, out _) && rekey != null ? FrostDkgAttestation.ParseProof(rekey.DKGProof) : null;
+            return (proof?.ContractUID ?? "", proof?.GroupPublicKey);
+        }
+
+        /// <summary>
+        /// The transaction a row holds with all a pass needs of it: its hash and, for one held for its key, that key's id. Null
+        /// when it cannot be read back: such a row says nothing about what it is held for, so it is never let go.
+        /// </summary>
+        private static Transaction? ReadBack(Carried row) =>
+            TransactionOf(row) is { } tx && !string.IsNullOrEmpty(tx.Hash)
+            && (tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_REQUEST || KeyOf(tx, row.RemovedAtHeight).Uid != "") ? tx : null;
+
+        /// <summary>
+        /// The keys whose shares are not abandoned while what made them is held here: those of re-keys and vault creations a
+        /// rewind removed, each with its vault. Throws when the store or a row cannot be read, so nothing is taken for
+        /// abandoned then.
+        /// </summary>
+        internal static List<(string Uid, string? GroupKey, string Vault)> HeldKeys()
+        {
+            var c = Coll() ?? throw new System.IO.IOException("the vBTC store is not open");
+            var keys = new List<(string Uid, string? GroupKey, string Vault)>();
+            foreach (var row in c.FindAll().ToList())
+            {
+                var tx = ReadBack(row) ?? throw new System.IO.InvalidDataException($"held transaction {row.TxHash} cannot be read back");
+                if (tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_REQUEST) continue;
+                var (uid, groupKey) = KeyOf(tx, row.RemovedAtHeight);
+                keys.Add((uid, groupKey, VerifiedXCore.Bitcoin.Attestation.BtcRekey.TryParse(tx.Data, out var rekey, out _) && rekey != null ? rekey.ContractUID : uid));
+            }
+            return keys;
+        }
 
         /// <summary>
         /// Whether a transaction past the age limit stays in this node's mempool: a withdrawal request held here, once a key
@@ -100,9 +152,36 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>
-        /// Holds the withdrawal requests in <paramref name="removed"/> that this validator gave a share for, before the
-        /// blocks go. Returns how many were held. Throws when a request cannot be saved or the evidence cannot be read:
-        /// the caller must not remove the blocks then, or a signed-for request would be lost with them.
+        /// What is held when <paramref name="tx"/> goes with its block, and how the log names it; null when nothing is. A
+        /// withdrawal request this validator gave a share for, the same request when what goes is the booking of its payment
+        /// (once booked it is held no longer, and a booking is made from the held request alone), a vault's re-key (on every
+        /// node: one started to go back to a block has not read yet that it validates, and one that stopped validating still
+        /// has its shares), and a creation whose key this node has a share of.
+        /// </summary>
+        private static (Transaction Kept, string Name)? KeptOf(Transaction? tx, long height)
+        {
+            if (tx == null || string.IsNullOrEmpty(tx.Hash)) return null;
+            switch (tx.TransactionType)
+            {
+                case TransactionType.VBTC_V2_VAULT_REKEY:
+                    return (tx, $"Vault re-key {tx.Hash}");
+                case TransactionType.VBTC_V2_WITHDRAWAL_REQUEST:
+                    return SignedFor(tx.Hash) ? (tx, $"Withdrawal request {tx.Hash}, which this validator signed for,") : null;
+                case TransactionType.VBTC_V2_PAYMENT_BOOKED:
+                    return VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.TryParse(tx.Data, out var booking, out _)
+                        && VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.RequestOf(booking!) is { } request && !string.IsNullOrEmpty(request.Hash) && SignedFor(request.Hash)
+                        ? (request, $"The booking of withdrawal request {request.Hash}, which this validator signed for,") : null;
+                default:
+                    return LedgerIntegrityRules.CreatedContractUid(tx, height) is { } created && Models.FrostValidatorKeyStore.FiledUnder(created).Exists()
+                        ? (tx, $"The creation {tx.Hash} of vault {created}, whose key this node has a share of,") : null;
+            }
+        }
+
+        /// <summary>
+        /// Holds what <see cref="KeptOf"/> names in <paramref name="removed"/>, before the blocks go: from now on for its whole
+        /// time, also what is held from before. Returns how many were held. Throws when one cannot be saved or the evidence
+        /// cannot be read: the caller must not remove the blocks then, or a signed-for request would be lost with them.
+        /// Every path that removes blocks which can carry one of these goes through <see cref="HoldAbove"/>.
         /// </summary>
         public static int Hold(IEnumerable<Block> removed)
         {
@@ -112,29 +191,41 @@ namespace VerifiedXCore.Bitcoin.FROST
             {
                 foreach (var tx in block.Transactions ?? new List<Transaction>())
                 {
-                    if (tx?.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY && !string.IsNullOrEmpty(tx.Hash) && !string.IsNullOrEmpty(Globals.ValidatorAddress))
+                    if (KeptOf(tx, block.Height) is not { } keep) continue;
+                    var hash = keep.Kept.Hash;
+                    lock (Gate)
                     {
-                        var kept = c.FindOne(x => x.TxHash == tx.Hash) ?? new Carried { TxHash = tx.Hash, HeldAt = TimeUtil.GetTime() };
-                        kept.TxJson = JsonConvert.SerializeObject(tx);
-                        kept.RemovedAtHeight = block.Height;
-                        if (kept.Id == 0) c.Insert(kept); else c.Update(kept);
-                        held++;
-                        LogUtility.Log($"Vault re-key {tx.Hash} in block {block.Height} goes with the block; it is held to be put back in the mempool.", "SignedRequestCarry.Hold()");
-                        continue;
+                        var row = c.FindOne(x => x.TxHash == hash) ?? new Carried { TxHash = hash };
+                        row.TxJson = JsonConvert.SerializeObject(keep.Kept);
+                        row.RemovedAtHeight = block.Height;
+                        row.HeldAt = TimeUtil.GetTime();
+                        row.Reported = false;
+                        if (row.Id == 0) c.Insert(row); else c.Update(row);
                     }
-                    if (tx?.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_REQUEST || string.IsNullOrEmpty(tx.Hash)) continue;
-                    if (!SignedFor(tx.Hash)) continue;
-                    var row = c.FindOne(x => x.TxHash == tx.Hash) ?? new Carried { TxHash = tx.Hash, HeldAt = TimeUtil.GetTime() };
-                    row.TxJson = JsonConvert.SerializeObject(tx);
-                    row.RemovedAtHeight = block.Height;
-                    if (row.Id == 0) c.Insert(row); else c.Update(row);
                     held++;
-                    var line = $"Withdrawal request {tx.Hash} in block {block.Height}, which this validator signed for, goes with the block; it is held to be put back in the mempool.";
+                    var line = $"{keep.Name} in block {block.Height} goes with the block; it is held.";
                     LogUtility.Log(line, "SignedRequestCarry.Hold()");
                     ConsoleWriterService.Output(line);
                 }
             }
             return held;
+        }
+
+        /// <summary>
+        /// <see cref="Hold"/> for the stored blocks above <paramref name="height"/>, which are about to be removed. Ten heights
+        /// a query: one over all of them keeps every page it reads until it ends, and an operator may go back a long way.
+        /// </summary>
+        public static int HoldAbove(long height)
+        {
+            var blocks = Block.GetBlocks();
+            IEnumerable<Block> Above()
+            {
+                var top = blocks.FindOne(Query.All(nameof(Block.Height), Query.Descending))?.Height ?? -1;
+                for (var from = height + 1; from <= top; from += 10)
+                    foreach (var block in blocks.Find(DbQuery.Between(nameof(Block.Height), from, from + 9)).ToList())
+                        yield return block;
+            }
+            return Hold(Above());
         }
 
         /// <summary>
@@ -175,9 +266,9 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         /// <summary>
         /// One pass over the held requests: one not on this chain is put back in the mempool and sent on; one that stands
-        /// on this chain again is let go; one the chain can no longer take (before Globals.VreeActivationHeight, its
-        /// timestamp past the age a block accepts; after it, held for <see cref="GiveUpSeconds"/> without being mined) is
-        /// let go with the loss named, for the operator. Returns the hashes put back this pass.
+        /// on this chain again is let go. While payments are not booked yet, one the chain can no longer take (its timestamp past
+        /// the age a block accepts, or held for <see cref="ReportAfterSeconds"/> without being mined) is let go with the loss
+        /// named, for the operator; from then on it stays held, and the operator is told. Returns the hashes put back this pass.
         /// </summary>
         public static async Task<List<string>> ResubmitDueAsync()
         {
@@ -197,13 +288,52 @@ namespace VerifiedXCore.Bitcoin.FROST
             return put;
         }
 
+        /// <summary>
+        /// Lets a row go when <paramref name="over"/> says so, and says whether it did. Not while a restore runs, which holds
+        /// first and then takes away the state the answer is read from, and not a row held again since this pass read it.
+        /// </summary>
+        private static bool LetGo(ILiteCollection<Carried> c, Carried row, Func<bool> over)
+        {
+            lock (Gate) return !SnapshotRestoreUtility.IsRestoreRunning && AsRead(c, row) && over() && c.Delete(row.Id);
+        }
+
+        /// <summary>Whether a row is as this pass read it: not held again since.</summary>
+        private static bool AsRead(ILiteCollection<Carried> c, Carried row) => c.FindById(row.Id)?.HeldAt == row.HeldAt;
+
+        /// <summary>
+        /// Writes down a try that did not put <paramref name="name"/> back. The operator is told once, when it is
+        /// <paramref name="overdue"/>; from then on only a new reason is logged, as it may be held for months.
+        /// </summary>
+        private static void NotPutBack(ILiteCollection<Carried> c, Carried row, string name, string? why, bool overdue, string atStake)
+        {
+            var (told, sameReason) = (row.Reported, string.Equals(row.LastRefusal, why ?? string.Empty, StringComparison.Ordinal));
+            row.Attempts++;
+            row.LastRefusal = why ?? string.Empty;
+            row.Reported |= overdue;
+            lock (Gate) if (AsRead(c, row)) c.Update(row);
+            if (row.Reported && !told)
+            {
+                var line = $"{name} (removed with block {row.RemovedAtHeight}) is not back on this chain after {ReportAfterSeconds / 86400} days ({why}). {atStake} It stays held and is tried on. Operator attention required.";
+                ErrorLogUtility.LogError(line, "SignedRequestCarry.ResubmitDueAsync()");
+                ConsoleWriterService.Output(line);
+            }
+            else if (!told || !sameReason)
+                LogUtility.Log($"{name} not put back yet ({why}); attempt {row.Attempts}.", "SignedRequestCarry.ResubmitDueAsync()");
+        }
+
         private static async Task ResubmitAsync(ILiteCollection<Carried> c, Carried row, List<string> put)
         {
-            var tx = TransactionOf(row);
-            if (tx == null || string.IsNullOrEmpty(tx.Hash))
+            var tx = ReadBack(row);
+            if (tx == null)
             {
-                c.Delete(row.Id);
-                ErrorLogUtility.LogError($"Held withdrawal request {row.TxHash} could not be read back; it is dropped.", "SignedRequestCarry.ResubmitDueAsync()");
+                // Dropped, nothing would say any more that a key's shares are held for it (HeldKeys). Another rewind that holds
+                // it again writes it anew.
+                if (row.Reported) return;
+                row.Reported = true;
+                lock (Gate) if (AsRead(c, row)) c.Update(row);
+                var unread = $"Held transaction {row.TxHash} (removed with block {row.RemovedAtHeight}) cannot be read back. It stays held, and no key share is cleaned up while it does. Operator attention required.";
+                ErrorLogUtility.LogError(unread, "SignedRequestCarry.ResubmitDueAsync()");
+                ConsoleWriterService.Output(unread);
                 return;
             }
             if (tx.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY)
@@ -211,24 +341,32 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if (await ResubmitRekeyAsync(c, row, tx) is { } sent) put.Add(sent);
                 return;
             }
+            if (tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_REQUEST)
+            {
+                // A vault's creation: held for its key's shares until the chain has the vault's key again.
+                var (uid, _) = KeyOf(tx, row.RemovedAtHeight);
+                if (LetGo(c, row, () => VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.ScriptRowForVault(uid) != null))
+                    LogUtility.Log($"The creation {tx.Hash} of vault {uid} (removed with block {row.RemovedAtHeight}) stands on this chain again; no longer held.", "SignedRequestCarry.ResubmitDueAsync()");
+                return;
+            }
             // Held until it stands on every vault it withdraws from: mined again, or each vault's part booked.
             var vaults = VerifiedXCore.Bitcoin.Services.VBTCService.GetVbtcV2WithdrawalOutflows(tx, asWritten: true).Select(o => o.ScUid).Distinct(StringComparer.Ordinal).ToList();
-            var standing = vaults.Select(v => VBTCWithdrawalRequest.GetByTransactionHash(tx.Hash, v)).ToList();
-            if (standing.Count > 0 && standing.All(r => r != null && r.RequestBlockHeight > 0))
+            bool Stands() => vaults.Count > 0 && vaults.All(v => VBTCWithdrawalRequest.GetByTransactionHash(tx.Hash, v)?.RequestBlockHeight > 0);
+            if (Stands())
             {
-                c.Delete(row.Id);
-                LogUtility.Log($"Withdrawal request {tx.Hash} stands on this chain again at block {standing.Max(r => r!.RequestBlockHeight)}; no longer held.", "SignedRequestCarry.ResubmitDueAsync()");
+                if (LetGo(c, row, Stands))
+                    LogUtility.Log($"Withdrawal request {tx.Hash} stands on this chain again; no longer held.", "SignedRequestCarry.ResubmitDueAsync()");
                 return;
             }
             var pool = TransactionData.GetPool();
-            var heldTooLong = TimeUtil.GetTime() - row.HeldAt > GiveUpSeconds;
+            var heldTooLong = TimeUtil.GetTime() - row.HeldAt > ReportAfterSeconds;
             if (!heldTooLong && pool.FindOne(x => x.Hash == tx.Hash) != null)
             {
                 if (ConsensusData.DateTextRefusal(tx) == null || GoesBackAsMined(tx)) return;
                 pool.DeleteManySafe(x => x.Hash == tx.Hash); // no block takes it any more: out, so its payment can be booked
             }
 
-            var (ok, why) = heldTooLong ? (false, $"held for more than {GiveUpSeconds / 3600} hours without being mined") : await TransactionValidatorService.VerifyTX(tx);
+            var (ok, why) = heldTooLong ? (false, $"held for more than {ReportAfterSeconds / 3600} hours without being mined") : await TransactionValidatorService.VerifyTX(tx);
             if (ok)
             {
                 // Rated as the pool rates what it takes, or this node would never propose it.
@@ -243,7 +381,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 put.AddRange(booked.Select(b => b.Hash));
                 row.Attempts++;
                 row.LastRefusal = why ?? string.Empty;
-                c.Update(row);
+                lock (Gate) if (AsRead(c, row)) c.Update(row);
                 LogUtility.Log($"Withdrawal request {tx.Hash} (removed with block {row.RemovedAtHeight}) could not be mined again ({why}); its payment is booked against its requester in {string.Join(", ", booked.Select(b => b.Hash))}.", "SignedRequestCarry.ResubmitDueAsync()");
                 return;
             }
@@ -254,71 +392,60 @@ namespace VerifiedXCore.Bitcoin.FROST
                 LogUtility.Log($"Withdrawal request {tx.Hash} (removed with block {row.RemovedAtHeight}) is back in the mempool.", "SignedRequestCarry.ResubmitDueAsync()");
                 return;
             }
-            if (heldTooLong || await TransactionData.IsTxTimestampStale(tx))
+            var paid = string.Join(", ", FrostSignedWithdrawalEvidence.AllFor(tx.Hash).Select(e => $"{e.ScUID}: Bitcoin {e.BtcTxId}"));
+            var atStake = $"This validator signed its payment ({paid}), which may be paid while the request's escrow is not debited on this chain.";
+            // Neither its age nor the time it was held ends the hold once payments are booked: a request no block takes is booked
+            // when its payment is reported, which Bitcoin or a branch may still have to do. Before that height nothing would.
+            if (!VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.Active(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight)
+                && (heldTooLong || await TransactionData.IsTxTimestampStale(tx)))
             {
-                c.Delete(row.Id);
-                var paid = string.Join(", ", FrostSignedWithdrawalEvidence.AllFor(tx.Hash).Select(e => $"{e.ScUID}: Bitcoin {e.BtcTxId}"));
-                var line = $"Withdrawal request {tx.Hash} (removed with block {row.RemovedAtHeight}) could not be put back on this chain ({why}). " +
-                           $"This validator signed its payment ({paid}), which may be paid while the request's escrow is not debited on this chain. Operator attention required.";
+                if (!LetGo(c, row, () => !Stands())) return;
+                var line = $"Withdrawal request {tx.Hash} (removed with block {row.RemovedAtHeight}) could not be put back on this chain ({why}). {atStake} Operator attention required.";
                 ErrorLogUtility.LogError(line, "SignedRequestCarry.ResubmitDueAsync()");
                 ConsoleWriterService.Output(line);
                 return;
             }
-            row.Attempts++;
-            row.LastRefusal = why ?? string.Empty;
-            c.Update(row);
-            LogUtility.Log($"Withdrawal request {tx.Hash} not put back yet ({why}); attempt {row.Attempts}.", "SignedRequestCarry.ResubmitDueAsync()");
+            NotPutBack(c, row, $"Withdrawal request {tx.Hash}", why, heldTooLong, atStake);
         }
 
         /// <summary>
         /// A held re-key: let go once the key it made is recorded on this chain (mined again, or recorded beside the current
         /// key as made on another branch, Globals.SiblingKeyHeight), otherwise put back in the mempool and sent on until it
-        /// is, for <see cref="GiveUpSeconds"/>. It names no sender and carries no fee, and its ceremony proof is what it is
-        /// judged by, so it is sent again under a new time: the mempool and blocks refuse a transaction past the age limit.
-        /// Returns the hash put back, or null.
+        /// is, however long that takes: the chain can take it once the key it was made for is replaced, which may be months
+        /// on. After <see cref="ReportAfterSeconds"/> the operator is told, once. It names no sender and carries no fee, and its
+        /// ceremony proof is what it is judged by, so it is sent again under a new time: the mempool and blocks refuse a
+        /// transaction past the age limit. Returns the hash put back, or null.
         /// </summary>
         private static async Task<string?> ResubmitRekeyAsync(ILiteCollection<Carried> c, Carried row, Transaction held)
         {
-            var keyUid = VerifiedXCore.Bitcoin.Attestation.BtcRekey.TryParse(held.Data, out var rekey, out _) && rekey != null
-                ? FrostDkgAttestation.ParseProof(rekey.DKGProof)?.ContractUID : null;
+            var keyUid = KeyOf(held, row.RemovedAtHeight).Uid;
             var scripts = VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Db?.GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow>(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts);
-            if (string.IsNullOrEmpty(keyUid) || scripts?.Exists(x => x.KeyUID == keyUid) == true)
+            bool Recorded() => scripts?.Exists(x => x.KeyUID == keyUid) == true;
+            if (Recorded())
             {
-                c.Delete(row.Id);
-                LogUtility.Log($"Vault re-key {held.Hash} (removed with block {row.RemovedAtHeight}): its key {keyUid} is recorded on this chain; no longer held.", "SignedRequestCarry.ResubmitDueAsync()");
+                if (LetGo(c, row, Recorded))
+                    LogUtility.Log($"Vault re-key {held.Hash} (removed with block {row.RemovedAtHeight}): its key {keyUid} is recorded on this chain; no longer held.", "SignedRequestCarry.ResubmitDueAsync()");
                 return null;
             }
-            // Held past GiveUpSeconds it is let go, unless the chain takes it now (tried once more first: a key a set named
-            // before the last made becomes takeable only once its move finishes, BtcVaultKeys.SiblingTarget), or it is still
-            // waiting for that move (BtcVaultKeys.HeldForItsMove): either way the Bitcoin paid to its key is not left waiting
-            // for an operator.
-            var givingUp = TimeUtil.GetTime() - row.HeldAt > GiveUpSeconds && !VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.HeldForItsMove(rekey!);
+            // Held past ReportAfterSeconds the operator is told that its key is not recorded, unless it is only waiting for its move
+            // (BtcVaultKeys.HeldForItsMove). It stays held either way: let go, its key's shares would count as abandoned and
+            // its ceremony proof would be gone, and the Bitcoin paid to its key with them.
+            VerifiedXCore.Bitcoin.Attestation.BtcRekey.TryParse(held.Data, out var rekey, out _);
+            var overdue = TimeUtil.GetTime() - row.HeldAt > ReportAfterSeconds && !VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.HeldForItsMove(rekey!);
             var pool = TransactionData.GetPool();
             var data = held.Data;
-            if (!givingUp && pool.Exists(x => x.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY && x.Data == data)) return null;
+            if (pool.Exists(x => x.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY && x.Data == data)) return null;
 
             var tx = VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.Create(TransactionType.VBTC_V2_VAULT_REKEY, data);
             var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
-            if (ok && pool.Exists(x => x.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY && x.Data == data)) return null;   // already in, and takeable
             if (ok)
             {
                 tx.TransactionRating = await TransactionRatingService.GetTransactionRating(tx);
                 if (!MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason)) { why = reason; ok = false; }
             }
-            if (!ok && givingUp)
-            {
-                c.Delete(row.Id);
-                var line = $"Vault re-key {held.Hash} of {rekey!.ContractUID} (removed with block {row.RemovedAtHeight}) could not be recorded on this chain ({why}). Bitcoin paid to its key {keyUid} is not the vault's here. Operator attention required.";
-                ErrorLogUtility.LogError(line, "SignedRequestCarry.ResubmitDueAsync()");
-                ConsoleWriterService.Output(line);
-                return null;
-            }
             if (!ok)
             {
-                row.Attempts++;
-                row.LastRefusal = why ?? string.Empty;
-                c.Update(row);
-                LogUtility.Log($"Vault re-key {held.Hash} not put back yet ({why}); attempt {row.Attempts}.", "SignedRequestCarry.ResubmitDueAsync()");
+                NotPutBack(c, row, $"Vault re-key {held.Hash} of {rekey!.ContractUID}", why, overdue, $"Bitcoin paid to its key {keyUid} is not the vault's here until it is.");
                 return null;
             }
             try { await Broadcast(tx); } catch (Exception ex) { LogUtility.Log($"Sending held vault re-key {tx.Hash} on failed: {ex.Message}", "SignedRequestCarry.ResubmitDueAsync()"); }
