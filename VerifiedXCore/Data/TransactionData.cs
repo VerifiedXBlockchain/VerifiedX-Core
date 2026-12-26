@@ -1283,11 +1283,14 @@ namespace VerifiedXCore.Data
                     PrecheckingForTests?.Invoke(tx);
                 // The full check can use a downloaded block's clock. Even after the lane's
                 // precheck time is spent, a local proposal must keep the recovery deadline.
-                var refusal = precheck.PaymentRefusal(facts) ?? (judgeDeath ? precheck.DeadReason(tx, facts)
+                var shared = precheck.PaymentRefusal(facts);
+                var refusal = shared ?? (judgeDeath ? precheck.DeadReason(tx, facts)
                     : MempoolEvictionUtility.RecoveryPastDeadline(tx, facts) ? "Recover request has expired." : null);
                 if (refusal is { } dead)
                 {
-                    facts.Dead(dead);
+                    // A refusal learned from another payment belongs to this proposal alone,
+                    // including when the removal allowance leaves this row in the pool.
+                    if (shared == null) facts.Dead(dead);
                     lastDeadReason = dead; // logged as it is removed (RemoveDead)
                     return ProposalPrecheck.Verdict.Dead;
                 }
@@ -1384,7 +1387,7 @@ namespace VerifiedXCore.Data
             // that nothing else uses (MempoolSizeUtility.MinRemovalsPerBlock always, then up to MaxRemovalsPerBlock or
             // RemovalMsPerBlock). They count for nobody meanwhile: a candidate is judged beside what the proposal took of its
             // sender only (DoubleSpendReplayCheck). Those the allowance does not reach stay for a later proposal, their verdict
-            // kept with their facts while this tip stands.
+            // kept with their facts while this tip stands unless learned from another payment.
             var deadRows = new List<(Transaction Tx, string Reason)>();
             var leftThePool = new List<string?>(); // senders of rows this proposal removed unmined
             void RemoveDead()

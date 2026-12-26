@@ -276,17 +276,18 @@ namespace VerifiedXCore.Tests
         [InlineData("Sale_Complete()")]
         [InlineData("M_Sale_Complete()")]
         [InlineData("Burn()")]
-        public void VaultReadingPayments_UseTheRestLaneEvenWhenTheyReadNoCode(string function)
+        public void VaultReadingPayments_LeaveTheOrdinarySendInItsOwnLane(string function)
         {
             var old = Globals.StoredBodyReadCountHeight;
             try
             {
                 Globals.StoredBodyReadCountHeight = long.MaxValue;
                 var payment = OtherSend(0);
+                payment.TransactionRating = TransactionRating.A;
                 var reads = TokenCall(Funded(), "a:1", _otherAddress, TimeUtil.GetTime(), TransactionType.TX, function);
                 var cut = new MempoolSizeUtility.BlockCut(new List<Transaction> { reads, payment });
-                Assert.Equal(MempoolSizeUtility.Lane.Payments, cut.LaneOf(payment));
-                Assert.Equal(MempoolSizeUtility.Lane.Rest, cut.LaneOf(reads));
+                Assert.Same(payment, Assert.Single(cut.Order(MempoolSizeUtility.Lane.Payments)));
+                Assert.Same(reads, Assert.Single(cut.Order(MempoolSizeUtility.Lane.Rest)));
             }
             finally { Globals.StoredBodyReadCountHeight = old; }
         }

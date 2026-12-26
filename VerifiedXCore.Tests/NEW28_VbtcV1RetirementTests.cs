@@ -123,6 +123,7 @@ namespace VerifiedXCore.Tests
             {
                 Globals.VaultBurnRuleHeight = 1;
                 var checks = 0;
+                var facts = new List<CandidateFacts>();
                 var uid = burn ? V2 : V1;
                 var function = burn ? "Burn()" : "TokenTransfer()";
                 foreach (var sender in new[] { _owner, _other })
@@ -140,11 +141,14 @@ namespace VerifiedXCore.Tests
                     tx.TransactionRating = TransactionRating.A;
                     Assert.NotNull(TransactionData.GetPool().InsertSafe(tx));
                     MempoolEvictionUtility.NoteInserted(tx);
+                    facts.Add(CandidateFacts.Of(tx));
                 }
                 TransactionData.FullCheckingForTests = _ => checks++;
                 Assert.Empty(await TransactionData.ProcessTxPool());
                 Assert.Empty(TransactionData.GetPool().FindAll());
                 Assert.Equal(1, checks);
+                // Removal can be deferred. Even the original facts must not retain a shared refusal.
+                Assert.All(facts, f => Assert.Null(f.DeadAtThisTip()));
             }
             finally
             {
