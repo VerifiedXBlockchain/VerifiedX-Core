@@ -33,7 +33,8 @@ namespace VerifiedXCore.Data
 
             /// <summary>
             /// Whether a store's engine failed at a query. What a catch made of that is not kept either way before a block is taken: a
-            /// guard that passed by it may refuse the block on the other nodes. Not at a read of this node's own (<see cref="ReadingOwnRecord"/>).
+            /// guard that passed by it may refuse the block on the other nodes. While one is applied, a step that went on without its
+            /// row left out what it writes. Not at a read of this node's own (<see cref="ReadingOwnRecord"/>).
             /// </summary>
             public bool StoreFailed { get; private set; }
 
@@ -63,8 +64,9 @@ namespace VerifiedXCore.Data
 
         /// <summary>
         /// Until disposed, this thread reads what this node keeps for itself, in a reader that has an answer for when it cannot be read
-        /// which a node may go on with. What the engine throws there is then noted in no watch: a damaged row stays damaged, and the node
-        /// would take no block any more, or count the state as cut short that each block after it wrote in full.
+        /// which a node may go on with. A row that cannot be read there, by the engine or by the mapper, is then noted in no watch: a
+        /// damaged row stays damaged, and the node would take no block any more, or count the state as cut short that each block after it
+        /// wrote in full.
         /// </summary>
         internal static OwnRecord ReadingOwnRecord() => new(true);
 
@@ -93,13 +95,14 @@ namespace VerifiedXCore.Data
                     _ = new NodeStateFaultException($"this node's store had no room for a query: {e.Exception.Message}", e.Exception);
                     return;
                 }
+                if (_ownRecords > 0) return; // its reader has an answer for it
                 // What the mapper throws for a row it cannot build (a value that does not convert, a shape that does not fit the
                 // class), and whatever the engine throws at a query, a failed read of the disk too. Both throw what is the
                 // runtime's or LiteDB's own; the stack, which costs more, is looked at for nothing else.
                 var library = e.Exception.GetType().Assembly;
                 if (library != typeof(Exception).Assembly && library != typeof(LiteDB.LiteException).Assembly) return;
                 var stack = new System.Diagnostics.StackTrace(1, false); // from what threw on, without this method
-                var failed = _ownRecords == 0 && StateData.IsStoreQueryFailure(e.Exception, stack);
+                var failed = StateData.IsStoreQueryFailure(e.Exception, stack);
                 if (!failed && !StateData.IsStoreDecodeFailure(stack)) return;
                 if (failed) Watch.Current.Value.NoteStoreFailed();
                 _ = new NodeStateFaultException($"a stored row could not be read on this node: {e.Exception.Message}", e.Exception);

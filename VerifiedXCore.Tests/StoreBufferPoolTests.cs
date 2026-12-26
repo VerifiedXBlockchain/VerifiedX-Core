@@ -277,7 +277,7 @@ namespace VerifiedXCore.Tests
             for (int at; (at = bytes.AsSpan().IndexOf(mark)) >= 0; damaged++) bytes[at] = 0x55; // of no type there is
             Assert.True(damaged > 0);
             File.WriteAllBytes(path, bytes);
-            db = new LiteDatabase(new StoreRoom(new LiteDB.Engine.LiteEngine(new LiteDB.Engine.EngineSettings { Filename = path })));
+            db = new LiteDatabase(new StoreRoom(new LiteDB.Engine.LiteEngine(new LiteDB.Engine.EngineSettings { Filename = path })), db.Mapper);
             store.SetValue(null, db);
             Assert.Throws<NotSupportedException>(() => db.GetCollection(collection).FindById(id));
         }
@@ -333,16 +333,30 @@ namespace VerifiedXCore.Tests
         /// applied in full all the same.
         /// </summary>
         [Theory]
-        [InlineData("the wallet's record of a vault")]
-        [InlineData("the wallet's record of a vault, open again")]
-        [InlineData("a bridge lock's record")]
-        [InlineData("a bridge lock's record, unlocked")]
-        [InlineData("a transaction's status")]
-        [InlineData("the queue of votes")]
-        public async Task ADamagedRecordOfThisNodesOwn_LeavesTheApplyWhole(string which)
+        [InlineData("the wallet's record of a vault", false)]
+        [InlineData("the wallet's record of a vault", true)]
+        [InlineData("the wallet's record of a vault, open again", false)]
+        [InlineData("the wallet's record of a vault, open again", true)]
+        [InlineData("a bridge lock's record", false)]
+        [InlineData("a bridge lock's record", true)]
+        [InlineData("a bridge lock's record, unlocked", false)]
+        [InlineData("a bridge lock's record, unlocked", true)]
+        [InlineData("a transaction's status", false)]
+        [InlineData("a transaction's status", true)]
+        [InlineData("the queue of votes", false)]
+        [InlineData("the queue of votes", true)]
+        public async Task ADamagedRecordOfThisNodesOwn_LeavesTheApplyWhole(string which, bool misshapen)
         {
             await Start();
             var paid = new VBTCWithdrawalRequest { SmartContractUID = Vault, TransactionHash = "t1", RequestorAddress = "xA", BTCDestination = "b" };
+        /// <summary>Leaves one stored row readable for the engine, with a text where its class has a number: the mapper fails at it from here on.</summary>
+        internal static void Misshape(LiteDatabase db, string collection, BsonValue id, string number)
+        {
+            var row = db.GetCollection(collection).FindById(id) ?? new BsonDocument { ["_id"] = id };
+            row[number] = "not a number";
+            db.GetCollection(collection).Upsert(row);
+        }
+
             void NoteOnLocalRecord(string step, params object[] with) =>
                 typeof(VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals).GetMethod(step, BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, with);
             var (file, collection, note) = which switch
@@ -359,7 +373,25 @@ namespace VerifiedXCore.Tests
             var store = file == DbContext.RSRV_DB_VBTC ? DbContext.DB_vBTC : file == DbContext.RSRV_DB_WALLET_NAME ? DbContext.DB_Wallet : DbContext.DB_Config;
             if (which == "a transaction's status") store.GetCollection(collection).Insert(new BsonDocument { ["Hash"] = "t1" });
             if (which == "the queue of votes") store.GetCollection(collection).Insert(new BsonDocument { ["RBXAddress"] = "xA" });
-            DamageOnDisk(file, collection, store.GetCollection(collection).FindAll().First()["_id"]);
+            var id = store.GetCollection(collection).FindAll().First()["_id"];
+            if (!misshapen) DamageOnDisk(file, collection, id);
+            else
+            {
+                Misshape(store, collection, id, collection switch
+                {
+                    DbContext.RSRV_VBTC_V2_CONTRACTS => nameof(VBTCContractV2.ProofBlockHeight),
+                    DbContext.RSRV_TRANSACTIONS => nameof(VfxTx.Amount),
+                    DbContext.RSRV_ADJ_BENCH_QUEUE => nameof(AdjVoteInQueue.DateVotingStarted),
+                    _ => nameof(BridgeLockRecord.CreatedAtUtc),
+                });
+                Assert.ThrowsAny<Exception>(() => _ = collection switch
+                {
+                    DbContext.RSRV_VBTC_V2_CONTRACTS => VBTCContractV2.GetDb().FindAll().Count(),
+                    DbContext.RSRV_TRANSACTIONS => TransactionData.GetAll().FindAll().Count(),
+                    DbContext.RSRV_ADJ_BENCH_QUEUE => AdjVoteInQueue.GetAdjVoteInQueue().FindAll().Count(),
+                    _ => BridgeLockRecord.GetCollection().FindAll().Count(),
+                });
+            }
 
             var noted = 0;
             StateData.TxApplyForTests = _ => { note(); noted++; };
@@ -370,22 +402,26 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>As above, for what is read of this node's own when a block carries an election or stands against a term's end.</summary>
-        [Fact]
-        public async Task ADamagedRecordOfThisNodesOwn_IsAnsweredForByItsReader()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ADamagedRecordOfThisNodesOwn_IsAnsweredForByItsReader(bool misshapen)
         {
             await Start();
-            void Answered(string collection, BsonValue id, Action read)
+            void Answered<T>(string collection, BsonValue id, string number, Action read)
             {
-                DamageOnDisk(DbContext.RSRV_DB_CONFIG, collection, id);
+                if (misshapen) Misshape(DbContext.DB_Config, collection, id, number);
+                else DamageOnDisk(DbContext.RSRV_DB_CONFIG, collection, id);
                 using var watch = NodeStateFaultException.Watching();
                 read();
                 Assert.False(watch.StoreFailed, collection);
                 Assert.Null(watch.Seen);
-                Assert.Throws<NotSupportedException>(() => DbContext.DB_Config.GetCollection(collection).FindById(id));
-                Assert.True(watch.StoreFailed, collection); // any other read of it is noted
+                Assert.ThrowsAny<Exception>(() => DbContext.DB_Config.GetCollection<T>(collection).FindById(id));
+                Assert.NotNull(watch.Seen); // any other read of it is noted
+                Assert.Equal(!misshapen, watch.StoreFailed);
             }
-            Answered(VreeElection.ArrivalCollection, 7L, () => Assert.Null(VreeElection.ArrivalAt(7)));
-            Answered("rsrv_finality_accepted", 1, () => Assert.Null(Finality.AcceptedFinalHeight()));
+            Answered<VreeElection.BlockArrival>(VreeElection.ArrivalCollection, 7L, "At", () => Assert.Null(VreeElection.ArrivalAt(7)));
+            Answered<Finality.AcceptedFinalRow>("rsrv_finality_accepted", 1, "Height", () => Assert.Null(Finality.AcceptedFinalHeight()));
         }
 
         private sealed class Row
