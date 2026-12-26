@@ -427,7 +427,8 @@ namespace VerifiedXCore.Services
             // Nobody signs another rung during the hold, and what was collected before it does not ratify one either.
             if (VreeElection.WithinRatifiedHold(CasterMembershipStore.GetCurrent(), view.Epoch.EpochHash, TimeUtil.GetTime()))
                 return;
-            if (await ElectorTurns.TakeTurnAsync(view, self)) return; // the tip may be another now, and so the election
+            // The tip may be another now, and so the election: by the turn, or because the chain went on meanwhile.
+            if (await ElectorTurns.TakeTurnAsync(view, self) || Globals.LastBlock.Hash != view.TipHash) return;
 
             // Rung r starts when r opens by this member's own clock, and r-1 stays open behind it. The signer's tolerance
             // is the signer's: a collector working ahead of the clock would ratify two rungs every time. Rung 0 stays open

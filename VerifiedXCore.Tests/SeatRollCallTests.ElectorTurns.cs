@@ -23,9 +23,10 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Every seat says it is at <paramref name="tips"/> by its place (at this node's tip otherwise) and serves its chain from
-        /// <paramref name="blocks"/>, and this node surveys and takes its turn of the loop. Nobody signs for it unless <paramref name="signs"/>.
+        /// <paramref name="blocks"/>, and this node surveys and takes its turn of the loop; <paramref name="between"/> happens between the two.
+        /// Nobody signs for it unless <paramref name="signs"/>.
         /// </summary>
-        private async Task Turn(Dictionary<int, Shown> tips, IEnumerable<Block> blocks, bool signs = false)
+        private async Task Turn(Dictionary<int, Shown> tips, IEnumerable<Block> blocks, bool signs = false, Func<Task>? between = null)
         {
             var served = blocks.GroupBy(b => b.Hash).ToDictionary(g => g.Key, g => g.First());
             Block? At(int seat, long height)
@@ -39,6 +40,7 @@ namespace VerifiedXCore.Tests
                 Globals.HttpClientFactory = new ClientsOf(NodeHttp.PeerHandlerForTests!);
                 VreeService.HttpGet = _priorVree.Item2;
                 await VreeService.RunSurveyAsync(VreeService.CurrentView()!);
+                if (between != null) await between();
                 await VreeService.TickAsync();
             }, (seat, path, _) =>
                 path == "Health" ? JsonConvert.SerializeObject(tips.TryGetValue(seat, out var t) ? new { t.Height, TipHash = t.Hash, Casting = seat < 5 } : new { Globals.LastBlock.Height, TipHash = Globals.LastBlock.Hash, Casting = seat < 5 })
@@ -232,19 +234,63 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// When more than half of the electors that answer are far ahead the chain goes on elsewhere, and what else brings a node there may do so. A block
-        /// or a few more that some were given are no such sign.
+        /// When a node could not go over in a turn, what else may bring it to where the others are does so in the rest of it: it may be on a dead
+        /// branch too far away for a turn. The next turn begins with nobody moving it, and one that went over is not moved either.
         /// </summary>
         [Theory]
-        [InlineData(2, 712, true)]
-        [InlineData(3, 712, false)]
-        [InlineData(4, 711, true)]
-        public async Task ANodeMostElectorsAreFarAheadOf_IsNotLeftToTheTurns(int ahead, long at, bool decide)
+        [InlineData("the branch is not given", false)]
+        [InlineData("the branch parts too far down", false)]
+        [InlineData("it went over", true)]
+        [InlineData("the elector is on the same block", true)]
+        public async Task ANodeThatCouldNotGoOver_IsNotLeftToTheTurns(string how, bool decide)
         {
-            var (_, theirs) = await Split();
-            TurnOf(5);
-            await Turn(Enumerable.Range(6, ahead).ToDictionary(i => i, _ => new Shown(at, Hex(705))), new[] { theirs });
-            Assert.Equal(decide, ElectorTurns.Decide());
+            Dictionary<int, Shown> tips;
+            var blocks = new List<Block>();
+            if (how == "the branch parts too far down")                                              // nothing is final, and it is eleven blocks up
+            {
+                await NetworkThatEndsTerms();
+                Globals.VreeRungReplaceHeight = Start;
+                await RunCommittee(700, _ => _seats, Honest, Snapshots);
+                TipMade(1_500);
+                for (var i = 0; i < 14; i++) blocks.Add(Above(i == 0 ? Globals.LastBlock : blocks[^1], 1_395 - i * 10));
+                for (var i = 0; i < 11; i++) { var (taken, why) = await Takes(RealBlock(Office, made: TimeUtil.GetTime() - 1_400 + i * 10)); Assert.True(taken, why); }
+                Stands(610);
+                Globals.FinalityEnforceHeight = long.MaxValue;
+                tips = Enumerable.Range(6, 4).ToDictionary(i => i, _ => new Shown(714, blocks[^1].Hash));
+            }
+            else
+            {
+                var (mine, theirs) = await Split();
+                if (how == "it went over") blocks.Add(theirs);
+                tips = new() { [8] = new(701, how == "the elector is on the same block" ? mine.Hash : theirs.Hash) };
+            }
+            TurnOf(8);
+            var began = ElectorTurns.Now();
+            await Turn(tips, blocks);
+            foreach (var (later, expected) in new[] { (0, true), (54, true), (55, decide), (234, decide), (235, true) })
+            {
+                ElectorTurns.Now = () => began + later;
+                Assert.Equal((later, expected), (later, ElectorTurns.Decide()));
+            }
+        }
+
+        /// <summary>
+        /// The committee gave three of five electors one block and many more on top of it, and this node another. At every survey of it a committee member sends it
+        /// one more certified block for that height, as a survey of a tip that is gone begins no turn. It is not moved, and goes over.
+        /// </summary>
+        [Theory]
+        [InlineData(1)]
+        [InlineData(11)]
+        public async Task CorrectionsAtEachSurvey_KeepNoElectorFromItsTurn(int lead)
+        {
+            var (_, theirs) = await Split(620);
+            var chain = new List<Block> { theirs };
+            for (var i = 0; i < lead; i++) chain.Add(Above(chain[^1], 830 - i));
+            var spare = Above(BlockchainData.GetBlockByHeight(700)!, 800);
+            var top = new Shown(701 + lead, chain[^1].Hash);
+            TurnOf(6);
+            await Turn(new() { [6] = top, [7] = top, [8] = top }, chain, between: () => ForkCorrectionService.HandleForkCorrectionAsync(701, JsonConvert.SerializeObject(spare), AddressOf(0)));
+            Assert.Equal((702, chain[1].Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
         }
 
         /// <summary>
@@ -304,15 +350,21 @@ namespace VerifiedXCore.Tests
             Assert.Equal(theirs.Hash, Globals.LastBlock.Hash);
         }
 
-        /// <summary>The chain went on while the elector whose turn it is was asked for its branch: a node does not leave the new block for it.</summary>
-        [Fact]
-        public async Task AChainThatWentOnMeanwhile_IsNotLeft()
+        /// <summary>
+        /// The chain went on while the elector whose turn it is was asked for its branch, or for its block once more just before this node goes back: it does
+        /// not leave the new block for it, and signs no election for the one before.
+        /// </summary>
+        [Theory]
+        [InlineData(1, true)]
+        [InlineData(2, true)]
+        [InlineData(1, false)]
+        public async Task AChainThatWentOnMeanwhile_IsNotLeft(int request, bool given)
         {
             var (mine, theirs) = await Split();
             var next = Above(mine, 830);
             TurnOf(8);
             var before = StateData.TimesTakenBack;
-            var (surveyed, tookNext) = (false, false);
+            var (surveyed, asked, tookNext) = (false, 0, false);
             await WithSeats(async _ =>
             {
                 Globals.HttpClientFactory = new ClientsOf(NodeHttp.PeerHandlerForTests!);
@@ -324,10 +376,11 @@ namespace VerifiedXCore.Tests
             {
                 if (path == "Health") return JsonConvert.SerializeObject(new { Height = 701, TipHash = seat == 8 ? theirs.Hash : mine.Hash, Casting = seat < 5 });
                 if (path != "GetBlock/701" || seat != 8) return "0";
-                if (surveyed && !tookNext) tookNext = Task.Run(() => Takes(next)).GetAwaiter().GetResult().Taken;
-                return JsonConvert.SerializeObject(theirs);
+                if (surveyed && ++asked == request) tookNext = Task.Run(() => Takes(next)).GetAwaiter().GetResult().Taken;
+                return given || !surveyed ? JsonConvert.SerializeObject(theirs) : "0";
             });
             Assert.Equal((true, next.Hash, before), (tookNext, Globals.LastBlock.Hash, StateData.TimesTakenBack));
+            Assert.Equal(0, VreeService.LastSignedForTests);
         }
 
         /// <summary>Whose turn comes when depends on the seed of the election, so nobody can pick an address or a moment for it far ahead.</summary>

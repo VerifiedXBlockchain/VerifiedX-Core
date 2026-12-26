@@ -27,10 +27,12 @@ namespace VerifiedXCore.Services
         internal static Func<long> Now = () => TimeUtil.GetTime();
         /// <summary>The turn this node was last taken back in: once a turn.</summary>
         private static long _takenBackIn = -1;
+        /// <summary>The turn in which it could not go over: the branch lies too far away, or was not given or valid.</summary>
+        private static long _failedIn = -1;
 
         internal static void ResetForTests()
         {
-            _takenBackIn = -1;
+            _takenBackIn = _failedIn = -1;
             Now = () => TimeUtil.GetTime();
         }
 
@@ -43,17 +45,17 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// Whether an election is open here in which this node takes turns: then nothing else takes back a block of its chain, neither a
         /// correction a caster sends nor what most peers or casters say they have. Not before enough electors to elect answered this node, and
-        /// not while more than half of those that did are further ahead of it than a chain changes by itself: then the chain goes on elsewhere,
-        /// perhaps too far away for a turn. That does not count in a turn in which it went over, as the last survey may be of the tip it left.
+        /// not in the rest of a turn in which it could not go over: a node on a dead branch may be too far away for that. Never by how far
+        /// ahead others say they are, or a committee that gave some of them more blocks could keep moving the rest.
         /// </summary>
         internal static bool Decide()
         {
             var self = Globals.ValidatorAddress;
             if (string.IsNullOrEmpty(self) || !Globals.IsChainSynced || Globals.IsResyncing || Globals.StopAllTimers) return false;
             if (VreeService.CurrentView() is not { } view || !Open(view) || !view.Epoch.Electors.ContainsKey(self) || VreeService.LastTips(AnsweredSeconds) is not { } tips) return false;
-            var heights = view.Epoch.Electors.Where(e => e.Key != self).Select(e => TipOf(e.Value, tips)?.Height).OfType<long>().ToList();
-            return heights.Count >= VreeElection.MinElectors - 1
-                && (heights.Count(h => h > view.TipHeight + ForkChoiceUtility.MAX_REORG_DEPTH) * 2 <= heights.Count || _takenBackIn == Now() / TurnSeconds);
+            var now = Now();
+            return !(_failedIn == now / TurnSeconds && now % TurnSeconds >= BeginSeconds)
+                && view.Epoch.Electors.Count(e => e.Key != self && TipOf(e.Value, tips) != null) >= VreeElection.MinElectors - 1;
         }
 
         private static bool Open(VreeElection.ElectionView view) =>
@@ -90,6 +92,7 @@ namespace VerifiedXCore.Services
             var now = Now();
             var turn = now / TurnSeconds;
             if (now % TurnSeconds >= BeginSeconds || turn == _takenBackIn || !Open(view) || VreeService.SurveyedTips(view) is not { } tips || KeptThrough(view.TipHeight) is not long kept) return false;
+            _failedIn = -1; // tried again at every look in the first minute
             foreach (var address in OrderIn(turn, view.Epoch.Seed, view.Epoch.Electors.Keys))
             {
                 if (address == self) return false;
@@ -98,8 +101,14 @@ namespace VerifiedXCore.Services
                 // One block above this node's at most: that it is ahead is only a word until it gives that block. The rest comes as to any node that is behind.
                 var height = Math.Min(tip.Height, view.TipHeight + 1);
                 var hash = tip.Height == height ? tip.Hash : await ForkDetectionService.GetPeerHashAtHeightAsync(tip.Ip, height);
-                return !string.IsNullOrEmpty(hash) && await GoOverAsync(view.TipHash, height, hash, tip.Ip, kept, turn);
+                return string.IsNullOrEmpty(hash) ? Failed(turn) : await GoOverAsync(view.TipHash, height, hash, tip.Ip, kept, turn);
             }
+            return false;
+        }
+
+        private static bool Failed(long turn)
+        {
+            _failedIn = turn;
             return false;
         }
 
@@ -107,13 +116,14 @@ namespace VerifiedXCore.Services
         {
             using var unit = DbBackgroundWork.Enter(); // closing the stores waits for it
             if (!unit.Entered || ForkRecoveryUtility.IsRecoveryInProgress || RecoverySourcePolicy.IsActive) return false;
-            if (await TermEndService.BranchDownAsync(height, hash, kept, ip) is not { Count: > 0 } branch) return false;
-            var from = branch.Peek().Height;
-            if (Globals.LastBlock.Hash != tipHash) return false;                                // the chain went on while the elector was asked
-            if (from > Globals.LastBlock.Height || OwnFrom(from) is not { } own) return false; // on this node's own chain, only ahead of it
+            if (await TermEndService.BranchDownAsync(height, hash, kept, ip) is not { } branch) return Failed(turn);
+            if (branch.Count == 0 || branch.Peek().Height > Globals.LastBlock.Height) return false; // on this node's own chain
+            if (OwnFrom(branch.Peek().Height) is not { } own) return Failed(turn);
 
+            // Not when the chain went on here while the elector was asked.
             var times = StateData.TimesTakenBack;
-            var taken = await TermEndService.TakeBranchAsync(branch, ip, "ElectorTurns", _ => true, _ => _takenBackIn = turn);
+            var taken = await TermEndService.TakeBranchAsync(branch, ip, "ElectorTurns", _ => _takenBackIn == turn || Globals.LastBlock.Hash == tipHash, _ => _takenBackIn = turn);
+            if (!taken) Failed(turn);
             CasterLogUtility.Log($"VREE: {(taken ? "went over" : "did not get over")} from block {height} of this node to {hash[..Math.Min(16, hash.Length)]} of the elector at {ip}, whose turn it is.", "VREE");
             if (StateData.TimesTakenBack == times) return taken;
             if (!taken) await PutBackAsync(own);
