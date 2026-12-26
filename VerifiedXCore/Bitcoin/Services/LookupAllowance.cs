@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using VerifiedXCore.Bitcoin.ElectrumX;
+using VerifiedXCore.Utilities;
 
 namespace VerifiedXCore.Bitcoin.Services
 {
@@ -18,6 +19,11 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static long LeastOfARequest = 64_000;
         /// <summary>The time a pass that fills a block waits for these answers, but for the look-up it is at: the block waits with it. (Tests lower it.)</summary>
         internal static long MostMsOfAFill = 5_000;
+        /// <summary>
+        /// The bytes read of an address's transactions, and those before them, in one look or one pass of the wallet over it. Anyone can send to an address,
+        /// as many and as long ones as they pay for. (Tests lower it.)
+        /// </summary>
+        internal static long MostOfAnAddress = 32_000_000;
 
         private readonly (long Bytes, long Ms) _most;
         private readonly LookupAllowance? _pass;
@@ -43,6 +49,38 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>For one check, which is part of <paramref name="pass"/>, with the others of the same <paramref name="vault"/>, or stands alone (null).</summary>
         internal static LookupAllowance OfACheck(LookupAllowance? pass, string? vault) =>
             pass == null ? new(MostOfACheck, long.MaxValue, null) : pass._ofVaults.GetOrAdd(vault ?? string.Empty, _ => new(pass._most.Bytes / 4, pass._most.Ms / 4, pass));
+
+        /// <summary>For one look at the transactions of an address, or as many as <paramref name="looks"/> of them.</summary>
+        internal static LookupAllowance OfAnAddress(int looks = 1) => new(looks * MostOfAnAddress, long.MaxValue, null);
+
+        /// <summary>
+        /// Reads a transaction from the server the look is at and counts it. It is checked against its txid: a server cannot substitute its contents. Null when the
+        /// server gives none, and when the allowance is used up: then nothing is asked.
+        /// </summary>
+        internal async Task<(string Hex, NBitcoin.Transaction Tx)?> ReadAsync(Client client, string txid)
+        {
+            if (!Another) return null;
+            var hex = (await client.GetRawTx(txid))?.RawTx;
+            Took(client.LastAnswerBytes, 0);
+            if (hex == null) return null;
+            var tx = NBitcoin.Transaction.Parse(hex, Globals.BTCNetwork);
+            return string.Equals(tx.GetHash().ToString(), txid, StringComparison.OrdinalIgnoreCase) ? (hex, tx) : null;
+        }
+
+        /// <summary>As <see cref="ReadAsync"/>, and null also when what the server gives is no transaction. One lost connection is no answer: it is asked once more then.</summary>
+        internal async Task<(string Hex, NBitcoin.Transaction Tx)?> ReadOrAskAgainAsync(Client client, string txid)
+        {
+            try
+            {
+                var given = await ReadAsync(client, txid);
+                return given == null && Another && !client.LastCallAnswered ? await ReadAsync(client, txid) : given;
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Bitcoin transaction {txid} could not be read: {ex.Message}", "LookupAllowance.ReadOrAskAgainAsync()");
+                return null;
+            }
+        }
 
         /// <summary>Whether another request may be made. The answer to the last one can take it below nothing: how long an answer is shows only once it is read.</summary>
         internal bool Another => Interlocked.Read(ref _bytes) > 0 && Interlocked.Read(ref _ms) > 0 && (_pass == null || _pass.Another);
