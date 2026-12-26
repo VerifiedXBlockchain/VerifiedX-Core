@@ -1015,28 +1015,37 @@ namespace VerifiedXCore.Data
             }).OrderBy(x => x.price).Select(x => x.tx).ToList();
         }
 
-        /// <summary>Give withdrawals, other calls and readers a turn each while there is time.
-        /// Withdrawals keep the vault and sender turns they had in the cut, independently of transfers
-        /// on the same vault. Readers keep their price order even beside slow ledger reads.</summary>
+        /// <summary>Keep withdrawals in their own order from the cut, even beside transfers on the
+        /// same vault. Share slow ledger turns with priced readers. Ordinary calls alone give
+        /// no additional places to readers before the end of the lane.</summary>
         internal static List<(Transaction Tx, bool ByPrice)> RestTurns(IEnumerable<Transaction> order)
         {
             var withdrawals = new List<Transaction>();
-            var others = new List<Transaction>();
+            var others = new List<(Transaction Tx, bool Ledger)>();
             var readers = new List<Transaction>();
             foreach (var tx in order)
             {
-                if (CandidateFacts.Of(tx).MayReadCode) readers.Add(tx);
+                var facts = CandidateFacts.Of(tx);
+                if (facts.MayReadCode) readers.Add(tx);
                 else if (tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_REQUEST) withdrawals.Add(tx);
-                else others.Add(tx);
+                else others.Add((tx, tx.TransactionType == TransactionType.VBTC_V2_TRANSFER || facts.MayReadVaultLedger));
             }
             var priced = BestPaidReadsFirst(readers);
             var result = new List<(Transaction, bool)>(withdrawals.Count + others.Count + priced.Count);
-            for (var i = 0; i < withdrawals.Count || i < others.Count || i < priced.Count; i++)
+            var reader = 0;
+            for (var i = 0; i < withdrawals.Count || i < others.Count; i++)
             {
-                if (i < withdrawals.Count) result.Add((withdrawals[i], false));
-                if (i < others.Count) result.Add((others[i], false));
-                if (i < priced.Count) result.Add((priced[i], true));
+                var ledgerTurn = i < withdrawals.Count;
+                if (ledgerTurn) result.Add((withdrawals[i], false));
+                if (i < others.Count)
+                {
+                    var (tx, ledger) = others[i];
+                    result.Add((tx, false));
+                    ledgerTurn |= ledger;
+                }
+                if (ledgerTurn && reader < priced.Count) result.Add((priced[reader++], true));
             }
+            while (reader < priced.Count) result.Add((priced[reader++], true));
             return result;
         }
 
@@ -1051,6 +1060,9 @@ namespace VerifiedXCore.Data
 
         /// <summary>Test seam: runs as a proposal searches for the reader of the rest lane's first place, within the search's time.</summary>
         internal static Action? FirstReadersSearchForTests;
+
+        /// <summary>Test seam: runs immediately before ordering the rest of the lane.</summary>
+        internal static Action? RestTurnsForTests;
 
         /// <summary>Test seam: runs once a proposal has loaded the pool.</summary>
         internal static Action? LoadedForTests;
@@ -1472,6 +1484,8 @@ namespace VerifiedXCore.Data
                     var started = ProposalMilliseconds();
                     // An earlier first-place reader has already had its turn. Rebuild this list
                     // only when a claim or a recovery leaves more rows free to be offered.
+                    if (started >= checksDeadline) yield break; // the first search can use the remaining time
+                    RestTurnsForTests?.Invoke();
                     restTurns = RestTurns(WithMarked(lane).Where(cut.IsOpen));
                     budget.Took(lane, ProposalMilliseconds() - started);
                 }
@@ -1504,6 +1518,8 @@ namespace VerifiedXCore.Data
             // what all lanes left) and each fits the room. Each is offered once.
             IEnumerable<Transaction> Fill(MempoolSizeUtility.Lane lane, bool ownPart)
             {
+                // Starting the iterator can sort a whole lane before it yields the first row.
+                if (budget.PastTheChecksDeadline?.Invoke() == true) yield break;
                 var holdReaders = false;
                 foreach (var (tx, byPrice) in OrderOf(lane))
                 {

@@ -3275,6 +3275,43 @@ namespace VerifiedXCore.Tests
             finally { (Globals.ContractTextReadCountHeight, Globals.ContractReadLimitsHeight) = prior; CandidateFacts.ReadRuleHeights(); }
         }
 
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        public async Task AProposalPastItsCheckingDeadline_DoesNotStartAnotherOrder(bool spentLoading, bool spentInFirstSearch)
+        {
+            var payment = Paying(Funded(), TimeUtil.GetTime() - 10);
+            Pooled(payment);
+            MempoolEvictionUtility.NoteInserted(payment);
+            var prior = (TransactionData.ProposalMilliseconds, TransactionData.LoadedForTests,
+                TransactionData.FirstReadersSearchForTests, TransactionData.RestTurnsForTests);
+            var deadline = MempoolSizeUtility.MostProposalMs - MempoolSizeUtility.ClosingPassesMs - MempoolSizeUtility.RemovalMsPerBlock;
+            long clock = 0;
+            int first = 0, turns = 0;
+            try
+            {
+                TransactionData.ProposalMilliseconds = () => clock;
+                TransactionData.LoadedForTests = () => { if (spentLoading) clock = deadline; };
+                TransactionData.FirstReadersSearchForTests = () =>
+                {
+                    first++;
+                    if (spentInFirstSearch) clock = deadline;
+                };
+                TransactionData.RestTurnsForTests = () => turns++;
+                var picked = await TransactionData.ProcessTxPool();
+                Assert.Equal(spentLoading ? 0 : 1, first);
+                Assert.Equal(spentLoading || spentInFirstSearch ? 0 : 1, turns);
+                if (spentLoading) Assert.Empty(picked);
+                else Assert.Contains(picked, tx => tx.Hash == payment.Hash);
+            }
+            finally
+            {
+                (TransactionData.ProposalMilliseconds, TransactionData.LoadedForTests,
+                    TransactionData.FirstReadersSearchForTests, TransactionData.RestTurnsForTests) = prior;
+            }
+        }
+
         /// <summary>The time the proposal spends before its lanes (loading the pool, its facts, the lanes' orders) is counted in the lanes' time: with 3 s of it the lanes check fewer.</summary>
         [Fact]
         public async Task TheTimeBeforeTheLanes_IsCountedInTheLanesTime()

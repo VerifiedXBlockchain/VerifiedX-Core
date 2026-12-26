@@ -585,8 +585,7 @@ namespace VerifiedXCore.Utilities
                 {
                     if (x.TransactionType != TransactionType.TX) return false;
                     var facts = Data.CandidateFacts.Of(x);
-                    return facts.MayReadCode || facts.Dispatched.Function is "TransferVBTCV2()" or "TransferVBTCMultiV2()"
-                        or "Transfer()" or "Sale_Complete()" or "M_Sale_Complete()" or "Burn()";
+                    return facts.MayReadCode || facts.MayReadVaultLedger;
                 }
                 var restLane = others.Where(x => x.TransactionType != TransactionType.TX || PaymentThatReads(x)).ToList();
                 foreach (var tx in restLane.Where(x => LedgerIntegrityRules.ContractCallTypes.Contains(x.TransactionType)))

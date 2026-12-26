@@ -34,6 +34,9 @@ namespace VerifiedXCore.Data
         public string? ScFunction { get; }
         /// <summary>Whether judging it may read contract code (LedgerIntegrityRules.MayReadContractCode), read at <see cref="ReadAt"/>.</summary>
         public bool MayReadCode { get; }
+        /// <summary>Whether the credit check can read a watched vault's ledger even without a code read.</summary>
+        public bool MayReadVaultLedger => Dispatched.Function is "TransferVBTCV2()" or "TransferVBTCMultiV2()"
+            or "Transfer()" or "Sale_Complete()" or "M_Sale_Complete()" or "Burn()";
         /// <summary>The ledger debits its apply writes, as the debit guard of a proposal at <see cref="ReadAt"/> reads them (SameBlockDebitGuard.ProposalDebits).</summary>
         public List<(SameBlockDebitGuard.DebitKey Key, decimal Amount)> Debits { get; }
         /// <summary>Why a mempool and a proposal refuse its Data for text written as a date that no date can hold (ConsensusData.DateTextRefusal).</summary>
