@@ -539,7 +539,9 @@ namespace VerifiedXCore.Utilities
             if (string.IsNullOrEmpty(tx.FromAddress))
                 return null;
             if (!VerifiedXCore.Services.SameBlockDebitGuard.IsReserveRecover(tx))
-                return WaitingRecoverOf(tx.FromAddress, tx.Hash, mempool) is { } waiting
+                // One past its time is mined no more, and keeps nothing out.
+                return WaitingRecoverHashes(tx.FromAddress, tx.Hash, mempool)
+                    .FirstOrDefault(hash => !VerifiedXCore.Services.SameBlockDebitGuard.IsPastRecover(hash, () => mempool.FindOne(x => x.Hash == hash))) is { } waiting
                     ? $"{tx.FromAddress} has Recover() {waiting} waiting; no other transaction of it may join it."
                     : null;
             // A Recover() beside a waiting one of its reserve: it takes the waiting one's place only when it outranks it

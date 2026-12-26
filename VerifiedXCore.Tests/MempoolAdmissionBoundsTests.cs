@@ -611,6 +611,13 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task ASendersVbtcTransfers_WaitingInThePool_AreBounded()
         {
+            // Both hold vBTC on the vault: what its sender does not hold no block takes, and it fills no place.
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+            {
+                SmartContractUID = "vault:1", ContractData = VbtcTestContracts.VbtcV2ContractData, MinterAddress = "xVaultOwner", OwnerAddress = "xVaultOwner",
+                SCStateTreiTokenizationTXes = new[] { _sender.Address, _receiver.Address }
+                    .Select(to => new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = to, Amount = 1M }).ToList(),
+            });
             Transaction VbtcTransfer(string from, int i) => new()
             {
                 Hash = $"vbtc-{from}-{i}-{Guid.NewGuid():N}", FromAddress = from, ToAddress = _receiver.Address, Amount = 0M, Fee = 0.0001M,

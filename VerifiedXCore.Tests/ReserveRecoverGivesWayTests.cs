@@ -271,6 +271,23 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Sorted(fresh), Pooled());
         }
 
+        /// <summary>No block takes a Recover() signed more than ten minutes ago: its reserve's next transaction is taken beside it, by a peer and on the raw route.</summary>
+        [Theory]
+        [InlineData(700, true)]
+        [InlineData(500, false)]
+        public async Task AWaitingRecoverPastItsTime_KeepsNoOtherTransactionOfItsReserveOut(int signedSecondsAgo, bool taken)
+        {
+            var recover = Recover(0, signedAt: TimeUtil.GetTime() - signedSecondsAgo);
+            Waiting(recover);
+            var (atAPeer, raw) = (ReserveSend(1), ReserveSend(2, 0.0002M));
+
+            Assert.Equal(taken, await PeerTakes(atAPeer));
+            var answer = await new VerifiedXCore.Controllers.TXV1Controller().SendRawTransaction(JsonConvert.SerializeObject(raw));
+
+            Assert.Contains(taken ? "\"Result\":\"Success\"" : "\"Result\":\"Fail\"", answer);
+            Assert.Equal(taken ? Sorted(recover, atAPeer, raw) : Sorted(recover), Pooled());
+        }
+
         [Fact]
         public async Task AWaitingRecoverSignedEarlier_GivesWayToANewerOne_AndAnEarlierOneDoesNotDisplaceANewer()
         {
