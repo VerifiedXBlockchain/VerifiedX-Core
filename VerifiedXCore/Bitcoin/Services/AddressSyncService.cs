@@ -1,7 +1,6 @@
 ﻿using NBitcoin;
 using VerifiedXCore.Bitcoin.ElectrumX;
 using VerifiedXCore.Bitcoin.Models;
-using VerifiedXCore.Bitcoin.Utilities;
 using VerifiedXCore.Utilities;
 
 namespace VerifiedXCore.Bitcoin.Services
@@ -38,10 +37,14 @@ namespace VerifiedXCore.Bitcoin.Services
             var history = await client.GetHistory(address);
             if (history != null)
             {
+                var pass = new AddressPass(client, address, history);
                 foreach (var bTx in history)
                 {
                     if (bTx.Height > 0)
                     {
+                        if (await pass.ReadAsync(bTx.TxHash) is not { } read)
+                            continue;
+
                         var blockHeader = await client.GetBlockHeaderHex(bTx.Height);
                         if (blockHeader != null)
                         {
@@ -52,18 +55,8 @@ namespace VerifiedXCore.Bitcoin.Services
 
                             // Convert the reversed hex string to Unix timestamp
                             var timestampUnix = TimeUtil.GetTime(reversedTimestampHex);
-                            var rawTx = await client.GetRawTx(bTx.TxHash);
-                            var tx = Transaction.Parse(rawTx.RawTx, Globals.BTCNetwork);
+                            var (rawTx, tx, isOutgoing, fee) = read;
                             var bitcoinAddress = VerifiedXCore.Utilities.BoundedDecode.BitcoinAddress(address, Globals.BTCNetwork);
-                            List<BitcoinAddress> outgoingAddrs = new List<BitcoinAddress>();
-                            foreach (var input in tx.Inputs)
-                            {
-                                var result = await InputUtility.GetAddressFromInput(client, input);
-                                if (result != null)
-                                    outgoingAddrs.Add(result);
-                            }
-
-                            bool isOutgoing = outgoingAddrs.Any(inputAddress => inputAddress == bitcoinAddress);
 
                             var fromAddress = "";
                             var toAddress = "";
@@ -95,10 +88,6 @@ namespace VerifiedXCore.Bitcoin.Services
                                 }
                             }
 
-                            var totalInputAmount = await InputUtility.CalculateTotalInputAmount(client, tx);
-                            var totalOutputAmount = tx.Outputs.Sum(o => o.Value);
-                            var fee = totalInputAmount - totalOutputAmount;
-
                             var nTx = new BitcoinTransaction
                             {
                                 Amount = amount,
@@ -110,7 +99,7 @@ namespace VerifiedXCore.Bitcoin.Services
                                 Hash = bTx.TxHash,
                                 IsConfirmed = true,
                                 ConfirmedHeight = bTx.Height,
-                                Signature = rawTx.RawTx.ToString(),
+                                Signature = rawTx,
                                 Timestamp = timestampUnix,
                                 TransactionType = isOutgoing ? BTCTransactionType.Send : BTCTransactionType.Receive,
                             };
@@ -119,6 +108,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         }
                     }
                 }
+                pass.End();
             }
         }
 
