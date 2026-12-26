@@ -561,18 +561,26 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var after = meta.RetryPassAfter;
             if (after == null && vfxHeight % BtcAttestRules.TakeRetryBlocks != 0) return;
             var everyExit = vfxHeight >= Globals.DepthAtCreditHeight;
-            // Before the depth rule a never-pinned part can still have a deferred payment.
-            // Check for those payments once per vault, after closing the waiting rows' reader.
-            bool OrdinaryTurn(VaultWithdrawalRow w) => !w.IsBridgeExit || w.ReopenedAtBitcoinHeight > 0 || everyExit;
-            bool Candidate(VaultWithdrawalRow w) => OrdinaryTurn(w) || Matchable(w, vfxHeight);
+            // Before the depth rule a never-pinned part can still have a deferred payment. Check
+            // once per vault as the page is selected. Parts with nothing to match count only toward
+            // the read limit, leaving the same number of tries for the requests behind them.
             Dictionary<string, bool>? payments = null;
+            bool Tried(VaultWithdrawalRow w)
+            {
+                if (!w.IsBridgeExit || w.ReopenedAtBitcoinHeight > 0 || everyExit) return true;
+                if (!Matchable(w, vfxHeight)) return false;
+                payments ??= new(StringComparer.Ordinal);
+                if (!payments.TryGetValue(w.SmartContractUID, out var any))
+                    payments[w.SmartContractUID] = any = HasRememberedPayment(w, vfxHeight, db);
+                return any;
+            }
             // A quarter of the budget while rows of earlier blocks wait for the held rows' tries or a large vault's part in this block, so
             // neither starves the other within the start's half; the whole half when nothing else waits.
             var othersWait = vfxHeight % BtcAttestRules.TakeRetryBlocks != 0 && BtcAttestStore.HeldInOrder(1, db).Count > 0 || BtcAttestStore.FirstInTurns(1, db).Count > 0;
             var share = othersWait ? StartShareNow / 2 : StartShareNow;
             var most = (int)Math.Max(1, share / PinTryCharge);
             var from = string.IsNullOrEmpty(after) || after == RetryPassStart ? null : after;
-            var (rows, end) = BtcAttestStore.WaitingInRetryOrderAfter(from, most, Candidate, 4 * most, db);
+            var (rows, end) = BtcAttestStore.WaitingInRetryOrderAfter(from, most, Tried, 4 * most, db);
             string? last = after ?? RetryPassStart;
             var stopped = false;
             var budget = _pinBudget;
@@ -584,14 +592,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     {
                         if (budget != null && budget.StartWork >= share) { stopped = true; break; }
                         last = BtcAttestStore.RetryOrderKey(waiting) ?? last;
-                        if (!OrdinaryTurn(waiting))
-                        {
-                            if (!Matchable(waiting, vfxHeight)) continue;
-                            payments ??= new(StringComparer.Ordinal);
-                            if (!payments.TryGetValue(waiting.SmartContractUID, out var any))
-                                payments[waiting.SmartContractUID] = any = HasRememberedPayment(waiting, vfxHeight, db);
-                            if (!any) continue;
-                        }
+                        if (!Tried(waiting)) continue;
                         BeginRowReads();
                         var before = budget?.Used ?? 0;
                         TryPin(waiting, vfxHeight, db);
