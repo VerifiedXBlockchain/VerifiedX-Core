@@ -270,9 +270,14 @@ namespace VerifiedXCore.Tests
             }
         }
 
-        /// <summary>A record that cannot be read for a moment alone holds nothing back: the state it asks to be restored is.</summary>
-        [Fact]
-        public async Task ARecordThatReadsAfterAMoment_IsGoneByAtTheStart()
+        /// <summary>
+        /// A record that cannot be read for a moment alone holds nothing back: a state that was not stopped properly is restored. Where it reads
+        /// only after the start's check, clean blocks do not make that state a good one, and the next start restores it.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ARecordThatReadsAfterAMoment_IsGoneByAtTheStart(bool duringTheCheck)
         {
             await Start();
             StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
@@ -282,7 +287,7 @@ namespace VerifiedXCore.Tests
             var (resyncing, readAgain) = (Globals.IsResyncing, StateTreiStatusService.ReadAgainMs);
             try
             {
-                StateTreiStatusService.ReadAgainMs = 200;
+                StateTreiStatusService.ReadAgainMs = duringTheCheck ? 200 : 5;
                 var repair = DamageTheRecord();
                 StartAgain();
                 StateData.NoteStateAppliedThrough(-1);                                                                   // as in a new process
@@ -291,15 +296,50 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(-1, StateData.StateAppliedThrough);
                 Globals.IsResyncing = true;                                                                              // the catch-up with peers is left out
                 var start = StartupService.DownloadBlocksOnStart();
-                await Task.Delay(300);
+                if (duringTheCheck) await Task.Delay(300); else await start;
                 repair();
                 await start;
+                if (!duringTheCheck)
+                {
+                    Globals.IsResyncing = resyncing;
+                    await TakeBlocks(BlockValidatorService.STATE_PROBATION_BLOCKS + 1);
+                    Assert.Equal((false, true), (StateTreiStatusService.IsSynced(), StateTreiStatusService.NeedsRepair()));
+                    StartAgain();
+                    StateData.NoteStateAppliedThrough(-1);
+                    StartupService.SetLastBlock();
+                    Globals.IsResyncing = true;
+                    await StartupService.DownloadBlocksOnStart();
+                }
                 Assert.True(StateTreiStatusService.IsSynced());
                 Assert.Equal(Globals.LastBlock.Height, StateData.StateAppliedThrough);
             }
             finally
             {
                 (Globals.IsResyncing, StateTreiStatusService.ReadAgainMs) = (resyncing, readAgain);
+                SnapshotRestoreUtility.ClearStateDestroyed();
+                StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
+            }
+        }
+
+        /// <summary>The operator's own restore replaces a record that cannot be read, with the state.</summary>
+        [Fact]
+        public async Task ARestoreTheOperatorAskedFor_ReplacesARecordThatCannotBeRead()
+        {
+            await Start();
+            StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
+            await TakeBlocks(1);
+            await StateSnapshotService.UpdateCycleAsync(Globals.LastBlock.Height, Globals.LastBlock.Hash);
+            DamageTheRecord();
+            StartAgain();
+            try
+            {
+                Assert.False(await SnapshotRestoreUtility.TryRestoreAsync(Globals.LastBlock.Height));
+                Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(Globals.LastBlock.Height, askedByOperator: true));
+                Assert.False(StateTreiStatusService.CannotBeRead());
+                Assert.True(StoredStatus.FindById(1)["IsSynced"].AsBoolean);
+            }
+            finally
+            {
                 SnapshotRestoreUtility.ClearStateDestroyed();
                 StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
             }
@@ -466,13 +506,13 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(goodStop, Settings.GetSettings()!.CorrectShutdown);
                 StateTreiStatusService.BeforeMarkWriteForTests = null;
                 StartAgain();
-                Settings.TakeBlocksAgainForTests();
+                Settings.TakeBlocksAgain();
                 Assert.Equal(held != "the end of a repair" && !storageIsBack, StateTreiStatusService.IsSynced());        // what the next start reads
                 Assert.Equal(storageIsBack, StateTreiStatusService.NeedsRepair());
             }
             finally
             {
-                Settings.TakeBlocksAgainForTests();
+                Settings.TakeBlocksAgain();
                 StateTreiStatusService.BeforeMarkWriteForTests = null;
                 StateTreiStatusService.WriteAgainMs = again;
                 StateTreiStatusService.SetSynced(Globals.LastBlock.Height);

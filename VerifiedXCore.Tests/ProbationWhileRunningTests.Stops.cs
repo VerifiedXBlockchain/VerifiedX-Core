@@ -73,7 +73,7 @@ namespace VerifiedXCore.Tests
                 Assert.Equal((false, tip), (next.IsCompleted, Globals.LastBlock.Height));
                 await Settings.InitiateShutdownUpdate();                                                                 // asked to stop twice: as the first time
                 Assert.Equal(tip, Globals.LastBlock.Height);
-                Settings.TakeBlocksAgainForTests();
+                Settings.TakeBlocksAgain();
                 Assert.True(await next);
             }
             finally
@@ -81,7 +81,34 @@ namespace VerifiedXCore.Tests
                 goOn.Set();
                 (StateData.SettleRowForTests, StateTreiStatusService.BeforeMarkWriteForTests) = (null, null);
                 (Settings.BlockWaitMs, StateTreiStatusService.WriteAgainMs) = (wait, again);
-                Settings.TakeBlocksAgainForTests();
+                Settings.TakeBlocksAgain();
+                StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
+            }
+        }
+
+        /// <summary>A stop that does not come to its exit leaves a node that takes blocks again, and that is not taken for one that was stopped properly.</summary>
+        [Fact]
+        public async Task AStopWithoutAnExit_LeavesANodeThatGoesOn()
+        {
+            await Start();
+            StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
+            var hold = Settings.HoldMs;
+            try
+            {
+                Globals.ValidatorAddress = "";
+                Settings.HoldMs = 2_000;
+                await Settings.InitiateShutdownUpdate();
+                Assert.True(Settings.GetSettings()!.CorrectShutdown);
+                var next = TakeABlock();
+                await Task.Delay(200);
+                Assert.False(next.IsCompleted);
+                Assert.True(await next.WaitAsync(TimeSpan.FromSeconds(20)));
+                Assert.False(Settings.GetSettings()!.CorrectShutdown);
+            }
+            finally
+            {
+                Settings.HoldMs = hold;
+                Settings.TakeBlocksAgain();
                 StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
             }
         }
@@ -107,7 +134,7 @@ namespace VerifiedXCore.Tests
                 Assert.InRange(time.ElapsedMilliseconds, 150, 10_000);
                 free.Set();
                 Assert.True(ended.Wait(20_000));
-                Settings.TakeBlocksAgainForTests();
+                Settings.TakeBlocksAgain();
                 Assert.True(await MonitoringService.UpdateForStopAsync(20_000));
                 Assert.True(Settings.GetSettings()!.CorrectShutdown);
             }
@@ -116,7 +143,7 @@ namespace VerifiedXCore.Tests
                 free.Set();
                 StateTreiStatusService.BeforeMarkWriteForTests = null;
                 StateTreiStatusService.WriteAgainMs = again;
-                Settings.TakeBlocksAgainForTests();
+                Settings.TakeBlocksAgain();
                 StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
             }
         }

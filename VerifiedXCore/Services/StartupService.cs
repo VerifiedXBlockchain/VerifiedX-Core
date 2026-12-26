@@ -1432,9 +1432,11 @@ namespace VerifiedXCore.Services
                     {
                         // The record of the state could not be read when the tip was (or says a repair did not end): asked again.
                         await StateTreiStatusService.WaitForTheRecordAsync();
-                        await BlockValidatorService.ValidateBlockSemaphore.WaitAsync(); // no block is being applied meanwhile
-                        try { StateData.SeedStateAppliedThroughAtStart(); }
-                        finally { BlockValidatorService.ValidateBlockSemaphore.Release(); }
+                        if (await BlockValidatorService.ValidateBlockSemaphore.WaitAsync(0)) // no block is being applied meanwhile; else the next one sets it
+                        {
+                            try { StateData.SeedStateAppliedThroughAtStart(); }
+                            finally { BlockValidatorService.ValidateBlockSemaphore.Release(); }
+                        }
                     }
 
                     StateSnapshotService.ResetAfterFormatChange();
@@ -1456,6 +1458,7 @@ namespace VerifiedXCore.Services
                         // It may say the state is good, or hold a mark that leaves the choice to the operator: nothing is restored.
                         ConsoleWriterService.Output("[STARTUP] ERROR: This node's record of its state cannot be read. Nothing is restored, and its state counts as one that misses writes until the record reads or the state is rebuilt ('rebuildstate').");
                         ErrorLogUtility.LogError("[STARTUP] The record of the state cannot be read; not restored automatically.", "StartupService.DownloadBlocksOnStart");
+                        if (StateSnapshotService.HasValidSlot()) StateTreiStatusService.KeepFailureForTheNextStart();
                     }
                     else if (treiStatus?.SlashDigestOutvoted is { } outvoted)
                     {

@@ -315,11 +315,10 @@ namespace VerifiedXCore.Trillium
 				VerifiedXCore.Data.NodeStateFaultException.Hook(); // for NoteLackOfMemory
 				(_running, _lackedMemory) = (true, null);
 				bool WasThisNodes(OutOfMemoryException? lack) => lack != null && VerifiedXCore.Services.LedgerIntegrityRules.RunFaultIsThisNodes(lack, ContractCode ?? text, this, packed: false);
+				EvaluationLimits Counted(EvaluationLimits limits) { RunForTests?.Invoke(text); return limits; }
 				try
 				{
-					var limits = ContractRunLimits.For(VerifiedXCore.Services.ContractClock.BlockHeight, budget, _compiledWork + compileWork, uncompiled, textWeight);
-					RunForTests?.Invoke(text);
-					var ran = compilation.Evaluate(_variables, limits);
+					var ran = compilation.Evaluate(_variables, Counted(ContractRunLimits.For(VerifiedXCore.Services.ContractClock.BlockHeight, budget, _compiledWork + compileWork, uncompiled, textWeight)));
 					if (WasThisNodes(_lackedMemory)) throw _lackedMemory!;
 					return ran;
 				}

@@ -105,6 +105,15 @@ namespace VerifiedXCore.Services
             for (var i = 0; i < 10 && CannotBeRead(); i++) await Task.Delay(ReadAgainMs);
         }
 
+        /// <summary>
+        /// The start could not restore a state it had marked as failed (an improper stop), as the record cannot be read. Enough clean blocks
+        /// would lift that mark once it reads: the state counts as one that misses writes instead, until the next start restores it.
+        /// </summary>
+        internal static void KeepFailureForTheNextStart()
+        {
+            if (Held(DbContext.DB_AccountStateTrei) is { Status: { IsSynced: false } made }) SetIncompleteApply(made.LastFailureReason ?? "The state is marked as failed.");
+        }
+
         /// <summary>The state database is being closed: a read of it from here on fails, which says nothing of the record.</summary>
         internal static void NoteClosing(LiteDB.LiteDatabase? db)
         {
