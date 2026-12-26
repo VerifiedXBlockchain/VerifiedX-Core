@@ -85,16 +85,23 @@ namespace VerifiedXCore.Tests
         /// the top every 30 blocks, it was never reached. A node restarted halfway tries the same rows in the same blocks.
         /// </summary>
         [Theory]
-        [InlineData(false, false)]
-        [InlineData(true, false)]
-        [InlineData(false, true)]
-        public async Task FromTheHeight_The30thBlocksRetry_IsAPassThatGoesOnFromItsPlace_SoARowBehindManyUnpayableOnesIsTried(bool exitsInFront, bool restart)
+        [InlineData(false, false, 1_700, 12)]
+        [InlineData(true, false, 1_700, 12)]
+        [InlineData(false, true, 1_700, 12)]
+        [InlineData(false, false, 400, 27)]
+        [InlineData(true, false, 400, 27)]
+        [InlineData(false, true, 400, 27)]
+        public async Task FromTheHeight_The30thBlocksRetry_IsAPassThatGoesOnFromItsPlace_SoARowBehindManyUnpayableOnesIsTried(
+            bool exitsInFront, bool restart, int budget, int bound)
         {
             var prior = BudgetHeights();
             try
             {
                 await Start();
-                BudgetFrom(true, blockBudget: 400); // the pass: 200 a block, 50 tries
+                // After the first block the pass shares the start with held rows. A quarter of 1,700
+                // covers a vault read (25) and 50 tries including matching (8 each). With 400, the
+                // first block advances 50 places and a share of 100 then advances ten per block.
+                BudgetFrom(true, blockBudget: budget);
                 var empty = await CreateVault(Tip + 1, keyHolders: Signers);
                 var paying = await CreateVault(Tip + 1, keyHolders: Signers);
                 await MineAndReport(Pay(paying.Script, 50_000_000));
@@ -118,15 +125,14 @@ namespace VerifiedXCore.Tests
                 if (exitsInFront) for (var i = 0; i < 150; i++) BtcAttestStore.SaveWithdrawal(Unpayable(i, true));
                 while ((Tip + 1) % BtcAttestRules.TakeRetryBlocks != 0) await Apply(Tip + 1);
                 var blocks = 0;
-                while (Row(honest, paying.Uid).State == VaultWithdrawalState.Waiting && blocks < 25)
+                while (Row(honest, paying.Uid).State == VaultWithdrawalState.Waiting && blocks < bound)
                 {
                     if (restart && blocks == 2) { KeptPaymentsCache.ForgetAll(); BtcAttestStore.RebuildPaymentSizes(); }
                     await Apply(Tip + 1);
                     blocks++;
                 }
-                // 301 rows at 50 tries a block (fewer where a try counts its vault's figures): within about 8 blocks.
                 Assert.Equal(VaultWithdrawalState.Pinned, Row(honest, paying.Uid).State);
-                Assert.True(blocks <= 12, $"tried after {blocks} blocks");
+                Assert.InRange(blocks, 2, bound);
             }
             finally { RestoreBudgetHeights(prior); }
         }
