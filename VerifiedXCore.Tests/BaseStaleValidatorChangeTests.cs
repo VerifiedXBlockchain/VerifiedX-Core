@@ -1003,7 +1003,7 @@ namespace VerifiedXCore.Tests
         /// 18 validators, six of them a group's, and two new seats that never signed. Three of the others leave and one of the group's, and one of the
         /// four stays. Which one is drawn by the change point at which the newest of them left, whose seed nobody knows when they ask to leave: a draw
         /// that is known before would let the group pick the one of its six that then stays. And it lasts: no day and no nonce brings another draw, or
-        /// the group could wait for one that suits it. Others that leave do.
+        /// the group could wait for one that suits it, also when they have been gone for so long that their keys are not looked up any more. Others that leave do.
         /// </summary>
         [Fact]
         public async Task WhichOfThoseThatLeftStays_IsDrawnAfterTheyAskedToLeave()
@@ -1029,12 +1029,13 @@ namespace VerifiedXCore.Tests
             Assert.All(stays.Values, times => Assert.InRange(times, 5, 50));
 
             var last = InDrawOrderOfLeaving(leave).Last();
-            for (var day = 0; day < 6; day++)
+            for (var day = 0; day < 36; day++)
             {
-                for (var i = 0; i < 5; i++) { _contract.Nonce = nonce + i; Assert.Equal(last.Base, Stays()); }
+                for (var i = 0; i < 3; i++) { _contract.Nonce = nonce + i; Assert.Equal(last.Base, Stays()); }
                 _contract.Nonce = nonce;
                 await NextChangePoint(_all.Except(leave));
             }
+            Assert.Empty(leave.Select(v => v.Vfx).Intersect(BaseSignerSetPolicy.SeatContactsV6(Tip).Keys));
             var before = leave.Max(v => Row(v).ExitPointHeight);
             var more = honest.Skip(3).Take(3).ToList();
             await Apply(Tip + 10, more.Select(v => Tx(v, TransactionType.VBTC_V2_VALIDATOR_EXIT)));

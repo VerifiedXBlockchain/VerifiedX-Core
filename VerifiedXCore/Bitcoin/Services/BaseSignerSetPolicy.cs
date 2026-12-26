@@ -413,7 +413,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// at that moment, or a silent group could wait for one at which others are not.</item>
         /// <item>Then one that is due to leave stays where the list needs no more signatures with it and is harder to block: a list of 9 for one
         /// of 8. That costs nothing, even if it signs nothing. Never one that goes anyway, ejected by evidence or in a pending removal, and
-        /// which one is drawn by the change point at which the newest of them left (<see cref="LeaversSeedV6"/>): nobody knows that seed when it asks to leave.</item>
+        /// which one is drawn by the change point at which the newest of them left (<see cref="LeaversSeedV6"/>): that block comes after it asked to leave.</item>
         /// <item>If a validator is due to leave and so neither it nor anybody else would go, all that signed go: they are what the
         /// floor waits for.</item>
         /// <item>If more is due than one change has room for (<see cref="MaxChangeV6"/>), nobody waits but those away that the list does not
@@ -677,15 +677,15 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// What <see cref="BySignaturesV6"/> draws those that leave by: the chain's seed at the change point at which the newest of them left by request.
-        /// Null when none of them did. As <see cref="LastingSeedV6"/> it lasts: with a draw made anew at every change point, a group that can keep
-        /// everybody waiting could wait for the one after which its own stays. Only another one that leaves brings another draw.
+        /// As <see cref="LastingSeedV6"/> it lasts: with a draw made anew at every change point, a group that can keep everybody waiting could wait for the
+        /// one after which its own stays. Only another one that leaves brings another draw. Where none of them did, or the key of one that did is no longer
+        /// known (<see cref="SeatContactsV6"/>), it goes by the newest that anybody left at by request; null while nobody ever has.
         /// </summary>
         private static string? LeaversSeedV6(IReadOnlyCollection<string> leavers, IReadOnlyDictionary<string, (string PublicKey, string IPAddress)> contacts)
         {
-            var left = VerifiedXCore.Services.ValidatorSeats.AllRows()
-                .Where(r => r.ExitPointHeight > r.EnteredAtHeight && !VerifiedXCore.Services.ValidatorSeats.InReference(r) && leavers.Contains(BaseOf(r.Address, contacts)))
-                .Select(r => r.ExitPointHeight).DefaultIfEmpty(0).Max();
-            return left == 0 ? null : SeedOfV6(left);
+            var left = VerifiedXCore.Services.ValidatorSeats.AllRows().Where(r => r.ExitPointHeight > 0).ToList();
+            var theirs = left.Where(r => r.ExitPointHeight > r.EnteredAtHeight && !VerifiedXCore.Services.ValidatorSeats.InReference(r) && leavers.Contains(BaseOf(r.Address, contacts))).ToList();
+            return left.Count == 0 ? null : SeedOfV6((theirs.Count > 0 ? theirs : left).Max(r => r.ExitPointHeight));
         }
 
         private static string SeedOfV6(long changePoint) => VerifiedXCore.Utilities.VrfSeed.SeedMaterialAt(changePoint)
