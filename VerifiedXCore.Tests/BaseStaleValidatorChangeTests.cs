@@ -1257,6 +1257,25 @@ namespace VerifiedXCore.Tests
             Assert.Equal(now + 3, OnDisk());
             Assert.Null(await Given(By(late[1], now + 4)));
             Assert.Equal(now + 3, OnDisk());
+
+            // Of many that arrive together one is written, the first that was taken, and none that is older than what is kept is taken after it.
+            for (var round = 1; round <= 25; round++)
+            {
+                _clock += TimeSpan.FromMinutes(10);
+                Globals.ValidatorAddress = late[1].Vfx;
+                var together = Enumerable.Range(1, 8).Select(i => now + round * 10 + i).Select(n => (Nonce: n, Request: BaseValidatorSyncService.SignedRequest(
+                    BaseValidatorSyncService.SeatAhead, Array.Empty<string>(), null, ValidatorSeats.ChangePointAtOrBelow(Tip), n.ToString(), copied.SeatSignatures))).ToList();
+                Globals.ValidatorAddress = listed[0].Vfx;
+                var taken = new System.Collections.Concurrent.ConcurrentBag<long>();
+                using var start = new System.Threading.Barrier(together.Count);
+                await Task.WhenAll(together.Select(g => Task.Factory.StartNew(() =>
+                {
+                    start.SignalAndWait();
+                    if (BaseValidatorSyncService.SignValidatorUpdateAsync(g.Request).GetAwaiter().GetResult().Signature != null) taken.Add(g.Nonce);
+                }, TaskCreationOptions.LongRunning)));
+                Assert.Equal(taken.Min(), OnDisk());
+                Assert.Contains(now + round * 10 + 8, taken);
+            }
         }
 
         private static string SignedWith(V v, byte[] digest) => ValidatorEthKeyService.SignDigestHex(digest, Convert.FromHexString(v.Key.secret.ToString("x").PadLeft(64, '0')[^64..]));

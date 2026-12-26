@@ -1462,18 +1462,25 @@ namespace VerifiedXCore.Bitcoin.Services
             if (!VerifiedXCore.Services.ValidatorSeats.MaySitBy(address, changePoint + SeatChangePointsAhead * Globals.SeatChangePointBlocks)) return "No seat it has or may have soon";
             byte[] signatures;
             try { signatures = VerifiedXCore.Utilities.BoundedDecode.Hex(req.SeatSignatures!, SeatSignaturesBytes); } catch (FormatException) { return "Invalid signatures"; }
+            // One at a time: of two that arrive together the older one does not come after the newer one, in memory or on disk.
+            lock (_takingSeats) return KeepSeatSignatures(address, AheadKey(BaseSignerSetPolicy.BaseAddressOf(req.RequesterPublicKey)), changePoint, nonce, signatures);
+        }
+
+        private static readonly object _takingSeats = new();
+
+        /// <summary>Keeps them under <paramref name="key"/>, in memory and on disk, or says why not (<see cref="TakeSeatSignatures"/>, which holds the lock).</summary>
+        private static string? KeepSeatSignatures(string address, string key, long changePoint, ulong nonce, byte[] signatures)
+        {
             var (ahead, now) = (_signedAhead.Value, Clock());
             foreach (var old in ahead.Where(s => s.Value.ChangePoint + SeatChangePointsAhead * Globals.SeatChangePointBlocks <= changePoint).ToList())
                 if (ahead.TryRemove(old)) BaseSeatAhead.Delete(old.Key);
-            var key = AheadKey(BaseSignerSetPolicy.BaseAddressOf(req.RequesterPublicKey));
             var known = ahead.TryGetValue(key, out var held);
             if (known && (held.ChangePoint, held.Nonce).CompareTo((changePoint, nonce)) > 0) return "Older than what it gave before";
             if (!known && ahead.Count >= SeatsAheadKept && VerifiedXCore.Services.ValidatorSeats.Row(address)?.State != VerifiedXCore.Services.SeatState.Seat) return "No room for one without a seat";
-            var kept = (changePoint, nonce, signatures, held.WrittenAt);
-            ahead[key] = kept;
+            ahead[key] = (changePoint, nonce, signatures, held.WrittenAt);
             if (known && now - held.WrittenAt < SeatsAheadWrittenAgain) return null;
             BaseSeatAhead.Save(key, changePoint, nonce, signatures);
-            ahead.TryUpdate(key, (changePoint, nonce, signatures, now), kept);       // only once it is there: after a write that failed the next gift is written
+            ahead[key] = (changePoint, nonce, signatures, now);                      // only once it is there: after a write that failed the next gift is written
             return null;
         }
 
