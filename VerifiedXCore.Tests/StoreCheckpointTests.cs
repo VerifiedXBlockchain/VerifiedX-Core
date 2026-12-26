@@ -359,6 +359,7 @@ namespace VerifiedXCore.Tests
             finally { StateData.SettleRowForTests = null; }
             Assert.False(StateTreiStatusService.IsSynced());
             Assert.Contains("were settled", StateTreiStatusService.GetStatus()!.LastFailureReason);
+            Assert.True(StateTreiStatusService.GetStatus()!.WriterFailed == true);
             Assert.Equal(1, await Ended());
             Assert.False(MarkedCleanAtTheEnd());
         }
@@ -1322,7 +1323,7 @@ namespace VerifiedXCore.Tests
             var ticking = typeof(StoreCheckpoint).GetField("_ticking", BindingFlags.Static | BindingFlags.NonPublic)!;
             var stores = new[] { DbContext.DB_DNR, DbContext.DB_Peers };
             foreach (var db in stores) { Commits(db, 5); Assert.Null(StoreCheckpoint.Try(db)); }
-            var release = stores.Select(HoldTheLogWriter).ToList();
+            var release = stores.Select(db => HoldTheLogWriter(db)).ToList();
             foreach (var db in stores) Commits(db, 5);
             (StoreCheckpoint.WriterDeadAfter, StoreCheckpoint.SoonPages) = (TimeSpan.FromMilliseconds(300), 1);
             tickAt.SetValue(null, DateTime.MinValue);
