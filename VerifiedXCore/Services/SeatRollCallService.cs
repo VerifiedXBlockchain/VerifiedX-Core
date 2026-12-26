@@ -31,7 +31,7 @@ namespace VerifiedXCore.Services
         private sealed record HeardVote(FinalityVote Vote, long AtTip);
         private static readonly ConcurrentDictionary<(string Voter, long Target), HeardVote[]> Votes = new();
         private static readonly ConcurrentDictionary<string, long> LifeSeen = new(StringComparer.Ordinal);
-        /// <summary>The seats without a vote that any transaction of waited in this node's mempool, and at which tip: life for the keys they hold only.</summary>
+        /// <summary>The seats any transaction of which waited in this node's mempool, and at which tip: life for the keys they hold only.</summary>
         private static readonly ConcurrentDictionary<string, long> SentSeen = new(StringComparer.Ordinal);
         /// <summary>The checkpoints voted for while this node was behind.</summary>
         private static readonly ConcurrentDictionary<long, bool> Missed = new();
@@ -114,11 +114,9 @@ namespace VerifiedXCore.Services
                 _mempoolReadAt = tip;
                 foreach (var address in WaitingLife()) if (!string.IsNullOrEmpty(address)) LifeSeen[address] = tip;
                 // A validator sends no heartbeat while another transaction of its own waits: blocks that leave that one out keep the heartbeat back.
+                // Also of a seat heard voting now: its vote may be too old by the time this node speaks, and the transaction gone.
                 if (changePoint >= Globals.KeyHoldersBySeatHeight && ValidatorSeats.SetInForceAt(changePoint) is { } set)
-                {
-                    var targets = new Finality.VotingLook(NewestHeardTarget(tip)).Targets.ToList();       // as TryJudge asks
-                    foreach (var seat in set.Members) if (!targets.Any(t => Votes.ContainsKey((seat, t))) && HasOneWaiting(seat)) SentSeen[seat] = tip;
-                }
+                    foreach (var seat in set.Members) if (HasOneWaiting(seat)) SentSeen[seat] = tip;
             }
             var epoch = FinalityVote.EpochOf(tip);
             if (epoch == _prunedAtEpoch) return;
