@@ -33,6 +33,7 @@ namespace VerifiedXCore.Tests
         public override void Dispose()
         {
             StateData.TxApplyForTests = null;
+            StateData.SettleRowForTests = null;
             SignatureService.BeforeVerifyForTests = null;
             BlockValidatorService.BlockGuardForTests = null;
             StateData.BlockStartFailedAtHeight = _startFailed;
@@ -163,6 +164,63 @@ namespace VerifiedXCore.Tests
             Assert.Equal(0, CharsHeld(2));
         }
 
+        /// <summary>
+        /// As above, for what a block writes after its transactions: the world record and the pools whose hash it carries. The step answers for
+        /// a failed read by writing nothing, so no write fails, and the block counted as applied in full.
+        /// </summary>
+        [Theory]
+        [InlineData("none")]
+        [InlineData("the world record")]
+        [InlineData("a shielded pool")]
+        public async Task AReadTheEngineFailsAtAfterTheTransactions_MakesTheApplyIncomplete(string which)
+        {
+            await Start();
+            var prior = StateData.StateAppliedThrough;
+            try
+            {
+                async Task<bool> Apply(long height) =>
+                    await StateData.UpdateTreis(new VfxBlock { Height = height, StateRoot = $"root{height}", Transactions = new List<VfxTx> { new() { Hash = $"t{height}", FromAddress = "xA", ToAddress = "xB", Amount = 1M } } });
+                VerifiedXCore.Privacy.PrivacyDbContext.PoolState().Insert(new VerifiedXCore.Models.Privacy.ShieldedPoolState { AssetType = "VFX" });
+                StateData.NoteStateAppliedThrough(5);
+                Assert.True(await Apply(6));
+                Assert.NotEmpty(WorldTrei.GetWorldTreiRecord().ShieldedStateRoot);
+                if (which == "the world record") DamageOnDisk(DbContext.RSRV_DB_WSTATE_TREI, DbContext.RSRV_WSTATE_TREI, WorldTrei.GetWorldTreiRecord().Id);
+                if (which == "a shielded pool")
+                    DamageOnDisk(DbContext.RSRV_DB_PRIVACY, VerifiedXCore.Privacy.PrivacyDbContext.PRIV_POOL_STATE, VerifiedXCore.Privacy.PrivacyDbContext.PoolState().FindAll().Single().Id);
+                StateData.BlockStartFailedAtHeight = -1;
+
+                Assert.Equal(which == "none", await Apply(7));
+                Assert.Equal(which == "none" ? -1 : 7, StateData.BlockStartFailedAtHeight);
+                Assert.Equal(which == "none" ? 7 : 6, StateData.StateAppliedThrough);
+            }
+            finally { StateData.NoteStateAppliedThrough(prior); }
+        }
+
+        /// <summary>And for a reserve payment that falls due, which is settled outside a block's apply.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AReadTheEngineFailsAtInASettlement_MarksTheStateIncomplete(bool fails)
+        {
+            await Start();
+            StateTreiStatusService.SetSynced(Tip);
+            SmartContractStateTrei.SaveSmartContract(Contract(1, 200_000));
+            var due = new ReserveTransactions
+            {
+                Id = Guid.NewGuid(), Hash = "due", FromAddress = "xRBXsender", ToAddress = "xB", Amount = 1M, Height = 20, ConfirmTimestamp = 1,
+                TransactionType = TransactionType.TX, ReserveTransactionStatus = ReserveTransactionStatus.Pending,
+            };
+            ReserveTransactions.GetReserveTransactionsDb()!.Insert(due);
+            StateData.SettleRowForTests = _ =>
+            {
+                if (!fails) return;
+                using var pool = new TooShort(200_000);
+                Assert.ThrowsAny<ArgumentException>(() => CharsHeld(1)); // and the step goes on
+            };
+            Assert.Equal(!fails, await StateData.UpdateTreiFromReserve(new List<ReserveTransactions> { due }, new VfxBlock { Height = 21, Timestamp = 100 }));
+            Assert.Equal(fails, StateTreiStatusService.NeedsRepair());
+        }
+
         private VfxTx Mint(string uid)
         {
             var by = Casters[0];
@@ -262,6 +320,9 @@ namespace VerifiedXCore.Tests
                 DbContext.RSRV_DB_ASTATE_TREI => nameof(DbContext.DB_AccountStateTrei),
                 DbContext.RSRV_DB_WALLET_NAME => nameof(DbContext.DB_Wallet),
                 DbContext.RSRV_DB_VBTC => nameof(DbContext.DB_vBTC),
+                DbContext.RSRV_DB_WSTATE_TREI => nameof(DbContext.DB_WorldStateTrei),
+                DbContext.RSRV_DB_PRIVACY => nameof(DbContext.DB_Privacy),
+                DbContext.RSRV_DB_BTC_ATTEST => nameof(DbContext.DB_BtcAttest),
                 _ => nameof(DbContext.DB_Config),
             })!;
             var db = (LiteDatabase)store.GetValue(null)!;
@@ -280,6 +341,14 @@ namespace VerifiedXCore.Tests
             db = new LiteDatabase(new StoreRoom(new LiteDB.Engine.LiteEngine(new LiteDB.Engine.EngineSettings { Filename = path })), db.Mapper);
             store.SetValue(null, db);
             Assert.Throws<NotSupportedException>(() => db.GetCollection(collection).FindById(id));
+        }
+
+        /// <summary>Leaves one stored row readable for the engine, with a text where its class has a number: the mapper fails at it from here on.</summary>
+        internal static void Misshape(LiteDatabase db, string collection, BsonValue id, string number)
+        {
+            var row = db.GetCollection(collection).FindById(id) ?? new BsonDocument { ["_id"] = id };
+            row[number] = "not a number";
+            db.GetCollection(collection).Upsert(row);
         }
 
         /// <summary>
@@ -349,14 +418,6 @@ namespace VerifiedXCore.Tests
         {
             await Start();
             var paid = new VBTCWithdrawalRequest { SmartContractUID = Vault, TransactionHash = "t1", RequestorAddress = "xA", BTCDestination = "b" };
-        /// <summary>Leaves one stored row readable for the engine, with a text where its class has a number: the mapper fails at it from here on.</summary>
-        internal static void Misshape(LiteDatabase db, string collection, BsonValue id, string number)
-        {
-            var row = db.GetCollection(collection).FindById(id) ?? new BsonDocument { ["_id"] = id };
-            row[number] = "not a number";
-            db.GetCollection(collection).Upsert(row);
-        }
-
             void NoteOnLocalRecord(string step, params object[] with) =>
                 typeof(VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals).GetMethod(step, BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, with);
             var (file, collection, note) = which switch

@@ -484,7 +484,8 @@ namespace VerifiedXCore.Data
                 // transaction's data causes happens on every node alike and flags nothing.
                 using var stateWrites = new Extensions.DbExtensions.FailureScope(IsNodeLocalFault, StateCollections());
                 using var walletRecordWrites = new Extensions.DbExtensions.FailureScope(IsWalletRecordFault, DbContext.RSRV_VBTC_V2_CONTRACTS);
-                // A query a store had no room for in time counts like them, whatever step made it and whoever caught it there.
+                // A query a store had no room for in time, or failed at, counts like them, whatever step made it and whoever caught it
+                // there: the step wrote nothing, so no write failed.
                 using var refusals = NodeStateFaultException.Watching();
                 bool applied;
                 // A vault's figures, read once per vault for the block's apply while the store is not written (VaultFigureReads).
@@ -518,10 +519,10 @@ namespace VerifiedXCore.Data
                     ErrorLogUtility.LogError($"Block {block.Height}: {lostWrites} write(s) to the state failed on this node's storage; the block's apply is incomplete.", "StateData.UpdateTreis()");
                     return false;
                 }
-                if (refusals.StoreWasFull)
+                if (refusals.StoreWasFull || refusals.StoreFailed)
                 {
                     NoteApplyStepFailed(block.Height, refusals.Seen!);
-                    ErrorLogUtility.LogError($"Block {block.Height}: a store of this node stayed full; the block's apply is incomplete.", "StateData.UpdateTreis()");
+                    ErrorLogUtility.LogError($"Block {block.Height}: a store of this node {(refusals.StoreWasFull ? "stayed full" : "could not be read")}; the block's apply is incomplete. {refusals.Seen!.Message}", "StateData.UpdateTreis()");
                     return false;
                 }
                 if (applied) NoteStateAppliedThrough(block.Height); // only a block applied in full, and not on a state held for repair
@@ -1694,7 +1695,7 @@ namespace VerifiedXCore.Data
                     }
                 }
             }
-            var lostWrites = stateWrites.Count + walletRecordWrites.Count + settlementFaults + (refusals.StoreWasFull ? 1 : 0);
+            var lostWrites = stateWrites.Count + walletRecordWrites.Count + settlementFaults + (refusals.StoreWasFull || refusals.StoreFailed ? 1 : 0);
             if (lostWrites > 0)
             {
                 // Writes the settlement omitted are missing until a rebuild or a restore (a rebuild counts the false as a
