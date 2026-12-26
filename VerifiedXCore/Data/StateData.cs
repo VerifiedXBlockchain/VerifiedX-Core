@@ -361,8 +361,10 @@ namespace VerifiedXCore.Data
             var takenBack = height <= StateAppliedThrough; // also to where it was: the blocks above that were not applied in full, and are undone
             if (takenBack) Services.CheckpointAccumulator.StateTakenBackTo(height); // before the state is taken back
             Volatile.Write(ref _stateAppliedThrough, height);
-            // Last: who reads the count and then the height never has the height of before with the count of now.
-            if (takenBack) Interlocked.Increment(ref _timesTakenBack);
+            if (!takenBack) return;
+            // After it: who reads the count and then the height never has the height of before with the count of now.
+            Interlocked.Increment(ref _timesTakenBack);
+            Models.SmartContracts.SmartContractMain.SmartContractData.ForgetNotesAbove(height);
         }
 
         /// <summary>

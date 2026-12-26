@@ -1494,6 +1494,9 @@ namespace VerifiedXCore.Services
         /// </summary>
         private static bool CodeCanChange(string body) => FactsOf(body) is { NeverRuns: false } facts && (facts.NotTimelessWithConversions != null || facts.TakesHeight);
 
+        /// <summary><see cref="CodeCanChange"/> for who keeps an answer of <paramref name="body"/>: also where a fault of this node left it open. No code always reads alike.</summary>
+        internal static bool CanAnswerOtherwiseLater(string? body) => !string.IsNullOrEmpty(body) && (FactsOf(body).Fault != null || CodeCanChange(body));
+
         /// <summary>
         /// Whether judging <paramref name="tx"/> at <paramref name="height"/> runs code whose answer can change
         /// (<see cref="CodeCanChange"/>): a body it carries, or the stored one of the contract it names where its call has that run
