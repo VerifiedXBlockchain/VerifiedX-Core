@@ -177,7 +177,7 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>Whether this node takes <paramref name="tx"/> from a peer, through the hub method peers call; it waits then.</summary>
-        private static async Task<bool> ArrivesFromAPeer(Transaction tx)
+        private static async Task<bool> ArrivesFromAPeer(Transaction tx, bool atTheValidatorHub = false)
         {
             var context = new Mock<HubCallerContext>();
             var features = new FeatureCollection();
@@ -186,7 +186,8 @@ namespace VerifiedXCore.Tests
             features.Set(connection.Object);
             context.Setup(x => x.Features).Returns(features);
             context.Setup(x => x.ConnectionId).Returns(Guid.NewGuid().ToString());
-            var answer = await new P2PServer { Context = context.Object }.SendTxToMempool(JsonConvert.DeserializeObject<Transaction>(JsonConvert.SerializeObject(tx))!);
+            var copy = JsonConvert.DeserializeObject<Transaction>(JsonConvert.SerializeObject(tx))!;
+            var answer = atTheValidatorHub ? await new P2PValidatorServer { Context = context.Object }.SendTxToMempoolVals(copy) : await new P2PServer { Context = context.Object }.SendTxToMempool(copy);
             return answer is "ATMP" or "AIMP";
         }
 

@@ -1888,7 +1888,7 @@ namespace VerifiedXCore.Data
         private static async Task<(string? Refused, bool Added)> JudgeAndAdmit(Transaction tx, Func<Task<string?>> verified)
         {
             var pool = GetPool();
-            for (var judged = 0; judged < MostSubmittedJudgements; judged++)
+            for (var judged = 0; judged < MostJudgements; judged++)
             {
                 // Read before anything is judged: what comes in from here on may not have been judged with.
                 var mark = MempoolEvictionUtility.ArrivalMark;
@@ -1917,7 +1917,7 @@ namespace VerifiedXCore.Data
         }
 
         /// <summary>Each judgement after the first follows another transaction of the sender's that got in, so this is not reached but by a sender that never stops.</summary>
-        private const int MostSubmittedJudgements = 100;
+        private const int MostJudgements = 100;
 
         /// <summary>Tests only: runs once a submitted transaction is judged, before it is put in the pool.</summary>
         internal static Action? BeforeSubmittedAdmittedForTests;
@@ -1934,15 +1934,20 @@ namespace VerifiedXCore.Data
         /// through here. It is judged beside its sender's waiting transactions, which can ask the network, and put in the pool under
         /// the admission lock only when none of its sender's has come in since; when one has, it is judged again: two arriving at the
         /// same moment were each judged without the other, and both waited although no block takes them together. As
-        /// <see cref="AdmitSubmitted"/> does for one submitted here.
+        /// <see cref="AdmitSubmitted"/> does for one submitted here. One that came in from another peer while it was judged waits
+        /// already and is not judged again: its own arrival is no reason to, and a caller deletes the copy that was refused.
         /// </summary>
         internal static async Task<Received> AdmitReceived(Transaction tx, LiteDB.ILiteCollection<Transaction> pool, bool twSkipVerify = false)
         {
-            for (var judged = 0; judged < MostReceivedJudgements; judged++)
+            for (var judged = 0; judged < MostJudgements; judged++)
             {
                 var mark = MempoolEvictionUtility.ArrivalMark; // before anything is judged
-                var (verified, why) = await TransactionValidatorService.VerifyTX(tx, false, false, twSkipVerify);
-                if (!verified) return new(false, false, false, why);
+                // Nothing the rules say of a plain payment depends on what waits: judged again, it is only compared with that.
+                if (judged == 0 || tx.TransactionType != TransactionType.TX)
+                {
+                    var (verified, why) = await TransactionValidatorService.VerifyTX(tx, false, false, twSkipVerify);
+                    if (!verified) return new(false, false, false, why);
+                }
                 var doubleSpend = await DoubleSpendReplayCheck(tx);
                 var crafted = await HasTxBeenCraftedIntoBlock(tx);
                 var rating = await TransactionRatingService.GetTransactionRating(tx);
@@ -1952,16 +1957,13 @@ namespace VerifiedXCore.Data
                 BeforeReceivedAdmittedForTests?.Invoke();
                 lock (MempoolEvictionUtility.AdmitLock)
                 {
-                    if (MempoolEvictionUtility.CameInSince(tx, mark)) continue;
+                    if (MempoolEvictionUtility.CameInSince(tx, mark) && !pool.Exists(x => x.Hash == tx.Hash)) continue;
                     var admitted = MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason);
                     return new(true, true, admitted, reason);
                 }
             }
             return new(true, true, false, "Other transactions of its sender kept coming in while it was judged.");
         }
-
-        /// <summary>Fewer than for one submitted here: a peer sends it again, and each judgement costs this node a verification.</summary>
-        private const int MostReceivedJudgements = 10;
 
         /// <summary>Tests only: runs once a transaction a peer sent is judged, before it is put in the pool.</summary>
         internal static Action? BeforeReceivedAdmittedForTests;

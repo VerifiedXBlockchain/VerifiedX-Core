@@ -456,6 +456,38 @@ namespace VerifiedXCore.Tests
             Assert.Equal(payments.Length, Pooled().Length);
         }
 
+        /// <summary>More at once than a judgement would be repeated for if each repeat were counted against it, by as many peers as a validator has.</summary>
+        [Fact]
+        public async Task ManyPaymentsOfOneSenderArrivingFromPeersAtOnceThatFit_AllWait()
+        {
+            var payments = Enumerable.Range(0, 24).Select(i => Pay(1M + i / 10M, i)).ToArray();
+
+            Assert.All(await ArriveAtOnce(payments), Assert.True);
+            Assert.Equal(payments.Length, Pooled().Length);
+        }
+
+        /// <summary>
+        /// Two peers bring one transaction, and another of its sender's comes in after the first copy: the second copy is the one that
+        /// waits already. Judged again it was refused beside the other one, and the hub then deleted the copy that waited.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ASecondCopyArrivingWhileItsSendersNextComesIn_LeavesTheFirstWaiting(bool atTheValidatorHub)
+        {
+            var update = CallNft("Update()", TransactionType.NFT_TX, 0);
+            var next = CallNft("Transfer()", TransactionType.NFT_TX, 1);
+            TransactionData.BeforeReceivedAdmittedForTests = () =>
+            {
+                TransactionData.BeforeReceivedAdmittedForTests = null;
+                foreach (var tx in new[] { update, next }) Assert.True(ArrivesFromAPeer(tx, atTheValidatorHub).GetAwaiter().GetResult());
+            };
+            try { Assert.True(await ArrivesFromAPeer(update, atTheValidatorHub)); }
+            finally { TransactionData.BeforeReceivedAdmittedForTests = null; }
+
+            Assert.Equal(new[] { update.Hash, next.Hash }.OrderBy(h => h, StringComparer.Ordinal), Pooled());
+        }
+
         /// <summary>One this node sends itself, put in the pool while a peer's is judged, is judged beside too.</summary>
         [Fact]
         public async Task APaymentArrivingFromAPeer_WhileThisNodeSendsAnotherOfItsSender_IsJudgedBesideIt()
