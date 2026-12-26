@@ -191,6 +191,7 @@ namespace VerifiedXCore
             Globals.SeatReturnsUnpacedHeight = Globals.IsTestNet ? Globals.SeatReturnsUnpacedTestnetHeight : Globals.SeatReturnsUnpacedHeight;
             Globals.SeatRollCallHeight = Globals.IsTestNet ? Globals.SeatRollCallTestnetHeight : Globals.SeatRollCallHeight;
             Globals.KeyHoldersBySeatHeight = Globals.IsTestNet ? Globals.KeyHoldersBySeatTestnetHeight : Globals.KeyHoldersBySeatHeight;
+            Globals.FinalityLeastVotesHeight = Globals.IsTestNet ? Globals.FinalityLeastVotesTestnetHeight : Globals.FinalityLeastVotesHeight;
             Globals.EarlyTermEndHeight = Globals.IsTestNet ? Globals.EarlyTermEndTestnetHeight : Globals.EarlyTermEndHeight;
             Globals.RecoveryTokensNamedHeight = Globals.IsTestNet ? Globals.RecoveryTokensNamedTestnetHeight : Globals.RecoveryTokensNamedHeight;
             Globals.RecoveryOverflowStaysHeight = Globals.IsTestNet ? Globals.RecoveryOverflowStaysTestnetHeight : Globals.RecoveryOverflowStaysHeight;
@@ -311,6 +312,9 @@ namespace VerifiedXCore
             Globals.DrawnCommitteeHeight = Math.Max(Globals.DrawnCommitteeHeight, Math.Max(Globals.SeatRolesHeight, Math.Max(Globals.MembershipChainHeight, Globals.VreeActivationHeight)));
             Globals.FinalityVoteHeight = Math.Max(Globals.FinalityVoteHeight, Math.Max(Globals.SeatRolesHeight, Math.Max(Globals.SlashableMessageV2Height, Globals.EvidenceRecordHeight)));
             Globals.FinalityEnforceHeight = Math.Max(Globals.FinalityEnforceHeight, Globals.FinalityVoteHeight);
+            // Suspended seats are no voters from the enforce height: from there few voters could decide. On mainnet, which has no finality
+            // yet, never without the rule against that.
+            Globals.FinalityLeastVotesHeight = Globals.IsTestNet ? Math.Max(Globals.FinalityLeastVotesHeight, Globals.FinalityEnforceHeight) : Globals.FinalityEnforceHeight;
             // The seats' roll call replaces how a finality outage is judged, tells who is online by the finality votes heard, and
             // brings suspended seats back at once; the attestation outage, which also reads what the committee carried, has
             // ended by then: on any network.
@@ -322,8 +326,9 @@ namespace VerifiedXCore
                 Math.Max(Globals.SeatRollCallHeight, Globals.DrawnCommitteeHeight)));
             // A key's holders count by the roll call only once it is taken, an S3C key is told apart from CeremonyLivenessHeight,
             // a seat's sign of life as a block found it is kept from SweepAndStepAgreeHeight, and who asked to leave is told from
-            // MigrateFirstHeight (without it a leaving seat would count for its keys to its exit point): on any network.
-            Globals.KeyHoldersBySeatHeight = Math.Max(Globals.KeyHoldersBySeatHeight, Math.Max(Math.Max(Globals.SeatRollCallHeight, Globals.MigrateFirstHeight),
+            // MigrateFirstHeight (without it a leaving seat would count for its keys to its exit point). And only once the electors can end
+            // the term of a committee that leaves out what keeps seats on their keys (EarlyTermEndHeight): on any network.
+            Globals.KeyHoldersBySeatHeight = Math.Max(Globals.KeyHoldersBySeatHeight, Math.Max(Math.Max(Globals.EarlyTermEndHeight, Globals.MigrateFirstHeight),
                 Math.Max(Globals.CeremonyLivenessHeight, Globals.SweepAndStepAgreeHeight)));
             Globals.FinalitySlashBurnHeight = Math.Max(Globals.FinalitySlashBurnHeight, Math.Max(Globals.FinalityVoteHeight, Globals.SlashBurnHeight));
             Globals.FinalitySlashBurnHeight = Math.Max(Globals.FinalitySlashBurnHeight, Globals.SlashEjectionCapHeight);
@@ -577,6 +582,12 @@ namespace VerifiedXCore
         /// </summary>
         public const long CustomTestNetReportV4RulesHeight = 230_500;
         /// <summary>
+        /// Marigold's height for the least number of finality votes (Globals.FinalityLeastVotesHeight): about two days (7,200 blocks a
+        /// day) after <see cref="CustomTestNetReportV4RulesHeight"/>, to upgrade every Marigold node first. Move it if the devnet
+        /// is near it before the rollout. A seat change point (107,500 + 229 x 600).
+        /// </summary>
+        public const long CustomTestNetFinalityLeastVotesHeight = 244_900;
+        /// <summary>
         /// Marigold's height for the limits on reading a transaction's contract bodies (Globals.ContractReadLimitsHeight).
         /// Added with Marigold's tip about 111,500 on 11 December 2026, so a later block again: 120,000 leaves about a day
         /// (7,200 blocks a day) to upgrade every Marigold node first. Move it if the devnet is near it before the rollout.
@@ -818,6 +829,7 @@ namespace VerifiedXCore
             Globals.SeatReturnsUnpacedHeight = CustomTestNetReportV4RulesHeight;
             Globals.SeatRollCallHeight = CustomTestNetReportV4RulesHeight;
             Globals.EarlyTermEndHeight = CustomTestNetReportV4RulesHeight;
+            Globals.FinalityLeastVotesHeight = CustomTestNetFinalityLeastVotesHeight;
             Globals.RecoveryTokensNamedHeight = CustomTestNetReportV4RulesHeight;
             Globals.RecoveryOverflowStaysHeight = CustomTestNetReportV4RulesHeight;
             Globals.BtcEventProofHeight = CustomTestNetReportV4RulesHeight;
