@@ -1243,6 +1243,20 @@ namespace VerifiedXCore.Tests
             _clock += TimeSpan.FromMinutes(10);
             Assert.Null(await Given(By(late[1], now + 2)));
             Assert.Equal(now + 2, OnDisk());
+
+            // A write that fails does not count as one: what is given next is written, though ten minutes have not passed.
+            _clock += TimeSpan.FromMinutes(10);
+            var (disk, broken) = (DbContext.DB_vBTC, new LiteDB.LiteDatabase(new MemoryStream()));
+            broken.Dispose();
+            var again = By(late[1], now + 3);
+            DbContext.DB_vBTC = broken;
+            try { await Assert.ThrowsAnyAsync<Exception>(() => Given(again)); }
+            finally { DbContext.DB_vBTC = disk; }
+            Assert.Equal(now + 2, OnDisk());
+            Assert.Null(await Given(again));
+            Assert.Equal(now + 3, OnDisk());
+            Assert.Null(await Given(By(late[1], now + 4)));
+            Assert.Equal(now + 3, OnDisk());
         }
 
         private static string SignedWith(V v, byte[] digest) => ValidatorEthKeyService.SignDigestHex(digest, Convert.FromHexString(v.Key.secret.ToString("x").PadLeft(64, '0')[^64..]));

@@ -1469,9 +1469,11 @@ namespace VerifiedXCore.Bitcoin.Services
             var known = ahead.TryGetValue(key, out var held);
             if (known && (held.ChangePoint, held.Nonce).CompareTo((changePoint, nonce)) > 0) return "Older than what it gave before";
             if (!known && ahead.Count >= SeatsAheadKept && VerifiedXCore.Services.ValidatorSeats.Row(address)?.State != VerifiedXCore.Services.SeatState.Seat) return "No room for one without a seat";
-            var write = !known || now - held.WrittenAt >= SeatsAheadWrittenAgain;
-            ahead[key] = (changePoint, nonce, signatures, write ? now : held.WrittenAt);
-            if (write) BaseSeatAhead.Save(key, changePoint, nonce, signatures);
+            var kept = (changePoint, nonce, signatures, held.WrittenAt);
+            ahead[key] = kept;
+            if (known && now - held.WrittenAt < SeatsAheadWrittenAgain) return null;
+            BaseSeatAhead.Save(key, changePoint, nonce, signatures);
+            ahead.TryUpdate(key, (changePoint, nonce, signatures, now), kept);       // only once it is there: after a write that failed the next gift is written
             return null;
         }
 
