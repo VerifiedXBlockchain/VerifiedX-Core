@@ -620,12 +620,17 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Two electors slashed on the electors' branch alone leave five there in a network of twelve seats, and four ratify. A node that does not
-        /// know of the slashes asks for no more than that, in a larger network for a third of its seats.
+        /// know of the slashes asks for no more than that, in a larger network for a third of its seats, or less where fewer can ratify.
         /// </summary>
         [Theory]
         [InlineData(12, 4, true)]
+        [InlineData(13, 4, true)]
+        [InlineData(14, 4, true)]
+        [InlineData(15, 4, false)]
         [InlineData(15, 5, true)]
-        [InlineData(16, 5, false)]
+        [InlineData(16, 4, false)]
+        [InlineData(16, 5, true)]
+        [InlineData(17, 5, false)]
         [InlineData(18, 5, false)]
         public async Task ANodeAsksForNoMoreSignatures_ThanRatifyWhereSeatsWereSlashed(int seats, int signed, bool enough)
         {
@@ -638,6 +643,23 @@ namespace VerifiedXCore.Tests
             signatures.RemoveRange(signed, 5 - signed);
             if (seats == 12) Assert.Equal(signed, VreeElection.RatifyNeed(seats - 5 - 2));
             Assert.Equal(enough, VreeElection.SignedForItsParent(theirs[782], 750));
+        }
+
+        /// <summary>
+        /// However many of the dishonest seats are slashed on the electors' branch alone, one of them left on the committee: what ratifies there
+        /// is enough for a node on the other branch to go over. The dishonest seats alone are not, but for four of the smallest networks.
+        /// </summary>
+        [Fact]
+        public void WhatRatifiesOnTheElectorsBranch_IsEnoughToGoOver_InANetworkOfAnySize()
+        {
+            for (var seats = 9; seats <= 512; seats++)
+            {
+                var dishonest = (seats - 1) / 3; // the most that are fewer than a third
+                var needed = VreeElection.NeededBelow(seats);
+                for (var slashed = 0; slashed < dishonest; slashed++)
+                    Assert.True(needed <= VreeElection.RatifyNeed(seats - 5 - slashed), $"{seats} seats, {slashed} slashed");
+                Assert.True(seats is 13 or 14 or 16 or 19 ? needed == dishonest : needed > dishonest, $"{seats} seats");
+            }
         }
 
         /// <summary>A pull with every seat on <paramref name="branch"/>, its election at <paramref name="elected"/>.</summary>
