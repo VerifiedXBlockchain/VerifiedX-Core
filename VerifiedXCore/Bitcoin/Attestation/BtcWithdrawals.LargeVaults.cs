@@ -131,11 +131,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
-        /// What reading a mark's payments since found, while no payment is written: how much was read, and whether it was too much. The
+        /// What reading a mark's payments since found, while no payment of that vault is written: how much was read, and whether it was too much. The
         /// payments themselves are held for the block with its other reads (KeptPaymentsCache.HoldChanged), within its limit. Kept, as
         /// they are, under a key of the store (<see cref="BtcAttestStore.StoreKey"/>), the block, the window, the mark and the count of the
         /// store's rollbacks, wipes and restores (<see cref="BtcAttestStore.AllKeysVersion"/>, which each moves: the payments are taken back
-        /// without a write), and read again once a payment is written (<see cref="KeptPaymentsCache.WritesVersion"/>): what is kept is what a
+        /// without a write), and read again once a payment of that vault is written (<see cref="KeptPaymentsCache.ChangedVersion"/>): what is kept is what a
         /// read now gives, whatever thread or block read it first. Let go at each block's start too.
         /// </summary>
         [ThreadStatic] private static Dictionary<string, (long Version, bool TooMany, long Units)>? _changedReads;
@@ -161,16 +161,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
             readKey = $"{BtcAttestStore.StoreKey(db ?? BtcAttestStore.Db)}|{BtcAttestStore.AllKeysVersion}|{vfxHeight}|{seenFrom}|{mark.Height}|{row.SmartContractUID}";
             var reads = _changedReads ??= new Dictionary<string, (long, bool, long)>(StringComparer.Ordinal);
             KeptPaymentsCache.KeptSet? set = null;
-            if (!reads.TryGetValue(readKey, out var known) || known.Version != KeptPaymentsCache.WritesVersion
-                || !known.TooMany && (set = KeptPaymentsCache.ChangedHeld(readKey, vfxHeight)) == null)
+            var read = KeptPaymentsCache.ChangedVersion(row.SmartContractUID, db);
+            if (!reads.TryGetValue(readKey, out var known) || known.Version != read.Version
+                || !known.TooMany && (set = KeptPaymentsCache.ChangedHeld(readKey, vfxHeight, read)) == null)
             {
                 // Read, or read again when the block let go of what it held (the same payments while none is written).
                 if (reads.Count > 1_000) reads.Clear();
                 var after = LargeRuleOffForTests == "sameBlock" ? mark.Height : mark.Height - 1;
-                var writes = KeptPaymentsCache.WritesVersion;
                 set = KeptPaymentsCache.ChangedSince(row.SmartContractUID, after, seenFrom, MarkUnitsForTests ?? MarkUnits, db, out var units);
-                reads[readKey] = known = (writes, set == null, units);
-                if (set != null) KeptPaymentsCache.HoldChanged(readKey, vfxHeight, writes, set);
+                reads[readKey] = known = (read.Version, set == null, units);
+                if (set != null) KeptPaymentsCache.HoldChanged(readKey, vfxHeight, read, set);
             }
             unitsRead = known.Units;
             if (known.TooMany && LargeRuleOffForTests != "tooMany") { VoidMark(row, vfxHeight, db); EnterTurns(row, db); }
@@ -199,7 +199,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// Whether a row waits for its vault's turn before it is matched, fixed or closed: on a large vault with no standing mark, or with
         /// more payments written since its mark than a large vault holds.
         /// </summary>
-        private static bool HeldForVaultTurn(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db)
+        internal static bool HeldForVaultTurn(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db)
         {
             if (LargeRuleOffForTests == "hold" || !Matchable(row, vfxHeight) || !IsLargeVault(row.SmartContractUID, vfxHeight, db)) return false;
             // No mark, one written void or one half done: held, nothing of the vault read for it.

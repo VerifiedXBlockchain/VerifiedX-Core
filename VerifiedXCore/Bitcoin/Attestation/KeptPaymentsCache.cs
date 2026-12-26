@@ -145,6 +145,30 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static long BlockPeakBytesForTests;
         /// <summary>Moves on with every kept payment written, of any vault: a read with a write in between is not kept.</summary>
         private static long _writes;
+
+        // Changes since a mark concern just one vault. Keep versions only for vaults asked about,
+        // using the same store and collation as the payment cache. Forgetting a version costs a reread.
+        private static readonly Dictionary<string, long> _changedVersions = new(StringComparer.Ordinal);
+
+        internal static (string Vault, long Version) ChangedVersion(string uid, LiteDatabase? db)
+        {
+            var key = KeyOf(db ?? BtcAttestStore.Db, uid);
+            lock (Gate)
+            {
+                if (!_changedVersions.TryGetValue(key, out var version))
+                {
+                    if (_changedVersions.Count >= 1_024) _changedVersions.Clear();
+                    _changedVersions[key] = version = _writes;
+                }
+                return (key, version);
+            }
+        }
+
+        private static void AdvanceWrites(string key)
+        {
+            _writes++;
+            if (_changedVersions.ContainsKey(key)) _changedVersions[key] = _writes;
+        }
         private static long _bytes;
         /// <summary>What an entry takes besides its payments: the entry, its key, its place among the uses and the dictionary's slot.</summary>
         private const long EntryBytes = 512;
@@ -192,28 +216,33 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// A large vault's payments written since a mark (BtcWithdrawals.ChangedForMark), held for the block <paramref name="vfxHeight"/> under
-        /// <paramref name="key"/> while no payment is written: with the block's reads, within <see cref="BlockMaxBytes"/>, the least recently
+        /// <paramref name="key"/> while none of this vault’s payments is written: with the block's reads, within <see cref="BlockMaxBytes"/>, the least recently
         /// used let go first and none held that alone is more. Let go when the block ends. Null when not held: it is read again, the same.
         /// </summary>
-        internal static KeptSet? ChangedHeld(string key, long vfxHeight)
+        internal static KeptSet? ChangedHeld(string key, long vfxHeight, (string Vault, long Version) read)
         {
             lock (Gate)
             {
                 if (vfxHeight != _blockHeight || !_thisBlock.TryGetValue(ChangedKey(key), out var held)) return null;
-                if (held.Writes != _writes) { RemoveBlock(ChangedKey(key)); return null; }
+                if (!_changedVersions.TryGetValue(read.Vault, out var current) || held.Writes != current)
+                {
+                    RemoveBlock(ChangedKey(key));
+                    return null;
+                }
+                if (read.Version != current) return null;
                 _blockUses.Remove(held.Use);
                 _blockUses.AddLast(held.Use);
                 return held.Set;
             }
         }
 
-        /// <summary>Holds a large vault's payments since a mark for its block (<see cref="ChangedHeld"/>), read while <paramref name="writes"/> was <see cref="WritesVersion"/>.</summary>
-        internal static void HoldChanged(string key, long vfxHeight, long writes, KeptSet set)
+        /// <summary>Holds a large vault's payments since a mark for its block (<see cref="ChangedHeld"/>), if the vault has not changed during the read.</summary>
+        internal static void HoldChanged(string key, long vfxHeight, (string Vault, long Version) read, KeptSet set)
         {
             lock (Gate)
             {
                 if (vfxHeight != _blockHeight) { var height = vfxHeight; ClearBlock(); _blockHeight = height; }
-                if (writes != _writes) return;
+                if (!_changedVersions.TryGetValue(read.Vault, out var writes) || writes != read.Version) return;
                 var bytes = EntryBytes + set.Payments.Sum(p => BytesOf(p) + p.Outputs.Bytes);
                 RemoveBlock(ChangedKey(key));
                 while (_blockBytes + bytes > BlockLimit && _blockUses.First is { } least) RemoveBlock(least.Value);
@@ -671,9 +700,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static string TxKey(LiteDatabase store, string txid) => $"{IdOf(store)}|{txid}";
 
         /// <summary>A kept payment of the vault is about to be written (<see cref="BtcAttestStore.SavePayment"/>): a read under way is not kept.</summary>
-        public static void NoteWriting()
+        public static void NoteWriting(VaultPaymentRow row, LiteDatabase? db)
         {
-            lock (Gate) _writes++;
+            var key = KeyOf(db ?? BtcAttestStore.Db, row.SmartContractUID);
+            lock (Gate) AdvanceWrites(key);
         }
 
         /// <summary>
@@ -688,7 +718,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var key = KeyOf(store, row.SmartContractUID);
             lock (Gate)
             {
-                _writes++;
+                AdvanceWrites(key);
                 var keptAt = _byVault.TryGetValue(key, out var kept) ? kept.Payments.FindIndex(p => p.Id == row.Id) : -1;
                 var readAt = _thisBlock.TryGetValue(key, out var read) ? read.Set.Payments.FindIndex(v => v.Id == row.Id) : -1;
                 var inPlace = (kept == null || (keptAt >= 0 && SameButClaim(kept.Payments[keptAt], row)))
@@ -729,7 +759,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Nothing is kept: a store is opened or closed (BtcAttestStore.EnsureIndexes, DbContext.CloseDB), and in tests.</summary>
         internal static void ForgetAll()
         {
-            lock (Gate) { _byVault.Clear(); _byTxid.Clear(); _uses.Clear(); ClearBlock(); BlockPeakBytesForTests = 0; _bytes = 0; _writes++; _indexBytes = 0; foreach (var set in _withViews) set.Last = null; _withViews.Clear(); }
+            lock (Gate) { _byVault.Clear(); _changedVersions.Clear(); _byTxid.Clear(); _uses.Clear(); ClearBlock(); BlockPeakBytesForTests = 0; _bytes = 0; _writes++; _indexBytes = 0; foreach (var set in _withViews) set.Last = null; _withViews.Clear(); }
         }
 
         /// <summary>Tests only: nothing is kept (<see cref="ForgetAll"/>).</summary>

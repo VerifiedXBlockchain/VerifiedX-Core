@@ -104,6 +104,69 @@ namespace VerifiedXCore.Tests
                 KeptPaymentsCache.Reduced(set, destination, own).Select(v => string.Join(",", v.Outputs.Select(o => $"{o.ScriptHex}:{o.Sats}"))));
         }
 
+        [Fact]
+        public async Task AClaimOnAnotherVault_KeepsThePaymentsSinceAMark_AndAClaimOnThisOneReadsAgain()
+        {
+            var prior = DevnetMatchHeights();
+            var units = BtcWithdrawals.LargeVaultUnitsForTests;
+            try
+            {
+                await Start();
+                (Globals.VaultShortfallSharedFromStartHeight, Globals.TakeoverPayoutBoundHeight) = (1, 1);
+                (Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight, Globals.WithdrawalMatchBudgetHeight) = (1, 1, 1);
+                BtcWithdrawals.LargeVaultUnitsForTests = 20;
+                var first = await CreateVault(Tip + 1, keyHolders: Signers);
+                var other = await CreateVault(Tip + 1, keyHolders: Signers);
+                await MineAndReport(Pay(first.Script, 1_000));
+                var height = Tip + 1;
+                var elsewhere = "0014" + new string('c', 40);
+                VerifiedXCore.Data.StateWriteContext.SetHeight(Tip);
+                try
+                {
+                    KeptTo(first.Uid, 30, elsewhere, Tip, 0);
+                    KeptTo(other.Uid, 1, elsewhere, Tip, 0);
+                }
+                finally { VerifiedXCore.Data.StateWriteContext.Clear(); }
+                Assert.True(BtcWithdrawals.IsLargeVault(first.Uid, height, null));
+                var keyRows = BtcAttestStore.ScriptRowsForVault(first.Uid).Count;
+                VaultWithdrawalRow RequestAtMark() => new()
+                {
+                    Ref = $"{Guid.NewGuid():N}|{first.Uid}", SmartContractUID = first.Uid, RequestHash = Guid.NewGuid().ToString("N"),
+                    Requester = Signers[0].Address, AmountSats = 100_000, FeeRate = 5, RequestVfxHeight = Tip,
+                    State = VaultWithdrawalState.Waiting, DestinationScriptHex = "0014" + new string('a', 40),
+                    MatchMark = new MatchMark { Height = Tip, ShortSats = long.MaxValue / 4, BackingSats = 0, KeyRows = keyRows, Since = Tip },
+                };
+                void Claim(string uid)
+                {
+                    var payment = BtcAttestStore.PaymentsOf(uid).First();
+                    payment.ClaimedByRef = $"{Guid.NewGuid():N}|{uid}";
+                    VerifiedXCore.Data.StateWriteContext.SetHeight(height);
+                    try { BtcAttestStore.SavePayment(payment); }
+                    finally { VerifiedXCore.Data.StateWriteContext.Clear(); }
+                }
+                KeptPaymentsCache.ClearForTests();
+                var before = KeptPaymentsCache.StoreReadsForTests;
+                Assert.False(BtcWithdrawals.HeldForVaultTurn(RequestAtMark(), height, null));
+                Assert.Equal(before + 1, KeptPaymentsCache.StoreReadsForTests);
+                Claim(other.Uid);
+                Assert.False(BtcWithdrawals.HeldForVaultTurn(RequestAtMark(), height, null));
+                Assert.Equal(before + 1, KeptPaymentsCache.StoreReadsForTests);
+                Claim(first.Uid);
+                Assert.False(BtcWithdrawals.HeldForVaultTurn(RequestAtMark(), height, null));
+                Assert.Equal(before + 2, KeptPaymentsCache.StoreReadsForTests);
+                KeptPaymentsCache.ForgetAll();
+                Assert.False(BtcWithdrawals.HeldForVaultTurn(RequestAtMark(), height, null));
+                Assert.Equal(before + 3, KeptPaymentsCache.StoreReadsForTests);
+            }
+            finally
+            {
+                BtcWithdrawals.LargeVaultUnitsForTests = units;
+                KeptPaymentsCache.ClearForTests();
+                BtcWithdrawals.ForgetLargeVaultReads();
+                RestoreMatchHeights(prior);
+            }
+        }
+
         /// <summary>A large vault with two held rows marked at two heights, and payments written since each mark; its rows tried at a block's start.</summary>
         private async Task<(string Outcome, long Claims, long Peak, int HeldAfter)> MarkedRowsTried(long? blockLimit)
         {

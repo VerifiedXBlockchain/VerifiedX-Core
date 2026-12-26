@@ -1691,7 +1691,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static void SavePayment(VaultPaymentRow row, LiteDatabase? db, PaymentWas? was)
         {
             if (row.IsMatchingView) throw new InvalidOperationException($"Kept payment {row.Id}: a matching view is never written (read it whole).");
-            KeptPaymentsCache.NoteWriting();
+            KeptPaymentsCache.NoteWriting(row, db);
             row.Id = VaultPaymentRow.IdOf(row.Txid, row.SmartContractUID);
             row.LastModifiedHeight = StateWriteContext.StampHeight;
             if (row.LastModifiedHeight >= Globals.WithdrawalMatchBudgetHeight) row.OrderTag = OrderTagOf(row.Id); // the same at every write
