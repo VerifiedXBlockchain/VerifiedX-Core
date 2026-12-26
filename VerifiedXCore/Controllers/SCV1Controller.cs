@@ -407,17 +407,18 @@ namespace VerifiedXCore.Controllers
                 }
 
                 var minted = resultCollection.ToList();
-                var page = PageOf(minted, pageNumber);
-                var count = page.Count > 0 ? minted.Count : 0;
+                var before = minted.Count - From(minted, pageNumber).Count(); // the contracts of the pages before this one
 
-                foreach (var (copy, scState) in page)
+                while (scMainList.Count < PageSize && before + scMainList.Count < minted.Count)
                 {
+                    var (copy, scState) = minted[before + scMainList.Count];
                     var scMain = ReadForList(scState, out var asked);
-                    // Changed since it was picked, or its code says another thing now than when it was asked.
+                    // Changed since it was picked, or its code says another thing now than when it was asked: it leaves the list, and the
+                    // one after it takes its place.
                     if (scMain.Features == null || asked.IsDynamic == true)
                     {
                         SmartContractMain.SmartContractData.NotePhases(copy.Id, scState, asked.Code, true);
-                        count--;
+                        minted.RemoveAt(before + scMainList.Count);
                         continue;
                     }
                     scMain.SmartContractUID = scState.SmartContractUID; // the chain's id, which the code need not give
@@ -425,6 +426,7 @@ namespace VerifiedXCore.Controllers
                     scMainList.Add(scMain);
                 }
 
+                var count = scMainList.Count > 0 ? minted.Count : 0;
                 output = JsonConvert.SerializeObject(new { Count = count, Results = scMainList.OrderByDescending(x => x.Id).ToList() });
             }
             catch (Exception ex)
@@ -453,8 +455,13 @@ namespace VerifiedXCore.Controllers
         }
 
         /// <summary>The nine of a list's entries that are its page <paramref name="pageNumber"/>, none when it has no such page.</summary>
-        private static List<T> PageOf<T>(List<T> entries, int pageNumber) =>
-            pageNumber < 1 ? new List<T>() : entries.Skip((int)Math.Min((pageNumber - 1L) * 9, entries.Count)).Take(9).ToList();
+        private static List<T> PageOf<T>(List<T> entries, int pageNumber) => From(entries, pageNumber).Take(PageSize).ToList();
+
+        /// <summary>A list's entries from its page <paramref name="pageNumber"/> on, none when it has no such page.</summary>
+        private static IEnumerable<T> From<T>(List<T> entries, int pageNumber) =>
+            pageNumber < 1 ? Enumerable.Empty<T>() : entries.Skip((int)Math.Min((pageNumber - 1L) * PageSize, entries.Count));
+
+        private const int PageSize = 9;
 
         /// <summary>
         /// A contract in state as the wallet's lists show it. One whose code cannot be read is listed by its id, with a note, and

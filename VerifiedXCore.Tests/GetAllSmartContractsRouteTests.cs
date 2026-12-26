@@ -684,6 +684,11 @@ namespace VerifiedXCore.Tests
 
         private static string Code(int number, bool dynamic) => VbtcTestContracts.BuildContractData($"{number:x32}:1700000000", Owner, Phases(dynamic), name: $"Contract {number}");
 
+        /// <summary>Code whose phases have a height to evolve at until <paramref name="date"/> and none after it, or the other way round.</summary>
+        private static string GoesByDate(int number, DateTime date, bool untilTheDate) =>
+            NEW29_ContractCodeTests.Body(NEW29_ContractCodeTests.Source(Code(number, false)).Replace("var evolveAtBlock = \"\"", "var evolveAtBlock = AtBlock()")
+                + $"\nfunction AtBlock() : string\n{{\n   if(dateProc(\"{date.Ticks}\") == {(untilTheDate ? "false" : "true")})\n   {{\n      return \"20\"\n   }}\n   return \"\"\n}}\n");
+
         /// <summary>A page of the minted list: the runs of code it took, its count and the numbers of the contracts it shows.</summary>
         private static async Task<(int Runs, int Count, int[] Shown)> MintedPage(int page)
         {
@@ -943,9 +948,6 @@ namespace VerifiedXCore.Tests
         [InlineData(false)]
         public async Task TheMintedList_AsksAgainAfterAWhile_WhereTheCodeGoesByTheDate(bool untilTheDate)
         {
-            string GoesBy(DateTime date) => NEW29_ContractCodeTests.Body(System.Text.RegularExpressions.Regex.Replace(NEW29_ContractCodeTests.Source(Code(1, false)),
-                    "var evolveAtBlock = \"\"", "var evolveAtBlock = AtBlock()")
-                + $"\nfunction AtBlock() : string\n{{\n   if(dateProc(\"{date.Ticks}\") == {(untilTheDate ? "false" : "true")})\n   {{\n      return \"20\"\n   }}\n   return \"\"\n}}\n");
             const int all = 11; // the one that goes by the date is on the second page, if any
             int[] SecondPage(bool withIt) => withIt ? Down(2, 1) : Down(2, 2);
             void AnHourPasses()
@@ -959,7 +961,7 @@ namespace VerifiedXCore.Tests
             DateTime date;
             for (var lead = 3; ; lead *= 3) // the date is ahead as the code is asked, also on a busy machine
             {
-                OwnerWrites(1, GoesBy(date = DateTime.UtcNow.AddSeconds(lead)));
+                OwnerWrites(1, GoesByDate(1, date = DateTime.UtcNow.AddSeconds(lead), untilTheDate));
                 Assert.Equal((1 + 9, untilTheDate ? all - 1 : all, Down(all, 3)), await MintedPage(1), PageEquality);
                 if (DateTime.UtcNow < date) break;
             }
@@ -976,6 +978,31 @@ namespace VerifiedXCore.Tests
             Assert.Equal((1 + 9, all, Down(all, 3)), await MintedPage(1), PageEquality);
             AnHourPasses();
             Assert.Equal((9, all, Down(all, 3)), await MintedPage(1), PageEquality);
+        }
+
+        /// <summary>
+        /// The code of a page's nine contracts says from a date on that they evolve by themselves, while the list goes by what it said before: they
+        /// leave the list as the page is read, the page shows the ones after them, and the count is that of what is left.
+        /// </summary>
+        [Fact]
+        public async Task TheMintedList_FillsItsPage_WhereItsContractsLeaveTheListAsTheyAreRead()
+        {
+            for (var i = 1; i <= 14; i++) Hold(i, false, false, null);
+            await MintedPage(1); // asked, all
+            DateTime date;
+            for (var lead = 3; ; lead *= 3) // the date is ahead as the code is asked, also on a busy machine
+            {
+                date = DateTime.UtcNow.AddSeconds(lead);
+                for (var i = 6; i <= 14; i++) OwnerWrites(i, GoesByDate(i, date, untilTheDate: false));
+                Assert.Equal((9 + 9, 14, Down(14, 6)), await MintedPage(1), PageEquality);
+                if (DateTime.UtcNow < date) break;
+            }
+            while (DateTime.UtcNow <= date) await Task.Delay(50);
+
+            Assert.Equal((9 + 5, 5, Down(5, 1)), await MintedPage(1), PageEquality);
+            Assert.Equal((5, 5, Down(5, 1)), await MintedPage(1), PageEquality);
+            Assert.Equal((0, 0, Array.Empty<int>()), await MintedPage(2), PageEquality);
+            Assert.Equal((0, 0, Array.Empty<int>()), await MintedPage(0), PageEquality);
         }
 
         /// <summary>A contract from before changes were stamped with their height has none in its row: it is listed, asked once.</summary>
