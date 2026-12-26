@@ -465,7 +465,7 @@ namespace VerifiedXCore
                 Console.WriteLine($"[REVERT] Reverting chain to height {revertToHeight.Value}...");
                 try
                 {
-                    var reverted = await SnapshotRestoreUtility.TryRestoreAsync(revertToHeight.Value);
+                    var reverted = await SnapshotRestoreUtility.TryRestoreAsync(revertToHeight.Value, askedByOperator: true);
                     if (reverted)
                     {
                         // Trim blockchain headers to match the reverted block store.

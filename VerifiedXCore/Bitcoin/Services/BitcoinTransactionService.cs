@@ -909,12 +909,15 @@ namespace VerifiedXCore.Bitcoin.Services
             public int? Confirmations { get; }
             public int ServersTried { get; }
             public string Detail { get; }
+            /// <summary>Label of the server that said there are enough confirmations; null when none did.</summary>
+            public string? EnoughBy { get; }
 
-            public TxConfirmationLookup(int? confirmations, int serversTried, string detail)
+            public TxConfirmationLookup(int? confirmations, int serversTried, string detail, string? enoughBy = null)
             {
                 Confirmations = confirmations;
                 ServersTried = serversTried;
                 Detail = detail;
+                EnoughBy = enoughBy;
             }
         }
 
@@ -960,6 +963,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var answers = new List<int>();
             var details = new List<string>();
             int serversTried = 0;
+            string? enoughBy = null;
 
             if (allowance is { Another: false })
                 return new TxConfirmationLookup(null, 0, "not asked");
@@ -987,11 +991,14 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 details.Add($"{server.Label}={(confirms >= 1 ? confirms : confirms == 0 ? "0 (mempool)" : "no-answer")}");
                 if (confirms >= enough)
+                {
+                    enoughBy = server.Label;
                     break;
+                }
             }
 
             return new TxConfirmationLookup(CombineConfirmationAnswers(answers.OrderByDescending(a => a).ToList()), serversTried,
-                details.Any() ? string.Join(", ", details) : "no servers tried");
+                details.Any() ? string.Join(", ", details) : "no servers tried", enoughBy);
         }
 
         /// <summary>Distinct Electrum hosts that must agree before an answer may release a pin or stop a signer.</summary>

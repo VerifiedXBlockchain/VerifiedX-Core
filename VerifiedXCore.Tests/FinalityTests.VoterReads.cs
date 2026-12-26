@@ -285,6 +285,19 @@ namespace VerifiedXCore.Tests
             Assert.True(ok, why);
         }
 
+        /// <summary>Also where the block a vote is for is in the epoch of the block that carries it, as it is with epochs longer than the wait before a vote.</summary>
+        [Fact]
+        public async Task AVoteForABlockOfTheSameEpochThisNodeLacks_GetsNoVerdict()
+        {
+            Globals.FinalityEpochBlocks = 50;
+            await ApplyThrough(662);
+            Assert.Equal(13, FinalityVote.EpochOf(663));
+            var votes = Carried(Vote(_seats[0], 12, 13));
+            Assert.Null(Finality.Refusal(votes, 663));
+            Assert.True(DbContext.DB.GetCollection(DbContext.RSRV_BLOCKS).DeleteMany(Query.EQ("Height", 650)) == 1);
+            Assert.Throws<NodeStateFaultException>(() => Finality.Refusal(votes, 663));
+        }
+
         /// <summary>
         /// The sender of a vote chooses its epochs. One no node can hold the block of, also one whose height is past what a number holds, is refused
         /// by every node: only a block below the one judged can be missing on this node alone.

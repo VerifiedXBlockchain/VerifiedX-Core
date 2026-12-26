@@ -394,12 +394,11 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         #endregion
 
         #region Get Tip Height
-        /// <summary>The server's current block height (blockchain.headers.subscribe), or null when it did not answer.</summary>
-        public async Task<int?> GetTipHeight()
+        /// <summary>The server's last block, its height and header (blockchain.headers.subscribe), or null when it did not answer.</summary>
+        public async Task<BlockchainHeadersSubscribeResult?> GetTip()
         {
             var response = await Call<BlockchainHeadersTipResponse>(new BlockchainHeadersSubscribeRequest().GetRequestData());
-            var result = Succeeded(LastCallSucceeded ? response!.Result : null);
-            return result?.Height;
+            return Succeeded(LastCallSucceeded ? response!.Result : null);
         }
         #endregion
 
