@@ -176,6 +176,27 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Sorted(recover), Pooled());
         }
 
+        /// <summary>It is in the pool and goes out: a read of the pool that fails right after the insert does not make the answer "not sent", nor a peer's.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ARecoverThatWaits_IsAnsweredAsSent_WhenThePoolCanNotBeReadRightAfterItsInsert(bool raw)
+        {
+            var recover = Recover(0);
+            MempoolEvictionUtility.BeforeGivingWayForTests = () => throw new IOException("the pool can not be read");
+            try
+            {
+                if (raw)
+                    Assert.Contains("\"Result\":\"Success\"", await new VerifiedXCore.Controllers.TXV1Controller().SendRawTransaction(
+                        JsonConvert.SerializeObject(recover).Replace(JsonConvert.ToString(recover.Data), recover.Data)));
+                else
+                    Assert.True(await PeerTakes(recover));
+            }
+            finally { MempoolEvictionUtility.BeforeGivingWayForTests = null; }
+
+            Assert.Equal(Sorted(recover), Pooled());
+        }
+
         [Fact]
         public async Task OnceARecoverWaits_ANewSendOfItsReserve_IsRefused()
         {

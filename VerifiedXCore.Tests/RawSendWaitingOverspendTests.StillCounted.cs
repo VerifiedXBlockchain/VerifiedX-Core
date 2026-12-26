@@ -627,6 +627,34 @@ namespace VerifiedXCore.Tests
             Assert.Single(Pooled());
         }
 
+        /// <summary>
+        /// What a transfer draws on can not be read as it is judged beside its sender's waiting ones: that is no word on the transfer.
+        /// It is neither sent nor answered as sent, and the same one is taken once the node reads again.
+        /// </summary>
+        [Fact]
+        public async Task ATransferThisNodeCanNotJudgeNow_IsAnsweredNotBroadcast_AndSentWhenSubmittedAgain()
+        {
+            await Waits(SendVbtc(0.7M, 0));
+            var over = SendVbtc(0.7M, 1);
+            var state = DbContext.DB_SmartContractStateTrei;
+            (string? Refused, bool Added) answer;
+            try
+            {
+                answer = await TransactionData.AdmitSubmitted(over, () =>
+                {
+                    DbContext.DB_SmartContractStateTrei = null!;
+                    return Task.FromResult<string?>(null);
+                });
+            }
+            finally { DbContext.DB_SmartContractStateTrei = state; }
+
+            Assert.StartsWith("Not broadcast: this node could not check it", answer.Refused);
+            Assert.False(answer.Added);
+            Assert.DoesNotContain(over.Hash, Pooled());
+            await IsRefusedHereAndByAPeer(over);
+            await IsSentAndAPeerTakesIt(SendVbtc(0.4M, 1));
+        }
+
         /// <summary>A transaction submitted again while it waits is answered as sent, as before, whatever came to wait after it.</summary>
         [Fact]
         public async Task ATransactionSubmittedAgainWhileItWaits_IsAnsweredAsSent()

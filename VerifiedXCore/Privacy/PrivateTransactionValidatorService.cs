@@ -182,19 +182,8 @@ namespace VerifiedXCore.Privacy
                     return (false, "Private ZK transaction must use PLONK signature sentinel until proof verification is wired.");
             }
 
-            if (!blockDownloads && !blockVerify && payload.NullsB64.Count > 0)
-            {
-                if (!MempoolNullifierTracker.TryRegisterForMempool(txRequest.Hash, payload.Asset, payload.NullsB64, out var mErr, proofRulesHeight))
-                    return (false, mErr ?? "Mempool nullifier conflict.");
-            }
-
-            if (!blockDownloads && !blockVerify
-                && (txRequest.TransactionType == TransactionType.VBTC_V2_UNSHIELD || txRequest.TransactionType == TransactionType.VBTC_V2_PRIVATE_TRANSFER)
-                && !string.IsNullOrWhiteSpace(payload.FeeInputNullifierB64))
-            {
-                if (!MempoolNullifierTracker.TryRegisterForMempool(txRequest.Hash, "VFX", new[] { payload.FeeInputNullifierB64 }, out var feeMempoolErr, proofRulesHeight))
-                    return (false, feeMempoolErr ?? "Mempool VFX fee nullifier conflict.");
-            }
+            if (!blockDownloads && !blockVerify && MempoolNullifierTracker.ClaimFor(txRequest, payload, proofRulesHeight) is { } claimed)
+                return (false, claimed);
 
             return (true, "Transaction has been verified.");
         }

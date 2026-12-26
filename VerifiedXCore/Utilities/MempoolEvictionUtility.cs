@@ -415,6 +415,11 @@ namespace VerifiedXCore.Utilities
                 reason = plan.reason;
                 if (!plan.admit)
                     return false;
+                if (VerifiedXCore.Privacy.MempoolNullifierTracker.ClaimForPool(tx) is { } spent)
+                {
+                    reason = spent;
+                    return false;
+                }
                 // The row's id is its arrival here, which a producer orders registrations by: an id the transaction
                 // already carries is not kept, and the insert makes a new one.
                 tx.Id = LiteDB.ObjectId.Empty;
@@ -424,13 +429,28 @@ namespace VerifiedXCore.Utilities
                     reason = "The mempool insert failed.";
                     return false;
                 }
-                NoteInserted(tx);
-                VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(tx);
-                VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.DropCopiesReplacedBy(tx);
-                Evict(plan.victims);
-                GiveWayToRecover(tx, mempool);
+                OnceItWaits(tx,
+                    () => NoteInserted(tx),
+                    () => VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(tx),
+                    () => VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.DropCopiesReplacedBy(tx),
+                    () => Evict(plan.victims),
+                    () => GiveWayToRecover(tx, mempool));
                 return true;
             }
+        }
+
+        /// <summary>Tests only: runs before the pool is read for what gives way to a Recover() just put in it.</summary>
+        internal static Action? BeforeGivingWayForTests;
+
+        /// <summary>
+        /// What is done once <paramref name="tx"/> is in the pool. It waits and is sent out whatever fails here, so a fault in this
+        /// node's own store is logged and each other step still runs: thrown on, the caller was told that it had not been sent.
+        /// </summary>
+        internal static void OnceItWaits(Transaction tx, params Action[] steps)
+        {
+            foreach (var step in steps)
+                try { step(); }
+                catch (Exception ex) { ErrorLogUtility.LogError($"{tx.Hash} waits in the mempool. What follows its insert failed: {ex.Message}", "MempoolEvictionUtility.OnceItWaits()"); }
         }
 
         /// <summary>
@@ -479,11 +499,8 @@ namespace VerifiedXCore.Utilities
                     return false;
                 }
                 foreach (var tx in entering)
-                {
-                    NoteInserted(tx);
-                    VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(tx);
-                }
-                Evict(plan.victims);
+                    OnceItWaits(tx, () => NoteInserted(tx), () => VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(tx));
+                OnceItWaits(entering[^1], () => Evict(plan.victims));
                 return true;
             }
         }
@@ -592,6 +609,7 @@ namespace VerifiedXCore.Utilities
         {
             if (string.IsNullOrEmpty(tx.FromAddress) || !VerifiedXCore.Services.SameBlockDebitGuard.IsReserveRecover(tx))
                 return;
+            BeforeGivingWayForTests?.Invoke();
             SeedWaitingRecovers(mempool);
             // A waiting Recover() of the reserve it outranks (one signed earlier, or one past its time) goes too.
             var outranked = OutrankedWaitingRecovers(tx, mempool);
