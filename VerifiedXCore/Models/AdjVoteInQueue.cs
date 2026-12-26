@@ -33,6 +33,7 @@ namespace VerifiedXCore.Models
 
         public static bool SaveToQueue(TopicTrei topic)
         {
+            using var own = NodeStateFaultException.ReadingOwnRecord();
             var adjVoteInQueueDb = GetAdjVoteInQueue();
             if (adjVoteInQueueDb != null)
             {

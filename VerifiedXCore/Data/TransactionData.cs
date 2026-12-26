@@ -2301,14 +2301,19 @@ namespace VerifiedXCore.Data
             try
             {
                 var txDb = Transaction.GetAll();
-                var rows = txDb.Query().Where(x => x.Hash == hash).ToList();
-                foreach (var row in rows)
+                foreach (var row in Rows())
                 {
                     row.TransactionStatus = status;
                     await txDb.UpdateSafeAsync(row);
                 }
             }
             catch { }
+
+            List<Transaction> Rows()
+            {
+                using var own = NodeStateFaultException.ReadingOwnRecord();
+                return Transaction.GetAll().Query().Where(x => x.Hash == hash).ToList();
+            }
         }
 
         public static IEnumerable<Transaction> GetTxByBlock(long height)
