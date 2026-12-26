@@ -125,8 +125,8 @@ namespace VerifiedXCore.Controllers
             {
                 List<SmartContractMain> scs = new List<SmartContractMain>();
                 List<SmartContractMain> scMainList = new List<SmartContractMain>();
-                List<SmartContractStateTrei> scStateMainList = new List<SmartContractStateTrei>();
-                ConcurrentBag<SmartContractStateTrei> scStateMainBag = new ConcurrentBag<SmartContractStateTrei>();
+                List<SmartContractHolding> scStateMainList = new List<SmartContractHolding>();
+                ConcurrentBag<SmartContractHolding> scStateMainBag = new ConcurrentBag<SmartContractHolding>();
 
                 if (search != "" && search != "~")
                 {
@@ -144,12 +144,11 @@ namespace VerifiedXCore.Controllers
                     scs = SmartContractMain.SmartContractData.GetCopySummaries(); // ids only: the results are read from the state
                 }
 
-                var scStateTrei = SmartContractStateTrei.GetSCST();
                 var accounts = AccountData.GetAccounts().FindAll().ToList();
 
                 foreach (var sc in scs)
                 {
-                    var scState = scStateTrei.FindOne(x => x.SmartContractUID == sc.SmartContractUID);
+                    var scState = SmartContractStateTrei.GetSmartContractHolding(sc.SmartContractUID);
                     if (scState != null)
                     {
                         var exist = accounts.Exists(x => x.Address == scState.OwnerAddress || x.Address == scState.NextOwner);
@@ -219,18 +218,20 @@ namespace VerifiedXCore.Controllers
         /// <summary>
         /// Whether a copy that names no vault feature is a vault's all the same, which the NFT list leaves out: a copy an ownership
         /// transfer left without its features, or one kept without texts. What the wallet already holds answers first (its
-        /// vault record or V1 record, or the chain's watch of the vault); a copy that has its texts runs no code. Only a copy kept
-        /// without texts, which names nothing of itself, is asked of the chain's contract.
+        /// vault record or V1 record, or the chain's watch of the vault), then what the copy named when it had its texts. No code is run
+        /// for it, whatever number of contracts the wallet was sent. Only a copy kept without texts before that was noted is asked of
+        /// the chain's contract.
         /// </summary>
-        internal static bool NamesNoFeatureButIsAVault(SmartContractMain copy, SmartContractStateTrei state, Lazy<HashSet<string>> recordIds)
+        internal static bool NamesNoFeatureButIsAVault(SmartContractMain copy, string uid, Lazy<HashSet<string>> recordIds)
         {
             if (!copy.TextsOnChain && copy.Features is { Count: > 0 }) return false; // its features say what it is
-            var uid = state.SmartContractUID;
             // recordIds: the ids of the wallet's vault and V1 records (VaultRecordIds), read once a request.
             if (recordIds.Value.Contains(uid) || VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(uid))
                 return true;
-            return copy.TextsOnChain
-                && (VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV2Contract(state) || VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV1Contract(state));
+            if (!copy.TextsOnChain) return false;
+            if (copy.NamedAVault is { } named) return named;
+            var code = SmartContractStateTrei.GetSmartContractHeader(uid)?.CodeOnly();
+            return VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV2Contract(code) || VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV1Contract(code);
         }
 
         /// <summary>
@@ -254,8 +255,8 @@ namespace VerifiedXCore.Controllers
             {
                 List<SmartContractMain> scs = new List<SmartContractMain>();
                 List<SmartContractMain> scMainList = new List<SmartContractMain>();
-                List<SmartContractStateTrei> scStateMainList = new List<SmartContractStateTrei>();
-                ConcurrentBag<SmartContractStateTrei> scStateMainBag = new ConcurrentBag<SmartContractStateTrei>();
+                List<SmartContractHolding> scStateMainList = new List<SmartContractHolding>();
+                ConcurrentBag<SmartContractHolding> scStateMainBag = new ConcurrentBag<SmartContractHolding>();
 
                 if (search != "" && search != "~")
                 {
@@ -277,14 +278,13 @@ namespace VerifiedXCore.Controllers
                         !x.Features.Where(y => y != null && (y.FeatureName == FeatureName.Tokenization || y.FeatureName == FeatureName.TokenizationV2)).Any());
                 }
 
-                var scStateTrei = SmartContractStateTrei.GetSCST();
                 var accounts = AccountData.GetAccounts().FindAll().ToList();
                 var recordIds = new Lazy<HashSet<string>>(VaultRecordIds); // once a request, when first needed
 
                 foreach (var sc in scs)
                 {
                     if (VerifiedXCore.Trillium.ContractRequestReads.CallerGone) throw new OperationCanceledException(); // as in ReadForList
-                    var scState = scStateTrei.FindOne(x => x.SmartContractUID == sc.SmartContractUID);
+                    var scState = SmartContractStateTrei.GetSmartContractHolding(sc.SmartContractUID);
                     if (scState != null)
                     {
                         var exist = accounts.Exists(x => x.Address == scState.OwnerAddress || x.Address == scState.NextOwner);
@@ -296,7 +296,7 @@ namespace VerifiedXCore.Controllers
                         }
                         if (rExist)
                             rExist = scState.NextOwner != null ? ReserveAccount.GetReserveAccountSingle(scState.NextOwner) != null ? true : false : true;
-                        if (!(exist || rExist) || NamesNoFeatureButIsAVault(sc, scState, recordIds))
+                        if (!(exist || rExist) || NamesNoFeatureButIsAVault(sc, scState.SmartContractUID, recordIds))
                             continue;
 
                         var isToken = scState.IsToken != null ? scState.IsToken.Value : false;
@@ -399,7 +399,7 @@ namespace VerifiedXCore.Controllers
 
                 foreach (var sc in scs)
                 {
-                    var scStateTrei = SmartContractStateTrei.GetSmartContractState(sc.SmartContractUID);
+                    var scStateTrei = SmartContractStateTrei.GetSmartContractHolding(sc.SmartContractUID);
                     if (scStateTrei != null)
                     {
                         var scMain = ReadForList(scStateTrei, out var isDynamic);
@@ -453,13 +453,14 @@ namespace VerifiedXCore.Controllers
         /// <paramref name="isDynamic"/> says whether the contract evolves by itself. It is asked of the contract as read: the phases that
         /// tell it can be among what is cut.
         /// </summary>
-        private static SmartContractMain ReadForList(SmartContractStateTrei scState, out bool isDynamic)
+        private static SmartContractMain ReadForList(SmartContractHolding scState, out bool isDynamic)
         {
             isDynamic = false;
             if (VerifiedXCore.Trillium.ContractRequestReads.CallerGone) throw new OperationCanceledException(); // ends the list: nobody waits for it
+            var header = SmartContractStateTrei.GetSmartContractHeader(scState.SmartContractUID); // read here, for the page: one at a time
             try
             {
-                var scMain = SmartContractMain.ReadStored(scState);
+                var scMain = SmartContractMain.ReadStored(scState.SmartContractUID, header?.ContractData!);
                 var evolves = scMain.Features?.FirstOrDefault(x => x.FeatureName == FeatureName.Evolving)?.FeatureFeatures is List<EvolvingFeature> phases
                     && phases.Any(x => x.IsDynamic);
                 TokenIconFormat.BlankUndrawableIcons(scMain);
@@ -474,7 +475,7 @@ namespace VerifiedXCore.Controllers
                     SmartContractUID = scState.SmartContractUID,
                     Name = "Unreadable contract",
                     Description = "This contract's code could not be read.",
-                    MinterAddress = scState.MinterAddress ?? "",
+                    MinterAddress = header?.MinterAddress ?? "",
                     MinterName = "",
                     SmartContractAsset = SmartContractAsset.GetSmartContractAsset("", "", "Asset Folder", "", 0),
                     IsPublished = true,

@@ -21,6 +21,9 @@ namespace VerifiedXCore.Models
         };
     }
 
+    /// <summary>What a list of contracts goes by to pick those it shows (<see cref="SmartContractStateTrei.GetSmartContractHolding"/>).</summary>
+    internal sealed record SmartContractHolding(string SmartContractUID, string OwnerAddress, string? NextOwner, bool? IsToken);
+
     public class SmartContractStateTrei
     {
         public long Id { get; set; }
@@ -117,6 +120,19 @@ namespace VerifiedXCore.Models
                 .Select(x => new { x.Id, x.SmartContractUID, x.ContractData, x.MinterAddress, x.OwnerAddress, x.NextOwner, x.IsLocked })
                 .FirstOrDefault();
             return h == null ? null : new SmartContractHeader(h.Id, h.SmartContractUID, h.ContractData, h.MinterAddress, h.OwnerAddress, h.NextOwner, h.IsLocked);
+        }
+
+        /// <summary>
+        /// Who holds the contract, who gets it next and whether it is a token, of the same document as <see cref="GetSmartContractHeader"/>: for
+        /// who goes over any number of contracts to pick a few. The code can be most of a megabyte, and is not built here.
+        /// </summary>
+        internal static SmartContractHolding? GetSmartContractHolding(string smartContractUID)
+        {
+            var scs = GetSCST();
+            if (scs == null || smartContractUID == null) return null;
+            var h = scs.Query().Where(x => x.SmartContractUID == smartContractUID).OrderBy(x => x.Id)
+                .Select(x => new { x.SmartContractUID, x.OwnerAddress, x.NextOwner, x.IsToken }).FirstOrDefault();
+            return h == null ? null : new SmartContractHolding(h.SmartContractUID, h.OwnerAddress, h.NextOwner, h.IsToken);
         }
 
         /// <summary>

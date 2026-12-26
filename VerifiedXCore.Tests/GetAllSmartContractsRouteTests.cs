@@ -652,5 +652,85 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(0, (int)answer["Count"]!);
             }
         }
+
+        /// <summary>Counts the runs of contract code while <paramref name="ask"/> runs, and tells the first of them.</summary>
+        private static async Task<int> RunsOfCode(Func<Task> ask, Action? atTheFirst = null)
+        {
+            var runs = 0;
+            SmartContractMain.DecompileForTests = _ => { if (System.Threading.Interlocked.Increment(ref runs) == 1) atTheFirst?.Invoke(); };
+            try { await ask(); }
+            finally { SmartContractMain.DecompileForTests = null; }
+            return runs;
+        }
+
+        /// <summary>
+        /// A wallet that holds 400 contracts of 300,000 characters of code each: when the page's first contract is read, the list holds none
+        /// of the others, which take 240 MB. The page and the count are those of all of them.
+        /// </summary>
+        [Theory]
+        [InlineData("GetAllSmartContracts/1")]
+        [InlineData("GetAllSmartContracts/1/false/false")]
+        public async Task APageOfAWalletWithManyLargeContracts_HoldsOnlyWhatItShows(string path)
+        {
+            var large = Enumerable.Range(1_000, 400).Select(i => $"{i:x32}:1700000000").ToList();
+            SmartContractStateTrei.GetSCST().InsertBulk(large.Select(uid => new SmartContractStateTrei { SmartContractUID = uid, ContractData = new string('c', 300_000), MinterAddress = Owner, OwnerAddress = Owner }));
+            SmartContractMain.SmartContractData.GetSCs().InsertBulk(large.Select(uid => new SmartContractMain { SmartContractUID = uid, Name = "large", Description = "", IsPublished = true }));
+            var page = Enumerable.Range(1, 9).Select(i => Hold(i, false, null, null)).ToList();
+
+            JObject? answer = null;
+            long before = GC.GetTotalMemory(true), held = 0;
+            var runs = await RunsOfCode(async () => answer = await List("/scapi/SCV1/" + path), () => held = GC.GetTotalMemory(true) - before);
+
+            Assert.Equal(9, runs);
+            Assert.True(held < 120_000_000, $"{held}"); // some 50 MB of it is the server this test starts
+            Assert.Equal(409, (int)answer!["Count"]!);
+            Assert.Equal(Enumerable.Reverse(page), answer["Results"]!.Select(r => (string)r["SmartContractUID"]!));
+        }
+
+        /// <summary>
+        /// A wallet whose copies keep no texts: the list runs the code of the nine it shows, not of each contract to ask whether it is a vault. A
+        /// vault among them stays out by what its copy named, and one whose copy was kept before that was noted is asked of its code.
+        /// </summary>
+        [Fact]
+        public async Task CopiesThatKeepNoTexts_SayWhetherTheyAreVaults_WithoutTheirCode()
+        {
+            SmartContractMain Copy(string uid) => SmartContractMain.SmartContractData.GetSCs().FindOne(x => x.SmartContractUID == uid);
+            string Vault(string kind, int number)
+            {
+                var uid = $"{number:x32}:1700000000";
+                var body = NEW29_ContractCodeTests.Body(NEW29_ContractCodeTests.Source(CodeOf(kind)).Replace($"{2:x32}:1700000000", uid));
+                Hold(number, false, null, _ => body);
+                var copy = SmartContractMain.GenerateSmartContractInMemory(body);
+                copy.Id = Copy(uid).Id;
+                Assert.True(SmartContractMain.SmartContractData.GetSCs().Update(copy));
+                KeepWithoutTexts(uid);
+                return uid;
+            }
+            var plain = Enumerable.Range(1, 30).Select(i => Hold(i, false, null, null)).ToList();
+            plain.ForEach(uid => KeepWithoutTexts(uid));
+            var vaults = new[] { Vault("V1", 101), Vault("vault", 102) };
+            Assert.All(plain, uid => Assert.False(Copy(uid).NamedAVault));
+            Assert.All(vaults, uid => { Assert.True(Copy(uid).NamedAVault); Assert.Null(Copy(uid).Features); });
+            KeepWithoutTexts(vaults[0]); // again: it still says so
+
+            JObject? answer = null;
+            async Task Ask() => answer = await List("/scapi/SCV1/GetAllSmartContracts/1/false/false");
+            Assert.Equal(9, await RunsOfCode(Ask));
+            void AssertThePlainOnes()
+            {
+                Assert.Equal(30, (int)answer!["Count"]!);
+                Assert.Equal(Enumerable.Reverse(plain).Take(9), answer["Results"]!.Select(r => (string)r["SmartContractUID"]!));
+            }
+            AssertThePlainOnes();
+
+            foreach (var uid in vaults.Append(plain[0]))
+            {
+                var copy = Copy(uid);
+                copy.NamedAVault = null;
+                Assert.True(SmartContractMain.SmartContractData.GetSCs().Update(copy));
+            }
+            Assert.InRange(await RunsOfCode(Ask), 10, 9 + 2 * 3);
+            AssertThePlainOnes();
+        }
     }
 }

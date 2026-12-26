@@ -46,6 +46,13 @@ namespace VerifiedXCore.Models.SmartContracts
         /// <summary>A copy of a contract this wallet asked for or bought (SmartContractData.SaveReadCopy): never counted against the budget.</summary>
         public bool KeptOnRequest { get; set; }
 
+        /// <summary>
+        /// On a copy that keeps no texts (SmartContractData.Stub): whether the contract named a vault's feature (vBTC V1 or V2) when it had them,
+        /// which its features no longer tell. Null on one kept before this was noted.
+        /// </summary>
+        [JsonIgnore]
+        public bool? NamedAVault { get; set; }
+
         public class SmartContractData
         {
             public static LiteDB.ILiteCollection<SmartContractMain> GetSCs()
@@ -95,6 +102,7 @@ namespace VerifiedXCore.Models.SmartContracts
                 IsToken = sc.IsToken,
                 ReceivedTextBytes = sc.ReceivedTextBytes,
                 TextsOnChain = sc.TextsOnChain,
+                NamedAVault = sc.NamedAVault,
                 Features = sc.Features?.Where(f => f != null).Select(f => new SmartContractFeatures { FeatureName = f.FeatureName }).ToList(),
             };
 
@@ -323,6 +331,8 @@ namespace VerifiedXCore.Models.SmartContracts
                     FileSize = read.SmartContractAsset.FileSize,
                 },
                 TextsOnChain = true,
+                NamedAVault = read.NamedAVault ?? (read.Features?.Any(f => f?.FeatureName is FeatureName.Tokenization or FeatureName.TokenizationV2) == true ? true
+                    : read.TextsOnChain ? null : false),
                 // A token's name, ticker and decimals, cut, which the balances route shows for it.
                 // At most one: code can list the feature as often as it likes, and a copy without texts has a fixed most size.
                 Features = read.Features?.Where(f => f?.FeatureName == FeatureName.Token && f.FeatureFeatures is TokenFeature).Take(1).Select(f => new SmartContractFeatures
