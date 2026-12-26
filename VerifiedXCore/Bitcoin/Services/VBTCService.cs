@@ -907,8 +907,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         /// <param name="share">For a pass over vaults: its share, in which the waits for a Bitcoin server do not count.</param>
         /// <param name="mayBeMore">Told how much more there may be.</param>
+        /// <param name="failed">Told what ended the look-up without an answer, for a caller that takes a fault of this node otherwise than a balance of 0.</param>
         public static async Task<(bool success, decimal availableBalance, string? error)> TryGetAvailableTransparentVbtcBalance(string scUid, string fromAddress, long? blockHeight = null,
-            VBTCChainView.PassShare? share = null, Action<decimal>? mayBeMore = null)
+            VBTCChainView.PassShare? share = null, Action<decimal>? mayBeMore = null, Action<Exception>? failed = null)
         {
             try
             {
@@ -984,6 +985,7 @@ namespace VerifiedXCore.Bitcoin.Services
             }
             catch (Exception ex)
             {
+                failed?.Invoke(ex);
                 return (false, 0M, ApiErrorText.For(ex));
             }
         }
