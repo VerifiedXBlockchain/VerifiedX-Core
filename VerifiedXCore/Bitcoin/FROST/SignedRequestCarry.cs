@@ -46,7 +46,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             public bool Reported { get; set; }
             /// <summary>
             /// Of a held release: the Bitcoin transactions the chain fixed for it, one for each time it was removed. Empty when the state
-            /// could not say.
+            /// could not say: it is then held until the withdrawal is paid or released.
             /// </summary>
             public List<string> ReleaseTxids { get; set; } = new();
         }
@@ -575,9 +575,8 @@ namespace VerifiedXCore.Bitcoin.FROST
             var asked = VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.FeeBumpAsked(held, row.RemovedAtHeight)!.Value;
             var name = $"{(asked.IsRelease ? "Release" : "Fee raise")} {held.Hash} of withdrawal request {asked.RequestHash}";
             bool OnChain(List<VerifiedXCore.Bitcoin.Attestation.VaultPin> live) =>
-                !asked.IsRelease ? live.Any(p => !p.IsRelease && p.FeeRate >= asked.FeeRate)
-                : row.ReleaseTxids.Count > 0 ? row.ReleaseTxids.All(txid => live.Any(p => p.IsRelease && p.Txid == txid))
-                : live.Any(p => p.IsRelease && p.FeeRate == asked.FeeRate);
+                asked.IsRelease ? row.ReleaseTxids.Count > 0 && row.ReleaseTxids.All(txid => live.Any(p => p.IsRelease && p.Txid == txid))
+                : live.Any(p => !p.IsRelease && p.FeeRate >= asked.FeeRate);
             bool Stands() => WithdrawalOf(held) is { } w && (w.State is VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Settled or VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Released
                 || (w.State == VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Pinned && OnChain(w.Pins.Where(p => !p.Dead).ToList())));
             if (Stands())
@@ -594,7 +593,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 var now = WithdrawalOf(held);
                 var closed = now is { State: not (VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Waiting or VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Pinned) };
                 NotPutBack(c, row, name, why, now != null && (closed || HeldTooLong(row) || await GoneOldAsync(held, why)),
-                    asked.IsRelease ? $"The release signed at {asked.FeeRate} sat/vB may confirm: this chain does not know it, refunds the withdrawal in full, and its Bitcoin fee is left to the vault."
+                    asked.IsRelease ? $"The release signed at {asked.FeeRate} sat/vB may confirm: unless this chain has that very transaction, it refunds the withdrawal in full, and its Bitcoin fee is left to the vault."
                     : closed ? $"The withdrawal is closed on this chain ({now!.State}): a Bitcoin transaction signed at {asked.FeeRate} sat/vB that confirms pays it although it was refunded."
                     : $"A Bitcoin transaction signed at {asked.FeeRate} sat/vB may confirm: without a raise to at least that rate this chain does not take it for the withdrawal's own, and refunds the withdrawal. Its requester can raise the fee again.");
                 return null;

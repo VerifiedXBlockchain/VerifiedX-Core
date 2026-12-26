@@ -180,12 +180,14 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The same release at the same rate is another Bitcoin transaction when the withdrawal has other coins on the new chain: the
-        /// signed one is still held then. Where the chain fixes the very transaction again, it is let go.
+        /// signed one is still held then. Where the chain fixes the very transaction again, it is let go. Where the state could not
+        /// say which one it was, the same rate does not answer for it: it is held until the withdrawal is released.
         /// </summary>
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task AHeldRelease_MinedAgain_IsLetGo_OnlyWhenItIsTheSameBitcoinTransaction(bool otherCoins)
+        [InlineData(false, true)]
+        [InlineData(true, true)]
+        [InlineData(false, false)]
+        public async Task AHeldRelease_MinedAgain_IsLetGo_OnlyWhenItIsTheSameBitcoinTransaction(bool otherCoins, bool known)
         {
             using var node = new Resending();
             var vault = await StoredChainWithAVaultTheValidatorsHold();
@@ -193,10 +195,16 @@ namespace VerifiedXCore.Tests
             var request = await MineStored(RequestTx(vault.Uid, 0.0003M));
             Assert.True(FrostSignedWithdrawalEvidence.Record(vault.Uid, request.Hash, Assert.Single(Row(request, vault.Uid).Pins).Txid, Array.Empty<string>()));
             var release = await MineStored(Raise(vault.Uid, request.Hash, 40, release: true));
-            var signed = Row(request, vault.Uid).Pins.Single(p => p.IsRelease).Txid;
+            var (signed, signedHex) = (Row(request, vault.Uid).Pins.Single(p => p.IsRelease).Txid, Row(request, vault.Uid).Pins.Single(p => p.IsRelease).TxHex);
             await Restore(slot);
             SignedRequestCarry.Carried Held() => SignedRequestCarry.Held().Single(h => h.TxHash == release.Hash);
             Assert.Equal(new[] { signed }, Held().ReleaseTxids);
+            if (!known)
+            {
+                var unread = Held();
+                unread.ReleaseTxids.Clear();
+                DbContext.DB_vBTC.GetCollection<SignedRequestCarry.Carried>(SignedRequestCarry.CollectionName).Update(unread);
+            }
 
             if (otherCoins) await MineAndReport(Pay(vault.Script, 60_000));
             await MineStored(request);
@@ -205,7 +213,14 @@ namespace VerifiedXCore.Tests
             TransactionData.GetPool().DeleteAll();
             Assert.Equal(!otherCoins, Row(request, vault.Uid).Pins.Single(p => p.IsRelease).Txid == signed);
             await SignedRequestCarry.ResubmitDueAsync();
-            Assert.Equal(otherCoins, SignedRequestCarry.Held().Any(h => h.TxHash == release.Hash));
+            Assert.Equal(otherCoins || !known, SignedRequestCarry.Held().Any(h => h.TxHash == release.Hash));
+            if (!known)
+            {
+                await MineAndReport(BtcTx.Parse(signedHex, Network.Main));
+                Assert.Equal(VaultWithdrawalState.Released, Row(request, vault.Uid).State);
+                await SignedRequestCarry.ResubmitDueAsync();
+                Assert.DoesNotContain(SignedRequestCarry.Held(), h => h.TxHash == release.Hash);
+            }
 
             // Removed a second time, both transactions made for it are kept in mind.
             if (!otherCoins) return;
