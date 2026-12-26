@@ -216,6 +216,7 @@ namespace VerifiedXCore.Utilities
         /// <returns>True if rollback succeeded, false otherwise.</returns>
         public static async Task<bool> RollbackBlocksFast(int numBlocksRollback, bool manageIsResyncing = true)
         {
+            using var room = StoreRoom.ForABlock();
             if (manageIsResyncing)
             {
                 Globals.IsResyncing = true;
@@ -871,6 +872,7 @@ namespace VerifiedXCore.Utilities
 
         public static async Task<bool> ResetTreis()
         {
+            using var room = StoreRoom.ForABlock();
             // RE-ENTRANCY GUARD: If ResetTreis is already running, reject the new request.
             // This prevents the infinite wipe→replay→wipe loop that occurs when TX-validation
             // failures keep triggering ResetTreis while a previous ResetTreis is still replaying 6.6M blocks.

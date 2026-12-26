@@ -232,6 +232,10 @@ namespace VerifiedXCore.Data
         public const string RSRV_STATE_TOMBSTONES = "state_tombstones";
         public const string RSRV_RESERVE_STATUS_CHANGES = "reserve_status_changes";
 
+        /// <summary>One of this node's stores, opened with the room in it shared out between requests and blocks (<see cref="StoreRoom"/>).</summary>
+        private static LiteDatabase Open(string file, BsonMapper? mapper = null) =>
+            new(new StoreRoom(new LiteDB.Engine.LiteEngine(new LiteDB.Engine.EngineSettings { Filename = file })), mapper);
+
         /// <summary>Whether the config database (which holds the signing record) was on disk when <see cref="Initialize"/> opened it.</summary>
         internal static bool ConfigExistedAtOpen { get; private set; }
 
@@ -242,39 +246,39 @@ namespace VerifiedXCore.Data
 
             var mapper = CreateDbMapper();
 
-            DB = new LiteDatabase(new ConnectionString{Filename = path + RSRV_DB_NAME,Connection = ConnectionType.Direct,ReadOnly = false}, mapper);
-            DB_Mempool = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_MEMPOOL, Connection = ConnectionType.Direct, ReadOnly = false }, mapper);
+            DB = Open(path + RSRV_DB_NAME, mapper);
+            DB_Mempool = Open(path + RSRV_DB_MEMPOOL, mapper);
             EnsureMempoolIndexes();
-            DB_Assets = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_ASSETS, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_AssetQueue = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_ASSET_QUEUE, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_WorldStateTrei = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_WSTATE_TREI, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_AccountStateTrei = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_ASTATE_TREI, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_SmartContractStateTrei = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_SCSTATE_TREI, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_Wallet = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_WALLET_NAME, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_HD_Wallet = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_HD_WALLET_NAME, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_Peers = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_PEERS_NAME, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_Banlist = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_BANLIST_NAME, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_Config = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_CONFIG, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_Beacon = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_BEACON, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_DNR = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_DNR, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_DecShopStateTrei = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_DECSHOPSTATE_TREI, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_DST = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_DST, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_Keystore = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_KEYSTORE, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_TopicTrei = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_TOPIC_TREI, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_Vote = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_VOTE, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_Settings = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_SETTINGS, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_Reserve = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_RESERVE, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_Blockchain = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_BLOCKCHAIN, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_Bitcoin = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_BITCOIN, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_TokenizedWithdrawals = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_TOKENIZED_WITHDRAWALS, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_VBTCWithdrawalRequests = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_VBTC_WITHDRAWAL_REQUESTS, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_vBTC = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_VBTC, Connection = ConnectionType.Direct, ReadOnly = false });
+            DB_Assets = Open(path + RSRV_DB_ASSETS);
+            DB_AssetQueue = Open(path + RSRV_DB_ASSET_QUEUE);
+            DB_WorldStateTrei = Open(path + RSRV_DB_WSTATE_TREI);
+            DB_AccountStateTrei = Open(path + RSRV_DB_ASTATE_TREI);
+            DB_SmartContractStateTrei = Open(path + RSRV_DB_SCSTATE_TREI);
+            DB_Wallet = Open(path + RSRV_DB_WALLET_NAME);
+            DB_HD_Wallet = Open(path + RSRV_DB_HD_WALLET_NAME);
+            DB_Peers = Open(path + RSRV_DB_PEERS_NAME);
+            DB_Banlist = Open(path + RSRV_DB_BANLIST_NAME);
+            DB_Config = Open(path + RSRV_DB_CONFIG);
+            DB_Beacon = Open(path + RSRV_DB_BEACON);
+            DB_DNR = Open(path + RSRV_DB_DNR);
+            DB_DecShopStateTrei = Open(path + RSRV_DB_DECSHOPSTATE_TREI);
+            DB_DST = Open(path + RSRV_DB_DST);
+            DB_Keystore = Open(path + RSRV_DB_KEYSTORE);
+            DB_TopicTrei = Open(path + RSRV_DB_TOPIC_TREI);
+            DB_Vote = Open(path + RSRV_DB_VOTE);
+            DB_Settings = Open(path + RSRV_DB_SETTINGS);
+            DB_Reserve = Open(path + RSRV_DB_RESERVE);
+            DB_Blockchain = Open(path + RSRV_DB_BLOCKCHAIN);
+            DB_Bitcoin = Open(path + RSRV_DB_BITCOIN);
+            DB_TokenizedWithdrawals = Open(path + RSRV_DB_TOKENIZED_WITHDRAWALS);
+            DB_VBTCWithdrawalRequests = Open(path + RSRV_DB_VBTC_WITHDRAWAL_REQUESTS);
+            DB_vBTC = Open(path + RSRV_DB_VBTC);
             VerifiedXCore.Bitcoin.Models.VBTCWithdrawalCancellation.EnsureIndexes(DB_vBTC);
             VerifiedXCore.Bitcoin.Models.BridgeLockRecord.EnsureIndexes(DB_vBTC);
-            DB_Shares = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_SHARES, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_Privacy = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_PRIVACY, Connection = ConnectionType.Direct, ReadOnly = false }, mapper);
-            DB_BtcAttest = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_BTC_ATTEST, Connection = ConnectionType.Direct, ReadOnly = false }, mapper);
-            DB_Snapshot = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_SNAPSHOT, Connection = ConnectionType.Direct, ReadOnly = false }, mapper);
+            DB_Shares = Open(path + RSRV_DB_SHARES);
+            DB_Privacy = Open(path + RSRV_DB_PRIVACY, mapper);
+            DB_BtcAttest = Open(path + RSRV_DB_BTC_ATTEST, mapper);
+            DB_Snapshot = Open(path + RSRV_DB_SNAPSHOT, mapper);
 
             PrivacyDbContext.EnsurePrivacyIndexes(DB_Privacy);
             VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.EnsureIndexes(DB_BtcAttest);
@@ -544,7 +548,7 @@ namespace VerifiedXCore.Data
 
             File.Delete(path + RSRV_DB_NAME);
 
-            DB = new LiteDatabase(path + RSRV_DB_NAME);
+            DB = Open(path + RSRV_DB_NAME);
 
         }
 
@@ -648,40 +652,40 @@ namespace VerifiedXCore.Data
             var mapper = CreateDbMapper();
 
             //recreate DBs
-            DB = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_NAME, Connection = ConnectionType.Direct, ReadOnly = false }, mapper);
-            DB_Mempool = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_MEMPOOL, Connection = ConnectionType.Direct, ReadOnly = false }, mapper);
+            DB = Open(path + RSRV_DB_NAME, mapper);
+            DB_Mempool = Open(path + RSRV_DB_MEMPOOL, mapper);
             EnsureMempoolIndexes();
-            DB_Assets = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_ASSETS, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_AssetQueue = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_ASSET_QUEUE, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_WorldStateTrei = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_WSTATE_TREI, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_AccountStateTrei = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_ASTATE_TREI, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_SmartContractStateTrei = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_SCSTATE_TREI, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_Wallet = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_WALLET_NAME, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_HD_Wallet = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_HD_WALLET_NAME, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_Peers = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_PEERS_NAME, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_Banlist = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_BANLIST_NAME, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_Config = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_CONFIG, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_Beacon = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_BEACON, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_DNR = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_DNR, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_DST = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_DST, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_DecShopStateTrei = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_DECSHOPSTATE_TREI, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_Keystore = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_KEYSTORE, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_TopicTrei = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_TOPIC_TREI, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_Vote = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_VOTE, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_Settings = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_SETTINGS, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_Reserve = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_RESERVE, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_Blockchain = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_BLOCKCHAIN, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_Bitcoin = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_BITCOIN, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_TokenizedWithdrawals = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_TOKENIZED_WITHDRAWALS, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_VBTCWithdrawalRequests = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_VBTC_WITHDRAWAL_REQUESTS, Connection = ConnectionType.Direct, ReadOnly = false });
+            DB_Assets = Open(path + RSRV_DB_ASSETS);
+            DB_AssetQueue = Open(path + RSRV_DB_ASSET_QUEUE);
+            DB_WorldStateTrei = Open(path + RSRV_DB_WSTATE_TREI);
+            DB_AccountStateTrei = Open(path + RSRV_DB_ASTATE_TREI);
+            DB_SmartContractStateTrei = Open(path + RSRV_DB_SCSTATE_TREI);
+            DB_Wallet = Open(path + RSRV_DB_WALLET_NAME);
+            DB_HD_Wallet = Open(path + RSRV_DB_HD_WALLET_NAME);
+            DB_Peers = Open(path + RSRV_DB_PEERS_NAME);
+            DB_Banlist = Open(path + RSRV_DB_BANLIST_NAME);
+            DB_Config = Open(path + RSRV_DB_CONFIG);
+            DB_Beacon = Open(path + RSRV_DB_BEACON);
+            DB_DNR = Open(path + RSRV_DB_DNR);
+            DB_DST = Open(path + RSRV_DB_DST);
+            DB_DecShopStateTrei = Open(path + RSRV_DB_DECSHOPSTATE_TREI);
+            DB_Keystore = Open(path + RSRV_DB_KEYSTORE);
+            DB_TopicTrei = Open(path + RSRV_DB_TOPIC_TREI);
+            DB_Vote = Open(path + RSRV_DB_VOTE);
+            DB_Settings = Open(path + RSRV_DB_SETTINGS);
+            DB_Reserve = Open(path + RSRV_DB_RESERVE);
+            DB_Blockchain = Open(path + RSRV_DB_BLOCKCHAIN);
+            DB_Bitcoin = Open(path + RSRV_DB_BITCOIN);
+            DB_TokenizedWithdrawals = Open(path + RSRV_DB_TOKENIZED_WITHDRAWALS);
+            DB_VBTCWithdrawalRequests = Open(path + RSRV_DB_VBTC_WITHDRAWAL_REQUESTS);
             EnsureWithdrawalRequestIndexes("DbContext.MigrateDbNewChainRef()");
-            DB_vBTC = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_VBTC, Connection = ConnectionType.Direct, ReadOnly = false });
+            DB_vBTC = Open(path + RSRV_DB_VBTC);
             VerifiedXCore.Bitcoin.Models.VBTCWithdrawalCancellation.EnsureIndexes(DB_vBTC);
             VerifiedXCore.Bitcoin.Models.BridgeLockRecord.EnsureIndexes(DB_vBTC);
-            DB_Shares = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_SHARES, Connection = ConnectionType.Direct, ReadOnly = false });
-            DB_Privacy = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_PRIVACY, Connection = ConnectionType.Direct, ReadOnly = false }, mapper);
-            DB_BtcAttest = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_BTC_ATTEST, Connection = ConnectionType.Direct, ReadOnly = false }, mapper);
-            DB_Snapshot = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_SNAPSHOT, Connection = ConnectionType.Direct, ReadOnly = false }, mapper);
+            DB_Shares = Open(path + RSRV_DB_SHARES);
+            DB_Privacy = Open(path + RSRV_DB_PRIVACY, mapper);
+            DB_BtcAttest = Open(path + RSRV_DB_BTC_ATTEST, mapper);
+            DB_Snapshot = Open(path + RSRV_DB_SNAPSHOT, mapper);
 
             PrivacyDbContext.EnsurePrivacyIndexes(DB_Privacy);
             VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.EnsureIndexes(DB_BtcAttest);

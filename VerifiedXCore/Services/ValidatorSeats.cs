@@ -988,6 +988,25 @@ namespace VerifiedXCore.Services
                 // Suspended from P here, not in the queue: it entered no earlier than it last queued.
                 || (row.State == SeatState.Suspended && row.SuspendedAtHeight == height && row.EnteredAtHeight >= row.QueuedAtHeight));
 
+        /// <summary>
+        /// The latest change point at which one of <paramref name="rows"/>, all of them seats (<see cref="InReference"/>), first became one with the
+        /// bond it has. A return from a suspension is not the first time, though <see cref="ValidatorSeatRow.EnteredAtHeight"/> moves on with it: for a
+        /// seat that was ever suspended the stored sets are read, from the first change point its stake was aged at. Each set is read once at the most.
+        /// </summary>
+        internal static long NewestFirstEntry(IReadOnlyCollection<ValidatorSeatRow> rows, LiteDatabase? db = null)
+        {
+            var newest = rows.Where(r => r.SuspendedAtHeight == 0).Select(r => r.EnteredAtHeight).DefaultIfEmpty(0).Max();
+            static long Earliest(ValidatorSeatRow r) => ChangePointAtOrBelow(Math.Max(r.AgedAtHeight, Globals.SeatPopulationHeight) + Globals.SeatChangePointBlocks - 1);
+            var returned = rows.Where(r => r.SuspendedAtHeight > 0 && r.EnteredAtHeight > newest).ToList();
+            for (var at = 0L; returned.Count > 0; at += Globals.SeatChangePointBlocks)
+            {
+                at = Math.Max(at, returned.Min(Earliest));
+                var set = SetAt(at, db) ?? throw new NodeStateFaultException($"this node does not have the seats of the change point {at}");
+                if (returned.RemoveAll(r => at >= r.EnteredAtHeight || (at >= Earliest(r) && set.Members.BinarySearch(r.Address, StringComparer.Ordinal) >= 0)) > 0) newest = Math.Max(newest, at);
+            }
+            return newest;
+        }
+
         /// <summary>A bond that may take a seat at <paramref name="height"/>: as <see cref="Holds"/>, and aged.</summary>
         private static bool Qualifies(ValidatorBondRow? bond, ValidatorSeatRow row, long height) =>
             Holds(bond, row, height) && height >= AgedAt(bond!, row);

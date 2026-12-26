@@ -36,6 +36,8 @@ namespace VerifiedXCore.Tests
         };
 
         private readonly List<Read> _reads = new();
+        /// <summary>Runs before a counted query is made, where another thread could come in between two of them.</summary>
+        internal Action<Read>? BeforeQuery;
         /// <summary>The collections counted; null for all.</summary>
         private string[]? _counted = Stores;
 
@@ -69,9 +71,10 @@ namespace VerifiedXCore.Tests
             return reads;
         }
 
-        public static BridgeStoreReads OpenBlocks()
+        /// <param name="also">Other collections of the same database to count.</param>
+        public static BridgeStoreReads OpenBlocks(params string[] also)
         {
-            var reads = new BridgeStoreReads { _counted = new[] { DbContext.RSRV_BLOCKS } };
+            var reads = new BridgeStoreReads { _counted = new[] { DbContext.RSRV_BLOCKS }.Concat(also).ToArray() };
             DbContext.DB = reads.InPlaceOf(DbContext.DB, DbContext.RSRV_DB_NAME);
             return reads;
         }
@@ -105,6 +108,14 @@ namespace VerifiedXCore.Tests
             reads.Where(r => filtered && r.Filtered || !(r.Mode.StartsWith("INDEX SEEK", StringComparison.Ordinal) || r.Mode.StartsWith("INDEX RANGE SCAN", StringComparison.Ordinal)))
                 .Select(r => r.ToString()).ToList();
 
+        /// <summary>
+        /// Each query of the signing records goes by the payment's own reference, not by the vault or another index: what a query
+        /// gives is counted after its filter, so records loaded and passed over are not seen in <see cref="Read.Records"/>.
+        /// </summary>
+        public static void AllByThePayment(IReadOnlyCollection<Read> reads) => Xunit.Assert.True(reads.Count > 0 && reads.All(r =>
+                r.Mode.StartsWith("INDEX SEEK(WithdrawalRequestHash", StringComparison.Ordinal) || r.Mode.StartsWith("INDEX SEEK(RequestInAnySpelling", StringComparison.Ordinal)),
+            string.Join(Environment.NewLine, reads));
+
         private sealed class Engine : ILiteEngine
         {
             private readonly ILiteEngine _inner;
@@ -125,6 +136,7 @@ namespace VerifiedXCore.Tests
                     }
                 query.ExplainPlan = false;
                 lock (_owner._reads) _owner._reads.Add(read);
+                _owner.BeforeQuery?.Invoke(read);
                 return new Reader(_inner.Query(collection, query), read);
             }
 

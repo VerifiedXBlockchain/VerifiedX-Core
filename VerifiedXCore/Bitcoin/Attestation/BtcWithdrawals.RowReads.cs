@@ -44,14 +44,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         [ThreadStatic] private static RowReads? _rowReads;
 
         /// <summary>Opens a step's reads of rows (a step inside another shares the outer one's); disposed, they are dropped.</summary>
-        private static RowReadsScope RowReadsOnce(LiteDatabase? db)
+        internal static RowReadsScope RowReadsOnce(LiteDatabase? db)
         {
             if (_rowReads != null) return new RowReadsScope(false);
             _rowReads = new RowReads { Db = db, WritesOfOthers = WritesOfOthers() };
             return new RowReadsScope(true);
         }
 
-        private readonly struct RowReadsScope : IDisposable
+        internal readonly struct RowReadsScope : IDisposable
         {
             private readonly bool _owns;
             public RowReadsScope(bool owns) => _owns = owns;

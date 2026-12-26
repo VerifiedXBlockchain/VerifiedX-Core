@@ -353,6 +353,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// Asks up to <see cref="LookUpPeers"/> of <paramref name="peers"/> where each of <paramref name="holders"/> that
         /// is not among them said it is, when this node has no word of it from the last two rounds, and keeps what checks
         /// out (<see cref="Take"/>). A node that started after a holder left, or that validators do not send to, finds it so.
+        /// One of <see cref="UnlistedSeats"/> is asked for though it is among them: it may be one that stopped validating and moved.
+        /// What such a seat said before its last sign of life on chain is not kept: it validated again since, and may be elsewhere.
         /// <see cref="LookUpsAtOnce"/> holders are asked for side by side: one whose validators do not answer holds up
         /// only its own place.
         /// </summary>
@@ -361,11 +363,14 @@ namespace VerifiedXCore.Bitcoin.FROST
             var rows = Rows();
             if (rows == null || peers.Count == 0) return;
             var now = DateTime.UtcNow;
-            var wanted = holders.Where(h => peers.All(p => p.ValidatorAddress != h))
+            var unlisted = UnlistedSeats.At(Globals.LastBlock?.Height ?? -1);
+            var wanted = holders.Where(h => unlisted.ContainsKey(h) || peers.All(p => p.ValidatorAddress != h))
                 .Where(h => !AskedFor.TryGetValue(h, out var at) || now - at >= AnnounceEvery)
                 .Where(h => !(rows.FindById(h) is { AnnouncedAt: > 0 } known && now - known.SeenAtUtc.ToUniversalTime() < AnnounceEvery + AnnounceEvery))
                 .Distinct(StringComparer.Ordinal).ToList();
             if (wanted.Count == 0) return;
+            bool SinceItValidated(string holder, long said) => !unlisted.TryGetValue(holder, out var seat)
+                || said > (BlockchainData.GetBlockByHeight(seat.LastHeartbeatBlock)?.Timestamp ?? 0);
             var asked = peers.OrderBy(_ => Random.Shared.Next()).Take(LookUpPeers).ToList();
             using var places = new SemaphoreSlim(LookUpsAtOnce);
             await Task.WhenAll(wanted.Select(async holder =>
@@ -380,7 +385,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                         if (text == null) return false;
                         var answer = BoundedJson.Parse(text, FrostRequestBodyLimits.SmallShape);
                         return string.Equals(BoundedJson.TextOf(answer["Address"], NameChars), holder, StringComparison.Ordinal)
-                            && Take(holder, BoundedJson.TextOf(answer["IPAddress"], NameChars), (long?)answer["Timestamp"] ?? 0, BoundedJson.TextOf(answer["Signature"], SignatureChars), arrivedFrom: null) == null;
+                            && (long?)answer["Timestamp"] is { } said && SinceItValidated(holder, said)
+                            && Take(holder, BoundedJson.TextOf(answer["IPAddress"], NameChars), said, BoundedJson.TextOf(answer["Signature"], SignatureChars), arrivedFrom: null) == null;
                     }, kept => kept, enough: 1, perPeer: NodeHttp.PeerReplyTimeout, grace: TimeSpan.FromSeconds(1));
                 }
                 catch (Exception ex) { ErrorLogUtility.LogError($"Asking where holder {holder} is failed: {ex.Message}", "FrostHolderEndpoints.LookUpAsync"); }

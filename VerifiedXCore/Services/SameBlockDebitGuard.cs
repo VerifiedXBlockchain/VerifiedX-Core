@@ -814,6 +814,23 @@ namespace VerifiedXCore.Services
             catch (Exception) { return null; }
         }
 
+        /// <summary>
+        /// The call a waiting reserve transaction makes, for the checks its reserve's next one is put to: "Recover()", "Register()", or
+        /// a CallBack() with the payment it names (<see cref="CallBackOf"/>). None for any other function. Read once while it waits,
+        /// whatever its Data holds and however many blocks come meanwhile.
+        /// </summary>
+        internal static readonly Utilities.WaitingKeys WaitingReserveCalls = new(static (tx, _) =>
+            tx.TransactionType != TransactionType.RESERVE ? null : ConsensusData.TextOf(tx.Data, "Function") switch
+            {
+                "Recover()" => new[] { "Recover()" },
+                "Register()" => new[] { "Register()" },
+                "CallBack()" => new[] { CallBackOf(ConsensusData.TextOf(tx.Data, "Hash")) },
+                _ => null,
+            });
+
+        /// <summary>A CallBack() of <paramref name="payment"/> as <see cref="WaitingReserveCalls"/> tells it: a payment is found by its hash in any case.</summary>
+        internal static string CallBackOf(string? payment) => "CallBack()" + payment?.ToUpperInvariant();
+
         public static bool IsReserveRecover(Transaction tx, long? blockHeight = null) =>
             ReadReserveFunction(tx, blockHeight, out var function) && function == "Recover()";
 
@@ -958,11 +975,16 @@ namespace VerifiedXCore.Services
             return TryRegister(tx, state);
         }
 
-        /// <summary>What judging a waiting transaction passed without its Data reads of it, its Data read once for each tip; null when it has left the pool.</summary>
+        /// <summary>
+        /// What judging a waiting transaction passed without its Data reads of it, its Data read once for each tip; null when it has
+        /// left the pool. Of a reserve's calls only a Recover() and a Register() are judged by their Data.
+        /// </summary>
         private static DataFacts? FactsOf(Transaction listed, State state, Func<Transaction, Transaction?> whole)
         {
             if (!JudgingReadsData(listed.TransactionType))
                 return DataFacts.Of(listed, state.BlockHeight); // read from what it was passed with
+            if (listed.TransactionType == TransactionType.RESERVE && !WaitingReserveCalls.Of(listed.Hash, () => whole(listed)).Any(call => call is "Recover()" or "Register()"))
+                return DataFacts.Of(listed, state.BlockHeight);
             if (WaitingFacts.Get(listed.Hash, out var readAt) is { } known)
                 return known;
             if (whole(listed) is not { } wholeRow)

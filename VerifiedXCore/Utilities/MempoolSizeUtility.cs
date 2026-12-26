@@ -106,6 +106,7 @@ namespace VerifiedXCore.Utilities
         internal static void ReadAhead(Transaction tx)
         {
             ReserveCallOf(tx);
+            if (tx.TransactionType == TransactionType.RESERVE) VerifiedXCore.Services.SameBlockDebitGuard.WaitingReserveCalls.Of(tx);
             VerifiedXCore.Data.TransactionData.ClaimOf(tx);
             VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.ReadAhead(tx);
         }

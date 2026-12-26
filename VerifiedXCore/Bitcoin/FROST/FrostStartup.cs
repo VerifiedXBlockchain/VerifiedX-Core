@@ -39,6 +39,7 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         public void Configure(IApplicationBuilder app)
         {
+            VerifiedXCore.Data.StoreRoom.UseStoreRoom(app);
             app.UseBanList();      // a banned address reaches no FROST route (the other servers drop it in UseQuietCutOffBodies)
             app.Use(FrostConnectionLimits.TrackRequest);
             app.Use(FrostRequestBodyLimits.Bound);
@@ -825,6 +826,20 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = $"This UID is the one fixed for vault {dueVaultOfUid}'s next key: only that vault's re-key, signed by its leader, runs under it." }));
                                 return;
                             }
+                            // Nor does a creation run under a UID of a re-key's form, due or not: its share would be kept as a re-key's.
+                            if (string.IsNullOrEmpty(request.RekeyOf) && VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeptShareRefusal(request.SmartContractUID, null, request.LeaderAddress) is { } rekeyForm)
+                            {
+                                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = rekeyForm }));
+                                return;
+                            }
+                            // Nor is a new vault's UID dated ahead: this validator's attestation is what the chain knows its time by.
+                            if (string.IsNullOrEmpty(request.RekeyOf) && FrostDkgAttestation.UidDatedAheadRefusal(request.SmartContractUID, dkgNow) is { } datedAhead)
+                            {
+                                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = datedAhead }));
+                                return;
+                            }
                             // The leader's signed start replaces a session that a copy with other content opened first under the
                             // same leader, if nothing has been done in it yet. Only noted here: the held session is given up once
                             // every check below has passed (the leader's signature, the contract, the leader's limits and this
@@ -1033,7 +1048,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // only at the share every re-key uses: a leader chooses neither the vault nor the threshold.
                             if (!string.IsNullOrEmpty(request.RekeyOf))
                             {
-                                var rekeyRefusal = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.RekeyCeremonyRefusal(request.RekeyOf, request.RequiredThreshold, request.ParticipantAddresses);
+                                var rekeyRefusal = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.RekeyCeremonyRefusal(request.RekeyOf, request.RequiredThreshold, request.ParticipantAddresses)
+                                    ?? VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeptShareRefusal(request.SmartContractUID, request.RekeyOf, request.LeaderAddress);
                                 if (rekeyRefusal != null)
                                 {
                                     context.Response.StatusCode = StatusCodes.Status409Conflict;
@@ -1134,7 +1150,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // restarting supersedes its own stale sessions. A start refused here leaves nothing behind, so the
                             // leader's own copy of it is taken when another copy of it was not.
                             if (StartStepForTests is { } beforeNote) await beforeNote("before-note", request.SessionId);
-                            bool Settles(DKGSession kept) => SettleDkgPlace(dkgPlaceTaken, kept, request.LeaderAddress);
+                            string? takesThePlace = null;
+                            bool Settles(DKGSession kept) => SettleDkgPlace(dkgPlaceTaken, kept, request.LeaderAddress, out takesThePlace);
                             var outcome = FrostSessionStorage.KeepDkgStart(session, Settles, dkgNow, out var superseded);
                             // A copy with other content, unsigned and under this leader, that got here first: the signed start,
                             // every check passed, takes its place.
@@ -1163,6 +1180,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = reason, PriorityFeeThatWins = feeThatWins }));
                                 return;
                             }
+                            if (takesThePlace != null) LogUtility.Log(takesThePlace, "FrostStartup.DKGStart.Started");
                             if (superseded > 0)
                                 LogUtility.Log($"[FROST] DKG start for {request.SmartContractUID}: leader {request.LeaderAddress} restarted; superseded {superseded} stale session(s).", "FrostStartup.DKGStart.Started");
 
@@ -4952,8 +4970,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>
-        /// Settles the place a kept start took in a full room of creations or re-keys (FrostSessionStorage.SettleDkgPlace) and
-        /// says so. False when there was none to take after all: the start's session is given up and the start refused.
+        /// Settles the place a kept start took in a full room of creations or re-keys (FrostSessionStorage.SettleDkgPlace), and gives what is to be
+        /// said of it once the start is kept (<paramref name="takes"/>). False when there was none to take after all: the start's session is given up and the start refused.
         /// </summary>
         /// <summary>The refusal of a start whose leader or network holds as many places as its cap, counted once it is kept.</summary>
         /// <summary>
@@ -4964,14 +4982,15 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         internal const string LeaderPlacesFullReason = FrostSessionStorage.LeaderOrNetworkHasAsManyAsItMay + ". Finish or abandon them first.";
 
-        private static bool SettleDkgPlace(DKGSession? chosen, DKGSession kept, string leaderAddress)
+        private static bool SettleDkgPlace(DKGSession? chosen, DKGSession kept, string leaderAddress, out string? takes)
         {
+            takes = null;
             var settled = FrostSessionStorage.SettleDkgPlace(chosen, kept, TimeUtil.GetTime(), out var gaveUp);
             var room = string.IsNullOrEmpty(kept.RekeyOf) ? "creation's" : "re-key's";
             var why = string.IsNullOrEmpty(kept.RekeyOf) ? "which holds less on chain for each place" : "whose leader does not hold its vault's turn";
             if (gaveUp != null)
-                LogUtility.Log($"[FROST] Every {room} place was taken: start {kept.SessionId} of {leaderAddress} takes the place " +
-                    (gaveUp is KeptDkgPlace place ? $"kept for {place.KeptFor}, whose fees count no more or which runs no ceremony in it." : $"of {gaveUp.SessionId} of {gaveUp.LeaderAddress}, {why}."), "FrostStartup.DKGStart.Started");
+                takes = $"[FROST] Every {room} place was taken: start {kept.SessionId} of {leaderAddress} takes the place " +
+                    (gaveUp is KeptDkgPlace place ? $"kept for {place.KeptFor}, whose fees count no more or which runs no ceremony in it." : $"of {gaveUp.SessionId} of {gaveUp.LeaderAddress}, {why}.");
             else if (!settled)
                 LogUtility.Log($"[FROST] Every {room} place was taken: start {kept.SessionId} of {leaderAddress} found none left to take and is refused.", "FrostStartup.DKGStart");
             return settled;

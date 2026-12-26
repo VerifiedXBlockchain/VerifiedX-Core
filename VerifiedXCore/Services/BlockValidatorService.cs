@@ -809,6 +809,7 @@ namespace VerifiedXCore.Services
             // Judged with no read budget of an API request this work may have been started from (each transaction's judgment
             // opens its own): every node judges a block's reads alike.
             using var noRequestBudget = VerifiedXCore.Trillium.ContractReadScope.Suspend();
+            using var room = StoreRoom.ForABlock(); // from its first look-up on: a store that is full for a moment is waited for
             var refusal = new CommitteeRefusal();
             var result = await ValidateBlockOnce(block, ignoreAdjSignatures, blockDownloads, validateOnly, updateCLI, skipCasterCheck, source, refusal);
             if (result || !refusal.Noted || validateOnly)
@@ -2427,6 +2428,7 @@ namespace VerifiedXCore.Services
         public static async Task<bool> ValidateBlockForTask(Block block, bool ignoreAdjSignatures, bool blockDownloads = false)
         {
             using var noRequestBudget = VerifiedXCore.Trillium.ContractReadScope.Suspend(); // as ValidateBlock
+            using var room = StoreRoom.ForABlock();
             using var judging = MembershipChain.Judging(block);
             using var nodeFaults = NodeStateFaultException.Watching();
             // A vault's figures, read once per vault for the block's transactions (VaultFigureReads), not once per transaction.

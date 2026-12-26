@@ -163,13 +163,19 @@ namespace VerifiedXCore.Trillium
 
         /// <summary>
         /// Lets the thread pool have so many threads more, or fewer, before it hands them out slowly: one for each that waits in line, so
-        /// that nothing else this node does, a block that came in say, waits for a thread because of them.
+        /// that nothing else this node does, a block that came in say, waits for a thread because of them. (Those that wait for room in a
+        /// store too: Data.StoreRoom.)
         /// </summary>
-        private static void Threads(int more)
+        internal static void Threads(int more)
         {
-            ThreadPool.GetMinThreads(out var workers, out var io);
-            ThreadPool.SetMinThreads(workers + more, io);
+            lock (PoolGate)
+            {
+                ThreadPool.GetMinThreads(out var workers, out var io);
+                ThreadPool.SetMinThreads(workers + more, io);
+            }
         }
+
+        private static readonly object PoolGate = new();
 
         private static void Give(Caller caller)
         {

@@ -441,6 +441,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (vfxHeight < Globals.VaultShortfallSharedFromStartHeight || vfxHeight % BtcAttestRules.TakeRetryBlocks != 0) return;
             var through = BtcAttestStore.GetMeta(db)?.EventsThroughHeight ?? 0;
+            var drawnByExit = new Dictionary<string, ILookup<string?, PoolUnlockAllocation>>(StringComparer.Ordinal); // its locks looked up once, not again for each part
             foreach (var vault in BtcAttestStore.ShareReturnsDue(through, db).GroupBy(r => r.SmartContractUID, StringComparer.Ordinal).OrderBy(g => g.Key, StringComparer.Ordinal))
             {
                 // From VaultAccountingV3Height the sweep fees kept back are spoken for: no surplus to pay back from. Counted as
@@ -466,7 +467,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         var whole = vfxHeight >= Globals.BridgeGiveBackMinimumHeight && BtcAttestBalance.IsAttestedVault(row.SmartContractUID, db);
                         var plan = new List<(string LockId, long Sats)>();
                         var planned = 0L;
-                        var onItsLocks = GivenBackAllocationsOf(exit, vfxHeight).Where(a => VaultOfLock(a) == row.SmartContractUID);
+                        if (!drawnByExit.TryGetValue(exit.BaseBurnTxHash, out var drawn) || ReadExitForEachPartForTests)
+                            drawnByExit[exit.BaseBurnTxHash] = drawn = DrawnOnVaults(exit, vfxHeight);
+                        var onItsLocks = drawn[row.SmartContractUID];
                         if (whole) onItsLocks = LessSharesGivenBack(onItsLocks, new[] { row }); // what it drew, less a share already given back
                         foreach (var allocation in onItsLocks.OrderBy(a => a.LockId, StringComparer.Ordinal))
                         {
@@ -478,7 +481,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                             planned += sats;
                         }
                         var givenOnLocks = VBTCBridgeLockState.RestoreUnlocks(plan.Select(p => (p.LockId, p.Sats / BtcAttestBalance.SatsPerBtc, p.Sats)).ToList(), vfxHeight, allOrNothing: whole,
-                            outstandingByVault: whole ? OutstandingOnVaults(exit, new[] { row }, vfxHeight) : null);
+                            outstandingByVault: whole ? OutstandingOnVaults(exit, new[] { row }, vfxHeight, drawn) : null);
                         if (whole && givenOnLocks.Any(g => !g))
                         {
                             // Its locks could not take it back: it stays owed and is tried again at the next look. Those after it

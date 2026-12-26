@@ -270,7 +270,9 @@ namespace VerifiedXCore.Data
         /// the bundled 5.0 build throws it with code 0. It says how busy this node is, and nothing about what was asked.
         /// </summary>
         internal static bool IsStoreFull(Exception? e) =>
-            e is LiteDB.LiteException && e.Message.StartsWith("Maximum number of transactions reached", StringComparison.Ordinal);
+            e is LiteDB.LiteException && e.Message.StartsWith(StoreFullMessage, StringComparison.Ordinal);
+
+        internal const string StoreFullMessage = "Maximum number of transactions reached";
 
         /// <summary>
         /// Whether an exception on the wallet's own record of a vault leaves a block, or a reserve settlement, applied in part:
@@ -406,6 +408,7 @@ namespace VerifiedXCore.Data
             // A block is applied with no read budget of an API request this work may have been started from: every node reads
             // its contract bodies alike (a transaction's own judgment opens its own).
             using var noRequestBudget = Trillium.ContractReadScope.Suspend();
+            using var room = StoreRoom.ForABlock(); // a query or write refused by a full store waits for room: the step is not run twice
             Globals.TreisUpdating = true;
             try
             {
@@ -417,6 +420,8 @@ namespace VerifiedXCore.Data
                 // transaction's data causes happens on every node alike and flags nothing.
                 using var stateWrites = new Extensions.DbExtensions.FailureScope(IsNodeLocalFault, StateCollections());
                 using var walletRecordWrites = new Extensions.DbExtensions.FailureScope(IsWalletRecordFault, DbContext.RSRV_VBTC_V2_CONTRACTS);
+                // A query a store had no room for in time counts like them, whatever step made it and whoever caught it there.
+                using var refusals = NodeStateFaultException.Watching();
                 bool applied;
                 // A vault's figures, read once per vault for the block's apply while the store is not written (VaultFigureReads).
                 using var vaultFigures = Bitcoin.Attestation.VaultFigureReads.Open();
@@ -449,6 +454,12 @@ namespace VerifiedXCore.Data
                 {
                     NoteApplyStepFailed(block.Height, new System.IO.IOException($"{lostWrites} write(s) to the state failed on this node's storage while block {block.Height} was applied."));
                     ErrorLogUtility.LogError($"Block {block.Height}: {lostWrites} write(s) to the state failed on this node's storage; the block's apply is incomplete.", "StateData.UpdateTreis()");
+                    return false;
+                }
+                if (refusals.StoreWasFull)
+                {
+                    NoteApplyStepFailed(block.Height, refusals.Seen!);
+                    ErrorLogUtility.LogError($"Block {block.Height}: a store of this node stayed full; the block's apply is incomplete.", "StateData.UpdateTreis()");
                     return false;
                 }
                 if (applied) NoteStateAppliedThrough(block.Height); // only a block applied in full, and not on a state held for repair
@@ -1330,6 +1341,7 @@ namespace VerifiedXCore.Data
         public static async Task<bool> UpdateTreiFromReserve(List<ReserveTransactions> txList, Block? asOf = null)
         {
             using var noReadBudget = Trillium.ContractReadScope.Suspend(); // every node settles alike, as UpdateTreis applies
+            using var room = StoreRoom.ForABlock();
             using var contractClock = asOf != null ? ContractClock.ForBlock(asOf.Timestamp, asOf.Height + 1) : null;
             using var settling = asOf != null ? StateWriteContext.SettlingAfter(asOf.Height) : null; // the rows' new statuses are this block's
             var accStTrei = GetAccountStateTrei();
@@ -1345,6 +1357,7 @@ namespace VerifiedXCore.Data
             // as UpdateTreis counts the block's own.
             using var stateWrites = new Extensions.DbExtensions.FailureScope(IsNodeLocalFault, StateCollections());
             using var walletRecordWrites = new Extensions.DbExtensions.FailureScope(IsWalletRecordFault, DbContext.RSRV_VBTC_V2_CONTRACTS);
+            using var refusals = NodeStateFaultException.Watching();
             var settlementFaults = 0;
             foreach (var rtx in txList.OrderBy(x => x.ConfirmTimestamp).ThenBy(x => x.Height).ThenBy(x => x.Hash, StringComparer.Ordinal))
             {
@@ -1617,7 +1630,7 @@ namespace VerifiedXCore.Data
                     }
                 }
             }
-            var lostWrites = stateWrites.Count + walletRecordWrites.Count + settlementFaults;
+            var lostWrites = stateWrites.Count + walletRecordWrites.Count + settlementFaults + (refusals.StoreWasFull ? 1 : 0);
             if (lostWrites > 0)
             {
                 // Writes the settlement omitted are missing until a rebuild or a restore (a rebuild counts the false as a
