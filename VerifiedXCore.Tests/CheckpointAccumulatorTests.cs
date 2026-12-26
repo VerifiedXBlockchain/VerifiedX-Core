@@ -2066,9 +2066,11 @@ namespace VerifiedXCore.Tests
                 });
                 Assert.Equal(same || addShorterAt != 0 ? 22 : 23, Checkpoint(Gate).Rows);
                 var built = CheckpointAccumulator.BuiltWholeForTests;
+                var folded = CheckpointAccumulator.KeysFoldedForTests;
                 // Change the chosen spelling before a fold or in the checkpoint block itself.
                 if (addShorterAt == 1) At(Gate + 1, AddShorter);
                 for (var b = 2; b <= 10; b++) Start(Gate + b);
+                if (addShorterAt == 1) Assert.True(CheckpointAccumulator.KeysFoldedForTests > folded);
                 if (addShorterAt == 10) At(Gate + 10, AddShorter);
                 if (addShorterAt == 0)
                     At(Gate + 10, () =>
@@ -2078,8 +2080,32 @@ namespace VerifiedXCore.Tests
                     });
                 Assert.Equal(same ? 22 : 23, Checkpoint(Gate + 10).Rows);
                 Assert.Equal(built, CheckpointAccumulator.BuiltWholeForTests);
+                var stored = DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.ElementsCollection)
+                    .FindById(CheckpointAccumulator.ElementId("scstate", shorter));
+                Assert.Equal(CheckpointAccumulator.BucketOf(CheckpointAccumulator.ElementName("scstate", shorter)), stored!["Bucket"].AsInt32);
             }
             finally { CheckpointAccumulator.SweepForTests = prior; }
+        }
+
+        [Fact]
+        public void ContractNamesAcrossTheStoredNameLimit_ChangeFormOnlyAtTheFoldHeight()
+        {
+            Globals.CheckpointFoldHeight = Gate + 10;
+            var prefix = new string('c', 988);
+            var shorter = prefix + "\u00e9";
+            var longer = prefix + "e\u0301";
+            var same = DbContext.DB_SmartContractStateTrei.Collation.Compare(shorter, longer) == 0;
+            At(Gate - 40, () =>
+            {
+                foreach (var uid in new[] { shorter, longer })
+                    Assert.NotNull(SmartContractStateTrei.GetSCST().InsertSafe(new SmartContractStateTrei { SmartContractUID = uid, OwnerAddress = "xA001", MinterAddress = "xA001" }));
+            });
+            Assert.Equal(23, Checkpoint(Gate).Rows);
+            var name = CheckpointAccumulator.ElementName("scstate", shorter);
+            Assert.NotNull(DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.ElementsCollection).FindById(name));
+            for (var b = 2; b <= 10; b++) Start(Gate + b);
+            Assert.Equal(same ? 22 : 23, Checkpoint(Gate + 10).Rows);
+            Assert.Null(DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.ElementsCollection).FindById(name));
         }
 
         /// <summary>
@@ -2475,9 +2501,11 @@ namespace VerifiedXCore.Tests
             var uids = new[] { 990, 991, 1_020 }.Select(n => new string('u', n - 2) + ":1").ToArray();
             At(Gate - 40, () => { foreach (var uid in uids) SmartContractStateTrei.GetSCST().InsertSafe(new SmartContractStateTrei { SmartContractUID = uid, OwnerAddress = "xA001", MinterAddress = "xA001" }); });
             Checkpoint(Gate);
+            var built = CheckpointAccumulator.BuiltWholeForTests;
             At(Gate + 1, () => { foreach (var uid in uids) { var c = SmartContractStateTrei.GetSCST().FindOne(x => x.SmartContractUID == uid); c.OwnerAddress = "xA002"; SmartContractStateTrei.GetSCST().UpdateSafe(c); } });
             for (var b = 2; b <= 10; b++) Start(Gate + b);
             Checkpoint(Gate + 10);
+            Assert.Equal(built, CheckpointAccumulator.BuiltWholeForTests);
             var names = uids.Select(uid => "scstate\u0001" + CheckpointCommitment.Canonical(uid)).ToArray();
             Assert.Equal(new[] { 1_000, 1_001, 1_030 }, names.Select(n => System.Text.Encoding.UTF8.GetByteCount(n)).ToArray());
             var elements = DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.ElementsCollection);

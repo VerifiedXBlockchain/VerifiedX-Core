@@ -195,7 +195,7 @@ namespace VerifiedXCore.Services
         internal const int LongestStoredName = 1_000;
 
         /// <summary>
-        /// Store contract names and names over <see cref="LongestStoredName"/> bytes as the collection,
+        /// From the fold height store all contract names, and at every height store names over <see cref="LongestStoredName"/> bytes as the collection,
         /// "\u0001#" and the SHA-256 in hex of the name's sort key under the store's collation. The chosen
         /// spelling of a contract can change when another row is written. Equivalent spellings can lie on
         /// opposite sides of the byte limit, so they must use the same form of id even for the first row.
@@ -206,9 +206,9 @@ namespace VerifiedXCore.Services
         /// without them takes it. The stored name is not hashed into the value, nor does it set the element's bucket
         /// (<see cref="BucketOf"/>): an element's hash is of its collection, key and rows.
         /// </summary>
-        private static string Stored(string tag, string name, Collation own)
+        private static string Stored(string tag, string name, Collation own, bool asOne = true)
         {
-            if (tag != "scstate" && Encoding.UTF8.GetByteCount(name) <= LongestStoredName) return name;
+            if ((!asOne || tag != "scstate") && Encoding.UTF8.GetByteCount(name) <= LongestStoredName) return name;
             byte[] sortKey;
             try { sortKey = own.Culture.CompareInfo.GetSortKey(name, own.SortOptions).KeyData; }
             catch (Exception ex) when (ex is PlatformNotSupportedException or NotSupportedException) { sortKey = Encoding.UTF8.GetBytes(name.ToUpperInvariant()); }
@@ -443,7 +443,7 @@ namespace VerifiedXCore.Services
 
         /// <summary>A key's element name as it is, before it is shortened to an id (<see cref="Stored"/>).</summary>
         internal static string ElementName(string tag, BsonValue key) => tag + "\u0001" + CheckpointCommitment.Canonical(key);
-        internal static string ElementId(string tag, BsonValue key, Collation own) => Stored(tag, ElementName(tag, key), own);
+        internal static string ElementId(string tag, BsonValue key, Collation own, bool asOne = true) => Stored(tag, ElementName(tag, key), own, asOne);
         /// <summary>For tests: an element's id in the attestation store.</summary>
         internal static string ElementId(string tag, BsonValue key) => ElementId(tag, key, BtcAttestStore.Db!.Collation);
 
@@ -546,7 +546,7 @@ namespace VerifiedXCore.Services
             finally { if (reading) sdb.Rollback(); }
 
             // Use the spelling selected from the source rows for both the lookup and the write.
-            var ids = spelt.Select(k => (BsonValue)ElementId(tag, k, idCollation)).ToArray();
+            var ids = spelt.Select(k => (BsonValue)ElementId(tag, k, idCollation, spell)).ToArray();
             var byId = InOrder(i => ids[i], idCollation);
             byId.RemoveAll(i => !read[i]);
             // The rows are read by a seek a key: how many rows a collection holds is kept nowhere, and counting them walks its
@@ -694,7 +694,7 @@ namespace VerifiedXCore.Services
                     value = MulMod(value, Widen(element));
                     count++;
                     if (keep == null) continue;
-                    var id = ElementId(tag, key, keep.Collation);
+                    var id = ElementId(tag, key, keep.Collation, asOne);
                     batch.Add(new BsonDocument { ["_id"] = id, ["Hash"] = element, ["Bucket"] = BucketOf(ElementName(tag, key)), ["Tag"] = tag, ["Key"] = key });
                     if (batch.Count >= 5_000) Flush();
                 }
@@ -814,7 +814,7 @@ namespace VerifiedXCore.Services
                 Flush();
                 var rows = RowsUnder(coll, tag, key);
                 var spelt = spell ? SpelledAs(tag, key, rows, defaults) : key;
-                var id = ElementId(tag, spelt, own);
+                var id = ElementId(tag, spelt, own, spell);
                 var kept = elements.FindById(id);
                 Apply(tag, spelt, id, kept?["Hash"].AsBinary, ElementOf(tag, spelt, rows, defaults), healing);
                 return rows;
@@ -895,7 +895,7 @@ namespace VerifiedXCore.Services
                         if (read[i])
                         {
                             KeyReadStepForTests?.Invoke();
-                            Apply(tag, spelt[i], ElementId(tag, spelt[i], own), olds[i], nows[i], healing: false, held: true);
+                            Apply(tag, spelt[i], ElementId(tag, spelt[i], own, folding), olds[i], nows[i], healing: false, held: true);
                         }
                         else
                         {
