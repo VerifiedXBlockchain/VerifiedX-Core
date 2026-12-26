@@ -13,7 +13,7 @@ namespace VerifiedXCore.Tests
 {
     /// <summary>
     /// The finality commitment's set hash (CheckpointAccumulator) and the snapshots read a committed row's changes by its write
-    /// height: a write that does not stamp LastModifiedHeight with StateWriteContext.StampHeight is seen only when its bucket is
+    /// height: a write that does not stamp LastModifiedHeight with StateWriteContext.WriteHeight is seen only when its bucket is
     /// read again, and a restored node would miss it. Every write was checked when the set hash came in (20 Dec 2026). The write
     /// calls of each file that handles a committed row's class are held to <see cref="CommittedWriteBaseline"/>: a file with one
     /// more, or a new such file, fails here until the new write is checked to stamp and the entry raised. A file with fewer must
@@ -65,6 +65,40 @@ namespace VerifiedXCore.Tests
             return counts;
         }
 
+        /// <summary>
+        /// A row's write height is stamped with StateWriteContext.WriteHeight, which reports a write made with no block height set;
+        /// StampHeight is the height read that reports nothing. No assignment of a write height (LastModifiedHeight, or a tombstone's
+        /// Height) anywhere in the node reads StampHeight, and the stamping extensions do not read it at all, so a write added later
+        /// cannot go round the report.
+        /// </summary>
+        [Fact]
+        public void No_write_height_is_stamped_with_the_height_read_that_does_not_report()
+        {
+            var source = Path.Combine(Root(), "VerifiedXCore");
+            var problems = new List<string>();
+            static bool ReadsStampHeight(SyntaxNodeOrToken n) => n.AsNode() is { } node && node.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>().Any(i => i.Identifier.Text == "StampHeight");
+            foreach (var path in Directory.EnumerateFiles(source, "*.cs", SearchOption.AllDirectories))
+            {
+                var rel = Path.GetRelativePath(source, path).Replace('\\', '/');
+                if (rel.StartsWith("bin/") || rel.StartsWith("obj/") || rel == "Data/StateWriteContext.cs") continue;
+                var root = CSharpSyntaxTree.ParseText(File.ReadAllText(path)).GetRoot();
+                foreach (var assign in root.DescendantNodes().OfType<AssignmentExpressionSyntax>())
+                {
+                    var target = assign.Left switch
+                    {
+                        MemberAccessExpressionSyntax m => m.Name.Identifier.Text,
+                        IdentifierNameSyntax i => i.Identifier.Text,
+                        _ => "",
+                    };
+                    if ((target == "LastModifiedHeight" || target == "Height" && rel == "Models/StateTombstone.cs") && ReadsStampHeight(assign.Right))
+                        problems.Add($"{rel}:{assign.GetLocation().GetLineSpan().StartLinePosition.Line + 1}: {assign}");
+                }
+                if (rel == "Extensions/StateTreiStampExtensions.cs" && ReadsStampHeight(root))
+                    problems.Add($"{rel}: reads StampHeight");
+            }
+            Assert.True(problems.Count == 0, "Stamp a write with StateWriteContext.WriteHeight, not StampHeight:\n" + string.Join("\n", problems));
+        }
+
         [Fact]
         public void No_file_handling_committed_rows_writes_more_than_the_list_allows()
         {
@@ -93,7 +127,7 @@ namespace VerifiedXCore.Tests
             {
                 var allowed = CommittedWriteBaseline.Allowed.TryGetValue(file, out var a) ? a : 0;
                 if (n > allowed)
-                    problems.Add($"{file}: {n} writes, the list allows {allowed}. Check each new write to a committed row stamps LastModifiedHeight with StateWriteContext.StampHeight (the checkpoint set hash and the snapshots read changes by it), then raise the entry (VFX_WRITE_COMMITTED_BASELINE=1). An insert into a list in memory goes in InMemory instead.");
+                    problems.Add($"{file}: {n} writes, the list allows {allowed}. Check each new write to a committed row stamps LastModifiedHeight with StateWriteContext.WriteHeight (the checkpoint set hash and the snapshots read changes by it), then raise the entry (VFX_WRITE_COMMITTED_BASELINE=1).");
                 else if (n < allowed)
                     problems.Add($"{file}: {n} writes, the list still allows {allowed}. Lower the entry (VFX_WRITE_COMMITTED_BASELINE=1).");
             }

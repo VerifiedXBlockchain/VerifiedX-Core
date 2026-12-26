@@ -116,7 +116,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         private static void BuildSweepRates(LiteDatabase? db)
         {
-            var now = StateWriteContext.StampHeight;
+            var now = StateWriteContext.WriteHeight;
             var ring = new SweepRateRow();
             foreach (var w in (db ?? BtcAttestStore.Db).GetCollection<VaultWithdrawalRow>(BtcAttestStore.Withdrawals).Find(x => x.State == VaultWithdrawalState.Settled)
                          .Where(w => w.State == VaultWithdrawalState.Settled && !w.IsSweep && !w.IsBridgeExit && w.ClosedAtVfxHeight > now - SweepRateWindowBlocks
@@ -144,8 +144,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static void OnWithdrawalPaid(VaultWithdrawalRow w, LiteDatabase? db = null)
         {
             if (w.IsSweep || w.IsBridgeExit || SweepRateRing(db) is not { } ring) return;
-            AddSample(ring, w, StateWriteContext.StampHeight);
-            ring.LastModifiedHeight = StateWriteContext.StampHeight;
+            AddSample(ring, w, StateWriteContext.WriteHeight);
+            ring.LastModifiedHeight = StateWriteContext.WriteHeight;
             SweepRateRows(db).Upsert(ring);
         }
 
@@ -154,7 +154,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (w.IsSweep || w.IsBridgeExit || SweepRateRing(db) is not { } ring) return;
             if (ring.Samples.RemoveAll(s => s.Ref == w.Ref) == 0) return;
-            ring.LastModifiedHeight = StateWriteContext.StampHeight;
+            ring.LastModifiedHeight = StateWriteContext.WriteHeight;
             SweepRateRows(db).Upsert(ring);
         }
 
@@ -163,7 +163,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var d = db ?? BtcAttestStore.Db;
             var credits = Credits(d);
             credits.DeleteAll();
-            var stamp = StateWriteContext.StampHeight;
+            var stamp = StateWriteContext.WriteHeight;
             foreach (var g in d.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).FindAll().GroupBy(c => c.CreatedInHeight))
             {
                 var sats = g.Sum(Credit);
@@ -207,7 +207,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var rows = CompletedRows(d);
             var row = rows.FindById(scUID) ?? new CompletedRow { SmartContractUID = scUID };
             row.Btc += btc;
-            row.LastModifiedHeight = StateWriteContext.StampHeight;
+            row.LastModifiedHeight = StateWriteContext.WriteHeight;
             BtcAttestStore.NoteWritten();
             rows.Upsert(row);
         }
@@ -244,7 +244,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var credits = Credits(d);
             var row = credits.FindById(bitcoinHeight) ?? new BlockCreditRow { BitcoinHeight = bitcoinHeight };
             row.Sats += sats;
-            row.LastModifiedHeight = StateWriteContext.StampHeight;
+            row.LastModifiedHeight = StateWriteContext.WriteHeight;
             credits.Upsert(row);
         }
 
@@ -258,7 +258,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var credits = Credits(db);
             var row = credits.FindById(bitcoinHeight) ?? new BlockCreditRow { BitcoinHeight = bitcoinHeight };
             row.ShallowSats += sats;
-            row.LastModifiedHeight = StateWriteContext.StampHeight;
+            row.LastModifiedHeight = StateWriteContext.WriteHeight;
             BtcAttestStore.NoteWritten();
             credits.Upsert(row);
         }

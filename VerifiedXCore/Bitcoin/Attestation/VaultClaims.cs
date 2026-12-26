@@ -99,7 +99,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var row = rows.FindById(id) ?? new ClaimRow { Id = id, ContractUid = uid, Address = address };
             var wasClaimant = row.Count > 0;
             row.Count += delta;
-            row.LastModifiedHeight = StateWriteContext.StampHeight;
+            row.LastModifiedHeight = StateWriteContext.WriteHeight;
             rows.Upsert(row);
             if (wasClaimant == row.Count > 0) return;
             var entry = VaultLedgerStore.Entries().FindById(id);
@@ -111,7 +111,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var rows = Rows();
             var row = rows.FindById(ZeroId(uid)) ?? new ClaimRow { Id = ZeroId(uid), ContractUid = uid };
             row.Count += delta;
-            row.LastModifiedHeight = StateWriteContext.StampHeight;
+            row.LastModifiedHeight = StateWriteContext.WriteHeight;
             rows.Upsert(row);
         }
 
@@ -131,7 +131,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var rows = Rows();
             rows.DeleteAll();
-            var stamp = StateWriteContext.StampHeight;
+            var stamp = StateWriteContext.WriteHeight;
             var counts = new Dictionary<(string Uid, string Address), int>();
             void Count((string Uid, string Address)? claim)
             {

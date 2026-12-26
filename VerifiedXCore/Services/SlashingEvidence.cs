@@ -782,7 +782,7 @@ namespace VerifiedXCore.Services
                     DebitPending = burned > 0M,
                     BalanceBeforeDebit = burned > 0M ? account!.Balance : 0M,
                     Held = holdReason != null ? true : null,
-                    LastModifiedHeight = StateWriteContext.StampHeight,
+                    LastModifiedHeight = StateWriteContext.WriteHeight,
                 };
                 // Every write the evidence makes in this table, in order, landed together or not at all: the row, for a burn
                 // the bond's slash, and the row's slashing digest entry (its burned amount, 0 for a row that burned nothing;
@@ -870,7 +870,7 @@ namespace VerifiedXCore.Services
         {
             var row = Rows(d).FindById(key) ?? throw new NodeStateFaultException($"the row of offence {key} is gone before its debit was marked");
             row.DebitPending = false;
-            row.LastModifiedHeight = StateWriteContext.StampHeight;
+            row.LastModifiedHeight = StateWriteContext.WriteHeight;
             if (!Rows(d).Update(row) || Rows(d).FindById(key)?.DebitPending != false)
                 throw new NodeStateFaultException($"the debit of offence {key} landed and was not marked on its row");
         }

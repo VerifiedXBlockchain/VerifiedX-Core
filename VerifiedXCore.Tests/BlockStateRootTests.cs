@@ -235,12 +235,12 @@ namespace VerifiedXCore.Tests
             var plain = NextBlock(null, null, Transfer());
             Assert.True(await BlockValidatorService.ValidateBlock(CopyWith(plain, plain.GetStateRoot()), false));
             var broughtAfterPlain = AllocatedBy(() => CheckpointAccumulator.BringTo(Tip));
-            var wholeAfterPlain = AllocatedBy(() => CheckpointAccumulator.FromScratch());
+            var wholeAfterPlain = AllocatedBy(() => CheckpointAccumulator.FromScratch(Tip));
 
             Assert.True(await BlockValidatorService.ValidateBlock(CopyWith(NextBlock(null, null, Transfer(nonce: 1)), new string('a', 4_000_000)), false));
             Assert.Equal(2M, StateData.GetSpecificAccountStateTrei(_receiver.Address)?.Balance);
             Assert.InRange(AllocatedBy(() => CheckpointAccumulator.BringTo(Tip)), 0, broughtAfterPlain + 2_000_000);
-            Assert.InRange(AllocatedBy(() => CheckpointAccumulator.FromScratch()), 0, wholeAfterPlain + 2_000_000);
+            Assert.InRange(AllocatedBy(() => CheckpointAccumulator.FromScratch(Tip)), 0, wholeAfterPlain + 2_000_000);
         }
 
         private static long AllocatedBy(Action work)

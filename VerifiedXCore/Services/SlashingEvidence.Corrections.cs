@@ -163,7 +163,7 @@ namespace VerifiedXCore.Services
             if (row == null || row.PlanRefusedAtHeight != null) return;
             var marked = CopyRow(row);
             marked.PlanRefusedAtHeight = height;
-            marked.LastModifiedHeight = StateWriteContext.StampHeight;
+            marked.LastModifiedHeight = StateWriteContext.WriteHeight;
             if (!Rows(d).Update(marked) || Row(row.Key, d)?.PlanRefusedAtHeight != height)
                 throw new NodeStateFaultException($"the offence {row.Key} was not marked as refused at block {height}");
         }
@@ -191,7 +191,7 @@ namespace VerifiedXCore.Services
             marked.CorrectedAtHeight = height;
             marked.CreditPending = true;
             marked.BalanceBeforeCredit = account.Balance;
-            marked.LastModifiedHeight = StateWriteContext.StampHeight;
+            marked.LastModifiedHeight = StateWriteContext.WriteHeight;
             var burnHeight = BurnHeightOf(row);
             var lift = ValidatorBond.SlashLiftHeight(new ValidatorBondRow { Address = correction.Address, SlashedAtHeight = burnHeight, SlashCorrectedAtHeight = height });
             return new CorrectionPlan(null, marked, CopyRow(row), amount, newBalance, SlashCorrections.SourceOf(row.Key), burnHeight, lift);
@@ -294,7 +294,7 @@ namespace VerifiedXCore.Services
         {
             var row = Rows(d).FindById(key) ?? throw new NodeStateFaultException($"the row of offence {key} is gone before its credit was marked");
             row.CreditPending = false;
-            row.LastModifiedHeight = StateWriteContext.StampHeight;
+            row.LastModifiedHeight = StateWriteContext.WriteHeight;
             if (!Rows(d).Update(row) || Rows(d).FindById(key)?.CreditPending != false)
                 throw new NodeStateFaultException($"the credit of the correction of {key} landed and was not marked on its row");
         }
