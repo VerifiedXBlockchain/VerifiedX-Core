@@ -157,7 +157,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         [Newtonsoft.Json.JsonIgnore]
         internal bool IsSettled => IsCompleted || Reported;
 
-        /// <summary>How many requests hold memory room taken for this ceremony (<see cref="FrostSessionStorage.MakeRoomForDkgState"/>): a body read or answered for it.</summary>
+        /// <summary>Steps holding a place while they keep state. For re-keys this also includes a body being read or answered.</summary>
         [Newtonsoft.Json.JsonIgnore]
         internal volatile int RoomsTaken;
 
@@ -1460,9 +1460,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>
         /// Whether a ceremony holds a place: not finished or given up, started within the window, and gone a step further
-        /// (or started) within the last <see cref="DKG_UNPROGRESSED_SECONDS"/>; and, while not finished, for as long as a body is read
-        /// or answered for it (<see cref="MakeRoomForDkgState"/>), whose memory it holds. A finished one holds none, whatever is
-        /// still being served for it: it finishes only with no other body being read for it (<see cref="FrostCeremonyPostAuth.TakeReading"/>).
+        /// (or started) within the last <see cref="DKG_UNPROGRESSED_SECONDS"/>. A step keeping state holds the place until
+        /// the step ends. For a creation, reading the request or sending the answer holds bytes only. Re-keys keep
+        /// their place for the whole request. A finished ceremony holds no place.
         /// A place kept for its leader's next start (<see cref="KeptDkgPlace"/>) is held while it waits for it.
         /// </summary>
         public static bool DkgIsUnderWay(DKGSession s, long nowSeconds) => s is KeptDkgPlace place ? WaitsForItsLeader(place, nowSeconds) : !s.IsAborted && !s.IsCompleted && (s.RoomsTaken > 0
@@ -2097,7 +2097,28 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             private readonly DKGSession _session;
             private readonly long _bytes;
             private bool _givenBack;
-            internal DkgRoom(DKGSession session, long bytes) { _session = session; _bytes = bytes; }
+            private bool _holdsPlace;
+            internal DkgRoom(DKGSession session, long bytes, bool holdsPlace)
+            {
+                _session = session;
+                _bytes = bytes;
+                _holdsPlace = holdsPlace;
+            }
+
+            // Handing off a creation's answer ends its step even if sending the answer takes time.
+            // Keep the reservation until disposal. Re-keys keep both through the answer.
+            internal void Answering()
+            {
+                if (string.IsNullOrEmpty(_session.RekeyOf))
+                    lock (DkgMemoryGate) EndStep();
+            }
+
+            private void EndStep()
+            {
+                if (!_holdsPlace) return;
+                _holdsPlace = false;
+                _session.RoomsTaken--;
+            }
 
             public void Dispose()
             {
@@ -2105,7 +2126,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 {
                     if (_givenBack) return;
                     _givenBack = true;
-                    _session.RoomsTaken--;
+                    EndStep();
                     if (!DkgReserved.TryGetValue(_session, out var held)) return;
                     if (held > _bytes) DkgReserved[_session] = held - _bytes;
                     else DkgReserved.Remove(_session);
@@ -2161,7 +2182,15 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// caller refuses what it was given. The room is held by <paramref name="room"/> until the caller has kept what it was
         /// taken for, and until then the ceremony holds its place (<see cref="DkgIsUnderWay"/>).
         /// </summary>
-        public static string? MakeRoomForDkgState(DKGSession session, long incomingBytes, long nowSeconds, out DkgRoom? room)
+        public static string? MakeRoomForDkgState(DKGSession session, long incomingBytes, long nowSeconds, out DkgRoom? room) =>
+            ReserveDkgRoom(session, incomingBytes, nowSeconds, true, out room);
+
+        /// <summary>A creation's incoming body needs memory but does not count as progress.
+        /// The step that keeps state checks its place again after the read.</summary>
+        internal static string? MakeRoomForDkgBody(DKGSession session, long incomingBytes, long nowSeconds, out DkgRoom? room) =>
+            ReserveDkgRoom(session, incomingBytes, nowSeconds, !string.IsNullOrEmpty(session.RekeyOf), out room);
+
+        private static string? ReserveDkgRoom(DKGSession session, long incomingBytes, long nowSeconds, bool holdsPlace, out DkgRoom? room)
         {
             room = null;
             lock (DkgPlaceGate)
@@ -2174,8 +2203,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                         return "Busy: key ceremonies hold all the memory this validator gives them. Ask again later.";
                     // Nothing is held for no bytes: an entry is only ever made for room that its release gives back.
                     if (incomingBytes > 0) DkgReserved[session] = (DkgReserved.TryGetValue(session, out var reserved) ? reserved : 0) + incomingBytes;
-                    session.RoomsTaken++;
-                    room = new DkgRoom(session, Math.Max(0, incomingBytes));
+                    if (holdsPlace) session.RoomsTaken++;
+                    room = new DkgRoom(session, Math.Max(0, incomingBytes), holdsPlace);
                     return null;
                 }
             }
@@ -2213,8 +2242,18 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             var limit = DkgRoomBytes(rekey);
             var total = Math.Max(FullCeremonyBytes(session), DkgTakenBytes(session) + incomingBytes) + noPlace.Values.Sum()
                 + others.Where(s => !noPlace.ContainsKey(s)).Sum(s => Math.Max(FullCeremonyBytes(s), DkgTakenBytes(s)));
+            // A creation can lose its place during a read. Count its actual bytes until the
+            // request ends, including a reservation whose session has just been replaced.
+            if (!rekey)
+            {
+                foreach (var (held, bytes) in DkgReserved)
+                    if (!ReferenceEquals(held, session) && string.IsNullOrEmpty(held.RekeyOf)
+                        && (held.SessionId == null || !DKGSessions.TryGetValue(held.SessionId, out var current) || !ReferenceEquals(current, held)))
+                        total += bytes;
+            }
             void Drop(DKGSession s)
             {
+                if (!rekey && DkgReserved.ContainsKey(s)) return;
                 if (later != null) later.Add(s); else DropDkg(s);
                 total -= noPlace[s];
             }

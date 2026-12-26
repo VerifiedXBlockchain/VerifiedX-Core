@@ -271,8 +271,8 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A ceremony that went no step further for two minutes lost its place. Its Round 2 set is read when a place is free, which it then
-        /// holds again, and refused while others hold them all.
+        /// A ceremony that went no step further for two minutes lost its place. It can read a Round 2 set
+        /// if there is room. Only the step that keeps the set takes a place again.
         /// </summary>
         [Fact]
         public async Task ACeremonyThatLostItsPlace_GoesOnOnlyWhereOneIsFree()
@@ -291,7 +291,13 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(StatusCodes.Status503ServiceUnavailable, await Round2());
                 Assert.True(FrostSessionStorage.AbortDkg(others[0]));
                 Assert.Null(await Round2());
-                Assert.True(FrostSessionStorage.DkgIsUnderWay(session, TimeUtil.GetTime())); // it holds the place while it is read
+                var now = TimeUtil.GetTime();
+                Assert.False(FrostSessionStorage.DkgIsUnderWay(session, now));
+                Assert.True(FrostSessionStorage.DkgReservedCount > 0);
+                Assert.Null(FrostSessionStorage.MakeRoomForDkgState(session, 0, now, out var step));
+                using (step) Assert.True(FrostSessionStorage.DkgIsUnderWay(session, now));
+                Assert.False(FrostSessionStorage.DkgIsUnderWay(session, now));
+                Assert.True(FrostSessionStorage.DkgReservedCount > 0);
             }
             finally { ServePosts(); FrostSessionStorage.CeremonyValidatorsForTests = null; }
         }

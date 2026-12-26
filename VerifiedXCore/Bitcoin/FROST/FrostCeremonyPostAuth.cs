@@ -250,7 +250,7 @@ namespace VerifiedXCore.Bitcoin.FROST
 
             // The body is counted in the memory the ceremony has had since its start, with what it will keep from it, never in
             // the room other callers' bodies share.
-            if (FrostSessionStorage.MakeRoomForDkgState(session, bodyBytes, now, out var room) is { } full)
+            if (FrostSessionStorage.MakeRoomForDkgBody(session, bodyBytes, now, out var room) is { } full)
             {
                 lock (state)
                 {
@@ -262,8 +262,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 LeaveLeader(leader);
                 return new Outcome(StatusCodes.Status503ServiceUnavailable, full, null);
             }
-            // The body is counted in the ceremony's memory only while the ceremony is kept: given up (its leader's abort) or
-            // replaced, it is counted nowhere, so the request ends with it and what was read of the body is let go.
+            // End the request with its session. The bytes stay charged until the request releases them.
             return new Outcome(0, null, new Admitted(state, leader, room, session.OnEnd(context.Abort)));
         }
 

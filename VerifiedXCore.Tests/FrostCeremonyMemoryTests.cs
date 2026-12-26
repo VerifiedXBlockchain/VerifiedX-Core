@@ -94,6 +94,59 @@ namespace VerifiedXCore.Tests
             return s;
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void ABodyKeepsItsBytes_OnlyARekeyKeepsItsPlaceDuringTheWait(bool rekey)
+        {
+            var session = Receiving();
+            if (rekey) session.RekeyOf = "existing-vault";
+            var start = session.StartTimestamp;
+            var later = start + FrostSessionStorage.DKG_UNPROGRESSED_SECONDS + 1;
+            Assert.Null(FrostSessionStorage.MakeRoomForDkgBody(session, 512, start, out var body));
+            using (body)
+            {
+                Assert.True(FrostSessionStorage.DkgIsUnderWay(session, start));
+                Assert.Equal(rekey, FrostSessionStorage.DkgIsUnderWay(session, later));
+                Assert.Equal(rekey, FrostSessionStorage.DkgIsUnderWay(session, start + FrostSessionStorage.DKG_LEADER_CAP_WINDOW_SECONDS + 1));
+                Assert.Equal(1, FrostSessionStorage.DkgReservedCount);
+                Assert.Null(FrostSessionStorage.MakeRoomForDkgState(session, 256, later, out var step));
+                using (step)
+                {
+                    Assert.True(FrostSessionStorage.DkgIsUnderWay(session, later));
+                    step!.Answering();
+                    step.Answering();
+                    Assert.Equal(rekey, FrostSessionStorage.DkgIsUnderWay(session, later));
+                    Assert.Equal(1, FrostSessionStorage.DkgReservedCount);
+                }
+                Assert.Equal(1, FrostSessionStorage.DkgReservedCount);
+            }
+            Assert.Equal(0, FrostSessionStorage.DkgReservedCount);
+            Assert.False(FrostSessionStorage.DkgIsUnderWay(session, later));
+        }
+
+        [Fact]
+        public void ACreationThatFinishesAStepAfterTheRead_HasItsUsualProgressWindow()
+        {
+            var session = Receiving();
+            var start = session.StartTimestamp;
+            var later = start + FrostSessionStorage.DKG_UNPROGRESSED_SECONDS + 1;
+            Assert.Null(FrostSessionStorage.MakeRoomForDkgBody(session, 512, start, out var body));
+            using (body)
+            {
+                Assert.False(FrostSessionStorage.DkgIsUnderWay(session, later));
+                Assert.Null(FrostSessionStorage.MakeRoomForDkgState(session, 256, later, out var step));
+                using (step)
+                {
+                    FrostSessionStorage.MarkDkgStage(session, FrostSessionStorage.DkgStage.Round2, later);
+                    step!.Answering();
+                }
+                Assert.True(FrostSessionStorage.DkgIsUnderWay(session, later + FrostSessionStorage.DKG_UNPROGRESSED_SECONDS));
+                Assert.False(FrostSessionStorage.DkgIsUnderWay(session, later + FrostSessionStorage.DKG_UNPROGRESSED_SECONDS + 1));
+            }
+            Assert.Equal(0, FrostSessionStorage.DkgReservedCount);
+        }
+
         [Fact]
         public void Room_taken_for_a_ceremony_is_given_back_once_and_holds_its_place_until_then()
         {

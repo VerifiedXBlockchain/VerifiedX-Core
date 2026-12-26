@@ -1323,6 +1323,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
                             using var round1Reserved = round1Taken; // held until the commitment is kept
+                            EndStepAtAnswer(context, round1Reserved);
 
                             // FIND-016 Fix: Prevent overwrite - each participant can only submit once per round
                             var round1Kept = session.Round1Commitments.TryAdd(commitment.ValidatorAddress, commitment.CommitmentData);
@@ -1644,6 +1645,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
                             using var round2Reserved = round2Taken; // held until this Round 2's state is kept
+                            EndStepAtAnswer(context, round2Reserved);
                             var myAddress = Globals.ValidatorAddress;
 
                             // DEBUG: Log actual commitment data format to understand FROST serialization
@@ -2014,9 +2016,19 @@ namespace VerifiedXCore.Bitcoin.FROST
                         {
                             // The batch may settle the ceremony, which it does only with no other body being read for it.
                             using var reading = FrostCeremonyPostAuth.TakeReading(context, session);
-                            batchAnswer = reading == null
-                                ? (StatusCodes.Status503ServiceUnavailable, JsonConvert.SerializeObject(new { Success = false, Message = FrostCeremonyPostAuth.BeingRead }))
-                                : ShareBatchAnswer(session, sessionId, body, FrostSignatureChecks.OfHeldSession(context, session.StartRemoteIp, session));
+                            FrostSessionStorage.DkgRoom? step = null;
+                            if (reading == null)
+                                batchAnswer = (StatusCodes.Status503ServiceUnavailable, JsonConvert.SerializeObject(new { Success = false, Message = FrostCeremonyPostAuth.BeingRead }));
+                            else if (!session.IsSettled && string.IsNullOrEmpty(session.RekeyOf)
+                                && FrostSessionStorage.MakeRoomForDkgState(session, 0, TimeUtil.GetTime(), out step) is { } noPlace)
+                                batchAnswer = (StatusCodes.Status503ServiceUnavailable, JsonConvert.SerializeObject(new { Success = false, Message = noPlace }));
+                            else
+                            {
+                                // The request may have been waiting since before the creation lost its place.
+                                // Round 2 checks room when keeping its state. Here the body itself is already counted.
+                                using (step)
+                                    batchAnswer = ShareBatchAnswer(session, sessionId, body, FrostSignatureChecks.OfHeldSession(context, session.StartRemoteIp, session));
+                            }
                         }
                         finally { session.Gate.Release(); }
                         context.Response.StatusCode = batchAnswer.Status;
@@ -4195,6 +4207,16 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// </summary>
         internal static TimeSpan CeremonyAnswerHoldLimit(long bytes) =>
             FrostPeerKeyBackup.AnswerStallGrace + TimeSpan.FromSeconds(2.0 * bytes / Math.Max(1, FrostPeerKeyBackup.MinAnswerBytesPerSecond));
+
+        private static void EndStepAtAnswer(HttpContext context, FrostSessionStorage.DkgRoom? room)
+        {
+            if (room == null) return;
+            context.Response.OnStarting(() =>
+            {
+                room.Answering();
+                return Task.CompletedTask;
+            });
+        }
 
         /// <summary>Writes an answer carrying a key ceremony's data, paced, and closes the connection if it is not read within its hold limit.</summary>
         internal static async Task WriteCeremonyAnswerAsync(HttpContext context, string answer)
