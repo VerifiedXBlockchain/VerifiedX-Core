@@ -775,6 +775,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var tookPartLast = new HashSet<string>(StringComparer.Ordinal);  // in the last attempt
             var atAnotherTip = new HashSet<string>(StringComparer.Ordinal);  // refused a start for who takes part, since everyone took one or somebody stopped counting
             var hadRoomLast = new HashSet<string>(StringComparer.Ordinal);   // had room for a start beside it
+            var onceMore = false;                                            // an attempt was added, as the chain dropped the fee's block during the last one
             int? refusedSinceAWait = null;                                   // starts refused since the first wait for a place there; none once one began
             // What the owner paid that validators still count once a fee sent now is mined, and what they count with that fee.
             decimal PaidAlready() => VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.LeaderTicketAhead(ownerAddress, DkgPriorityFee.MinedWithinBlocks);
@@ -918,6 +919,13 @@ namespace VerifiedXCore.Bitcoin.Services
                 spare = SpareForTheFloor(everyone.Count, participantShortfall);
                 return gone.Count > 0;
             }
+            // A fee takes ten blocks to be mined at the most, or ten minutes while none comes. Those are progress too: the time limits around the ceremony count from it.
+            async Task<bool> WhileItWaits(Task<bool> mined)
+            {
+                do progressCallback?.Invoke(0, 5);
+                while (await Task.WhenAny(mined, Task.Delay(DkgPriorityFee.PollMilliseconds)) != mined);
+                return await mined;
+            }
             // Until this node's tip is another than the one it last read that list at, for a block's time at the most.
             async Task WaitForTheNextBlock(long? tip)
             {
@@ -1043,7 +1051,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 sendWholeSet |= NoneToSpare();
                 if (FeeIsDue())
                     back = back.Union(sittingOut.Where(sits => sits.Value.Why == DkgSitsOut.AskedForFee || (sendWholeSet && sits.Value.Why == DkgSitsOut.UploadBudget))).ToList();
-                if (back.Count > 0)
+                // The one added for a dropped fee looks for it first, also where the ceremony goes on without those that refused and nobody comes back.
+                if (back.Count > 0 || onceMore)
                 {
                     var asking = back.Count(sits => sits.Value.Why == DkgSitsOut.AskedForFee);
                     var paid = false;
@@ -1061,7 +1070,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         feeAsked = true;
                         // Nor where its owner's signatures may lapse before it is mined: no validator would take the start it was paid for.
                         var before = Globals.LastBlock?.Height ?? 0;
-                        paid = !StartsNearlyOver() && await payPriorityFee!();
+                        paid = !StartsNearlyOver() && await WhileItWaits(payPriorityFee!());
                         var sent = VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.FeesPaid(ownerAddress, before + 1, Globals.LastBlock?.Height ?? 0, onlyPriorityFees: true);
                         paidTheRest = paid && !WinsAPlace(sent) && (sent > 0M || ownerChoseMore);
                         feeNotPaid = !paid;
@@ -1078,9 +1087,8 @@ namespace VerifiedXCore.Bitcoin.Services
                         // whoever is asked next.
                         if (DkgPriorityFee.Dropped(paidWith) is { Count: > 0 } dropped)
                         {
-                            progressCallback?.Invoke(0, 5);
                             // Not sent again for starts that are nearly over, as it is not paid for them: only looked for in the blocks.
-                            paid = await DkgPriorityFee.MinedAgainAsync(dropped, () => !StartsNearlyOver(StartsLeftToSendAgainSeconds) && stillWanted?.Invoke() != false);
+                            paid = await WhileItWaits(DkgPriorityFee.MinedAgainAsync(dropped, () => !StartsNearlyOver(StartsLeftToSendAgainSeconds) && stillWanted?.Invoke() != false));
                             (feePaid, feeNotPaid) = (paid, !paid);
                             LogUtility.Log($"[FROST MPC] The priority fee was in a block the chain dropped; " +
                                 (paid ? "it is mined again, running again with it." : "it was not mined again in time."), "FrostMPCService.CoordinateDKGCeremony");
@@ -1118,7 +1126,7 @@ namespace VerifiedXCore.Bitcoin.Services
                             if (run.Excluded.Remove(address, out var noRoom)) sittingOut[address] = (DkgSitsOut.StayedFull, noRoom, attempt);
                         participants = everyone.Where(v => !run.Excluded.ContainsKey(v.ValidatorAddress)).ToList();
                     }
-                    LogUtility.Log($"[FROST MPC] Bringing back {back.Count} validator(s) that sat out: " + string.Join(", ", back.Select(sits => $"{sits.Key} ({sits.Value.Why})")),
+                    if (back.Count > 0) LogUtility.Log($"[FROST MPC] Bringing back {back.Count} validator(s) that sat out: " + string.Join(", ", back.Select(sits => $"{sits.Key} ({sits.Value.Why})")),
                         "FrostMPCService.CoordinateDKGCeremony");
                 }
                 readAt = Globals.LastBlock?.Height;
@@ -1278,7 +1286,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     break; // nobody to drop: another attempt would fail the same way
                 // Refused in the last attempt because the chain dropped the fee's block meanwhile: one more is made, once the fee is mined again (above).
                 // Not for a web wallet, whose owner signed no other start: sent again then, the fee would be paid for a ceremony that is over.
-                if (attempt == attempts && attempts == mostAttempts && preSignedAuths is not { Count: > 0 } && refusedLast.Count > 0 && DkgPriorityFee.Dropped(paidWith).Count > 0) attempts++;
+                if (attempt == attempts && attempts == mostAttempts && preSignedAuths is not { Count: > 0 } && refusedLast.Count > 0 && DkgPriorityFee.Dropped(paidWith).Count > 0) (attempts, onceMore) = (attempts + 1, true);
                 if (attempt == attempts && attempts == mostAttempts && preSignedAuths is not { Count: > 0 } && !feeWanted && !feePaid) attempts = MostAttemptsWithoutAFee(spare);
             }
 
