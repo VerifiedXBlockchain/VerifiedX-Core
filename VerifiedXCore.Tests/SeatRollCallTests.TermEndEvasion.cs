@@ -513,6 +513,60 @@ namespace VerifiedXCore.Tests
             Assert.Equal((end - 1, Hex(end - 1)), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
         }
 
+        /// <summary>
+        /// The reserved snapshot is not usable when finality stops, and its copy in the background is whole only after the end of the term. An earlier
+        /// one stays meanwhile, and takes the node back. It goes on in turn once the reserved one serves.
+        /// </summary>
+        [Theory]
+        [InlineData(680, true)]
+        [InlineData(800, true)]
+        [InlineData(800, false)]
+        public async Task ANodeWhoseSnapshotIsCopiedForLong_CanGoBackToTheEnd(long wholeAt, bool allFineOnes)
+        {
+            using var release = new ManualResetEventSlim();
+            StateSnapshotService.ForgetRebuildForTests();
+            StateSnapshotService.BackgroundCopyDoneForTests = _ => release.Wait(TimeSpan.FromSeconds(60));
+            try
+            {
+                await NetworkThatEndsTerms();
+                (Globals.ValidatorAddress, VreeService.LocalKey) = ("", () => ("", null, ""));
+                await RunCommittee(840, _ => _seats, Dishonest(Carrying.EveryOther), tip =>
+                {
+                    if (tip < 660)
+                    {
+                        Snapshots(tip);
+                        if (allFineOnes && tip == 645) StateSnapshotService.UpdateCycleAsync(tip, Globals.LastBlock.Hash).GetAwaiter().GetResult();
+                        return;
+                    }
+                    if (tip == 660) Assert.Equal(allFineOnes, StateSnapshotService.GetSlots().Take(SnapshotManifest.SlotCount).All(s => s.Status == SnapshotSlotStatus.Valid));
+                    if (tip % StateSnapshotService.SnapshotCadence != 0) return;
+                    StateTreiStatusService.SetSynced(tip);
+                    if (tip == 660) SnapshotManifest.GetManifest()!.Upsert(new SnapshotManifest { SlotId = SnapshotManifest.AnchorSlot100, Status = SnapshotSlotStatus.Invalid });
+                    if (tip == wholeAt)
+                    {
+                        release.Set();
+                        Assert.True(StateSnapshotService.RebuildCopy!.Wait(TimeSpan.FromSeconds(30)));
+                    }
+                    (tip % SnapshotManifest.AnchorCadence100 == 0 || StateSnapshotService.DueForATermsEnd(tip) ? StateSnapshotService.UpdateAnchorCycleAsync(tip, Globals.LastBlock.Hash, SnapshotManifest.AnchorSlot100, rebuildInBackground: true)
+                        : StateSnapshotService.UpdateCycleAsync(tip, Globals.LastBlock.Hash, rebuildInBackground: true)).GetAwaiter().GetResult();
+                });
+                Assert.Equal(610, Finality.FinalThrough());
+                var slots = StateSnapshotService.GetSlots();
+                Assert.Equal(wholeAt < 782 ? 0 : 1, slots.Count(s => s.SlotId <= SnapshotManifest.SlotCount && s.Height < 782));
+                Assert.Equal(wholeAt < 782, slots.Single(s => s.SlotId == SnapshotManifest.AnchorSlot100).Height < 782);
+                Assert.Null(TermEndService.Take(Order(750, Outside.Take(4))));
+                await TermEndService.AtTheEndAsync();
+                Assert.Equal((781, Hex(781)), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+            }
+            finally
+            {
+                release.Set();
+                StateSnapshotService.StopRebuild();
+                StateSnapshotService.BackgroundCopyDoneForTests = null;
+                StateSnapshotService.ForgetRebuildForTests();
+            }
+        }
+
         /// <summary>The block path takes that snapshot as the block is taken, on a node that is not synced yet; not one checkpoint earlier, and not again.</summary>
         [Theory]
         [InlineData(650, 0)]
