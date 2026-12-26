@@ -451,7 +451,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         ShortfallReason(utxos, spendable, inAll, amountToSend));
 
                 var allowance = LookupAllowance.OfAnAddress(looks: 4);
-                var read = new Dictionary<string, Dictionary<uint, TxOut>>(StringComparer.OrdinalIgnoreCase); // of each transaction, what it pays the address
+                var read = new Dictionary<string, Dictionary<uint, TxOut>>(StringComparer.OrdinalIgnoreCase); // of each transaction, what it pays the address: nothing when the server did not give it, and it is not asked for again
                 foreach (var utxo in ordered)
                 {
                     if (!read.TryGetValue(utxo.TxHash, out var paid) && !allowance.Another)
@@ -459,9 +459,12 @@ namespace VerifiedXCore.Bitcoin.Services
                             $"The coins this amount needs are in more, or longer, Bitcoin transactions than are read for one withdrawal: the {unspentCoins.Count} read so far hold {totalInputAmount * SatoshiMultiplier:F8} BTC. Withdraw a smaller amount at a time. {TransientUtxoErrorMarker}");
 
                     // Fetch the raw transaction to get the output
-                    if (paid == null && await allowance.ReadAsync(rawTxClient, utxo.TxHash) is { } made)
-                        read[utxo.TxHash] = paid = made.Tx.Outputs.AsIndexedOutputs().Where(o => o.TxOut.ScriptPubKey == fromAddress.ScriptPubKey).ToDictionary(o => o.N, o => o.TxOut);
-                    if (paid == null || !paid.TryGetValue(utxo.TxPos, out var output))
+                    if (paid == null)
+                    {
+                        var made = await allowance.ReadOrAskAgainAsync(rawTxClient, utxo.TxHash);
+                        read[utxo.TxHash] = paid = made?.Tx.Outputs.AsIndexedOutputs().Where(o => o.TxOut.ScriptPubKey == fromAddress.ScriptPubKey).ToDictionary(o => o.N, o => o.TxOut) ?? new();
+                    }
+                    if (!paid.TryGetValue(utxo.TxPos, out var output))
                         continue; // not counted: a coin we cannot reconstruct cannot fund the tx
 
                     OutPoint outPoint = new OutPoint(uint256.Parse(utxo.TxHash), utxo.TxPos);

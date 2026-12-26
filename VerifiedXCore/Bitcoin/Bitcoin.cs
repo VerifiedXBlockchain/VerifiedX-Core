@@ -123,6 +123,9 @@ namespace VerifiedXCore.Bitcoin
             return ElectrumServerPool.StartHealthProbeLoop();
         }
 
+        /// <summary>From the start of one pass of the account check to the next. (Tests shorten it.)</summary>
+        internal static TimeSpan AccountCheckInterval = new TimeSpan(0, 2, 0);
+
         public static async Task AccountCheck()
         {
             if(Globals.BTCAccountCheckRunning) return;
@@ -130,7 +133,7 @@ namespace VerifiedXCore.Bitcoin
             while(!exit)
             {
                 Globals.BTCAccountCheckRunning = true;
-                var delay = Task.Delay(new TimeSpan(0,2,0));
+                var delay = Task.Delay(AccountCheckInterval);
                 await BalanceCheckLock.WaitAsync();
 
                 Client? client = await ElectrumServerPool.GetClientAsync();

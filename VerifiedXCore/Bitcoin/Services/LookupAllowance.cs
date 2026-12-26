@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using VerifiedXCore.Bitcoin.ElectrumX;
+using VerifiedXCore.Utilities;
 
 namespace VerifiedXCore.Bitcoin.Services
 {
@@ -64,6 +65,21 @@ namespace VerifiedXCore.Bitcoin.Services
             if (hex == null) return null;
             var tx = NBitcoin.Transaction.Parse(hex, Globals.BTCNetwork);
             return string.Equals(tx.GetHash().ToString(), txid, StringComparison.OrdinalIgnoreCase) ? (hex, tx) : null;
+        }
+
+        /// <summary>As <see cref="ReadAsync"/>, and null also when what the server gives is no transaction. One lost connection is no answer: it is asked once more then.</summary>
+        internal async Task<(string Hex, NBitcoin.Transaction Tx)?> ReadOrAskAgainAsync(Client client, string txid)
+        {
+            try
+            {
+                var given = await ReadAsync(client, txid);
+                return given == null && Another && !client.LastCallAnswered ? await ReadAsync(client, txid) : given;
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Bitcoin transaction {txid} could not be read: {ex.Message}", "LookupAllowance.ReadOrAskAgainAsync()");
+                return null;
+            }
         }
 
         /// <summary>Whether another request may be made. The answer to the last one can take it below nothing: how long an answer is shows only once it is read.</summary>

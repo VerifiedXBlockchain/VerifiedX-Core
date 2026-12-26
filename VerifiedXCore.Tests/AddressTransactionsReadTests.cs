@@ -39,7 +39,10 @@ namespace VerifiedXCore.Tests
         private readonly Network? _priorNetwork = VerifiedXCore.Globals.BTCNetwork;
         private readonly List<ClientSettings>? _priorServers = VerifiedXCore.Globals.ClientSettings;
         private readonly long _priorLimit = LookupAllowance.MostOfAnAddress;
+        private readonly (bool Running, DateTime Last, bool Syncing, TimeSpan Interval, object? Exit) _priorCheck = (VerifiedXCore.Globals.BTCAccountCheckRunning,
+            VerifiedXCore.Globals.BTCAccountLastCheckedDate, VerifiedXCore.Globals.BTCSyncing, VerifiedXCore.Bitcoin.Bitcoin.AccountCheckInterval, Exit.GetValue(null));
         private readonly BitcoinServer _server = new();
+        private static FieldInfo Exit => typeof(VerifiedXCore.Bitcoin.Bitcoin).GetField("exit", BindingFlags.NonPublic | BindingFlags.Static)!;
 
         public AddressTransactionsReadTests()
         {
@@ -55,6 +58,9 @@ namespace VerifiedXCore.Tests
         {
             _server.Dispose();
             LookupAllowance.MostOfAnAddress = _priorLimit;
+            (VerifiedXCore.Globals.BTCAccountCheckRunning, VerifiedXCore.Globals.BTCAccountLastCheckedDate, VerifiedXCore.Globals.BTCSyncing, VerifiedXCore.Bitcoin.Bitcoin.AccountCheckInterval) =
+                (_priorCheck.Running, _priorCheck.Last, _priorCheck.Syncing, _priorCheck.Interval);
+            Exit.SetValue(null, _priorCheck.Exit);
             VerifiedXCore.Globals.ClientSettings = _priorServers;
             VerifiedXCore.Globals.BTCNetwork = _priorNetwork;
             try { DbContext.CloseDB(); } catch { }
@@ -87,13 +93,14 @@ namespace VerifiedXCore.Tests
         /// <summary>One pass of the account check (which goes on every two minutes until the wallet is left).</summary>
         private static async Task AccountCheckPass()
         {
-            var exit = typeof(VerifiedXCore.Bitcoin.Bitcoin).GetField("exit", BindingFlags.NonPublic | BindingFlags.Static)!;
             var before = VerifiedXCore.Globals.BTCAccountLastCheckedDate;
             VerifiedXCore.Globals.BTCAccountCheckRunning = false;
-            exit.SetValue(null, false);
-            _ = VerifiedXCore.Bitcoin.Bitcoin.AccountCheck();
-            exit.SetValue(null, true);
-            for (var i = 0; i < 600 && VerifiedXCore.Globals.BTCAccountLastCheckedDate == before; i++) await Task.Delay(50);
+            VerifiedXCore.Bitcoin.Bitcoin.AccountCheckInterval = TimeSpan.Zero;
+            Exit.SetValue(null, false);
+            var check = VerifiedXCore.Bitcoin.Bitcoin.AccountCheck();
+            Exit.SetValue(null, true);
+            await check.WaitAsync(TimeSpan.FromSeconds(60)); // to its end: nothing of it goes on beside or behind a test
+            Assert.False(VerifiedXCore.Globals.BTCAccountCheckRunning);
             Assert.NotEqual(before, VerifiedXCore.Globals.BTCAccountLastCheckedDate);
         }
 
@@ -201,6 +208,31 @@ namespace VerifiedXCore.Tests
             var lack = await BitcoinTransactionService.BuildUnsignedTaprootTransaction(Mine.ToString(), Other.ToString(), 0.01M, 1);
             Assert.Contains("Insufficient funds", lack.ErrorMessage);
             Assert.DoesNotContain(BitcoinTransactionService.TransientUtxoErrorMarker, lack.ErrorMessage);
+        }
+
+        /// <summary>
+        /// The server lists twenty coins of a transaction and does not give it. It is asked for once, not once for each coin, so the withdrawal gets to the coins
+        /// behind them within what is read for one. A connection lost at one of those is no answer: it is asked for once more. The same when what it gives is no transaction.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ATransactionThatIsNotGiven_IsAskedForOnce(bool noTransaction)
+        {
+            var missing = Pays(Mine, 50_000, onChain: false);
+            for (var i = 0; i < 19; i++) missing.Outputs.Add(Money.Satoshis(50_000), Mine);
+            _server.Add(missing, listed: true);
+            (noTransaction ? _server.Garbled : _server.Without).Add(missing.GetHash().ToString());
+            var others = Enumerable.Range(0, 3).Select(_ => Pays(Mine, 40_000)).ToList();
+            LookupAllowance.MostOfAnAddress = 700_000 / 4;
+
+            _server.DropsOnce = others[1].GetHash().ToString();
+            var asked = _server.Asked.Count;
+            var built = await BitcoinTransactionService.BuildUnsignedTaprootTransaction(Mine.ToString(), Other.ToString(), 0.0012M, 1);
+            Assert.True(built.Success, built.ErrorMessage);
+            Assert.Null(_server.DropsOnce);
+            Assert.Equal(others.Select(c => c.GetHash().ToString()).OrderBy(h => h), built.SpentCoins.Select(c => c.Outpoint.Hash.ToString()).OrderBy(h => h));
+            Assert.Equal(new[] { missing }.Concat(others).Select(c => c.GetHash().ToString()).OrderBy(h => h), _server.Asked.Skip(asked).OrderBy(h => h));
         }
 
         /// <summary>The address's own payment that spends more of its coins than a pass reads is stored as sent, without its fee.</summary>
@@ -439,6 +471,8 @@ namespace VerifiedXCore.Tests
             public ClientSettings Settings { get; }
             public ConcurrentQueue<string> Asked { get; } = new();
             public HashSet<string> Without { get; } = new();
+            /// <summary>Given as something that is no transaction.</summary>
+            public HashSet<string> Garbled { get; } = new();
             /// <summary>In no block yet.</summary>
             public HashSet<string> Waiting { get; } = new();
             /// <summary>What the address has in no block yet. Above 0 every pass of the account check goes through the history.</summary>
@@ -474,6 +508,7 @@ namespace VerifiedXCore.Tests
                     case "blockchain.transaction.get":
                         var txid = (string)p[0]!;
                         Asked.Enqueue(txid);
+                        if (Garbled.Contains(txid)) return "00ff";
                         return _transactions.TryGetValue(txid, out var tx) && !Without.Contains(txid) ? tx.ToHex() : null;
                     default: return null;
                 }
