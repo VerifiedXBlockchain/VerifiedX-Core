@@ -108,6 +108,13 @@ namespace VerifiedXCore.Services
                 var peerMaxHeight = await PeerMaxHeightAsync(myTip);
                 var stalled = EvaluateStall(myTip, peerMaxHeight);
 
+                // The casters' word alone makes a majority, and in a stall it may be they who split the validators.
+                if (ElectorTurns.Decide())
+                {
+                    LogIfBlockedWhileStuck(myTip);
+                    return;
+                }
+
                 var peers = SelectProbePeers();
                 if (peers.Count < 2)
                 {
@@ -531,7 +538,7 @@ namespace VerifiedXCore.Services
             return all.Where(r => !string.IsNullOrEmpty(r.Hash) && r.Hash != "0").ToList();
         }
 
-        private static async Task<string?> GetPeerHashAtHeightAsync(string ip, long height)
+        internal static async Task<string?> GetPeerHashAtHeightAsync(string ip, long height)
         {
             try
             {

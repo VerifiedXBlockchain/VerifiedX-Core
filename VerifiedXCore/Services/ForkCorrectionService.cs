@@ -373,6 +373,11 @@ namespace VerifiedXCore.Services
                 LogUtility.Log($"[ForkCorrection] Not rolling back for the correction from {casterIP} at height {correctBlock.Height}: it carries no valid committee certificate.", "ForkCorrectionService");
                 return;
             }
+            if (ElectorTurns.Decide())
+            {
+                LogUtility.Log($"[ForkCorrection] Not rolling back for the correction from {casterIP} at height {correctBlock.Height}: an election is open, and the electors decide which block they stand on.", "ForkCorrectionService");
+                return;
+            }
             ApproveCertified(correctBlock);
 
             var adopted = await Reorg(correctBlock.Height, correctBlock.Hash, casterIP, "ForkCorrection", correctBlock);

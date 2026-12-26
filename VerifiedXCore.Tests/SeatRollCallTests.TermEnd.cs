@@ -172,11 +172,11 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The election at this tip as the electors sign it: each of <paramref name="signers"/> asked for rung 0 when the tip has stood for
-        /// seven minutes and the committee still answers. The refusals of those that do not sign.
+        /// <paramref name="stood"/> seconds and the committee still answers. The refusals of those that do not sign.
         /// </summary>
-        private (CasterMembershipRecord? Record, List<string> Refusals) ElectedAtTheTip(IEnumerable<Seat> signers)
+        private (CasterMembershipRecord? Record, List<string> Refusals) ElectedAtTheTip(IEnumerable<Seat> signers, long stood = 420)
         {
-            TipMade(420);
+            TipMade(stood);
             VreeService.NoteSurveyForTests(Globals.LastBlock.Hash, committeeUnreachable: false);
             var (key, address) = (VreeService.LocalKey, Globals.ValidatorAddress);
             var answers = new List<VreeSignatureAnswer>();

@@ -41,6 +41,13 @@ namespace VerifiedXCore.Services
 
         /// <summary>Tip age at which rung 0 opens: every existing self-heal runs first.</summary>
         public const long ElectSeconds = 300;
+        /// <summary>
+        /// How long the chain may stand still before what the committee says and shows no longer keeps an election closed (rules 2 and 3).
+        /// Three of its members can show certificates of as many blocks as they like and give nobody one, or answer that they are casting
+        /// and make none; only a block ends a stall. By then a validator that is merely behind has had five minutes more than an election
+        /// needs to take the block shown, and one that announced its maintenance is covered by the hold (rule 4).
+        /// </summary>
+        public const long CommitteeWordSeconds = 2 * ElectSeconds;
         /// <summary>A further rung opens every this many seconds.</summary>
         public const long RungSeconds = 60;
         /// <summary>A validator that saw a ratified rung signs no other for this long.</summary>
@@ -62,12 +69,33 @@ namespace VerifiedXCore.Services
         /// How long this node's chain has stood still: from the tip's timestamp, or from when this node committed it if that
         /// is later. A validator crafts its next block once, right after the tip, so the block that ends a stall is dated
         /// before it, and by its timestamp alone the first block of an elected committee would already look stalled.
+        /// Another block at a height this node was at before is no progress (<see cref="NoteReached"/>): a committee that certified two
+        /// would otherwise put the election off for good by moving the validators from one to the other.
         /// </summary>
         public static long StallSeconds()
         {
             var tip = Globals.LastBlock;
             if (tip == null || tip.Height < 0) return long.MaxValue;
-            return Math.Max(0, TimeUtil.GetTime() - Math.Max(tip.Timestamp, Globals.LastBlockAddedTimestamp));
+            var since = Math.Max(tip.Timestamp, Globals.LastBlockAddedTimestamp);
+            if (_reached is { } r && tip.Height <= r.Height)
+                since = Math.Min(since, tip.Hash == r.Hash ? Math.Max(tip.Timestamp, r.At) : r.At);
+            return Math.Max(0, TimeUtil.GetTime() - since);
+        }
+
+        /// <summary>The highest block this node took since it started, and when: where the stall is counted from.</summary>
+        private sealed record Reached(long Height, string Hash, long At);
+        private static volatile Reached? _reached;
+        /// <summary>The elections whose first block counted as progress. Each needs two thirds of the electors, so there are few.</summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _electionsBegun = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// A block was stored as the tip (BlockchainData.AddBlock). It is progress when it is higher than any before it, and when it
+        /// carries an emergency election for the first time: the elected committee's blocks take the place of others at their heights.
+        /// </summary>
+        internal static void NoteReached(Block block, long at)
+        {
+            var elected = block.MembershipRecord is { ChangeType: EmergencyElectionChangeType } r && _electionsBegun.TryAdd(r.RecordHash ?? "", 1);
+            if (elected || _reached is not { } before || block.Height > before.Height) _reached = new Reached(block.Height, block.Hash ?? "", at);
         }
 
         /// <summary>
@@ -254,7 +282,8 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// The candidates a probe found down at the tip: no answer, an answer at another height, or one silenced past the tip
         /// (it would sit seated and sign nothing, as a restarted node under its floor does). A member of a rung of this
-        /// election already in force must also be casting there, as the committee must (<see cref="CommitteeUnreachable"/>).
+        /// election already in force must also be casting there, as the committee must (<see cref="CommitteeUnreachable"/>); its word
+        /// counts for a limited time (<see cref="NeverBegan"/>).
         /// A candidate whose address was not probed is not found down.
         /// </summary>
         public static HashSet<string> DownAmong(IEnumerable<(string Address, string Ip, bool Seated)> candidates, IEnumerable<NetworkStallSurvey.Reply> replies, long tipHeight)
@@ -423,6 +452,9 @@ namespace VerifiedXCore.Services
             _carriedVerdicts.Clear();
             _ratifiedSeen.Clear();
             _ratifiedNoted.Clear();
+            _reached = null;
+            _electionsBegun.Clear();
+            _neverBegan.Clear();
         }
 
         private static ElectionEpoch? BuildEpoch(string changeType, string epochHash, string? seed, long anchor, long bondHeight, HashSet<string> excluded)
@@ -942,9 +974,11 @@ namespace VerifiedXCore.Services
                 return $"rule 1: {closed}";
             if (!facts.SurveyFresh)
                 return "rule 8: survey of the network is not fresh yet";
-            if (facts.VerifiedEvidenceAgainstTip)
+            // Rules 2 and 3 take the committee's word, so they count for a limited time.
+            var word = view.TipAgeSeconds < CommitteeWordSeconds;
+            if (word && facts.VerifiedEvidenceAgainstTip)
                 return "rule 2: a certified block above or beside this tip was verified";
-            if (!view.IsRotation && !facts.CommitteeUnreachable && !view.GoverningLapsed && !facts.FinalityCensored && !facts.TermEnded)
+            if (word && !view.IsRotation && !facts.CommitteeUnreachable && !view.GoverningLapsed && !facts.FinalityCensored && !facts.TermEnded)
                 return "rule 3: the committee is reachable";
             if (facts.HoldActive)
                 return "rule 4: a maintenance hold is active";
@@ -1718,6 +1752,27 @@ namespace VerifiedXCore.Services
             if (IsElectionRecord(head) && ConsensusMessageFormatter.NormalizeHash(head!.EpochHash) == epochHash && !_ratifiedSeen.ContainsKey(epochHash))
                 _ratifiedSeen[epochHash] = nowUnix;
             return _ratifiedSeen.TryGetValue(epochHash, out var seen) && nowUnix - seen < RatifiedHoldSeconds;
+        }
+
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, HashSet<string>> _neverBegan = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// The members of this election's rungs that were ratified and made no block for <see cref="CommitteeWordSeconds"/> since: for a later rung
+        /// they are down, whatever they answer (<see cref="DownAmong"/>). Three of them can say that they are casting and never begin.
+        /// Kept as long as the election is open, or two such rungs would take each other's place for good.
+        /// </summary>
+        internal static HashSet<string> NeverBegan(CasterMembershipRecord? head, ElectionView view, long nowUnix)
+        {
+            var epochHash = ConsensusMessageFormatter.NormalizeHash(view.Epoch.EpochHash);
+            _neverBegan.TryGetValue(epochHash, out var before);
+            head = UnderHolds(head, CasterMembershipStore.GetBySeq);
+            if (IsElectionRecord(head) && head!.EffectiveFromHeight == view.TipHeight + 1 && ConsensusMessageFormatter.NormalizeHash(head.EpochHash) == epochHash
+                && view.TipAgeSeconds >= CommitteeWordSeconds && _ratifiedSeen.TryGetValue(epochHash, out var seen) && nowUnix - seen >= CommitteeWordSeconds)
+            {
+                if (_neverBegan.Count > 64) _neverBegan.Clear();
+                _neverBegan[epochHash] = before = head.Casters.Select(c => c.Address).Concat(before ?? Enumerable.Empty<string>()).ToHashSet(StringComparer.Ordinal);
+            }
+            return before ?? new HashSet<string>(StringComparer.Ordinal);
         }
     }
 }
