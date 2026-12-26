@@ -332,8 +332,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A vault created in a block that a rewind removes: Bitcoin may have been paid to its address. A node with a share of
-        /// its key holds the creation and keeps the share, sends nothing, and lets it go once the vault is there again. The
-        /// creation of a vault it has no share of, it does not hold.
+        /// its key holds the creation and keeps the share, also when no block takes the creation any more, and lets it go once
+        /// the vault is there again. The creation of a vault it has no share of, it does not hold.
         /// </summary>
         [Fact]
         public async Task TheShareOfAVaultWhoseCreationARewindRemoves_IsKept()
@@ -342,7 +342,7 @@ namespace VerifiedXCore.Tests
             try
             {
                 SignedRequestCarry.AtNetworkHeight = () => true;
-                SignedRequestCarry.Broadcast = _ => throw new InvalidOperationException("nothing is sent for a vault's creation");
+                SignedRequestCarry.Broadcast = _ => throw new InvalidOperationException("a creation that no block takes is sent");
                 await Start();
                 var slot = await SnapshotHere();
                 var vault = await CreateVault(Tip + 1, keyHolders: Signers);

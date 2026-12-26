@@ -7,6 +7,7 @@ using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Bitcoin.FROST;
 using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
 using VerifiedXCore.Utilities;
@@ -171,6 +172,36 @@ namespace VerifiedXCore.Tests
 
             await MineStored(Raise(vault, request.Hash, 40));
             await SignedRequestCarry.ResubmitDueAsync();
+            Assert.Empty(SignedRequestCarry.Held());
+
+            // Of a request that is not on the chain nothing is told: the request itself is held and reported.
+            Assert.True(FrostSignedWithdrawalEvidence.Record(vault, "a request not here", new string('b', 64), Array.Empty<string>()));
+            Assert.Equal(1, SignedRequestCarry.Hold(new[] { new VfxBlock { Height = Tip, Transactions = new List<VfxTx> { Raise(vault, "a request not here", 40, Globals.MaxTxAgeSeconds + 60) } } }));
+            await SignedRequestCarry.ResubmitDueAsync();
+            Assert.False(Assert.Single(SignedRequestCarry.Held()).Reported);
+            await MineAndReport(payment);
+            Assert.Equal(VaultWithdrawalState.Settled, Row(request, vault).State);
+        }
+
+        /// <summary>
+        /// The requester's own wallet, on a node that does not validate, makes its raise again when it is too old for a block as
+        /// it was signed: the same rate for the same withdrawal, and the payment signed at it settles the withdrawal.
+        /// </summary>
+        [Fact]
+        public async Task AFeeRaiseTooOldForABlock_IsMadeAgain_ByTheWalletThatSentIt()
+        {
+            using var node = new Resending();
+            Globals.ValidatorAddress = "";
+            AccountData.GetAccounts().InsertSafe(new Account { Address = _holder.Address, PublicKey = _holder.Pub, PrivateKey = "0" + _holder.Key.secret.ToString("x"), Balance = 100M });
+            var (vault, request, raise, payment) = await ARaiseARewindRemoved(ageSeconds: 2 * 3_600);
+            await SignedRequestCarry.OwnPassAsync();
+            await SignedRequestCarry.OwnPassAsync();                                            // it waits: not made twice
+            var made = Assert.Single(await TransactionData.ProcessTxPool());
+            Assert.NotEqual(raise.Hash, made.Hash);
+            Assert.Equal(raise.Data, made.Data);
+            await MineStored(made);
+            TransactionData.GetPool().DeleteAll();
+            await SignedRequestCarry.OwnPassAsync();
             Assert.Empty(SignedRequestCarry.Held());
             await MineAndReport(payment);
             Assert.Equal(VaultWithdrawalState.Settled, Row(request, vault).State);
