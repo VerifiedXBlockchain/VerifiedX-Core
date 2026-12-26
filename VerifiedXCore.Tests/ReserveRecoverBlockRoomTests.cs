@@ -1699,6 +1699,37 @@ namespace VerifiedXCore.Tests
             Assert.Equal(1, sizing);
         }
 
+        [Fact]
+        public async Task AfterARestart_ACallbackWaitsUntilItsReservesOtherCallHasBeenRead()
+        {
+            var callback = CallBackOfAPaymentSettlingAt(TimeUtil.GetTime() + 600);
+            var recovery = Recover(_owner, 1);
+            Pooled(callback);
+            Pooled(recovery);
+            var payment = OtherSend(0);
+            Pooled(payment);
+            CandidateFacts.ForgetAllForTests();
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            CandidateFacts.Note(payment);
+            var clock = 0L;
+            var prior = (TransactionData.ProposalMilliseconds, CandidateFacts.ReadingForTests);
+            try
+            {
+                TransactionData.ProposalMilliseconds = () => Interlocked.Read(ref clock);
+                CandidateFacts.ReadingForTests = _ => Interlocked.Add(ref clock, MempoolSizeUtility.FactsReadMsPerProposal);
+                var first = await TransactionData.ProcessTxPool();
+                Assert.True(CandidateFacts.Holds(callback.Hash));
+                Assert.False(CandidateFacts.Holds(recovery.Hash));
+                Assert.Contains(first, t => t.Hash == payment.Hash);
+                Assert.DoesNotContain(first, t => t.Hash == callback.Hash);
+                Assert.True(InPool(callback) && InPool(recovery));
+                var second = await TransactionData.ProcessTxPool();
+                Assert.Contains(second, t => t.Hash == recovery.Hash);
+                Assert.DoesNotContain(second, t => t.Hash == callback.Hash);
+            }
+            finally { (TransactionData.ProposalMilliseconds, CandidateFacts.ReadingForTests) = prior; }
+        }
+
         /// <summary>
         /// After a restart the pool holds rows whose facts are not read yet. A proposal reads some of them, for at most
         /// MempoolSizeUtility.FactsReadMsPerProposal of its clock, finality votes, attestations and exit controls first and then

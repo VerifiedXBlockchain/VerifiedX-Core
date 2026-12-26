@@ -1102,6 +1102,18 @@ namespace VerifiedXCore.Data
             var unread = CandidateFacts.ReadMissing(memPoolTxList, MempoolSizeUtility.FactsReadMsPerProposal, ProposalMilliseconds);
             if (unread.Count > 0 || CandidateFacts.NextRuleHeightAhead() != null)
                 MempoolCleanupService.ReadFactsAgain(); // the background read reads the rest, or the facts for the coming rule's height
+            // An unread reserve call could be a recovery. Preserve its priority over a callback or send
+            // from the same reserve without reading past this proposal's allowance. A known recovery may go.
+            if (unread.Count > 0)
+            {
+                var waiting = memPoolTxList.Where(t => t.TransactionType == TransactionType.RESERVE && unread.Contains(t.Hash))
+                    .Select(t => t.FromAddress).ToHashSet(StringComparer.Ordinal);
+                if (waiting.Count > 0)
+                    foreach (var t in memPoolTxList)
+                        if (t.FromAddress != null && waiting.Contains(t.FromAddress) && !unread.Contains(t.Hash) &&
+                            !(t.TransactionType == TransactionType.RESERVE && CandidateFacts.Of(t).ReserveCall == "Recover()"))
+                            unread.Add(t.Hash);
+            }
             // A name or shop registration is claimed first come (EarliestRegistrationPerName), and one not read yet names nothing
             // the cut can see: while one that came earlier is unread, every later registration waits for a later proposal.
             var unreadRegistrations = memPoolTxList.Where(t => unread.Contains(t.Hash) && t.TransactionType is TransactionType.ADNR or TransactionType.DSTR).ToList();
@@ -1189,6 +1201,9 @@ namespace VerifiedXCore.Data
             // candidates fail or are left out for, whether the precheck knows the reason or not, costs no other lane its part.
             var budget = new MempoolSizeUtility.LaneBudget();
             budget.TookBeforeTheLanes(cutMs);
+            // Preparation counts against the lane and the shared deadline. Count a reader's first
+            // turn from the start of selection so loading alone cannot use up that turn.
+            var restPreparation = budget.Ms(MempoolSizeUtility.Lane.Rest);
             var removalsDeadline = proposalStarted + MempoolSizeUtility.MostProposalMs - MempoolSizeUtility.ClosingPassesMs;
             var checksDeadline = removalsDeadline - MempoolSizeUtility.RemovalMsPerBlock;
             budget.PastTheChecksDeadline = () => ProposalMilliseconds() >= checksDeadline;
@@ -1400,7 +1415,7 @@ namespace VerifiedXCore.Data
                 if (lane == MempoolSizeUtility.Lane.Rest && !firstPlaceDone)
                     foreach (var tx in firstReaders ??= FirstReaders())
                     {
-                        if (budget.Ms(lane) >= MempoolSizeUtility.PartOf(MempoolSizeUtility.ProposalTimeMs, lane) / 4) break;
+                        if (budget.Ms(lane) - restPreparation >= MempoolSizeUtility.PartOf(MempoolSizeUtility.ProposalTimeMs, lane) / 4) break;
                         if (!cut.IsOpen(tx)) continue;
                         var (facts, checks) = (CandidateFacts.Of(tx), budget.Checks(lane));
                         yield return (tx, true);

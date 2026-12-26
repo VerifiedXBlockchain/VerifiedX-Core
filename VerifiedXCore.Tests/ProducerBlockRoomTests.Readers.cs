@@ -449,13 +449,18 @@ namespace VerifiedXCore.Tests
         /// of the lane's part. The first place goes to the best paid reader, one larger than half the lane's part in blocks of
         /// even height, so both are in within four proposals.
         /// </summary>
-        [Fact]
-        public async Task LargeVaultCreations_BesideRowsThatReadNoCode_AreProposedWithinFourBlocks()
+        [Theory]
+        [InlineData(0)]
+        [InlineData(1_000)]
+        public async Task LargeVaultCreations_BesideRowsThatReadNoCode_AreProposedWithinFourBlocks(int loadMs)
         {
             var priorSize = Globals.VbtcVaultTxSizeHeight;
+            var priorLoaded = TransactionData.LoadedForTests;
             try
             {
-                ClockStandsStill();
+                var clock = 0L;
+                TransactionData.ProposalMilliseconds = () => System.Threading.Interlocked.Read(ref clock);
+                TransactionData.LoadedForTests = () => System.Threading.Interlocked.Add(ref clock, loadMs);
                 await Start();
                 Globals.VbtcVaultTxSizeHeight = 1; // a vault's creation may be up to 256 KB
                 var vaults = new[] { AVaultCreation(440), AVaultCreation(440) };
@@ -463,7 +468,7 @@ namespace VerifiedXCore.Tests
                 Assert.True(PooledBytes(vaults[0]) > MempoolSizeUtility.PartOf(MempoolSizeUtility.PriorityLaneBytes, MempoolSizeUtility.Lane.Rest) / 2);
                 Assert.InRange(await BlocksUntilIn(vaults, 4, () => Crowd(100, 1_100)), 1, 4);
             }
-            finally { Globals.VbtcVaultTxSizeHeight = priorSize; RestoreLanes(); }
+            finally { TransactionData.LoadedForTests = priorLoaded; Globals.VbtcVaultTxSizeHeight = priorSize; RestoreLanes(); }
         }
 
         /// <summary>
