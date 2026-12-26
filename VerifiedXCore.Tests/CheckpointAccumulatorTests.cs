@@ -2086,7 +2086,7 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(built, CheckpointAccumulator.BuiltWholeForTests);
                 var stored = DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.ElementsCollection)
                     .FindById(CheckpointAccumulator.ElementId("scstate", shorter));
-                Assert.Equal(CheckpointAccumulator.BucketOf(CheckpointAccumulator.ElementName("scstate", shorter)), stored!["Bucket"].AsInt32);
+                Assert.Equal(CheckpointAccumulator.PlaceOf(CheckpointAccumulator.ElementName("scstate", shorter)), stored!["Place"].AsBinary);
             }
             finally { CheckpointAccumulator.SweepForTests = prior; }
         }
@@ -2519,7 +2519,7 @@ namespace VerifiedXCore.Tests
                 Assert.Contains("\u0001#", id);
                 var stored = elements.FindById(id);
                 Assert.NotNull(stored);
-                Assert.Equal(CheckpointAccumulator.BucketOf(CheckpointAccumulator.ElementName("scstate", uid)), stored!["Bucket"].AsInt32);
+                Assert.Equal(CheckpointAccumulator.PlaceOf(CheckpointAccumulator.ElementName("scstate", uid)), stored!["Place"].AsBinary);
             }
         }
 

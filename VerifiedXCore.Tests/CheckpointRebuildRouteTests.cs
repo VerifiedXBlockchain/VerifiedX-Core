@@ -251,8 +251,10 @@ namespace VerifiedXCore.Tests
             Assert.Equal(unstamped, StateWriteContext.UnstampedWrites);
         }
 
-        [Fact]
-        public async Task ARestoreFromASlotBelowTheSettlement_StampsEveryRowAsTheLiveNodeDid_AndGivesEveryCommitment()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ARestoreFromASlotBelowTheSettlement_StampsEveryRowAsTheLiveNodeDid_AndGivesEveryCommitment(bool rollback)
         {
             await StartTheChain();
             var unstamped = StateWriteContext.UnstampedWrites;
@@ -265,10 +267,19 @@ namespace VerifiedXCore.Tests
             var (rowsLater, commitmentsLater) = (Rows(), Commitments(Tip));
 
             StateSnapshotService.InvalidateAbove(109);
-            Globals.LastBlock = new VfxBlock { Height = -1 };                                        // at startup
-            Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(122));
+            if (rollback)
+            {
+                Assert.NotNull(BlockRollbackUtility.WhyNotIncremental(later, 122));
+                Assert.True(await BlockRollbackUtility.RollbackBlocksFast(later.Count));
+            }
+            else
+            {
+                Globals.LastBlock = new VfxBlock { Height = -1 };                                    // at startup
+                Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(122));
+            }
 
             Assert.Equal(122, Tip);
+            AssertSettled(Rows());
             AssertSame(rows, Rows());
             Assert.Equal(commitments, Commitments(Tip));
             foreach (var block in later) await Take(block);
