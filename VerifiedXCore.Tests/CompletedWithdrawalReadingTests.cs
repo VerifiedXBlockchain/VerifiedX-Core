@@ -33,7 +33,7 @@ namespace VerifiedXCore.Tests
     /// they are asked for and what they give.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class CompletedWithdrawalReadingTests : IDisposable
+    public partial class CompletedWithdrawalReadingTests : IDisposable
     {
         private static readonly Network Net = Network.TestNet;
         private static readonly BitcoinAddress Vault = new NBitcoin.Key().PubKey.GetAddress(ScriptPubKeyType.TaprootBIP86, Net);
@@ -45,7 +45,7 @@ namespace VerifiedXCore.Tests
         private readonly Network? _priorNetwork = Globals.BTCNetwork;
         private readonly List<ClientSettings>? _priorServers = Globals.ClientSettings;
         private readonly Func<string, string?> _priorResolve = ResolveDepositAddress;
-        private readonly (long, long, long, int, TimeSpan, int, TimeSpan) _priorLimits = (LookupAllowance.MostOfACheck, LookupAllowance.LeastOfARequest, LookupAllowance.MostMsOfAFill, MostRowsKept, SeenTtl, DepositBalanceLookup.MostHistoryRows, DepositBalanceLookup.SteadyFor);
+        private readonly (long, long, long, int, TimeSpan, int, TimeSpan, TimeSpan) _priorLimits = (LookupAllowance.MostOfACheck, LookupAllowance.LeastOfARequest, LookupAllowance.MostMsOfAFill, MostRowsKept, SeenTtl, DepositBalanceLookup.MostHistoryRows, DepositBalanceLookup.SteadyFor, FoundTtl);
         private readonly BitcoinServer _server = new();
         private readonly string _vault = "vault:" + Guid.NewGuid().ToString("N");
         private long _clock = 1_700_000_000;
@@ -66,7 +66,7 @@ namespace VerifiedXCore.Tests
         public void Dispose()
         {
             _server.Dispose();
-            (LookupAllowance.MostOfACheck, LookupAllowance.LeastOfARequest, LookupAllowance.MostMsOfAFill, MostRowsKept, SeenTtl, DepositBalanceLookup.MostHistoryRows, DepositBalanceLookup.SteadyFor) = _priorLimits;
+            (LookupAllowance.MostOfACheck, LookupAllowance.LeastOfARequest, LookupAllowance.MostMsOfAFill, MostRowsKept, SeenTtl, DepositBalanceLookup.MostHistoryRows, DepositBalanceLookup.SteadyFor, FoundTtl) = _priorLimits;
             ResolveDepositAddress = _priorResolve;
             ResetForTests();
             DepositBalanceLookup.ClearCache();
@@ -849,7 +849,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void SteadyBalances_HaveAnEnd()
         {
-            var history = new DepositHistory("server", DateTime.UtcNow, null, new Dictionary<string, int>());
+            var history = new DepositHistory("server", RunningTime.UtcNow, null, new Dictionary<string, int>());
             for (var i = 0; i < 2_500; i++)
             {
                 Assert.False(DepositBalanceLookup.IsSteady("address" + i, new DepositBalanceAnswer(true, 1M, "server", false), history));
@@ -1125,13 +1125,20 @@ namespace VerifiedXCore.Tests
         /// <summary>A Bitcoin server over TLS on loopback, one request a connection.</summary>
         private sealed class BitcoinServer : IDisposable
         {
-            private const int Tip = 1_000;
+            /// <summary>The height of its last block.</summary>
+            public int Tip { get; set; } = 1_000;
+            /// <summary>The last block of the node it passes the question for confirmations on to, when that is another.</summary>
+            public int? NodeTip { get; set; }
+            /// <summary>Said in place of that height.</summary>
+            public int? Claims { get; set; }
+            /// <summary>Asked for the blocks after another's, it answers with this.</summary>
+            public string? Shows { get; set; }
             private static readonly X509Certificate2 Cert = MakeCertificate();
             private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
             private readonly CancellationTokenSource _stop = new();
             private readonly ConcurrentDictionary<string, (NBitcoin.Transaction Tx, int Confirmations)> _transactions = new();
             private long _bytesGiven;
-            private int _histories, _balances;
+            private int _histories, _balances, _places;
 
             public BitcoinServer()
             {
@@ -1156,11 +1163,20 @@ namespace VerifiedXCore.Tests
                 Balance = other.Balance;
             }
 
+            /// <summary>One that is so many <paramref name="blocks"/> behind <paramref name="other"/>, whose <paramref name="balance"/> was this then.</summary>
+            public BitcoinServer(BitcoinServer other, int blocks, long balance) : this()
+            {
+                (Tip, Balance, Settings.TipHeight) = (other.Tip - blocks, balance, other.Tip - blocks);
+                foreach (var (txid, tx) in other._transactions) _transactions[txid] = (tx.Tx, Math.Max(0, tx.Confirmations - blocks));
+            }
+
             public ClientSettings Settings { get; }
             /// <summary>The transactions asked for.</summary>
             public ConcurrentQueue<(string Txid, bool Confirmations)> Asked { get; } = new();
             public int Histories => _histories;
             public int Balances => _balances;
+            /// <summary>How often it was asked whether a transaction is in a block.</summary>
+            public int Places => _places;
             public long BytesGiven => Interlocked.Read(ref _bytesGiven);
             public long Balance { get; set; }
             public bool NoBalance { get; set; }
@@ -1195,6 +1211,15 @@ namespace VerifiedXCore.Tests
                 }
                 switch (method)
                 {
+                    case "blockchain.headers.subscribe":
+                        return new JObject { ["height"] = Claims ?? Tip, ["hex"] = Header(Tip) };
+                    case "blockchain.block.headers":
+                        var heights = Enumerable.Range((int)p[0]!, (int)p[1]!).Where(h => h <= Tip).ToList();
+                        return new JObject { ["count"] = heights.Count, ["hex"] = Shows ?? string.Concat(heights.Select(Header)), ["max"] = 2016 };
+                    case "blockchain.transaction.get_merkle":
+                        Interlocked.Increment(ref _places);
+                        return _transactions.TryGetValue((string)p[0]!, out var mined) && mined.Confirmations > 0 && (NodeTip ?? Tip) - mined.Confirmations + 1 == (int)p[1]!
+                            ? new JObject { ["merkle"] = new JArray(), ["block_height"] = p[1], ["pos"] = 1 } : null;
                     case "blockchain.scripthash.get_balance":
                         Interlocked.Increment(ref _balances);
                         return NoBalance ? null : new JObject { ["confirmed"] = Balance, ["unconfirmed"] = 0 };
