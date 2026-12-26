@@ -58,7 +58,7 @@ namespace VerifiedXCore.Services
             if (source == null || source.Epoch >= targetEpoch) return "no justified source below the target";
             var targetHeight = FinalityVote.HeightOf(targetEpoch);
             // The same test counting applies: a voter of the link, its bond held at the target.
-            if (!Finality.Countable(self, Finality.VotersFor(source.Epoch), targetHeight, null)) return "not a voter of this link";
+            if (!Finality.Countable(self, Finality.VotersFor(source.Epoch, targetEpoch), targetHeight, null)) return "not a voter of this link";
             var target = BlockchainData.GetBlockByHeight(targetHeight);
             var commitment = CheckpointCommitment.At(targetHeight)?.Commitment;
             if (target == null || string.IsNullOrEmpty(commitment)) return "the checkpoint or its commitment is not held";
