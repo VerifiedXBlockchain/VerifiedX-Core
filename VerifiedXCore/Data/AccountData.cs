@@ -278,10 +278,13 @@ namespace VerifiedXCore.Data
 			return SmartContractMain.ReadStored(scUID, contractData);
 		}
 
-		/// <remarks><paramref name="onlyMissing"/>: a contract this wallet already holds a copy of is not read again; what is kept beside that copy (a vault's own record) is saved from it where it is missing.</remarks>
+		/// <remarks><paramref name="onlyMissing"/>: a contract this wallet already holds a copy of is not read again; what is kept beside that copy (a vault's own record) is saved from it where it is missing, and no code is run again to know whether it is (VBTCService.VaultWithoutRecord).</remarks>
 		public static async Task RestoreSmartContractsForAddress(string address, bool onlyMissing = false)
 		{
 			var scs = SmartContractStateTrei.OwnedOrManagedInTheStoresEyes(address);
+			SmartContractMain? VaultToRecord(SmartContractStateTrei sc, SmartContractMain? held) => onlyMissing
+				? VerifiedXCore.Bitcoin.Services.VBTCService.VaultWithoutRecord(sc.SmartContractUID, sc.ContractData, readNow: held == null)
+				: VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(sc.SmartContractUID, sc.ContractData);
 
 			if (scs.Count() > 0)
 			{
@@ -327,7 +330,7 @@ namespace VerifiedXCore.Data
 						// vBTC V2 restoration
 						// Asked of the chain, and filled from the vault as the chain has it, not from this wallet's copy (held), which can
 						// lack the feature or be of another contract whose code gave this id.
-						if (VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(sc.SmartContractUID, sc.ContractData) is { } chainVault)
+						if (VaultToRecord(sc, held) is { } chainVault)
 						{
 							await VBTCContractV2.SaveSmartContract(chainVault, null, address);
 						}
@@ -373,7 +376,8 @@ namespace VerifiedXCore.Data
 							scMain = kept;
 						}
 						// A copy kept without its texts has no features: what the V1 record needs is read from the chain's contract.
-						if (scMain.TextsOnChain && VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV1Contract(sc))
+						// (One with a V2 record is none: not asked again.)
+						if (scMain.TextsOnChain && !(onlyMissing && VBTCContractV2.GetContract(sc.SmartContractUID) != null) && VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV1Contract(sc))
 							scMain = SmartContractMain.SmartContractData.ForV1Record(ReadForRestore(sc.SmartContractUID, sc.ContractData), sc.SmartContractUID);
 
 						if (scMain.Features != null)
@@ -401,7 +405,7 @@ namespace VerifiedXCore.Data
 						// FIND-001 FIX: Only ensure the canonical contract record exists.
 						// Token balances are tracked in SmartContractStateTrei.SCStateTreiTokenizationTXes,
 						// not in holder-specific VBTCContractV2 records.
-						if (VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(sc.SmartContractUID, sc.ContractData) is { } chainVault) // as above
+						if (VaultToRecord(sc, held) is { } chainVault) // as above
 						{
 							await VBTCContractV2.SaveSmartContractTransfer(chainVault, address, null); // from the chain's vault, as above
 							// Note: Balance is not updated here as it's tracked in SmartContractStateTrei

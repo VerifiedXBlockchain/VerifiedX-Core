@@ -238,7 +238,7 @@ namespace VerifiedXCore.Services
                 var held = SmartContractMain.SmartContractData.GetSmartContract(uid);
                 // Whether it is a vault is asked of the chain, not of the copy, which can keep no texts or lack the feature; the
                 // record is filled from the vault as the chain has it.
-                if (VerifiedXCore.Bitcoin.Services.VBTCService.ChainVaultForRecord(uid, state.ContractData) is { } chainVault)
+                if (VerifiedXCore.Bitcoin.Services.VBTCService.VaultWithoutRecord(uid, state.ContractData, readNow: false) is { } chainVault)
                 {
                     if (held == null) SmartContractMain.SmartContractData.SaveReadCopy(AccountData.ReadForRestore(state.SmartContractUID, state.ContractData), uid, state.ContractData);
                     await VBTCContractV2.SaveSmartContract(chainVault, null, state.OwnerAddress).ConfigureAwait(false);

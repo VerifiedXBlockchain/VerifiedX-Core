@@ -4761,6 +4761,20 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>
+        /// <see cref="ChainVaultForRecord(string?, string?)"/> for a wallet that is brought in line with the state again, where it has no record
+        /// yet: null where it has one, and where the contract was looked at before and nothing changed (<see cref="LocalVaultCheck"/>). Its code is
+        /// not run for either, and what is found of it is kept, as the backfill does. <paramref name="readNow"/>: the caller has just read
+        /// the code, so one that could not be read before is not left for later.
+        /// </summary>
+        internal static SmartContractMain? VaultWithoutRecord(string scUid, string? contractData, bool readNow)
+        {
+            if (BackfillLook.At(scUid, asked: false) is not { Record: null } look || (look.Stands && !(look.Failed && readNow))) return null;
+            var vault = ChainVaultForRecord(scUid, contractData);
+            if (vault == null && !string.IsNullOrEmpty(contractData)) LocalVaultCheck.Keep(scUid, look.Of, NotAVaultSettled(scUid, contractData));
+            return vault;
+        }
+
+        /// <summary>
         /// Before the tip is loaded (at startup), contracts are read on this flow at the height after the stored tip, as they will be once it
         /// is, not as at height 0.
         /// </summary>
