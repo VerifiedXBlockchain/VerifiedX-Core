@@ -756,49 +756,112 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A wallet whose copies keep no texts: the list runs the code of the nine it shows, not of each contract to ask whether it is a vault. A
-        /// vault among them stays out by what its copy named, and one whose copy was kept before that was noted is asked of its code.
+        /// Contracts the wallet minted and sold, some of which their owner writes other code over: the pages and the count are by the code in
+        /// state, that code is run once for each change of a contract, and after that a page runs the code of what it shows. The first are
+        /// restored, so their copies are of the code in state; the last has a copy of phases with heights, and code without.
+        /// </summary>
+        [Fact]
+        public async Task TheMintedList_GoesByCodeWrittenOverWhatWasMinted_AskedOnceForEachChange()
+        {
+            string Uid(int i) => $"{i:x32}:1700000000";
+            string Code(int i, bool dynamic) => VbtcTestContracts.BuildContractData(Uid(i), Owner, Phases(dynamic), name: $"Contract {i}");
+            void OwnerWrites(int i, string code, long height)
+            {
+                var tx = new Transaction { Hash = $"u{i}", Height = height, FromAddress = "xBuyer", ToAddress = "xBuyer", TransactionType = TransactionType.NFT_TX,
+                    Data = JsonConvert.SerializeObject(new[] { new { Function = "Update()", ContractUID = Uid(i), Data = code } }) };
+                StateWriteContext.SetHeight(height);
+                try { typeof(StateData).GetMethod("UpdateSmartContract", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.Invoke(null, new object[] { tx, height }); }
+                finally { StateWriteContext.Clear(); }
+            }
+            async Task<(int Runs, int Count, int[] Shown)> Page(int page)
+            {
+                JObject? answer = null;
+                var runs = await RunsOfCode(async () => answer = await List($"/scapi/SCV1/GetMintedSmartContracts/{page}"));
+                return (runs, (int)answer!["Count"]!, answer["Results"]!.Select(r => Convert.ToInt32(((string)r["SmartContractUID"]!)[..32], 16)).ToArray());
+            }
+            AccountData.GetAccounts().InsertSafe(new Account { Address = Owner });
+            for (var i = 1; i <= 20; i++)
+                SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = Uid(i), ContractData = Code(i, false), MinterAddress = Owner, OwnerAddress = "xBuyer", MinterManaged = true, Nonce = 1 });
+            await AccountData.RestoreSmartContractsForAddress(Owner);
+            int[] Down(int from, int to) => Enumerable.Range(to, from - to + 1).Reverse().ToArray();
+
+            Assert.Equal((9, 20, Down(20, 12)), await Page(1), PageEquality); // what was restored is not asked again
+            for (var i = 12; i <= 20; i++) OwnerWrites(i, Code(i, true), 101);
+            Assert.Equal((9 + 9, 11, Down(11, 3)), await Page(1), PageEquality); // the nine that changed, and the page
+            Assert.Equal((9, 11, Down(11, 3)), await Page(1), PageEquality);
+            Assert.Equal((2, 11, Down(2, 1)), await Page(2), PageEquality);
+            Assert.Equal((0, 0, Array.Empty<int>()), await Page(3), PageEquality);
+            OwnerWrites(15, Code(15, false), 102);
+            OwnerWrites(16, "not code", 102);
+            Assert.Equal((2 + 9, 13, new[] { 16, 15 }.Concat(Down(11, 5)).ToArray()), await Page(1), PageEquality);
+            Assert.Equal((9, 13, new[] { 16, 15 }.Concat(Down(11, 5)).ToArray()), await Page(1), PageEquality);
+
+            Hold(21, false, true, _ => Code(21, false));
+            var sold = SmartContractStateTrei.GetSmartContractState(Uid(21))!;
+            Assert.DoesNotContain(21, (await Page(1)).Shown); // as it was minted, by its copy
+            (sold.OwnerAddress, sold.Nonce) = ("xBuyer", 1);
+            SmartContractStateTrei.UpdateSmartContract(sold);
+            Assert.Equal(new[] { 21, 16, 15 }, (await Page(1)).Shown.Take(3));
+        }
+
+        private static readonly IEqualityComparer<(int Runs, int Count, int[] Shown)> PageEquality = new PagesEqual();
+        private sealed class PagesEqual : IEqualityComparer<(int Runs, int Count, int[] Shown)>
+        {
+            public bool Equals((int Runs, int Count, int[] Shown) a, (int Runs, int Count, int[] Shown) b) => (a.Runs, a.Count) == (b.Runs, b.Count) && a.Shown.SequenceEqual(b.Shown);
+            public int GetHashCode((int Runs, int Count, int[] Shown) page) => page.Count;
+        }
+
+        /// <summary>
+        /// Contracts sent to a wallet whose copies keep no texts: the first list asks the code of each whether it is a vault, and from then on a list
+        /// runs the code of the nine it shows. A vault among them stays out, also where its copy lacks the vault's feature, as that of a received
+        /// transfer does. The answer is written in place: what else the copy got meanwhile stays.
         /// </summary>
         [Fact]
         public async Task CopiesThatKeepNoTexts_SayWhetherTheyAreVaults_WithoutTheirCode()
         {
+            var budget = SmartContractMain.SmartContractData.ReceivedCopiesBudgetBytes;
             SmartContractMain Copy(string uid) => SmartContractMain.SmartContractData.GetSCs().FindOne(x => x.SmartContractUID == uid);
-            string Vault(string kind, int number)
+            string Sent(int number, string body, bool withFeatures = true)
             {
                 var uid = $"{number:x32}:1700000000";
-                var body = NEW29_ContractCodeTests.Body(NEW29_ContractCodeTests.Source(CodeOf(kind)).Replace($"{2:x32}:1700000000", uid));
-                Hold(number, false, null, _ => body);
                 var copy = SmartContractMain.GenerateSmartContractInMemory(body);
-                copy.Id = Copy(uid).Id;
-                Assert.True(SmartContractMain.SmartContractData.GetSCs().Update(copy));
-                KeepWithoutTexts(uid);
+                if (!withFeatures) copy.Features = new();
+                SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = body, MinterAddress = "xSender", OwnerAddress = Owner });
+                Assert.NotNull(SmartContractMain.SmartContractData.SaveReadCopy(copy, uid, body));
+                Assert.True(Copy(uid).TextsOnChain);
+                Assert.Null(Copy(uid).Features);
                 return uid;
             }
-            var plain = Enumerable.Range(1, 30).Select(i => Hold(i, false, null, null)).ToList();
-            plain.ForEach(uid => KeepWithoutTexts(uid));
-            var vaults = new[] { Vault("V1", 101), Vault("vault", 102) };
-            Assert.All(plain, uid => Assert.False(Copy(uid).NamedAVault));
-            Assert.All(vaults, uid => { Assert.True(Copy(uid).NamedAVault); Assert.Null(Copy(uid).Features); });
-            KeepWithoutTexts(vaults[0]); // again: it still says so
-
+            string Vault(string kind, int number, bool withFeatures) =>
+                Sent(number, NEW29_ContractCodeTests.Body(NEW29_ContractCodeTests.Source(CodeOf(kind)).Replace($"{2:x32}:1700000000", $"{number:x32}:1700000000")), withFeatures);
             JObject? answer = null;
             async Task Ask() => answer = await List("/scapi/SCV1/GetAllSmartContracts/1/false/false");
-            Assert.Equal(9, await RunsOfCode(Ask));
-            void AssertThePlainOnes()
+            SmartContractMain.SmartContractData.ReceivedCopiesBudgetBytes = 1; // every copy of a contract sent here keeps no texts
+            try
             {
-                Assert.Equal(30, (int)answer!["Count"]!);
-                Assert.Equal(Enumerable.Reverse(plain).Take(9), answer["Results"]!.Select(r => (string)r["SmartContractUID"]!));
-            }
-            AssertThePlainOnes();
+                var plain = Enumerable.Range(1, 30).Select(i => Sent(i, VbtcTestContracts.BuildContractData($"{i:x32}:1700000000", "xSender", null))).ToList();
+                var vaults = new[] { Vault("V1", 101, true), Vault("vault", 102, true), Vault("vault", 103, false) };
+                void AssertThePlainOnes()
+                {
+                    Assert.Equal(30, (int)answer!["Count"]!);
+                    Assert.Equal(Enumerable.Reverse(plain).Take(9), answer["Results"]!.Select(r => (string)r["SmartContractUID"]!));
+                }
 
-            foreach (var uid in vaults.Append(plain[0]))
-            {
-                var copy = Copy(uid);
-                copy.NamedAVault = null;
-                Assert.True(SmartContractMain.SmartContractData.GetSCs().Update(copy));
+                await Ask();
+                AssertThePlainOnes();
+                Assert.All(plain, uid => Assert.False(Copy(uid).OfAVault));
+                Assert.All(vaults, uid => Assert.True(Copy(uid).OfAVault));
+
+                Assert.Equal(9, await RunsOfCode(Ask));
+                AssertThePlainOnes();
+
+                var noted = Copy(vaults[0]);
+                noted.IsPublished = !noted.IsPublished;
+                Assert.True(SmartContractMain.SmartContractData.GetSCs().Update(noted));
+                SmartContractMain.SmartContractData.NoteVault(noted.Id, false);
+                Assert.Equal((noted.IsPublished, false, noted.Name), (Copy(vaults[0]).IsPublished, Copy(vaults[0]).OfAVault, Copy(vaults[0]).Name));
             }
-            Assert.InRange(await RunsOfCode(Ask), 10, 9 + 2 * 3);
-            AssertThePlainOnes();
+            finally { SmartContractMain.SmartContractData.ReceivedCopiesBudgetBytes = budget; }
         }
     }
 }

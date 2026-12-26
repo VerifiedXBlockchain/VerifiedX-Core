@@ -218,9 +218,8 @@ namespace VerifiedXCore.Controllers
         /// <summary>
         /// Whether a copy that names no vault feature is a vault's all the same, which the NFT list leaves out: a copy an ownership
         /// transfer left without its features, or one kept without texts. What the wallet already holds answers first (its
-        /// vault record or V1 record, or the chain's watch of the vault), then what the copy named when it had its texts. No code is run
-        /// for it, whatever number of contracts the wallet was sent. Only a copy kept without texts before that was noted is asked of
-        /// the chain's contract.
+        /// vault record or V1 record, or the chain's watch of the vault). Only for a copy kept without texts is the chain's contract
+        /// asked, once: the answer is noted on the copy, so a wallet that was sent any number of them does not run their code at each request.
         /// </summary>
         internal static bool NamesNoFeatureButIsAVault(SmartContractMain copy, string uid, Lazy<HashSet<string>> recordIds)
         {
@@ -229,9 +228,11 @@ namespace VerifiedXCore.Controllers
             if (recordIds.Value.Contains(uid) || VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(uid))
                 return true;
             if (!copy.TextsOnChain) return false;
-            if (copy.NamedAVault is { } named) return named;
+            if (copy.OfAVault is { } known) return known;
             var code = SmartContractStateTrei.GetSmartContractHeader(uid)?.CodeOnly();
-            return VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV2Contract(code) || VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV1Contract(code);
+            var vault = VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV2Contract(code, out var failed) || VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV1Contract(code);
+            if (code != null && !failed) SmartContractMain.SmartContractData.NoteVault(copy.Id, vault); // a read that failed is asked again
+            return vault;
         }
 
         /// <summary>
@@ -375,7 +376,7 @@ namespace VerifiedXCore.Controllers
             {
                 List<SmartContractMain> scs = new List<SmartContractMain>();
                 List<SmartContractMain> scMainList = new List<SmartContractMain>();
-                var resultCollection = new ConcurrentBag<(long Id, SmartContractHolding State)>();
+                var resultCollection = new ConcurrentBag<(SmartContractMain Copy, SmartContractHolding State)>();
 
                 if (search != "" && search != "~")
                 {
@@ -398,26 +399,26 @@ namespace VerifiedXCore.Controllers
 
                 foreach (var sc in scs)
                 {
-                    // One that evolves by itself is not listed. The wallet's copy has its phases, so no code is run to pick the page.
-                    if (!sc.EvolvesByItself && SmartContractStateTrei.GetSmartContractHolding(sc.SmartContractUID) is { } scState)
-                        resultCollection.Add((sc.Id, scState));
+                    if (SmartContractStateTrei.GetSmartContractHolding(sc.SmartContractUID) is { } scState && !EvolvesByItself(sc, scState))
+                        resultCollection.Add((sc, scState));
                 }
 
                 var minted = resultCollection.ToList();
                 var page = PageOf(minted, pageNumber);
                 var count = page.Count > 0 ? minted.Count : 0;
 
-                foreach (var (id, scState) in page)
+                foreach (var (copy, scState) in page)
                 {
                     var scMain = ReadForList(scState, out var isDynamic);
-                    // The code in state is what counts: another version can have been written over the one the wallet minted.
+                    // The code in state is what counts, if the copy was wrong after all (this wallet wrote other code over what it minted).
                     if (scMain.Features == null || isDynamic)
                     {
+                        SmartContractMain.SmartContractData.NotePhases(copy.Id, scState.LastModifiedHeight, true);
                         count--;
                         continue;
                     }
                     scMain.SmartContractUID = scState.SmartContractUID; // the chain's id, which the code need not give
-                    scMain.Id = id;
+                    scMain.Id = copy.Id;
                     scMainList.Add(scMain);
                 }
 
@@ -431,6 +432,20 @@ namespace VerifiedXCore.Controllers
 
 
             return output;
+        }
+
+        /// <summary>
+        /// Whether a contract the wallet minted evolves by itself, or names no feature any more: the minted list leaves it out. A contract that is as it
+        /// was minted is what the wallet's copy says. Whoever has it later, and each evolution, can write other code over it: from then on its
+        /// code is asked, once for each change of the contract, and the answer noted on the copy.
+        /// </summary>
+        private static bool EvolvesByItself(SmartContractMain copy, SmartContractHolding scState)
+        {
+            var current = copy.PhasesAskedAt is { } askedAt ? askedAt == scState.LastModifiedHeight : scState.Nonce == 0 && scState.OwnerAddress == scState.MinterAddress;
+            if (current && copy.EvolvesByItself is { } known) return known;
+            var evolves = ReadForList(scState, out var isDynamic).Features == null || isDynamic;
+            SmartContractMain.SmartContractData.NotePhases(copy.Id, scState.LastModifiedHeight, evolves);
+            return evolves;
         }
 
         /// <summary>The nine of a list's entries that are its page <paramref name="pageNumber"/>, none when it has no such page.</summary>

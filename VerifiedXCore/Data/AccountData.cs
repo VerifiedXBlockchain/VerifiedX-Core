@@ -304,6 +304,8 @@ namespace VerifiedXCore.Data
 							if (sc.MinterAddress == address)
 							{
 								scMain.IsMinter = true;
+								// Read from the code in state just now: the list of minted contracts need not ask that again.
+								if (held == null) (scMain.PhasesAskedAt, scMain.EvolvesByItself) = (sc.LastModifiedHeight, SmartContractMain.SmartContractData.PhasesComeByThemselves(scMain));
 							}
 						}
 

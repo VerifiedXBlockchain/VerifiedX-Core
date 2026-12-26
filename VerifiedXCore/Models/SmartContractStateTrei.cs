@@ -22,7 +22,7 @@ namespace VerifiedXCore.Models
     }
 
     /// <summary>What a list of contracts goes by to pick those it shows (<see cref="SmartContractStateTrei.GetSmartContractHolding"/>).</summary>
-    internal sealed record SmartContractHolding(string SmartContractUID, string OwnerAddress, string? NextOwner, bool? IsToken);
+    internal sealed record SmartContractHolding(string SmartContractUID, string MinterAddress, string OwnerAddress, string? NextOwner, bool? IsToken, long Nonce, long LastModifiedHeight);
 
     public class SmartContractStateTrei
     {
@@ -123,7 +123,7 @@ namespace VerifiedXCore.Models
         }
 
         /// <summary>
-        /// Who holds the contract, who gets it next and whether it is a token, of the same document as <see cref="GetSmartContractHeader"/>: for
+        /// Who minted the contract, who holds it, who gets it next, whether it is a token and when it was last changed, of the same document as <see cref="GetSmartContractHeader"/>: for
         /// who goes over any number of contracts to pick a few. The code can be most of a megabyte, and is not built here.
         /// </summary>
         internal static SmartContractHolding? GetSmartContractHolding(string smartContractUID)
@@ -131,8 +131,8 @@ namespace VerifiedXCore.Models
             var scs = GetSCST();
             if (scs == null || smartContractUID == null) return null;
             var h = scs.Query().Where(x => x.SmartContractUID == smartContractUID).OrderBy(x => x.Id)
-                .Select(x => new { x.SmartContractUID, x.OwnerAddress, x.NextOwner, x.IsToken }).FirstOrDefault();
-            return h == null ? null : new SmartContractHolding(h.SmartContractUID, h.OwnerAddress, h.NextOwner, h.IsToken);
+                .Select(x => new { x.SmartContractUID, x.MinterAddress, x.OwnerAddress, x.NextOwner, x.IsToken, x.Nonce, x.LastModifiedHeight }).FirstOrDefault();
+            return h == null ? null : new SmartContractHolding(h.SmartContractUID, h.MinterAddress, h.OwnerAddress, h.NextOwner, h.IsToken, h.Nonce, h.LastModifiedHeight);
         }
 
         /// <summary>
