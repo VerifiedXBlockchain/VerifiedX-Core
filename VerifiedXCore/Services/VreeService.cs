@@ -180,7 +180,7 @@ namespace VerifiedXCore.Services
         private static Task _surveyTask = Task.CompletedTask;
 
         /// <summary>A block above or beside the tip, seen with a certificate that verifies. A bare claim from a peer never gets here.</summary>
-        private sealed record Evidence(long Height, string Hash, long At);
+        private sealed record Evidence(long Height, string Hash, long At, CasterMembershipRecord? By);
         private static volatile Evidence? _evidence;
 
         /// <summary>
@@ -194,10 +194,20 @@ namespace VerifiedXCore.Services
         {
             var e = _evidence;
             if (e == null || TimeUtil.GetTime() - e.At >= EvidenceSeconds) return false;
+            if (TermEnd.IsReplaced(e.By)) return false; // the order came after the evidence
             return e.Height > tipHeight || (e.Height == tipHeight && !string.Equals(e.Hash, tipHash, StringComparison.OrdinalIgnoreCase));
         }
 
-        internal static void NoteEvidence(long height, string hash, long? at = null) => _evidence = new Evidence(height, hash, at ?? TimeUtil.GetTime());
+        /// <summary>
+        /// Keeps a certified block above or beside the tip as evidence against an election there. Not one of a committee whose term the
+        /// electors ended (TermEnd): that it goes on is why there is an election, and it would stand in for the evidence of
+        /// the block of the one elected.
+        /// </summary>
+        /// <param name="by">The record the committee that certified the block sits by.</param>
+        internal static void NoteEvidence(long height, string hash, long? at = null, CasterMembershipRecord? by = null)
+        {
+            if (!TermEnd.IsReplaced(by)) _evidence = new Evidence(height, hash, at ?? TimeUtil.GetTime(), by);
+        }
 
         /// <summary>A survey counts for its tip. A rotation is signed on a moving chain, where no survey outlives its tip: rule 3 does not apply there, and age alone is what matters.</summary>
         private static bool SurveyCounts(Survey? s, VreeElection.ElectionView view, long maxAge) =>
@@ -286,7 +296,9 @@ namespace VerifiedXCore.Services
             {
                 if (verified != null)
                 {
-                    NoteEvidence(verified.Height, verified.Hash);
+                    var by = VreeElection.CarriedCommittee(verified) != null ? verified.MembershipRecord : CasterMembershipStore.GetForHeight(verified.Height);
+                    if (TermEnd.IsReplaced(by)) continue;
+                    NoteEvidence(verified.Height, verified.Hash, by: by);
                     CasterLogUtility.Log($"VREE: verified a certified block at {verified.Height} ({verified.Hash[..Math.Min(16, verified.Hash.Length)]}); refusing to sign for the tip at {view.TipHeight}.", "VREE");
                     return;
                 }
@@ -319,16 +331,18 @@ namespace VerifiedXCore.Services
             var survey = _survey;
             var fresh = SurveyCounts(survey, view, 2 * SurveySeconds);
             var recent = head == null ? new List<CasterMembershipRecord>() : CasterMembershipStore.GetSince(head.RecordSeq - 5);
+            var ended = TermEnd.Standing() != null;
             return new VreeElection.SignFacts
             {
                 IsElector = view.Epoch.Electors.ContainsKey(self),
                 VerifiedEvidenceAgainstTip = HasEvidenceAgainst(view.TipHeight, view.TipHash),
                 CommitteeUnreachable = fresh && survey!.CommitteeUnreachable,
                 SurveyFresh = fresh,
-                HoldActive = VreeElection.HoldActive(recent, view.TipHeight, Globals.LastBlock?.Timestamp ?? 0, now, VreeElection.BlockAt),
+                HoldActive = !ended && VreeElection.HoldActive(recent, view.TipHeight, Globals.LastBlock?.Timestamp ?? 0, now, VreeElection.BlockAt),
                 RatifiedHold = VreeElection.WithinRatifiedHold(head, view.Epoch.EpochHash, now),
                 Down = fresh && survey!.Down != null ? survey.Down : new HashSet<string>(StringComparer.Ordinal),
                 FinalityCensored = Finality.CommitteeCensorsVotes(view.TipHeight) != null,
+                TermEnded = ended,
             };
         }
 
@@ -696,19 +710,21 @@ namespace VerifiedXCore.Services
             if (!verified) return No("the tip's certificate does not verify here");
 
             if (probe.Height > tip.Height)
-                NoteEvidence(probe.Height, probe.Hash);
+                NoteEvidence(probe.Height, probe.Hash, by: CasterMembershipStore.GetForHeight(probe.Height));
             else
             {
                 var ours = probe.Height == tip.Height ? tip.Hash : BlockchainData.GetBlockHashByHeight(probe.Height);
                 if (!string.Equals(ours, probe.Hash, StringComparison.OrdinalIgnoreCase))
                 {
-                    if (probe.Height == tip.Height) NoteEvidence(probe.Height, probe.Hash);
+                    if (probe.Height == tip.Height) NoteEvidence(probe.Height, probe.Hash, by: CasterMembershipStore.GetForHeight(probe.Height));
                     return No("this chain holds another block at that height");
                 }
             }
 
-            var committee = CasterMembershipStore.GetCommitteeForHeight(Math.Max(probe.Height, tip.Height) + 1);
+            var next = Math.Max(probe.Height, tip.Height) + 1;
+            var committee = CasterMembershipStore.GetCommitteeForHeight(next);
             if (committee == null || !committee.Contains(probe.Prober)) return No("the prober is not on the committee here");
+            if (TermEnd.Ended(next, CasterMembershipStore.GetForHeight(next))) return No("the electors ended this committee's term");
             // Having signed for this stall, this validator is not to be counted on the other side of it for the hold. The
             // committee it elected is not the other side: two thirds of the electorate signed, and it needs a third of them.
             var elected = VreeElection.UnderHolds(CasterMembershipStore.GetCurrent(), CasterMembershipStore.GetBySeq) is { } current && VreeElection.IsElectionRecord(current) && current.Casters.Any(c => c.Address == probe.Prober);
@@ -940,6 +956,8 @@ namespace VerifiedXCore.Services
             if (!VreeElection.Active(height)) return null;
             if (VreeElection.Lapsed(CasterMembershipStore.GetForHeight(height), height, CasterMembershipStore.GetBySeq))
                 return "this committee's term is over; a scheduled rotation replaces it";
+            if (TermEnd.Ended(height, CasterMembershipStore.GetForHeight(height)))
+                return "the electors ended this committee's term; an election replaces it";
             // A rung before its first block: validators holding a sibling do not acknowledge it until that block, which it
             // could then never produce. Standing down here would strand it; one block is what this can cost.
             if (VreeElection.FreshlyElected(CasterMembershipStore.GetCurrent(), Globals.LastBlock?.Height ?? -1, Globals.ValidatorAddress, CasterMembershipStore.GetBySeq))

@@ -1887,11 +1887,11 @@ namespace VerifiedXCore.Services
                         P2PValidatorClient.UpdateMaxHeight(maxHeight);
 
                     // As Program.BlockHeightCheck: lag against a height at least two peers report.
-                    var MaxHeight = Math.Max(Globals.LastBlock.Height, P2PClient.NetworkHeight(Globals.ValidatorNodes.Values.Select(x => x.NodeHeight)));
+                    var behindBelow = P2PClient.BehindBelow(Globals.ValidatorNodes.Values.Select(x => x.NodeHeight));
 
                     foreach (var node in Globals.ValidatorNodes.Values)
                     {
-                        if (node.NodeHeight < MaxHeight - 3)
+                        if (node.NodeHeight < behindBelow)
                         {
                             // CHURN-FIX: cooldown the evicted validator so ConnectToValidators does not
                             // rebuild the same SignalR connection on its next pass.

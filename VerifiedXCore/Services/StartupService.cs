@@ -1410,7 +1410,8 @@ namespace VerifiedXCore.Services
                     ConsoleWriterService.Output($"Only {reporting} peer(s) reporting a height for {waitedSeconds}s with an old tip — measuring against the network height alone.");
                     LogUtility.Log($"DownloadBlocksOnStart: {reporting} peer(s) reporting for {waitedSeconds}s, tip {lastBlock.Height} is {TimeUtil.GetTime() - lastBlock.Timestamp}s old — measuring against network height {networkHeight} alone.", "DownloadBlocksOnStart()-fewPeers");
                 }
-                if((tipIsFresh || (trustedRole && (reporting >= 3 || fewPeersWaitOver))) && (lastBlock.Height + 2 >= networkHeight))
+                // Peers ahead of a node that waits at the end of a committee's term (TermEnd) are on a branch it does not follow.
+                if(TermEnd.StillWaits() || ((tipIsFresh || (trustedRole && (reporting >= 3 || fewPeersWaitOver))) && (lastBlock.Height + 2 >= networkHeight)))
                 {
                     DateTime endTime = DateTime.UtcNow;
                     ConsoleWriterService.Output($"Block downloads finished on: {endTime.ToLocalTime()}");

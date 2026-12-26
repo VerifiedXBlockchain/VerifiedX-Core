@@ -32,6 +32,10 @@ namespace VerifiedXCore.Services
             if (competingBlocks.Count == 1)
                 return competingBlocks[0].block;
 
+            // At the end of a term the block that carries the election is certified and so is the ended committee's: only one is taken.
+            if (TermEnd.Waiting && competingBlocks.Where(b => b.block != null && TermEnd.BlockRefusal(b.block) == null).ToList() is { Count: > 0 } follow)
+                competingBlocks = follow;
+
             // A caster takes the block it agreed on, then a block with a valid committee certificate. "Lowest hash" alone
             // picked a peer's uncertified block over the agreed one at the mainnet fork (7,414,815: 71aa… < 8d0b…).
             var height = competingBlocks[0].block?.Height ?? -1;
