@@ -564,9 +564,9 @@ namespace VerifiedXCore.Bitcoin.Services
         }
         private static Func<string, bool, (bool Ok, BurnEventInfo? Info, string Reason)>? _burnEventsForTests;
 
-        public static async Task<(bool Ok, BurnEventInfo? Info, string Reason)> TryGetBurnEventAsync(string txHash, bool vfxExit)
+        public static async Task<(bool Ok, BurnEventInfo? Info, string Reason)> TryGetBurnEventAsync(string txHash, bool vfxExit, ProposalReceipts? proposalReceipts = null)
         {
-            var read = await ReadBurnAsync(txHash, vfxExit);
+            var read = await ReadBurnAsync(txHash, vfxExit, proposalReceipts);
             return (read.Ok, read.Info, read.Reason);
         }
 
@@ -608,11 +608,19 @@ namespace VerifiedXCore.Bitcoin.Services
         /// read. Every caller asked Base afresh, so an anonymous route that signs refund attestations could make this node
         /// spend its providers' quotas on one burn again and again. Node-local: no block is judged on a read of Base.
         /// </summary>
-        public static async Task<BurnRead> ReadBurnAsync(string txHash, bool vfxExit)
+        public static Task<BurnRead> ReadBurnAsync(string txHash, bool vfxExit, ProposalReceipts? proposalReceipts = null)
         {
             // Kept under the rules a read is judged by (which burns of a transaction an id names changes at the path-audit rules).
             var rules = (Globals.LastBlock?.Height ?? -1) + 1 >= Globals.PathAuditRulesHeight ? "|audit" : "|before";
             var key = (CanonicalBurnId(txHash) ?? (txHash ?? "").Trim().ToLowerInvariant()) + (vfxExit ? "|vfx" : "|btc") + rules;
+            // A final answer needs no time on Base, even after another burn used the last of this proposal's time.
+            if (_keptBurnReads.TryGetValue(key, out var kept)) return Task.FromResult(kept.Read);
+            return proposalReceipts == null ? ReadOnceAsync(key, txHash, vfxExit)
+                : proposalReceipts.Read(() => ReadOnceAsync(key, txHash, vfxExit), new BurnRead(BurnVerdict.NotYet, null, NotYetOnBase));
+        }
+
+        private static async Task<BurnRead> ReadOnceAsync(string key, string txHash, bool vfxExit)
+        {
             if (_keptBurnReads.TryGetValue(key, out var kept)) return kept.Read;
             var mine = new TaskCompletionSource<BurnRead>(TaskCreationOptions.RunContinuationsAsynchronously);
             var running = _burnReadsInFlight.GetOrAdd(key, mine.Task);

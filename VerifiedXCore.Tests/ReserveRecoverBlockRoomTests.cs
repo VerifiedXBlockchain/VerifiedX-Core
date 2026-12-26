@@ -115,6 +115,9 @@ namespace VerifiedXCore.Tests
             }, r.Vault, timestamp);
         }
 
+        internal static (Transaction Recovery, Transaction Payment) RecoveryAndPayment() =>
+            (Recover(NewReserve(), 0), Paying(Funded(), TimeUtil.GetTime()));
+
         private Transaction OtherSend(long nonce) => Sign(new Transaction
         {
             FromAddress = _otherAddress, ToAddress = AccountData.GetHumanAddress(NewKey().Pub), Amount = (1M).ToNormalizeDecimal(), Nonce = nonce, TransactionType = TransactionType.TX,

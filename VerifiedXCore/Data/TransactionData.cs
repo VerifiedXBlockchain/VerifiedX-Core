@@ -1208,6 +1208,7 @@ namespace VerifiedXCore.Data
             var checksDeadline = removalsDeadline - MempoolSizeUtility.RemovalMsPerBlock;
             budget.PastTheChecksDeadline = () => ProposalMilliseconds() >= checksDeadline;
             var precheck = new ProposalPrecheck(proposedHeight);
+            var receipts = new VerifiedXCore.Bitcoin.Services.ProposalReceipts(MempoolSizeUtility.ProposalTimeMs / 8);
             // The token entries the approved Recover()s name to leave their rows (RecoveryTokens.Leaving): a transaction that
             // debits or credits one waits for a later block, as the closing passes would leave it out (SameBlockDebitGuard).
             var leaving = SameBlockDebitGuard.State.ForPolicy();
@@ -2069,7 +2070,7 @@ namespace VerifiedXCore.Data
                                     // One already in a block, or spent twice, is deleted below whatever its code says.
                                     (bool, string) txVerify;
                                     using (TextReads.Holding(tx.Data)) // the full check reads the candidate's text once for each way it is read
-                                        txVerify = reading.ReadsCode && (dblspndChk || isCraftedIntoBlock) ? (false, "") : await TransactionValidatorService.VerifyTX(tx);
+                                        txVerify = reading.ReadsCode && (dblspndChk || isCraftedIntoBlock) ? (false, "") : await TransactionValidatorService.VerifyTX(tx, proposalReceipts: receipts);
                                     if (!reading.Fits(ref txVerify))
                                     {
                                         Interlocked.Increment(ref _leftForReadsForTests);

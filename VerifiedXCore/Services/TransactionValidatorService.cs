@@ -325,7 +325,7 @@ namespace VerifiedXCore.Services
         /// not judged now and is asked again (never noted as refused for its contents, never held against its producer),
         /// and a transaction offered alone is not taken now (never refused, so no peer is penalised for it).
         /// </summary>
-        public static async Task<(bool, string)> VerifyTX(Transaction txRequest, bool blockDownloads = false, bool blockVerify = false, bool twSkipVerify = false, Dictionary<string, long> processedNonces = null, bool skipPrivatePlonkProofVerification = false, long? blockHeight = null, long? blockTimestamp = null, string? blockValidator = null)
+        public static async Task<(bool, string)> VerifyTX(Transaction txRequest, bool blockDownloads = false, bool blockVerify = false, bool twSkipVerify = false, Dictionary<string, long> processedNonces = null, bool skipPrivatePlonkProofVerification = false, long? blockHeight = null, long? blockTimestamp = null, string? blockValidator = null, ProposalReceipts? proposalReceipts = null)
         {
             using var faults = NodeStateFaultException.Watching();
             // A vault's young sats, backing and sweep fees, read once per vault for this judgment (or for the block or pool
@@ -339,7 +339,8 @@ namespace VerifiedXCore.Services
             using var noScope = readHeight >= Globals.StoredReadBudgetHeight ? null : VerifiedXCore.Trillium.ContractReadScope.Suspend();
             using var reads = readHeight >= Globals.StoredReadBudgetHeight ? VerifiedXCore.Trillium.ContractReadScope.Begin(readHeight) : null;
             (bool, string) verdict;
-            try { verdict = await JudgeTX(txRequest, blockDownloads, blockVerify, twSkipVerify, processedNonces, skipPrivatePlonkProofVerification, blockHeight, blockTimestamp, blockValidator); }
+            try { verdict = await JudgeTX(txRequest, blockDownloads, blockVerify, twSkipVerify, processedNonces, skipPrivatePlonkProofVerification, blockHeight, blockTimestamp, blockValidator,
+                blockHeight == null && !blockDownloads && !blockVerify ? proposalReceipts : null); }
             catch (VerifiedXCore.Trillium.ContractReadLimitException) when (reads?.Stopped != null) { verdict = (false, ""); }
             // A fault of this node's store met while judging (a row that no longer reads back) is no verdict, in the one form
             // every caller takes as such.
@@ -355,7 +356,7 @@ namespace VerifiedXCore.Services
             return verdict;
         }
 
-        private static async Task<(bool, string)> JudgeTX(Transaction txRequest, bool blockDownloads, bool blockVerify, bool twSkipVerify, Dictionary<string, long> processedNonces, bool skipPrivatePlonkProofVerification, long? blockHeight, long? blockTimestamp, string? blockValidator)
+        private static async Task<(bool, string)> JudgeTX(Transaction txRequest, bool blockDownloads, bool blockVerify, bool twSkipVerify, Dictionary<string, long> processedNonces, bool skipPrivatePlonkProofVerification, long? blockHeight, long? blockTimestamp, string? blockValidator, ProposalReceipts? proposalReceipts)
         {
             // The signatures in it are judged at its block's height (SignatureSpelling).
             using var spelling = blockHeight is { } judged ? SignatureSpelling.Judging(judged) : null;
@@ -4605,7 +4606,7 @@ namespace VerifiedXCore.Services
                         // (deterministic); a live RPC answer must never decide block validity.
                         if (BridgeBurnEvidencePolicy.ShouldQueryBase(blockHeight, BaseBridgeService.IsBridgeConfigured))
                         {
-                            var (rcptOk, rcptReason) = await BaseBridgeService.HasSuccessfulReceiptToContractAsync(exitBurnTxHash.Trim());
+                            var (rcptOk, rcptReason) = await ProposalReceipts.Contract(proposalReceipts, exitBurnTxHash.Trim());
                             if (!rcptOk)
                                 return (txResult, $"Exit burn transaction could not be verified on Base: {rcptReason}");
                         }
@@ -4620,8 +4621,9 @@ namespace VerifiedXCore.Services
                         if (votes == null || !BridgeCasterConsensus.TryVerifyVotes(votes, exitBurnTxHash!.Trim(), "EXIT"))
                             return (txResult, "Caster consensus votes invalid or insufficient for VBTCb unlock.");
 
-                        var burnOk = await BaseBridgeService.HasSuccessfulReceiptAsync(exitBurnTxHash.Trim());
-                        if (!burnOk)
+                        var burnOk = await ProposalReceipts.Legacy(proposalReceipts, exitBurnTxHash.Trim());
+                        if (burnOk == null) return (txResult, BaseBridgeService.NotYetOnBase);
+                        if (!burnOk.Value)
                             return (txResult, "Exit burn transaction could not be verified on Base.");
                     }
                 }
@@ -4727,7 +4729,7 @@ namespace VerifiedXCore.Services
                         // (deterministic); a live RPC answer must never decide block validity.
                         if (BridgeBurnEvidencePolicy.ShouldQueryBase(blockHeight, BaseBridgeService.IsBridgeConfigured))
                         {
-                            var (evOk, ev, evReason) = await BaseBridgeService.TryGetBurnEventAsync(poolBurnHash, vfxExit: true);
+                            var (evOk, ev, evReason) = await BaseBridgeService.TryGetBurnEventAsync(poolBurnHash, vfxExit: true, proposalReceipts);
                             if (!evOk || ev == null)
                                 return (txResult, $"Exit burn transaction could not be verified on Base: {evReason}");
                             if (ev.AmountSats != totalAmountSats.Value)
@@ -4746,8 +4748,9 @@ namespace VerifiedXCore.Services
                         if (votes == null || !BridgeCasterConsensus.TryVerifyVotes(votes, poolBurnHash, "POOL_EXIT"))
                             return (txResult, "Caster consensus votes invalid or insufficient for pool unlock.");
 
-                        var burnOk = await BaseBridgeService.HasSuccessfulReceiptAsync(poolBurnHash);
-                        if (!burnOk)
+                        var burnOk = await ProposalReceipts.Legacy(proposalReceipts, poolBurnHash);
+                        if (burnOk == null) return (txResult, BaseBridgeService.NotYetOnBase);
+                        if (!burnOk.Value)
                             return (txResult, "Exit burn transaction could not be verified on Base.");
                     }
                 }
@@ -4903,7 +4906,7 @@ namespace VerifiedXCore.Services
                         // (deterministic); a live RPC answer must never decide block validity.
                         if (BridgeBurnEvidencePolicy.ShouldQueryBase(blockHeight, BaseBridgeService.IsBridgeConfigured))
                         {
-                            var (evOk, ev, evReason) = await BaseBridgeService.TryGetBurnEventAsync(exitBurnHash, vfxExit: false);
+                            var (evOk, ev, evReason) = await BaseBridgeService.TryGetBurnEventAsync(exitBurnHash, vfxExit: false, proposalReceipts);
                             if (!evOk || ev == null)
                                 return (txResult, $"Base burn transaction could not be verified: {evReason}");
                             if (ev.AmountSats != exitTotalSats)
@@ -4924,8 +4927,9 @@ namespace VerifiedXCore.Services
                         var votes = votesTok.ToObject<List<CasterConsensusVote>>();
                         if (votes == null || !BridgeCasterConsensus.TryVerifyVotes(votes, exitBurnHash, "BTC_EXIT"))
                             return (txResult, "Caster consensus votes invalid or insufficient for exit to BTC.");
-                        var burnOk = await BaseBridgeService.HasSuccessfulReceiptAsync(exitBurnHash);
-                        if (!burnOk)
+                        var burnOk = await ProposalReceipts.Legacy(proposalReceipts, exitBurnHash);
+                        if (burnOk == null) return (txResult, BaseBridgeService.NotYetOnBase);
+                        if (!burnOk.Value)
                             return (txResult, "Base burn transaction could not be verified.");
                     }
                 }
@@ -4939,7 +4943,7 @@ namespace VerifiedXCore.Services
             // A refund of a Base burn VFX cannot pay (Globals.BridgeBurnRefundHeight; not a transaction type before it).
             if (txRequest.TransactionType == TransactionType.VBTC_V2_BRIDGE_BURN_REFUND)
             {
-                var refundRefusal = await BridgeBurnRefundRules.RefusalAsync(txRequest, blockHeight ?? (Globals.LastBlock.Height + 1), blockHeight, blockTime);
+                var refundRefusal = await BridgeBurnRefundRules.RefusalAsync(txRequest, blockHeight ?? (Globals.LastBlock.Height + 1), blockHeight, blockTime, proposalReceipts);
                 if (refundRefusal != null)
                     return (txResult, refundRefusal);
             }
