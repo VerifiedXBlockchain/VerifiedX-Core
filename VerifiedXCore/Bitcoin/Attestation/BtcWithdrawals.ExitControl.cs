@@ -72,6 +72,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static bool ExitCancelledByHolder(string? burnHash, long height, LiteDatabase? db = null) =>
             ExitControlActive(height) && ExitControlOf(burnHash, db)?.Cancelled == true;
 
+        /// <summary>
+        /// Whether the chain has the rate a control asks for, or needs it no more: that rate or a higher one is recorded, or the
+        /// exit is cancelled, paid, or its burn refunded. Throws when the records cannot be read.
+        /// </summary>
+        internal static bool ExitRateStands(ExitControl asked)
+        {
+            var burn = BurnKey(asked.BurnHash);
+            return ExitControlOf(burn) is { } recorded && (recorded.Cancelled || recorded.FeeRate >= asked.FeeRate)
+                || VBTCBridgeRefundState.IsBurnRefunded(burn)
+                || VBTCBridgeBtcExitState.GetByBurnHash(burn) is { IsFailedRecord: false, IsComplete: true };
+        }
+
         /// <summary>The 32-byte digest the burner signs (as an EIP-191 message): keccak-256 of the control's text, on this chain.</summary>
         public static byte[] ExitControlDigest(string burnHash, string action, long feeRate) =>
             new Sha3Keccack().CalculateHash(Encoding.UTF8.GetBytes(
