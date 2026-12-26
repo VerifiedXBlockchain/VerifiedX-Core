@@ -366,6 +366,7 @@ namespace VerifiedXCore.Tests
         {
             var tx = UnlockOfAHeldLock(Enumerable.Range(0, Casters).Select(i => LegacyVote(i)).ToList());
             Globals.BridgeBurnBindingHeight = Height + 1;
+            var contract = (BaseBridgeService.ContractAddress, Globals.VBTCbContractAddress);
             var prior = (BaseBridgeService.BaseRpcUrl, BaseBridgeService.BaseRpcUrl2, BaseBridgeService.BaseRpcUrl3);
             using var provider = new FakeBaseRpc();
             using var release = new ManualResetEventSlim();
@@ -373,6 +374,8 @@ namespace VerifiedXCore.Tests
             try
             {
                 (BaseBridgeService.BaseRpcUrl, BaseBridgeService.BaseRpcUrl2, BaseBridgeService.BaseRpcUrl3) = (provider.Url, "", "");
+                BaseBridgeService.ContractAddress = "0x" + new string('a', 40);
+                Assert.True(BaseBridgeService.IsBridgeConfigured);
                 provider.On = (method, args) =>
                 {
                     if (method != "eth_getTransactionReceipt") return null;
@@ -404,6 +407,7 @@ namespace VerifiedXCore.Tests
             finally
             {
                 release.Set();
+                (BaseBridgeService.ContractAddress, Globals.VBTCbContractAddress) = contract;
                 (BaseBridgeService.BaseRpcUrl, BaseBridgeService.BaseRpcUrl2, BaseBridgeService.BaseRpcUrl3) = prior;
             }
         }
