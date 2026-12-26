@@ -53,6 +53,14 @@ namespace VerifiedXCore.Models.SmartContracts
         [JsonIgnore]
         public bool? NamedAVault { get; set; }
 
+        /// <summary>
+        /// Set on a summary of a copy only (SmartContractData.Summary), never stored or given: a phase of the contract has a date or a
+        /// height of its own, so the contract evolves by itself. As its code is read (EvolvingFeature.GetEvolveFeature), which goes by
+        /// those two; the copy's own IsDynamic is what its maker wrote there.
+        /// </summary>
+        [JsonIgnore, LiteDB.BsonIgnore]
+        public bool EvolvesByItself { get; set; }
+
         public class SmartContractData
         {
             public static LiteDB.ILiteCollection<SmartContractMain> GetSCs()
@@ -92,7 +100,7 @@ namespace VerifiedXCore.Models.SmartContracts
             /// <summary>Whether <paramref name="scUID"/> is an id a contract on the chain can have (<see cref="MaxChainIdBytes"/>).</summary>
             public static bool IdTheChainCanHold(string? scUID) => scUID != null && Encoding.UTF8.GetByteCount(scUID) <= MaxChainIdBytes;
 
-            /// <summary>A copy's record id, id, flags and the names of its features, without their texts.</summary>
+            /// <summary>A copy's record id, id, flags and the names of its features, without their texts, and whether it evolves by itself.</summary>
             public static SmartContractMain Summary(SmartContractMain sc) => new SmartContractMain
             {
                 Id = sc.Id,
@@ -104,6 +112,8 @@ namespace VerifiedXCore.Models.SmartContracts
                 TextsOnChain = sc.TextsOnChain,
                 NamedAVault = sc.NamedAVault,
                 Features = sc.Features?.Where(f => f != null).Select(f => new SmartContractFeatures { FeatureName = f.FeatureName }).ToList(),
+                EvolvesByItself = sc.Features?.FirstOrDefault(f => f?.FeatureName == FeatureName.Evolving)?.FeatureFeatures is System.Collections.IEnumerable phases
+                    && phases.OfType<EvolvingFeature>().Any(phase => phase.EvolveDate != null || phase.EvolveBlockHeight != null),
             };
 
             public static SmartContractMain? GetSmartContract(string smartContractUID)

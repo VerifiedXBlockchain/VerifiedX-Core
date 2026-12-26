@@ -535,21 +535,22 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A contract that evolves by itself is not in the minted list, nor in its count, whatever of its phases its entry has room for:
-        /// none, or only the first, which has no height of its own. The rest is taken by the address of a token's icon, which is given whole.
+        /// none, or only the first, which has no height of its own; and also where only the code in state says so, not the copy. The rest is taken by the address of a token's icon, which is given whole.
         /// </summary>
         [Theory]
-        [InlineData("GetMintedSmartContracts/1", 0)]
-        [InlineData("GetMintedSmartContracts/1/contract", 0)]
-        [InlineData("GetMintedSmartContracts/1", 1)]
-        [InlineData("GetMintedSmartContracts/1/contract", 1)]
-        public async Task AContractThatEvolvesByItself_IsNotInTheMintedList_WhereItsPhasesAreCut(string path, int phasesLeft)
+        [InlineData("GetMintedSmartContracts/1", 0, false)]
+        [InlineData("GetMintedSmartContracts/1/contract", 0, false)]
+        [InlineData("GetMintedSmartContracts/1", 1, false)]
+        [InlineData("GetMintedSmartContracts/1/contract", 1, false)]
+        [InlineData("GetMintedSmartContracts/1", 1, true)]
+        public async Task AContractThatEvolvesByItself_IsNotInTheMintedList_WhereItsPhasesAreCut(string path, int phasesLeft, bool theCopySaysSo)
         {
             var phases = Phases(true);
             var first = ((JArray)phases[0].FeatureFeatures)[0]!;
             (first["IsDynamic"], first["EvolveBlockHeight"]) = (false, null);
             var token = new SmartContractFeatures { FeatureName = FeatureName.Token, FeatureFeatures = new TokenFeature { TokenName = "Token", TokenTicker = "TKN", TokenSupply = 1, TokenImageURL = "https://example.org/icon.png" } };
             var ordinary = Hold(1, false, false, null);
-            var uid = Hold(2, false, true, _ => Computing(VbtcTestContracts.BuildContractData($"{2:x32}:1700000000", Owner, phases.Prepend(token).ToList()), "TokenImageURL", new string('u', phasesLeft == 0 ? 6_379 : 6_370), 6));
+            var uid = Hold(2, false, theCopySaysSo, _ => Computing(VbtcTestContracts.BuildContractData($"{2:x32}:1700000000", Owner, phases.Prepend(token).ToList()), "TokenImageURL", new string('u', phasesLeft == 0 ? 6_379 : 6_370), 6));
             var entry = SmartContractMain.ReadStored(SmartContractStateTrei.GetSmartContractState(uid));
             Assert.Equal(new[] { false, true }, Assert.IsType<List<EvolvingFeature>>(entry.Features![1].FeatureFeatures).Select(p => p.IsDynamic));
             ContractListEntry.Fit(entry);
@@ -685,6 +686,73 @@ namespace VerifiedXCore.Tests
             Assert.True(held < 120_000_000, $"{held}"); // some 50 MB of it is the server this test starts
             Assert.Equal(409, (int)answer!["Count"]!);
             Assert.Equal(Enumerable.Reverse(page), answer["Results"]!.Select(r => (string)r["SmartContractUID"]!));
+        }
+
+        /// <summary>
+        /// A wallet that minted 180 contracts, a third of which evolve by themselves: each page of its minted list runs the code of the nine it
+        /// shows, and the pages together give the others once each, newest first, under the same count.
+        /// </summary>
+        [Theory]
+        [InlineData("")]
+        [InlineData("/contract")]
+        public async Task TheMintedList_RunsTheCodeOfItsPageOnly(string search)
+        {
+            var uids = Enumerable.Range(1, 180).Select(i => Hold(i, false, i % 3 == 0, null)).ToList();
+            var expected = uids.Where((_, i) => (i + 1) % 3 != 0).Reverse().ToList();
+            var listed = new List<string>();
+
+            foreach (var page in new[] { 1, 2, 14 })
+            {
+                JObject? answer = null;
+                var runs = await RunsOfCode(async () => answer = await List($"/scapi/SCV1/GetMintedSmartContracts/{page}{search}"));
+
+                var results = answer!["Results"]!.Select(r => (string)r["SmartContractUID"]!).ToList();
+                Assert.Equal(expected.Skip((page - 1) * 9).Take(9), results);
+                Assert.Equal(120, (int)answer["Count"]!);
+                Assert.Equal(results.Count, runs);
+            }
+            var past = await List($"/scapi/SCV1/GetMintedSmartContracts/15{search}");
+            Assert.Equal(0, (int)past["Count"]!);
+            Assert.Empty(past["Results"]!);
+        }
+
+        /// <summary>
+        /// Whether a contract evolves by itself is taken from the wallet's copy as its code tells it: by a date or a height a phase has, whatever
+        /// the one who minted it wrote as IsDynamic. The list has just those whose code, as it is read, says they do not.
+        /// </summary>
+        [Fact]
+        public async Task TheMintedList_TakesFromTheCopyWhatTheCodeSays()
+        {
+            var second = new (bool IsDynamic, DateTime? Date, long? Height)[]
+            {
+                (false, null, null), (true, null, null), (true, new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc), null), (false, new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc), null),
+                (true, null, 10), (false, null, 10), (false, null, 0),
+            };
+            var expected = new List<string>();
+            foreach (var (phase, i) in second.Select((phase, i) => (phase, i + 1)))
+            {
+                var uid = $"{i:x32}:1700000000";
+                List<EvolvingFeature> Minted() => new[] { 1, 2 }.Select(state => new EvolvingFeature
+                {
+                    EvolutionState = state, Name = $"Phase {state}", Description = "a phase", IsDynamic = phase.IsDynamic, IsCurrentState = state == 1,
+                    EvolveDate = state == 2 ? phase.Date : null, EvolveBlockHeight = state == 2 ? phase.Height : null,
+                }).ToList();
+                Hold(i, false, false, _ => VbtcTestContracts.BuildContractData(uid, Owner, new() { new() { FeatureName = FeatureName.Evolving, FeatureFeatures = JArray.FromObject(Minted()) } }));
+                var copies = SmartContractMain.SmartContractData.GetSCs();
+                var copy = copies.FindOne(x => x.SmartContractUID == uid);
+                copy.Features = new() { new() { FeatureName = FeatureName.Evolving, FeatureFeatures = Minted() } }; // as the wallet that minted it keeps it
+                Assert.True(copies.Update(copy));
+                var code = SmartContractMain.ReadStored(SmartContractStateTrei.GetSmartContractState(uid));
+                if (!((List<EvolvingFeature>)code.Features![0].FeatureFeatures).Any(p => p.IsDynamic)) expected.Insert(0, uid);
+            }
+            Assert.Equal(2, expected.Count);
+
+            JObject? answer = null;
+            var runs = await RunsOfCode(async () => answer = await List("/scapi/SCV1/GetMintedSmartContracts/1"));
+
+            Assert.Equal(expected, answer!["Results"]!.Select(r => (string)r["SmartContractUID"]!));
+            Assert.Equal(expected.Count, (int)answer["Count"]!);
+            Assert.Equal(expected.Count, runs);
         }
 
         /// <summary>

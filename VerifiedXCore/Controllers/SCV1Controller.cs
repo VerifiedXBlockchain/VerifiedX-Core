@@ -375,8 +375,7 @@ namespace VerifiedXCore.Controllers
             {
                 List<SmartContractMain> scs = new List<SmartContractMain>();
                 List<SmartContractMain> scMainList = new List<SmartContractMain>();
-                List<SmartContractMain> scEvoMainList = new List<SmartContractMain>();
-                ConcurrentBag<SmartContractMain> resultCollection = new ConcurrentBag<SmartContractMain>();
+                var resultCollection = new ConcurrentBag<(long Id, SmartContractHolding State)>();
 
                 if (search != "" && search != "~")
                 {
@@ -399,37 +398,30 @@ namespace VerifiedXCore.Controllers
 
                 foreach (var sc in scs)
                 {
-                    var scStateTrei = SmartContractStateTrei.GetSmartContractHolding(sc.SmartContractUID);
-                    if (scStateTrei != null)
+                    // One that evolves by itself is not listed. The wallet's copy has its phases, so no code is run to pick the page.
+                    if (!sc.EvolvesByItself && SmartContractStateTrei.GetSmartContractHolding(sc.SmartContractUID) is { } scState)
+                        resultCollection.Add((sc.Id, scState));
+                }
+
+                var minted = resultCollection.ToList();
+                var page = PageOf(minted, pageNumber);
+                var count = page.Count > 0 ? minted.Count : 0;
+
+                foreach (var (id, scState) in page)
+                {
+                    var scMain = ReadForList(scState, out var isDynamic);
+                    // The code in state is what counts: another version can have been written over the one the wallet minted.
+                    if (scMain.Features == null || isDynamic)
                     {
-                        var scMain = ReadForList(scStateTrei, out var isDynamic);
-                        scMain.SmartContractUID = scStateTrei.SmartContractUID; // the chain's id, which the code need not give
-                        if (scMain.Features != null)
-                        {
-                            scMain.Id = sc.Id;
-                            if (!isDynamic)
-                                resultCollection.Add(scMain);
-                        }
+                        count--;
+                        continue;
                     }
+                    scMain.SmartContractUID = scState.SmartContractUID; // the chain's id, which the code need not give
+                    scMain.Id = id;
+                    scMainList.Add(scMain);
                 }
 
-                scMainList = resultCollection.ToList();
-
-                var scscMainListCount = scMainList.Count();
-
-                scMainList = PageOf(scMainList, pageNumber);
-
-                if (scMainList.Count() > 0)
-                {
-                    var orderedMainList = scMainList.OrderByDescending(x => x.Id).ToList();
-                    var json = JsonConvert.SerializeObject(new { Count = scscMainListCount, Results = orderedMainList });
-                    output = json;
-                }
-                else
-                {
-                    var json = JsonConvert.SerializeObject(new { Count = 0, Results = scMainList });
-                    output = json;
-                }
+                output = JsonConvert.SerializeObject(new { Count = count, Results = scMainList.OrderByDescending(x => x.Id).ToList() });
             }
             catch (Exception ex)
             {
