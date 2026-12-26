@@ -43,7 +43,7 @@ namespace VerifiedXCore.Tests
             ["Models/HDWallet.cs"] = 4,
             ["Models/ReserveAccount.cs"] = 5,
             ["Models/SmartContractStateTrei.cs"] = 4,
-            ["Models/SmartContracts/SmartContractMain.cs"] = 3,
+            ["Models/SmartContracts/SmartContractMain.cs"] = 4,
             ["Models/TopicTrei.cs"] = 2,
             ["Models/Vote.cs"] = 1,
             ["P2P/P2PBeaconServer.cs"] = 3,

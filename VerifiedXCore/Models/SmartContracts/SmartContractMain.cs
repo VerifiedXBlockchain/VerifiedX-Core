@@ -130,14 +130,16 @@ namespace VerifiedXCore.Models.SmartContracts
 
             /// <summary>
             /// Notes on the copy with the record id <paramref name="id"/> what the contract's code in state, last changed at <paramref name="changedAt"/>,
-            /// says of its phases. In place, one update of the store: whatever else is written to the copy meanwhile stays.
+            /// says of its phases.
             /// </summary>
             internal static void NotePhases(long id, long changedAt, bool evolvesByItself) =>
-                GetSCs().UpdateManySafe(x => new SmartContractMain { PhasesAskedAt = changedAt, EvolvesByItself = evolvesByItself }, x => x.Id == id);
+                Note(id, x => new SmartContractMain { PhasesAskedAt = changedAt, EvolvesByItself = evolvesByItself });
 
-            /// <summary>Notes on the copy with the record id <paramref name="id"/> whether the chain's code makes the contract a vault's, as <see cref="NotePhases"/> does.</summary>
-            internal static void NoteVault(long id, bool ofAVault) =>
-                GetSCs().UpdateManySafe(x => new SmartContractMain { OfAVault = ofAVault }, x => x.Id == id);
+            /// <summary>Notes on the copy with the record id <paramref name="id"/> whether the chain's code makes the contract a vault's.</summary>
+            internal static void NoteVault(long id, bool ofAVault) => Note(id, x => new SmartContractMain { OfAVault = ofAVault });
+
+            /// <summary>Writes the fields <paramref name="set"/> names over those of the wallet's copy, in one update of the store: whatever else is written to the copy meanwhile stays.</summary>
+            private static void Note(long id, System.Linq.Expressions.Expression<Func<SmartContractMain, SmartContractMain>> set) => GetSCs().UpdateManySafe(set, x => x.Id == id);
 
             public static SmartContractMain? GetSmartContract(string smartContractUID)
             {
