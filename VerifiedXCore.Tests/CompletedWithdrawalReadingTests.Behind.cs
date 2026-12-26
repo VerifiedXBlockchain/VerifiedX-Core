@@ -361,6 +361,81 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Left, await OwnerNeeds(0.9M, _vault)); // (the coin is in the vault there, and counts as such)
         }
 
+        /// <summary>
+        /// This machine's clock is set back by an hour, after a history was given or after it was noticed that the server was put back. What the server said before that still does
+        /// not count, and what it says since does.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task PutBack_IsNotToldByTheClock(bool historyBefore)
+        {
+            var withdrawal = Withdrawal(10, 100);
+            Completed(withdrawal);
+            _server.Balance = 90_000_000;
+            await Probe(_server);
+            if (historyBefore)
+            {
+                _server.Body = _ => null;
+                Assert.Equal(NotVerified, await OwnerNeeds(0.9M, _vault)); // there is a history, and the withdrawal could not be read
+                _server.Body = null;
+                AnHourBack();
+            }
+            _server.Tip = 980;
+            _server.Confirm(withdrawal.Txid, historyBefore ? 0 : 80);
+            if (historyBefore) _server.Balance = 100_000_000;
+            await Probe(_server);
+            if (!historyBefore) AnHourBack();
+            Assert.Equal(historyBefore ? NotVerified : Left, await OwnerNeeds(0.95M, _vault));
+            Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
+
+            // (What was noted until now is an hour ahead then.)
+            static void AnHourBack()
+            {
+                var hidden = BindingFlags.Static | BindingFlags.NonPublic;
+                var histories = (Dictionary<string, DepositHistory>)typeof(DepositBalanceLookup).GetField("_histories", hidden)!.GetValue(null)!;
+                foreach (var (address, history) in histories.ToList()) histories[address] = history with { AtUtc = history.AtUtc.AddHours(1) };
+                foreach (var blocks in ((System.Collections.IDictionary)typeof(CompletedWithdrawalConfirmation).GetField("_blocksOf", hidden)!.GetValue(null)!).Values)
+                    foreach (var time in blocks!.GetType().GetFields().Where(f => f.FieldType == typeof(DateTime)))
+                        time.SetValue(blocks, ((DateTime)time.GetValue(blocks)!).AddHours(1));
+            }
+        }
+
+        /// <summary>Two servers are known to have the withdrawal. The one asked for the balance is put back meanwhile: the other is asked then, and the owner need not try again.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task WhenOneIsPutBack_TheOtherThatHasThemIsAsked(bool fillsABlock)
+        {
+            var withdrawal = Withdrawal(10, 10);
+            Completed(withdrawal);
+            (_server.Balance, _server.NoHistory) = (90_000_000, true);
+            using var other = new BitcoinServer(_server) { NoHistory = true };
+            foreach (var order in new[] { new[] { other, _server }, new[] { _server, other } }) // (each is asked once, and has it)
+            {
+                Use(order);
+                await Probe(order);
+                HalfAMinuteLater();
+                Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
+                ElectrumServerPool.ReportFailure(order[0].Settings, "for a moment");
+                HalfAMinuteLater();
+                Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
+                (order[0].Settings.CooldownUntilUtc, order[0].Settings.FailCount) = (DateTime.MinValue, 0);
+            }
+            HalfAMinuteLater();
+            _server.AfterAnswer = method =>
+            {
+                if (method != "blockchain.scripthash.get_balance") return;
+                _server.AfterAnswer = null;
+                (_server.Tip, _server.Balance) = (980, 100_000_000);
+                _server.Confirm(withdrawal.Txid, 0);
+                SaidLastBlock(_server.Settings.Label, 980);
+            };
+            using var pass = fillsABlock ? ElectrumCheckScope.Enter(ElectrumCheckMode.BlockProposal) : null;
+            Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
+            Assert.Null(_server.AfterAnswer);
+        }
+
         /// <summary>One look serves several transactions. When a withdrawal is found gone in between, the balance it has from before that is asked for again.</summary>
         [Fact]
         public async Task ABalanceOfTheSameLook_FromBeforeTheWithdrawalWasFound_IsAskedForAgain()

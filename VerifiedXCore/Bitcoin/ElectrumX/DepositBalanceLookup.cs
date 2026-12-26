@@ -13,9 +13,10 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
 
     /// <summary>
     /// The transactions of one address, those that pay it and those that spend its coins, as one server has them: the txid (lower
-    /// case) with the height of its block, 0 or less while it is in none.
+    /// case) with the height of its block, 0 or less while it is in none. With <paramref name="PutBacks"/>, how often servers had been put back when it was
+    /// asked for (<see cref="CompletedWithdrawalConfirmation.PutBackSince"/>).
     /// </summary>
-    public sealed record DepositHistory(string Server, DateTime AtUtc, int? TipHeight, IReadOnlyDictionary<string, int> Heights)
+    public sealed record DepositHistory(string Server, DateTime AtUtc, int? TipHeight, IReadOnlyDictionary<string, int> Heights, long PutBacks = 0)
     {
         /// <summary>Of a text that is no address on this network: nothing can pay it.</summary>
         public static readonly DepositHistory None = new(string.Empty, DateTime.MinValue, null, new Dictionary<string, int>());
@@ -166,7 +167,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         /// The transactions of an address from the best server that gives them, remembered as long as a balance is. Null when none does:
         /// a server gives no history that is longer than it allows (500 transactions with some, 10,000 or more with most). One is asked
         /// after the other: a history can be long, and of several at once all but the first would be read for nothing. A second
-        /// opinion (asked for anew, without a server) is not remembered, nor is one of a server that was put back to an earlier state since it was asked.
+        /// opinion (asked for anew, without a server) is not remembered, and one of a server that was put back to an earlier state since it was asked is not taken again.
         /// </summary>
         /// <param name="allowance">What each question counts in. When it is used up nobody else is asked: <see cref="DepositHistory.NoAnswer"/>.</param>
         /// <param name="exclude">Labels of servers not to ask.</param>
@@ -179,7 +180,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             if (!bypassCache)
                 lock (_histories)
                     if (_histories.TryGetValue(address, out var kept) && IsRecent(kept.AtUtc) && candidates.Any(s => s.Label == kept.Server)
-                        && !CompletedWithdrawalConfirmation.PutBackSince(kept.Server, kept.AtUtc))
+                        && !CompletedWithdrawalConfirmation.PutBackSince(kept.Server, kept.PutBacks))
                         return kept;
 
             lock (_histories)
@@ -190,7 +191,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             {
                 if (silent == MostSilent || allowance is { Another: false })
                     return DepositHistory.NoAnswer;
-                var (bytes, heard, from, askedAt) = (0, false, Environment.TickCount64, DateTime.UtcNow);
+                var (bytes, heard, from, putBacks) = (0, false, Environment.TickCount64, CompletedWithdrawalConfirmation.PutBacks);
                 var (ok, rows) = await ElectrumServerPool.AttemptAsync(server, async c =>
                 {
                     try { return await c.GetHistory(destination); }
@@ -198,14 +199,14 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                 });
                 allowance?.TookAHistory(bytes, Environment.TickCount64 - from);
                 if (ok)
-                    return Keep(address, server, rows, remember: (!bypassCache || exclude.Length == 0) && !CompletedWithdrawalConfirmation.PutBackSince(server.Label, askedAt));
+                    return Keep(address, server, rows, putBacks, remember: !bypassCache || exclude.Length == 0);
                 Refused(address, server.Label);
                 if (!heard) silent++; // it did not say no, nor begin one that is longer than is read here
             }
             return null;
         }
 
-        private static DepositHistory Keep(string address, ClientSettings server, List<Results.BlockchainScripthashGetHistoryResult> rows, bool remember)
+        private static DepositHistory Keep(string address, ClientSettings server, List<Results.BlockchainScripthashGetHistoryResult> rows, long putBacks, bool remember)
         {
             var heights = new Dictionary<string, int>(StringComparer.Ordinal);
             foreach (var tx in rows)
@@ -214,7 +215,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                 if (tx?.TxHash?.ToLowerInvariant() is { } txid)
                     heights[txid] = Math.Max(tx.Height, heights.GetValueOrDefault(txid, int.MinValue));
             }
-            var history = new DepositHistory(server.Label, DateTime.UtcNow, server.TipHeight, heights);
+            var history = new DepositHistory(server.Label, DateTime.UtcNow, server.TipHeight, heights, putBacks);
             if (!remember)
                 return history;
             lock (_histories)

@@ -144,7 +144,7 @@ namespace VerifiedXCore.Tests
         {
             foreach (var server in Globals.ClientSettings)
                 foreach (var (txid, facts) in _chain)
-                    if (facts is { Confirmations: > 0 }) Found(server.Label, txid, DateTime.MinValue, CacheAfterConfirmations, DateTime.UtcNow);
+                    if (facts is { Confirmations: > 0 }) Found(server.Label, txid, DateTime.MinValue, CacheAfterConfirmations, PutBacks);
         }
 
         // ── The rule, through the production entry point ───────────────────────────────────────────────────

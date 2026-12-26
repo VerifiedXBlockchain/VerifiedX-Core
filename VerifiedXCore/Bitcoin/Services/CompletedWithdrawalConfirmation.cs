@@ -137,7 +137,8 @@ namespace VerifiedXCore.Bitcoin.Services
         private sealed class Blocks
         {
             public int Highest;
-            public DateTime PutBackUtc;
+            /// <summary>Which of all that were noticed was the last time it was put back to an earlier state. None: 0.</summary>
+            public long PutBack;
             public readonly ConcurrentDictionary<uint256, (DateTime AtUtc, int Confirmations)> Withdrawals = new();
         }
         private static readonly ConcurrentDictionary<string, Blocks> _blocksOf = new(StringComparer.Ordinal);
@@ -328,7 +329,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 of[given.Server] = given.AtUtc;
                 CountAsThere(gone.Where(w => given.Heights.GetValueOrDefault(w.Txid) < 1));
                 foreach (var (txid, _) in gone)
-                    Found(given.Server, txid, given.AtUtc, given.Heights.GetValueOrDefault(txid) is var height and > 0 ? Math.Max(1, (given.TipHeight ?? 0) - height + 1) : 0, check.History.BegunUtc);
+                    Found(given.Server, txid, given.AtUtc, given.Heights.GetValueOrDefault(txid) is var height and > 0 ? Math.Max(1, (given.TipHeight ?? 0) - height + 1) : 0, check.History.PutBacks);
             }
             (check.History.MayHaveLeft, check.History.Of) = (mayHaveLeft, of.Count > 0 ? of : null);
             return notCounted;
@@ -359,23 +360,32 @@ namespace VerifiedXCore.Bitcoin.Services
                     return true;
                 }
                 blocks.Withdrawals.Clear();
-                (blocks.Highest, blocks.PutBackUtc) = (height, DateTime.UtcNow);
+                blocks.Highest = height;
+                lock (_blocksOf)
+                {
+                    Volatile.Write(ref blocks.PutBack, _putBacks + 1); // (first: who reads the number from now on finds it there)
+                    Volatile.Write(ref _putBacks, _putBacks + 1);
+                }
                 return false;
             }
         }
 
-        /// <summary>Whether it was noticed after this time that a server was put back to an earlier state. Then nothing it said until then goes with a balance it gives.</summary>
-        internal static bool PutBackSince(string server, DateTime utc) => _blocksOf.GetValueOrDefault(server) is { } blocks && blocks.PutBackUtc > utc;
+        private static long _putBacks;
+        /// <summary>How often it was noticed by now that a server was put back to an earlier state. It tells before from after, which a clock that is set does not.</summary>
+        internal static long PutBacks => Volatile.Read(ref _putBacks);
+
+        /// <summary>Whether it was noticed that a server was put back since there were so many <see cref="PutBacks"/>. Then nothing it said until then goes with a balance it gives.</summary>
+        internal static bool PutBackSince(string server, long putBacks) => _blocksOf.GetValueOrDefault(server) is { } blocks && Volatile.Read(ref blocks.PutBack) > putBacks;
 
         /// <summary>
         /// Remembers what was found in a server's blocks (<see cref="Blocks"/>), unless it was put back since the look at the vault began. One that is deep keeps its
         /// first time: the balances since then are without it.
         /// </summary>
-        internal static void Found(string server, string txid, DateTime atUtc, int confirmations, DateTime begunUtc)
+        internal static void Found(string server, string txid, DateTime atUtc, int confirmations, long putBacks)
         {
             var blocks = _blocksOf.GetOrAdd(server, _ => new());
             lock (blocks)
-                if (begunUtc >= blocks.PutBackUtc)
+                if (blocks.PutBack <= putBacks)
                     blocks.Withdrawals.AddOrUpdate(HashOf(txid), (atUtc, confirmations), (_, known) =>
                         known.AtUtc > atUtc || Math.Min(known.Confirmations, confirmations) >= CacheAfterConfirmations ? known : (atUtc, confirmations));
         }
@@ -438,7 +448,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (await ConfirmationsAsync(txid, check.Allowance).ConfigureAwait(false) is not { } confirmations)
                     return false;
                 var now = DateTime.UtcNow;
-                Found(Server.Label, txid, now, confirmations, check.History.BegunUtc);
+                Found(Server.Label, txid, now, confirmations, check.History.PutBacks);
                 Take(_notAsked.Dequeue(), now, confirmations);
                 return true;
             }
