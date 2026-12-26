@@ -635,22 +635,14 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>Names counted over sessions at once before finished minutes are dropped.</summary>
         private const int AcrossSessionsBeforePruning = 4096;
 
-        /// <summary>Whether each address read holds a locked bond, and at what tip: read again when the tip moves.</summary>
-        private static readonly Dictionary<string, (long Height, bool Bonded)> _bonded = new(StringComparer.Ordinal);
+        /// <summary>Whether each address read holds a locked bond (a bool), read again when another block is the tip and once a block's state is applied.</summary>
+        private static readonly VerifiedXCore.Data.PerTipCache<object> _bonded = new();
 
-        private static bool Bonded(string signer)
+        internal static bool Bonded(string signer)
         {
-            var height = Globals.LastBlock?.Height ?? 0;
-            lock (_bonded)
-                if (_bonded.TryGetValue(signer, out var known) && known.Height == height) return known.Bonded;
+            if (_bonded.Get(signer, out var readAt) is bool known) return known;
             var bonded = FrostConnectionLimits.HoldsLockedBondOrFalse(signer);
-            lock (_bonded)
-            {
-                // Answers read at an earlier tip are dropped first; while the table is full of this tip's, a new one is not kept.
-                if (_bonded.Count >= AcrossSessionsBeforePruning)
-                    foreach (var old in _bonded.Where(b => b.Value.Height != height).Select(b => b.Key).ToList()) _bonded.Remove(old);
-                if (_bonded.Count < AcrossSessionsBeforePruning) _bonded[signer] = (height, bonded);
-            }
+            _bonded.Put(signer, bonded, readAt);
             return bonded;
         }
 
@@ -996,6 +988,6 @@ namespace VerifiedXCore.Bitcoin.FROST
         internal static int SourcesForTests() { lock (_failed) return _failed.Count; }
 
         /// <summary>Tests only.</summary>
-        internal static void Clear() { lock (_failed) { _failed.Clear(); _withAddressParts.Clear(); _addressParts = 0; } _checksThrough.Clear(); _keyEndpoints.Clear(); _bySession.Clear(); lock (_acrossSessions) { _acrossSessions.Clear(); _acrossPrunedAtMs = null; } lock (_bonded) _bonded.Clear(); }
+        internal static void Clear() { lock (_failed) { _failed.Clear(); _withAddressParts.Clear(); _addressParts = 0; } _checksThrough.Clear(); _keyEndpoints.Clear(); _bySession.Clear(); lock (_acrossSessions) { _acrossSessions.Clear(); _acrossPrunedAtMs = null; } _bonded.Clear(); }
     }
 }
