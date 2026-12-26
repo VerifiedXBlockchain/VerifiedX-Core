@@ -228,8 +228,9 @@ namespace VerifiedXCore.Services
         /// Globals.KeyHoldersBySeatHeight it names nobody it heard in the last <see cref="SilentForKeysBlocks"/>. Blocks may carry what nodes
         /// said that were cut off for a part of the window, and not that they took it back, and a few of those together would be enough.
         /// For its keys a seat is named only by a node that was listening for all of that time, or that named it for this change
-        /// point before it started again; and only once its next regular heartbeat is overdue (<see cref="HeartbeatOverdueBlocks"/>): one
-        /// that cannot vote yet is heard by its heartbeats alone, and the last may have been mined just before the window.
+        /// point before it started again; and only once blocks carried nothing of it for as long, and its next regular heartbeat is overdue
+        /// (<see cref="HeartbeatOverdueBlocks"/>): one that cannot vote yet is heard by its heartbeats alone. This node may never have seen the last
+        /// wait, and when the next one reaches nobody it is an hour before the seat sends another.
         /// For the keys alone any transaction of a seat that waited in this node's mempool is a sign of life. Never for a suspension:
         /// somebody may still send from the wallet of a validator that is gone.
         /// </summary>
@@ -256,7 +257,7 @@ namespace VerifiedXCore.Services
                 && !(forKeys && (Since(VoteSeen, m, quietFrom) || Since(LifeSeen, m, quietFrom)))
                 && ValidatorSeats.Row(m) is { State: SeatState.Seat } row
                 && (ValidatorSeats.QuietAt(row, changePoint) ? hearsMost
-                    : ValidatorSeats.QuietForItsKeysAt(row, changePoint) && height - row.LastSignOfLifeHeight > HeartbeatOverdueBlocks && !Since(SentSeen, m, quietFrom)
+                    : ValidatorSeats.QuietForItsKeysAt(row, changePoint) && row.LastSignOfLifeHeight < Math.Min(quietFrom, height - HeartbeatOverdueBlocks) && !Since(SentSeen, m, quietFrom)
                         && (_listeningFrom <= quietFrom || named.Contains(m)))).ToHashSet(StringComparer.Ordinal);
 
             string? notVoting = null;

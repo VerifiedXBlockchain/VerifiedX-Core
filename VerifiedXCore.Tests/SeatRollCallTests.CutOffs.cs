@@ -195,6 +195,38 @@ namespace VerifiedXCore.Tests
         });
 
         /// <summary>
+        /// Four of sixteen seats cannot vote yet, so the others hear them by their heartbeats alone. Each misses the sending of one, off the net for some
+        /// minutes, one seat after the other: that heartbeat reaches nobody, and holds the next one back until it lapses after an hour. Four dishonest seats
+        /// have the committee, name the four, and leave their later heartbeats out of blocks. Nobody else names them, as a block carried one within the
+        /// last 1,100 blocks, whether or not a node ever saw that one wait.
+        /// </summary>
+        [Fact]
+        public Task SeatsThatMissTheSendingOfOneHeartbeat_KeepTheirKeys() => OnMainnetsClock(16, async () =>
+        {
+            const long cp = 5_400;
+            var (four, honest, voteless) = (_seats.Take(4).ToList(), _seats.Skip(4).Take(8).ToList(), _seats.Skip(12).ToList());
+            var last = voteless.Select((s, i) => (s.Address, At: cp - 1_010 - 40 * i)).ToDictionary(x => x.Address, x => x.At);
+            Key("aa", _seats, FrostDkgAttestation.PairThreshold(16));
+            foreach (var s in voteless) TakeItsVote(s);
+            SeatRollCallService.WaitingLife = () => voteless.Where(s => Globals.LastBlock.Height >= last[s.Address] + VBTCValidatorHeartbeatService.HEARTBEAT_TX_INTERVAL + 360)
+                .Select(s => s.Address).ToArray();
+            for (var h = Globals.LastBlock.Height + 1; h < cp; h++)
+            {
+                var txs = voteless.Where(s => h == last[s.Address] || (h < cp - 1_500 && h % 500 == 100)).Select(s => Life(s)).ToList();
+                if (h % 500 == 210) txs.AddRange(four.Select(s => Life(s, rollCall: h > cp - 1_000 ? Naming(voteless, cp) : null)));
+                await FinalityVoteService.StepAsync();
+                if (h > cp - 2_500 && FinalityVoteService.TargetEpochAt(h - 1) is var target && h - 1 == Opens(target))
+                    foreach (var v in four.Concat(honest).Select(s => Vote(s, Finality.LastJustified()!.Epoch, target))) FinalityVotePool.Receive(v.Vote.Text, v.Signature);
+                if (h == cp - 300) txs.AddRange(honest.Select(s => OwnHeartbeat(s, h)));
+                await Apply(h, txs.ToArray());
+            }
+            Assert.All(honest, s => Assert.Null(ValidatorSeats.Row(s.Address)!.RollCallSilent));
+            await Through(cp + 101);
+            Assert.Empty(SilentAt(cp));
+            Assert.Equal(16, KeyRow("aa").HealthyHolders);
+        });
+
+        /// <summary>
         /// Three of sixteen seats are away. No block carries the last each was heard by: a heartbeat of one that cannot vote yet and a payment of
         /// another waited in the mempools just before the window opened, and the third voted. A node names a seat only once 1,100 blocks have
         /// passed since, and counts a vote from the block it was cast at, however late it was passed on.
