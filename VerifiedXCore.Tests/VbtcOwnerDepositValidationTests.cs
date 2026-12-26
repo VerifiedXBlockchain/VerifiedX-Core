@@ -319,6 +319,42 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(0M, SameBlockDebitGuard.PolicyBalance(ownerKey)); // ledger alone (none here)
         }
 
+        /// <summary>
+        /// An owner's second debit of a vault is judged beside the one that waits, by what the owner has. A store with no room at that moment
+        /// says nothing of that: at admission there is no verdict, and the transaction is taken when it comes again. A block proposal goes on
+        /// without it.
+        /// </summary>
+        [Fact]
+        public async Task DebitGuard_ABalanceThisNodeCouldNotRead_IsNoOverspend()
+        {
+            Globals.ValidatorAddress = "xValidator";
+            using var electrum = new FakeElectrum(("a", true, 1M));
+            var (waiting, tx) = (OwnerTransfer(0.2M), OwnerTransfer(0.5M));
+            TransactionData.GetPool().InsertSafe(waiting);
+            foreach (var mode in new[] { ElectrumCheckMode.PeerAdmission, ElectrumCheckMode.LocalSubmit })
+                using (ElectrumCheckScope.Enter(mode))
+                {
+                    using (new FullStoreTests.Full(DbContext.DB_VBTCWithdrawalRequests))
+                    {
+                        var fault = await Assert.ThrowsAsync<NodeStateFaultException>(() => TransactionData.DoubleSpendReplayCheck(tx));
+                        Assert.Contains("could not be read on this node", fault.Message);
+                        var (refused, added) = await TransactionData.AdmitSubmitted(tx, () => Task.FromResult<string?>(null));       // a raw route
+                        Assert.Contains("could not check it", refused);
+                        Assert.False(added);
+                        Assert.Null(TransactionData.GetPool().FindOne(t => t.Hash == tx.Hash));
+                    }
+                    Assert.False(await TransactionData.DoubleSpendReplayCheck(tx));
+                    Assert.True(await TransactionData.DoubleSpendReplayCheck(OwnerTransfer(1.5M)));
+                }
+
+            using (ElectrumCheckScope.Enter(ElectrumCheckMode.BlockProposal))
+            {
+                using (new FullStoreTests.Full(DbContext.DB_VBTCWithdrawalRequests))
+                    Assert.Equal(waiting.Hash, Assert.Single(TransactionData.ClosingPasses(new List<Transaction> { waiting, tx })).Hash);
+                Assert.Equal(2, TransactionData.ClosingPasses(new List<Transaction> { waiting, tx }).Count);
+            }
+        }
+
         [Fact]
         public async Task BlockBuilding_KeepsAnUnverifiableTransactionInTheMempool()
         {

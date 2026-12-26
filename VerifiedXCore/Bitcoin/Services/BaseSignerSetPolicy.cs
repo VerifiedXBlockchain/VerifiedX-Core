@@ -353,6 +353,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <see cref="Globals.SeatSuspendedExitBlocks"/> at the latest, and goes then. One that is not in the number of seats meanwhile
         /// (<see cref="UncountedAt"/>) does not come on until it is again, and <see cref="BySignaturesV6"/> says when it makes room.
         /// </para>
+        /// A new seat that evidence has ejected since the change point (<see cref="EjectionsAt"/>) does not come on: it would only be taken off again.
         /// </summary>
         public static ChangeV6 ChangeTo(long changePoint, IEnumerable<string> target, IEnumerable<string> contract, string drawSeed,
             IEnumerable<string>? pendingRemoval = null, IReadOnlyDictionary<string, (string PublicKey, string IPAddress)>? contacts = null)
@@ -361,7 +362,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var have = new HashSet<string>(contract.Select(a => a.ToLowerInvariant()), StringComparer.Ordinal);
             var floor = FloorV6(changePoint);
             var uncounted = floor == null ? new List<string>() : UncountedAt(changePoint, contacts);
-            var adds = want.Except(have).Except(uncounted).OrderBy(a => a, StringComparer.Ordinal).ToList();
+            var adds = want.Except(have).Except(uncounted).Except(EjectionsAt(Globals.LastBlock?.Height ?? -1).Keys).OrderBy(a => a, StringComparer.Ordinal).ToList();
             var removes = have.Except(want).OrderBy(a => a, StringComparer.Ordinal).ToList();
             var alsoLeaving = (pendingRemoval ?? Enumerable.Empty<string>()).Select(a => (a ?? "").Trim().ToLowerInvariant()).Where(have.Contains).Distinct().ToList();
             // From the Base list rule a change keeps at least FloorV6 of the validators already on the contract, a pending
@@ -411,7 +412,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// until enough of them sign, or another seat comes or goes. Which ones is drawn, and nothing else counts: not who is there
         /// at that moment, or a silent group could wait for one at which others are not.</item>
         /// <item>Then one that is due to leave stays where the list needs no more signatures with it and is harder to block: a list of 9 for one
-        /// of 8. That costs nothing, even if it signs nothing.</item>
+        /// of 8. That costs nothing, even if it signs nothing. Never one that goes anyway, ejected by evidence or in a pending removal, and
+        /// which one is drawn by the newest change point at which one left (<see cref="LeaversSeedV6"/>): that block comes after it asked to leave.</item>
         /// <item>If a validator is due to leave and so neither it nor anybody else would go, all that signed go: they are what the
         /// floor waits for.</item>
         /// <item>If more is due than one change has room for (<see cref="MaxChangeV6"/>), nobody waits but those away that the list does not
@@ -426,7 +428,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// would hold everybody's changes for good. And one that left ends it also where another goes before it: else each that
         /// leaves would start it anew.</item>
         /// </list>
-        /// Those that go first are drawn, by a seed that lasts from one change point to the next (<see cref="LastingSeedV6"/>). All of it follows
+        /// The new ones that go first are drawn, by a seed that lasts from one change point to the next (<see cref="LastingSeedV6"/>). All of it follows
         /// from the chain, the contract, who signed and who showed that it is there. So the validators agree on it, and the one that sends the change chooses nothing. What goes of more
         /// signatures also goes of any part of them that has all it needs, so a new seat that signs for the sender and not for another makes no difference.
         /// Only while a change waits can fewer signatures make one go; the validators that know of more hand it back, and it waits.
@@ -456,17 +458,18 @@ namespace VerifiedXCore.Bitcoin.Services
             /// those, the ones whose signatures from ahead of time no longer count. <paramref name="mayLeave"/>: how many of
             /// <paramref name="leavers"/> the change has room for when it has none for all that is due; null when it has.
             /// <paramref name="uncounted"/>: those that have their seat and are not in <paramref name="seats"/>. <paramref name="dueOfLate"/>: those due
-            /// to come on or to leave since less than <see cref="WaitsForSeatsAway"/> change points.
+            /// to come on or to leave since less than <see cref="WaitsForSeatsAway"/> change points. <paramref name="leaversSeed"/>: what
+            /// <paramref name="leavers"/> are drawn by, <paramref name="drawSeed"/> when not given; those of <paramref name="pendingRemoval"/> go first.
             /// </summary>
             internal BySignaturesV6(int floor, string drawSeed, IEnumerable<string> contract, IReadOnlyList<string> leavers, IEnumerable<string>? pendingRemoval,
                 IEnumerable<string> seats, IEnumerable<string>? notAhead = null, int? mayLeave = null, IReadOnlyCollection<string>? uncounted = null,
-                IReadOnlySet<string>? dueOfLate = null)
+                IReadOnlySet<string>? dueOfLate = null, string? leaversSeed = null)
             {
                 (_floor, _drawSeed) = (floor, drawSeed);
-                _leavers = Drawn(leavers).ToList();
                 (_noRoomForAll, _mayLeave) = (mayLeave != null, mayLeave ?? leavers.Count);
                 _have = contract.Select(Norm).ToHashSet(StringComparer.Ordinal);
                 _alsoLeaving = (pendingRemoval ?? Enumerable.Empty<string>()).Select(Norm).Where(_have.Contains).ToHashSet(StringComparer.Ordinal);
+                _leavers = Drawn(leavers, leaversSeed ?? drawSeed).OrderBy(a => !_alsoLeaving.Contains(a)).ToList();
                 _notAhead = (notAhead ?? Enumerable.Empty<string>()).Select(Norm).ToHashSet(StringComparer.Ordinal);
                 var stay = _have.Except(_leavers).Except(_alsoLeaving).ToHashSet(StringComparer.Ordinal);
                 _off = seats.Where(s => !stay.Contains(s)).ToList();
@@ -475,30 +478,31 @@ namespace VerifiedXCore.Bitcoin.Services
                 _dueOfLate = dueOfLate ?? new HashSet<string>();
             }
 
-            private IEnumerable<string> Drawn(IEnumerable<string> of) => of.OrderBy(a => RankOf(_drawSeed, a), StringComparer.Ordinal).ThenBy(a => a, StringComparer.Ordinal);
+            private IEnumerable<string> Drawn(IEnumerable<string> of, string? seed = null) => of.OrderBy(a => RankOf(seed ?? _drawSeed, a), StringComparer.Ordinal).ThenBy(a => a, StringComparer.Ordinal);
 
             /// <summary>
             /// The rule for <paramref name="change"/> (<see cref="ChangeTo"/> of the same target, contract, seed, pending removal and
-            /// contacts). It draws by <see cref="LastingSeedV6"/>, and by <paramref name="drawSeed"/> only while every seat is on the list.
+            /// contacts). It draws the new ones by <see cref="LastingSeedV6"/> and those that leave by <see cref="LeaversSeedV6"/>, each by
+            /// <paramref name="drawSeed"/> while there is no such seed. One that evidence has ejected counts as leaving anyway: its removal is proposed by itself.
             /// Null below the height.
             /// </summary>
             public static BySignaturesV6? Of(ChangeV6 change, IEnumerable<string> target, IReadOnlyCollection<string> contract, string drawSeed,
                 IEnumerable<string>? pendingRemoval, IReadOnlyDictionary<string, (string PublicKey, string IPAddress)> contacts)
             {
                 if (FloorV6(change.ChangePoint) is not { } floor) return null;
-                var noRoomForAll = target.Select(Norm).Except(contract.Select(Norm)).Except(change.Uncounted).Count() + change.Leavers.Count > MaxChangeV6;
+                var ejected = EjectionsAt(Globals.LastBlock?.Height ?? -1).Keys;
+                var noRoomForAll = target.Select(Norm).Except(contract.Select(Norm)).Except(change.Uncounted).Except(ejected).Count() + change.Leavers.Count > MaxChangeV6;
                 var seats = SeatsAt(change.ChangePoint, contacts);
-                // What one signed ahead of time counts neither once it has asked to leave nor once evidence has ejected it.
-                var notAhead = VerifiedXCore.Services.ValidatorSeats.AllRows().Where(r => r.LeaveRequestedAtHeight > 0).Select(r => BaseOf(r.Address, contacts))
-                    .Concat(EjectionsAt(Globals.LastBlock?.Height ?? -1).Keys);
+                // What one signed ahead of time no longer counts once it has asked to leave.
+                var notAhead = VerifiedXCore.Services.ValidatorSeats.AllRows().Where(r => r.LeaveRequestedAtHeight > 0).Select(r => BaseOf(r.Address, contacts));
                 // Due since the change point at which it came into the set, or left by request. Nothing waits for one that lost its seat otherwise.
                 var dueOfLate = VerifiedXCore.Services.ValidatorSeats.AllRows().Where(r => change.ChangePoint
                         - (VerifiedXCore.Services.ValidatorSeats.InReference(r) ? r.EnteredAtHeight : r.ExitPointHeight) < WaitsForSeatsAway * Globals.SeatChangePointBlocks)
                     .Select(r => BaseOf(r.Address, contacts)).ToHashSet(StringComparer.Ordinal);
                 // Whoever is due to come on is missing while it does not sign, whether its row counts now or not: else its signature, given to one
                 // validator alone, changed what goes for that one.
-                return new BySignaturesV6(floor, LastingSeedV6(contract, contacts) ?? drawSeed, contract, change.Leavers, pendingRemoval, seats.Concat(change.Add.Except(seats)), notAhead,
-                    noRoomForAll ? change.Remove.Count : null, change.Uncounted, dueOfLate);
+                return new BySignaturesV6(floor, LastingSeedV6(contract, contacts) ?? drawSeed, contract, change.Leavers, (pendingRemoval ?? Enumerable.Empty<string>()).Concat(ejected),
+                    seats.Concat(change.Add.Except(seats)), notAhead, noRoomForAll ? change.Remove.Count : null, change.Uncounted, dueOfLate, LeaversSeedV6() ?? drawSeed);
             }
 
             /// <summary>
@@ -544,7 +548,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     go = Enumerable.Range(least, signed - least + 1).OrderBy(n => (stay + n) % 3).ThenByDescending(n => n).First();
                     if (_leavers.Count > 0 && leave + go == 0) go = signed;
-                    if (leave > 0 && (stay + go) % 3 == 2) leave--;
+                    if (leave > 0 && (stay + go) % 3 == 2 && !_alsoLeaving.Contains(_leavers[leave - 1])) leave--;
                 }
                 // Nobody makes room alone. So where nothing would go, one that left does: the list is not as short as counted here.
                 if (go + leave == 0 && makeRoom > 0 && _mayLeave > 0 && Stay(1) >= floor) leave = 1;
@@ -668,9 +672,24 @@ namespace VerifiedXCore.Bitcoin.Services
             var have = contract.Select(a => (a ?? "").Trim().ToLowerInvariant()).ToHashSet(StringComparer.Ordinal);
             var off = VerifiedXCore.Services.ValidatorSeats.AllRows().Where(r => VerifiedXCore.Services.ValidatorSeats.InReference(r) && !have.Contains(BaseOf(r.Address, contacts))).ToList();
             if (off.Count == 0) return null;
-            var at = VerifiedXCore.Services.ValidatorSeats.NewestFirstEntry(off);
-            return VerifiedXCore.Utilities.VrfSeed.SeedMaterialAt(at) ?? throw new NodeStateFaultException($"this node does not have the block of the change point {at}, by which the Base list change is drawn");
+            return SeedOfV6(VerifiedXCore.Services.ValidatorSeats.NewestFirstEntry(off));
         }
+
+        /// <summary>
+        /// What <see cref="BySignaturesV6"/> draws those that leave by: the chain's seed at the newest change point at which any validator left by request
+        /// (<see cref="VerifiedXCore.Services.ValidatorSeatRow.ExitPointHeight"/>); null while none ever has. One that asks to leave does not know it yet.
+        /// As <see cref="LastingSeedV6"/> it lasts: with a draw made anew at every change point, a group that can keep everybody waiting could wait for the
+        /// one after which its own stays. Of any validator, not of those on the list: which of them those are goes by their keys, and one that has left is
+        /// not known by its key for good (<see cref="SeatContactsV6"/>), so by stopping its node it could bring back an older draw.
+        /// </summary>
+        private static string? LeaversSeedV6()
+        {
+            var left = VerifiedXCore.Services.ValidatorSeats.AllRows().Select(r => r.ExitPointHeight).DefaultIfEmpty(0).Max();
+            return left == 0 ? null : SeedOfV6(left);
+        }
+
+        private static string SeedOfV6(long changePoint) => VerifiedXCore.Utilities.VrfSeed.SeedMaterialAt(changePoint)
+            ?? throw new NodeStateFaultException($"this node does not have the block of the change point {changePoint}, by which the Base list change is drawn");
 
         // ── The casters ─────────────────────────────────────────────────────────────────────────────────────
 

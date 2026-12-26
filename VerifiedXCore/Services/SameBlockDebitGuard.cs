@@ -297,6 +297,8 @@ namespace VerifiedXCore.Services
         /// address's confirmed BTC (ElectrumX) plus its owner ledger, the same figure the per-transaction admission check
         /// uses. Honest nodes therefore neither admit nor propose two owner debits that together exceed it; block
         /// validation keeps trusting the producer for owners (ElectrumX is not consensus state).
+        /// <para>A balance this node could not read (its own fault) is none of 0: at admission it is thrown, so there is no verdict. A
+        /// proposal goes on without it, and the transaction waits for a later block.</para>
         /// </summary>
         public static decimal? PolicyBalance(DebitKey key)
         {
@@ -307,11 +309,12 @@ namespace VerifiedXCore.Services
             // A plain node relaying a peer's transaction does not judge owners (validators do).
             if (!Bitcoin.Services.ElectrumCheckScope.MayQueryElectrum)
                 return null;
+            Exception? failed = null;
             try
             {
                 var admission = Bitcoin.Services.ElectrumCheckScope.Current == Bitcoin.Services.ElectrumCheckMode.PeerAdmission;
                 var more = 0M;
-                var (ok, available, error) = Bitcoin.Services.VBTCService.TryGetAvailableTransparentVbtcBalance(key.ContractUid, key.Holder, mayBeMore: btc => more = btc).GetAwaiter().GetResult();
+                var (ok, available, error) = Bitcoin.Services.VBTCService.TryGetAvailableTransparentVbtcBalance(key.ContractUid, key.Holder, mayBeMore: btc => more = btc, failed: ex => failed = ex).GetAwaiter().GetResult();
                 // What there may be besides counts when a validator admits a peer's transaction, and not in a block
                 // proposal: the transactions that wait for it are together no more than there can be.
                 if (ok)
@@ -320,9 +323,11 @@ namespace VerifiedXCore.Services
                 // will); otherwise use the ledger-only lower bound, so a debit the ledger covers is not dropped.
                 if (Bitcoin.Services.VbtcOwnerDeposit.IsUnverifiable(error))
                     return admission ? null : available;
-                return 0M;
             }
-            catch { return 0M; }
+            catch (Exception ex) { failed = ex; }
+            if (StateData.IsNodeLocalFault(failed) && Bitcoin.Services.ElectrumCheckScope.Current != Bitcoin.Services.ElectrumCheckMode.BlockProposal)
+                throw new NodeStateFaultException($"The balance of {key.Holder} on {key.ContractUid} could not be read on this node: {failed!.Message}", failed);
+            return 0M;
         }
 
         /// <summary>

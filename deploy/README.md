@@ -59,7 +59,7 @@ else approves anything. No owner, admin or pause key. Every message is EIP-712 t
   validator has nothing to set, to sign or to enter by hand, also after a restart.
   - While it runs, a new validator signs for its place ahead of time: every half hour it gives the validators on the list its
     signatures for the next change points, about five days on mainnet. When a change is made it also signs that it is there now.
-    A validator on the list that restarts gets them again from those that are running.
+    A validator on the list keeps them on disk, so it has them after a restart too.
   - All that are there go on. One that is away goes on only where the list needs it, by what it signed ahead of time, for it cannot
     sign for the list yet. Only where some have to wait (next point) does it make no difference who is there. With more than a third
     of all seats away at once the list can stand still until enough of them are back, as it would with all seats on it. If they do
@@ -72,8 +72,8 @@ else approves anything. No owner, admin or pause key. Every message is EIP-712 t
     does being suspended and coming back.
   - One that has left goes off without waiting for the silent ones, with two exceptions: the list, with those that come on in the
     same change, would fall under two thirds of the seats; or seats are missing from the list, and without the one that left fewer
-    could block it while as many signatures were needed. So keep the node of a validator that leaves running until it is off the
-    list.
+    could block it while as many signatures were needed. Which of those that left stays is then drawn, by a block that comes after
+    they asked to leave. So keep the node of a validator that leaves running until it is off the list.
   - If more than 130 validators are due to come on and leave at once, none that is there waits for the silent ones: they go on, up to
     130 in one change, and with them those that are away where the list needs them.
   - From `ExitClockTimeAwayHeight` a validator that has been away can still have its seat and yet not be in the number of seats: its
@@ -112,9 +112,10 @@ The proxy, balances, used lock ids, validators and admin nonce all stay. Upgrade
   a network to a block mined after the upgrade executes there. Mints asked for between the two are refused by the
   contract and retried; none is lost.
 - **The list has to catch up with the seats.** The first change of the list is made at the first change point after the V6 height, up to
-  a day later: until then every new validator that is running signs for its place ahead of time. One that is away the whole time counts as
-  silent, and with several of those the first change can give a group with just under a third of the seats enough to block the list. So
-  see that the validators that are due are running then. The nodes bring the list to all the seats, 130 in one change.
+  a day later: until then every new validator that is running signs for its place ahead of time. So set the V6 height soon after a
+  change point (one every 7,200 blocks from `SeatPopulationHeight` on), not just before one: that leaves them most of a day for it, not
+  minutes. One that is away the whole time counts as silent, and with several of those the first change can give a group with just under
+  a third of the seats enough to block the list. So see that the validators that are due are running then. The nodes bring the list to all the seats, 130 in one change.
   More than 130 behind, the draw says who goes first, and a group with just under a third of the seats can be lucky: with it on the
   list and enough of the others still off, it could block everything from then on, the second change too.
   So `BaseBridgeV6Height` goes to a block at which no more than 130 are due: the seats that are not on the contract, and the
@@ -203,9 +204,9 @@ npx hardhat test
    set CASTERS=0xD...,0xE...,0xF...
    npx hardhat run scripts/deploy.js --network baseSepolia
    ```
-3. On every VFX node of that network set `BaseBridgeContract=<proxy>` in `config.txt` and restart.
-   Note: Core writes the default address into `config.txt` only when the file is first created, so existing
-   nodes keep the old address until edited.
+3. Put the proxy into `BaseBridgeService` as that network's contract, and leave the old one in `WrittenOnTestNetworks`. A node that runs
+   the release then uses the new one, whichever address Core wrote into its `config.txt` earlier; an address of the
+   operator's own is kept. To try the proxy before a release, set `BaseBridgeContract=<proxy>` in `config.txt` and restart.
 4. Commit the updated `.openzeppelin/base-sepolia.json`.
 
 ## Upgrade an existing proxy (Base mainnet)
