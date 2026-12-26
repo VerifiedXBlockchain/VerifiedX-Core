@@ -125,8 +125,8 @@ namespace VerifiedXCore.Controllers
             {
                 List<SmartContractMain> scs = new List<SmartContractMain>();
                 List<SmartContractMain> scMainList = new List<SmartContractMain>();
-                List<SmartContractStateTrei> scStateMainList = new List<SmartContractStateTrei>();
-                ConcurrentBag<SmartContractStateTrei> scStateMainBag = new ConcurrentBag<SmartContractStateTrei>();
+                List<SmartContractHolding> scStateMainList = new List<SmartContractHolding>();
+                ConcurrentBag<SmartContractHolding> scStateMainBag = new ConcurrentBag<SmartContractHolding>();
 
                 if (search != "" && search != "~")
                 {
@@ -144,12 +144,11 @@ namespace VerifiedXCore.Controllers
                     scs = SmartContractMain.SmartContractData.GetCopySummaries(); // ids only: the results are read from the state
                 }
 
-                var scStateTrei = SmartContractStateTrei.GetSCST();
                 var accounts = AccountData.GetAccounts().FindAll().ToList();
 
                 foreach (var sc in scs)
                 {
-                    var scState = scStateTrei.FindOne(x => x.SmartContractUID == sc.SmartContractUID);
+                    var scState = SmartContractStateTrei.GetSmartContractHolding(sc.SmartContractUID);
                     if (scState != null)
                     {
                         var exist = accounts.Exists(x => x.Address == scState.OwnerAddress || x.Address == scState.NextOwner);
@@ -219,18 +218,26 @@ namespace VerifiedXCore.Controllers
         /// <summary>
         /// Whether a copy that names no vault feature is a vault's all the same, which the NFT list leaves out: a copy an ownership
         /// transfer left without its features, or one kept without texts. What the wallet already holds answers first (its
-        /// vault record or V1 record, or the chain's watch of the vault); a copy that has its texts runs no code. Only a copy kept
-        /// without texts, which names nothing of itself, is asked of the chain's contract.
+        /// vault record or V1 record, or the chain's watch of the vault). Only for a copy kept without texts is the chain's contract
+        /// asked, once for each change of the contract: the answer is noted on the copy, so a wallet that was sent any number of them does not
+        /// run their code at each request. Below Globals.PathAuditRulesHeight, where more code counts as a vault's than from it on, no answer is
+        /// noted or taken from a note: it would outlast the rule.
         /// </summary>
-        internal static bool NamesNoFeatureButIsAVault(SmartContractMain copy, SmartContractStateTrei state, Lazy<HashSet<string>> recordIds)
+        internal static bool NamesNoFeatureButIsAVault(SmartContractMain copy, SmartContractHolding scState, Lazy<HashSet<string>> recordIds)
         {
+            var uid = scState.SmartContractUID;
             if (!copy.TextsOnChain && copy.Features is { Count: > 0 }) return false; // its features say what it is
-            var uid = state.SmartContractUID;
             // recordIds: the ids of the wallet's vault and V1 records (VaultRecordIds), read once a request.
             if (recordIds.Value.Contains(uid) || VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(uid))
                 return true;
-            return copy.TextsOnChain
-                && (VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV2Contract(state) || VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV1Contract(state));
+            if (!copy.TextsOnChain) return false;
+            var ruleStands = VerifiedXCore.Bitcoin.Services.VBTCService.RuleHeight >= Globals.PathAuditRulesHeight;
+            if (ruleStands && copy.VaultAskedAt == scState.LastModifiedHeight && copy.OfAVault is { } known) return known;
+            var code = SmartContractStateTrei.GetSmartContractHeader(uid)?.CodeOnly();
+            var failedV1 = false;
+            var vault = VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV2Contract(code, out var failedV2) || VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV1Contract(code, out failedV1);
+            if (ruleStands && code != null && !failedV2 && !failedV1) SmartContractMain.SmartContractData.NoteVault(copy.Id, scState, vault); // a read that failed is asked again
+            return vault;
         }
 
         /// <summary>
@@ -254,8 +261,8 @@ namespace VerifiedXCore.Controllers
             {
                 List<SmartContractMain> scs = new List<SmartContractMain>();
                 List<SmartContractMain> scMainList = new List<SmartContractMain>();
-                List<SmartContractStateTrei> scStateMainList = new List<SmartContractStateTrei>();
-                ConcurrentBag<SmartContractStateTrei> scStateMainBag = new ConcurrentBag<SmartContractStateTrei>();
+                List<SmartContractHolding> scStateMainList = new List<SmartContractHolding>();
+                ConcurrentBag<SmartContractHolding> scStateMainBag = new ConcurrentBag<SmartContractHolding>();
 
                 if (search != "" && search != "~")
                 {
@@ -277,14 +284,13 @@ namespace VerifiedXCore.Controllers
                         !x.Features.Where(y => y != null && (y.FeatureName == FeatureName.Tokenization || y.FeatureName == FeatureName.TokenizationV2)).Any());
                 }
 
-                var scStateTrei = SmartContractStateTrei.GetSCST();
                 var accounts = AccountData.GetAccounts().FindAll().ToList();
                 var recordIds = new Lazy<HashSet<string>>(VaultRecordIds); // once a request, when first needed
 
                 foreach (var sc in scs)
                 {
                     if (VerifiedXCore.Trillium.ContractRequestReads.CallerGone) throw new OperationCanceledException(); // as in ReadForList
-                    var scState = scStateTrei.FindOne(x => x.SmartContractUID == sc.SmartContractUID);
+                    var scState = SmartContractStateTrei.GetSmartContractHolding(sc.SmartContractUID);
                     if (scState != null)
                     {
                         var exist = accounts.Exists(x => x.Address == scState.OwnerAddress || x.Address == scState.NextOwner);
@@ -375,8 +381,7 @@ namespace VerifiedXCore.Controllers
             {
                 List<SmartContractMain> scs = new List<SmartContractMain>();
                 List<SmartContractMain> scMainList = new List<SmartContractMain>();
-                List<SmartContractMain> scEvoMainList = new List<SmartContractMain>();
-                ConcurrentBag<SmartContractMain> resultCollection = new ConcurrentBag<SmartContractMain>();
+                var resultCollection = new ConcurrentBag<(SmartContractMain Copy, SmartContractHolding State)>();
 
                 if (search != "" && search != "~")
                 {
@@ -399,37 +404,32 @@ namespace VerifiedXCore.Controllers
 
                 foreach (var sc in scs)
                 {
-                    var scStateTrei = SmartContractStateTrei.GetSmartContractState(sc.SmartContractUID);
-                    if (scStateTrei != null)
+                    if (SmartContractStateTrei.GetSmartContractHolding(sc.SmartContractUID) is { } scState && !EvolvesByItself(sc, scState))
+                        resultCollection.Add((sc, scState));
+                }
+
+                var minted = resultCollection.ToList();
+                var before = minted.Count - From(minted, pageNumber).Count(); // the contracts of the pages before this one
+
+                while (scMainList.Count < PageSize && before + scMainList.Count < minted.Count)
+                {
+                    var (copy, scState) = minted[before + scMainList.Count];
+                    var scMain = ReadForList(scState, out var asked);
+                    // Changed since it was picked, or its code says another thing now than when it was asked: it leaves the list, and the
+                    // one after it takes its place.
+                    if (scMain.Features == null || asked.IsDynamic == true)
                     {
-                        var scMain = ReadForList(scStateTrei, out var isDynamic);
-                        scMain.SmartContractUID = scStateTrei.SmartContractUID; // the chain's id, which the code need not give
-                        if (scMain.Features != null)
-                        {
-                            scMain.Id = sc.Id;
-                            if (!isDynamic)
-                                resultCollection.Add(scMain);
-                        }
+                        SmartContractMain.SmartContractData.NotePhases(copy.Id, scState, asked.Code, true);
+                        minted.RemoveAt(before + scMainList.Count);
+                        continue;
                     }
+                    scMain.SmartContractUID = scState.SmartContractUID; // the chain's id, which the code need not give
+                    scMain.Id = copy.Id;
+                    scMainList.Add(scMain);
                 }
 
-                scMainList = resultCollection.ToList();
-
-                var scscMainListCount = scMainList.Count();
-
-                scMainList = PageOf(scMainList, pageNumber);
-
-                if (scMainList.Count() > 0)
-                {
-                    var orderedMainList = scMainList.OrderByDescending(x => x.Id).ToList();
-                    var json = JsonConvert.SerializeObject(new { Count = scscMainListCount, Results = orderedMainList });
-                    output = json;
-                }
-                else
-                {
-                    var json = JsonConvert.SerializeObject(new { Count = 0, Results = scMainList });
-                    output = json;
-                }
+                var count = scMainList.Count > 0 ? minted.Count : 0;
+                output = JsonConvert.SerializeObject(new { Count = count, Results = scMainList.OrderByDescending(x => x.Id).ToList() });
             }
             catch (Exception ex)
             {
@@ -441,40 +441,63 @@ namespace VerifiedXCore.Controllers
             return output;
         }
 
+        /// <summary>
+        /// Whether a contract the wallet minted evolves by itself, or names no feature any more: the minted list leaves it out. As noted on the
+        /// wallet's copy, if the contract was not changed since. Otherwise its code in state is asked, and the answer noted: once for each change,
+        /// whoever made it (its owner, the one who minted it too, can write other code over it), and again after a while where the code can
+        /// answer otherwise with none (SmartContractMain.PhasesAskedTime). Code that cannot be read is listed, and that
+        /// is noted too; a read this node failed itself is not, and asked again.
+        /// </summary>
+        private static bool EvolvesByItself(SmartContractMain copy, SmartContractHolding scState)
+        {
+            if (SmartContractMain.SmartContractData.NotedPhases(copy, scState) is { } known) return known;
+            var evolves = ReadForList(scState, out var asked).Features == null || asked.IsDynamic == true;
+            if (asked.IsDynamic != null) SmartContractMain.SmartContractData.NotePhases(copy.Id, scState, asked.Code, evolves);
+            return evolves;
+        }
+
         /// <summary>The nine of a list's entries that are its page <paramref name="pageNumber"/>, none when it has no such page.</summary>
-        private static List<T> PageOf<T>(List<T> entries, int pageNumber) =>
-            pageNumber < 1 ? new List<T>() : entries.Skip((int)Math.Min((pageNumber - 1L) * 9, entries.Count)).Take(9).ToList();
+        private static List<T> PageOf<T>(List<T> entries, int pageNumber) => From(entries, pageNumber).Take(PageSize).ToList();
+
+        /// <summary>A list's entries from its page <paramref name="pageNumber"/> on, none when it has no such page.</summary>
+        private static IEnumerable<T> From<T>(List<T> entries, int pageNumber) =>
+            pageNumber < 1 ? Enumerable.Empty<T>() : entries.Skip((int)Math.Min((pageNumber - 1L) * PageSize, entries.Count));
+
+        private const int PageSize = 9;
 
         /// <summary>
         /// A contract in state as the wallet's lists show it. One whose code cannot be read is listed by its id, with a note, and
         /// does not cost the list the others. Its entry has every field a readable one has: a wallet that misses one can drop the
         /// whole list. The note is this node's own; why a read failed can repeat a text the code made. Texts that are more than an entry
         /// gives are cut here (<see cref="ContractListEntry"/>), so no list holds them while it reads the others.
-        /// <paramref name="isDynamic"/> says whether the contract evolves by itself. It is asked of the contract as read: the phases that
-        /// tell it can be among what is cut.
+        /// <paramref name="asked"/>: the code that was read, and whether the contract evolves by itself. That is asked of the contract as read: the
+        /// phases that tell it can be among what is cut. False for code that cannot be read, null where this node failed to read it (its disk, its memory).
         /// </summary>
-        private static SmartContractMain ReadForList(SmartContractStateTrei scState, out bool isDynamic)
+        private static SmartContractMain ReadForList(SmartContractHolding scState, out (bool? IsDynamic, string? Code) asked)
         {
-            isDynamic = false;
+            asked = (false, null);
             if (VerifiedXCore.Trillium.ContractRequestReads.CallerGone) throw new OperationCanceledException(); // ends the list: nobody waits for it
+            var header = SmartContractStateTrei.GetSmartContractHeader(scState.SmartContractUID); // read here, for the page: one at a time
+            asked.Code = header?.ContractData;
             try
             {
-                var scMain = SmartContractMain.ReadStored(scState);
+                var scMain = SmartContractMain.ReadStored(scState.SmartContractUID, header?.ContractData!);
                 var evolves = scMain.Features?.FirstOrDefault(x => x.FeatureName == FeatureName.Evolving)?.FeatureFeatures is List<EvolvingFeature> phases
                     && phases.Any(x => x.IsDynamic);
                 TokenIconFormat.BlankUndrawableIcons(scMain);
                 ContractListEntry.Fit(scMain);
-                isDynamic = evolves;
+                asked.IsDynamic = evolves;
                 return scMain;
             }
-            catch (Exception)
+            catch (Exception ex)
             {
+                if (header == null || VerifiedXCore.Services.LedgerIntegrityRules.TextFaultIsThisNodes(ex, header.ContractData)) asked.IsDynamic = null;
                 return new SmartContractMain
                 {
                     SmartContractUID = scState.SmartContractUID,
                     Name = "Unreadable contract",
                     Description = "This contract's code could not be read.",
-                    MinterAddress = scState.MinterAddress ?? "",
+                    MinterAddress = header?.MinterAddress ?? "",
                     MinterName = "",
                     SmartContractAsset = SmartContractAsset.GetSmartContractAsset("", "", "Asset Folder", "", 0),
                     IsPublished = true,

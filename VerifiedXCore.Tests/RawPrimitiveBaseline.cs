@@ -116,7 +116,7 @@ namespace VerifiedXCore.Tests
             ["Controllers/ExplorerController.cs|json-parse"] = 1,
             ["Controllers/PrivacyV1Controller.cs|base64"] = 5,
             ["Controllers/RSV1Controller.cs|json-parse"] = 5,
-            ["Controllers/SCV1Controller.cs|contract-state"] = 14,
+            ["Controllers/SCV1Controller.cs|contract-state"] = 13,
             ["Controllers/SCV1Controller.cs|json-parse"] = 2,
             ["Controllers/TKV2Controller.cs|contract-state"] = 11,
             ["Controllers/TKV2Controller.cs|json-parse"] = 1,
