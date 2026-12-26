@@ -71,6 +71,21 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static long EndsAtFor(long checkpoint) => checkpoint + Globals.FinalityVoteDelayBlocks + 2 * Globals.FinalityEpochBlocks;
 
+        /// <summary>The last tip an order for a checkpoint is signed at.</summary>
+        private static long SignedUpTo(long checkpoint) => checkpoint + Globals.FinalityVoteDelayBlocks + Globals.FinalityEpochBlocks * 3 / 2;
+
+        /// <summary>
+        /// The first checkpoint an order can name while the one of <paramref name="finalEpoch"/> is the last final one: the lowest that is still signed
+        /// for when finality has stood still for as long as a proof against the committee needs (Finality.CommitteeStopsFinality).
+        /// </summary>
+        internal static long FirstCheckpoint(long finalEpoch)
+        {
+            var proof = FinalityVote.HeightOf(finalEpoch + Globals.FinalityCensorshipEpochs);
+            var epoch = finalEpoch + 1;
+            while (SignedUpTo(FinalityVote.HeightOf(epoch)) < proof) epoch++;
+            return FinalityVote.HeightOf(epoch);
+        }
+
         /// <summary>The text an elector signs.</summary>
         public static string Text(long checkpoint, string checkpointHash) =>
             $"VFX_TERM_END_V1|{ConsensusMessageFormatter.ChainIdAt(checkpoint)}|{checkpoint}|{checkpointHash.ToLowerInvariant()}|{EndsAtFor(checkpoint)}";
@@ -129,8 +144,7 @@ namespace VerifiedXCore.Services
             var endsAt = EndsAtFor(checkpoint);
             if (!Active(endsAt)) return "a term is not ended early at this height";
             if (checkpoint <= 0 || checkpoint % Globals.FinalityEpochBlocks != 0) return "no checkpoint";
-            var from = checkpoint + Globals.FinalityVoteDelayBlocks;
-            if (tip.Height < from || tip.Height > from + Globals.FinalityEpochBlocks * 3 / 2) return $"not signed at tip {tip.Height}";
+            if (tip.Height < checkpoint + Globals.FinalityVoteDelayBlocks || tip.Height > SignedUpTo(checkpoint)) return $"not signed at tip {tip.Height}";
             if (StateTreiStatusService.SlashDigestOutvoted() is { } outvoted) return $"this node was outvoted on the slashing digest: {outvoted}";
             if (Standing() != null) return "an order ends this term already";
             if (!SameTerm(checkpoint, tip.Height, out var term)) return "another committee is in office";

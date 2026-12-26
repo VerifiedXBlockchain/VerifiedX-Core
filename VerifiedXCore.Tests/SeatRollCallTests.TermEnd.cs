@@ -482,7 +482,7 @@ namespace VerifiedXCore.Tests
             await NetworkThatEndsTerms();
             (Globals.ValidatorAddress, VreeService.LocalKey) = ("", () => ("", null, ""));          // a wallet: no part of the seats' own exchange
             await RunCommittee(781 + past, _ => _seats, Dishonest(Carrying.EveryOther), Snapshots);
-            Assert.Equal(660, SnapshotManifest.GetManifest()!.FindById(SnapshotManifest.AnchorSlot100).Height); // the one of 600 is below the last final block
+            Assert.Equal(650, SnapshotManifest.GetManifest()!.FindById(SnapshotManifest.AnchorSlot100).Height); // the one of 600 is below the last final block
             var order = JsonConvert.SerializeObject(Order(750, Outside.Take(4)));
             var replies = new Queue<string>(new[] { "", "{\"Checkpoint\":", new string('x', TermEndService.MaxOrderBytes + 1), "0", JsonConvert.SerializeObject(Order(750, Outside.Take(3))), order });
             while (replies.Count > 0)
