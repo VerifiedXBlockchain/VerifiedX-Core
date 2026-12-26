@@ -964,6 +964,28 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The holders of a key count by the seats' roll call no earlier than a seat that asked to leave is told apart
+        /// (MigrateFirstHeight), whatever heights a release gives the two: with that one unset the rule is off.
+        /// </summary>
+        [Fact]
+        public void KeyHoldersCountBySeat_NoEarlierThanALeavingSeatMigratesFirst()
+        {
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            foreach (var gate in new[] { nameof(Globals.SeatPopulationHeight), nameof(Globals.SeatRolesHeight), nameof(Globals.SlashableMessageV2Height), nameof(Globals.EvidenceRecordHeight),
+                         nameof(Globals.CanonicalSignatureHeight), nameof(Globals.DataDatesAsTextHeight), nameof(Globals.FinalityVoteHeight), nameof(Globals.FinalityEnforceHeight),
+                         nameof(Globals.SeatReturnsUnpacedHeight), nameof(Globals.BtcEventProofHeight), nameof(Globals.CeremonyLivenessHeight), nameof(Globals.SweepAndStepAgreeHeight) })
+                typeof(Globals).GetField(gate)!.SetValue(null, 9_000_000L);
+            foreach (var (migrateFirst, starts) in new[] { (9_300_000L, 9_300_000L), (9_100_000L, 9_200_000L), (long.MaxValue, long.MaxValue) })
+            {
+                (Globals.SeatRollCallHeight, Globals.KeyHoldersBySeatHeight, Globals.MigrateFirstHeight) = (9_050_000L, 9_200_000L, migrateFirst);
+                Globals.ApplyNetworkHeights();
+                Assert.Equal(starts, Globals.KeyHoldersBySeatHeight);
+                Assert.Equal((9_050_000L, migrateFirst), (Globals.SeatRollCallHeight, Globals.MigrateFirstHeight));
+            }
+        }
+
+        /// <summary>
         /// Drawn committees and finality keep their order whatever heights a release gives them: a committee is drawn only
         /// from seats the roles read, under the membership chain and the election; votes only once the seats, the chain's
         /// name and evidence are live; nothing acts on finality before it is recorded; a finality vote burns only once an
