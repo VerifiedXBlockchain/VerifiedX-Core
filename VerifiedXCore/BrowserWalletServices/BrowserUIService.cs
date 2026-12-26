@@ -961,7 +961,7 @@ function loadNFTs(){
   if(!selAddr)return;
   el('nft-content').innerHTML='<div class=""ld""><span class=""spin""></span>Loading NFTs...</div>';
   var addr=selAddr;
-  fetchWalletList('nfts',addr).then(function(nfts){if(addr===selAddr)renderNFTs(nfts);})
+  fetchWalletList('nfts',addr,'0').then(function(nfts){if(addr===selAddr)renderNFTs(nfts);})
     .catch(function(){if(addr===selAddr)el('nft-content').innerHTML='<div class=""empty""><div class=""empty-icon"">&#9888;</div><div>Failed to load NFTs</div></div>';});
 }
 

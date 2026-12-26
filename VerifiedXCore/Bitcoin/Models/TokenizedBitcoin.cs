@@ -87,20 +87,18 @@ namespace VerifiedXCore.Bitcoin.Models
             }
         }
 
-        public static async Task<List<TokenizedBitcoin>> GetTokenPublishedNoAddressList()
+        internal static IEnumerable<TokenizedBitcoin> PublishedWithoutAddress()
         {
-            List<TokenizedBitcoin> tokenList = new List<TokenizedBitcoin>();
-            var scs = GetDb();
-            if (scs != null)
+            var records = GetDb();
+            foreach (var id in WalletRecordPage.ScanIds(records))
             {
-                tokenList = scs.Find(x => x.IsPublished && x.DepositAddress == null).ToList();
-                if (tokenList.Any())
-                {
-                    return tokenList;
-                }
+                var record = records.FindById(id);
+                if (record is not { IsPublished: true, DepositAddress: null }) continue;
+                record.TokenName = Cut(record.TokenName);
+                record.TokenDescription = Cut(record.TokenDescription);
+                record.RBXAddress = VBTCContractV2.RecordedText(record.RBXAddress);
+                yield return record;
             }
-
-            return tokenList;
         }
 
         public static async Task<List<TokenizedBitcoin>?> GetTokenPublishedList()
@@ -148,12 +146,11 @@ namespace VerifiedXCore.Bitcoin.Models
             }
         }
 
-        /// <summary>One page for the V1 list. Keep its existing Task result on the wire.</summary>
-        internal static Task<List<TokenizedBitcoin>?> GetTokenizedList(long after, out long? next)
+        /// <summary>Bound the display fields of old records even while the first startup pass is still running.</summary>
+        internal static IEnumerable<TokenizedBitcoin> DisplayRecords(IEnumerable<long> ids)
         {
             var records = GetDb();
-            var rows = new List<TokenizedBitcoin>();
-            foreach (var id in WalletRecordPage.Ids(records, after, out next))
+            foreach (var id in ids)
             {
                 var record = records.FindById(id);
                 if (record == null) continue;
@@ -161,9 +158,8 @@ namespace VerifiedXCore.Bitcoin.Models
                 record.RBXAddress = VBTCContractV2.RecordedText(record.RBXAddress);
                 record.TokenName = Cut(record.TokenName);
                 record.TokenDescription = Cut(record.TokenDescription);
-                rows.Add(record);
+                yield return record;
             }
-            return Task.FromResult(rows.Count == 0 ? null : rows);
         }
 
         public static async Task<TokenizedBitcoin?> GetTokenizedBitcoin(string scUID)

@@ -32,7 +32,7 @@ namespace VerifiedXCore.Controllers
         }
 
         [HttpGet("api/nfts/{address}")]
-        public IActionResult GetNFTs(string address, [FromQuery] long after = 0)
+        public IActionResult GetNFTs(string address, [FromQuery] long? after = null)
         {
             try
             {

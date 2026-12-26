@@ -114,19 +114,15 @@ namespace VerifiedXCore.Bitcoin.Models
                 x => x.Id == id && x.SmartContractUID == uid && x.DepositAddress == deposit);
         }
 
-        public static List<VBTCContractV2>? GetContractsByOwner(string ownerAddress)
+        internal static IEnumerable<VBTCContractV2> GetContractsByOwner(string ownerAddress)
         {
             var contracts = GetDb();
-            if (contracts != null)
+            if (contracts == null) yield break;
+            foreach (var id in WalletRecordPage.ScanIds(contracts))
             {
-                var contractList = contracts.Find(x => x.OwnerAddress == ownerAddress).ToList();
-                if (contractList.Any())
-                {
-                    return contractList;
-                }
+                var record = contracts.FindById(id);
+                if (record != null && record.OwnerAddress == ownerAddress) yield return record;
             }
-
-            return null;
         }
 
         public static void SaveContract(VBTCContractV2 contract)

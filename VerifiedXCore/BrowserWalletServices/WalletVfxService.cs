@@ -49,11 +49,14 @@ namespace VerifiedXCore.BrowserWalletServices
             return txs;
         }
 
-        public static object GetNFTs(string address) => GetNFTs(address, 0, out _);
+        public static object GetNFTs(string address) => GetNFTs(address, null, out _);
 
-        public static object GetNFTs(string address, long after, out long? next)
+        public static object GetNFTs(string address, long? after, out long? next)
         {
-            var scStates = SmartContractStateTrei.GetSmartContractsOwnedByAddress(address, after, out next);
+            next = null;
+            var scStates = after.HasValue
+                ? SmartContractStateTrei.GetSmartContractsOwnedByAddress(address, after.Value, out next)
+                : SmartContractStateTrei.GetSmartContractsOwnedByAddress(address) ?? Enumerable.Empty<SmartContractStateTrei>();
             string Display(string text) => TokenAccount.Cut(text, Bitcoin.Models.TokenizedBitcoin.MaxRecordedNameChars);
 
             return scStates.Select(sc =>
@@ -71,7 +74,7 @@ namespace VerifiedXCore.BrowserWalletServices
                     isToken = main?.IsToken ?? false,
                     nonce = sc.Nonce
                 };
-            }).ToList();
+            });
         }
 
         public static async Task<(bool success, string message)> SendVFX(string from, string to, decimal amount)

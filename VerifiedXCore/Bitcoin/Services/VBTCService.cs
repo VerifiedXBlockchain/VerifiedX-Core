@@ -889,7 +889,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (local != null && local.Balance != attested)
                 {
                     local.Balance = attested;
-                    VBTCContractV2.UpdateContract(local);
+                    VBTCContractV2.SaveScannedBalance(local);
                 }
                 return (attested, false);
             }
@@ -902,7 +902,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (local != null && local.Balance != answer.ConfirmedBtc)
             {
                 local.Balance = answer.ConfirmedBtc;
-                VBTCContractV2.UpdateContract(local);
+                VBTCContractV2.SaveScannedBalance(local);
             }
             return (answer.ConfirmedBtc, false);
         }
@@ -1005,7 +1005,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// and update the local Balance field. Called on startup and periodically.
         /// Mirrors the v1 pattern where the owner scans their own deposit address.
         /// </summary>
-        public static async Task ScanVBTCV2Balances()
+        public static Task ScanVBTCV2Balances() => ScanVBTCV2Balances(ScanSingleContractBalance);
+
+        internal static async Task ScanVBTCV2Balances(Func<VBTCContractV2, Task<decimal>> scan)
         {
             try
             {
@@ -1028,7 +1030,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     var record = records.FindById(id);
                     if (record != null && owners.Contains(record.OwnerAddress))
-                        await ScanSingleContractBalance(record);
+                        await scan(record);
                 }
             }
             catch (Exception ex)

@@ -126,6 +126,14 @@ namespace VerifiedXCore.Bitcoin
         /// <summary>From the start of one pass of the account check to the next. (Tests shorten it.)</summary>
         internal static TimeSpan AccountCheckInterval = new TimeSpan(0, 2, 0);
 
+        /// <summary>The token pass of AccountCheck. Each deposit is read once the previous check has returned.</summary>
+        internal static async Task CheckTokenizedAddresses(Func<TokenizedBitcoin, Task> check)
+        {
+            if (TokenizedBitcoin.GetDb() is not { } tokens) return;
+            foreach (var address in TokenizedBitcoin.Deposits(tokens))
+                await check(address);
+        }
+
         public static async Task AccountCheck()
         {
             if(Globals.BTCAccountCheckRunning) return;
@@ -350,9 +358,9 @@ namespace VerifiedXCore.Bitcoin
                     }
 
                     //Tokenized Address Check
-                    if (TokenizedBitcoin.GetDb() is { } tokens)
                     {
-                        foreach (var address in TokenizedBitcoin.Deposits(tokens))
+                        await CheckTokenizedAddresses(CheckDeposit);
+                        async Task CheckDeposit(TokenizedBitcoin address)
                         {
                             if(address.DepositAddress != null)
                             {
@@ -360,7 +368,7 @@ namespace VerifiedXCore.Bitcoin
                                 bool unconfirmedFound= false;
                                 var balance = await client.GetBalance(address.DepositAddress, false);
                                 if (!client.LastCallSucceeded)
-                                    continue; // no answer is not a zero balance (a zero here also flagged the vault insolvent)
+                                    return; // no answer is not a zero balance (a zero here also flagged the vault insolvent)
 
                                 var btcAccount = BitcoinAccount.GetBitcoin()?.FindOne(x => x.Address == address.DepositAddress);
 

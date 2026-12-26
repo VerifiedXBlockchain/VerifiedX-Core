@@ -640,11 +640,20 @@ namespace VerifiedXCore.Bitcoin.Controllers
         /// </summary>
         /// <returns></returns>
         [HttpGet("GetTokenizedBTCList")]
-        public async Task<string> GetTokenizedBTCList([FromQuery] long after = 0)
+        public async Task GetTokenizedBTCList([FromQuery] long? after = null)
         {
-            var tknzList = TokenizedBitcoin.GetTokenizedList(after, out var next);
+            // Older wallets expect every record under TokenizedList.Result in one answer.
+            var records = TokenizedBitcoin.GetDb();
+            long? next = null;
+            var ids = after.HasValue
+                ? VerifiedXCore.Data.WalletRecordPage.Ids(records, after.Value, out next)
+                : VerifiedXCore.Data.WalletRecordPage.ScanIds(records);
             if (next != null) Response.Headers["X-Next"] = next.ToString();
-            return JsonConvert.SerializeObject(new { Success = true, Message = "If no tokenized elements TokenizedList will be 'NULL'", TokenizedList = tknzList });
+            var rows = ids.Any() ? TokenizedBitcoin.DisplayRecords(ids) : null;
+            Response.ContentType = "text/plain; charset=utf-8";
+            await System.Text.Json.JsonSerializer.SerializeAsync(Response.Body,
+                new { Success = true, Message = "If no tokenized elements TokenizedList will be 'NULL'", TokenizedList = Task.FromResult(rows) },
+                cancellationToken: HttpContext.RequestAborted);
         }
 
         /// <summary>
