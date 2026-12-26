@@ -31,6 +31,8 @@ namespace VerifiedXCore.Services
         private sealed record HeardVote(FinalityVote Vote, long AtTip);
         private static readonly ConcurrentDictionary<(string Voter, long Target), HeardVote[]> Votes = new();
         private static readonly ConcurrentDictionary<string, long> LifeSeen = new(StringComparer.Ordinal);
+        /// <summary>The seats without a vote that any transaction of waited in this node's mempool, and at which tip: life for the keys they hold only.</summary>
+        private static readonly ConcurrentDictionary<string, long> SentSeen = new(StringComparer.Ordinal);
         /// <summary>The checkpoints voted for while this node was behind.</summary>
         private static readonly ConcurrentDictionary<long, bool> Missed = new();
         /// <summary>
@@ -70,6 +72,9 @@ namespace VerifiedXCore.Services
                 .Select(x => x.FromAddress)
             : Enumerable.Empty<string>();
 
+        /// <summary>Whether a transaction of <paramref name="address"/>, of any kind, waits in this node's mempool.</summary>
+        private static bool HasOneWaiting(string address) => TransactionData.GetPool() is { } pool && TransactionData.WaitingRows(pool, x => x.FromAddress == address).Count > 0;
+
         // ── Listening ───────────────────────────────────────────────────────────────────────────────────────
 
         /// <summary>A vote the pool took (its voter's, validly signed, for this chain): kept past the pool's epochs, at most two a voter and target.</summary>
@@ -104,10 +109,16 @@ namespace VerifiedXCore.Services
             _highestTip = Math.Max(_highestTip, tip);
             foreach (var (target, passed) in PassedOn)
                 if (_highestTip < Finality.VotingLook.OpensAt(target + 1)) PassedOn[target] = (passed.At, Seconds());
-            if (tip != _mempoolReadAt && SeatRollCall.ChangePointJudged(tip + 1) != null)
+            if (tip != _mempoolReadAt && SeatRollCall.ChangePointJudged(tip + 1) is long changePoint)
             {
                 _mempoolReadAt = tip;
                 foreach (var address in WaitingLife()) if (!string.IsNullOrEmpty(address)) LifeSeen[address] = tip;
+                // A validator sends no heartbeat while another transaction of its own waits: blocks that leave that one out keep the heartbeat back.
+                if (changePoint >= Globals.KeyHoldersBySeatHeight && ValidatorSeats.SetInForceAt(changePoint) is { } set)
+                {
+                    var targets = new Finality.VotingLook(NewestHeardTarget(tip)).Targets.ToList();       // as TryJudge asks
+                    foreach (var seat in set.Members) if (!targets.Any(t => Votes.ContainsKey((seat, t))) && HasOneWaiting(seat)) SentSeen[seat] = tip;
+                }
             }
             var epoch = FinalityVote.EpochOf(tip);
             if (epoch == _prunedAtEpoch) return;
@@ -117,6 +128,7 @@ namespace VerifiedXCore.Services
             foreach (var target in PassedOn.Keys.Where(t => t < epoch - Finality.RegularVoteTargets - 3).ToList()) PassedOn.TryRemove(target, out _);
             foreach (var key in Offered.Keys.Where(k => k.Target < epoch - Finality.RegularVoteTargets - 3).ToList()) Offered.TryRemove(key, out _);
             foreach (var old in LifeSeen.Where(l => l.Value < tip - SeatRollCall.WindowBlocks).ToList()) LifeSeen.TryRemove(old);
+            foreach (var old in SentSeen.Where(l => l.Value < tip - SeatRollCall.WindowBlocks).ToList()) SentSeen.TryRemove(old);
         }
 
         /// <summary>
@@ -179,6 +191,8 @@ namespace VerifiedXCore.Services
         /// From Globals.KeyHoldersBySeatHeight, when blocks show no more than half of the reference alive either
         /// (ValidatorSeats.FewShowLife), it need not be cut off: it names those it did not hear from that the change point could
         /// take off their keys' count but not suspend. Whom it could suspend is still named only by a node that hears more than half.
+        /// For the keys alone any transaction of a seat that waited in this node's mempool is a sign of life. Never for a suspension:
+        /// somebody may still send from the wallet of a validator that is gone.
         /// </summary>
         private static bool TryJudge(long height, out SeatRollCall.Statement? statement)
         {
@@ -199,7 +213,7 @@ namespace VerifiedXCore.Services
                 || !ValidatorSeats.FewShowLife(set, set.Members.Select(m => ValidatorSeats.Row(m)).OfType<ValidatorSeatRow>().Where(r => r.State == SeatState.Seat), height))) return false;
             var silent = set.Members.Where(m => !heard.Contains(m) && !LifeSeen.ContainsKey(m)
                 && ValidatorSeats.Row(m) is { State: SeatState.Seat } row
-                && (ValidatorSeats.QuietAt(row, changePoint) ? hearsMost : ValidatorSeats.QuietForItsKeysAt(row, changePoint))).ToHashSet(StringComparer.Ordinal);
+                && (ValidatorSeats.QuietAt(row, changePoint) ? hearsMost : ValidatorSeats.QuietForItsKeysAt(row, changePoint) && !SentSeen.ContainsKey(m))).ToHashSet(StringComparer.Ordinal);
 
             string? notVoting = null;
             var final = Finality.LastFinal();
@@ -372,6 +386,7 @@ namespace VerifiedXCore.Services
             NoteTakenBack();
             Votes.Clear();
             LifeSeen.Clear();
+            SentSeen.Clear();
             Missed.Clear();
             PassedOn.Clear();
             Offered.Clear();

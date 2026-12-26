@@ -118,6 +118,35 @@ namespace VerifiedXCore.Tests
         });
 
         /// <summary>
+        /// Two of ten seats cast no vote and no block carries a heartbeat of theirs. A payment of one waited in the nodes' mempools for a
+        /// while: its node sends no heartbeat as long as one does. That one keeps its place on its keys, though the payment is gone from the
+        /// mempool when the others speak, and the other is taken off them. Where the change point can suspend the two, both are named.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public Task ASeatWhoseTransactionWaits_StaysOnItsKeys_AndIsNamedWhereItCanBeSuspended(bool suspendable) => WithKeys(10, Start, async () =>
+        {
+            if (suspendable) Globals.SeatSuspendBlocks = 1_100;
+            var (here, sends, gone) = (_seats.Take(8).ToList(), _seats[8], _seats[9]);
+            Key("aa", _seats, FrostDkgAttestation.PairThreshold(10));
+            await RunTerm(here, new List<Seat>(), Voting.Regular, 61, 1_560);
+            var pool = TransactionData.GetPool();
+            var payment = Signed(sends, TransactionType.TX, "");
+            var row = pool.Insert(payment);
+            await RunTerm(here, new List<Seat>(), Voting.Regular, 61, 1_600);
+            Assert.True(pool.Delete(row));
+            await RunTerm(here, new List<Seat>(), Voting.Regular, 61, 1_790);
+            Globals.ValidatorAddress = here[0].Address;
+            Assert.Equal((suspendable ? new[] { sends, gone } : new[] { gone }).Select(s => s.Address).ToHashSet(), Said(SeatRollCallService.StatementFor(1_790)!.Silent));
+            await RunTerm(here, new List<Seat>(), Voting.Regular, 61, 1_901);
+            Assert.Equal(suspendable ? SeatState.Suspended : SeatState.Seat, StateOf(sends));
+            if (suspendable) return;
+            Assert.Equal(new[] { gone.Address }, SilentAt(1_800));
+            Assert.Equal(9, KeyRow("aa").HealthyHolders);
+        });
+
+        /// <summary>
         /// Three of ten seats are really away, and the nodes' own heartbeats say so. At the first change point 1,000 blocks after their
         /// last sign of life they stop counting: the key all ten hold is due, and the vault whose key they hold with two others
         /// cannot sign, while they are still seats and nothing happened to them. Before the rule that came once they left the
