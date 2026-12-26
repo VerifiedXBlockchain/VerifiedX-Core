@@ -839,8 +839,10 @@ namespace VerifiedXCore.Services
             if (stored == null || !VBTCService.IsVbtcV2Contract(stored)) return null;
             if (height < Globals.VaultBurnRuleHeight && !VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(stored.SmartContractUID))
                 return null;
-            return "A vBTC V2 vault cannot be burned: its ledger, every holder's vBTC and the record of its Bitcoin live on the contract.";
+            return VaultBurnRefusal;
         }
+
+        internal const string VaultBurnRefusal = "A vBTC V2 vault cannot be burned: its ledger, every holder's vBTC and the record of its Bitcoin live on the contract.";
 
         private const string VaultCreatedBefore = "This vBTC V2 vault was created before; a vault's UID is never created twice.";
 

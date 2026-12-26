@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using VerifiedXCore.Models;
 using VerifiedXCore.Privacy;
 using VerifiedXCore.Services;
@@ -44,6 +45,33 @@ namespace VerifiedXCore.Data
 
         /// <param name="height">The height of the block the proposal is for.</param>
         public ProposalPrecheck(long height) => _height = height;
+
+        private readonly string _tip = CandidateFacts.TipNow();
+        private readonly HashSet<string> _retired = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _notBurnable = new(StringComparer.Ordinal);
+
+        /// <summary>During this proposal the first full check can establish a contract fact for other payments.
+        /// Neither a V1-only function nor a creation says what is stored under the id. Do not reuse those refusals.</summary>
+        internal void CheckedPayment(Transaction tx, string? refusal)
+        {
+            if (tx.TransactionType != TransactionType.TX || _tip != CandidateFacts.TipNow()) return;
+            if (refusal != LedgerIntegrityRules.VbtcV1RetiredMessage && refusal != LedgerIntegrityRules.VaultBurnRefusal) return;
+            var (function, uid) = CandidateFacts.Of(tx).PaymentCall;
+            if (string.IsNullOrEmpty(uid)) return;
+            if (refusal == LedgerIntegrityRules.VaultBurnRefusal && function == "Burn()") _notBurnable.Add(uid);
+            if (refusal == LedgerIntegrityRules.VbtcV1RetiredMessage && _height >= Globals.VbtcV1RetirementHeight
+                && function != "Mint()" && (function == null || !LedgerIntegrityRules.VbtcV1OnlyFunctions.Contains(function)))
+                _retired.Add(uid);
+        }
+
+        internal string? PaymentRefusal(CandidateFacts facts)
+        {
+            var (function, uid) = facts.PaymentCall;
+            if (string.IsNullOrEmpty(uid) || _tip != CandidateFacts.TipNow()) return null;
+            if (_retired.Contains(uid)) return LedgerIntegrityRules.VbtcV1RetiredMessage;
+            if (function == "Burn()" && _notBurnable.Contains(uid)) return LedgerIntegrityRules.VaultBurnRefusal;
+            return null;
+        }
 
         /// <summary>
         /// Why <paramref name="tx"/> can no longer be valid, as its full check would find it, or null. The sender's balance (one

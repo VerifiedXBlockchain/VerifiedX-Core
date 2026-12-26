@@ -578,11 +578,16 @@ namespace VerifiedXCore.Utilities
                     })
                     .OrderBy(t => t.Turn).ThenBy(t => t.Tx.TransactionRating).ThenBy(t => t.Place)
                     .Select(t => t.Tx).ToList());
-                // A payment whose judging may read contract code or carried text (its facts' MayReadCode, read once) takes its turn
-                // with the rest lane's readers, after the lane's others and the best paid per read first
-                // (TransactionData.BestPaidReadsFirst), not in the payments lane's: else payments carrying code, taken first, spent
-                // the block's read allowance, or below its height the proposal's time, before any other. At every height.
-                bool PaymentThatReads(Transaction x) => x.TransactionType == TransactionType.TX && Data.CandidateFacts.Of(x).MayReadCode;
+                // Keep the payments share for ordinary sends. The credit check can read a watched vault's
+                // ledger even when the payment reads no contract code (BtcVaultLedger). Multi-transfer
+                // inputs can name the vault without a top-level id.
+                bool PaymentThatReads(Transaction x)
+                {
+                    if (x.TransactionType != TransactionType.TX) return false;
+                    var facts = Data.CandidateFacts.Of(x);
+                    return facts.MayReadCode || facts.Dispatched.Function is "TransferVBTCV2()" or "TransferVBTCMultiV2()"
+                        or "Transfer()" or "Sale_Complete()" or "M_Sale_Complete()" or "Burn()";
+                }
                 var restLane = others.Where(x => x.TransactionType != TransactionType.TX || PaymentThatReads(x)).ToList();
                 foreach (var tx in restLane.Where(x => LedgerIntegrityRules.ContractCallTypes.Contains(x.TransactionType)))
                     foreach (var uid in Data.CandidateFacts.Of(tx).Groups) _namedByCalls.Add(uid);

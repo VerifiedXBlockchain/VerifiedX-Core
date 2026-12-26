@@ -28,6 +28,8 @@ namespace VerifiedXCore.Data
         public string? CreationInText { get; }
         /// <summary>The function and the contract the Data names (LedgerIntegrityRules.DispatchedCall).</summary>
         public (string? Function, string? ContractUID) Dispatched { get; }
+        /// <summary>The call that the vault burn and V1 retirement rules see in a payment.</summary>
+        internal (string? Function, string? ContractUID) PaymentCall { get; }
         /// <summary>The function GetSCTXFunctionAndUID reads (the creation refusal's key).</summary>
         public string? ScFunction { get; }
         /// <summary>Whether judging it may read contract code (LedgerIntegrityRules.MayReadContractCode), read at <see cref="ReadAt"/>.</summary>
@@ -89,6 +91,11 @@ namespace VerifiedXCore.Data
             Groups = MempoolSizeUtility.GroupsOf(tx, height);
             CreationInText = Safe(() => LedgerIntegrityRules.CreationNamedInText(tx), null);
             Dispatched = Safe(() => LedgerIntegrityRules.DispatchedCall(tx.Data, height), (null, null));
+            if (tx.TransactionType == TransactionType.TX && !string.IsNullOrEmpty(tx.Data))
+            {
+                var call = Safe(() => SmartContractDeployBinding.ReadPayload(tx.Data, height), default);
+                PaymentCall = (call.Function, call.ContractUID);
+            }
             ScFunction = Safe(() => TransactionUtility.GetSCTXFunctionAndUID(tx).Item4, null);
             MayReadCode = Safe(() => LedgerIntegrityRules.MayReadContractCode(tx, height), true);
             // As the debit guard of a proposal at this height reads them (one whose Data it cannot read goes to its full check,

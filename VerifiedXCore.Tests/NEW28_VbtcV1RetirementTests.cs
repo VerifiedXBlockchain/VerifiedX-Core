@@ -113,6 +113,72 @@ namespace VerifiedXCore.Tests
             return tx;
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task SameContractPayments_OneFullCheckSufficesForTheCurrentProposal(bool burn)
+        {
+            var (oldHeight, oldCheck) = (Globals.VaultBurnRuleHeight, TransactionData.FullCheckingForTests);
+            try
+            {
+                Globals.VaultBurnRuleHeight = 1;
+                var checks = 0;
+                var uid = burn ? V2 : V1;
+                var function = burn ? "Burn()" : "TokenTransfer()";
+                foreach (var sender in new[] { _owner, _other })
+                {
+                    var tx = Tx(new { Function = function, ContractUID = uid }, TransactionType.TX);
+                    tx.FromAddress = sender.Address;
+                    tx.ToAddress = sender.Address == _owner.Address ? _other.Address : _owner.Address;
+                    tx.Amount = 1M;
+                    tx.Fee = VerifiedXCore.Services.FeeCalcService.CalculateTXFee(tx);
+                    tx.Build();
+                    tx.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, sender.Key, sender.Pub);
+                    var why = burn ? LedgerIntegrityRules.VaultNotBurned(tx, _gate + 11) : LedgerIntegrityRules.VbtcV1Frozen(tx, _gate + 11);
+                    Assert.NotNull(why);
+                    Assert.Equal((false, why), await VerifiedXCore.Services.TransactionValidatorService.VerifyTX(tx));
+                    tx.TransactionRating = TransactionRating.A;
+                    Assert.NotNull(TransactionData.GetPool().InsertSafe(tx));
+                    MempoolEvictionUtility.NoteInserted(tx);
+                }
+                TransactionData.FullCheckingForTests = _ => checks++;
+                Assert.Empty(await TransactionData.ProcessTxPool());
+                Assert.Empty(TransactionData.GetPool().FindAll());
+                Assert.Equal(1, checks);
+            }
+            finally
+            {
+                (Globals.VaultBurnRuleHeight, TransactionData.FullCheckingForTests) = (oldHeight, oldCheck);
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+            }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void SameContractPayments_ARefusalIsLimitedToItsRuleAndThisTip(bool burn)
+        {
+            var height = Globals.LastBlock.Height + 1;
+            var proposal = new ProposalPrecheck(height);
+            var uid = burn ? V2 : V1;
+            Transaction Payment(string function, string id) => Tx(new { Function = function, ContractUID = id }, TransactionType.TX);
+            var call = burn ? "Burn()" : "TokenTransfer()";
+            var payment = Payment(call, uid);
+            var facts = CandidateFacts.Of(payment);
+            var why = burn ? LedgerIntegrityRules.VaultBurnRefusal : LedgerIntegrityRules.VbtcV1RetiredMessage;
+            proposal.CheckedPayment(Payment("Mint()", uid), LedgerIntegrityRules.VbtcV1RetiredMessage);
+            proposal.CheckedPayment(Payment("TransferCoin()", uid), LedgerIntegrityRules.VbtcV1RetiredMessage);
+            proposal.CheckedPayment(payment, "unrelated refusal");
+            Assert.Null(proposal.PaymentRefusal(facts));
+            proposal.CheckedPayment(payment, why);
+            Assert.Equal(why, proposal.PaymentRefusal(facts));
+            Assert.Null(proposal.PaymentRefusal(CandidateFacts.Of(Payment(call, Nft))));
+            if (burn) Assert.Null(proposal.PaymentRefusal(CandidateFacts.Of(Payment("TokenTransfer()", uid))));
+            Assert.Null(new ProposalPrecheck(height).PaymentRefusal(facts));
+            Globals.LastBlock = new Block { Height = height };
+            Assert.Null(proposal.PaymentRefusal(facts));
+        }
+
         // Every V1 action the wallet or an arbiter emitted, in the shapes they emit.
         public static IEnumerable<object[]> V1Actions()
         {

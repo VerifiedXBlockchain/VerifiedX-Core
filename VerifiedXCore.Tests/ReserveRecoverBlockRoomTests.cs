@@ -269,6 +269,51 @@ namespace VerifiedXCore.Tests
             Assert.Equal(new[] { $"TX {payment.FromAddress}" }, MempoolSizeUtility.GroupsOf(payment, height));
         }
 
+        [Theory]
+        [InlineData("TransferVBTCV2()")]
+        [InlineData("TransferVBTCMultiV2()")]
+        [InlineData("Transfer()")]
+        [InlineData("Sale_Complete()")]
+        [InlineData("M_Sale_Complete()")]
+        [InlineData("Burn()")]
+        public void VaultReadingPayments_UseTheRestLaneEvenWhenTheyReadNoCode(string function)
+        {
+            var old = Globals.StoredBodyReadCountHeight;
+            try
+            {
+                Globals.StoredBodyReadCountHeight = long.MaxValue;
+                var payment = OtherSend(0);
+                var reads = TokenCall(Funded(), "a:1", _otherAddress, TimeUtil.GetTime(), TransactionType.TX, function);
+                var cut = new MempoolSizeUtility.BlockCut(new List<Transaction> { reads, payment });
+                Assert.Equal(MempoolSizeUtility.Lane.Payments, cut.LaneOf(payment));
+                Assert.Equal(MempoolSizeUtility.Lane.Rest, cut.LaneOf(reads));
+            }
+            finally { Globals.StoredBodyReadCountHeight = old; }
+        }
+
+        [Fact]
+        public void RestTurns_WithdrawalsAndPaidReadsTakeTurnsBesideTransfers()
+        {
+            var old = Globals.StoredBodyReadCountHeight;
+            try
+            {
+                Globals.StoredBodyReadCountHeight = long.MaxValue;
+                Transaction Call(TransactionType type, string name) =>
+                    TokenCall(Funded(), "a:1", _otherAddress, TimeUtil.GetTime(), type, name);
+                var transfers = Enumerable.Range(0, 3).Select(_ => Call(TransactionType.VBTC_V2_TRANSFER, "TransferVBTCV2()")).ToList();
+                var withdrawal = Call(TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, "WithdrawalRequest()");
+                var cheap = Call(TransactionType.NFT_SALE, "Sale_Complete()");
+                var dear = Call(TransactionType.NFT_SALE, "Sale_Complete()");
+                dear.Fee = cheap.Fee * 2;
+                dear.Build();
+                var rows = transfers.Concat(new[] { cheap, dear, withdrawal }).ToList();
+                var turns = TransactionData.RestTurns(rows);
+                Assert.Equal(new[] { withdrawal, transfers[0], dear, transfers[1], cheap, transfers[2] }, turns.Select(t => t.Tx));
+                Assert.Equal(new[] { dear, cheap }, turns.Where(t => t.ByPrice).Select(t => t.Tx));
+            }
+            finally { Globals.StoredBodyReadCountHeight = old; }
+        }
+
         /// <summary>
         /// A proposal's clock as on a slow machine: a precheck that judges whether a candidate can still be valid costs
         /// <paramref name="precheckMs"/>, removing a candidate from the pool <paramref name="removalMs"/>, and every full check,

@@ -1015,6 +1015,31 @@ namespace VerifiedXCore.Data
             }).OrderBy(x => x.price).Select(x => x.tx).ToList();
         }
 
+        /// <summary>Give withdrawals, other calls and readers a turn each while there is time.
+        /// Withdrawals keep the vault and sender turns they had in the cut, independently of transfers
+        /// on the same vault. Readers keep their price order even beside slow ledger reads.</summary>
+        internal static List<(Transaction Tx, bool ByPrice)> RestTurns(IEnumerable<Transaction> order)
+        {
+            var withdrawals = new List<Transaction>();
+            var others = new List<Transaction>();
+            var readers = new List<Transaction>();
+            foreach (var tx in order)
+            {
+                if (CandidateFacts.Of(tx).MayReadCode) readers.Add(tx);
+                else if (tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_REQUEST) withdrawals.Add(tx);
+                else others.Add(tx);
+            }
+            var priced = BestPaidReadsFirst(readers);
+            var result = new List<(Transaction, bool)>(withdrawals.Count + others.Count + priced.Count);
+            for (var i = 0; i < withdrawals.Count || i < others.Count || i < priced.Count; i++)
+            {
+                if (i < withdrawals.Count) result.Add((withdrawals[i], false));
+                if (i < others.Count) result.Add((others[i], false));
+                if (i < priced.Count) result.Add((priced[i], true));
+            }
+            return result;
+        }
+
         /// <summary>The clock a proposal's checking time is read by, in milliseconds (ProcessTxPool). Replaceable for tests.</summary>
         internal static Func<long> ProposalMilliseconds = () => Environment.TickCount64;
 
@@ -1153,6 +1178,7 @@ namespace VerifiedXCore.Data
             var leftOutForClaims = new List<Transaction>();
             // Those of leftOutForClaims the proposal held before their full check (Settle offers them again).
             var heldUnchecked = new HashSet<string>(StringComparer.Ordinal);
+            List<(Transaction Tx, bool ByPrice)>? restTurns = null;
             CandidateFacts? firstTaken = null; // the facts of the reader the first place took (OrderOf)
             // Takes those left out whose claims are free now, in their order: each only at a sender and nonce no selected
             // transaction holds, and none at the one reserved for a replacement about to take its place.
@@ -1257,8 +1283,8 @@ namespace VerifiedXCore.Data
                     PrecheckingForTests?.Invoke(tx);
                 // The full check can use a downloaded block's clock. Even after the lane's
                 // precheck time is spent, a local proposal must keep the recovery deadline.
-                var refusal = judgeDeath ? precheck.DeadReason(tx, facts)
-                    : MempoolEvictionUtility.RecoveryPastDeadline(tx, facts) ? "Recover request has expired." : null;
+                var refusal = precheck.PaymentRefusal(facts) ?? (judgeDeath ? precheck.DeadReason(tx, facts)
+                    : MempoolEvictionUtility.RecoveryPastDeadline(tx, facts) ? "Recover request has expired." : null);
                 if (refusal is { } dead)
                 {
                     facts.Dead(dead);
@@ -1348,6 +1374,7 @@ namespace VerifiedXCore.Data
                     leftOutForClaims.Remove(t);
                     heldUnchecked.Remove(t.Hash);
                     cut.OfferAgain(t);
+                    restTurns = null;
                 }
                 Recount();
                 return dropped.Count > 0 || again.Count > 0;
@@ -1390,15 +1417,6 @@ namespace VerifiedXCore.Data
             // transactions: they wait for a later proposal, and count for their sender as ones the block did not take.
             var overspendWaits = new HashSet<string>(StringComparer.Ordinal);
 
-            // The rest lane's candidates that may read contract code or carried text (payments that may read are among them,
-            // MempoolSizeUtility.BlockCut) come after its others, the best paid first (BestPaidReadsFirst): whether one may read is
-            // read when its turn comes, in the lane's time. At every height, as the proposal's time limits are; the block's read
-            // allowance (PoolContractReads) starts at Globals.ContractBlockReadBudgetHeight.
-            var mayRead = new Dictionary<Transaction, bool>(ReferenceEqualityComparer.Instance);
-            var readers = new List<Transaction>();
-            // The readers' order, made once a proposal (and again only when the lane found more readers since), in the lane's time.
-            List<Transaction>? readersOrder = null;
-            var readersOrdered = -1;
             // One place a proposal before the rest lane's other rows: the reader that pays the highest fee (by its price for its
             // reads, one that reads nothing would always hold it), counted or not, among those whose reads (for one not counted
             // yet, right after a restart, its text's length) are at most a quarter of the producer's allowance, not marked, whose
@@ -1429,7 +1447,7 @@ namespace VerifiedXCore.Data
                 budget.Took(MempoolSizeUtility.Lane.Rest, ProposalMilliseconds() - started);
                 return first;
             }
-            IEnumerable<(Transaction Tx, bool ReadersTurn, bool ByPrice)> OrderOf(MempoolSizeUtility.Lane lane)
+            IEnumerable<(Transaction Tx, bool ByPrice)> OrderOf(MempoolSizeUtility.Lane lane)
             {
                 if (lane == MempoolSizeUtility.Lane.Rest && !firstPlaceDone)
                     foreach (var tx in firstReaders ??= FirstReaders())
@@ -1437,10 +1455,28 @@ namespace VerifiedXCore.Data
                         if (budget.Ms(lane) - restPreparation >= MempoolSizeUtility.PartOf(MempoolSizeUtility.ProposalTimeMs, lane) / 4) break;
                         if (!cut.IsOpen(tx)) continue;
                         var (facts, checks) = (CandidateFacts.Of(tx), budget.Checks(lane));
-                        yield return (tx, true, false);
+                        yield return (tx, false);
                         if (firstPlaceDone = Approved(tx)) { firstTaken = facts; break; }
                         if (budget.Checks(lane) > checks) facts.WaitedAt = CandidateFacts.TipNow(); // checked and not taken: not first again
                     }
+                if (lane != MempoolSizeUtility.Lane.Rest)
+                {
+                    foreach (var tx in WithMarked(lane)) yield return (tx, false);
+                    yield break;
+                }
+                if (restTurns == null)
+                {
+                    var started = ProposalMilliseconds();
+                    // An earlier first-place reader has already had its turn. Rebuild this list
+                    // only when a claim or a recovery leaves more rows free to be offered.
+                    restTurns = RestTurns(WithMarked(lane).Where(cut.IsOpen));
+                    budget.Took(lane, ProposalMilliseconds() - started);
+                }
+                foreach (var turn in restTurns) yield return turn;
+            }
+
+            IEnumerable<Transaction> WithMarked(MempoolSizeUtility.Lane lane)
+            {
                 // A row marked as one that waited for a reason of its own goes behind its lane's others, and is still reached: one
                 // look in MarkedRowsLookEvery goes to the marked rows, oldest first, so new rows coming in never keep it out.
                 var order = cut.Order(lane);
@@ -1450,36 +1486,25 @@ namespace VerifiedXCore.Data
                 foreach (var tx in order)
                 {
                     if (markedSet.Contains(tx)) continue;
-                    yield return (tx, false, false);
+                    yield return tx;
                     if (++sinceMarked >= MempoolSizeUtility.MarkedRowsLookEvery - 1 && nextMarked < marked.Count)
                     {
-                        yield return (marked[nextMarked++], false, false);
+                        yield return marked[nextMarked++];
                         sinceMarked = 0;
                     }
                 }
                 while (nextMarked < marked.Count)
-                    yield return (marked[nextMarked++], false, false);
-                if (lane != MempoolSizeUtility.Lane.Rest)
-                    yield break;
-                if (readersOrder == null || readersOrdered != readers.Count)
-                {
-                    var started = ProposalMilliseconds();
-                    readersOrder = BestPaidReadsFirst(readers.ToList()); // equal prices keep the lane's turns
-                    readersOrdered = readers.Count;
-                    budget.Took(lane, ProposalMilliseconds() - started);
-                }
-                foreach (var tx in readersOrder)
-                    if (cut.IsOpen(tx))
-                        yield return (tx, true, true);
+                    yield return marked[nextMarked++];
             }
 
             // A lane's candidates in its order, while the lane has time, full checks and rows to look at left (its own part, or
             // what all lanes left) and each fits the room. Each is offered once.
             IEnumerable<Transaction> Fill(MempoolSizeUtility.Lane lane, bool ownPart)
             {
-                foreach (var (tx, readersTurn, byPrice) in OrderOf(lane))
+                var holdReaders = false;
+                foreach (var (tx, byPrice) in OrderOf(lane))
                 {
-                    if (!cut.IsOpen(tx))
+                    if ((byPrice && holdReaders) || !cut.IsOpen(tx))
                         continue;
                     var beforeTheParts = MempoolSizeUtility.TakenBeforeTheParts(tx);
                     if (budget.Spent(lane, ownPart) || budget.IsFull(lane, ownPart))
@@ -1496,23 +1521,12 @@ namespace VerifiedXCore.Data
                     var sender = SenderOf(tx);
                     if (sender != null && leftOut.GetValueOrDefault(sender) >= MempoolSizeUtility.MaxLeftOutPerSenderPerBlock)
                         continue; // its later candidates wait for the next block, unchecked
-                    if (lane == MempoolSizeUtility.Lane.Rest && !readersTurn)
-                    {
-                        if (!mayRead.TryGetValue(tx, out var reads))
-                        {
-                            mayRead[tx] = reads = CandidateFacts.Of(tx).MayReadCode; // read once from its text
-                            if (reads) readers.Add(tx);
-                        }
-                        if (reads)
-                            continue; // after the lane's others
-                    }
-                    // Include readers in the price order before checking this lane's remaining
-                    // share. When a better-paid read needs shared room, offer it that room before
-                    // a cheaper read spends the block's read allowance. Skip one that cannot fit at all.
+                    // Give a better-paid reader first use of shared room. The other two kinds can
+                    // still use the rest of their own part while the cheaper readers wait with it.
                     var size = cut.SizeOf(tx);
                     if (!budget.HasRoom(lane, size, ownPart, beforeTheParts, MempoolSizeUtility.AheadOfRecovers(tx)))
                     {
-                        if (byPrice && ownPart && budget.HasRoom(lane, size, ownPart: false)) yield break;
+                        if (byPrice && ownPart && budget.HasRoom(lane, size, ownPart: false)) holdReaders = true;
                         continue;
                     }
                     var started = ProposalMilliseconds();
@@ -1531,7 +1545,10 @@ namespace VerifiedXCore.Data
                         case ProposalPrecheck.Verdict.Dead:
                             deadRows.Add((tx, lastDeadReason)); // removed when the lanes are done (RemoveDead)
                             if (CandidateFacts.Of(tx).Clock.IsRecover && tx.FromAddress != null)
+                            {
                                 cut.Release(tx.FromAddress); // its reserve's other transactions are candidates again
+                                restTurns = null;
+                            }
                             break;
                         case ProposalPrecheck.Verdict.Held:
                             leftOutForClaims.Add(tx); // offered again if a claim is given back (Settle)
@@ -1574,7 +1591,10 @@ namespace VerifiedXCore.Data
                         {
                             CountLeftOut(sender); // failed its check and left the pool
                             if (facts.Clock.IsRecover)
+                            {
                                 cut.Release(sender); // its reserve's other transactions are candidates again
+                                restTurns = null;
+                            }
                         }
                     }
                     Recount();
@@ -2100,6 +2120,7 @@ namespace VerifiedXCore.Data
                                         Interlocked.Increment(ref _leftForReadsForTests);
                                         continue; // stays in the pool for a later block
                                     }
+                                    if (!txVerify.Item1) precheck.CheckedPayment(tx, txVerify.Item2);
                                     var refusedForTests = txVerify.Item1 ? FullCheckRefusalForTests?.Invoke(tx) : null;
                                     if (refusedForTests != null)
                                         txVerify = (false, refusedForTests);
