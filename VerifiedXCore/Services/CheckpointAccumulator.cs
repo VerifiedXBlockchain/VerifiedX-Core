@@ -195,20 +195,20 @@ namespace VerifiedXCore.Services
         internal const int LongestStoredName = 1_000;
 
         /// <summary>
-        /// A name as an id of the set hash's own collections: as it is, or, when longer than <see cref="LongestStoredName"/>
-        /// bytes, the collection, "\u0001#" and the SHA-256 in hex of the name's sort key under <paramref name="own"/>, the
-        /// collation of the store that keeps it (a name as it is never has "#" there). So no key a row's store takes gives an
-        /// id this store refuses, and the spellings the collation takes as one name, which that store finds as one id when
-        /// kept as they are, give one id when long too: with ICU, equal sort keys are the names the collation compares as
-        /// equal. In the invariant globalization mode some letters are an exception (U+025C and U+A7AB, for one, have equal
-        /// sort keys there but compare as different), so two such long names would share an id; no key the chain admits is
+        /// Store contract names and names over <see cref="LongestStoredName"/> bytes as the collection,
+        /// "\u0001#" and the SHA-256 in hex of the name's sort key under the store's collation. The chosen
+        /// spelling of a contract can change when another row is written. Equivalent spellings can lie on
+        /// opposite sides of the byte limit, so they must use the same form of id even for the first row.
+        /// With ICU, equal sort keys are the names the collation compares as equal.
+        /// In the invariant globalization mode some letters are an exception (U+025C and U+A7AB, for one, have equal
+        /// sort keys there but compare as different), so two such names would share an id; no key the chain admits is
         /// such a name. Where the platform gives no sort keys, of the name in capitals, as a comparison that ignores case
         /// without them takes it. The stored name is not hashed into the value, nor does it set the element's bucket
         /// (<see cref="BucketOf"/>): an element's hash is of its collection, key and rows.
         /// </summary>
         private static string Stored(string tag, string name, Collation own)
         {
-            if (Encoding.UTF8.GetByteCount(name) <= LongestStoredName) return name;
+            if (tag != "scstate" && Encoding.UTF8.GetByteCount(name) <= LongestStoredName) return name;
             byte[] sortKey;
             try { sortKey = own.Culture.CompareInfo.GetSortKey(name, own.SortOptions).KeyData; }
             catch (Exception ex) when (ex is PlatformNotSupportedException or NotSupportedException) { sortKey = Encoding.UTF8.GetBytes(name.ToUpperInvariant()); }
@@ -448,10 +448,8 @@ namespace VerifiedXCore.Services
         internal static string ElementId(string tag, BsonValue key) => ElementId(tag, key, BtcAttestStore.Db!.Collation);
 
         /// <summary>
-        /// The bucket of an element, from its name as it is (<see cref="ElementName"/>), not the id it is kept under, which for a
-        /// long name is a digest of the platform's sort key: so the bucket is the same on every node, whatever its culture data.
-        /// The name is of the key's spelling the element is taken under (<see cref="SpelledAs"/>), one spelling for all those the
-        /// collation takes as one key, from the rows alone; a short name is its id, so its bucket is the one it always was.
+        /// Use the spelling chosen by <see cref="SpelledAs"/> and the full <see cref="ElementName"/> to
+        /// keep each element in the same bucket on every node, independent of platform sort keys.
         /// </summary>
         internal static int BucketOf(string elementName) =>
             BitConverter.ToUInt16(SHA256.HashData(Encoding.UTF8.GetBytes(elementName)), 0) % Buckets;
@@ -548,7 +546,6 @@ namespace VerifiedXCore.Services
             finally { if (reading) sdb.Rollback(); }
 
             // Use the spelling selected from the source rows for both the lookup and the write.
-            // Equal spellings can fall on opposite sides of the stored name's byte limit.
             var ids = spelt.Select(k => (BsonValue)ElementId(tag, k, idCollation)).ToArray();
             var byId = InOrder(i => ids[i], idCollation);
             byId.RemoveAll(i => !read[i]);

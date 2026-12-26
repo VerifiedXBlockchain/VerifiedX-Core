@@ -2038,9 +2038,13 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public void ACheckpointWithOnlyTheLongerSpellingWritten_LooksUpTheElementUnderTheChosenName(bool sweep)
+        [InlineData(true, 0)]
+        [InlineData(false, 0)]
+        [InlineData(true, 1)]
+        [InlineData(false, 1)]
+        [InlineData(true, 10)]
+        [InlineData(false, 10)]
+        public void ACheckpointAcrossTheStoredNameLimit_KeepsOneElementPerKey(bool sweep, int addShorterAt)
         {
             var prior = CheckpointAccumulator.SweepForTests;
             try
@@ -2054,20 +2058,25 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(1001, System.Text.Encoding.UTF8.GetByteCount(CheckpointAccumulator.ElementName("scstate", longer)));
                 var contracts = SmartContractStateTrei.GetSCST();
                 var changed = new SmartContractStateTrei { SmartContractUID = longer, OwnerAddress = "xA001", MinterAddress = "xA001" };
+                void AddShorter() => Assert.NotNull(contracts.InsertSafe(new SmartContractStateTrei { SmartContractUID = shorter, OwnerAddress = "xA001", MinterAddress = "xA001" }));
                 At(Gate - 40, () =>
                 {
-                    Assert.NotNull(contracts.InsertSafe(new SmartContractStateTrei { SmartContractUID = shorter, OwnerAddress = "xA001", MinterAddress = "xA001" }));
+                    if (addShorterAt == 0) AddShorter();
                     Assert.NotNull(contracts.InsertSafe(changed));
                 });
-                Assert.Equal(same ? 22 : 23, Checkpoint(Gate).Rows);
+                Assert.Equal(same || addShorterAt != 0 ? 22 : 23, Checkpoint(Gate).Rows);
                 var built = CheckpointAccumulator.BuiltWholeForTests;
+                // Change the chosen spelling before a fold or in the checkpoint block itself.
+                if (addShorterAt == 1) At(Gate + 1, AddShorter);
                 for (var b = 2; b <= 10; b++) Start(Gate + b);
-                At(Gate + 10, () =>
-                {
-                    changed.OwnerAddress = "xA002";
-                    Assert.True(contracts.UpdateSafe(changed));
-                });
-                Checkpoint(Gate + 10);
+                if (addShorterAt == 10) At(Gate + 10, AddShorter);
+                if (addShorterAt == 0)
+                    At(Gate + 10, () =>
+                    {
+                        changed.OwnerAddress = "xA002";
+                        Assert.True(contracts.UpdateSafe(changed));
+                    });
+                Assert.Equal(same ? 22 : 23, Checkpoint(Gate + 10).Rows);
                 Assert.Equal(built, CheckpointAccumulator.BuiltWholeForTests);
             }
             finally { CheckpointAccumulator.SweepForTests = prior; }
@@ -2104,8 +2113,7 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// A contract whose UID is in capitals, kept, then in one epoch the same UID in small letters: the first burnt and the
         /// second made, or the second made beside the first. The collation takes the two as one key, so they are one element
-        /// whatever their length: a short name as it is, a long one by its digest, which is the same for every spelling the
-        /// collation takes as one. Every checkpoint is the one built whole, and no fold or checkpoint fails.
+        /// whatever their length. Each checkpoint must agree with a whole build.
         /// </summary>
         [Theory]
         [InlineData(40, true)]
@@ -2458,9 +2466,8 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Contracts whose element names are 1,000, 1,001 and 1,030 bytes long ("scstate", the separator, the quoted UID): the first
-        /// is kept as it is, the others as a digest, and all three go into the set hash's store; the checkpoint is the one built
-        /// whole.
+        /// The contract store uses the same form of id for names of 1,000, 1,001 and 1,030 bytes.
+        /// The bucket and commitment still use the original name.
         /// </summary>
         [Fact]
         public void ElementNamesOverAThousandBytes_AreKeptAsDigests_AndAllGoIntoTheStore()
@@ -2474,12 +2481,13 @@ namespace VerifiedXCore.Tests
             var names = uids.Select(uid => "scstate\u0001" + CheckpointCommitment.Canonical(uid)).ToArray();
             Assert.Equal(new[] { 1_000, 1_001, 1_030 }, names.Select(n => System.Text.Encoding.UTF8.GetByteCount(n)).ToArray());
             var elements = DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.ElementsCollection);
-            Assert.NotNull(elements.FindById(names[0]));                                          // as it is
-            foreach (var uid in uids.Skip(1))
+            foreach (var uid in uids)
             {
                 var id = CheckpointAccumulator.ElementId("scstate", uid);
                 Assert.Contains("\u0001#", id);
-                Assert.NotNull(elements.FindById(id));
+                var stored = elements.FindById(id);
+                Assert.NotNull(stored);
+                Assert.Equal(CheckpointAccumulator.BucketOf(CheckpointAccumulator.ElementName("scstate", uid)), stored!["Bucket"].AsInt32);
             }
         }
 
