@@ -42,8 +42,11 @@ namespace VerifiedXCore.Tests
             var signed = Attempts(owner, uid, 8);
             var (lost, keptAtTheLastStart) = (0, -1);
             var (prior, priorCeremony, priorLibrary, priorNetwork) = (FrostMPCService.SigningHttpForTests, FrostMPCService.CeremonyHttpForTests, Globals.FrostFFIAvailable, Globals.BTCNetwork);
+            var priorRetry = FrostMPCService.AskedAgainAfter;
             try
             {
+                // The in-process validator answers from fixture state. Only the pause between retries is simulated.
+                FrostMPCService.AskedAgainAfter = TimeSpan.FromMilliseconds(50);
                 var ceremony = new AWholeCeremony(Signers.Where(s => s != me), me, busyAt: "none")
                 {
                     Here = async (request, cancel) =>
@@ -73,6 +76,7 @@ namespace VerifiedXCore.Tests
             }
             finally
             {
+                FrostMPCService.AskedAgainAfter = priorRetry;
                 (FrostMPCService.SigningHttpForTests, FrostMPCService.CeremonyHttpForTests) = (prior, priorCeremony);
                 (Globals.FrostFFIAvailable, Globals.BTCNetwork) = (priorLibrary, priorNetwork);
                 FrostMPCService.RecentDkgFailures.Clear();
