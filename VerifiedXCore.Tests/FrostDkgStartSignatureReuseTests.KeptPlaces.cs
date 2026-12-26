@@ -630,14 +630,14 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A start is answered once it is on disk that it is used, one that is taken, one that is refused and one that is given up: what the disk
-        /// held when the answer came is enough to know it after a restart.
+        /// When the writer catches up within the wait, the restart can read the record before
+        /// the response for a start that was taken, refused or given up.
         /// </summary>
         [Theory]
         [InlineData("taken")]
         [InlineData("refused")]
         [InlineData("given up")]
-        public async Task AStart_IsAnsweredOnceItIsOnDiskThatItIsUsed(string way)
+        public async Task AStart_WaitsForTheWriterWithinTheTimeAllowance(string way)
         {
             using var server = await ParticipantServer();
             using var gate = Gate(atTheHeight: true);

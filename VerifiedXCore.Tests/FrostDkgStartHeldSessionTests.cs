@@ -94,7 +94,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task ARepeatOfAnOpenStart_WaitsForTheFirstRecordToReachDisk()
+        public async Task ARepeatOfAnOpenStart_SharesTheWaitForTheFirstRecord()
         {
             var client = await Participant();
             var start = WebWalletStart("vault-" + Guid.NewGuid().ToString("N"), Owner);

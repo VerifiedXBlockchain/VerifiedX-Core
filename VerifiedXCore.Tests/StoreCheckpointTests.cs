@@ -79,16 +79,17 @@ namespace VerifiedXCore.Tests
         internal static int WaitingPages(LiteDatabase db) => (int)Get(Get(Disk(db), "Queue"), "Length");
 
         /// <summary>The store's log writer is held up: what is committed from here on stays queued until the returned action.</summary>
-        internal static Action HoldTheLogWriter(LiteDatabase db)
+        internal static Action HoldTheLogWriter(LiteDatabase db, bool active = true)
         {
             var queue = Get(Disk(db), "Queue");
             var running = queue.GetType().GetField("_running", Any)!;
             queue.GetType().GetMethod("Wait", Any)!.Invoke(queue, null);
             Assert.True(SpinWait.SpinUntil(() => (int)running.GetValue(queue)! == 0, 10_000));
-            // A slow writer still has a live task. An ended task with the flag left set is a different case.
+            // A slow writer still has a live task. For the old checkpoint and disposal cases
+            // use an ended task with the flag set. LiteDB waits for the task before checking the queue.
             var task = queue.GetType().GetField("_task", Any)!;
             var busy = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            task.SetValue(queue, busy.Task);
+            task.SetValue(queue, active ? busy.Task : Task.CompletedTask);
             running.SetValue(queue, 1);
             return () => { busy.TrySetResult(true); running.SetValue(queue, 0); queue.GetType().GetMethod("Run", Any)!.Invoke(queue, null); };
         }
@@ -281,6 +282,7 @@ namespace VerifiedXCore.Tests
                 Assert.Null(reopened.GetCollection<AccountStateTrei>(DbContext.RSRV_ASTATE_TREI).FindOne(x => x.Key == "left-open"));
                 var record = reopened.GetCollection<StateTreiStatus>("state_trei_status").FindAll().Single();
                 Assert.Equal((false, true), (record.IsSynced, record.IncompleteApply == true));
+                Assert.True(record.WriterFailed == true);
             }
             finally { ended.Set(); Assert.True(thread.Join(60_000)); }
             Assert.False(syncedHere);
@@ -460,7 +462,7 @@ namespace VerifiedXCore.Tests
             Rows(db).InsertBulk(Enumerable.Range(1_000, 5_000).Select(i => new BsonDocument { ["_id"] = i, ["Pad"] = new string('x', 2_000) }));
             Assert.True(SpinWait.SpinUntil(() => LogPages(file) > LiteDbsOwnPages, 10_000), $"{LogPages(file)} pages");
             var block = NextBlock(null, null, Transfer());
-            var release = state == "queued" ? HoldTheLogWriter(db) : HoldAWrittenPage(db);
+            var release = state == "queued" ? HoldTheLogWriter(db, active: !litedbsOwnCheckpoints) : HoldAWrittenPage(db);
             if (state == "queued") Commits(db, 1);
             if (litedbsOwnCheckpoints) Assert.ThrowsAny<Exception>(() => db.CheckpointSize = LiteDbsOwnPages);
 
@@ -1207,7 +1209,7 @@ namespace VerifiedXCore.Tests
         /// <summary>The account log can lose both a row and any warning written to that same store.
         /// Open the files from the stop twice. The second open relies on the transferred status alone.</summary>
         [Fact]
-        public async Task ALostAccountWrite_StopsValidationOnBothRestarts()
+        public async Task ALostAccountWrite_IsRememberedOnBothRestarts()
         {
             Globals.IsWardenMonitoring = true;
             var accounts = DbContext.DB_AccountStateTrei;
@@ -1253,6 +1255,35 @@ namespace VerifiedXCore.Tests
                 queue.GetType().GetField("_task", Any)!.SetValue(queue, null);
                 queue.GetType().GetField("_running", Any)!.SetValue(queue, 0);
             }
+        }
+
+        // Reopen all the stores as on startup. There is no snapshot here. A valid next
+        // block must wait both on the first open and after the settings mark has gone.
+        [Fact]
+        public async Task AWriterFailureAtOpen_HoldsTheNextBlockUntilRepair()
+        {
+            await Start();
+            Assert.True(StateTreiStatusService.SetSynced(Tip));
+            var block = Relayed(NextBlock(null, null, Transfer()));
+            Assert.True(await BlockValidatorService.ValidateBlock(block, false, validateOnly: true));
+            StateTreiStatusService.NoteWriterFailure("account state");
+            try
+            {
+                for (var restart = 0; restart < 2; restart++)
+                {
+                    DbContext.CloseDB();
+                    SnapshotRestoreUtility.ClearStateDestroyed();
+                    DbContext.Initialize();
+                    SnapshotRestoreUtility.RecallStateDestroyed();
+                    Assert.True(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+                    Assert.Empty(DbContext.DB_Settings.GetCollection("state_writer_failure").FindAll());
+                    Assert.False(await BlockValidatorService.ValidateBlock(block, false, validateOnly: true));
+                }
+                Assert.True(StateTreiStatusService.SetSynced(Tip));
+                SnapshotRestoreUtility.ClearStateDestroyed();
+                Assert.True(await BlockValidatorService.ValidateBlock(block, false, validateOnly: true));
+            }
+            finally { SnapshotRestoreUtility.ClearStateDestroyed(); }
         }
 
         /// <summary>A writer that does not fail and writes no more is taken for dead after a while, not at once: it may only be late.</summary>
@@ -1311,9 +1342,11 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task ALogWriterThatEndedWithItsFlagSet_AllowsTheNextCommitToReachDisk(bool queued)
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        [InlineData(true, true)]
+        public async Task ALogWriterThatEndedWithItsFlagSet_AllowsTheNextCommitToReachDisk(bool queued, bool reader)
         {
             var db = DbContext.DB_DNR;
             Commits(db, 5);
@@ -1328,6 +1361,17 @@ namespace VerifiedXCore.Tests
                 StoreCheckpoint.WriterDeadAfter = TimeSpan.FromMilliseconds(300);
                 StoreCheckpoint.Tick();
                 await Task.Delay(500);
+                if (reader)
+                {
+                    var release = HoldAReadOf(db);
+                    try
+                    {
+                        StoreCheckpoint.Tick();
+                        Assert.False(NodeShutdown.Stopping);
+                        Assert.Equal(1, (int)running.GetValue(queue)!);
+                    }
+                    finally { release(); }
+                }
                 StoreCheckpoint.Tick();
                 Assert.Null(StoreCheckpoint.OnDisk(db));
                 Assert.False(NodeShutdown.Stopping);
@@ -1833,7 +1877,7 @@ namespace VerifiedXCore.Tests
             {
                 var db = StoreCheckpoint.Open(file);
                 Commits(db, 10);
-                var release = HoldTheLogWriter(db);
+                var release = HoldTheLogWriter(db, active: false);
                 Commits(db, 20);
                 Assert.Contains("queue should be empty", Assert.ThrowsAny<Exception>(() => db.Dispose()).ToString());
                 var late = Task.Run(async () => { await Task.Delay(300); release(); });
@@ -1899,7 +1943,21 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void NoOtherCodeOpensAStore_OrCheckpointsOne()
         {
+            // The opener supplies the node's wrapper and the wrapper forwards the checkpoint.
+            // Exclude precisely these two expressions, so a second call in either file still counts.
+            static string WithoutOne(string text, string permitted)
+            {
+                var at = text.IndexOf(permitted, StringComparison.Ordinal);
+                Assert.True(at >= 0, permitted);
+                return text.Remove(at, permitted.Length);
+            }
             var found = ShippedCode()
+                .Select(x => (x.Name, Text: x.Name switch
+                {
+                    "DbContext.cs" => WithoutOne(x.Text, "new StoreRoom(new LiteDB.Engine.LiteEngine(new LiteDB.Engine.EngineSettings { Filename = file }))"),
+                    "StoreRoom.cs" => WithoutOne(x.Text, "public int Checkpoint() => _store.Checkpoint();"),
+                    _ => x.Text
+                }))
                 .Where(x => Regex.IsMatch(x.Text,
                     @"\.\s*Checkpoint\s*\(\s*\)|\bnew\s+(LiteDB\.)?(Engine\.)?Lite(Database|Engine|Repository)\s*\(|\.\s*CheckpointSize\b|\.\s*Rebuild\s*\(\s*\)|\bLiteDatabase\??\s+\w+\s*=\s*new\s*\(|\bPRAGMA\b"))
                 .Select(x => x.Name);

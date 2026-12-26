@@ -98,6 +98,8 @@ namespace VerifiedXCore.Data
         /// <summary>A transaction that writes and has not ended. It takes pages as it goes on, so one that is worked in is another a moment later; one that waits for another to end has none yet.</summary>
         private readonly record struct OpenWrite(uint Id, int Thread, int Pages);
 
+        private enum WriterRecovery { Restarted, Busy, Failed }
+
         /// <summary>
         /// The parts of a store that LiteDB keeps to itself. Its lock: a read or a commit holds it shared from its beginning
         /// until its pages are queued and given back, a checkpoint holds it alone. Its log writer: a queue of pages and the
@@ -223,18 +225,25 @@ namespace VerifiedXCore.Data
             /// commits, check that no page has been taken by another writer, and let Run take over.
             /// An empty queue only needs its flag cleared. Never replace a live or faulted task.
             /// </summary>
-            public bool RestartEndedWriter(LiteDatabase db)
+            public WriterRecovery RestartEndedWriter(LiteDatabase db)
             {
-                if (!Lock.TryEnterWriteLock(HoldUp)) return false;
+                if (!Lock.TryEnterWriteLock(HoldUp))
+                {
+                    // A reader can outlast the short lock wait. Retry on the next tick without
+                    // resetting the watchdog or changing the writer while a commit can run.
+                    lock (_queue)
+                        return _running() && _task() is { IsCompletedSuccessfully: true }
+                            ? WriterRecovery.Busy : WriterRecovery.Failed;
+                }
                 try
                 {
                     lock (_queue)
                     {
-                        if (!_running() || _task() is not { IsCompletedSuccessfully: true }) return false;
+                        if (!_running() || _task() is not { IsCompletedSuccessfully: true }) return WriterRecovery.Failed;
                         var now = Read(db);
-                        if (now.PagesInUse > now.Queued || now.Queued != _length()) return false;
+                        if (now.PagesInUse > now.Queued || now.Queued != _length()) return WriterRecovery.Failed;
                         _startAgain();
-                        return true;
+                        return WriterRecovery.Restarted;
                     }
                 }
                 finally { Lock.ExitWriteLock(); }
@@ -715,10 +724,12 @@ namespace VerifiedXCore.Data
             if (idle && (now.Queued == 0 && now.PagesInUse == 0 || written >= now.LogBytes)) { store.Stuck = null; return; }
             if (store.Stuck is not { } stuck || stuck.File != written) { store.Stuck = (written, DateTime.UtcNow); return; }
             if (DateTime.UtcNow - stuck.Since < WriterDeadAfter) return;
-            if (InsideOf(db, store).RestartEndedWriter(db))
+            switch (InsideOf(db, store).RestartEndedWriter(db))
             {
-                store.Stuck = null;
-                return;
+                case WriterRecovery.Busy: return;
+                case WriterRecovery.Restarted:
+                    store.Stuck = null;
+                    return;
             }
             WriterDied(db, store, $"its log has not been written to for {(DateTime.UtcNow - stuck.Since).TotalSeconds:0} s while {(now.LogBytes > written ? $"{(now.LogBytes - written) / PageBytes} page(s) wait" : "its last flush has not ended")}");
         }

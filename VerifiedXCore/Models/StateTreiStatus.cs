@@ -50,7 +50,7 @@ namespace VerifiedXCore.Models
         /// </summary>
         public bool? IncompleteApply { get; set; }
 
-        /// <summary>A state store lost its writer. Only a restore or rebuild makes the state usable again.</summary>
+        /// <summary>A state store lost its writer or a write was left open. A restore or rebuild makes the state usable again.</summary>
         public bool? WriterFailed { get; set; }
 
         /// <summary>

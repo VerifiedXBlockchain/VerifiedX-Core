@@ -464,7 +464,10 @@ namespace VerifiedXCore.Services
         /// <summary>Whether a burn or a correction a stop cut off left the state missing writes, and no rebuild or restore has repaired it since.</summary>
         public static bool HeldForBurnRepair() => GetStatus() is { IncompleteApply: true, BurnCutOff: true };
 
-        private static bool MarkIncomplete(string reason, bool burnCutOff)
+        /// <summary>A state write never committed. Do not judge blocks after restart until the state is repaired.</summary>
+        internal static void SetUnfinishedWrite(string reason) => MarkIncomplete(reason, burnCutOff: false, writerFailed: true);
+
+        private static bool MarkIncomplete(string reason, bool burnCutOff, bool writerFailed = false)
         {
             StateData.HoldStateAppliedThroughBelowTip(); // the tip's writes may be among the missing ones: its digest is not read
             try
@@ -476,6 +479,7 @@ namespace VerifiedXCore.Services
                 {
                     status.IncompleteApply = true;
                     if (burnCutOff) status.BurnCutOff = true;
+                    if (writerFailed) status.WriterFailed = true;
                 });
                 LogUtility.Log($"[StateTreiStatusService] State trie marked as FAILED: {reason}", "StateTreiStatusService.SetIncompleteApply");
                 ErrorLogUtility.LogError($"{reason} Blocks that apply cleanly afterwards do not restore the writes it omitted: run rebuildstate, or restore a snapshot, to repair the state.",

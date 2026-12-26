@@ -449,7 +449,7 @@ namespace VerifiedXCore.Data
                     {
                         var why = $"A write to {leftOpen} was neither finished nor undone when block {block.Height} was applied, so not all of the block's state is saved.";
                         NoteApplyStepFailed(block.Height, new System.IO.IOException(why));
-                        VerifiedXCore.Services.StateTreiStatusService.SetIncompleteApply(why);
+                        VerifiedXCore.Services.StateTreiStatusService.SetUnfinishedWrite(why);
                         VerifiedXCore.Services.NodeShutdown.EndStateUnsure($"{why} Start the node again: it restores the state from a snapshot.", restartHelps: true);
                     }
                 }
@@ -1644,7 +1644,7 @@ namespace VerifiedXCore.Data
             if (work.LeftOpen is { } leftOpen)
             {
                 var why = $"A write to {leftOpen} was neither finished nor undone when the reserve transactions due at block {asOf?.Height ?? Globals.LastBlock?.Height} were settled, so not all of the state is saved.";
-                StateTreiStatusService.SetIncompleteApply(why);
+                StateTreiStatusService.SetUnfinishedWrite(why);
                 VerifiedXCore.Services.NodeShutdown.EndStateUnsure($"{why} Start the node again: it restores the state from a snapshot.", restartHelps: true);
                 return false;
             }

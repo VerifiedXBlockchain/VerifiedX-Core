@@ -260,7 +260,9 @@ namespace VerifiedXCore.Tests
         /// <summary>The store's log writer is held up: what is committed from here on stays in memory until <c>Release</c>.</summary>
         internal static Action HoldTheLogWriter(LiteDatabase db)
         {
-            var queue = Get(Get(WatchedStore.EngineOf(db), "_disk"), "Queue");
+            // Access the writer behind both the test observer and the node's store wrapper.
+            var engine = WatchedStore.EngineOf(db);
+            var queue = Get(Get(engine is StoreRoom room ? room.EngineForCheckpoint : engine, "_disk"), "Queue");
             const BindingFlags any = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
             var running = queue.GetType().GetField("_running", any)!;
             queue.GetType().GetMethod("Wait", any)!.Invoke(queue, null);
