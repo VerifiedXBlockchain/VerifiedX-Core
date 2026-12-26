@@ -52,11 +52,12 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(many, UsedDkgStartStore.Load().Count);
                 (FrostSessionStorage.MaxSeenDkgStarts, FrostSessionStorage.MaxDkgStartsAskedForFee) = by.StartsWith("the room of") ? (many, many) : (priorSeen, priorRefused);
 
-                log.Writes = 0;
+                int Writes() { store.Checkpoint(); return log.Writes; }                       // once all are done: the database writes on a thread of its own
+                var before = Writes();
                 if (by == "the clean-up")
                 {
                     FrostSessionStorage.CleanupOldSessions();                               // a withdrawal's signing start runs this one: it has no part in it
-                    Assert.Equal(0, log.Writes);
+                    Assert.Equal(before, Writes());
                     FrostSessionStorage.DropKeyCeremonyStartsPastTheirTime(now);
                 }
                 else if (by == "a restart") Restart(0);
@@ -65,7 +66,7 @@ namespace VerifiedXCore.Tests
 
                 var left = UsedDkgStartStore.Load();
                 Assert.Equal(by == "the room of all is needed" ? many / 2 : 0, left.Count(s => s.SessionId != "new"));
-                Assert.InRange(log.Writes, 1, many / 4);
+                Assert.InRange(Writes() - before, 1, many / 4);
             }
             finally
             {
