@@ -320,6 +320,45 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// An elector named a block in its turn and did not give it, and in the rest of that turn fork detection looks for the block three casters name. The next turn
+        /// begins while it asks the first of them. It asks nobody else then and moves this node nowhere, which goes over to the elector whose turn it is.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AForkCheckAtTheEndOfAFailedTurn_DoesNotTakeTheNextOne(bool given)
+        {
+            var (mine, theirs) = await Split();
+            var spare = Enumerable.Range(700, 100).Select(ago => Above(BlockchainData.GetBlockByHeight(700)!, ago)).First(b => string.CompareOrdinal(b.Hash, mine.Hash) < 0); // one that wins
+            TurnOf(8);
+            var began = ElectorTurns.Now();
+            await Turn(new() { [8] = new(701, Hex(8_888)) }, Array.Empty<Block>());
+            ElectorTurns.Now = () => began + 200;
+            Assert.False(ElectorTurns.Decide());
+            var asked = new System.Collections.Concurrent.ConcurrentDictionary<int, bool>();
+            await WithSeats(async _ =>
+            {
+                Globals.HttpClientFactory = new ClientsOf(NodeHttp.PeerHandlerForTests!);
+                VreeService.HttpGet = _priorVree.Item2;
+                for (var i = 0; i < 2; i++) await ForkDetectionService.CheckAsync("test");           // the first look begins the count
+            }, (seat, path, _) =>
+            {
+                var its = seat < 3 ? spare : seat < 5 ? mine : theirs;
+                if (path == "GetBlockHash/700") return JsonConvert.SerializeObject(new { Hash = BlockchainData.GetBlockHashByHeight(700), Validator = "", Height = 700, Committed = true });
+                if (path == "GetBlockHash/701") return JsonConvert.SerializeObject(new { its.Hash, its.Validator, its.Height, Committed = true });
+                if (path.StartsWith("GetBlockHeight")) return "701";
+                if (path != "GetBlock/701" || seat >= 3) return "0";
+                asked[seat] = true;
+                ElectorTurns.Now = () => began + ElectorTurns.TurnSeconds;
+                return given ? JsonConvert.SerializeObject(spare) : "0";
+            });
+            Assert.Equal((1, mine.Hash), (asked.Count, Globals.LastBlock.Hash));
+            TurnOf(6);
+            await Turn(new() { [6] = new(701, theirs.Hash) }, new[] { theirs });
+            Assert.Equal(theirs.Hash, Globals.LastBlock.Hash);
+        }
+
+        /// <summary>
         /// This node has fifteen blocks of its own above the common one, and the elector's branch turns out to be bad after they were taken back. That is past the
         /// first minute of the turn. While this node puts its blocks back, a committee member corrects it at the height it is at. It gets all its blocks back.
         /// </summary>
