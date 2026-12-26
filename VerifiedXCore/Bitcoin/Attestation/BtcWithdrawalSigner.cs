@@ -129,14 +129,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var led = new List<string>();
             var pinned = new HashSet<string>(StringComparer.Ordinal);
-            var rows = BtcAttestStore.WithdrawalsInState(VaultWithdrawalState.Pinned).OrderBy(r => r.RequestVfxHeight).ThenBy(r => r.Ref, StringComparer.Ordinal).ToList();
+            var rows = WithdrawalsInShort.FixedOldestFirst();
             // Begun where the last pass ran out of its budget, so the rows behind slow ones are reached in turn.
-            var resume = _resumeAt == null ? -1 : rows.FindIndex(r => string.Equals(r.Ref, _resumeAt, StringComparison.Ordinal));
+            var resume = _resumeAt == null ? -1 : rows.FindIndex(r => string.Equals(r, _resumeAt, StringComparison.Ordinal));
             if (resume > 0) rows = rows.Skip(resume).Concat(rows.Take(resume)).ToList();
             _resumeAt = null;
             var passStarted = PassClock();
-            foreach (var row in rows)
+            foreach (var reference in rows)
             {
+              // Read with its transactions when its turn comes, one row at a time, and as it stands then.
+              var row = BtcAttestStore.Withdrawal(reference);
+              if (row == null || row.State != VaultWithdrawalState.Pinned) continue;
               pinned.UnionWith(row.Pins.Where(p => !p.Dead).Select(p => p.Txid));
               // One withdrawal that cannot be led (a fault in its vault's data, a signer that throws) must not stop
               // the ones after it: the rows are taken oldest first, so it would stop them on every pass.

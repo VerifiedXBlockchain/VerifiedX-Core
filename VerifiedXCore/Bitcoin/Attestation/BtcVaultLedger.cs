@@ -120,15 +120,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var claimants = new HashSet<string>(StringComparer.Ordinal);
             // Only the vault's open rows are read: its waiting and pinned withdrawals (the vault-and-state index), its settled
             // ones whose share is still owed back (the share-return index), and its open locks (the open-lock index). Rows
-            // closed long ago are kept for good and are never loaded, so this no longer grows with the vault's history.
-            var open = BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Waiting)
-                .Concat(BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Pinned))
-                .Concat(BtcAttestStore.SharesStillOwed(scUID));
-            foreach (var row in open)
-                if ((row.State == VaultWithdrawalState.Waiting || row.State == VaultWithdrawalState.Pinned
-                        || (row.State == VaultWithdrawalState.Settled && row.ShareReturnSats > 0 && row.ShareReturnedAtVfxHeight == 0))
-                    && !row.IsSweep && !row.IsBridgeExit && !string.IsNullOrEmpty(row.Requester))
-                    claimants.Add(row.Requester);
+            // closed long ago are kept for good and are never loaded, so this no longer grows with the vault's history. Nor are the
+            // transactions of the open ones.
+            foreach (var row in WithdrawalsInShort.OpenRequestsOf(scUID))
+                if (!string.IsNullOrEmpty(row.Requester)) claimants.Add(row.Requester);
             foreach (var bridgeLock in VBTCBridgeLockState.OpenLocksOf(scUID))
                 if (!bridgeLock.IsUnlocked && !bridgeLock.IsBlacklisted && !string.IsNullOrEmpty(bridgeLock.OwnerAddress))
                     claimants.Add(bridgeLock.OwnerAddress);
