@@ -26,10 +26,10 @@ namespace VerifiedXCore.Tests
     /// </summary>
     public partial class BtcAttest23_PaymentAttributionTests
     {
-        private VfxTx Raise(string vault, string requestHash, long feeRate, long ageSeconds = 0)
+        private VfxTx Raise(string vault, string requestHash, long feeRate, long ageSeconds = 0, bool release = false)
         {
             var tx = SignedBy(_holder, _holder.Address, TransactionType.VBTC_V2_COIN_PIN,
-                new { Function = BtcWithdrawals.FeeBumpFunction, ContractUID = vault, WithdrawalRequestHash = requestHash, FeeRate = feeRate, Note = Guid.NewGuid().ToString("N") });
+                new { Function = release ? BtcWithdrawals.ReleaseFunction : BtcWithdrawals.FeeBumpFunction, ContractUID = vault, WithdrawalRequestHash = requestHash, FeeRate = feeRate, Note = Guid.NewGuid().ToString("N") });
             if (ageSeconds == 0) return tx;
             tx.Timestamp -= ageSeconds;
             tx.Build();
@@ -149,7 +149,64 @@ namespace VerifiedXCore.Tests
             Assert.True(await LetGoWhen(r => r.State = VaultWithdrawalState.Released));
 
             rows.DeleteAll();
-            Assert.Equal(0, SignedRequestCarry.Hold(new[] { new VfxBlock { Height = Tip, Transactions = new List<VfxTx> { Raise(vault, "a request it did not sign for", 40) } } }));
+            int Hold(string of, bool release) => SignedRequestCarry.Hold(new[] { new VfxBlock { Height = Tip, Transactions = new List<VfxTx> { Raise(vault, of, 40, release: release) } } });
+            Assert.Equal(0, Hold("a request it did not sign for", false));
+            Assert.Equal(1, Hold(request.Hash, true));
+            // The wallet that sent it holds a raise, and no release: its user may have chosen otherwise since.
+            HoldersWallet();
+            Assert.Equal(0, Hold("a request it did not sign for", true));
+            Assert.Equal(1, Hold("a request it did not sign for", false));
+        }
+
+        private void HoldersWallet() =>
+            AccountData.GetAccounts().InsertSafe(new Account { Address = _holder.Address, PublicKey = _holder.Pub, PrivateKey = "0" + _holder.Key.secret.ToString("x"), Balance = 100M });
+
+        /// <summary>
+        /// The request and its raise are both removed, and both too old for a block. A request a key holder may still mine goes in
+        /// again for up to four days; with a raise that nobody can put back it does not: the payment signed at the raised fee
+        /// would void it. Its payment is booked against its requester instead, and nothing is held any more.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ARequestWhoseRaiseIsTooOldForABlock_IsNotPutBackWithoutIt_AndItsPaymentIsBooked(bool raised)
+        {
+            using var node = new Resending();
+            var prior = (Globals.OrphanedPaymentBookingHeight, Globals.VreeActivationHeight);
+            try
+            {
+                (Globals.OrphanedPaymentBookingHeight, Globals.VreeActivationHeight) = (1, 1);
+                async Task MineAged(VfxTx tx)
+                {
+                    var (ok, why) = await TransactionValidatorService.VerifyTX(tx, false, true, false, null, false, Tip + 1, tx.Timestamp + 5);
+                    Assert.True(ok, why);
+                    await Apply(Tip + 1, tx);
+                    BlockchainData.GetBlocks().InsertSafe(AppliedBlocks.Last());
+                }
+                var vault = await StoredChainWithAVaultTheValidatorsHold();
+                var slot = await Snapshot();
+                var request = RequestTx(vault.Uid, 0.0003M, ageSeconds: Globals.MaxTxAgeSeconds + 1_200);
+                await MineAged(request);
+                Assert.True(FrostSignedWithdrawalEvidence.Record(vault.Uid, request.Hash, Assert.Single(Row(request, vault.Uid).Pins).Txid, Array.Empty<string>()));
+                if (raised) await MineAged(Raise(vault.Uid, request.Hash, 40, Globals.MaxTxAgeSeconds + 600));
+                var payment = BtcTx.Parse(Row(request, vault.Uid).Pins.Last().TxHex, Network.Main);
+                await Restore(slot);
+                Assert.Equal(raised ? 2 : 1, SignedRequestCarry.Held().Count);
+
+                Assert.Equal(raised ? Array.Empty<string>() : new[] { request.Hash }, await SignedRequestCarry.ResubmitDueAsync());
+                if (!raised) return;
+                Assert.Empty(TransactionData.GetPool().FindAll());
+                await MineAndReport(payment);
+                var txid = payment.GetHash().ToString();
+                Assert.NotEmpty(BtcPaymentBooking.BookablePayments(request, vault.Uid, Tip + 1));
+                var before = await Spendable(vault.Uid, _holder);
+                await Mine(BtcPaymentBooking.Create(request, vault.Uid, txid, Vouch(vault.Uid, txid, request.Hash, Signers.Take(3))));
+                Assert.Equal((VaultWithdrawalState.Settled, txid), (Row(request, vault.Uid).State, Row(request, vault.Uid).SettledTxid));
+                Assert.Equal(before - 0.0003M, await Spendable(vault.Uid, _holder));
+                await SignedRequestCarry.ResubmitDueAsync();
+                Assert.Empty(SignedRequestCarry.Held());
+            }
+            finally { (Globals.OrphanedPaymentBookingHeight, Globals.VreeActivationHeight) = prior; }
         }
 
         /// <summary>
@@ -192,7 +249,7 @@ namespace VerifiedXCore.Tests
         {
             using var node = new Resending();
             Globals.ValidatorAddress = "";
-            AccountData.GetAccounts().InsertSafe(new Account { Address = _holder.Address, PublicKey = _holder.Pub, PrivateKey = "0" + _holder.Key.secret.ToString("x"), Balance = 100M });
+            HoldersWallet();
             var (vault, request, raise, payment) = await ARaiseARewindRemoved(ageSeconds: 2 * 3_600);
             await SignedRequestCarry.OwnPassAsync();
             await SignedRequestCarry.OwnPassAsync();                                            // it waits: not made twice

@@ -22,7 +22,8 @@ namespace VerifiedXCore.Bitcoin.FROST
     /// request the booking carries is held, and its payment is booked again.
     /// A raise of such a withdrawal's Bitcoin fee is held with it, and the higher rate a holder asked for its bridge exit: a
     /// payment signed at that fee pays less than the chain without the raise takes for the withdrawal's own, which would
-    /// refund it although Bitcoin paid it.
+    /// refund it although Bitcoin paid it. So is a holder's cancellation of its exit: the burn may have been given back on
+    /// Base for it, and a chain without it pays the exit as well.
     /// A vault's re-key goes the same way on every node: Bitcoin may already have been paid to the key it made (a sweep, a
     /// fee bump's change, a released coin), and only a chain that records that key can move it again. It is held until one
     /// does. The creation of a vault whose key this node has a share of is kept as well: people may have paid Bitcoin to its
@@ -164,9 +165,9 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// withdrawal request this validator gave a share for, the same request when what goes is the booking of its payment
         /// (once booked it is held no longer, and a booking is made from the held request alone), a raise of such a request's
         /// Bitcoin fee, a vault's re-key (on every node: one started to go back to a block has not read yet that it validates,
-        /// and one that stopped validating still has its shares), a higher rate asked for a bridge exit (on every node: anyone
+        /// and one that stopped validating still has its shares), a holder's control of its bridge exit (on every node: anyone
         /// may send it), and a creation whose key this node has a share of. A raise and a vault's creation also where this
-        /// node has their sender's account.
+        /// node has their sender's account (<see cref="IsOwn"/>).
         /// </summary>
         private static (Transaction Kept, string Name)? KeptOf(Transaction? tx, long height)
         {
@@ -178,24 +179,30 @@ namespace VerifiedXCore.Bitcoin.FROST
                 case TransactionType.VBTC_V2_WITHDRAWAL_REQUEST:
                     return SignedFor(tx.Hash) ? (tx, $"Withdrawal request {tx.Hash}, which this validator signed for,") : null;
                 case TransactionType.VBTC_V2_COIN_PIN:
-                    return VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.FeeBumpAsked(tx, height) is { } raise && (SignedFor(raise.RequestHash) || IsOwn(tx))
+                    return VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.FeeBumpAsked(tx, height) is { } raise && (SignedFor(raise.RequestHash) || IsOwn(tx, height))
                         ? (tx, $"The fee raise {tx.Hash} of withdrawal request {raise.RequestHash}") : null;
                 case TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL:
-                    return VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ParseExitControl(tx.Data, height) is { Action: VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.RateAction } rate
-                        ? (tx, $"The fee rate asked in {tx.Hash} for the exit of burn {rate.BurnHash}") : null;
+                    return VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ParseExitControl(tx.Data, height) is { } control ? (tx, NameOf(control, tx)) : null;
                 case TransactionType.VBTC_V2_PAYMENT_BOOKED:
                     return VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.TryParse(tx.Data, out var booking, out _)
                         && VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.RequestOf(booking!) is { } request && !string.IsNullOrEmpty(request.Hash) && SignedFor(request.Hash)
                         ? (request, $"The booking of withdrawal request {request.Hash}, which this validator signed for,") : null;
                 default:
-                    return LedgerIntegrityRules.CreatedContractUid(tx, height) is { } created && (Models.FrostValidatorKeyStore.FiledUnder(created).Exists() || IsOwn(tx))
+                    return LedgerIntegrityRules.CreatedContractUid(tx, height) is { } created && (Models.FrostValidatorKeyStore.FiledUnder(created).Exists() || IsOwn(tx, height))
                         ? (tx, $"The creation {tx.Hash} of vault {created}") : null;
             }
         }
 
-        /// <summary>Whether this wallet has the account that sent a vault's creation or a fee raise: it can make the transaction again.</summary>
-        private static bool IsOwn(Transaction tx) =>
-            tx.TransactionType is TransactionType.VBTC_V2_CONTRACT_CREATE or TransactionType.VBTC_V2_COIN_PIN && OwnAccount(tx.FromAddress) != null;
+        /// <summary>
+        /// Whether this wallet has the account that sent a vault's creation or a fee raise: it can make the transaction again. A
+        /// release is its user's to send again: without it the user has the whole amount back or the payment asked for.
+        /// </summary>
+        private static bool IsOwn(Transaction tx, long height) =>
+            (tx.TransactionType == TransactionType.VBTC_V2_CONTRACT_CREATE || VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.FeeBumpAsked(tx, height) is { IsRelease: false })
+            && OwnAccount(tx.FromAddress) != null;
+
+        private static string NameOf(VerifiedXCore.Bitcoin.Attestation.ExitControl control, Transaction tx) =>
+            (control.Action == VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.RateAction ? $"The fee rate of {control.FeeRate} sat/vB" : "The cancellation") + $" asked in {tx.Hash} for the exit of burn {control.BurnHash}";
 
         /// <summary>This wallet's account at exactly <paramref name="address"/> (the store's look-up ignores case), or null.</summary>
         private static Account? OwnAccount(string address) => AccountData.GetSingleAccount(address) is { } account && account.Address == address ? account : null;
@@ -293,15 +300,27 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// the age a block accepts, or held for <see cref="ReportAfterSeconds"/> without being mined) is let go with the loss
         /// named, for the operator; from then on it stays held, and the operator is told. Returns the hashes put back this pass.
         /// </summary>
-        /// <param name="ownOnly">Only what this wallet's accounts sent (<see cref="IsOwn"/>).</param>
-        public static async Task<List<string>> ResubmitDueAsync(bool ownOnly = false)
+        public static async Task<List<string>> ResubmitDueAsync()
+        {
+            await OnePass.WaitAsync();
+            try { return await PassAsync(); }
+            finally { OnePass.Release(); }
+        }
+
+        /// <param name="ownOnly">Sends only what this wallet's accounts sent (<see cref="IsOwn"/>).</param>
+        private static async Task<List<string>> PassAsync(bool ownOnly = false)
         {
             var put = new List<string>();
             var c = Coll();
             if (c == null || c.Count() == 0 || !AtNetworkHeight()) return put;
-            foreach (var row in c.FindAll().ToList())
+            var held = c.FindAll().Select(row => (Row: row, Tx: ReadBack(row))).ToList();
+            var raisedTooLate = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var (row, tx) in held)
+                if (tx != null && VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.FeeBumpAsked(tx, row.RemovedAtHeight) is { IsRelease: false } raise && await TransactionData.IsTxTimestampStale(tx))
+                    raisedTooLate.Add(raise.RequestHash);
+            foreach (var (row, tx) in held.OrderBy(h => Turn(h.Tx, h.Row.RemovedAtHeight)))
             {
-                try { if (!ownOnly || ReadBack(row) is { } own && IsOwn(own)) await ResubmitAsync(c, row, put); }
+                try { if (!ownOnly || tx != null && (IsOwn(tx, row.RemovedAtHeight) || tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL)) await ResubmitAsync(c, row, tx, put, raisedTooLate, ownOnly); }
                 catch (Exception ex)
                 {
                     // No verdict on this one now (a fault of this node, or it is reading as much contract code as it does at once):
@@ -313,11 +332,27 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>
-        /// The passes of a node that does not validate, for what its own wallet sent. A validator's run with its votes
-        /// (VBTCCancellationVoteService.VoteLoop), over all it holds.
+        /// One control of a burn's exit waits in the mempool at a time, and a rate is taken only above the last: a cancellation
+        /// goes first, then the highest rate, which stands for the lower ones. All else in the order it was held.
+        /// </summary>
+        private static long Turn(Transaction? tx, long height) =>
+            tx?.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL || VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ParseExitControl(tx.Data, height) is not { } control ? 0
+            : control.Action == VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.RateAction ? -control.FeeRate : long.MinValue;
+
+        /// <summary>One pass at a time: two would make a wallet's transaction anew twice.</summary>
+        private static readonly System.Threading.SemaphoreSlim OnePass = new(1, 1);
+
+        /// <summary>
+        /// The passes of any node for what its own wallet sent. A validator's over all it holds run with its votes
+        /// (VBTCCancellationVoteService.VoteLoop); one that runs already has this one's rows too.
         /// </summary>
         public static Task OwnLoop() => PausableLoop.RunAsync(OwnPassAsync, 180_000, "SignedRequestCarry.OwnLoop");
-        internal static async Task OwnPassAsync() { if (string.IsNullOrEmpty(Globals.ValidatorAddress)) await DbBackgroundWork.RunAsync(() => ResubmitDueAsync(ownOnly: true)); }
+        internal static async Task OwnPassAsync()
+        {
+            if (!await OnePass.WaitAsync(0)) return;
+            try { await DbBackgroundWork.RunAsync(() => PassAsync(ownOnly: true)); }
+            finally { OnePass.Release(); }
+        }
 
         /// <summary>
         /// Lets a row go when <paramref name="over"/> says so, and says whether it did. Not while a restore runs, which holds
@@ -356,9 +391,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                 LogUtility.Log($"{name} not put back yet ({why}); attempt {row.Attempts}.", "SignedRequestCarry.ResubmitDueAsync()");
         }
 
-        private static async Task ResubmitAsync(ILiteCollection<Carried> c, Carried row, List<string> put)
+        /// <param name="tx">What the row holds (<see cref="ReadBack"/>).</param>
+        /// <param name="raisedTooLate">The requests of which a raise is held that is too old for a block.</param>
+        private static async Task ResubmitAsync(ILiteCollection<Carried> c, Carried row, Transaction? tx, List<string> put, HashSet<string> raisedTooLate, bool ownOnly)
         {
-            var tx = ReadBack(row);
             if (tx == null)
             {
                 // Dropped, nothing would say any more that a key's shares are held for it (HeldKeys). Another rewind that holds
@@ -383,7 +419,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
             if (tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL)
             {
-                if (await ResubmitExitRateAsync(c, row, tx) is { } sent) put.Add(sent);
+                if (await ResubmitExitControlAsync(c, row, tx, letGoOnly: ownOnly) is { } sent) put.Add(sent);
                 return;
             }
             if (tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_REQUEST)
@@ -408,7 +444,12 @@ namespace VerifiedXCore.Bitcoin.FROST
                 pool.DeleteManySafe(x => x.Hash == tx.Hash); // no block takes it any more: out, so its payment can be booked
             }
 
-            var (ok, why) = heldTooLong ? (false, $"held for more than {ReportAfterSeconds / 3600} hours without being mined") : await TransactionValidatorService.VerifyTX(tx);
+            // Without a raise that no block takes any more, the request would stand with its cheaper transaction only: the payment
+            // signed at the raised fee would not be its own, and refund it. Left off the chain, whichever payment confirms is booked.
+            var (ok, why) = heldTooLong ? (false, $"held for more than {ReportAfterSeconds / 3600} hours without being mined")
+                : raisedTooLate.Contains(tx.Hash) && VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.Active(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight)
+                    ? (false, "a raise of its fee is too old for a block; its payment is booked once it is reported")
+                    : await TransactionValidatorService.VerifyTX(tx);
             if (ok)
             {
                 // Rated as the pool rates what it takes, or this node would never propose it.
@@ -526,13 +567,15 @@ namespace VerifiedXCore.Bitcoin.FROST
                 return null;
             }
             if (Waits(held)) return null;
-            var (sent, why) = await PutBackOrAnewAsync(held);
+            var (sent, why) = await PutBackOrAnewAsync(held, row.RemovedAtHeight);
             if (sent == null)
             {
                 // Without its request on the chain there is nothing to raise: the request is held, and reported, for itself.
-                var closed = Withdrawal() is { State: not (VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Waiting or VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Pinned) };
-                NotPutBack(c, row, name, why, Withdrawal() != null && (closed || HeldTooLong(row) || await GoneOldAsync(held, why)),
-                    $"A Bitcoin transaction signed at {asked.FeeRate} sat/vB may confirm: without a raise to at least that rate this chain does not take it for the withdrawal's own, and refunds the withdrawal. Its requester can raise the fee again.");
+                var now = Withdrawal();
+                var closed = now is { State: not (VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Waiting or VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Pinned) };
+                NotPutBack(c, row, name, why, now != null && (closed || HeldTooLong(row) || await GoneOldAsync(held, why)),
+                    closed ? $"The withdrawal is closed on this chain ({now!.State}): a Bitcoin transaction signed at {asked.FeeRate} sat/vB that confirms pays it although it was refunded."
+                    : $"A Bitcoin transaction signed at {asked.FeeRate} sat/vB may confirm: without a raise to at least that rate this chain does not take it for the withdrawal's own, and refunds the withdrawal. Its requester can raise the fee again.");
                 return null;
             }
             LogUtility.Log($"{name} (removed with block {row.RemovedAtHeight}) is back in the mempool as {sent.Hash}.", "SignedRequestCarry.ResubmitDueAsync()");
@@ -556,7 +599,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
             // On the chain as a contract it does not watch: nothing to send, and the shares of its key stay kept.
             if (SmartContractStateTrei.GetSmartContractHeader(uid) != null || Waits(held)) return null;
-            var (sent, why) = await PutBackOrAnewAsync(held);
+            var (sent, why) = await PutBackOrAnewAsync(held, row.RemovedAtHeight);
             if (sent == null)
             {
                 var until = LedgerIntegrityRules.VaultUidMadeAt(uid) is { } made ? DateTimeOffset.FromUnixTimeSeconds(made + LedgerIntegrityRules.WatchedVaultUidFreshSeconds).ToString("yyyy-MM-dd HH:mm") + " UTC" : "its key ceremony is too old";
@@ -584,12 +627,13 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// sender's nonce has passed it), has its sender make it again where this wallet has the sender's account. The
         /// transaction that waits now, or null and why there is none.
         /// </summary>
-        private static async Task<(Transaction? Sent, string? Why)> PutBackOrAnewAsync(Transaction held)
+        /// <param name="height">The height of the block it was removed with.</param>
+        private static async Task<(Transaction? Sent, string? Why)> PutBackOrAnewAsync(Transaction held, long height)
         {
             var stale = await TransactionData.IsTxTimestampStale(held);
             var why = stale ? "it is too old for a block" : await PutBackAsync(held);
             if (why == null) return (held, null);
-            return IsOwn(held) && (stale || held.Nonce < (StateData.GetSpecificAccountStateTrei(held.FromAddress)?.Nonce ?? 0)) ? await SendAnewAsync(held) : (null, why);
+            return IsOwn(held, height) && (stale || held.Nonce < (StateData.GetSpecificAccountStateTrei(held.FromAddress)?.Nonce ?? 0)) ? await SendAnewAsync(held) : (null, why);
         }
 
         /// <summary>
@@ -617,28 +661,34 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>
-        /// A held rate the holder of a burn asked for its exit: let go once this chain has it (<see cref="VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitRateStands"/>),
+        /// A held control of a burn's exit: let go once this chain has it (<see cref="VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitControlStands"/>),
         /// otherwise put back until then. It names no sender and carries no fee, and the holder's signature is what it is
-        /// judged by, so past the age limit it is sent under a new time, as a re-key. Returns the hash put back, or null.
+        /// judged by, so it is sent under a new time, as a re-key: the mempool takes such a transaction only within minutes of
+        /// its own. Returns the hash put back, or null.
         /// </summary>
-        private static async Task<string?> ResubmitExitRateAsync(ILiteCollection<Carried> c, Carried row, Transaction held)
+        /// <param name="letGoOnly">On a node that sends only its wallet's own: the row goes once it stands, and nothing is sent.</param>
+        private static async Task<string?> ResubmitExitControlAsync(ILiteCollection<Carried> c, Carried row, Transaction held, bool letGoOnly)
         {
-            var asked = VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ParseExitControl(held.Data, row.RemovedAtHeight)!;
-            var name = $"The fee rate of {asked.FeeRate} sat/vB asked in {held.Hash} for the exit of burn {asked.BurnHash}";
-            bool Stands() => VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitRateStands(asked);
+            var asked = VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ParseExitControl(held.Data, row.RemovedAtHeight);
+            if (asked == null) return null;
+            var name = NameOf(asked, held);
+            bool Stands() => VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitControlStands(asked);
             if (Stands())
             {
                 if (LetGo(c, row, Stands))
                     LogUtility.Log($"{name} (removed with block {row.RemovedAtHeight}) is needed no more on this chain; no longer held.", "SignedRequestCarry.ResubmitDueAsync()");
                 return null;
             }
-            if (VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitControlInMempool(asked.BurnHash, null)) return null;
-            var tx = await TransactionData.IsTxTimestampStale(held) ? VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.Create(held.TransactionType, held.Data) : held;
+            if (letGoOnly || VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitControlInMempool(asked.BurnHash, null)) return null;
+            var tx = VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.Create(held.TransactionType, held.Data);
             var why = await PutBackAsync(tx);
             if (why != null)
             {
-                NotPutBack(c, row, name, why, HeldTooLong(row),
-                    "A Bitcoin transaction of the exit signed at that rate may confirm: until this chain has the rate it does not take it for the exit's own, and pays or refunds the burn again.");
+                // A cancellation is not taken once the exit's transactions are fixed on coins: the operator is told at once.
+                var rate = asked.Action == VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.RateAction;
+                NotPutBack(c, row, name, why, HeldTooLong(row) || !rate && VBTCBridgeBtcExitState.GetByBurnHash(asked.BurnHash) is { IsFailedRecord: false },
+                    rate ? "A Bitcoin transaction of the exit signed at that rate may confirm: until this chain has the rate it does not take it for the exit's own, and pays or refunds the burn again."
+                    : "The burn may have been given back on Base for the cancellation, and this chain can pay its exit in Bitcoin as well.");
                 return null;
             }
             LogUtility.Log($"{name} (removed with block {row.RemovedAtHeight}) is back in the mempool as {tx.Hash}.", "SignedRequestCarry.ResubmitDueAsync()");

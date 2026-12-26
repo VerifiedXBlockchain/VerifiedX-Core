@@ -190,8 +190,8 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A node that does not validate sends what its own wallet sent and nothing else it holds; one that validates leaves its
-        /// passes to the loop that runs with its votes. Neither holds the creation of another's vault it has no share of.
+        /// The pass of every node sends what its own wallet sent and nothing else it holds, also on one that validates, whose loop
+        /// for the rest may not run yet. No node holds the creation of another's vault it has no share of.
         /// </summary>
         [Fact]
         public async Task AWalletsPass_SendsOnlyWhatIsItsOwn()
@@ -210,9 +210,6 @@ namespace VerifiedXCore.Tests
             CreatorsWallet();
             Globals.ValidatorAddress = Signers[0].Address;
             await SignedRequestCarry.OwnPassAsync();
-            Assert.Empty(TransactionData.GetPool().FindAll());
-            Globals.ValidatorAddress = "";
-            await node.Pass();
             Assert.Equal(others.Hash, Assert.Single(TransactionData.GetPool().FindAll()).Hash);
         }
     }

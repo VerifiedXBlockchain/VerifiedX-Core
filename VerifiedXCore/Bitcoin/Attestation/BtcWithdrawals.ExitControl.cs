@@ -73,13 +73,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             ExitControlActive(height) && ExitControlOf(burnHash, db)?.Cancelled == true;
 
         /// <summary>
-        /// Whether the chain has the rate a control asks for, or needs it no more: that rate or a higher one is recorded, or the
-        /// exit is cancelled, paid, or its burn refunded. Throws when the records cannot be read.
+        /// Whether the chain has what a control asks for, or needs it no more: that rate or a higher one is recorded, or the exit
+        /// is cancelled, paid, or its burn refunded. Throws when the records cannot be read.
         /// </summary>
-        internal static bool ExitRateStands(ExitControl asked)
+        internal static bool ExitControlStands(ExitControl asked)
         {
             var burn = BurnKey(asked.BurnHash);
-            return ExitControlOf(burn) is { } recorded && (recorded.Cancelled || recorded.FeeRate >= asked.FeeRate)
+            return ExitControlOf(burn) is { } recorded && (recorded.Cancelled || asked.Action == RateAction && recorded.FeeRate >= asked.FeeRate)
                 || VBTCBridgeRefundState.IsBurnRefunded(burn)
                 || VBTCBridgeBtcExitState.GetByBurnHash(burn) is { IsFailedRecord: false, IsComplete: true };
         }
