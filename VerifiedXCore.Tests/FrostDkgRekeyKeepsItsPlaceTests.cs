@@ -267,6 +267,53 @@ namespace VerifiedXCore.Tests
             return session;
         }
 
+        /// <summary>
+        /// A leader with a place that waits for its next attempt and a re-key under way has the two it may have. It gains no third by a re-key that went
+        /// no further and goes on, or by the signed start that comes after an unsigned copy, as by no signed start of its own. In the place that waits
+        /// for that vault it goes on.
+        /// </summary>
+        [Theory]
+        [InlineData("signed straight away", "v2", false)]
+        [InlineData("signed after an unsigned copy", "v2", false)]
+        [InlineData("signed after an unsigned copy", "v0", true)]
+        [InlineData("goes on after a pause", "v2", false)]
+        [InlineData("goes on after a pause", "v0", true)]
+        public void ALeaderWithAPlaceThatWaits_HasNoThird(string how, string vault, bool goesOn)
+        {
+            FrostSessionStorage.RekeyTurnHolderForTests = vault => vault + "-inTurn";
+            int Holds() => FrostSessionStorage.DkgPlaceHolders().Count(s => FrostSessionStorage.DkgIsUnderWay(s, _now) && (s is KeptDkgPlace kept ? kept.KeptFor == "leader" : s.LeaderSigned && s.LeaderAddress == "leader"));
+            DKGSession? paused = null;
+            if (how == "goes on after a pause")
+            {
+                paused = Begins("leader", vault, vault == "v0" ? 30 : null);
+                FrostSessionStorage.MarkDkgStage(paused, 1, _now);
+                _now += FrostSessionStorage.DKG_UNPROGRESSED_SECONDS + 1;
+            }
+            if (paused?.RekeyOf != "v0") FrostSessionStorage.AbortDkg(Begins("leader", "v0", 30));     // failed: its place waits
+            Begins("leader", "v1");
+            Assert.Equal(2, Holds());
+            if (paused != null)
+            {
+                var refused = FrostSessionStorage.MakeRoomForDkgState(paused, 0, _now, out var room);
+                room?.Dispose();
+                Assert.True((refused == null) == goesOn, refused ?? "goes on");
+            }
+            else
+            {
+                var refused = FrostSessionStorage.DkgStartRefusal(FrostSessionStorage.DkgPlaceHolders(), _now, "x", _now, "leader", "ip", vault, how == "signed straight away");
+                Assert.True((refused != null) == (how == "signed straight away"), refused ?? "taken");
+                if (refused != null) return;
+                var copy = new DKGSession
+                {
+                    SessionId = "x", SmartContractUID = "uidx", LeaderAddress = "leader", RekeyOf = vault, StartTimestamp = _now, LastProgressTimestamp = _now, LeaderSignedTime = _now, StartNamesTime = _now,
+                    RequiredThreshold = 67, ParticipantAddresses = new() { "xS0", "xS1", "xS2" },
+                };
+                Assert.Equal(FrostSessionStorage.DkgKeep.Kept, FrostSessionStorage.KeepDkgStart(copy, s => FrostSessionStorage.SettleDkgPlace(null, s, _now, out _), _now, out _));
+                Assert.Equal((goesOn, goesOn), (FrostSessionStorage.MakeLeaderSigned(copy, "leader", _now), copy.LeaderSigned));
+            }
+            Assert.Equal(2, Holds());
+        }
+
         private DKGSession? GivesItsPlace(string? to = "xNew") => FrostSessionStorage.RekeyPlaceToTake(FrostSessionStorage.DkgPlaceHolders(), _now, to, "v0");
 
         private KeptDkgPlace? Kept(string leader, string vault = "v0") => FrostSessionStorage.KeptPlaceFor(leader, true, vault, _now);

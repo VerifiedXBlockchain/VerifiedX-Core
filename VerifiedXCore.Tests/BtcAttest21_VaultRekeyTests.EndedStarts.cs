@@ -698,6 +698,39 @@ namespace VerifiedXCore.Tests
             });
         }
 
+        /// <summary>
+        /// The start of a re-key whose key has been due for three days is kept with the lower floor it is held to by then: how long its place stays its own goes by it.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ARekeysStart_IsKeptWithTheFloorOfItsTurn(bool dueForThreeDays)
+        {
+            await InAPublicVaultsRekeyRoom(async (vault, key, order, client) =>
+            {
+                var (priorTip, priorStep) = (Globals.LastBlock, Globals.RekeyFloorStepHeight);
+                try
+                {
+                    if (dueForThreeDays)
+                    {
+                        await Apply(key.RekeyDueSinceVfxHeight + FrostDkgAttestation.RekeyStepAfterBlocks);
+                        await ToNextEpoch(Signers.Take(3));
+                    }
+                    Globals.RekeyFloorStepHeight = key.RekeyDueSinceVfxHeight;
+                    var tip = Globals.LastBlock.Height;
+                    var leader = order.Single(a => BtcVaultKeyService.HoldsTurn(vault, a, tip));
+                    Globals.ValidatorAddress = order.First(a => a != leader);
+                    VBTCValidatorRegistry.InvalidateCache();
+                    var start = RekeyStartOf(key, vault, Signer(leader), order);
+                    var (status, body) = await Send(client, "start", start);
+                    Assert.True(status == HttpStatusCode.OK, body);
+                    var kept = FrostSessionStorage.DKGSessions[start.SessionId];
+                    Assert.Equal((BtcVaultKeyService.TurnHeldSince(vault, leader, tip)?.Since, dueForThreeDays ? 0.80 : FrostDkgAttestation.RekeyParticipation(tip)), (kept.TurnSince, kept.RekeyFloor));
+                }
+                finally { (Globals.LastBlock, Globals.RekeyFloorStepHeight) = (priorTip, priorStep); }
+            });
+        }
+
         private async Task InAnS3CMovesRekeyRoom(Func<string, VaultDepositScriptRow, List<string>, HttpClient, Task> run)
         {
             var (priorMove, priorSynced, priorValidator) = (Globals.S3CVaultMoveHeight, Globals.IsChainSynced, Globals.ValidatorAddress);

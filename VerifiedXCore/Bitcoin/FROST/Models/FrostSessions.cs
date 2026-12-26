@@ -1804,8 +1804,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 if (s.LeaderSigned) return true;
                 var rekey = !string.IsNullOrEmpty(s.RekeyOf);
                 var perLeader = rekey ? MAX_REKEY_DKG_SESSIONS_PER_LEADER : MAX_DKG_SESSIONS_PER_LEADER;
-                var signedHeld = DKGSessions.Values.Count(o => !ReferenceEquals(o, s) && o.LeaderSigned && DkgIsUnderWay(o, nowSeconds)
-                    && string.IsNullOrEmpty(o.RekeyOf) != rekey && string.Equals(o.LeaderAddress, s.LeaderAddress, StringComparison.Ordinal));
+                var itsOwn = KeptPlaceFor(s.LeaderAddress, true, s.RekeyOf, nowSeconds);      // that it has from now on
+                var signedHeld = DkgPlaceHolders().Count(o => !ReferenceEquals(o, s) && !ReferenceEquals(o, itsOwn) && DkgIsUnderWay(o, nowSeconds)
+                    && string.IsNullOrEmpty(o.RekeyOf) != rekey && CountsFor(o, s.LeaderAddress, true));
                 if (signedHeld >= perLeader) return false;
                 s.LeaderSigned = true;
                 s.ContentSigner = contentSigner;
@@ -2169,7 +2170,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             // the room became smaller since.
             var hasItsOwn = others.RemoveAll(s => s is KeptDkgPlace place && string.Equals(place.TakenBy, session.SessionId, StringComparison.Ordinal)) > 0;
             var free = (hasItsOwn || others.Count < DkgPlaces(rekey))
-                && others.Count(s => string.Equals(s.LeaderAddress, session.LeaderAddress, StringComparison.Ordinal) && s.LeaderSigned == session.LeaderSigned)
+                && others.Count(s => CountsFor(s, session.LeaderAddress, session.LeaderSigned))
                     < (rekey ? MAX_REKEY_DKG_SESSIONS_PER_LEADER : MAX_DKG_SESSIONS_PER_LEADER)
                 && (rekey || string.IsNullOrEmpty(session.SourceIp) || others.Count(s => string.Equals(s.SourceIp, session.SourceIp, StringComparison.Ordinal)) < MAX_DKG_SESSIONS_PER_SOURCE);
             return free ? null : $"Busy: this ceremony went no step further for {DKG_UNPROGRESSED_SECONDS} seconds, and its place was taken. Ask again later.";
