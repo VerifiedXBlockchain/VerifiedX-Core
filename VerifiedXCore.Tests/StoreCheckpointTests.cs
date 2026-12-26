@@ -208,14 +208,41 @@ namespace VerifiedXCore.Tests
                 }) { IsBackground = true }).ToArray();
                 foreach (var thread in _threads) thread.Start();
             }
-            public override void Post(SendOrPostCallback go, object? state) => _work[Interlocked.Increment(ref _turn) % 2].Add(() => go(state));
+            public override void Post(SendOrPostCallback go, object? state)
+            {
+                lock (_work)
+                {
+                    if (!_work[0].IsAddingCompleted)
+                    {
+                        _work[++_turn % 2].Add(() => go(state));
+                        return;
+                    }
+                }
+                // The exit task can finish just after it signalled the test. Let its continuation
+                // run on the pool once the two threads stop taking work.
+                base.Post(go, state);
+            }
             public Task<T> Run<T>(Func<Task<T>> work)
             {
                 var done = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
                 Post(async _ => { try { done.SetResult(await work()); } catch (Exception ex) { done.SetException(ex); } }, null);
                 return done.Task;
             }
-            public void Dispose() { foreach (var work in _work) work.CompleteAdding(); foreach (var thread in _threads) thread.Join(10_000); }
+            public void Dispose()
+            {
+                lock (_work) foreach (var work in _work) work.CompleteAdding();
+                foreach (var thread in _threads) thread.Join(10_000);
+            }
+        }
+
+        [Fact]
+        public async Task AShutdownContinuationPostedAfterTheTestThreadsStop_StillRuns()
+        {
+            var two = new TwoThreads();
+            two.Dispose();
+            var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            two.Post(_ => done.SetResult(true), null);
+            Assert.Same(done.Task, await Task.WhenAny(done.Task, Task.Delay(10_000)));
         }
 
         /// <summary>
