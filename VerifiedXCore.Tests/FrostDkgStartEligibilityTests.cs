@@ -140,7 +140,8 @@ namespace VerifiedXCore.Tests
                 var start = LeadersStart(Signers, UidDated(ahead, madeForItsOwner));
                 var (status, body) = await Post(client, start);
                 Assert.True(status == HttpStatusCode.Forbidden, $"{ahead - now} s ahead: {status} {body}");
-                Assert.Contains("dated ahead", body);
+                // (A GUID with so many digits has the form of a re-key's UID, which no creation runs under.)
+                Assert.Contains(ahead == long.MaxValue && !madeForItsOwner ? "the form of a re-key's" : "dated ahead", body);
                 Assert.False(FrostSessionStorage.DKGSessions.ContainsKey(start.SessionId));
             }
             foreach (var taken in new[] { now + 3600 - 120, now, now - 2 * 86_400L })
