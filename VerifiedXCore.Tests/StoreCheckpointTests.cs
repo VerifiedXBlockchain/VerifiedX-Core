@@ -272,9 +272,11 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task AnUnreadableStatusIsAnsweredLocally_EvenBesideAnOpenWrite(bool open)
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        [InlineData(true, true)]
+        public async Task AnUnreadableStatusIsAnsweredLocally_EvenBesideAnOpenWrite(bool open, bool held)
         {
             await Start();
             Assert.True(StateTreiStatusService.SetSynced(Tip));
@@ -283,6 +285,7 @@ namespace VerifiedXCore.Tests
             ProbationWhileRunningTests.StartAgain();
             try
             {
+                if (held) StateTreiStatusService.SetFailed("still held");
                 if (open) Assert.True(db.BeginTrans());
                 try
                 {
@@ -290,7 +293,8 @@ namespace VerifiedXCore.Tests
                     Assert.Equal(open, StoreCheckpoint.HasWriteOpenHere(db));
                     using var watch = NodeStateFaultException.Watching();
                     Assert.True(StateTreiStatusService.GetStatus()?.IncompleteApply);
-                    Assert.True(StateTreiStatusService.CannotBeRead());
+                    if (held) Assert.Equal("still held", StateTreiStatusService.GetStatus()?.LastFailureReason);
+                    Assert.True(StateTreiStatusService.CannotBeRead()); // tries to write a held mark, reading the old stops first
                     Assert.Null(watch.Seen);
                 }
                 finally { if (open) db.Rollback(); }
@@ -300,8 +304,14 @@ namespace VerifiedXCore.Tests
                 Assert.ThrowsAny<Exception>(() => db.GetCollection<StateTreiStatus>("state_trei_status").FindById(1));
                 Assert.NotNull(other.Seen);
             }
-            finally { restore(); }
-            Assert.True(StateTreiStatusService.IsSynced());
+            finally
+            {
+                restore();
+                if (held) Assert.True(StateTreiStatusService.WriteBeforeStop());
+            }
+            ProbationWhileRunningTests.StartAgain();
+            Assert.Equal(!held, StateTreiStatusService.IsSynced());
+            if (held) Assert.Equal("still held", StateTreiStatusService.GetStatus()?.LastFailureReason);
         }
 
         /// <summary>
