@@ -131,7 +131,7 @@ namespace VerifiedXCore.Tests
                     var tx = Tx(new { Function = function, ContractUID = uid }, TransactionType.TX);
                     tx.FromAddress = sender.Address;
                     tx.ToAddress = sender.Address == _owner.Address ? _other.Address : _owner.Address;
-                    tx.Amount = 1M;
+                    tx.Amount = 1.0M;
                     tx.Fee = VerifiedXCore.Services.FeeCalcService.CalculateTXFee(tx);
                     tx.Build();
                     tx.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, sender.Key, sender.Pub);
