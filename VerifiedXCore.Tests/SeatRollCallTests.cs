@@ -310,8 +310,10 @@ namespace VerifiedXCore.Tests
         /// One term as the nodes run it, from checkpoint <paramref name="first"/>: every vote is heard when it is cast and carried by
         /// the next block; heartbeats every 150 blocks, written by VBTCValidatorHeartbeatService.HeartbeatData for each seat. The node
         /// takes a turn of its vote loop at every block, but in the blocks it was <paramref name="behind"/>, when it hears nothing.
+        /// A heartbeat reaches its mempool before a block carries it, unless not <paramref name="heartbeatsArrive"/>: then it gets
+        /// them in blocks alone.
         /// </summary>
-        private static async Task RunTerm(List<Seat> voting, List<Seat> others, Voting how, long first, long changePoint, bool carryOthersVotes = true, (long From, long To)? behind = null, bool carryOthersHeartbeats = true)
+        private static async Task RunTerm(List<Seat> voting, List<Seat> others, Voting how, long first, long changePoint, bool carryOthersVotes = true, (long From, long To)? behind = null, bool carryOthersHeartbeats = true, bool heartbeatsArrive = true)
         {
             var late = new List<FinalityVotePool.Received>();
             for (var h = Globals.LastBlock.Height + 1; h < changePoint; h++)
@@ -336,10 +338,19 @@ namespace VerifiedXCore.Tests
                     {
                         Globals.ValidatorAddress = s.Address;
                         txs.Add(Signed(s, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, VBTCValidatorHeartbeatService.HeartbeatData(new { ValidatorAddress = s.Address, IPAddress = "8.8.8.8", FrostPublicKey = s.Pub, IsS3C = false }, h)));
+                        if (here && heartbeatsArrive) Arrives(txs[^1]);
                     }
                 _seconds += 12;
                 await Apply(h, txs.ToArray());
             }
+        }
+
+        /// <summary>The mempool takes a transaction, as it takes a peer's; a block carries it at once.</summary>
+        private static void Arrives(Transaction tx)
+        {
+            var pool = TransactionData.GetPool()!;
+            Assert.True(VerifiedXCore.Utilities.MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var why), why);
+            pool.DeleteManySafe(x => x.Hash == tx.Hash);
         }
     }
 }
