@@ -357,30 +357,51 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public async Task ADownloadStartingAfterPoolLoad_DoesNotProposeAnExpiredRecovery(bool v2)
+        [InlineData(true, false)]
+        [InlineData(false, false)]
+        [InlineData(true, true)]
+        [InlineData(false, true)]
+        public async Task ADownloadStartingAfterPoolLoad_DoesNotProposeAnExpiredRecovery(bool v2, bool spendShare)
         {
             await Start();
             var signedAt = Now - 597;
             var recovery = Recover(AReserve(), signedAt: signedAt);
             var payment = Pay(Funded(), 0);
             Assert.True(await PeerTakes(recovery));
+            var other = spendShare ? Recover(AReserve(), signedAt: signedAt) : null;
+            if (other != null) Assert.True(await PeerTakes(other));
             Assert.True(await PeerTakes(payment));
             while (Now - 600 <= signedAt) await Task.Delay(200);
             var gate = v2 ? Globals.BlocksDownloadV2Slim : Globals.BlocksDownloadSlim;
             var held = false;
             var before = TransactionData.LoadedForTests;
+            var prior = (TransactionData.ProposalMilliseconds, TransactionData.PrecheckingForTests);
+            var clock = 0L;
+            var prechecked = 0;
             try
             {
                 TransactionData.LoadedForTests = () => held = gate.Wait(0);
+                if (spendShare)
+                {
+                    // The first refusal spends the lane's preliminary time. The next recovery
+                    // still has to meet the producer's deadline while downloading.
+                    TransactionData.ProposalMilliseconds = () => Interlocked.Read(ref clock);
+                    TransactionData.PrecheckingForTests = tx =>
+                    {
+                        if (tx.Hash != recovery.Hash && tx.Hash != other!.Hash) return;
+                        Interlocked.Increment(ref prechecked);
+                        Interlocked.Add(ref clock, MempoolSizeUtility.PartOf(MempoolSizeUtility.ProposalTimeMs, MempoolSizeUtility.Lane.Priority) / 2);
+                    };
+                }
                 var chosen = await TransactionData.ProcessTxPool();
                 Assert.True(held);
                 Assert.Contains(chosen, t => t.Hash == payment.Hash);
-                Assert.DoesNotContain(chosen, t => t.Hash == recovery.Hash);
+                if (spendShare) Assert.Equal(1, prechecked);
+                Assert.DoesNotContain(chosen, t => t.Hash == recovery.Hash || t.Hash == other?.Hash);
             }
             finally
             {
+                (TransactionData.ProposalMilliseconds, TransactionData.PrecheckingForTests) = prior;
                 TransactionData.LoadedForTests = before;
                 if (held) gate.Release();
             }

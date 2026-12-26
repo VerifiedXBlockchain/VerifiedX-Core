@@ -63,7 +63,7 @@ namespace VerifiedXCore.Tests
             ["Services/ValidatorBond.cs"] = 3,
             ["Services/ValidatorSeats.cs"] = 2,
             ["Services/ValidatorService.cs"] = 10,
-            ["Services/WalletService.cs"] = 3,
+            ["Services/WalletService.cs"] = 2,
             ["Utilities/NFTAssetFileUtility.cs"] = 1,
             ["Utilities/StateAuditUtility.cs"] = 2,
         };

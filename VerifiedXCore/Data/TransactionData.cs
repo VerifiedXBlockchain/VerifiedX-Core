@@ -1255,7 +1255,11 @@ namespace VerifiedXCore.Data
                 }
                 if (judgeDeath)
                     PrecheckingForTests?.Invoke(tx);
-                if (judgeDeath && precheck.DeadReason(tx, facts) is { } dead)
+                // The full check can use a downloaded block's clock. Even after the lane's
+                // precheck time is spent, a local proposal must keep the recovery deadline.
+                var refusal = judgeDeath ? precheck.DeadReason(tx, facts)
+                    : MempoolEvictionUtility.RecoveryPastDeadline(tx, facts) ? "Recover request has expired." : null;
+                if (refusal is { } dead)
                 {
                     facts.Dead(dead);
                     lastDeadReason = dead; // logged as it is removed (RemoveDead)
@@ -1425,7 +1429,7 @@ namespace VerifiedXCore.Data
                 budget.Took(MempoolSizeUtility.Lane.Rest, ProposalMilliseconds() - started);
                 return first;
             }
-            IEnumerable<(Transaction Tx, bool ReadersTurn)> OrderOf(MempoolSizeUtility.Lane lane)
+            IEnumerable<(Transaction Tx, bool ReadersTurn, bool ByPrice)> OrderOf(MempoolSizeUtility.Lane lane)
             {
                 if (lane == MempoolSizeUtility.Lane.Rest && !firstPlaceDone)
                     foreach (var tx in firstReaders ??= FirstReaders())
@@ -1433,7 +1437,7 @@ namespace VerifiedXCore.Data
                         if (budget.Ms(lane) - restPreparation >= MempoolSizeUtility.PartOf(MempoolSizeUtility.ProposalTimeMs, lane) / 4) break;
                         if (!cut.IsOpen(tx)) continue;
                         var (facts, checks) = (CandidateFacts.Of(tx), budget.Checks(lane));
-                        yield return (tx, true);
+                        yield return (tx, true, false);
                         if (firstPlaceDone = Approved(tx)) { firstTaken = facts; break; }
                         if (budget.Checks(lane) > checks) facts.WaitedAt = CandidateFacts.TipNow(); // checked and not taken: not first again
                     }
@@ -1446,15 +1450,15 @@ namespace VerifiedXCore.Data
                 foreach (var tx in order)
                 {
                     if (markedSet.Contains(tx)) continue;
-                    yield return (tx, false);
+                    yield return (tx, false, false);
                     if (++sinceMarked >= MempoolSizeUtility.MarkedRowsLookEvery - 1 && nextMarked < marked.Count)
                     {
-                        yield return (marked[nextMarked++], false);
+                        yield return (marked[nextMarked++], false, false);
                         sinceMarked = 0;
                     }
                 }
                 while (nextMarked < marked.Count)
-                    yield return (marked[nextMarked++], false);
+                    yield return (marked[nextMarked++], false, false);
                 if (lane != MempoolSizeUtility.Lane.Rest)
                     yield break;
                 if (readersOrder == null || readersOrdered != readers.Count)
@@ -1466,14 +1470,14 @@ namespace VerifiedXCore.Data
                 }
                 foreach (var tx in readersOrder)
                     if (cut.IsOpen(tx))
-                        yield return (tx, true);
+                        yield return (tx, true, true);
             }
 
             // A lane's candidates in its order, while the lane has time, full checks and rows to look at left (its own part, or
             // what all lanes left) and each fits the room. Each is offered once.
             IEnumerable<Transaction> Fill(MempoolSizeUtility.Lane lane, bool ownPart)
             {
-                foreach (var (tx, readersTurn) in OrderOf(lane))
+                foreach (var (tx, readersTurn, byPrice) in OrderOf(lane))
                 {
                     if (!cut.IsOpen(tx))
                         continue;
@@ -1487,9 +1491,6 @@ namespace VerifiedXCore.Data
                         if (!beforeTheParts)
                             continue;
                     }
-                    var size = cut.SizeOf(tx);
-                    if (!budget.HasRoom(lane, size, ownPart, beforeTheParts, MempoolSizeUtility.AheadOfRecovers(tx)))
-                        continue;
                     // Keyed as the per-sender turns are (a private transaction has no sender of its own); the Bitcoin
                     // attestation's transactions share one sender name and are not counted.
                     var sender = SenderOf(tx);
@@ -1504,6 +1505,15 @@ namespace VerifiedXCore.Data
                         }
                         if (reads)
                             continue; // after the lane's others
+                    }
+                    // Include readers in the price order before checking this lane's remaining
+                    // share. When a better-paid read needs shared room, offer it that room before
+                    // a cheaper read spends the block's read allowance. Skip one that cannot fit at all.
+                    var size = cut.SizeOf(tx);
+                    if (!budget.HasRoom(lane, size, ownPart, beforeTheParts, MempoolSizeUtility.AheadOfRecovers(tx)))
+                    {
+                        if (byPrice && ownPart && budget.HasRoom(lane, size, ownPart: false)) yield break;
+                        continue;
                     }
                     var started = ProposalMilliseconds();
                     cut.Offered(tx);

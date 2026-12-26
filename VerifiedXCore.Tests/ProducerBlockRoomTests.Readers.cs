@@ -471,6 +471,48 @@ namespace VerifiedXCore.Tests
             finally { TransactionData.LoadedForTests = priorLoaded; Globals.VbtcVaultTxSizeHeight = priorSize; RestoreLanes(); }
         }
 
+        [Fact]
+        public async Task AReaderLargerThanTheRemainingShare_StillGoesBeforeACheaperReader()
+        {
+            var priorSize = Globals.VbtcVaultTxSizeHeight;
+            var priorSearch = TransactionData.FirstReadersSearchForTests;
+            try
+            {
+                await Start();
+                Globals.VbtcVaultTxSizeHeight = 1;
+                var large = AVaultCreation(440, 10M);
+                var small = AMintAt(1M);
+                Assert.True(await PeerTakes(large));
+                Assert.True(await PeerTakes(small));
+                Assert.Equal(large.Hash, TransactionData.BestPaidReadsFirst(new() { small, large })[0].Hash);
+                Crowd(110, 0);
+                var part = MempoolSizeUtility.PartOf(MempoolSizeUtility.PriorityLaneBytes, MempoolSizeUtility.Lane.Rest);
+                Assert.True(PooledBytes(large) > part - 110 * 1024);
+                Assert.True(PooledBytes(large) + PooledBytes(small) + 112 * 1024 < MempoolSizeUtility.PriorityLaneBytes);
+
+                // Leave the ordinary price order to choose both readers after the non-readers.
+                long clock = 0;
+                TransactionData.ProposalMilliseconds = () => System.Threading.Interlocked.Read(ref clock);
+                TransactionData.FirstReadersSearchForTests = () => System.Threading.Interlocked.Add(ref clock,
+                    MempoolSizeUtility.PartOf(MempoolSizeUtility.ProposalTimeMs, MempoolSizeUtility.Lane.Rest) / 4);
+                var checkedReaders = new List<string>();
+                TransactionData.FullCheckingForTests = tx =>
+                {
+                    if (tx.Hash == large.Hash || tx.Hash == small.Hash) checkedReaders.Add(tx.Hash);
+                };
+                var chosen = await Proposed();
+                Assert.Contains(chosen, t => t.Hash == small.Hash);
+                Assert.Contains(chosen, t => t.Hash == large.Hash);
+                Assert.Equal(new[] { large.Hash, small.Hash }, checkedReaders);
+            }
+            finally
+            {
+                TransactionData.FirstReadersSearchForTests = priorSearch;
+                Globals.VbtcVaultTxSizeHeight = priorSize;
+                RestoreLanes();
+            }
+        }
+
         /// <summary>
         /// A vault creation of about 256 KB at 1.2 times the smallest fee comes in every block, beside a full payments lane and 40
         /// token transfers that wait: one larger than half the rest lane's part takes the first place only in blocks of even
