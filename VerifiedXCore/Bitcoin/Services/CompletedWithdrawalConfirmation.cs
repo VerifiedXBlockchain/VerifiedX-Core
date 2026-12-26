@@ -429,7 +429,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 Server = server;
                 var found = _blocksOf.GetValueOrDefault(server.Label)?.Withdrawals;
                 foreach (var txid in txids)
-                    if (found != null && found.TryGetValue(HashOf(txid), out var one) && (one.Confirmations >= CacheAfterConfirmations || DateTime.UtcNow - one.AtUtc < FoundTtl))
+                    if (found != null && found.TryGetValue(HashOf(txid), out var one) && (one.Confirmations >= CacheAfterConfirmations || RunningTime.UtcNow - one.AtUtc < FoundTtl))
                         Take(txid, one.AtUtc, one.Confirmations);
                     else
                         _notAsked.Enqueue(txid);
@@ -447,7 +447,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 var txid = _notAsked.Peek();
                 if (await ConfirmationsAsync(txid, check.Allowance).ConfigureAwait(false) is not { } confirmations)
                     return false;
-                var now = DateTime.UtcNow;
+                var now = RunningTime.UtcNow;
                 Found(Server.Label, txid, now, confirmations, check.History.PutBacks);
                 Take(_notAsked.Dequeue(), now, confirmations);
                 return true;
@@ -463,7 +463,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (_tip == null && !await AskLastBlockAsync().ConfigureAwait(false))
                     return null;
                 // (It may have been asked a moment ago.)
-                var confirmations = _seen.Find(txid) is { } seen && seen.Item3 == Server.Label && DateTime.UtcNow - seen.Item2 < DepositBalanceLookup.CacheTtl ? seen.Item1 : (int?)null;
+                var confirmations = _seen.Find(txid) is { } seen && seen.Item3 == Server.Label && RunningTime.UtcNow - seen.Item2 < DepositBalanceLookup.CacheTtl ? seen.Item1 : (int?)null;
                 for (int? tried = null; ;)
                 {
                     if (confirmations == null)
@@ -801,13 +801,13 @@ namespace VerifiedXCore.Bitcoin.Services
             }
             else
             {
-                if (_seen.Find(txid) is not { } seen || (seen.Item1 < CacheAfterConfirmations && DateTime.UtcNow - seen.Item2 >= SeenTtl))
+                if (_seen.Find(txid) is not { } seen || (seen.Item1 < CacheAfterConfirmations && RunningTime.UtcNow - seen.Item2 >= SeenTtl))
                 {
                     var lookup = await BitcoinTransactionService.GetTransactionConfirmationsResilient(txid, check.Allowance, CacheAfterConfirmations).ConfigureAwait(false);
                     if (lookup.Confirmations == null)
                         return null;
                     _seen.Drop(txid);
-                    seen = _seen.Keep(txid, Tuple.Create(lookup.Confirmations.Value, DateTime.UtcNow, lookup.EnoughBy), 0);
+                    seen = _seen.Keep(txid, Tuple.Create(lookup.Confirmations.Value, RunningTime.UtcNow, lookup.EnoughBy), 0);
                 }
                 confirmations = seen.Item1;
                 if (confirmations < CacheAfterConfirmations)

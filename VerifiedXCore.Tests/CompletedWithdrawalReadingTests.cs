@@ -849,7 +849,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void SteadyBalances_HaveAnEnd()
         {
-            var history = new DepositHistory("server", DateTime.UtcNow, null, new Dictionary<string, int>());
+            var history = new DepositHistory("server", RunningTime.UtcNow, null, new Dictionary<string, int>());
             for (var i = 0; i < 2_500; i++)
             {
                 Assert.False(DepositBalanceLookup.IsSteady("address" + i, new DepositBalanceAnswer(true, 1M, "server", false), history));

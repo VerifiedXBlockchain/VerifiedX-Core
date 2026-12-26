@@ -2,10 +2,11 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using NBitcoin;
 using VerifiedXCore.Bitcoin.Services;
+using VerifiedXCore.Utilities;
 
 namespace VerifiedXCore.Bitcoin.ElectrumX
 {
-    /// <summary>A deposit address's confirmed BTC balance, with when its server was asked for it, or the fact that no server answered.</summary>
+    /// <summary>A deposit address's confirmed BTC balance, with when its server was asked for it (<see cref="RunningTime"/>), or the fact that no server answered.</summary>
     public readonly record struct DepositBalanceAnswer(bool Answered, decimal ConfirmedBtc, string? Server, bool NoOtherServer, DateTime AtUtc = default)
     {
         public static DepositBalanceAnswer NoAnswer(bool noOtherServer = false) => new(false, 0M, null, noOtherServer);
@@ -78,7 +79,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             if (allowance is { Another: false })
                 return DepositBalanceAnswer.NoAnswer();
 
-            var (askedAt, from) = (DateTime.UtcNow, Environment.TickCount64);
+            var (askedAt, from) = (RunningTime.UtcNow, Environment.TickCount64);
             var found = await ElectrumServerPool.FirstSuccessAsync(candidates, s => QueryServer(s, address));
             allowance?.TookABalance(Environment.TickCount64 - from);
             if (found == null)
@@ -90,7 +91,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             return new DepositBalanceAnswer(true, btc, server.Label, false, askedAt);
         }
 
-        private static bool IsRecent(DateTime atUtc) => DateTime.UtcNow - atUtc < CacheTtl;
+        private static bool IsRecent(DateTime atUtc) => RunningTime.UtcNow - atUtc < CacheTtl;
 
         /// <summary>
         /// How many addresses <see cref="AskAheadAsync"/> asks for at once, and how many of its calls beside each caller's first are open on
@@ -184,7 +185,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                         return kept;
 
             lock (_histories)
-                candidates.RemoveAll(s => _refused.TryGetValue((address, s.Label), out var at) && DateTime.UtcNow - at < RefusedTtl);
+                candidates.RemoveAll(s => _refused.TryGetValue((address, s.Label), out var at) && RunningTime.UtcNow - at < RefusedTtl);
             var destination = VerifiedXCore.Utilities.BoundedDecode.BitcoinAddress(address, Globals.BTCNetwork);
             var silent = 0;
             foreach (var server in candidates)
@@ -215,7 +216,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                 if (tx?.TxHash?.ToLowerInvariant() is { } txid)
                     heights[txid] = Math.Max(tx.Height, heights.GetValueOrDefault(txid, int.MinValue));
             }
-            var history = new DepositHistory(server.Label, DateTime.UtcNow, server.TipHeight, heights, putBacks);
+            var history = new DepositHistory(server.Label, RunningTime.UtcNow, server.TipHeight, heights, putBacks);
             if (!remember)
                 return history;
             lock (_histories)
@@ -233,11 +234,11 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         {
             lock (_histories)
             {
-                foreach (var old in _refused.Where(r => DateTime.UtcNow - r.Value >= RefusedTtl).Select(r => r.Key).ToList())
+                foreach (var old in _refused.Where(r => RunningTime.UtcNow - r.Value >= RefusedTtl).Select(r => r.Key).ToList())
                     _refused.Remove(old);
                 if (_refused.Count >= MostRefusals)
                     _refused.Clear();
-                _refused[(address, server)] = DateTime.UtcNow;
+                _refused[(address, server)] = RunningTime.UtcNow;
             }
         }
 
@@ -258,7 +259,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         /// </summary>
         internal static bool IsSteady(string address, DepositBalanceAnswer balance, DepositHistory history)
         {
-            var now = DateTime.UtcNow;
+            var now = RunningTime.UtcNow;
             lock (_histories)
             {
                 foreach (var old in _steady.Where(s => now - s.Value.LastUtc >= SteadyTtl).Select(s => s.Key).ToList())

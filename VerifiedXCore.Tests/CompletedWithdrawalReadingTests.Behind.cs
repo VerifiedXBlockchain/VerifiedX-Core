@@ -10,6 +10,7 @@ using VerifiedXCore.Bitcoin.ElectrumX;
 using VerifiedXCore.Bitcoin.Services;
 using VerifiedXCore.Data;
 using VerifiedXCore.Extensions;
+using VerifiedXCore.Utilities;
 using Xunit;
 using static VerifiedXCore.Bitcoin.Services.CompletedWithdrawalConfirmation;
 
@@ -362,8 +363,8 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// This machine's clock is set back by an hour, after a history was given or after it was noticed that the server was put back. What the server said before that still does
-        /// not count, and what it says since does.
+        /// That a server was put back is told by a count, whatever time an answer has. What it said before does not count, also when it is dated an hour later, and what it
+        /// says since does.
         /// </summary>
         [Theory]
         [InlineData(true)]
@@ -379,18 +380,18 @@ namespace VerifiedXCore.Tests
                 _server.Body = _ => null;
                 Assert.Equal(NotVerified, await OwnerNeeds(0.9M, _vault)); // there is a history, and the withdrawal could not be read
                 _server.Body = null;
-                AnHourBack();
+                AnHourLater();
             }
             _server.Tip = 980;
             _server.Confirm(withdrawal.Txid, historyBefore ? 0 : 80);
             if (historyBefore) _server.Balance = 100_000_000;
             await Probe(_server);
-            if (!historyBefore) AnHourBack();
+            if (!historyBefore) AnHourLater();
             Assert.Equal(historyBefore ? NotVerified : Left, await OwnerNeeds(0.95M, _vault));
             Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
 
-            // (What was noted until now is an hour ahead then.)
-            static void AnHourBack()
+            // (So is dated what was noted until now.)
+            static void AnHourLater()
             {
                 var hidden = BindingFlags.Static | BindingFlags.NonPublic;
                 var histories = (Dictionary<string, DepositHistory>)typeof(DepositBalanceLookup).GetField("_histories", hidden)!.GetValue(null)!;
@@ -487,7 +488,7 @@ namespace VerifiedXCore.Tests
             foreach (var (btc, asked) in new[] { (1M, 1), (1M, 1), (0.9M, 2) })
             {
                 if (asked == 2) _server.Balance = 90_000_000;
-                look.Of = new Dictionary<string, DateTime> { [_server.Settings.Label] = asked == 1 ? DateTime.MinValue : DateTime.UtcNow };
+                look.Of = new Dictionary<string, DateTime> { [_server.Settings.Label] = asked == 1 ? DateTime.MinValue : RunningTime.UtcNow };
                 Assert.Equal((btc, asked), ((await look.BalanceAsync(null, null)).ConfirmedBtc, _server.Balances));
             }
         }
