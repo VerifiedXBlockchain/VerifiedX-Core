@@ -151,6 +151,11 @@ namespace VerifiedXCore.Tests
             var height = Next(retry: false);
             foreach (var tx in txs) Assert.True((await Verify(tx, height)).Ok);
 
+            var seenFrom = height - BtcAttestRules.RememberedPaymentBlocks;
+            KeptPaymentsCache.ClearForTests();
+            KeptPaymentsCache.PackedSeenSince(vault.Uid, seenFrom, height, null);
+            var beforeClaims = KeptPaymentsCache.SizeForTests;
+            Assert.Equal(settled, beforeClaims.Transactions);
             var reads = BtcAttestStore.ScriptRowsForVaultCallsForTests;
             await Apply(height, txs);
             var vaultKeyReads = BtcAttestStore.ScriptRowsForVaultCallsForTests - reads;
@@ -158,6 +163,13 @@ namespace VerifiedXCore.Tests
             // Each settlement asked again, once the pass's reads were closed for it, reading every key of the vault.
             Assert.All(txs, r => Assert.Equal(VaultWithdrawalState.Settled, Row(r, vault.Uid).State));
             Assert.True(vaultKeyReads < settled, $"{vaultKeyReads} reads of the vault's keys settling {settled} requests");
+
+            // A cache updated in place must count the same claim references as a fresh read.
+            var afterClaims = KeptPaymentsCache.SizeForTests;
+            KeptPaymentsCache.ClearForTests();
+            KeptPaymentsCache.PackedSeenSince(vault.Uid, seenFrom, height, null);
+            Assert.Equal(KeptPaymentsCache.SizeForTests, afterClaims);
+            Assert.True(afterClaims.Bytes > beforeClaims.Bytes);
         }
 
         [Fact]
@@ -177,6 +189,7 @@ namespace VerifiedXCore.Tests
                 {
                     BtcAttestStore.SaveScript(otherKey);
                     Assert.NotNull(VaultKeyCheckReads.CurrentKey(vault.Uid));
+                    Assert.Equal(ownKey.CreatedAtVfxHeight, VerifiedXCore.Bitcoin.Services.VBTCService.WatchedSince(vault.Uid));
                 }
                 Assert.Equal(0, BtcAttestStore.ScriptRowsForVaultCallsForTests - reads);
                 // Its own key written: read again.

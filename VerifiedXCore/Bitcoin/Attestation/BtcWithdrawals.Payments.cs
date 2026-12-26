@@ -1023,12 +1023,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 whole = BtcAttestStore.Payment(payment.Txid, payment.SmartContractUID, db)
                     ?? throw new System.IO.IOException($"Kept payment {payment.Id} matched to withdrawal {row.Ref} is gone from the store.");
                 paid = KeptPaymentsCache.WholeOutputOf(payment, whole, paid);
-                payment.ClaimedByRef = row.Ref; // the view, as the pass holds it, and what it was made from
-                KeptPaymentsCache.NoteClaimed(payment);
             }
             whole.ClaimedByRef = row.Ref;
             // Read whole from the store just now when matched as a view; otherwise as read: its sizes and when it was seen are as stored.
             BtcAttestStore.SavePayment(whole, db, payment.IsMatchingView ? new BtcAttestStore.PaymentWas(false, whole.SeenAtVfxHeight) : null);
+            if (payment.IsMatchingView)
+            {
+                // SavePayment charges the growth against the old reference. Then update the pass's view and any detached copy.
+                payment.ClaimedByRef = row.Ref;
+                KeptPaymentsCache.NoteClaimed(payment);
+            }
             SettleByPayment(row, whole.Txid, whole.TxHex, whole.Inputs, whole.InputSats, whole.Outputs, paid, report, vfxHeight, db);
         }
 

@@ -465,7 +465,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         internal static long? WatchedSince(string? scUID) =>
             string.IsNullOrEmpty(scUID) || DbContext.DB_BtcAttest == null ? null
-                : Attestation.BtcAttestStore.ScriptRowsForVault(scUID).FirstOrDefault()?.CreatedAtVfxHeight;
+                : Attestation.VaultKeyCheckReads.Rows(scUID).FirstOrDefault()?.CreatedAtVfxHeight;
 
         /// <summary>
         /// Whether a transaction is being judged within a read budget in a block below <see cref="Globals.ContractTextReadCountHeight"/>. There
