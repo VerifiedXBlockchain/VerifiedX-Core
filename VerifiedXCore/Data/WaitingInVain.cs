@@ -29,13 +29,17 @@ namespace VerifiedXCore.Data
         private sealed record Verdict(bool InVain);
         private static readonly PerTipCache<Verdict> Verdicts = new();
 
+        /// <summary>Whether <see cref="Is"/> reads a transaction of <paramref name="type"/>'s Data: once for each transaction while it waits.</summary>
+        internal static bool ReadsData(TransactionType type) =>
+            type is TransactionType.RESERVE or TransactionType.ADNR or TransactionType.DSTR or TransactionType.NFT_SALE;
+
         /// <param name="waiting">A transaction in the pool; it may be passed without its Data.</param>
         /// <param name="whole">Reads it whole (null when it has left the pool).</param>
         internal static bool Is(Transaction waiting, Func<Transaction, Transaction?> whole)
         {
+            if (!ReadsData(waiting.TransactionType)) return false;
             if (waiting.TransactionType == TransactionType.RESERVE)
                 return SameBlockDebitGuard.IsPastRecover(waiting.Hash, () => whole(waiting));
-            if (waiting.TransactionType is not (TransactionType.ADNR or TransactionType.DSTR or TransactionType.NFT_SALE)) return false;
             if (Verdicts.Get(waiting.Hash, out var readAt) is { } known) return known.InVain;
             var verdict = new Verdict(RestsOn.Of(waiting.Hash, () => whole(waiting)) is { Length: 3 } on && IsRefused(on[0], on[1], on[2], waiting.FromAddress));
             Verdicts.Put(waiting.Hash, verdict, readAt);

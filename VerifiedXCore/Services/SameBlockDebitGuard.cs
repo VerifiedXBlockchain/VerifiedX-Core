@@ -899,7 +899,8 @@ namespace VerifiedXCore.Services
         /// A pending transaction is read whole only when its Data is read: to learn its debits when they are read from it
         /// (<see cref="DebitsReadData"/>), unless <paramref name="tx"/> debits VFX alone and the pending one's VFX debit is not
         /// read from its data (only a sale's is); and when it shares a debit with <paramref name="tx"/> and the check that
-        /// judges it with <paramref name="tx"/> reads its data (<see cref="JudgingReadsData"/>). The rest are judged, or
+        /// judges it with <paramref name="tx"/> reads its data (<see cref="JudgingReadsData"/>), or what tells whether it waits
+        /// in vain does (<see cref="Data.WaitingInVain.ReadsData"/>). The rest are judged, or
         /// passed over, without it, as they are when read whole. Node-local: the pool's check, so its cost does not grow
         /// with what the sender's other waiting transactions carry.
         /// </summary>
