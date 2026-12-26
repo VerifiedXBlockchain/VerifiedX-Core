@@ -918,6 +918,41 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// With fifty blocks a checkpoint the last final one is 650 when the electors end the term at 1012, by the checkpoint at 900. Then the committee carries
+        /// votes it held back, and finality moves on by as many checkpoints as <paramref name="by"/>. While the order stands the snapshots it needs stay: the electors
+        /// may be on a branch that parts at 901.
+        /// </summary>
+        [Theory]
+        [InlineData(0)]
+        [InlineData(1)]
+        [InlineData(2)]
+        [InlineData(4)]
+        [InlineData(5)]
+        public async Task WhenFinalityMovesOnAfterTheOrder_TheNodeCanStillGoBack(long by)
+        {
+            await NetworkThatEndsTerms();
+            (Globals.ValidatorAddress, VreeService.LocalKey) = ("", () => ("", null, ""));
+            Globals.FinalityEpochBlocks = 50;
+            var checkpoints = DbContext.DB_BtcAttest.GetCollection<FinalityCheckpointRow>(Finality.CheckpointsCollection);
+            checkpoints.DeleteAll();
+            void Final(long epoch) => checkpoints.Upsert(new FinalityCheckpointRow { Epoch = epoch, Hash = Hex(FinalityVote.HeightOf(epoch)), Justified = true, Final = true });
+            async Task Blocks(long until)
+            {
+                while (Globals.LastBlock.Height < until) { await Apply(Globals.LastBlock.Height + 1); Snapshots(Globals.LastBlock.Height); }
+            }
+
+            await Blocks(655);
+            Final(13);
+            await Blocks(951);
+            Assert.Null(TermEndService.Take(Order(900, Outside.Take(4))));
+            Final(13 + by);
+            await Blocks(1_011);
+            Assert.Equal((650 + 50 * by, 1_012L), (Finality.FinalThrough(), TermEnd.Standing()!.EndsAt));
+            Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(900));
+            Assert.Equal((900, Hex(900)), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+        }
+
+        /// <summary>
         /// The first checkpoint an order can name is the lowest an elector still signs for at the first tip it can have a proof at, six checkpoints
         /// after the last final one: with ten blocks a checkpoint four of them after that one, with fifty five.
         /// </summary>

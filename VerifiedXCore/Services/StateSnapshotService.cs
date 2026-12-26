@@ -453,7 +453,7 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// How many blocks <paramref name="height"/> is past the first checkpoint an order can name (TermEnd.FirstCheckpoint), and whether the
+        /// How many blocks <paramref name="height"/> is past the first checkpoint an order names or can name (TermEnd.FirstCheckpoint), and whether the
         /// 100-block slot is one this node could go back by to the end of a term. A node an order reaches late goes back there, and only a slot between
         /// the last final block and the end takes it: the fine slots reach thirty blocks, and a committee that hurries is past
         /// them before the order is round. One a background copy finished after the first block a term could end at takes no node
@@ -465,7 +465,8 @@ namespace VerifiedXCore.Services
             try
             {
                 if (Finality.LastFinal() is not { } final) return (-1, false);
-                var first = TermEnd.FirstCheckpoint(final.Epoch);
+                // Finality may move on after the electors signed, by votes the committee held back: what stands goes by its own checkpoint.
+                var first = TermEnd.Unanswered().Select(o => o.Checkpoint).Append(TermEnd.FirstCheckpoint(final.Epoch)).Min();
                 if (height < first) return (-1, false);
                 var slot = GetSlots().FirstOrDefault(x => x.SlotId == SnapshotManifest.AnchorSlot100);
                 return (height - first, slot != null && slot.Height < TermEnd.EndsAtFor(first) && CanGoBackBy(slot));
@@ -481,7 +482,7 @@ namespace VerifiedXCore.Services
         private static bool CanGoBackBy(SnapshotManifest slot) => IsUsable(slot) && Finality.RollbackRefusal(slot.Height) == null && VerifySlotAnchor(slot);
 
         /// <summary>
-        /// The fine slot that stays where it is while finality stands still, or 0: the lowest one above the last final block. It lies below
+        /// The fine slot that stays where it is while finality stands still or an order stands, or 0: the lowest one above the last final block. It lies below
         /// every checkpoint an order can name, and the electors may be on a branch that parts from this node's right above that one. The
         /// 100-block slot may be whole only later, as it is copied in the background. The other two go on in turn.
         /// </summary>
