@@ -496,6 +496,8 @@ namespace VerifiedXCore.Bitcoin.Services
             return position is int n ? $"{prefix}:{n}" : prefix;
         }
 
+        internal static Func<string, Task<(bool Ok, string Reason)>>? ContractReceiptForTests;
+
         /// <summary>
         /// Confirms a Base tx succeeded AND was sent to the bridge contract. Unlike
         /// <see cref="HasSuccessfulReceiptAsync"/>, an arbitrary successful transfer does not pass.
@@ -505,6 +507,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (!IsBridgeConfigured) return (false, "Bridge not configured");
             if (string.IsNullOrWhiteSpace(txHash)) return (false, "Empty tx hash");
             var h = NormalizeTxHash(txHash);
+            if (ContractReceiptForTests is { } receipt) return await receipt(h);
             var verdict = await BaseRpc.AuthorizingReceiptAsync<(bool Ok, string Reason)>(h, r =>
             {
                 if (r.Status?.Value != 1) return BaseAnswer<(bool Ok, string Reason)>.Yes((false, "Base transaction did not succeed"));

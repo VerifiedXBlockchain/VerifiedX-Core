@@ -356,6 +356,32 @@ namespace VerifiedXCore.Tests
             Assert.Equal(state.Balance, ReserveAccount.GetReserveAccountSingle(reserve.Address)!.AvailableBalance);
         }
 
+        [Fact]
+        public async Task ARecoveryMinedByAPeer_LeavesNoLockedBalanceForAPaymentStillInOurPool()
+        {
+            await Start();
+            var reserve = AReserve();
+            await ReserveAccount.SaveReserveAccount(new ReserveAccount { Address = reserve.Address, PublicKey = reserve.Vault.Pub, RecoveryAddress = reserve.Recovery.Address, AvailableBalance = 1000M });
+            var send = Sign(new Transaction
+            {
+                FromAddress = reserve.Address, ToAddress = AKey().Address, Amount = (2M).ToNormalizeDecimal(), Nonce = 0,
+                TransactionType = TransactionType.TX, UnlockTime = TimeUtil.GetReserveTime(),
+            }, reserve.Vault);
+            send.TransactionRating = TransactionRating.A;
+            send.TransactionStatus = TransactionStatus.Pending;
+            Assert.True(await TransactionData.AddToPool(send));
+            await TransactionData.AddTxToWallet(send, true);
+            ReserveAccount.UpdateLocalBalance(reserve.Address, send.Fee + send.Amount, send.Amount);
+            Assert.Equal(2M, ReserveAccount.GetReserveAccountSingle(reserve.Address)!.LockedBalance);
+
+            var recover = Recover(reserve);
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, recover)), false));
+            var state = StateData.GetSpecificAccountStateTrei(reserve.Address)!;
+            Assert.Equal((0M, 0M), (state.Balance, state.LockedBalance));
+            var wallet = ReserveAccount.GetReserveAccountSingle(reserve.Address)!;
+            Assert.Equal((0M, 0M), (wallet.AvailableBalance, wallet.LockedBalance));
+        }
+
         /// <summary>
         /// One block carries a send of 2 VFX of a reserve of this wallet (recorded by its wallet as it sent it, or not) and a
         /// payment of 3 VFX to that reserve, in either order: right after the block the reserve's wallet figures equal its state,

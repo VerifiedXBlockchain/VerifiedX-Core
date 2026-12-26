@@ -596,6 +596,30 @@ namespace VerifiedXCore.Tests
                 Assert.Contains(await TransactionData.ProcessTxPool(), x => x.Hash == live.Hash);
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task WhileDownloading_AnExpiredRecoveryCannotDisplaceTheReservesWaitingPayment(bool v2)
+        {
+            var payment = Sign(new Transaction
+            {
+                FromAddress = _owner.Address, ToAddress = _otherAddress, Amount = (2M).ToNormalizeDecimal(), Nonce = 0,
+                TransactionType = TransactionType.TX, UnlockTime = TimeUtil.GetReserveTime(),
+            }, _owner.Vault);
+            Pooled(payment);
+            var downloading = v2 ? Globals.BlocksDownloadV2Slim : Globals.BlocksDownloadSlim;
+            Assert.True(await downloading.WaitAsync(TimeSpan.FromSeconds(3)));
+            try
+            {
+                var expired = Recover(_owner, 0, signedAt: TimeUtil.GetTime() - 901);
+                Assert.False(await PeerTakes(expired));
+                Assert.True(InPool(payment));
+                Assert.False(InPool(expired));
+                Assert.True(await PeerTakes(Recover(_owner, 0)));
+            }
+            finally { downloading.Release(); }
+        }
+
         /// <summary>
         /// Admission takes a Recover() however near the end of its ten minutes, a transaction however near the end of its
         /// hour, and a CallBack() however near its payment's settling, as before: the producer removes one that is past its

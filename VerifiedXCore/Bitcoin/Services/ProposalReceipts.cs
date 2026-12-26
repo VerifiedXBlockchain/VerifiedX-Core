@@ -41,9 +41,31 @@ namespace VerifiedXCore.Bitcoin.Services
             finally { Slots.Release(); }
         }
 
-        internal static Task<(bool Ok, string Reason)> Contract(ProposalReceipts? budget, string hash) =>
-            budget == null ? BaseBridgeService.HasSuccessfulReceiptToContractAsync(hash)
-                : budget.Read(() => BaseBridgeService.HasSuccessfulReceiptToContractAsync(hash), (false, BaseBridgeService.NotYetOnBase));
+        // A single-lock unlock uses a final receipt without reading a burn event. Keep a successful
+        // answer for the next proposal too, or a provider slower than the allowance could never serve it.
+        // Only the receipt is reused. The lock, owner, votes and consumption are checked on each proposal.
+        private static readonly Dictionary<(int Chain, string Contract, string Hash), long> FinalReceipts = new();
+
+        internal static async Task<(bool Ok, string Reason)> Contract(ProposalReceipts? budget, string hash)
+        {
+            if (budget == null) return await BaseBridgeService.HasSuccessfulReceiptToContractAsync(hash);
+            var key = (BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress, hash);
+            lock (FinalReceipts)
+                if (FinalReceipts.Remove(key, out var at) && Environment.TickCount64 - at < 60_000)
+                    return (true, "");
+
+            return await budget.Read(async () =>
+            {
+                var answer = await BaseBridgeService.HasSuccessfulReceiptToContractAsync(hash);
+                if (answer.Ok && key == (BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress, hash))
+                    lock (FinalReceipts)
+                    {
+                        if (FinalReceipts.Count >= 1_024) FinalReceipts.Clear();
+                        FinalReceipts[key] = Environment.TickCount64;
+                    }
+                return answer;
+            }, (false, BaseBridgeService.NotYetOnBase));
+        }
 
         internal static async Task<bool?> Legacy(ProposalReceipts? budget, string hash) =>
             budget == null ? await BaseBridgeService.HasSuccessfulReceiptAsync(hash)

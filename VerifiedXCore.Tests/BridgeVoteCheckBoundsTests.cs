@@ -362,6 +362,33 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task AFinalReceiptForASingleUnlock_ThatFinishesAfterTheProposal_IsUsedByTheNextOne()
+        {
+            var tx = UnlockOfAHeldLock(Enumerable.Range(0, Casters).Select(i => LegacyVote(i)).ToList());
+            var prior = (BaseBridgeService.ContractAddress, BaseBridgeService.ContractReceiptForTests);
+            var reads = 0;
+            try
+            {
+                BaseBridgeService.ContractAddress = "0x" + new string('a', 40);
+                BaseBridgeService.ContractReceiptForTests = async _ =>
+                {
+                    Interlocked.Increment(ref reads);
+                    await Task.Delay(700);
+                    return (true, "");
+                };
+                tx.TransactionRating = TransactionRating.A;
+                TransactionData.GetPool().InsertSafe(tx);
+                Assert.DoesNotContain(await TransactionData.ProcessTxPool(), x => x.Hash == tx.Hash);
+                Assert.True(TransactionData.GetPool().Exists(x => x.Hash == tx.Hash));
+                Assert.Equal(1, reads);
+                await Task.Delay(500);
+                Assert.Contains(await TransactionData.ProcessTxPool(), x => x.Hash == tx.Hash);
+                Assert.Equal(1, reads);
+            }
+            finally { (BaseBridgeService.ContractAddress, BaseBridgeService.ContractReceiptForTests) = prior; }
+        }
+
+        [Fact]
         public async Task AnUnlockWithOneVoteACaster_IsAcceptedAtAdmission()
         {
             var tx = UnlockOfAHeldLock(Enumerable.Range(0, Casters).Select(i => LegacyVote(i)).ToList());

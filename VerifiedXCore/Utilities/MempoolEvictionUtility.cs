@@ -427,6 +427,16 @@ namespace VerifiedXCore.Utilities
                     return false;
                 }
 
+                // Only the pool's own clock applies here, even while downloading. Recheck before a
+                // recovery can displace a waiting send. Block validation keeps its own timestamp rules.
+                if (tx.TransactionType == TransactionType.RESERVE &&
+                    (facts ?? Data.CandidateFacts.Known(tx))?.Clock is { IsRecover: true, RecoverSignedAt: long signedAt } &&
+                    TimeUtil.GetTime(-600) > signedAt)
+                {
+                    reason = "Recover request has expired.";
+                    return false;
+                }
+
                 // Asked again here, under the lock GiveWayToRecover runs under: a transaction checked before its reserve's
                 // Recover() came in must not enter beside it.
                 if (WaitingRecoverRefusal(tx, mempool) is { } recovering)

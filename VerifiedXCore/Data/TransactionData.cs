@@ -309,7 +309,10 @@ namespace VerifiedXCore.Data
             // (The wallet keeps a sent transaction's amount and fee as negative figures.) Never below nothing: a second Recover()
             // still waiting when the first is mined, which took the whole balance, cannot pay its fee and is never mined.
             reserve.AvailableBalance = Math.Max(0M, state.Balance - waiting.Sum(x => Math.Abs(x.Amount) + Math.Abs(x.Fee)));
-            reserve.LockedBalance = state.LockedBalance + waiting.Where(x => x.TransactionType != TransactionType.RESERVE).Sum(x => Math.Abs(x.Amount));
+            // A recovery in a peer's block can empty this reserve before upkeep removes our pending
+            // payment. Only the balance still on the reserve can be locked by transactions in the pool.
+            var pendingLocks = waiting.Where(x => x.TransactionType != TransactionType.RESERVE).Sum(x => Math.Abs(x.Amount));
+            reserve.LockedBalance = state.LockedBalance + Math.Min(Math.Max(0M, state.Balance), pendingLocks);
             if (BeforeReconcileSaveForTests is { } beforeSave) await beforeSave();
             await ReserveAccount.SaveReserveAccount(reserve);
         }
