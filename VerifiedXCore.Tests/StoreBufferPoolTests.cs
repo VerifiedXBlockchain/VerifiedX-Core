@@ -330,7 +330,8 @@ namespace VerifiedXCore.Tests
             var row = rows.FindById(id) ?? new BsonDocument { ["_id"] = id };
             row["marked"] = "x";
             rows.Upsert(row);
-            db.Dispose(); // written through to the file
+            // The fixture reads the data file itself. The marker must have left the log first.
+            Assert.Null(StoreCheckpoint.Close(file, db));
             var path = VerifiedXCore.Utilities.GetPathUtility.GetDatabasePath() + file;
             var bytes = File.ReadAllBytes(path);
             var mark = new byte[] { 2 }.Concat(System.Text.Encoding.ASCII.GetBytes("marked\0")).ToArray(); // a text, by this name
