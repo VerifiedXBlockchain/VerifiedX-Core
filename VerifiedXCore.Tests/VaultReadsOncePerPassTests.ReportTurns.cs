@@ -17,7 +17,9 @@ namespace VerifiedXCore.Tests
             var expected = BtcWithdrawals.SweepFeesAhead(vault.Uid, null, Tip + 1);
             var counts = CountedAttestStore.Install();
             Assert.False(BtcAttestBalance.IsAttestedVault("missing"));
-            Assert.True(BtcAttestBalance.IsAttestedVault(vault.Uid));
+            using (VaultKeyCheckReads.Open())
+                for (var i = 0; i < 20; i++)
+                    Assert.True(BtcAttestBalance.IsAttestedVault(vault.Uid));
             Assert.Equal(expected, BtcWithdrawals.SweepFeesAhead(vault.Uid, null, Tip + 1));
             Assert.InRange(counts.Documents(BtcAttestStore.Scripts), 1, 4);
         }

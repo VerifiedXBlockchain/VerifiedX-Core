@@ -3,6 +3,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Bitcoin.Models;
+using VerifiedXCore.Data;
 using Xunit;
 
 namespace VerifiedXCore.Tests
@@ -21,7 +22,9 @@ namespace VerifiedXCore.Tests
         [InlineData(true, false)]
         [InlineData(false, true)]
         [InlineData(true, true)]
-        public async Task FromTheHeight_AWaitingRowAPaymentKeptOverAReportsBudgetPays_IsSettled_ThoughItIsCancelledOrItsWindowEnds(bool windowEnds, bool blockBudgetSpent)
+        [InlineData(false, true, 40)]
+        [InlineData(true, true, 40)]
+        public async Task FromTheHeight_AWaitingRowAPaymentKeptOverAReportsBudgetPays_IsSettled_ThoughItIsCancelledOrItsWindowEnds(bool windowEnds, bool blockBudgetSpent, int ahead = 0)
         {
             var prior = BudgetHeights();
             try
@@ -40,6 +43,27 @@ namespace VerifiedXCore.Tests
                 // To the last block of its window, when it is to end (the retries on the way find nothing that pays it).
                 if (windowEnds)
                     while (Tip + 1 < row.RequestVfxHeight + VBTCWithdrawalRequest.EXPIRY_BLOCKS) await Apply(Tip + 1);
+                // A request beyond the first page is never visited by a spent report. It must still
+                // be matched before a cancellation or an expiry can return anything to its owner.
+                if (ahead > 0)
+                {
+                    var own = BtcAttestStore.ScriptRowForVault(vault.Uid)!.ScriptHex;
+                    StateWriteContext.SetHeight(Tip);
+                    try
+                    {
+                        for (var i = 0; i < ahead; i++)
+                            BtcAttestStore.SaveWithdrawal(new VaultWithdrawalRow
+                            {
+                                Ref = $"{i:D4}|{vault.Uid}", SmartContractUID = vault.Uid, RequestHash = Guid.NewGuid().ToString("N"),
+                                Requester = Signers[1].Address, AmountSats = 50_000, FeeRate = 10, RequestVfxHeight = Tip,
+                                State = VaultWithdrawalState.Waiting, WaitingReason = "coins", DestinationScriptHex = own,
+                            });
+                    }
+                    finally { StateWriteContext.Clear(); }
+                    var page = BtcAttestStore.ReportRetryPage(vault.Uid, null, 32, null);
+                    Assert.Equal(32, page.Count);
+                    Assert.DoesNotContain(page, x => x.Row.Ref == row.Ref);
+                }
                 var spendable = await SpendableOf(vault.Uid, Signers[0]);
                 // A report over its budget: the payment is kept, matched to fixed rows only.
                 // With the block's budget spent too, the pass after the report holds the row instead of matching it.
@@ -48,7 +72,14 @@ namespace VerifiedXCore.Tests
                 var pay = Spending(bigCoin, (Destination, 10_000L - 500), (vault.Script, bigCoin.ValueSats - 10_000));
                 try { await MineAndReport(pay); }
                 finally { (BtcWithdrawals.ReportBudgetForTests, BtcWithdrawals.PinBudgetStartsUsedForTests) = (null, null); }
-                if (blockBudgetSpent) Assert.Equal(BtcWithdrawals.PinBudgetWaitingReason, Row(mine, vault.Uid).WaitingReason);
+                if (ahead > 0)
+                {
+                    var untouched = Row(mine, vault.Uid);
+                    Assert.Equal(VaultWithdrawalState.Waiting, untouched.State);
+                    Assert.Null(BtcWithdrawals.HeldSince(untouched));
+                    Assert.Equal(row.WaitingReason, untouched.WaitingReason);
+                }
+                else if (blockBudgetSpent) Assert.Equal(BtcWithdrawals.PinBudgetWaitingReason, Row(mine, vault.Uid).WaitingReason);
                 var shortAfterPayment = BtcWithdrawals.ShortfallSatsOf(vault.Uid, Tip + 1);
                 // The next block cancels it, or is past its window.
                 if (!windowEnds)
@@ -58,9 +89,11 @@ namespace VerifiedXCore.Tests
                     var (ok, _) = await Verify(cancel, at);
                     // With the block's budget spent at its start too, the held row is not tried before its cancel.
                     if (blockBudgetSpent) BtcWithdrawals.PinBudgetStartsUsedForTests = 50_000;
+                    if (ahead > 0) Assert.True(ok);
                     try { if (ok) await ValidThenApply(at, cancel); }
                     finally { BtcWithdrawals.PinBudgetStartsUsedForTests = null; }
                     if (blockBudgetSpent) Assert.Equal(VaultWithdrawalState.Waiting, Row(mine, vault.Uid).State);
+                    if (ahead > 0) Assert.Equal(at, Row(mine, vault.Uid).CancelRequestedAtVfxHeight);
                 }
                 for (var blocks = 0; blocks < 4 && Row(mine, vault.Uid).State == VaultWithdrawalState.Waiting; blocks++) await Apply(Next(retry: false));
                 row = Row(mine, vault.Uid);

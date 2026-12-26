@@ -26,6 +26,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private sealed class Scope
         {
             public readonly ConcurrentDictionary<string, Keys> ByVault = new(StringComparer.Ordinal);
+            public readonly ConcurrentDictionary<string, (LiteDatabase Db, long Scripts, long All, long Commits)> Watched = new(StringComparer.Ordinal);
             public volatile bool Closed;
         }
 
@@ -51,8 +52,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (_owned == null) return;
                 _owned.Closed = true;
                 _owned.ByVault.Clear();
+                _owned.Watched.Clear();
                 if (ReferenceEquals(_scope.Value, _owned)) _scope.Value = null;
             }
+        }
+
+        // An existence check needs only one row. Keep positive answers for this check, invalidating
+        // on any script write because the store can equate different spellings of the same UID.
+        internal static bool Watches(string uid)
+        {
+            if (Current is not { } scope) return BtcAttestStore.Watches(uid, null);
+            var stamp = (BtcAttestStore.Db, BtcAttestStore.ScriptsVersion, BtcAttestStore.AllKeysVersion, BtcAttestStore.Commits);
+            if (scope.Watched.TryGetValue(uid, out var saved) && saved == stamp) return true;
+            if (!BtcAttestStore.Watches(uid, null)) return false;
+            if (!scope.Closed) scope.Watched[uid] = stamp;
+            return true;
         }
 
         private static Keys? Of(string? scUID)
