@@ -204,7 +204,9 @@ namespace VerifiedXCore.Tests
         private static bool HeldAlone(LiteDatabase db)
         {
             object Inside(object of, string name) => of.GetType().GetField(name, System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(of)!;
-            var held = (System.Threading.ReaderWriterLockSlim)Inside(Inside(Inside(db, "_engine"), "_locker"), "_transaction");
+            var engine = Inside(db, "_engine");
+            if (engine is StoreRoom) engine = Inside(engine, "_store");
+            var held = (System.Threading.ReaderWriterLockSlim)Inside(Inside(engine, "_locker"), "_transaction");
             if (!held.TryEnterWriteLock(TimeSpan.FromSeconds(20))) return false;
             held.ExitWriteLock();
             return true;

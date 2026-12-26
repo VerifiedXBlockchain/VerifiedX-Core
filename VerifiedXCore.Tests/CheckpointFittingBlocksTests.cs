@@ -275,10 +275,13 @@ namespace VerifiedXCore.Tests
             var work = Write(h, rows);
             CheckpointAccumulator.FoldBudget = (int)work;
             var passed = CheckpointAccumulator.RowsPassedForTests;
+            var visits = CheckpointAccumulator.RowsFoldReadForTests;
             var start = await Apply(h + 1);
+            visits = CheckpointAccumulator.RowsFoldReadForTests - visits;
             passed = CheckpointAccumulator.RowsPassedForTests - passed;
             Out.WriteLine($"{rows.Count} rows of {keys} keys, {work:N0} units: {passed} rows passed, {start.Folded} folds of a key; {Pending()} waiting");
-            Assert.Equal((nextEpoch ? keys : 2 * keys, 2 * keys, 0), (passed, start.Folded, Pending()));
+            Assert.Equal((nextEpoch ? keys : 2 * keys, keys, 0), (passed, start.Folded, Pending()));
+            Assert.Equal(rows.Count, visits);
             var checkpoint = Gate + (nextEpoch ? 2 : 1) * Epoch;
             for (var block = h + 2; block <= checkpoint; block++) await Apply(block);
             await ApplyIncrementalCheckpoint(checkpoint);

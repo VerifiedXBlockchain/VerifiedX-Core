@@ -2821,8 +2821,8 @@ namespace VerifiedXCore.Tests
             var (alone, rows0, elements0, read0) = (CheckpointAccumulator.KeysReadAloneForTests, CheckpointAccumulator.RowsVisitedForTests, CheckpointAccumulator.ElementsVisitedForTests, CheckpointAccumulator.KeysReadForTests);
             Start(Gate + 11);
             Assert.NotNull(CheckpointCommitment.At(Gate + 10));
-            Assert.Equal(2, CheckpointAccumulator.KeysReadAloneForTests - alone);      // the two the collation takes as one
-            Assert.InRange(CheckpointAccumulator.KeysReadForTests - read0, keys + 2, keys + 2 + 50);
+            Assert.Equal(1, CheckpointAccumulator.KeysReadAloneForTests - alone);      // both spellings in one read
+            Assert.InRange(CheckpointAccumulator.KeysReadForTests - read0, keys + 1, keys + 1 + 50);
             var items = CheckpointAccumulator.RowsVisitedForTests - rows0 + CheckpointAccumulator.ElementsVisitedForTests - elements0;
             Assert.InRange(items, keys, 2L * CheckpointAccumulator.ScansPerSeek * (keys + 2));
         }

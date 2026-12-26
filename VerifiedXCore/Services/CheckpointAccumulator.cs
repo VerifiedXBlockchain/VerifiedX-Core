@@ -876,16 +876,16 @@ namespace VerifiedXCore.Services
                         ? Unfolded(coll, OrderOf(tag), KeptSources.Select(x => x.Tag).ToList().IndexOf(tag), regions, sdb.Collation)
                             .Concat(OrderOf(tag).Text == FoldOrderOfText ? coll.Find(LongIdsWritten(keptThrough)) : Enumerable.Empty<BsonDocument>())
                         : coll.Find(WrittenAbove(through));
-                    // From the fold height every row's key in that order, a key again for each row of it (a key with one row, as nearly
-                    // all, comes once): folds take rows a part at a time and know nothing of the parts before, so keys the collation
-                    // takes as one are taken in the same order by folds and the update only if neither leaves out a later row of a key
-                    // it took before. Below the height each key once, at its first row, as before.
+                    // From the fold height keep every spelling for the later entries. When the source's index
+                    // groups several of them together, one refresh reads all their rows and chooses the spelling.
+                    // Below the height each exact spelling is taken once at its first row, as before.
                     var folding = checkpoint >= Globals.CheckpointFoldHeight;
                     var keys = listed.Select(doc => { RowsListedForTests++; return KeyOf(doc, tag); }).ToList() // the keys, not the rows
                         .Where(key => folding || seen.Add(CheckpointCommitment.Canonical(key))).ToList();
                     foreach (var key in keys) listedKeys.Add(tag + "\u0001" + CheckpointCommitment.Canonical(key));
                     var (read, olds, nows, spelt) = ReadKeys(d, sdb, coll, tag, keys, defaults, count, spell: folding);
                     var (pn, pd) = Products(read, olds, nows);
+                    SortedSet<BsonValue>? refreshed = null;
                     (num, den) = (MulMod(num, pn), MulMod(den, pd));
                     for (var i = 0; i < keys.Count; i++)
                     {
@@ -896,6 +896,11 @@ namespace VerifiedXCore.Services
                         }
                         else
                         {
+                            if (folding)
+                            {
+                                refreshed ??= new SortedSet<BsonValue>(Comparer<BsonValue>.Create(sdb.Collation.Compare));
+                                if (!refreshed.Add(keys[i])) continue;
+                            }
                             KeysReadAloneForTests++;
                             Refresh(tag, coll, keys[i], defaults, healing: false, spell: folding);
                         }
@@ -1570,7 +1575,9 @@ namespace VerifiedXCore.Services
                 var began = d.BeginTrans();
                 try
                 {
-                    // Folds a key's element from its rows now; the rows' work. The rows read are left in lastRows.
+                    // Direct and passed rows can share a key. The first fold reads every row under it.
+                    // Keep only the ids still large for the later entries, never the rows themselves.
+                    var multiple = new SortedDictionary<(int Source, BsonValue Key), HashSet<string>>(weighed.Comparer);
                     IReadOnlyList<BsonDocument> lastRows = Array.Empty<BsonDocument>();
                     long Fold(int source, ILiteCollection<BsonDocument> coll, BsonValue taken, BsonDocument? defaults)
                     {
@@ -1581,6 +1588,7 @@ namespace VerifiedXCore.Services
                         var rows = RowsUnder(coll, tag, taken);
                         RowsFoldReadForTests += rows.Count;
                         lastRows = rows;
+                        if (rows.Count > 1) multiple[(source, taken)] = LargeIds(rows);
                         var rowsWork = rows.Sum(WorkOf);
                         reads.Took(rowsWork);
                         var key = SpelledAs(tag, taken, rows, defaults);
@@ -1607,8 +1615,6 @@ namespace VerifiedXCore.Services
                         return rowsWork;
                     }
 
-                    // The key of every row taken, a key again for each row of it (as the update from the fold height): what is left
-                    // the next block's fold goes on with, from where each run stopped.
                     var byTag = new Dictionary<int, (ILiteCollection<BsonDocument> Coll, BsonDocument? Defaults)>();
                     // A key's rows are read whole when it is folded, all those the collation takes as one key together: so such
                     // a key is folded once (the rows do not change within the fold), and what its rows cost beyond what the rows
@@ -1664,10 +1670,14 @@ namespace VerifiedXCore.Services
                             var sdb = sources[s].Db()!;
                             byTag[s] = src = (Source(sdb, sources[s].Coll, sources[s].Tag), CheckpointCommitment.DefaultFields(sources[s].Tag, sdb));
                         }
-                        var work = Fold(s, src.Coll, e["Key"], src.Defaults);
+                        var at = (Source: s, Key: e["Key"]);
+                        var work = multiple.ContainsKey(at) ? 0 : Fold(s, src.Coll, at.Key, src.Defaults);
                         LaterFoldedForTests++;
-                        // An entry whose row is gone, or is no longer large, is dropped; another is Folded this epoch.
-                        if (StillLarge(lastRows, e)) Note(new BsonDocument(e.ToDictionary(x => x.Key, x => x.Value)) { ["State"] = LaterState.Folded });
+                        // Each passed row keeps its own entry even when the key was already folded.
+                        var large = multiple.TryGetValue(at, out var ids)
+                            ? ids.Contains(CheckpointCommitment.Canonical(e["RowId"]))
+                            : StillLarge(lastRows, e);
+                        if (large) Note(new BsonDocument(e.ToDictionary(x => x.Key, x => x.Value)) { ["State"] = LaterState.Folded });
                         else Drop(e["_id"].AsString);
                         return work;
                     }

@@ -387,10 +387,14 @@ namespace VerifiedXCore.Tests
         {
             seed += int.Parse(Environment.GetEnvironmentVariable("CHECKPOINT_HISTORY_SEED") ?? "0");
             var w = Stopwatch.StartNew();
+            var before = CheckpointAccumulator.KeysFoldedForTests;
             RunRandom(seed, fold: true);
+            Assert.True(CheckpointAccumulator.KeysFoldedForTests > before);
             var folded = _commitments.ToList();
             AnotherStore();
+            before = CheckpointAccumulator.KeysFoldedForTests;
             RunRandom(seed, fold: false);
+            Assert.Equal(before, CheckpointAccumulator.KeysFoldedForTests);
             Assert.Equal(folded, _commitments);
             Assert.Equal(0, Report(w));
         }

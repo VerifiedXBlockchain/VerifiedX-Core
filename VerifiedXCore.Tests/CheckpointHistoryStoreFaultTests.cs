@@ -62,6 +62,7 @@ namespace VerifiedXCore.Tests
             const BindingFlags f = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
             object Get(object o, string n) => o.GetType().GetField(n, f)?.GetValue(o) ?? o.GetType().GetProperty(n, f)!.GetValue(o)!;
             var engine = Get(db, "_engine");
+            if (engine is StoreRoom) engine = Get(engine, "_store");
             var queue = Get(Get(engine, "_disk"), "Queue");
             queue.GetType().GetMethod("Wait")!.Invoke(queue, null);
             System.Threading.SpinWait.SpinUntil(() => (int)Get(queue, "_running") == 0);
