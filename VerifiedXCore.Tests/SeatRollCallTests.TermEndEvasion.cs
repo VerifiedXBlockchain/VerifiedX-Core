@@ -408,30 +408,7 @@ namespace VerifiedXCore.Tests
         [InlineData(780)]
         public async Task ANodeOnAnotherBranchThanTheElectors_GoesOverToTheirs(long tip)
         {
-            await OrderStands(778, snapshots: true);
-            (Globals.ValidatorAddress, VreeService.LocalKey) = ("", () => ("", null, ""));
-            var order = TermEnd.Standing()!;
-            TipMade(900);
-            var now = TimeUtil.GetTime();
-            async Task<Dictionary<long, Block>> Branch(long to, long later)
-            {
-                var blocks = new Dictionary<long, Block>();
-                for (var h = 779L; h <= to; h++)
-                {
-                    blocks[h] = RealBlock(Office, made: now - 800 + (h - 779) * 20 + later);
-                    var (taken, step) = await Takes(blocks[h]);
-                    Assert.True(taken, step);
-                }
-                return blocks;
-            }
-            var theirs = await Branch(781, 0);
-            var (elected, refusals) = ElectedAtTheTip(Outside);
-            Assert.True(elected != null, string.Join(" | ", refusals));
-            theirs[782] = RealBlock(MembersOf(elected!), elected);
-            Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(778));
-            Assert.Equal((778, Hex(778)), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
-            var mine = await Branch(Math.Min(tip, 781), 5);
-            Assert.NotEqual(theirs[779].Hash, mine[779].Hash);
+            var (theirs, mine, elected) = await TwoBranches(tip);
             if (tip > 781)
             {
                 Assert.True(TermEnd.StillWaits());
@@ -459,9 +436,41 @@ namespace VerifiedXCore.Tests
             Assert.Equal((782, theirs[782].Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
             for (var h = 779L; h <= 781; h++) Assert.Equal(theirs[h].Hash, BlockchainData.GetBlockHashByHeight(h));
             Assert.Equal(782, StateData.StateAppliedThrough);
-            Assert.Equal(elected!.RecordHash, MembershipChain.RecordFor(783)?.RecordHash);
+            Assert.Equal(elected.RecordHash, MembershipChain.RecordFor(783)?.RecordHash);
             Assert.Empty(TermEnd.Unanswered());
             Assert.False(RecoverySourcePolicy.IsActive);
+        }
+
+        /// <summary>
+        /// The committee's two branches from 779 on: the electors' with their election at 782, and the one this node, a wallet, is on up to
+        /// <paramref name="tip"/> or the end.
+        /// </summary>
+        private async Task<(Dictionary<long, Block> Theirs, Dictionary<long, Block> Mine, CasterMembershipRecord Elected)> TwoBranches(long tip)
+        {
+            await OrderStands(778, snapshots: true);
+            (Globals.ValidatorAddress, VreeService.LocalKey) = ("", () => ("", null, ""));
+            TipMade(900);
+            var now = TimeUtil.GetTime();
+            async Task<Dictionary<long, Block>> Branch(long to, long later)
+            {
+                var blocks = new Dictionary<long, Block>();
+                for (var h = 779L; h <= to; h++)
+                {
+                    blocks[h] = RealBlock(Office, made: now - 800 + (h - 779) * 20 + later);
+                    var (taken, step) = await Takes(blocks[h]);
+                    Assert.True(taken, step);
+                }
+                return blocks;
+            }
+            var theirs = await Branch(781, 0);
+            var (elected, refusals) = ElectedAtTheTip(Outside);
+            Assert.True(elected != null, string.Join(" | ", refusals));
+            theirs[782] = RealBlock(MembersOf(elected!), elected);
+            Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(778));
+            Assert.Equal((778, Hex(778)), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+            var mine = await Branch(Math.Min(tip, 781), 5);
+            Assert.NotEqual(theirs[779].Hash, mine[779].Hash);
+            return (theirs, mine, elected!);
         }
 
         /// <summary>Whoever sends junk in a seat's name makes this node work out no electors: every signature is looked at before.</summary>
@@ -673,15 +682,99 @@ namespace VerifiedXCore.Tests
             var (elected, _) = ElectedAtTheTip(Outside);
             var first = RealBlock(MembersOf(elected!), elected);
             for (var h = 782; h <= 785; h++) await Apply(h);
-            RecoverySourcePolicy.Set(new[] { "198.51.100.7" }, Array.Empty<string>());
-            try
+            using (RecoverySourcePolicy.Hold(new[] { OtherSource }, Array.Empty<string>()))
             {
                 Assert.False(await TermEndService.TakeElectedAsync(order, first, AddressOf(6)));
-                Assert.True(RecoverySourcePolicy.IsEligible("198.51.100.7") && !RecoverySourcePolicy.IsEligible(AddressOf(6)));
+                Assert.True(OthersStay());
             }
-            finally { RecoverySourcePolicy.Clear(); }
             Assert.True(await TermEndService.TakeElectedAsync(order, first, AddressOf(6)));
             Assert.False(RecoverySourcePolicy.IsActive);
+        }
+
+        private const string OtherSource = "198.51.100.7";
+        private static bool OthersStay() => RecoverySourcePolicy.IsEligible(OtherSource) && !RecoverySourcePolicy.IsEligible(AddressOf(6)) && !RecoverySourcePolicy.IsEligible(AddressOf(0));
+
+        /// <summary>
+        /// Another recovery begins while a seat names the blocks of its branch, or while this node takes them. The other one keeps its sources
+        /// until it ends, and this node goes over at a later turn or finishes what it began.
+        /// </summary>
+        [Fact]
+        public async Task ARecoveryThatBeginsMeanwhile_KeepsItsSources()
+        {
+            var (theirs, mine, _) = await TwoBranches(781);
+            var order = TermEnd.Standing()!;
+            IDisposable? other = null;
+            async Task<(bool Taken, List<string> Asked)> Takes(Action<long, int> asked)
+            {
+                var (taken, times) = (false, new Dictionary<long, int>());
+                var paths = await WithSeats(async _ => taken = await TermEndService.TakeElectedAsync(order, theirs[782], AddressOf(6)), (_, path, _) =>
+                {
+                    if (!path.StartsWith("GetBlock/") || !theirs.TryGetValue(long.Parse(path[9..]), out var block)) return "0";
+                    asked(block.Height, times[block.Height] = times.GetValueOrDefault(block.Height) + 1);
+                    return JsonConvert.SerializeObject(block);
+                });
+                return (taken, paths.Where(p => p.Contains("GetBlock/")).ToList());
+            }
+            var named = new[] { "6 GetBlock/781", "6 GetBlock/780", "6 GetBlock/779" };
+
+            var (went, seen) = await Takes((height, _) => { if (height == 779) other = RecoverySourcePolicy.Hold(new[] { OtherSource }, Array.Empty<string>()); });
+            Assert.False(went);
+            Assert.Equal(named, seen);
+            Assert.True(OthersStay());
+            other!.Dispose();
+            Assert.False(RecoverySourcePolicy.IsActive);
+
+            try
+            {
+                (went, seen) = await Takes((height, _) => { if (height == 779) ForkRecoveryUtility.SetRecoveryInProgressForTests(true); });   // its sources are not set yet
+                Assert.False(went);
+                Assert.Equal(named, seen);
+            }
+            finally { ForkRecoveryUtility.SetRecoveryInProgressForTests(false); }
+            Assert.Equal((781, mine[781].Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+
+            (went, _) = await Takes((height, time) => { if (height == 780 && time == 2) other = RecoverySourcePolicy.Hold(new[] { OtherSource }, Array.Empty<string>(), replace: true); });
+            Assert.True(went);
+            Assert.Equal((782, theirs[782].Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+            Assert.True(OthersStay());
+            other.Dispose();
+            Assert.False(RecoverySourcePolicy.IsActive);
+        }
+
+        /// <summary>
+        /// Fork detection finds the casters on another block while this node goes over to a branch: it leaves those sources in force and tries again later. With
+        /// none in force it sets its own, and takes them back. So does the recovery that rolls the tip back.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ForkRecovery_TakesBackItsOwnSourcesOnly(bool held)
+        {
+            await NetworkThatEndsTerms();
+            (Globals.ValidatorAddress, VreeService.LocalKey) = ("", () => ("", null, ""));
+            await RunCommittee(650, _ => _seats, Honest, Snapshots);
+            using var other = held ? RecoverySourcePolicy.Hold(new[] { OtherSource }, Array.Empty<string>()) : null;
+            var (own, reference) = (0, -1);
+            string Serves(int seat, string path, HttpContent? _)
+            {
+                if (!path.StartsWith("GetBlockHash/")) return "0";
+                if (RecoverySourcePolicy.IsActive && RecoverySourcePolicy.IsEligible(AddressOf(0)) && !RecoverySourcePolicy.IsEligible(OtherSource)) own++;
+                var height = long.Parse(path[13..]);
+                if (height < 650 && seat != (reference < 0 ? reference = seat : reference)) return "0";          // one that names the common block is enough
+                return JsonConvert.SerializeObject(new { Hash = height == 650 ? new string('f', 64) : Hex(height), Height = height });
+            }
+            try
+            {
+                await WithSeats(async _ => { for (var i = 0; i < 2; i++) await ForkDetectionService.CheckAsync("test"); }, Serves);
+                Assert.Equal(held ? "another-recovery-running" : "remote-block-unavailable", ForkDetectionService.LastRecoveryResult);
+                Assert.Equal(held, own == 0);
+                Assert.Equal((held, held), (OthersStay(), RecoverySourcePolicy.IsActive));
+
+                await WithSeats(async _ => await ForkRecoveryUtility.RecoverAsync(650, "DesyncReconcile", 1), held ? (_, _, _) => "0" : Serves); // without the casters on another block it sets none
+                Assert.Equal(649, Globals.LastBlock.Height);
+                Assert.Equal((held, held), (OthersStay(), RecoverySourcePolicy.IsActive));
+            }
+            finally { typeof(ForkDetectionService).GetMethod("MarkHealthy", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, new object[] { 0L }); }
         }
 
         /// <summary>A node that starts at the end of the term, its peers ahead on the ended committee's branch: it counts as caught up, so it signs and asks. Without the order it goes on catching up.</summary>

@@ -298,12 +298,13 @@ namespace VerifiedXCore.Utilities
                     // the ones that disagree as the only sources. If NOBODY disagrees this is not a
                     // fork we can cross (we may well be the majority) — say so, and download from
                     // anyone so the rolled-back tip is at least restored.
+                    IDisposable? sources = null;
                     try
                     {
                         var verdict = await ForkDetectionService.ProbeMajorityAsync(preRollbackHeight, preRollbackHash ?? "");
                         if (verdict.IsMinority && verdict.MajorityPeers.Count > 0)
                         {
-                            RecoverySourcePolicy.Set(verdict.MajorityPeers, verdict.AgreeingPeers);
+                            sources = RecoverySourcePolicy.Hold(verdict.MajorityPeers, verdict.AgreeingPeers, replace: true);
                             await RecoverySourcePolicy.EnsureSourcesConnectedAsync();
                             LogUtility.Log(
                                 $"[{caller}] FORK-RECOVERY: source policy — {verdict.MajorityPeers.Count} peer(s) hold {verdict.MajorityHash?[..Math.Min(16, verdict.MajorityHash?.Length ?? 0)]} at h={preRollbackHeight} " +
@@ -357,7 +358,7 @@ namespace VerifiedXCore.Utilities
                         // Restore IsResyncing and clear download phase flag
                         _isInDownloadPhase = false;
                         Globals.IsResyncing = true; // Re-set until the outer finally restores it
-                        RecoverySourcePolicy.Clear(); // SOURCE-POLICY: never leak into normal sync
+                        sources?.Dispose(); // SOURCE-POLICY: never leak into normal sync
                     }
 
                     // Step 4: Reset stuck tracking

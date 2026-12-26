@@ -245,10 +245,9 @@ namespace VerifiedXCore.Services
                 ForkRecoveryUtility.ApproveIfCertified(block); // or a caster holds it against the round it last had here
                 return await BlockValidatorService.ValidateBlock(block, false);
             }
-            if (ForkRecoveryUtility.IsRecoveryInProgress || RecoverySourcePolicy.IsActive) return false;
-            RecoverySourcePolicy.Set(new[] { ip }, Array.Empty<string>());
-            try { return await ForkRecoveryUtility.DeepReorgAsync(block.Height, block.Hash, ip, "TermEnd", block); }
-            finally { RecoverySourcePolicy.Clear(); }
+            if (ForkRecoveryUtility.IsRecoveryInProgress) return false;
+            using var sources = RecoverySourcePolicy.Hold(new[] { ip }, Array.Empty<string>());
+            return sources != null && await ForkRecoveryUtility.DeepReorgAsync(block.Height, block.Hash, ip, "TermEnd", block);
         }
 
         /// <summary>
@@ -276,24 +275,23 @@ namespace VerifiedXCore.Services
                 hash = block.PrevHash;
             }
 
-            RecoverySourcePolicy.Set(new[] { ip }, Array.Empty<string>());
-            try
+            // Another recovery may have begun while the seat was asked.
+            if (ForkRecoveryUtility.IsRecoveryInProgress) return false;
+            using var sources = RecoverySourcePolicy.Hold(new[] { ip }, Array.Empty<string>());
+            if (sources == null) return false;
+            foreach (var (height, hash) in branch)
             {
-                foreach (var (height, hash) in branch)
+                if (Holds(height, hash)) continue; // came by another way meanwhile
+                if (DbBackgroundWork.CloseRequested || await Named(height, hash) is not { } block) return false;
+                if (Globals.LastBlock.Height >= height) await ForkRecoveryUtility.DeepReorgAsync(height, hash, ip, "TermEnd", block);
+                else
                 {
-                    if (Holds(height, hash)) continue; // came by another way meanwhile
-                    if (DbBackgroundWork.CloseRequested || await Named(height, hash) is not { } block) return false;
-                    if (Globals.LastBlock.Height >= height) await ForkRecoveryUtility.DeepReorgAsync(height, hash, ip, "TermEnd", block);
-                    else
-                    {
-                        ForkRecoveryUtility.ApproveIfCertified(block);
-                        await BlockValidatorService.ValidateBlock(block, false);
-                    }
-                    if (!Holds(height, hash)) return false;
+                    ForkRecoveryUtility.ApproveIfCertified(block);
+                    await BlockValidatorService.ValidateBlock(block, false);
                 }
-                return Holds(elected.Height - 1, elected.PrevHash);
+                if (!Holds(height, hash)) return false;
             }
-            finally { RecoverySourcePolicy.Clear(); }
+            return Holds(elected.Height - 1, elected.PrevHash);
         }
 
         // ── At the end of a term ────────────────────────────────────────────────────────────────
