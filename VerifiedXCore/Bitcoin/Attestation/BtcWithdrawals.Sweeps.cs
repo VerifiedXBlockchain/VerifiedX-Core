@@ -640,6 +640,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var onKey = payments.SelectMany(p => p.Coins.Select(o => coinsOfFixed.GetValueOrDefault(o).KeyScriptHex).Where(k => k != null).Distinct(StringComparer.Ordinal).Select(k => (Key: k!, Row: p)))
                 .ToLookup(x => x.Key, x => x.Row, StringComparer.Ordinal);
             HeldCoins? held = null;
+            // Before value order a plan needs the same stopped withdrawals for each rate
+            // and replaced key. A sweep only adds a moving holder to its own inputs.
+            List<TakeableFact>? stopped = null;
             foreach (var old in keys.Take(keys.Count - 1))
             {
                 var onIt = onKey[old.ScriptHex].ToList();
@@ -648,7 +651,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     onIt.Count == 0 ? new()
                     : vfxHeight >= Globals.CoinsInValueOrderHeight
                         ? TakeableCoinsFor(held ??= ReadHeldCoins(scUID, vfxHeight, db, fixedRows, coinsOfFixed), long.MaxValue, feeRate, vfxHeight, db, old, ofExits: vfxHeight >= Globals.ReplacedKeyCoinsHeight)
-                        : TakeableCoins(scUID, feeRate, vfxHeight, db, under: old);
+                        : TakeableAtRate(stopped ??= ReadTakeableFacts(scUID, vfxHeight, db), feeRate, old);
                 // A replaced key with no free coin and no coin a withdrawal holds has nothing a sweep could take: the
                 // same answer as building one, without reading the market (most re-keyed vaults, most of the time).
                 if (onIt.Count == 0
@@ -678,6 +681,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     State = VaultWithdrawalState.Waiting, IsSweep = true, SweepFromScriptHex = old.ScriptHex,
                 };
                 Pin(row, tx, vfxHeight, db);
+                if (stopped != null && takenFrom.Count != 0)
+                {
+                    var used = tx.Inputs.ToHashSet(StringComparer.Ordinal);
+                    stopped.RemoveAll(f => used.Contains(f.Coin.Outpoint));
+                }
                 SCLogUtility.Log($"Vault {scUID}: {tx.Inputs.Count} coin(s) of key generation {old.Generation} ({tx.InputSats} sats) fixed on Bitcoin transaction {tx.Txid} to the current key (generation {current.Generation}), {tx.FeeSats} sats of fee"
                     + (takenFrom.Count > 0 ? $"; taken from {string.Join(", ", takenFrom)}, which had stopped moving." : "."), "BtcWithdrawals.PlanSweeps()");
             }

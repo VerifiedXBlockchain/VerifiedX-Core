@@ -77,6 +77,52 @@ namespace VerifiedXCore.Tests
             Globals.VreeActivationHeight, Globals.ExitHolderControlHeight, Globals.ExitCancelBeforePinHeight, BtcWithdrawalSigner.SettleBlocksOverride) = p;
 
         [Fact]
+        public async Task HeldExitCancellationsOnOneVault_ShareTheKeysReadForMatching()
+        {
+            var prior = CancelRuleHeights();
+            var marigold = MarigoldExitRulesFromOne();
+            try
+            {
+                const int count = 10;
+                var locks = new List<string>();
+                var (vaults, first) = await HeldExitWithItsCancelTaken(1, large: false, async vs =>
+                {
+                    for (var i = 1; i < count; i++) locks.Add(await Lock(vs.Single().Uid, 0.001M));
+                });
+                var vault = vaults.Single().Uid;
+                var burns = new List<string> { first };
+                var together = new List<VfxTx>();
+                foreach (var id in locks)
+                {
+                    var burn = NewBurn();
+                    burns.Add(burn);
+                    AttestHoldersBurn(burn, 100_000);
+                    together.Add(HoldersExit(burn, (id, vault, 0.001M)));
+                    together.Add(Control(burn, BtcWithdrawals.CancelAction));
+                }
+
+                // Keep the first cancellation pending until the others are in the same pass.
+                BtcWithdrawals.ClosesStartUsedForTests = BtcWithdrawals.CloseAllowance;
+                BtcWithdrawals.PinBudgetStartsUsedForTests = 50_000;
+                await Apply(Tip + 1, together.ToArray());
+                (BtcWithdrawals.ClosesStartUsedForTests, BtcWithdrawals.PinBudgetStartsUsedForTests) = (null, null);
+                Assert.All(burns, burn => Assert.NotNull(Part(burn, vault).CancelRequestedAtVfxHeight));
+                var keys = BtcAttestStore.ScriptRowsForVault(vault).Count;
+                var counts = CountedAttestStore.Install();
+                await Apply(Tip + 1);
+                var reads = counts.Documents(BtcAttestStore.Scripts);
+                Assert.All(burns, burn => Assert.Equal(VaultWithdrawalState.Cancelled, Part(burn, vault).State));
+                Assert.True(reads <= 4 * keys, $"{reads} key documents for {count} exit cancellations");
+            }
+            finally
+            {
+                (BtcWithdrawals.ClosesStartUsedForTests, BtcWithdrawals.PinBudgetStartsUsedForTests) = (null, null);
+                RestoreCancelRuleHeights(prior);
+                marigold();
+            }
+        }
+
+        [Fact]
         public async Task AHeldExitOverThreeLargeVaults_ItsCancelWaitsForEachVaultsTurn_SoThePaidPartIsSettled()
         {
             var prior = CancelRuleHeights();

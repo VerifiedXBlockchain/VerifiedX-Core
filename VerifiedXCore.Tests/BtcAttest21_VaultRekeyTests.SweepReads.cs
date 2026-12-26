@@ -79,13 +79,11 @@ namespace VerifiedXCore.Tests
                 var pinnedSetReads = BtcWithdrawals.PinnedSetReads - reads;
                 var withdrawalRows = counts.Documents(BtcAttestStore.Withdrawals);
                 System.IO.File.AppendAllText(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "sweep-reads.log"), $"value order {coinsInValueOrder}: {pinnedSetReads} pinned set reads, {withdrawalRows} withdrawal rows, sweeps {BtcAttestStore.WithdrawalsOf(vault.Uid, VaultWithdrawalState.Pinned).Count(w => w.IsSweep)}\n");
+                Assert.True(pinnedSetReads <= 1, $"{pinnedSetReads} reads of the pinned set");
                 if (coinsInValueOrder)
                 {
-                    // Read once for the plan: with every key reading them again, 2 reads of the pinned set and 20 withdrawal rows.
-                    Assert.True(pinnedSetReads <= 1, $"{pinnedSetReads} reads of the pinned set");
                     Assert.True(withdrawalRows < 2 * stopped.Count * (keys.Count - 1) + 1, $"{withdrawalRows} withdrawal rows read by the report");
                 }
-                else Assert.True(pinnedSetReads <= keys.Count - 1, $"{pinnedSetReads} reads of the pinned set"); // below the height each key's own, as before
             }
             finally { (BtcAttestRules.StuckPinBlocksOverride, Globals.CoinsInValueOrderHeight) = (priorStuck, priorValue); }
         }

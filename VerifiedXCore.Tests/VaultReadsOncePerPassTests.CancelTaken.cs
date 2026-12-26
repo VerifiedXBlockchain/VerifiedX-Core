@@ -147,12 +147,16 @@ namespace VerifiedXCore.Tests
                 finally { BtcWithdrawals.PinBudgetStartsUsedForTests = null; }
                 Assert.All(held, w => Assert.NotNull(BtcAttestStore.Withdrawal(w.Ref)!.CancelRequestedAtVfxHeight));
                 // The vault's next turn closes all of them, each a write: its payments are put by destination once, again only after a claim.
+                var keys = BtcAttestStore.ScriptRowsForVault(vault).Count;
+                var counts = CountedAttestStore.Install();
                 var builds = BtcWithdrawals.IndexBuildsForTests;
                 await Apply(Next(retry: false));
                 builds = BtcWithdrawals.IndexBuildsForTests - builds;
+                var keyReads = counts.Documents(BtcAttestStore.Scripts);
                 var closed = held.Select(w => BtcAttestStore.Withdrawal(w.Ref)!).ToList();
                 Assert.All(closed, w => Assert.NotEqual(VaultWithdrawalState.Waiting, w.State));
                 var settled = closed.Count(w => w.State == VaultWithdrawalState.Settled);
+                Assert.True(keyReads <= 4 * keys, $"{keyReads} key documents for {cancels} closes on a vault of {keys} keys");
                 Assert.True(builds <= 2 + settled, $"{builds} builds for {cancels} closes ({settled} settled)");
             }
             finally { RestoreMatchHeights(prior); }

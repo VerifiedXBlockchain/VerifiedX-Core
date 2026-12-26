@@ -397,6 +397,36 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task WithTheFreezeEnforced_ThePoolAndAReceivedBlock_ReadKeysOncePerCheck()
+        {
+            const int keys = 8, requests = 20;
+            await Start();
+            var vault = await VaultOfKeys(keys);
+            await OwnerBalanceHeld(vault.Uid, vault.Script);
+            var txs = Enumerable.Range(0, requests).Select(_ => Request(vault.Uid, 10_000, 2)).ToArray();
+            var prior = (Globals.BitcoinAttestationHeight, Globals.StoredReadBudgetHeight, Globals.ContractTextReadCountHeight);
+            try
+            {
+                // The two heights differ. A watched vault created before the interval
+                // is still checked for its first key, but needs no code read.
+                (Globals.BitcoinAttestationHeight, Globals.StoredReadBudgetHeight, Globals.ContractTextReadCountHeight) = (H1, Tip, Tip + 1);
+                Assert.True(BtcLegacyFreeze.Active(Tip + 1));
+                Assert.True(BtcAttestStore.ScriptRowsForVault(vault.Uid).First().CreatedAtVfxHeight < Tip);
+                var counts = CountedAttestStore.Install();
+                var selected = await ThroughThePool(txs);
+                var pool = counts.Documents(BtcAttestStore.Scripts);
+                Assert.Equal(requests, selected.Count);
+                counts.Reset();
+                var (taken, why) = await InPeerBlock(NewKey(), selected.ToArray());
+                var block = counts.Documents(BtcAttestStore.Scripts);
+                Assert.True(taken, why);
+                Assert.True(pool <= 2 * keys, $"{pool} key documents at selection");
+                Assert.True(block <= 8 * keys, $"{block} key documents validating and applying the block");
+            }
+            finally { (Globals.BitcoinAttestationHeight, Globals.StoredReadBudgetHeight, Globals.ContractTextReadCountHeight) = prior; }
+        }
+
+        [Fact]
         public async Task ABlockOfRequestsApplied_ReadsTheirVaultsKeyRowsOnce_NotForEachRequest()
         {
             const int keys = 8, requests = 20;
@@ -585,7 +615,7 @@ namespace VerifiedXCore.Tests
         /// the order <paramref name="fixBeforeSettlement"/> gives. A new pair of vaults each time, alike. What the block's budget
         /// counted, and the rows of A's kept payments read.
         /// </summary>
-        private async Task<(long Used, long HeldRows, long PaymentRows, long HeldReads, string Outcome)> SettlementsBetweenAnotherVaultsTries(int rounds, bool fixBeforeSettlement, bool tight = false)
+        private async Task<(long Used, long HeldRows, long PaymentRows, long HeldReads, string Outcome)> SettlementsBetweenAnotherVaultsTries(int rounds, bool fixBeforeSettlement, bool tight = false, bool alsoPin = true)
         {
             var b = await CreateVault(Tip + 1, keyHolders: Signers);
             await OwnerBalanceHeld(b.Uid, b.Script);
@@ -601,7 +631,7 @@ namespace VerifiedXCore.Tests
 
             var large = Enumerable.Range(0, rounds).Select(i => Request(b.Uid, 100_000, 30 - 3 * i)).ToArray();
             var ofA = Enumerable.Range(0, rounds).Select(i => Request(a.Uid, 10_000, (fixBeforeSettlement ? 28 : 29) - 3 * i)).ToArray();
-            var small = Enumerable.Range(0, rounds).Select(i => Request(b.Uid, 10_000, (fixBeforeSettlement ? 29 : 28) - 3 * i)).ToArray();
+            var small = Enumerable.Range(0, alsoPin ? rounds : 0).Select(i => Request(b.Uid, 10_000, (fixBeforeSettlement ? 29 : 28) - 3 * i)).ToArray();
             var all = large.Concat(ofA).Concat(small).ToArray();
             var height = Tip + 1;
             foreach (var tx in all) Assert.True((await Verify(tx, height)).Ok);
@@ -622,6 +652,31 @@ namespace VerifiedXCore.Tests
                 Assert.All(large, r => Assert.Equal(VaultWithdrawalState.Waiting, Row(r, b.Uid).State));
             }
             return (used.Item1, used.Item2, paymentRows, heldReads, outcome);
+        }
+
+        [Theory]
+        [InlineData(2)]
+        [InlineData(4)]
+        public async Task AnUntouchedVaultsPinnedRows_AreReadOnceAcrossOtherSettlements(int rounds)
+        {
+            var prior = (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight);
+            (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight) = (1, 1);
+            BtcAttestRules.StuckPinBlocksOverride = 40;
+            try
+            {
+                await Start();
+                var kept = await SettlementsBetweenAnotherVaultsTries(rounds, false, alsoPin: false);
+                BtcWithdrawals.KeepAcrossWritesOffForTests = true;
+                var fresh = await SettlementsBetweenAnotherVaultsTries(rounds, false, alsoPin: false);
+                Assert.Equal((fresh.Used, fresh.HeldRows, fresh.Outcome), (kept.Used, kept.HeldRows, kept.Outcome));
+                Assert.Equal(rounds, fresh.HeldReads);
+                Assert.Equal(1, kept.HeldReads);
+            }
+            finally
+            {
+                BtcWithdrawals.KeepAcrossWritesOffForTests = false;
+                (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight) = prior;
+            }
         }
 
         [Theory]
@@ -654,10 +709,14 @@ namespace VerifiedXCore.Tests
                 Assert.Equal((readingAgain.Used, readingAgain.HeldRows), (keeping.Used, keeping.HeldRows));
                 Assert.Equal(readingAgain.Outcome, keeping.Outcome);
                 if (tight) Assert.Contains(BtcWithdrawals.PinBudgetWaitingReason, keeping.Outcome);
-                // And what the coins of B's fixed withdrawals are chosen from is read again after each settlement, as with nothing
-                // kept: no coin list, coin read or exit holder's count survives a settlement (each is counted as a fresh read counts it).
-                Assert.Equal(readingAgain.HeldReads, keeping.HeldReads);
-                if (!tight) Assert.True(keeping.HeldReads >= rounds, $"{keeping.HeldReads} reads of B's fixed withdrawals");
+                // Every settlement resets the charge. B adds a pin each round, so the kept set
+                // must gain each new row before the next charge is calculated.
+                Assert.InRange(keeping.HeldReads, 0, 1);
+                if (!tight)
+                {
+                    Assert.Equal(1, keeping.HeldReads);
+                    Assert.True(readingAgain.HeldReads >= rounds, $"{readingAgain.HeldReads} fresh reads of B's fixed withdrawals");
+                }
                 Assert.True(keeping.HeldRows > 0);
                 Assert.Empty(BtcWithdrawals.KeptTakeableMismatchesForTests);
                 // A's kept payments were read once, not again after each settlement of its own (each settling payment is read whole

@@ -28,7 +28,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public (List<VaultCoinRow> Coins, int Read, bool StoppedEarly)? FreeCoins;
             /// <summary>The last coin searched to cover an amount (<see cref="CoveringCoinRead"/>).</summary>
             public (string Key, long AmountSats, (List<VaultCoinRow> Coins, int Read, bool StoppedEarly) Found)? Covering;
-            public List<VaultDepositScriptRow>? Scripts;
+            public IReadOnlyList<VaultDepositScriptRow>? Scripts;
             public long PaymentsFrom;
             public KeptPaymentsCache.KeptSet? Payments;
             /// <summary>The same by destination (<see cref="KeptPaymentsByDestination"/>), kept with the list.</summary>
@@ -37,6 +37,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public List<TakeableFact>? Takeable;
             /// <summary>What they are chosen from, from Globals.CoinsInValueOrderHeight (<see cref="HeldCoinsRead"/>).</summary>
             public HeldCoins? Held;
+            // Source rows only. After another vault settles, rebuild the choices and
+            // charge them as a fresh read, including any pin made since the last read.
+            public List<FixedWithdrawal>? Pinned;
             /// <summary>The takeable coins were kept across a fix (<see cref="PinInPass"/>), not read since it.</summary>
             public bool TakeableKeptAcrossFix;
             /// <summary>The vault's key scripts, as a set (<see cref="OwnScriptsOf"/>).</summary>
@@ -70,13 +73,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private readonly struct RetryReadsScope : IDisposable
         {
             private readonly bool _owns;
-            public RetryReadsScope(bool owns) => _owns = owns;
+            // Closing a row can discard all its reads. The keys remain valid until a key
+            // write, commit or restore, including while the parts of an exit are closed.
+            private readonly IDisposable? _keys;
+            public RetryReadsScope(bool owns)
+            {
+                _owns = owns;
+                _keys = owns ? VaultKeyCheckReads.Open() : null;
+            }
             public void Dispose()
             {
                 if (!_owns) return;
                 try { WriteNotes(); }
                 finally
                 {
+                    _keys?.Dispose();
                     _retryReads = null;
                     _retryReadsDb = null;
                     _rowReadsOpen = false;
@@ -111,8 +122,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         private static bool TryPinExitUnlessInVain(VaultWithdrawalRow part, long vfxHeight, LiteDatabase? db)
         {
-            EndRowReads(); // an exit writes as it is tried
+            // Leave only the uncharged, pre-value-order facts for the next row if the
+            // exit writes nothing. RetryReadsOf drops them after any store change.
+            var facts = _retryReads?.Where(e => e.Value.Takeable != null)
+                .Select(e => (e.Key, e.Value.Version, e.Value.Takeable, e.Value.TakeableHeight)).ToArray();
+            EndRowReads();
             if (_retryReads == null || !ReferenceEquals(_retryReadsDb, db) || ReadExitForEachPartForTests) return TryPinExit(part, vfxHeight, db);
+            if (facts != null && !KeepAcrossWritesOffForTests)
+                foreach (var f in facts)
+                    _retryReads[f.Key] = new VaultReads { Version = f.Version, Takeable = f.Takeable, TakeableHeight = f.TakeableHeight };
             var version = BtcAttestStore.WritesVersion;
             if (_triedInVain == null || _triedInVainAt != version)
                 (_triedInVain, _triedInVainAt) = (new Dictionary<string, long>(StringComparer.Ordinal), version);
@@ -203,10 +221,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>The vault's keys (<see cref="BtcAttestStore.ScriptRowsForVault"/>), read once per pass.</summary>
-        private static List<VaultDepositScriptRow> ScriptsOf(string scUID, LiteDatabase? db)
+        private static IReadOnlyList<VaultDepositScriptRow> ScriptsOf(string scUID, LiteDatabase? db)
         {
-            if (RetryReadsOf(scUID, db) is not { } reads) return BtcAttestStore.ScriptRowsForVault(scUID, db);
-            return reads.Scripts ??= BtcAttestStore.ScriptRowsForVault(scUID, db);
+            IReadOnlyList<VaultDepositScriptRow> Read() => db == null || ReferenceEquals(db, BtcAttestStore.Db)
+                ? VaultKeyCheckReads.Rows(scUID) : BtcAttestStore.ScriptRowsForVault(scUID, db);
+            if (RetryReadsOf(scUID, db) is not { } reads) return Read();
+            return reads.Scripts ??= Read();
         }
 
         /// <summary>
@@ -222,10 +242,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>The vault's key scripts (<see cref="ScriptsOf"/>), as a set whose lookups ignore case, made once per pass.</summary>
         private static HashSet<string> OwnScriptsOf(string? scUID, LiteDatabase? db)
         {
-            static HashSet<string> Of(List<VaultDepositScriptRow> keys) => keys.Select(k => k.ScriptHex).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            static HashSet<string> Of(IReadOnlyList<VaultDepositScriptRow> keys) => keys.Select(k => k.ScriptHex).ToHashSet(StringComparer.OrdinalIgnoreCase);
             // Outside a pass, as a Bitcoin report being applied read them (no key is written meanwhile), or now.
             if (RetryReadsOf(scUID, db) is not { } reads)
-                return (string.IsNullOrEmpty(scUID) ? null : SettlingScripts(scUID, db) ?? ReportOwnScripts(scUID, db)) ?? Of(BtcAttestStore.ScriptRowsForVault(scUID, db));
+                return string.IsNullOrEmpty(scUID) ? Of(BtcAttestStore.ScriptRowsForVault(scUID, db))
+                    : SettlingScripts(scUID, db) ?? ReportOwnScripts(scUID, db) ?? Of(ScriptsOf(scUID, db));
             return reads.OwnScripts ??= Of(ScriptsOf(scUID!, db));
         }
 
@@ -914,7 +935,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (RetryReadsOf(scUID, db) is not { } reads) return ReadHeldCoins(scUID, vfxHeight, db);
             if (reads.Held == null || reads.TakeableHeight != vfxHeight)
             {
-                reads.Held = ReadHeldCoins(scUID, vfxHeight, db);
+                if (reads.Pinned == null || reads.TakeableHeight != vfxHeight)
+                {
+                    PinnedSetReads++;
+                    reads.Pinned = FixedWithdrawal.OfVault(scUID, db);
+                }
+                reads.Held = ReadHeldCoins(scUID, vfxHeight, db, reads.Pinned);
                 reads.TakeableHeight = vfxHeight;
                 reads.TakeableKeptAcrossFix = false;
             }
@@ -981,8 +1007,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     Version = afterFix, Scripts = old.Scripts, OwnScripts = old.OwnScripts, SignChecked = old.SignChecked, CannotSign = old.CannotSign,
                     Payments = old.Payments, PaymentsFrom = old.PaymentsFrom, PaymentsByDestination = old.PaymentsByDestination,
                 };
-                if (takeableOk && (old.Takeable != null || old.Held != null) && old.TakeableHeight == vfxHeight)
+                if (takeableOk && (old.Takeable != null || old.Held != null || old.Pinned != null) && old.TakeableHeight == vfxHeight)
                 {
+                    // This ordinary pin added exactly one row to its vault's pinned set.
+                    // ReadHeldCoins orders rows by reference before using their coins.
+                    if (!KeepAcrossWritesOffForTests && old.Pinned != null)
+                    {
+                        reads.Pinned = old.Pinned;
+                        if ((db ?? BtcAttestStore.Db).Collation.Compare(vault, row.SmartContractUID) == 0)
+                            reads.Pinned.Add(FixedWithdrawal.Of(row));
+                    }
                     // A vault's list holds only coins that name it as their vault (ReadTakeableFacts): the list of a vault none of
                     // the spent coins name is kept as it is, without looking through it. The others are copied only when the fix
                     // spent one of their coins.
@@ -1042,8 +1076,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// is dropped first, as for every write (<see cref="EndRowReads"/>), but for what those writes do not change and the block's
         /// budget does not count. None of them writes a key, whether a key can sign (its row and the vault's contract) or another
         /// row's kept payment: every vault's keys, sign check and kept payments are kept (the touched vault's own payments as
-        /// written, the very rows it claimed). Everything the budget counts as it is read (free coins, the coin that covers an
-        /// amount, the coins of fixed withdrawals) and the figures are read again, and counted, as after any such write. Not kept,
+        /// written, the very rows it claimed). An ordinary settlement also leaves every other vault's pinned rows untouched.
+        /// Use those rows again, recomputing and charging the whole choice. The coins and figures are read afresh. Not kept,
         /// as before, when another write came in between, when one of these writes failed quietly, or when the coins written
         /// (<paramref name="coinsOf"/>, filled by the writes) name a vault not touched.
         /// </summary>
@@ -1072,6 +1106,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _retryReads[vault] = new VaultReads
                 {
                     Version = afterWrites, Scripts = old.Scripts, OwnScripts = old.OwnScripts, SignChecked = old.SignChecked, CannotSign = old.CannotSign,
+                    Pinned = coinsOf == null && !IsTouched(vault) ? old.Pinned : null,
+                    TakeableHeight = old.TakeableHeight,
                     Payments = old.Payments, PaymentsFrom = old.PaymentsFrom, PaymentsByDestination = old.PaymentsByDestination,
                 };
             KeptAcrossSettlements++;

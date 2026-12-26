@@ -136,8 +136,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         internal static List<(VaultCoinRow Coin, List<FixedWithdrawal> Holders)> TakeableCoins(string scUID, long feeRate, long vfxHeight, LiteDatabase? db,
             VaultDepositScriptRow? under = null) =>
-            TakeableCoinsRead(scUID, vfxHeight, db, () => ReadTakeableFacts(scUID, vfxHeight, db)) // once per vault in a retry pass, whatever the rates
-                .Where(c => c.MinListingPays < feeRate && c.MaxHolderPays < feeRate)
+            TakeableAtRate(TakeableCoinsRead(scUID, vfxHeight, db, () => ReadTakeableFacts(scUID, vfxHeight, db)), feeRate, under);
+
+        private static List<(VaultCoinRow Coin, List<FixedWithdrawal> Holders)> TakeableAtRate(
+            IEnumerable<TakeableFact> facts, long feeRate, VaultDepositScriptRow? under) =>
+            facts.Where(c => c.MinListingPays < feeRate && c.MaxHolderPays < feeRate)
                 .Where(c => under == null || string.Equals(c.KeyScriptHex, under.ScriptHex, StringComparison.Ordinal))
                 .Select(c => (c.Coin, c.Holders)).ToList();
 
