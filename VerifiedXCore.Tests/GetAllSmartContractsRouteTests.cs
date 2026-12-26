@@ -879,6 +879,76 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A block with two Update() calls of a contract is being applied while a list asks the code: what the first of them wrote is not noted for
+        /// the block, also where the second one and the rest of the block are done before the answer is there.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task TheMintedList_NotesNoCodeReadBetweenTwoChangesOfOneBlock(bool firstDynamic)
+        {
+            for (var i = 1; i <= 2; i++) Hold(i, false, false, null);
+            await MintedPage(1); // asked, both
+            var block = StateData.StateAppliedThrough + 1;
+            OwnerWrites(2, Code(2, firstDynamic), block);
+            await RunsOfCode(() => List("/scapi/SCV1/GetMintedSmartContracts/1"), atTheFirst: () =>
+            {
+                OwnerWrites(2, Code(2, !firstDynamic), block);
+                StateData.NoteStateAppliedThrough(block);
+            });
+
+            var shown = firstDynamic ? Down(2, 1) : Down(1, 1);
+            Assert.Equal((1 + shown.Length, shown.Length, shown), await MintedPage(1), PageEquality);
+            Assert.Equal((shown.Length, shown.Length, shown), await MintedPage(1), PageEquality);
+        }
+
+        /// <summary>
+        /// A later block writes other code between a list's look at the contract and its read of the code: that code is not noted for the change
+        /// before it, which is the contract's last one again once the block is taken back.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task TheMintedList_NotesNoCodeOfALaterBlockForTheChangeBefore(bool laterDynamic)
+        {
+            for (var i = 1; i <= 2; i++) Hold(i, false, false, null);
+            await MintedPage(1); // asked, both
+            OwnerWrites(2, Code(2, !laterDynamic));
+            var before = StateData.StateAppliedThrough;
+            var written = false;
+            SmartContractStateTrei.HeaderReadForTests = uid =>
+            {
+                if (written || uid != $"{2:x32}:1700000000") return;
+                written = true; // the list knows the change before, and reads the code next
+                OwnerWrites(2, Code(2, laterDynamic));
+            };
+            try { await List("/scapi/SCV1/GetMintedSmartContracts/1"); }
+            finally { SmartContractStateTrei.HeaderReadForTests = null; }
+            Assert.True(written);
+
+            StateData.NoteStateAppliedThrough(before); // the later block is taken back
+            OwnerWrites(2, Code(2, !laterDynamic), before);
+            var shown = laterDynamic ? Down(2, 1) : Down(1, 1);
+            Assert.Equal((1 + shown.Length, shown.Length, shown), await MintedPage(1), PageEquality);
+            Assert.Equal((shown.Length, shown.Length, shown), await MintedPage(1), PageEquality);
+        }
+
+        /// <summary>A contract from before changes were stamped with their height has none in its row: it is listed, asked once.</summary>
+        [Fact]
+        public async Task TheMintedList_HasAContractWhoseRowNamesNoHeight()
+        {
+            for (var i = 1; i <= 2; i++) Hold(i, false, false, null);
+            var rows = DbContext.DB_SmartContractStateTrei.GetCollection(DbContext.RSRV_SCSTATE_TREI);
+            foreach (var row in rows.FindAll().ToList())
+            {
+                Assert.True(row.Remove("LastModifiedHeight"));
+                rows.Update(row);
+            }
+            Assert.Equal((2 + 2, 2, Down(2, 1)), await MintedPage(1), PageEquality);
+            Assert.Equal((2, 2, Down(2, 1)), await MintedPage(1), PageEquality);
+        }
+
+        /// <summary>
         /// A read this node fails for a lack of memory says nothing of the contract, and is asked again at the next request; code that does not run
         /// says so to every node, and is noted.
         /// </summary>

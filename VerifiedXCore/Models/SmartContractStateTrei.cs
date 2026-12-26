@@ -21,8 +21,11 @@ namespace VerifiedXCore.Models
         };
     }
 
-    /// <summary>What a list of contracts goes by to pick those it shows (<see cref="SmartContractStateTrei.GetSmartContractHolding"/>). TimesTakenBack: the state's (StateData) as it was read.</summary>
-    internal sealed record SmartContractHolding(string SmartContractUID, string OwnerAddress, string? NextOwner, bool? IsToken, long LastModifiedHeight, long TimesTakenBack);
+    /// <summary>
+    /// What a list of contracts goes by to pick those it shows (<see cref="SmartContractStateTrei.GetSmartContractHolding"/>). TimesTakenBack and
+    /// AppliedThrough: those of the state (StateData), as they were before it was read.
+    /// </summary>
+    internal sealed record SmartContractHolding(string SmartContractUID, string OwnerAddress, string? NextOwner, bool? IsToken, long LastModifiedHeight, long TimesTakenBack, long AppliedThrough);
 
     public class SmartContractStateTrei
     {
@@ -130,10 +133,11 @@ namespace VerifiedXCore.Models
         {
             var scs = GetSCST();
             if (scs == null || smartContractUID == null) return null;
-            var takenBack = StateData.TimesTakenBack; // before the row is read
+            var takenBack = StateData.TimesTakenBack; // before the row is read, and in this order
+            var applied = StateData.StateAppliedThrough;
             var h = scs.Query().Where(x => x.SmartContractUID == smartContractUID).OrderBy(x => x.Id)
                 .Select(x => new { x.SmartContractUID, x.OwnerAddress, x.NextOwner, x.IsToken, x.LastModifiedHeight }).FirstOrDefault();
-            return h == null ? null : new SmartContractHolding(h.SmartContractUID, h.OwnerAddress, h.NextOwner, h.IsToken, h.LastModifiedHeight, takenBack);
+            return h == null ? null : new SmartContractHolding(h.SmartContractUID, h.OwnerAddress, h.NextOwner, h.IsToken, h.LastModifiedHeight, takenBack, applied);
         }
 
         /// <summary>

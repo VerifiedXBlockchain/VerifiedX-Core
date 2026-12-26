@@ -147,11 +147,15 @@ namespace VerifiedXCore.Models.SmartContracts
 
             /// <summary>
             /// Writes the fields <paramref name="set"/> names over those of the wallet's copy, in one update of the store: whatever else is
-            /// written to the copy meanwhile stays. Only where nothing else can get the height of the contract's last change any more: the
-            /// block of that height was applied in full, and the state was not taken back since it was read.
+            /// written to the copy meanwhile stays. Only where the answer is of the code the height of the contract's last change names from now
+            /// on. The block of that height was applied in full before <paramref name="state"/> was read, so none of its other transactions
+            /// wrote code after that. The contract still has that height now that its code was asked, so no later block wrote the code that
+            /// was asked. And the state was not taken back in between.
             /// </summary>
             private static void Note(long id, SmartContractHolding state, System.Linq.Expressions.Expression<Func<SmartContractMain, SmartContractMain>> set)
             {
+                if (state.LastModifiedHeight > state.AppliedThrough
+                    || SmartContractStateTrei.GetSmartContractHolding(state.SmartContractUID)?.LastModifiedHeight != state.LastModifiedHeight) return;
                 lock (NotesGate)
                     if (state.LastModifiedHeight <= StateData.StateAppliedThrough && state.TimesTakenBack == StateData.TimesTakenBack)
                         GetSCs().UpdateManySafe(set, x => x.Id == id);
