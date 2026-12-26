@@ -379,7 +379,6 @@ namespace VerifiedXCore.Data
             {
                 Services.CheckpointAccumulator.StateTakenBackTo(belowTip);
                 Volatile.Write(ref _stateAppliedThrough, belowTip);
-                Models.SmartContracts.SmartContractMain.SmartContractData.ForgetNotesAbove(belowTip);
             }
         }
 

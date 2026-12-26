@@ -866,6 +866,33 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A state that misses writes is marked for repair with no work on the wallet's copies before the mark, which a stop must find: their notes
+        /// go with the wipe that every rebuild and restore begins with.
+        /// </summary>
+        [Fact]
+        public async Task WhatIsNotedOfTheState_GoesWithTheWipeOfARepair_NotAsTheStateIsMarkedForIt()
+        {
+            var uid = Hold(1, false, false, null);
+            await MintedPage(1);
+            (long?, long?) Noted() => SmartContractMain.SmartContractData.GetSCs().FindOne(x => x.SmartContractUID == uid) is var copy ? (copy.PhasesAskedAt, copy.VaultAskedAt) : default;
+            var state = SmartContractStateTrei.GetSmartContractHolding(uid)!;
+            SmartContractMain.SmartContractData.NoteVault(SmartContractMain.SmartContractData.GetSmartContract(uid)!.Id, state, false);
+            var both = ((long?)state.LastModifiedHeight, (long?)state.LastModifiedHeight);
+            Assert.Equal(both, Noted());
+            try
+            {
+                StateTreiStatusService.SetIncompleteApply("A write of a settlement was lost.");
+                Assert.True(StateTreiStatusService.NeedsRepair());
+                Assert.True(StateData.StateAppliedThrough < state.LastModifiedHeight);
+                Assert.Equal(both, Noted());
+
+                Utilities.BlockRollbackUtility.WipeChainDerivedState();
+                Assert.Equal((null, null), Noted());
+            }
+            finally { StateTreiStatusService.SetSynced(state.LastModifiedHeight); }
+        }
+
+        /// <summary>
         /// A change stamped with a block that is not applied yet (the settlement of a reserve's transfer) is not noted: that block can change the
         /// contract again under the same height.
         /// </summary>
