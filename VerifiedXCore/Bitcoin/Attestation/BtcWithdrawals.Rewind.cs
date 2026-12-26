@@ -218,6 +218,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>The wallet's own record of the vault (display only) shows the withdrawal as active again and no longer lists it as paid.</summary>
         private static void NoteOnLocalRecordReopened(VBTCWithdrawalRequest request)
         {
+            using var own = VerifiedXCore.Data.NodeStateFaultException.ReadingOwnRecord();
             try
             {
                 var local = VBTCContractV2.GetContract(request.SmartContractUID);

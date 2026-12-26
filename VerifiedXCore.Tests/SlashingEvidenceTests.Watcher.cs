@@ -386,6 +386,28 @@ namespace VerifiedXCore.Tests
             Assert.True(ok, why);
         }
 
+        /// <summary>What the watcher keeps never changes a judgement: a row of it the store can no longer read keeps no block that carries an election waiting.</summary>
+        [Fact]
+        public async Task ADamagedTextTheWatcherKept_LeavesTheJudgementOfAnElectionAsItIs()
+        {
+            await StartTheChain(3);
+            await Advance(12);
+            EvidenceWatcher.ForgetForTests();
+            var stall = Tip - 2;
+            ElectionsFrom(stall);
+            var (epoch, prev) = Electorate(stall + 1);
+            VreeElection.ContentRefusal(epoch, prev, SignedBy(epoch.Build(prev, 0, stall + 1), Signers[1]));
+            var key = SlashingEvidence.OffenceKey(Signers[1].Address, SlashingEvidence.ElectionKind, Epoch1, 0);
+            StoreBufferPoolTests.DamageOnDisk(DbContext.RSRV_DB_CONFIG, EvidenceWatcher.ElectionCollection, key);
+            EvidenceWatcher.ForgetForTests();
+
+            using var watch = NodeStateFaultException.Watching();
+            Assert.Contains("signatures 1/", VreeElection.ContentRefusal(epoch, prev, SignedBy(epoch.Build(prev, 0, stall + 2), Signers[1])));
+            Assert.False(watch.StoreFailed);
+            Assert.Throws<NotSupportedException>(() => DbContext.DB_Config.GetCollection(EvidenceWatcher.ElectionCollection).FindById(key)); // any other read of it is noted
+            Assert.True(watch.StoreFailed);
+        }
+
         /// <summary>
         /// Records carrying junk signatures, through the route a probe or an announcement uses, cost the watcher no
         /// verification (each costs the judgement its one, as before) and leave nothing remembered, so an elector's first
