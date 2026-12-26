@@ -3100,7 +3100,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 var feature = SmartContractMain.ReadStored(scState)?.Features?
                     .Where(x => x.FeatureName == FeatureName.TokenizationV2).Select(x => x.FeatureFeatures).FirstOrDefault() as TokenizationV2Feature;
                 var snapshot = new HashSet<string>(feature?.ValidatorAddressesSnapshot ?? new List<string>());
-                var validators = (VBTCValidatorRegistry.GetActiveValidators() ?? new List<VBTCValidator>())
+                var validators = VerifiedXCore.Bitcoin.FROST.UnlistedSeats.WithListed()
                     .Where(v => snapshot.Count == 0 || snapshot.Contains(v.ValidatorAddress)).ToList();
 
                 var (_, pins) = await FrostMPCService.FetchContractPins(scUID, validators);
