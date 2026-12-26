@@ -453,28 +453,30 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// How many blocks <paramref name="height"/> is past the first checkpoint an order names or can name (TermEnd.FirstCheckpoint), and whether the
-        /// 100-block slot is one this node could go back by to the end of a term. A node an order reaches late goes back there, and only a slot between
+        /// How many blocks <paramref name="height"/> is past the first checkpoint an order names or can name, how many past the first the next order can
+        /// name (TermEnd.FirstCheckpoint), and whether the 100-block slot is one this node could go back by to the end of a term. A node an order reaches late goes back there, and only a slot between
         /// the last final block and the end takes it: the fine slots reach thirty blocks, and a committee that hurries is past
         /// them before the order is round. One a background copy finished after the first block a term could end at takes no node
         /// back there. Below zero before that checkpoint, and where no term is ended early.
         /// </summary>
-        private static (long Past, bool SlotServes) ForATermsEnd(long height)
+        private static (long Past, long PastNext, bool SlotServes) ForATermsEnd(long height)
         {
-            if (!TermEnd.Active(TermEnd.EndsAtFor(height))) return (-1, false);
+            if (!TermEnd.Active(TermEnd.EndsAtFor(height))) return (-1, -1, false);
             try
             {
-                if (Finality.LastFinal() is not { } final) return (-1, false);
-                // Finality may move on after the electors signed, by votes the committee held back: what stands goes by its own checkpoint.
-                var first = TermEnd.Unanswered().Select(o => o.Checkpoint).Append(TermEnd.FirstCheckpoint(final.Epoch)).Min();
-                if (height < first) return (-1, false);
+                if (Finality.LastFinal() is not { } final) return (-1, -1, false);
+                // Finality may move on after the electors signed, by votes the committee held back: what an order needs stays by the order's own
+                // checkpoint. A new one is taken by the next: an order that came to nothing may stand still when another follows.
+                var next = TermEnd.FirstCheckpoint(final.Epoch);
+                var first = TermEnd.Unanswered().Select(o => o.Checkpoint).Append(next).Min();
+                if (height < first) return (-1, -1, false);
                 var slot = GetSlots().FirstOrDefault(x => x.SlotId == SnapshotManifest.AnchorSlot100);
-                return (height - first, slot != null && slot.Height < TermEnd.EndsAtFor(first) && CanGoBackBy(slot));
+                return (height - first, height - next, slot != null && slot.Height < TermEnd.EndsAtFor(next) && CanGoBackBy(slot));
             }
             catch (Exception ex)
             {
                 ErrorLogUtility.LogError($"[Snapshot] Whether the 100-block slot serves at height {height} could not be read: {ex.Message}", "StateSnapshotService.ForATermsEnd");
-                return (-1, false); // refreshed as ever
+                return (-1, -1, false); // refreshed as ever
             }
         }
 
@@ -499,7 +501,7 @@ namespace VerifiedXCore.Services
         /// last final block came just after the slot's turn would otherwise have nothing to go back by.
         /// </summary>
         public static bool DueForATermsEnd(long height) => Globals.FinalityEpochBlocks > 0 && height % Globals.FinalityEpochBlocks == 0
-            && ForATermsEnd(height) is { SlotServes: false, Past: >= 0 } at && at.Past <= 2 * Globals.FinalityEpochBlocks;
+            && ForATermsEnd(height) is { SlotServes: false, PastNext: >= 0 } at && at.PastNext <= 2 * Globals.FinalityEpochBlocks;
 
         /// <summary>
         /// Wave 5 deep anchors: refreshes a DEDICATED anchor slot (H-100 / H-1000 cadence) so a

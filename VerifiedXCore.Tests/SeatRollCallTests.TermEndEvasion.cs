@@ -917,6 +917,50 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>The network with fifty blocks a checkpoint, seen by a wallet: 650 is final, and the chain is five blocks on.</summary>
+        private async Task FiftyBlocksACheckpoint()
+        {
+            await NetworkThatEndsTerms();
+            (Globals.ValidatorAddress, VreeService.LocalKey) = ("", () => ("", null, ""));
+            Globals.FinalityEpochBlocks = 50;
+            Checkpoints.DeleteAll();
+            await Blocks(655);
+            Final(13);
+        }
+
+        private static LiteDB.ILiteCollection<FinalityCheckpointRow> Checkpoints => DbContext.DB_BtcAttest.GetCollection<FinalityCheckpointRow>(Finality.CheckpointsCollection);
+
+        private static void Final(long epoch) => Checkpoints.Upsert(new FinalityCheckpointRow { Epoch = epoch, Hash = Hex(FinalityVote.HeightOf(epoch)), Justified = true, Final = true });
+
+        /// <summary>Blocks without votes. A node that catches up takes no snapshots but the one for the end of a term.</summary>
+        private static async Task Blocks(long until, bool catchesUp = false)
+        {
+            while (Globals.LastBlock.Height < until)
+            {
+                await Apply(Globals.LastBlock.Height + 1);
+                if (!catchesUp || StateSnapshotService.DueForATermsEnd(Globals.LastBlock.Height)) Snapshots(Globals.LastBlock.Height);
+            }
+        }
+
+        /// <summary>
+        /// An order by the checkpoint at 900 came to nothing, and finality stopped again at 950, before its end: it stands still. A node that catches up takes the
+        /// snapshot for the next one all the same, at the first checkpoint that one can name.
+        /// </summary>
+        [Fact]
+        public async Task ASecondOrderInATerm_FindsItsSnapshotToo()
+        {
+            await FiftyBlocksACheckpoint();
+            long Reserved() => SnapshotManifest.GetManifest()!.FindById(SnapshotManifest.AnchorSlot100).Height;
+            await Blocks(951, catchesUp: true);
+            Assert.Equal(900, Reserved());
+            Assert.Null(TermEndService.Take(Order(900, Outside.Take(4))));
+            Final(19);
+            await Blocks(1_300, catchesUp: true);
+            Assert.Equal(900, Assert.Single(TermEnd.Unanswered()).Checkpoint);
+            Assert.Equal(1_200, Reserved());
+            Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(1_200));
+        }
+
         /// <summary>
         /// With fifty blocks a checkpoint the last final one is 650 when the electors end the term at 1012, by the checkpoint at 900. Then the committee carries
         /// votes it held back, and finality moves on by as many checkpoints as <paramref name="by"/>. While the order stands the snapshots it needs stay: the electors
@@ -930,19 +974,7 @@ namespace VerifiedXCore.Tests
         [InlineData(5)]
         public async Task WhenFinalityMovesOnAfterTheOrder_TheNodeCanStillGoBack(long by)
         {
-            await NetworkThatEndsTerms();
-            (Globals.ValidatorAddress, VreeService.LocalKey) = ("", () => ("", null, ""));
-            Globals.FinalityEpochBlocks = 50;
-            var checkpoints = DbContext.DB_BtcAttest.GetCollection<FinalityCheckpointRow>(Finality.CheckpointsCollection);
-            checkpoints.DeleteAll();
-            void Final(long epoch) => checkpoints.Upsert(new FinalityCheckpointRow { Epoch = epoch, Hash = Hex(FinalityVote.HeightOf(epoch)), Justified = true, Final = true });
-            async Task Blocks(long until)
-            {
-                while (Globals.LastBlock.Height < until) { await Apply(Globals.LastBlock.Height + 1); Snapshots(Globals.LastBlock.Height); }
-            }
-
-            await Blocks(655);
-            Final(13);
+            await FiftyBlocksACheckpoint();
             await Blocks(951);
             Assert.Null(TermEndService.Take(Order(900, Outside.Take(4))));
             Final(13 + by);
