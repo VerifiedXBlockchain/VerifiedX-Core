@@ -201,6 +201,37 @@ namespace VerifiedXCore.Tests
             Assert.Equal(elected[0].Hash, BlockchainData.GetBlockHashByHeight(701));
         }
 
+        /// <summary>
+        /// The elector's branch begins with the block that carries the election, and the one after it is bad. This node stays on the elected block and does not go
+        /// back to its own three: they carry no election, so no fork choice would prefer them. The committee that stopped does not get it back either, and the next good
+        /// block of the elected one follows as usual.
+        /// </summary>
+        [Fact]
+        public async Task ABranchThatIsBadAfterTheElectedBlock_LeavesTheNodeOnThatBlock()
+        {
+            await NetworkThatEndsTerms(seats: 20);
+            Globals.VreeRungReplaceHeight = Start;
+            await RunCommittee(700, _ => _seats, Honest, Snapshots);
+            var (record, refusals) = ElectedAtTheTip(Outside, stood: 1_500);
+            Assert.True(record != null, string.Join(" | ", refusals));
+            TipMade(1_500);
+            var elected = Above(Globals.LastBlock, 700, MembersOf(record!), record);
+            var (good, bad) = (Above(elected, 690, MembersOf(record!)), Altered(Above(elected, 689, MembersOf(record!)), false));
+            var own = new List<Block>();
+            for (var i = 0; i < 3; i++) { own.Add(RealBlock(Office, made: TimeUtil.GetTime() - 1_400 + i * 10)); var (taken, why) = await Takes(own[i]); Assert.True(taken, why); }
+            Stands(610);
+            TurnOf(12);
+            var began = ElectorTurns.Now();
+            await Turn(new() { [12] = new(702, bad.Hash) }, new[] { elected, bad });
+            Assert.Equal((701, elected.Hash, 701), (Globals.LastBlock.Height, Globals.LastBlock.Hash, StateData.StateAppliedThrough));
+
+            ElectorTurns.Now = () => began + 100;
+            await ForkCorrectionService.HandleForkCorrectionAsync(701, JsonConvert.SerializeObject(own[0]), AddressOf(0));
+            Assert.Equal(elected.Hash, Globals.LastBlock.Hash);
+            var (next, refused) = await Takes(good);
+            Assert.True(next, refused);
+        }
+
         // ── How far a turn takes a node back ────────────────────────────────────────────────────────────────
 
         /// <summary>

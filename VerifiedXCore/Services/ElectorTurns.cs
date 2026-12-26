@@ -85,7 +85,8 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// Goes over to the block of the elector whose turn it is, higher or lower, when it is not on this node's chain. Not away from a tip
         /// whose election was ratified and has not begun, unless that elector has a certified block above this node's. When the branch
-        /// cannot be taken this node goes back to its own blocks. True when the chain was changed.
+        /// cannot be taken this node goes back to its own blocks, unless it took a block with an election on the way (<see cref="PutBackAsync"/>).
+        /// True when the chain was changed.
         /// </summary>
         internal static async Task<bool> TakeTurnAsync(VreeElection.ElectionView view, string self)
         {
@@ -148,6 +149,11 @@ namespace VerifiedXCore.Services
             return own;
         }
 
+        /// <summary>
+        /// Takes this node's own blocks again, the lowest first. Not over a block with a ratified election that was valid on the elector's
+        /// branch: this node's own blocks carry none that outranks it, or it would not have gone there, so that block is where every
+        /// fork choice leads (VreeElection.CrossingRefusal). It stays there then, and the elected committee's blocks follow.
+        /// </summary>
         private static async Task PutBackAsync(List<Block> own)
         {
             foreach (var block in own)
