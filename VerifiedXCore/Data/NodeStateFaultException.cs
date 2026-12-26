@@ -63,8 +63,8 @@ namespace VerifiedXCore.Data
 
         /// <summary>
         /// Until disposed, this thread reads what this node keeps for itself, in a reader that has an answer for when it cannot be read
-        /// which a node may go on with. What the engine throws there is then no reason to give no verdict (<see cref="Watch.StoreFailed"/>):
-        /// a damaged row stays damaged, and the node would take no block any more.
+        /// which a node may go on with. What the engine throws there is then noted in no watch: a damaged row stays damaged, and the node
+        /// would take no block any more, or count the state as cut short that each block after it wrote in full.
         /// </summary>
         internal static OwnRecord ReadingOwnRecord() => new(true);
 

@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
+using VerifiedXCore.Models;
 using VerifiedXCore.Services;
 using VerifiedXCore.Utilities;
 using Xunit;
@@ -16,6 +18,32 @@ namespace VerifiedXCore.Tests
     /// </summary>
     public partial class FinalityTests
     {
+        /// <summary>This node's mark of the final checkpoint it accepted is no part of the state: with the row damaged, a block that makes a checkpoint final is applied in full.</summary>
+        [Fact]
+        public async Task ADamagedMarkOfTheAcceptedFinalCheckpoint_LeavesTheApplyWhole()
+        {
+            var failed = StateData.BlockStartFailedAtHeight;
+            try
+            {
+                await ApplyThrough(621);
+                await Apply(622, VotesTx(_seats.Take(3).Select(s => Vote(s, 60, 61)).ToArray()));
+                await ApplyThrough(631);
+                await Apply(632, VotesTx(_seats.Take(3).Select(s => Vote(s, 61, 62)).ToArray()));
+                Assert.Equal(610, Finality.AcceptedFinalHeight());
+                await ApplyThrough(641);
+                StoreBufferPoolTests.DamageOnDisk(DbContext.RSRV_DB_CONFIG, "rsrv_finality_accepted", 1);
+                StateData.BlockStartFailedAtHeight = -1;
+
+                var block = new Block { Height = 642, Hash = Hex(642), PrevHash = Hex(641), StateRoot = "root642", Timestamp = 1_800_000_642L, Transactions = new List<Transaction> { VotesTx(_seats.Take(3).Select(s => Vote(s, 62, 63)).ToArray()) } };
+                BlockchainData.GetBlocks().InsertSafe(block);
+                Assert.True(await StateData.UpdateTreis(block));
+                Assert.Equal(-1, StateData.BlockStartFailedAtHeight);
+                Assert.Equal(62, Finality.LastFinal()!.Epoch);
+                Assert.Null(Finality.AcceptedFinalHeight()); // and it is still said that the mark cannot be read
+            }
+            finally { StateData.BlockStartFailedAtHeight = failed; }
+        }
+
         /// <summary>Checkpoint 610 (epoch 61) made final at block 632.</summary>
         private async Task FinalThrough610()
         {

@@ -368,6 +368,7 @@ namespace VerifiedXCore.Services
         /// <summary>Raises this node's mark of the highest final checkpoint it accepted; never lowers it. Node-local.</summary>
         internal static void NoteFinal(long height, string hash)
         {
+            using var own = NodeStateFaultException.ReadingOwnRecord();
             try
             {
                 var col = DbContext.DB_Config?.GetCollection<AcceptedFinalRow>(AcceptedFinalCollection);

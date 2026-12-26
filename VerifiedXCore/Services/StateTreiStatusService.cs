@@ -161,6 +161,7 @@ namespace VerifiedXCore.Services
         /// <summary>Writes the held record, which is then no longer held. Under <see cref="_marking"/>.</summary>
         private static void Write(Known held)
         {
+            using var own = NodeStateFaultException.ReadingOwnRecord(); // one that cannot be written stays held, and is what counts
             var (status, col) = (held.Status!, held.Db.GetCollection<StateTreiStatus>(COLLECTION_NAME));
             if (held.Unread) KeepStops(status, col.FindOne(x => true));
             BeforeMarkWriteForTests?.Invoke(status);

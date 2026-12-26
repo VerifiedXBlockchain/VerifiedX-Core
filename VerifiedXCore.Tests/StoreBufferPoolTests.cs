@@ -9,6 +9,7 @@ using LiteDB;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
 using Newtonsoft.Json;
+using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Data;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
@@ -256,8 +257,14 @@ namespace VerifiedXCore.Tests
         /// <summary>Damages one stored row on the disk, so that the store's engine fails at it from here on, and opens the store again.</summary>
         internal static void DamageOnDisk(string file, string collection, BsonValue id)
         {
-            var state = file == DbContext.RSRV_DB_ASTATE_TREI;
-            var db = state ? DbContext.DB_AccountStateTrei : DbContext.DB_Config;
+            var store = typeof(DbContext).GetProperty(file switch
+            {
+                DbContext.RSRV_DB_ASTATE_TREI => nameof(DbContext.DB_AccountStateTrei),
+                DbContext.RSRV_DB_WALLET_NAME => nameof(DbContext.DB_Wallet),
+                DbContext.RSRV_DB_VBTC => nameof(DbContext.DB_vBTC),
+                _ => nameof(DbContext.DB_Config),
+            })!;
+            var db = (LiteDatabase)store.GetValue(null)!;
             var rows = db.GetCollection(collection);
             var row = rows.FindById(id) ?? new BsonDocument { ["_id"] = id };
             row["marked"] = "x";
@@ -271,7 +278,7 @@ namespace VerifiedXCore.Tests
             Assert.True(damaged > 0);
             File.WriteAllBytes(path, bytes);
             db = new LiteDatabase(new StoreRoom(new LiteDB.Engine.LiteEngine(new LiteDB.Engine.EngineSettings { Filename = path })));
-            if (state) DbContext.DB_AccountStateTrei = db; else DbContext.DB_Config = db;
+            store.SetValue(null, db);
             Assert.Throws<NotSupportedException>(() => db.GetCollection(collection).FindById(id));
         }
 
@@ -282,16 +289,22 @@ namespace VerifiedXCore.Tests
         [Theory]
         [InlineData("none")]
         [InlineData("the state's status")]
+        [InlineData("the state's status, with a mark that waits to be written")]
         [InlineData("the committee's record")]
         public async Task ADamagedRecordOfThisNodesOwn_KeepsNoBlockWaiting(string which)
         {
             await Start();
-            if (which == "the state's status")
+            if (which.StartsWith("the state's status"))
             {
                 StateTreiStatusService.SetSynced(Tip);
                 Assert.NotNull(StateTreiStatusService.GetStatus());
                 DamageOnDisk(DbContext.RSRV_DB_ASTATE_TREI, "state_trei_status", 1);
                 ProbationWhileRunningTests.StartAgain();
+                if (which != "the state's status") // a process that starts after an improper stop: each block asks for the record again
+                {
+                    typeof(StateData).GetField("_stateAppliedThrough", BindingFlags.NonPublic | BindingFlags.Static)!.SetValue(null, -1L);
+                    StateTreiStatusService.SetFailed("Improper shutdown");
+                }
                 Assert.True(StateTreiStatusService.CannotBeRead());
             }
             else if (which == "the committee's record")
@@ -313,6 +326,47 @@ namespace VerifiedXCore.Tests
                 Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(which == "the committee's record" ? Casters.Take(3) : null, null)), false));
                 Assert.Equal(tip + 1, Tip);
             }
+        }
+
+        /// <summary>
+        /// What a step of a block's apply notes in this node's own records is no part of the state: with a row of them damaged the block is
+        /// applied in full all the same.
+        /// </summary>
+        [Theory]
+        [InlineData("the wallet's record of a vault")]
+        [InlineData("the wallet's record of a vault, open again")]
+        [InlineData("a bridge lock's record")]
+        [InlineData("a bridge lock's record, unlocked")]
+        [InlineData("a transaction's status")]
+        [InlineData("the queue of votes")]
+        public async Task ADamagedRecordOfThisNodesOwn_LeavesTheApplyWhole(string which)
+        {
+            await Start();
+            var paid = new VBTCWithdrawalRequest { SmartContractUID = Vault, TransactionHash = "t1", RequestorAddress = "xA", BTCDestination = "b" };
+            void NoteOnLocalRecord(string step, params object[] with) =>
+                typeof(VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals).GetMethod(step, BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, with);
+            var (file, collection, note) = which switch
+            {
+                "the wallet's record of a vault" => (DbContext.RSRV_DB_VBTC, DbContext.RSRV_VBTC_V2_CONTRACTS, (Action)(() => NoteOnLocalRecord("NoteOnLocalRecord", paid, true))),
+                "the wallet's record of a vault, open again" => (DbContext.RSRV_DB_VBTC, DbContext.RSRV_VBTC_V2_CONTRACTS, () => NoteOnLocalRecord("NoteOnLocalRecordReopened", paid)),
+                "a bridge lock's record" => (DbContext.RSRV_DB_VBTC, BridgeLockRecord.GetCollection().Name, () => BridgeLockRecord.TryMarkVfxLockConfirmed("lock-1", "t1", 7)),
+                "a bridge lock's record, unlocked" => (DbContext.RSRV_DB_VBTC, BridgeLockRecord.GetCollection().Name, () => BridgeLockRecord.FinalizeFromChainUnlockIfPending("lock-1")),
+                "a transaction's status" => (DbContext.RSRV_DB_WALLET_NAME, DbContext.RSRV_TRANSACTIONS, () => TransactionData.UpdateTxStatusForAllByHash("t1", TransactionStatus.CalledBack).GetAwaiter().GetResult()),
+                _ => (DbContext.RSRV_DB_CONFIG, DbContext.RSRV_ADJ_BENCH_QUEUE, () => AdjVoteInQueue.SaveToQueue(new TopicTrei { TopicDescription = "{\"RBXAddress\":\"xA\"}" })),
+            };
+            BridgeLockRecord.GetCollection().Insert(new BridgeLockRecord { LockId = "lock-1", SmartContractUID = Vault });
+            VBTCContractV2.GetDb().Insert(new VBTCContractV2 { SmartContractUID = Vault, OwnerAddress = "xA" });
+            var store = file == DbContext.RSRV_DB_VBTC ? DbContext.DB_vBTC : file == DbContext.RSRV_DB_WALLET_NAME ? DbContext.DB_Wallet : DbContext.DB_Config;
+            if (which == "a transaction's status") store.GetCollection(collection).Insert(new BsonDocument { ["Hash"] = "t1" });
+            if (which == "the queue of votes") store.GetCollection(collection).Insert(new BsonDocument { ["RBXAddress"] = "xA" });
+            DamageOnDisk(file, collection, store.GetCollection(collection).FindAll().First()["_id"]);
+
+            var noted = 0;
+            StateData.TxApplyForTests = _ => { note(); noted++; };
+            StateData.BlockStartFailedAtHeight = -1;
+            Assert.True(await StateData.UpdateTreis(new VfxBlock { Height = 7, StateRoot = "sr", Transactions = new List<VfxTx> { new() { Hash = "t", FromAddress = "xA", ToAddress = "xB", Amount = 1M } } }));
+            Assert.Equal(1, noted);
+            Assert.Equal(-1, StateData.BlockStartFailedAtHeight);
         }
 
         /// <summary>As above, for what is read of this node's own when a block carries an election or stands against a term's end.</summary>
