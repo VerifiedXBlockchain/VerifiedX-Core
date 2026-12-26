@@ -36,6 +36,11 @@ namespace VerifiedXCore.Services
         private sealed record HeardVote(FinalityVote Vote, long AtTip);
         private static readonly ConcurrentDictionary<(string Voter, long Target), HeardVote[]> Votes = new();
         private static readonly ConcurrentDictionary<string, long> LifeSeen = new(StringComparer.Ordinal);
+        /// <summary>
+        /// The tip at which a validator's registration or heartbeat was last in this node's mempool: it came from the validator through
+        /// other nodes, not in a block. Noted as it comes in, as most are mined before the next look at what waits.
+        /// </summary>
+        private static readonly ConcurrentDictionary<string, long> LifeArrived = new(StringComparer.Ordinal);
         /// <summary>The seats any transaction of which waited in this node's mempool, and at which tip: life for the keys they hold only.</summary>
         private static readonly ConcurrentDictionary<string, long> SentSeen = new(StringComparer.Ordinal);
         /// <summary>The checkpoints voted for while this node was behind.</summary>
@@ -92,6 +97,15 @@ namespace VerifiedXCore.Services
             if (held.Length > 1) Interlocked.Increment(ref _takenBack);
         }
 
+        /// <summary>A transaction this node's mempool just took, checked before: a registration or heartbeat says its sender reaches this node.</summary>
+        internal static void NoteArrived(Transaction tx)
+        {
+            if (tx.TransactionType is not (TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT or TransactionType.VBTC_V2_VALIDATOR_REGISTER) || string.IsNullOrEmpty(tx.FromAddress)) return;
+            var tip = Globals.LastBlock?.Height ?? 0;
+            if (tip + SeatRollCall.LongestWindowBlocks < Globals.SeatRollCallHeight) return;
+            LifeArrived[tx.FromAddress] = tip;
+        }
+
         /// <summary>
         /// One look, every few seconds: since when this node has been listening, which checkpoints' votes it missed meanwhile, and
         /// whose heartbeats wait in its mempool. A short reorganisation misses nothing: the votes heard are kept, and the pool
@@ -117,7 +131,7 @@ namespace VerifiedXCore.Services
             if (tip != _mempoolReadAt && SeatRollCall.ChangePointJudged(tip + 1) is long changePoint)
             {
                 _mempoolReadAt = tip;
-                foreach (var address in WaitingLife()) if (!string.IsNullOrEmpty(address)) LifeSeen[address] = tip;
+                foreach (var address in WaitingLife()) if (!string.IsNullOrEmpty(address)) LifeSeen[address] = LifeArrived[address] = tip;
                 // A validator sends no heartbeat while another transaction of its own waits: blocks that leave that one out keep the heartbeat back.
                 // Also of a seat heard voting now: its vote may be too old by the time this node speaks, and the transaction gone.
                 if (changePoint >= Globals.KeyHoldersBySeatHeight && ValidatorSeats.SetInForceAt(changePoint) is { } set)
@@ -131,6 +145,7 @@ namespace VerifiedXCore.Services
             foreach (var target in PassedOn.Keys.Where(t => t < epoch - Finality.RegularVoteTargets - 3).ToList()) PassedOn.TryRemove(target, out _);
             foreach (var key in Offered.Keys.Where(k => k.Target < epoch - Finality.RegularVoteTargets - 3).ToList()) Offered.TryRemove(key, out _);
             foreach (var old in LifeSeen.Where(l => l.Value < tip - SeatRollCall.WindowBlocks).ToList()) LifeSeen.TryRemove(old);
+            foreach (var old in LifeArrived.Where(l => l.Value < tip - HeartbeatOverdueBlocks).ToList()) LifeArrived.TryRemove(old);
             foreach (var old in SentSeen.Where(l => l.Value < tip - SeatRollCall.WindowBlocks).ToList()) SentSeen.TryRemove(old);
         }
 
@@ -190,7 +205,10 @@ namespace VerifiedXCore.Services
         /// count, sooner), and that this node did not hear from itself; null when it names nobody.
         /// False when it cannot say: outside a window, not a seat, not there to hear the votes for at least
         /// <see cref="Finality.RegularVotesNeeded"/> of the checkpoints judged, or not hearing from more than half of the
-        /// reference, as then it is the one that is cut off. A checkpoint whose votes it missed counts for everyone.
+        /// reference, as then it is the one that is cut off. A checkpoint whose votes it missed counts for everyone. A seat that has
+        /// no vote yet is heard by its heartbeats (<see cref="HeardWithoutAVote"/>): for a change point from Globals.FinalityLeastVotesHeight.
+        /// It cannot help make a checkpoint final, so the voters left once others are suspended may be few, and only from that
+        /// height a group under a third is never enough of them (Finality.QuorumFor).
         /// From Globals.KeyHoldersBySeatHeight, when blocks show no more than half of the reference alive either
         /// (ValidatorSeats.FewShowLife), it need not be cut off: it names those it did not hear from that the change point could
         /// take off their keys' count but not suspend. Whom it could suspend is still named only by a node that hears more than half.
@@ -216,7 +234,8 @@ namespace VerifiedXCore.Services
             if (listened.Count < Finality.RegularVotesNeeded) return false;
 
             var heard = set.Members.Where(m => m == self || targets.Any(t => Votes.ContainsKey((m, t)))).ToHashSet(StringComparer.Ordinal);
-            var hearsMost = heard.Count * 2 > set.Reference;
+            var withoutVote = changePoint >= Globals.FinalityLeastVotesHeight ? HeardWithoutAVote(set, height) : new HashSet<string>();
+            var hearsMost = heard.Union(withoutVote).Count() * 2 > set.Reference;
             if (!hearsMost && (changePoint < Globals.KeyHoldersBySeatHeight || Here(set, heard, height) * 3 <= set.Reference
                 || !ValidatorSeats.FewShowLife(set, set.Members.Select(m => ValidatorSeats.Row(m)).OfType<ValidatorSeatRow>().Where(r => r.State == SeatState.Seat), height))) return false;
             var silent = set.Members.Where(m => !heard.Contains(m) && !LifeSeen.ContainsKey(m)
@@ -231,7 +250,7 @@ namespace VerifiedXCore.Services
             {
                 var countable = new Countable();
                 bool Heard(string voter, long t) => HeardInTime(voter, t, look, countable);
-                if (set.Members.Count(m => m == self || targets.Count(t => Heard(m, t)) >= Finality.RegularVotesNeeded) * 2 > set.Reference)
+                if (set.Members.Count(m => m == self || withoutVote.Contains(m) || targets.Count(t => Heard(m, t)) >= Finality.RegularVotesNeeded) * 2 > set.Reference)
                     notVoting = SeatRollCall.Encode(set.Members, Finality.VotersFor(justified.Epoch, null, height)
                         .Where(v => v != self && targets.Count(t => !listened.Contains(t) || Heard(v, t) || look.CarriedInTime(v, t)) < Finality.RegularVotesNeeded).ToHashSet(StringComparer.Ordinal));
                 else
@@ -240,6 +259,19 @@ namespace VerifiedXCore.Services
             var says = new SeatRollCall.Statement(changePoint, SeatRollCall.Encode(set.Members, silent), notVoting);
             statement = says.Silent == null && says.NotVoting == null ? null : says;
             return true;
+        }
+
+        /// <summary>
+        /// The members of <paramref name="set"/> that have no vote yet (in P only since the last final checkpoint, so none while
+        /// finality stands still) and whose heartbeats reach this node: the last one came in so lately that the next is not
+        /// overdue. They can name others too, so where this node counts whom it hears they count with those that vote. One that a
+        /// block brought does not count: a node that is cut off from the seats may still get blocks.
+        /// </summary>
+        private static HashSet<string> HeardWithoutAVote(SeatSetRow set, long height)
+        {
+            var arrived = set.Members.Where(m => LifeArrived.TryGetValue(m, out var at) && height - at <= HeartbeatOverdueBlocks).ToHashSet(StringComparer.Ordinal);
+            if (arrived.Count > 0 && Finality.LastJustified() is { } last) arrived.ExceptWith(Finality.VotersFor(last.Epoch, null, height));
+            return arrived;
         }
 
         /// <summary>
@@ -387,7 +419,7 @@ namespace VerifiedXCore.Services
             if (VreeElection.TermStartAt(tipHeight) is not long term) return null;
             var countable = new Countable();
             var look = new Finality.VotingLook(Finality.NewestDueTarget(tipHeight));
-            var voters = new Dictionary<long, List<string>>();
+            var voters = new Dictionary<long, Finality.Quorum>();
             var heldBack = new List<long>();
             var hurried = orHurries ? Hurried(Finality.NewestDueTarget(tipHeight), final.Epoch, term) : new List<long>();
             foreach (var target in look.Targets.TakeWhile(t => Finality.VotingLook.OpensAt(t) >= term))
@@ -516,6 +548,7 @@ namespace VerifiedXCore.Services
             NoteTakenBack();
             Votes.Clear();
             LifeSeen.Clear();
+            LifeArrived.Clear();
             SentSeen.Clear();
             Missed.Clear();
             PassedOn.Clear();
