@@ -2007,7 +2007,8 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 // The signers give no share until the EXIT_TO_BTC is past reorg depth: a ceremony started sooner fails, and
                 // a failed one is retried through a FAIL and a fresh exit.
-                await FROST.FrostSigningAuthorization.WaitForRequestToSettleAsync(VBTCBridgeBtcExitState.GetByBurnHash(record.BaseBurnTxHash)?.ExitVfxHeight ?? 0);
+                if (!await FROST.FrostSigningAuthorization.WaitForRequestToSettleAsync(VBTCBridgeBtcExitState.GetByBurnHash(record.BaseBurnTxHash)?.ExitVfxHeight ?? 0))
+                    return;                                         // the node is closing
 
                 LogUtility.Log($"[BurnExitConsensus] VFX EXIT_TO_BTC confirmed in block. Proceeding to FROST signing for burn {record.BaseBurnTxHash}.",
                     "BurnExitConsensusService.ExecuteBtcExit()");

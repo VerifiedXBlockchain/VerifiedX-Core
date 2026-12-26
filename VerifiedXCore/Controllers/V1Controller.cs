@@ -256,12 +256,14 @@ namespace VerifiedXCore.Controllers
         public async Task<string> GetEncryptedPassword(string password)
         {
             var output = "False"; // this will only display if command not recognized.
+            using var held = VerifiedXCore.Services.WalletEncryptionService.HoldPassword();
             //use Id to get specific commands
             try
             {
 
                 if (!string.IsNullOrEmpty(password))
                 {
+                    if (held == null) return JsonConvert.SerializeObject(new { Result = "Fail", Message = VerifiedXCore.Services.WalletEncryptionService.BeingEncrypted });
                     if (VerifiedXCore.Services.WalletEncryptionService.RefusesUnlock(password))
                         return JsonConvert.SerializeObject(new { Result = "Fail", Message = "Password was incorrect. Please attempt again" });
                     Globals.EncryptPassword = password.ToSecureString();
@@ -410,15 +412,9 @@ namespace VerifiedXCore.Controllers
             {
                 try
                 {
-                    Globals.EncryptPassword = password.ToSecureString();
-                    await Keystore.GenerateKeystoreAddresses();
-                    Globals.IsWalletEncrypted = true;
-                    Bitcoin.Services.BitcoinKeystore.SealPlaintextAccountsIfUnlocked(); // VX-13: Bitcoin keys follow the wallet
-                    VerifiedXCore.Bitcoin.FROST.Models.FrostValidatorKeyStore.SealPlaintextSharesIfUnlocked(); // FROST key shares follow the wallet too
-                    VerifiedXCore.Services.WalletEncryptionService.RewrapLegacyKeystoresIfUnlocked(); // VX-14: legacy keystore wraps -> KDF-based
-
+                    var (done, message) = await WalletEncryptionService.EncryptAll(password.ToSecureString());
                     password = "0";
-                    output = JsonConvert.SerializeObject(new { Result = "Success", Message = $"Wallet Encrypted." });
+                    output = JsonConvert.SerializeObject(new { Result = done ? "Success" : "Fail", Message = message });
                 }
                 catch (Exception ex)
                 {
@@ -441,6 +437,9 @@ namespace VerifiedXCore.Controllers
         public async Task<string> GetEncryptLock()
         {
             var output = "Fail";
+
+            using var held = VerifiedXCore.Services.WalletEncryptionService.HoldPassword();
+            if (held == null) return JsonConvert.SerializeObject(new { Result = "Fail", Message = VerifiedXCore.Services.WalletEncryptionService.BeingEncrypted });
 
             if (string.IsNullOrEmpty(Globals.ValidatorAddress) && Globals.AdjudicateAccount == null)
             {
@@ -465,10 +464,12 @@ namespace VerifiedXCore.Controllers
         {
             var output = "";
 
+            using var held = VerifiedXCore.Services.WalletEncryptionService.HoldPassword();
             try
             {
                 if (!string.IsNullOrEmpty(password))
                 {
+                    if (held == null) return JsonConvert.SerializeObject(new { Result = "Fail", Message = VerifiedXCore.Services.WalletEncryptionService.BeingEncrypted });
                     if (VerifiedXCore.Services.WalletEncryptionService.RefusesUnlock(password))
                     {
                         password = "";
@@ -534,14 +535,18 @@ namespace VerifiedXCore.Controllers
             //use Id to get specific commands
             Account account = null;
             var output = "Fail"; // this will only display if command not recognized.
-            if (Globals.HDWallet == true)
+            try
             {
-                account = await HDWallet.HDWalletData.GenerateAddress();
+                if (Globals.HDWallet == true)
+                {
+                    account = await HDWallet.HDWalletData.GenerateAddress();
+                }
+                else
+                {
+                    account = AccountData.CreateNewAccount();
+                }
             }
-            else
-            {
-                account = AccountData.CreateNewAccount();
-            }
+            catch (KeyNotSavedException ex) { return $"Fail. No address was created. {ex.Message}"; }
 
             if (account == null)
                 return "Fail. No address was created: an encrypted wallet must be unlocked with its password, and an HD wallet cannot be used in an encrypted wallet.";
@@ -933,6 +938,16 @@ namespace VerifiedXCore.Controllers
         /// address has no on-chain history yet). A legacy address WITH history is restored automatically.</param>
         [HttpGet("ImportPrivateKey/{id}/{scan?}")]
         public async Task<string> ImportPrivateKey(string id, bool scan = false, [FromQuery] bool legacy = false)
+        {
+            try { return await ImportKeyAsync(id, scan, legacy); }
+            catch (KeyNotSavedException ex)
+            {
+                ErrorLogUtility.LogError(ex.Message, "V1Controller.ImportPrivateKey()");
+                return "NAC";
+            }
+        }
+
+        private static async Task<string> ImportKeyAsync(string id, bool scan, bool legacy)
         {
             //use Id to get specific commands
             var output = "Command not recognized."; // this will only display if command not recognized.
@@ -2244,15 +2259,7 @@ namespace VerifiedXCore.Controllers
             LogUtility.Log("Send exit has been called. Closing Wallet.", "V1Controller.SendExit()");
             Globals.StopAllTimers = true;
             await delay;
-            while (Globals.TreisUpdating)
-            {
-                await Task.Delay(300);
-                //waiting for treis to stop
-            }
-            await Settings.InitiateShutdownUpdate();
-
-            
-            Environment.Exit(99);
+            await NodeShutdown.ExitAsync(99, "SendExit");
         }
 
         /// <summary>
@@ -2267,15 +2274,8 @@ namespace VerifiedXCore.Controllers
             LogUtility.Log("Send exit has been called. Closing Wallet.", "V1Controller.SendExit()");
             Globals.StopAllTimers = true;
             await delay;
-            while (Globals.TreisUpdating)
-            {
-                await Task.Delay(300);
-                //waiting for treis to stop
-            }
-            await Settings.InitiateShutdownUpdate();
-
-            Environment.SetEnvironmentVariable("VFX-Restart", "1", EnvironmentVariableTarget.User);
-            Environment.Exit(99);
+            await NodeShutdown.ExitAsync(99, "SetRestartAndExit",
+                () => NodeShutdown.SetRestartVariable(Environment.ProcessId.ToString()));
         }
 
         [HttpGet("SendExitComplete")]

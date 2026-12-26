@@ -272,9 +272,8 @@ namespace VerifiedXCore.Services
             {
                 _cleanBlockStreak = 0;
             }
-            else if (++_cleanBlockStreak >= STATE_PROBATION_BLOCKS)
+            else if (++_cleanBlockStreak >= STATE_PROBATION_BLOCKS && StateTreiStatusService.SetSynced(block.Height)) // not marked: asked again at the next block
             {
-                StateTreiStatusService.SetSynced(block.Height);
                 _cleanBlockStreak = 0;
                 LogUtility.Log(
                     $"[ValidateBlock] STATE-PROBATION-PASSED: {STATE_PROBATION_BLOCKS} consecutive blocks applied cleanly on an " +
@@ -933,13 +932,6 @@ namespace VerifiedXCore.Services
                 // Left open by a start that could not read the record of the state: set once it reads.
                 StateData.SeedStateAppliedThroughAtStart();
                 if (SnapshotRestoreUtility.StateDestroyedByFailedRestore) return false;
-
-                if (block?.Height % 150 == 0)
-                {
-                    await DbContext.CheckPoint();
-                }
-
-
 
                 //DbContext.BeginTrans();
 
@@ -2197,22 +2189,13 @@ namespace VerifiedXCore.Services
                         using var walletContracts = WalletContractWork.BeginBlock();
                         if (block.Transactions.Count() > 0)
                         {
+                            // Before the wallet's part: what that reads of the mempool, a nonce for a payment it makes itself, it reads after all of them have left.
+                            if (mempool != null) TransactionData.RemoveMined(mempool, block.Transactions);
                             foreach (var localFromTransaction in block.Transactions)
                             {
                                 Globals.BroadcastedTrxDict.TryRemove(localFromTransaction.Hash, out _);
                                 Globals.ConsensusBroadcastedTrxDict.TryRemove(localFromTransaction.Hash, out _);
 
-                                if (mempool != null)
-                                {
-                                    // Through the hash index: the whole mempool was read for each of the block's transactions
-                                    // (fifth review, round 34). The same exact comparison.
-                                    var mempoolTx = mempool.Find(x => x.Hash == localFromTransaction.Hash).Where(x => x.Hash == localFromTransaction.Hash);
-                                    if (mempoolTx.Any())
-                                    {
-                                        mempool.DeleteManySafe(x => x.Hash == localFromTransaction.Hash);
-                                        TransactionData.ReleasePrivateMempoolNullifiersForTx(localFromTransaction.Hash);
-                                    }
-                                }
                                 try
                                 {
                                     //Process transactions sent ->From<- wallet
@@ -2427,6 +2410,8 @@ namespace VerifiedXCore.Services
                     try { undoCarriedRecord(); }
                     catch (Exception ex) { ErrorLogUtility.LogError($"[ValidateBlock] Could not undo the record of refused block {block.Height}: {ex.Message}", "BlockValidatorService.ValidateBlock()"); }
                 }
+                // The verdict and the state's record are made: the stores' logs, still under the block lock. It never throws.
+                if (committedHeight != null) StoreCheckpoint.StepAll();
                 try { ValidateBlockSemaphore.Release(); } catch { }
             }
                         

@@ -11,6 +11,7 @@ using VerifiedXCore.Bitcoin.FROST;
 using VerifiedXCore.Bitcoin.FROST.Models;
 using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Bitcoin.Services;
+using VerifiedXCore.Data;
 using VerifiedXCore.Models;
 using VerifiedXCore.Utilities;
 using Xunit;
@@ -442,6 +443,45 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Many starts past their time are deleted together, a few thousand to a transaction: one by one they wrote the store's log full. This
+        /// validator stops after the first transaction and starts again: each start in time is known as before, none past its time is.
+        /// </summary>
+        [Fact]
+        public void ManyStartsPastTheirTime_AreDeletedTogether_AndAStopBetweenTakesNoneThatIsInTime()
+        {
+            var (now, kept) = (TimeUtil.GetTime(), 2 * StartMaxAge);
+            var rows = DbContext.DB_vBTC.GetCollection<UsedDkgStartStore.Start>(UsedDkgStartStore.Collection);
+            long LogPages() => DbContext.DB_vBTC.GetCollection("$database").FindAll().First()["logFileSize"].AsInt64 / 8192;
+            const int Old = 2 * UsedDkgStartStore.DeletedTogether + 500;
+            UsedDkgStartStore.Start Row(string id, int leader, long at, string? refused = null) => new() { SessionId = id, Leader = $"xLeader{leader}", At = at, NamesTime = at, RefusedSigner = refused, Holds = 1M };
+            rows.InsertBulk(Enumerable.Range(0, Old).Select(i => Row($"old-{i}", i % 9, now)));
+            rows.InsertBulk(Enumerable.Range(0, 300).Select(i => Row($"new-{i}", i % 9, now + 100)).Append(Row("refused", 1, now + 100, "xLeader1")));
+            var inTime = Enumerable.Range(0, 300).Select(i => $"new-{i}").Append("refused").OrderBy(id => id).ToList();
+            var transactions = 0;
+            try
+            {
+                Restart(0);
+                Assert.Equal(Old + 300, FrostSessionStorage.SeenDkgStartCount);
+                UsedDkgStartStore.AfterDeleteForTests = () => { transactions++; throw new OperationCanceledException("stopped"); };
+                Assert.Null(StoreCheckpoint.Try(DbContext.DB_vBTC));
+                Assert.Throws<OperationCanceledException>(() => FrostSessionStorage.NoteDkgStart("next", now + kept + 1, "xLeader0"));
+                Assert.Equal(Old - UsedDkgStartStore.DeletedTogether + 301, rows.Count());                  // whole transactions, and only of the old
+                Assert.Equal(inTime, UsedDkgStartStore.Load().Where(s => s.At > now).Select(s => s.SessionId).OrderBy(id => id));
+
+                UsedDkgStartStore.AfterDeleteForTests = () => transactions++;
+                Restart((int)kept + 1);                                                                     // deletes the rest as it reads them
+                Assert.Equal(inTime, UsedDkgStartStore.Load().Select(s => s.SessionId).OrderBy(id => id));
+                Assert.Equal((300, 3), (FrostSessionStorage.SeenDkgStartCount, transactions));
+                Assert.All(inTime.Where(id => id != "refused"), id => Assert.False(FrostSessionStorage.NoteDkgStart(id, now + kept + 1, "xLeader0")));
+                Assert.True(FrostSessionStorage.DkgStartWasSeen("refused", "xLeader1", now + kept + 1));
+                Assert.False(FrostSessionStorage.DkgStartWasSeen("old-0", "xLeader0", now + kept + 1));
+                Assert.Null(StoreCheckpoint.OnDisk(DbContext.DB_vBTC));
+                Assert.InRange(LogPages(), 1, Old / 4);
+            }
+            finally { UsedDkgStartStore.AfterDeleteForTests = null; }
+        }
+
+        /// <summary>
         /// What is forgotten at the limit of all leaders' starts is written down no more either: no more rows than starts that are known. The
         /// others are known after a restart as before it, with the times they name, and nothing that their leader signed up to the forgotten ones is
         /// taken after it either. That is of no use, and gone too, once no start of that time is in date.
@@ -587,6 +627,41 @@ namespace VerifiedXCore.Tests
             Assert.False(FrostSessionStorage.DkgStartWasSeen(ended.SessionId, owner.Address));
             Assert.Equal(2, FrostSessionStorage.SignersOfDkgStartAskedForFee("refused", owner.Address).Count);
             Assert.Equal(FrostSessionStorage.MaxDkgStartsAskedForFeePerLeader, UsedDkgStartStore.Load().Count);
+        }
+
+        /// <summary>
+        /// When the writer catches up within the wait, the restart can read the record before
+        /// the response for a start that was taken, refused or given up.
+        /// </summary>
+        [Theory]
+        [InlineData("taken")]
+        [InlineData("refused")]
+        [InlineData("given up")]
+        public async Task AStart_WaitsForTheWriterWithinTheTimeAllowance(string way)
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var owner = Signers[3];
+            using var room = way == "refused" ? new FewPlaces(owner.Address) { Paid = 0M } : null;
+            if (way == "refused") OthersTakeEveryFreePlace();
+            var (start, sign) = NextStart(false, owner);
+            var prior = VerifiedXCore.Data.StoreCheckpoint.DurableWait;
+            VerifiedXCore.Data.StoreCheckpoint.DurableWait = TimeSpan.FromSeconds(60);
+            Action? held = NodeShutdownTests.HoldTheLogWriter(VerifiedXCore.Data.DbContext.DB_vBTC);
+            void Release() { held?.Invoke(); held = null; }
+            try
+            {
+                var asked = Task.Run(async () => way == "given up" ? (await Abort(server, EndOf(start, sign, 0))).Status : (await TryStart(server, StartedFrom, start)).Status);
+                Assert.True(SpinWait.SpinUntil(() => UsedDkgStartStore.Load().Count == 1, 30_000));
+                await Task.WhenAny(asked, Task.Delay(1_000));
+                Assert.False(asked.IsCompleted);
+                Release();
+                Assert.Equal(way == "refused" ? HttpStatusCode.TooManyRequests : HttpStatusCode.OK, await asked);
+            }
+            finally { Release(); VerifiedXCore.Data.StoreCheckpoint.DurableWait = prior; }
+            Assert.Equal(start.SessionId, NodeShutdownTests.FromFiles(NodeShutdownTests.CopyOfTheFiles(), VerifiedXCore.Data.DbContext.RSRV_DB_VBTC,
+                db => db.GetCollection(UsedDkgStartStore.Collection).FindAll().Single()["SessionId"].AsString));
         }
 
         /// <summary>

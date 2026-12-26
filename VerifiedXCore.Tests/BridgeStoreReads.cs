@@ -45,7 +45,7 @@ namespace VerifiedXCore.Tests
         public static BridgeStoreReads Open(params string[] also)
         {
             var reads = new BridgeStoreReads { _counted = Stores.Concat(also).ToArray() };
-            DbContext.DB_VBTCWithdrawalRequests.Dispose();
+            StoreCheckpoint.Release(DbContext.DB_VBTCWithdrawalRequests);
             DbContext.DB_VBTCWithdrawalRequests = new LiteDatabase(new Engine(new LiteEngine(GetDatabasePath() + DbContext.RSRV_DB_VBTC_WITHDRAWAL_REQUESTS), reads));
             return reads;
         }
@@ -82,7 +82,7 @@ namespace VerifiedXCore.Tests
         private LiteDatabase InPlaceOf(LiteDatabase db, string file)
         {
             var mapper = db.Mapper;
-            db.Dispose();
+            StoreCheckpoint.Release(db);
             return new LiteDatabase(new Engine(new LiteEngine(GetDatabasePath() + file), this), mapper);
         }
 

@@ -117,6 +117,7 @@ namespace VerifiedXCore.Services
                     if (account.IsValidating == true && (account.Balance - (scTx.Fee + scTx.Amount) < ValidatorService.ValidatorRequiredAmount()))
                     {
                         var validator = Validators.Validator.GetAll().FindOne(x => x.Address.ToLower() == scTx.FromAddress.ToLower());
+                        using var send = NodeShutdown.BeginSend();
                         ValidatorService.StopValidating(validator);
                         await TransactionData.AddToPool(scTx);
                         await TransactionData.AddTxToWallet(scTx, true);
@@ -125,6 +126,7 @@ namespace VerifiedXCore.Services
                     }
                     else if (account.IsValidating)
                     {
+                        using var send = NodeShutdown.BeginSend();
                         await TransactionData.AddToPool(scTx);
                         await TransactionData.AddTxToWallet(scTx, true);
                         await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
@@ -132,6 +134,7 @@ namespace VerifiedXCore.Services
                     }
                     else
                     {
+                        using var send = NodeShutdown.BeginSend();
                         await TransactionData.AddToPool(scTx);
                         await TransactionData.AddTxToWallet(scTx, true);
                         await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
@@ -251,6 +254,7 @@ namespace VerifiedXCore.Services
                     if (account.IsValidating == true && (account.Balance - (scTx.Fee + scTx.Amount) < ValidatorService.ValidatorRequiredAmount()))
                     {
                         var validator = Validators.Validator.GetAll().FindOne(x => x.Address.ToLower() == scTx.FromAddress.ToLower());
+                        using var send = NodeShutdown.BeginSend();
                         ValidatorService.StopValidating(validator);
                         await TransactionData.AddToPool(scTx);
                         await TransactionData.AddTxToWallet(scTx, true);
@@ -259,6 +263,7 @@ namespace VerifiedXCore.Services
                     }
                     else if (account.IsValidating)
                     {
+                        using var send = NodeShutdown.BeginSend();
                         await TransactionData.AddToPool(scTx);
                         await TransactionData.AddTxToWallet(scTx, true);
                         await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
@@ -266,6 +271,7 @@ namespace VerifiedXCore.Services
                     }
                     else
                     {
+                        using var send = NodeShutdown.BeginSend();
                         await TransactionData.AddToPool(scTx);
                         await TransactionData.AddTxToWallet(scTx, true);
                         await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
@@ -1014,6 +1020,7 @@ namespace VerifiedXCore.Services
                     if (account.IsValidating == true && (account.Balance - (scTx.Fee + scTx.Amount) < ValidatorService.ValidatorRequiredAmount()))
                     {
                         var validator = Validators.Validator.GetAll().FindOne(x => x.Address.ToLower() == scTx.FromAddress.ToLower());
+                        using var send = NodeShutdown.BeginSend();
                         ValidatorService.StopValidating(validator);
                         await TransactionData.AddToPool(scTx);
                         await TransactionData.AddTxToWallet(scTx, true);
@@ -1022,6 +1029,7 @@ namespace VerifiedXCore.Services
                     }
                     else if (account.IsValidating)
                     {
+                        using var send = NodeShutdown.BeginSend();
                         await TransactionData.AddToPool(scTx);
                         await TransactionData.AddTxToWallet(scTx, true);
                         await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
@@ -1029,6 +1037,7 @@ namespace VerifiedXCore.Services
                     }
                     else
                     {
+                        using var send = NodeShutdown.BeginSend();
                         await TransactionData.AddToPool(scTx);
                         await TransactionData.AddTxToWallet(scTx, true);
                         await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
@@ -1130,6 +1139,7 @@ namespace VerifiedXCore.Services
                     if (account.IsValidating == true && (account.Balance - (scTx.Fee + scTx.Amount) < ValidatorService.ValidatorRequiredAmount()))
                     {
                         var validator = Validators.Validator.GetAll().FindOne(x => x.Address.ToLower() == scTx.FromAddress.ToLower());
+                        using var send = NodeShutdown.BeginSend();
                         ValidatorService.StopValidating(validator);
                         await TransactionData.AddToPool(scTx);
                         await TransactionData.AddTxToWallet(scTx, true);
@@ -1138,6 +1148,7 @@ namespace VerifiedXCore.Services
                     }
                     else if (account.IsValidating)
                     {
+                        using var send = NodeShutdown.BeginSend();
                         await TransactionData.AddToPool(scTx);
                         await TransactionData.AddTxToWallet(scTx, true);
                         await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
@@ -1145,6 +1156,7 @@ namespace VerifiedXCore.Services
                     }
                     else
                     {
+                        using var send = NodeShutdown.BeginSend();
                         await TransactionData.AddToPool(scTx);
                         await TransactionData.AddTxToWallet(scTx, true);
                         await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
@@ -1265,6 +1277,7 @@ namespace VerifiedXCore.Services
                     if (account.IsValidating == true && (account.Balance - (scTx.Fee + scTx.Amount) < ValidatorService.ValidatorRequiredAmount()))
                     {
                         var validator = Validators.Validator.GetAll().FindOne(x => x.Address.ToLower() == scTx.FromAddress.ToLower());
+                        using var send = NodeShutdown.BeginSend();
                         ValidatorService.StopValidating(validator);
                         await TransactionData.AddToPool(scTx);
                         await TransactionData.AddTxToWallet(scTx, true);
@@ -1273,6 +1286,7 @@ namespace VerifiedXCore.Services
                     }
                     else if (account.IsValidating)
                     {
+                        using var send = NodeShutdown.BeginSend();
                         await TransactionData.AddToPool(scTx);
                         await TransactionData.AddTxToWallet(scTx, true);
                         await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
@@ -1280,6 +1294,7 @@ namespace VerifiedXCore.Services
                     }
                     else
                     {
+                        using var send = NodeShutdown.BeginSend();
                         await TransactionData.AddToPool(scTx);
                         await TransactionData.AddTxToWallet(scTx, true);
                         await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
@@ -1401,6 +1416,7 @@ namespace VerifiedXCore.Services
                     if (account.IsValidating == true && (account.Balance - (scTx.Fee + scTx.Amount) < ValidatorService.ValidatorRequiredAmount()))
                     {
                         var validator = Validators.Validator.GetAll().FindOne(x => x.Address.ToLower() == scTx.FromAddress.ToLower());
+                        using var send = NodeShutdown.BeginSend();
                         ValidatorService.StopValidating(validator);
                         await TransactionData.AddToPool(scTx);
                         await TransactionData.AddTxToWallet(scTx, true);
@@ -1409,6 +1425,7 @@ namespace VerifiedXCore.Services
                     }
                     else if (account.IsValidating)
                     {
+                        using var send = NodeShutdown.BeginSend();
                         await TransactionData.AddToPool(scTx);
                         await TransactionData.AddTxToWallet(scTx, true);
                         await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
@@ -1416,6 +1433,7 @@ namespace VerifiedXCore.Services
                     }
                     else
                     {
+                        using var send = NodeShutdown.BeginSend();
                         await TransactionData.AddToPool(scTx);
                         await TransactionData.AddTxToWallet(scTx, true);
                         await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
@@ -1537,6 +1555,7 @@ namespace VerifiedXCore.Services
                     if (account.IsValidating == true && (account.Balance - (scTx.Fee + scTx.Amount) < ValidatorService.ValidatorRequiredAmount()))
                     {
                         var validator = Validators.Validator.GetAll().FindOne(x => x.Address.ToLower() == scTx.FromAddress.ToLower());
+                        using var send = NodeShutdown.BeginSend();
                         ValidatorService.StopValidating(validator);
                         await TransactionData.AddToPool(scTx);
                         await TransactionData.AddTxToWallet(scTx, true);
@@ -1545,6 +1564,7 @@ namespace VerifiedXCore.Services
                     }
                     else if (account.IsValidating)
                     {
+                        using var send = NodeShutdown.BeginSend();
                         await TransactionData.AddToPool(scTx);
                         await TransactionData.AddTxToWallet(scTx, true);
                         await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));
@@ -1552,6 +1572,7 @@ namespace VerifiedXCore.Services
                     }
                     else
                     {
+                        using var send = NodeShutdown.BeginSend();
                         await TransactionData.AddToPool(scTx);
                         await TransactionData.AddTxToWallet(scTx, true);
                         await AccountData.UpdateLocalBalance(scTx.FromAddress, (scTx.Fee + scTx.Amount));

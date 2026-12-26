@@ -39,7 +39,7 @@ namespace VerifiedXCore.Tests
         public NftUploadBeaconChoiceTests()
         {
             _dbPath = Path.Combine(Path.GetTempPath(), $"upload_beacons_{Guid.NewGuid():N}.db");
-            DbContext.DB_Beacon = new LiteDatabase(new ConnectionString { Filename = _dbPath, Connection = ConnectionType.Direct });
+            DbContext.DB_Beacon = new TestStore(new ConnectionString { Filename = _dbPath, Connection = ConnectionType.Direct });
             Globals.SelfBeacon = null;
             Globals.Beacons.Clear();
             P2PClient.BeaconConnectTimeout = TimeSpan.FromSeconds(1);

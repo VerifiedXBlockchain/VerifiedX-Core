@@ -22,9 +22,13 @@ namespace VerifiedXCore.Data
 {
     public static class AccountData
     {
-		/// <summary>Null when the wallet is encrypted and not unlocked (NEW-01 follow-up).</summary>
+		/// <summary>
+		/// Null when the wallet is encrypted and not unlocked (NEW-01 follow-up). Returns once the key is on disk, and throws
+		/// <see cref="KeyNotSavedException"/> when it could not be saved: no address is given out for it.
+		/// </summary>
 		public static Account? CreateNewAccount(bool skipSave = false)
         {
+			using var held = skipSave ? null : WalletEncryptionService.HoldForKeySave();
 			Account account = new Account();
 			var accountMade = false;
 			var refused = false;
@@ -55,7 +59,7 @@ namespace VerifiedXCore.Data
 							{
 								// A failure here must end the loop (refuse), not retry forever with new keys.
 								try { sealedOk = WalletEncryptionService.EncryptImportedAccount(account).GetAwaiter().GetResult(); }
-								catch (Exception encEx) { sealedOk = false; ErrorLogUtility.LogError($"Sealing the new key failed: {encEx}", "AccountData.CreateNewAccount()"); }
+								catch (Exception encEx) when (encEx is not KeyNotSavedException) { sealedOk = false; ErrorLogUtility.LogError($"Sealing the new key failed: {encEx}", "AccountData.CreateNewAccount()"); }
 							}
 							if (!sealedOk)
 								refused = true;
@@ -65,7 +69,7 @@ namespace VerifiedXCore.Data
 						accountMade = true;
 					}
 				}
-                catch (Exception ex)
+                catch (Exception ex) when (ex is not KeyNotSavedException) // a disk that does not take the key does not take the next one
                 {
                     ErrorLogUtility.LogError($"Unknown Error: {ex.ToString()}", "AccountData.CreateNewAccount()");
                 }
@@ -166,7 +170,7 @@ namespace VerifiedXCore.Data
                     }
                 }
             }
-            catch (Exception)
+            catch (Exception ex) when (ex is not KeyNotSavedException)
             {
                 //restore failed
                 Console.WriteLine("Account restore failed. Not a valid private key");
@@ -197,7 +201,7 @@ namespace VerifiedXCore.Data
                 if (!await FinishRestore(account, rescanForTx, skipSave))
                     return null; // NEW-01 (follow-up): refused import
             }
-            catch (Exception)
+            catch (Exception ex) when (ex is not KeyNotSavedException)
             {
                 //restore failed
                 Console.WriteLine("Account restore failed. Not a valid private key");
@@ -234,9 +238,13 @@ namespace VerifiedXCore.Data
 
             if(!skipSave)
             {
+                using var held = WalletEncryptionService.HoldForKeySave();
                 var accountCheck = AccountData.GetSingleAccount(account.Address);
                 if (accountCheck != null)
+                {
                     await RestoreSmartContractsForAddress(account.Address);
+                    AddToAccount(accountCheck); // adds nothing: an earlier try may have left it that did not see it on disk
+                }
                 if (accountCheck == null)
                 {
                     // NEW-01 (follow-up): in an encrypted wallet the key is encrypted (and its keystore record saved)
@@ -472,13 +480,9 @@ namespace VerifiedXCore.Data
 
 				await RestoreSmartContractsForAddress(account.Address);
 
-				var accountCheck = AccountData.GetSingleAccount(account.Address);
-				if (accountCheck == null)
-				{
-					AddToAccount(account); //only add if not already in accounts
-				}
+				AddToAccount(account); // only added if not already in accounts, and on disk either way
 			}
-			catch (Exception ex)
+			catch (Exception ex) when (ex is not KeyNotSavedException)
 			{
 				//restore failed
 				Console.WriteLine("Account restore failed. Not a valid private key");
@@ -558,31 +562,22 @@ namespace VerifiedXCore.Data
 			Console.WriteLine("*** Be sure to save private key!                   ***");
 			Console.WriteLine("*** Use your private key to restore account!       ***");
 		}
-		public static void AddToAccount(Account account) => VerifiedXCore.Utilities.SafeTask.Forget(AddToAccountAsync(account), "AccountData.AddToAccount");
-
-		private static async Task AddToAccountAsync(Account account)
+		/// <summary>
+		/// Adds an account that is not in the wallet yet. Returns once it is on disk (<see cref="KeyRows"/>), and throws when it is
+		/// not, also for one that was there: an earlier try may have left it, which was answered with a failure.
+		/// </summary>
+		public static void AddToAccount(Account account) => KeyRows.Save(DbContext.DB_Wallet, () =>
 		{
-			var accountList = GetAccounts();
+			var accountList = DbContext.DB_Wallet.GetCollection<Account>(DbContext.RSRV_ACCOUNTS);
 			// VX-11: dedupe by ADDRESS. The key text can differ for the same key ("0ff…" vs "ff…"), while the
 			// canonical and legacy accounts of one import string are different addresses and must coexist.
-			var accountCheck = accountList.FindOne(x => x.Address == account.Address);
+			if (accountList.FindOne(x => x.Address == account.Address) == null)
+				accountList.Insert(account);
+		});
 
-			//This is checking in the event the user is restoring an account, and not creating a brand new one.
-			if(accountCheck == null)
-            {
-				await accountList.InsertSafeAsync(account);
-     //           if (Globals.IsWalletEncrypted == true)
-     //           {
-					//var result = await WalletEncryptionService.EncryptWallet(account, true);
-     //           }
-            }
-            else
-            {
-				//do nothing as account is already in table. They are attempting to restore a key that already exist.
-            }
-		}
 	public static async Task UpdateLocalBalance(string address, decimal amount)
         {
+		using var step = VerifiedXCore.Services.NodeShutdown.BeginSendStep(null);
 		var accountList = GetAccounts();
 		var localAccount = accountList.FindOne(x => x.Address == address);
 		

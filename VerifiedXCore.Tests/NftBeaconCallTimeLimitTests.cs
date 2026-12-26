@@ -69,7 +69,7 @@ namespace VerifiedXCore.Tests
         public NftBeaconCallTimeLimitTests()
         {
             _dbPath = Path.Combine(Path.GetTempPath(), $"assetqueue_calls_{Guid.NewGuid():N}.db");
-            DbContext.DB_AssetQueue = new LiteDatabase(new ConnectionString { Filename = _dbPath, Connection = ConnectionType.Direct });
+            DbContext.DB_AssetQueue = new TestStore(new ConnectionString { Filename = _dbPath, Connection = ConnectionType.Direct });
             DbContext.DB_AssetQueue.Pragma("UTC_DATE", true);
             _tempRoot = Path.Combine(Path.GetTempPath(), $"assetcalls_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
             Directory.CreateDirectory(_tempRoot);

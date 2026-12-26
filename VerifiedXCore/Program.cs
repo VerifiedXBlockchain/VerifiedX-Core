@@ -109,6 +109,8 @@ namespace VerifiedXCore
             }
 
 
+            NodeShutdown.HandleSignals();
+
             // Start monitoring service if warden_monitoring is enabled
             if (Globals.IsWardenMonitoring)
             {
@@ -138,10 +140,12 @@ namespace VerifiedXCore
 
             var isRestarted = Environment.GetEnvironmentVariable("VFX-Restart", EnvironmentVariableTarget.User);
             var isUpdated = Environment.GetEnvironmentVariable("VFX-Updated", EnvironmentVariableTarget.User);
-            if (isRestarted == "1")
+            if (int.TryParse(isRestarted, out var before) && before > 0)
             {
                 Console.WriteLine("Restarted Detected!");
                 Environment.SetEnvironmentVariable("VFX-Restart", null, EnvironmentVariableTarget.User);
+                // Longer than the one before can take to end. The port below is not enough: which one the node uses is not read yet.
+                if (before > 1) NodeShutdown.WaitForTheOneBefore(before, NodeShutdown.HardLimit + TimeSpan.FromSeconds(30)); // 1: an older build's value
                 bool exit = false;
                 while(!exit)
                 {
@@ -381,6 +385,7 @@ namespace VerifiedXCore
                 await LocalDbSnapshotService.CreateChainSnapshotAsync();
 
             StartupService.StartupDatabase();// initializes databases
+            StoreCheckpoint.StartTimer(); // before anything is rebuilt or restored: a log writer that dies then is seen
 
             if (Globals.VBTCDefaultAssetOnly)
                 _ = NFTAssetFileUtility.AssociateDefaultVBTCLogosForExistingContracts(); //associates default logo with existing vBTC V2 contracts (no beacons)
@@ -448,7 +453,7 @@ namespace VerifiedXCore
                 }
             });
 
-            await DbContext.CheckPoint(); //checkpoints db log files
+            StoreCheckpoint.All(); //checkpoints db log files
 
             // A fast rollback that stopped after removing evidence rows and before removing its blocks: the rows go back and
             // the node is flagged, before a revert or rebuild below and before any block is taken or made.
@@ -465,30 +470,35 @@ namespace VerifiedXCore
                 Console.WriteLine($"[REVERT] Reverting chain to height {revertToHeight.Value}...");
                 try
                 {
-                    var reverted = await SnapshotRestoreUtility.TryRestoreAsync(revertToHeight.Value, askedByOperator: true);
-                    if (reverted)
+                    // Both ways delete the blocks above: what this validator signed for in them is held first, or nothing is done.
+                    var notHeld = rebuildStateRequested || SnapshotRestoreUtility.SlotFor(revertToHeight.Value) != null ? SnapshotRestoreUtility.NotHeldAbove(revertToHeight.Value) : null;
+                    var reverted = notHeld == null && await SnapshotRestoreUtility.TryRestoreAsync(revertToHeight.Value, askedByOperator: true);
+                    if (notHeld != null)
+                    {
+                        Console.WriteLine($"[REVERT] REFUSED: the withdrawal requests and vault re-keys in the blocks above {revertToHeight.Value} that this validator signed for could not be saved ({notHeld}).");
+                        Console.WriteLine($"[REVERT] Nothing was deleted. Check that the disk is healthy and not full, then restart with the same arguments.");
+                    }
+                    else if (reverted)
                     {
                         // Trim blockchain headers to match the reverted block store.
                         var revertBlockchain = Blockchain.GetBlockchain();
                         var deletedHeaders = revertBlockchain?.DeleteManySafe(x => x.Height > revertToHeight.Value) ?? 0;
-                        DbContext.DB_Blockchain.Checkpoint();
+                        StoreCheckpoint.Require(DbContext.DB_Blockchain, StoreCheckpoint.RepairWait);
 
                         Console.WriteLine($"[REVERT] State restored from snapshot at height {revertToHeight.Value} ({deletedHeaders} header(s) trimmed). Continuing normal startup...");
                     }
                     else if (rebuildStateRequested)
                     {
                         Console.WriteLine($"[REVERT] No snapshot covers height {revertToHeight.Value} — rebuildstate passed, running full revert + genesis replay...");
-                        // What the blocks hold for this node's shares and signatures, before they go. If it cannot be held, nothing is removed.
-                        VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.HoldAbove(revertToHeight.Value);
                         StateTreiStatusService.SetRebuildStarted(); // before the blocks go: a crash from here on leaves the node stopped
 
                         var revertBlocks = Block.GetBlocks();
                         var deletedBlocks = revertBlocks.DeleteManySafe(x => x.Height > revertToHeight.Value);
-                        DbContext.DB.Checkpoint();
+                        StoreCheckpoint.Require(DbContext.DB, StoreCheckpoint.RepairWait);
 
                         var revertBlockchain = Blockchain.GetBlockchain();
                         var deletedHeaders = revertBlockchain?.DeleteManySafe(x => x.Height > revertToHeight.Value) ?? 0;
-                        DbContext.DB_Blockchain.Checkpoint();
+                        StoreCheckpoint.Require(DbContext.DB_Blockchain, StoreCheckpoint.RepairWait);
 
                         Console.WriteLine($"[REVERT] Deleted {deletedBlocks} block(s) and {deletedHeaders} header(s) above height {revertToHeight.Value}. Rebuilding state from genesis (this may take a long time)...");
                         var resetResult = await BlockRollbackUtility.ResetTreis();
@@ -643,6 +653,7 @@ namespace VerifiedXCore
                                 }
                             }
                         }
+                        catch (KeyNotSavedException ex) { ConsoleWriterService.Output(ex.Message); }
                         catch (Exception ex)
                         {
                             //bad key
@@ -1138,39 +1149,33 @@ namespace VerifiedXCore
             if (!string.IsNullOrWhiteSpace(command))
             {
                 string commandResult = "";
-                if (command.Contains(","))
+                if (NodeShutdown.Begun)
                 {
-                    var splitCommand = command.Split(',');
-                    commandResult = await BaseCommand.ProcessCommand(splitCommand[0], splitCommand[1]);
+                    Console.WriteLine("The node is closing.");
+                    return;
                 }
-                else
+                try
                 {
-                    commandResult = await BaseCommand.ProcessCommand(command);
+                    if (command.Contains(","))
+                    {
+                        var splitCommand = command.Split(',');
+                        commandResult = await BaseCommand.ProcessCommand(splitCommand[0], splitCommand[1]);
+                    }
+                    else
+                    {
+                        commandResult = await BaseCommand.ProcessCommand(command);
+                    }
                 }
+                catch (KeyNotSavedException ex) { commandResult = $"{ex.Message} Do not use its address."; }
 
 
                 if (commandResult == "_EXIT")
                 {
-                    Globals.StopAllTimers = true;
                     Console.WriteLine("Closing and Exiting Wallet Application.");
-                    while (Globals.TreisUpdating)
-                    {
-                        await Task.Delay(100);
-                        //waiting for treis to stop
-                    }
-
-                    await Settings.InitiateShutdownUpdate();
-                    
-                    // Use exit code 99 to signal intentional user exit to warden
                     if (Globals.IsWardenMonitoring)
-                    {
                         Console.WriteLine("Signaling warden to stop...");
-                        Environment.Exit(99);
-                    }
-                    else
-                    {
-                        Environment.Exit(0);
-                    }
+                    // Use exit code 99 to signal intentional user exit to warden
+                    await NodeShutdown.ExitAsync(Globals.IsWardenMonitoring ? 99 : 0, "exit command");
                 }
 
                 Console.WriteLine(commandResult);
@@ -1278,20 +1283,6 @@ namespace VerifiedXCore
                 else
                     await Task.Delay(10000);
             }
-        }
-
-        #endregion
-
-        #region DB Commits
-        private static void dbCommitCheckTimer_Elapsed(object sender) => VerifiedXCore.Utilities.SafeTask.Forget(dbCommitCheckTimer_ElapsedAsync(sender), "Program.dbCommitCheckTimer_Elapsed");
-
-        private static async Task dbCommitCheckTimer_ElapsedAsync(object sender)
-        {
-            if (Globals.StopAllTimers == false)
-            {
-                await DbContext.CheckPoint();
-            }
-
         }
 
         #endregion

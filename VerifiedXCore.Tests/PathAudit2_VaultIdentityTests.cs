@@ -160,7 +160,7 @@ namespace VerifiedXCore.Tests
                 TransactionType = type,
                 Data = JsonConvert.SerializeObject(new[] { new { Function = function, ContractUID = uid, Data = body, MD5List = "NA" } }),
             };
-            tx.Fee = FeeCalcService.CalculateTXFee(tx);
+            tx.Fee = LedgerIntegrityRules.CanonicalDecimal(FeeCalcService.CalculateTXFee(tx)); // the one spelling taken at every height (the tip here is below where a wallet writes it itself)
             tx.Build();
             tx.Signature = SignatureService.CreateSignature(tx.Hash, _owner.Key, _owner.Pub);
             return tx;

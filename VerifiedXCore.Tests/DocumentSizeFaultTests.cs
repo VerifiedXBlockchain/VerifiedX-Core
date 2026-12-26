@@ -20,7 +20,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void A_document_over_LiteDBs_size_is_a_storage_fault_of_the_apply()
         {
-            using var db = new LiteDatabase($"Filename={_path};Connection=direct");
+            using var db = new TestStore($"Filename={_path};Connection=direct");
             var col = db.GetCollection("big");
             Exception? thrown = null;
             try { col.Insert(new BsonDocument { ["_id"] = 1, ["data"] = new string('x', 17 * 1024 * 1024) }); }

@@ -2154,6 +2154,26 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// A signature is given only once its record is on disk: a node that signed and then lost the record in a power cut would sign another
+        /// change in the same epoch. While the disk does not take it the member that asks is refused, and the same request is signed afterwards.
+        /// </summary>
+        [Fact]
+        public async Task NoRemovalIsSigned_WhileItsRecordIsNotOnDisk()
+        {
+            var casters = new[] { _me, _seed2, _seed3 };
+            Contract(40, new[] { _me, _seed2, _seed3, _gone }, casters);
+            var prior = StoreCheckpoint.DurableWait;
+            var release = StoreCheckpointTests.HoldTheLogWriter(DbContext.DB_vBTC);
+            try
+            {
+                StoreCheckpoint.DurableWait = TimeSpan.FromMilliseconds(200);
+                Assert.Contains("not known to be on disk", Refusal(await Ask("REMOVE", new[] { _gone.Base }, Epoch, 40)));
+            }
+            finally { StoreCheckpoint.DurableWait = prior; release(); }
+            SignedBy(_me, await Ask("REMOVE", new[] { _gone.Base }, Epoch, 40), VbtcbTypedData.RemoveValidatorsDigest(new[] { _gone.Base }, Epoch, 40, 8453, Proxy));
+        }
+
         // ── Newcomers that pick whom they answer ─────────────────────────────────────────────────────────────
 
         /// <summary>Two more incumbents, so the epoch has two seats for the two funded newcomers; the network of all nine.</summary>

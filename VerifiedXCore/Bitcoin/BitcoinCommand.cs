@@ -71,6 +71,7 @@ namespace VerifiedXCore.Bitcoin
                     ? "Private key has been imported!"
                     : "The key was not imported (already present, or the wallet is encrypted and locked).");
             }
+            catch (VerifiedXCore.Data.KeyNotSavedException ex) { Console.WriteLine(ex.Message); }
             catch (Exception ex)
             {
                 Console.WriteLine("The key provided could not be restore. Please check format and ensure key is not incomplete or corrupt.");

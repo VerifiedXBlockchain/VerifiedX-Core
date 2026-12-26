@@ -160,25 +160,7 @@ namespace VerifiedXCore.Services
                 if (!_processExitCasterDepartureRegistered)
                 {
                     _processExitCasterDepartureRegistered = true;
-                    AppDomain.CurrentDomain.ProcessExit += (_, _) =>
-                    {
-                        if (!Globals.IsBlockCaster)
-                            return;
-                        // Bootstrap seeds never auto-depart: a process exit is not a resignation.
-                        // A coordinated seed shutdown must leave the persisted committee intact so
-                        // the next restart resumes under the existing record — only an explicit
-                        // /depart removes a seed from the committee.
-                        if (Globals.IsLocalBootstrapCaster)
-                            return;
-                        // /maintenance: a planned restart keeps the seat (peers hold it for 10 minutes).
-                        if (CasterSeatService.MaintenanceAnnounced)
-                            return;
-                        try
-                        {
-                            CasterDiscoveryService.BroadcastDeparture().GetAwaiter().GetResult();
-                        }
-                        catch { /* best-effort */ }
-                    };
+                    AppDomain.CurrentDomain.ProcessExit += (_, _) => AnnounceDepartureOnExitAsync().GetAwaiter().GetResult();
                 }
 
                 // Give servers a moment to bind their ports before checking reachability
@@ -197,6 +179,36 @@ namespace VerifiedXCore.Services
                 // Send vBTC V2 registration TX in the background after everything is loaded
                 _ = SendVBTCV2RegistrationTx();
             }
+        }
+
+        private static int _departureAnnounced;
+        /// <summary>Test seam: what tells the peers.</summary>
+        internal static Func<Task> BroadcastDeparture = CasterDiscoveryService.BroadcastDeparture;
+
+        /// <summary>This process ends without a notice: its peers keep the seat for its next start.</summary>
+        internal static void KeepSeatOnExit() => Interlocked.Exchange(ref _departureAnnounced, 1);
+
+        /// <summary>
+        /// A caster that ends tells its peers, once: as an exit begins, while the stores its key is read from are open
+        /// (NodeShutdown), or as the process ends for a reason that did not go through one.
+        /// </summary>
+        internal static async Task AnnounceDepartureOnExitAsync()
+        {
+            if (!_processExitCasterDepartureRegistered || !Globals.IsBlockCaster)
+                return;
+            // Bootstrap seeds never auto-depart: a process exit is not a resignation.
+            // A coordinated seed shutdown must leave the persisted committee intact so
+            // the next restart resumes under the existing record — only an explicit
+            // /depart removes a seed from the committee.
+            if (Globals.IsLocalBootstrapCaster)
+                return;
+            // /maintenance: a planned restart keeps the seat (peers hold it for 10 minutes).
+            if (CasterSeatService.MaintenanceAnnounced)
+                return;
+            if (Interlocked.Exchange(ref _departureAnnounced, 1) != 0)
+                return;
+            try { await BroadcastDeparture(); }
+            catch { /* best-effort */ }
         }
 
         /// <summary>
@@ -1087,7 +1099,7 @@ namespace VerifiedXCore.Services
 
                         account.IsValidating = true;
                         var accountTable = AccountData.GetAccounts();
-                        var saveResult = accountTable.UpdateSafe(account);
+                        var saveResult = accountTable.UpdateManySafe(x => new Account { IsValidating = true }, x => x.Id == account.Id) > 0; // what else is in the row may have changed since it was read
 
                         Globals.ValidatorAddress = validator.Address;
                         Globals.ValidatorPublicKey = account.PublicKey;
@@ -1826,7 +1838,7 @@ namespace VerifiedXCore.Services
 
                         account.IsValidating = true;
                         var accountTable = AccountData.GetAccounts();
-                        var saveResult = accountTable.UpdateSafe(account);
+                        var saveResult = accountTable.UpdateManySafe(x => new Account { IsValidating = true }, x => x.Id == account.Id) > 0; // what else is in the row may have changed since it was read
 
                         Globals.ValidatorAddress = validator.Address;
                         Globals.ValidatorPublicKey = account.PublicKey;

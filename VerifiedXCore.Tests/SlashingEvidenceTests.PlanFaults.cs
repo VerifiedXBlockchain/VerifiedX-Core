@@ -132,7 +132,7 @@ namespace VerifiedXCore.Tests
             try
             {
                 Globals.CsReportV3RulesHeight = at;
-                var dead = new LiteDatabase(new MemoryStream());
+                var dead = new TestStore(new MemoryStream());
                 dead.Dispose();
                 Assert.ThrowsAny<Exception>(() => SlashingEvidence.ApplyCorrections(at, "root", dead));   // its rows cannot be read
 

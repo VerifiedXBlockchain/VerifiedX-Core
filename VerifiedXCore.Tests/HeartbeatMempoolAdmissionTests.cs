@@ -198,6 +198,7 @@ namespace VerifiedXCore.Tests
                 remaining -= MempoolEvictionUtility.CalculateTransactionSize(row);
                 Assert.True(pool.UpdateSafe(row), $"free row {i} was not written");
             }
+            TestStores.WaitForThePoolsWrites();
             MempoolEvictionUtility.InvalidateAdmissionStats();
             long Remaining() => Globals.MaxMempoolSizeBytes - MempoolEvictionUtility.GetMempoolStats().sizeBytes;
             Assert.InRange(Remaining(), 0, 300);

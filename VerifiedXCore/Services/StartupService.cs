@@ -137,6 +137,12 @@ namespace VerifiedXCore.Services
         internal static void StartupDatabase()
         {
             ConsoleWriterService.Output("Initializing VerifiedX Database...");
+            if (StoreCheckpoint.DiskFull() is { } full)
+            {
+                Console.WriteLine(full);
+                NodeShutdown.EndProcess(NodeShutdown.StayDownCode);   // nothing is open yet, so there is nothing to close
+                return;
+            }
             DbContext.Initialize();
             // One writer for what this node signs, and a node whose record is missing signs nothing slashable for a while.
             // Every start sets the restart floor pending, with the tip the block store opened at as part of its count tip.
@@ -145,7 +151,7 @@ namespace VerifiedXCore.Services
             // a block, not only once the startup restore attempt runs.
             SnapshotRestoreUtility.RecallStateDestroyed();
             // NEW-01: remove private keys that older builds wrote to the wallet database in plaintext.
-            KeyPersistenceScrub.Run(DbContext.DB_Wallet, GetPathUtility.GetDatabasePath() + DbContext.RSRV_DB_WALLET_NAME);
+            KeyPersistenceScrub.Run(DbContext.DB_Wallet, GetPathUtility.GetDatabasePath() + DbContext.RSRV_DB_WALLET_NAME, DbContext.RebuildWallet);
             var peerDb = Peers.GetAll();
             Globals.BannedIPs = new ConcurrentDictionary<string, Peers>(
                 peerDb.Find(x => x.IsBanned || x.IsPermaBanned).ToArray().ToDictionary(x => x.PeerIP, x => x));
@@ -562,7 +568,17 @@ namespace VerifiedXCore.Services
 
         internal static async Task RunSettingChecks(bool skipStateSync = false)
         {
-            var settings = Settings.GetSettings();
+            Settings? settings = null;
+            try { settings = Settings.GetSettings(); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"The settings could not be read: {ex.Message}", "StartupService.RunSettingChecks"); }
+            // A node whose disk is full ends (StoreCheckpoint), and the restore of the next start would fill it again.
+            if (settings is { CorrectShutdown: false } && !skipStateSync && Globals.LastBlock.Height > 0 && StoreCheckpoint.NoRoomForRestore() is { } noRoom)
+            {
+                ErrorLogUtility.LogError(noRoom, "StartupService.RunSettingChecks");
+                Console.WriteLine(noRoom);
+                await NodeShutdown.ExitAsync(NodeShutdown.StayDownCode, "the disk has no room for a restore");
+                return;
+            }
             if (settings != null)
             {
                 if (!settings.CorrectShutdown)
@@ -608,7 +624,17 @@ namespace VerifiedXCore.Services
                 }
                 
 
-                _ = Settings.InitiateStartupUpdate();
+            }
+
+            // While the file may still say that the last run ended cleanly, a crash of this one would go unseen at the next start.
+            if (settings == null || !await Settings.RecordStartAsync())
+            {
+                // Stopped while it starts: that exit is under way, and nothing is wrong with the disk.
+                if (DbBackgroundWork.CloseRequested) { await NodeShutdown.ExitAsync(0, "stopped while starting"); return; }
+                const string message = "The start of this run could not be written to the settings database, so the node does not start. Check that the disk is not full and that the database folder can be written to, then start it again.";
+                ErrorLogUtility.LogError(message, "StartupService.RunSettingChecks");
+                Console.WriteLine(message);
+                await NodeShutdown.ExitAsync(NodeShutdown.StayDownCode, "the start could not be recorded");
             }
         }
 
@@ -949,7 +975,7 @@ namespace VerifiedXCore.Services
                     }
                 }
 
-                DbContext.DB.Checkpoint();
+                StoreCheckpoint.Try(DbContext.DB);
             }
 
             if(memTxDeleted == true)
@@ -963,8 +989,8 @@ namespace VerifiedXCore.Services
                         var stateTrei = StateData.GetSpecificAccountStateTrei(account.Address);
                         if(stateTrei != null)
                         {
-                            account.Balance = stateTrei.Balance;
-                            accounts.UpdateSafe(account);
+                            var balance = stateTrei.Balance;
+                            accounts.UpdateManySafe(x => new Account { Balance = balance }, x => x.Id == account.Id); // what else is in the row may have changed since it was read
                         }
                     }
                 }
@@ -1401,8 +1427,8 @@ namespace VerifiedXCore.Services
                             var stateRec = stateTrei.FindOne(x => x.Key == account.Address);
                             if (stateRec != null)
                             {
-                                account.Balance = stateRec.Balance;
-                                accounts.UpdateSafe(account);//updating local record with synced state trei
+                                var balance = stateRec.Balance;
+                                accounts.UpdateManySafe(x => new Account { Balance = balance }, x => x.Id == account.Id);//updating local record with synced state trei; what else is in the row may have changed since it was read
                             }
                         }
                     }
@@ -1522,11 +1548,11 @@ namespace VerifiedXCore.Services
 
                                 if (stateRecordCount > 0)
                                 {
-                                    StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
-                                    ConsoleWriterService.Output(
+                                    var recorded = StateTreiStatusService.SetSynced(Globals.LastBlock.Height, StoreCheckpoint.RepairWait); // if not, asked again at the next start
+                                    if (recorded) ConsoleWriterService.Output(
                                         $"[STARTUP] No StateTreiStatus record (first boot after update) — previous shutdown was clean and " +
                                         $"state trie is populated ({stateRecordCount:N0} accounts). Trusting existing state; baseline recorded at height {Globals.LastBlock.Height}.");
-                                    LogUtility.Log(
+                                    if (recorded) LogUtility.Log(
                                         $"[STARTUP] TRUST-ON-UPGRADE: StateTreiStatus baseline recorded at height {Globals.LastBlock.Height} " +
                                         $"({stateRecordCount:N0} state records). Skipping rebuild.",
                                         "StartupService.DownloadBlocksOnStart");
@@ -1563,7 +1589,7 @@ namespace VerifiedXCore.Services
                                 else if (SnapshotRestoreUtility.StateDestroyedByFailedRestore)
                                 {
                                     ConsoleWriterService.Output(
-                                        $"[STARTUP] ERROR: A snapshot restore or state rebuild did not finish after wiping the state. This node will not validate blocks. " +
+                                        $"[STARTUP] ERROR: The state is incomplete after a failed writer, restore or rebuild. This node will not validate blocks. " +
                                         $"Restart it with the 'rebuildstate' argument.");
                                     ErrorLogUtility.LogError(
                                         $"[STARTUP] Snapshot restore to {restoreTarget} failed after wiping the state; block validation is stopped until a rebuild.",
@@ -1628,9 +1654,8 @@ namespace VerifiedXCore.Services
                     // full validation is as trustworthy as a replay — record the baseline now.
                     // (Never overwrites a Failed record: the startup gate resolved that before
                     // block downloads began.)
-                    if (StateTreiStatusService.GetStatus() == null && Globals.LastBlock.Height > 0)
+                    if (StateTreiStatusService.GetStatus() == null && Globals.LastBlock.Height > 0 && StateTreiStatusService.SetSynced(Globals.LastBlock.Height, StoreCheckpoint.RepairWait))
                     {
-                        StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
                         LogUtility.Log(
                             $"[STARTUP] Fresh-synced chain — StateTreiStatus baseline recorded at height {Globals.LastBlock.Height}.",
                             "StartupService.DownloadBlocksOnStart");
@@ -1742,18 +1767,8 @@ namespace VerifiedXCore.Services
                     worldTrei.DeleteAllSafe();  //removes the state trei
                     blockChain.DeleteAllSafe();//remove all blocks
 
-                    try
-                    {
-                        DbContext.DB.Checkpoint();
-                        DbContext.DB_AccountStateTrei.Checkpoint();
-                        DbContext.DB_WorldStateTrei.Checkpoint();
-                        DbContext.DB_Wallet.Checkpoint();
-                        DbContext.DB_Peers.Checkpoint();
-                    }
-                    catch (Exception ex)
-                    {
-                        //error saving from db cache
-                    }
+                    foreach (var store in new[] { DbContext.DB, DbContext.DB_AccountStateTrei, DbContext.DB_WorldStateTrei, DbContext.DB_Wallet, DbContext.DB_Peers })
+                        StoreCheckpoint.Try(store);
                 }
             }
 

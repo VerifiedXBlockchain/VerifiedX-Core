@@ -14,14 +14,9 @@ namespace VerifiedXCore.Tests
         public static void Ensure(string password)
         {
             WalletEncryptionService.ResetPasswordChecks();
-            var prior = Globals.EncryptPassword;
-            var pw = new SecureString();
-            foreach (var c in password) pw.AppendChar(c);
-            Globals.EncryptPassword = pw;
             var account = AccountData.CreateNewAccount(skipSave: true);
-            var ks = WalletEncryptionService.EncryptWallet(account).GetAwaiter().GetResult();
+            var ks = WalletEncryptionService.EncryptWallet(account, password).GetAwaiter().GetResult();
             if (ks != null) Keystore.SaveKeystore(ks);
-            Globals.EncryptPassword = prior;
         }
     }
 }

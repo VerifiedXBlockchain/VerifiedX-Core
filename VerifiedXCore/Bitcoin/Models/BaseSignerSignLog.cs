@@ -30,8 +30,10 @@ namespace VerifiedXCore.Bitcoin.Models
         /// Adds a signed change to the epoch's row. Every change signed in the epoch is kept, not only the last: the plan can
         /// change inside an epoch (it reads balances as they are now), and a signature over an earlier one stays usable
         /// until the nonce moves, so the epoch's change went through if any of them shows on the contract.
+        /// Null once the row is on disk, or why that is not known: the signature is not given then, as a node that lost the row in a
+        /// power cut would sign another change in the same epoch.
         /// </summary>
-        public static void Save(string contract, long epoch, IEnumerable<string> added, IEnumerable<string> removed)
+        public static string? Save(string contract, long epoch, IEnumerable<string> added, IEnumerable<string> removed)
         {
             var key = contract.Trim().ToLowerInvariant();
             var prior = Get(key) is { } row && row.Epoch == epoch ? row : null;
@@ -41,6 +43,7 @@ namespace VerifiedXCore.Bitcoin.Models
                 Added = (prior?.Added ?? Array.Empty<string>()).Concat(added).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
                 Removed = (prior?.Removed ?? Array.Empty<string>()).Concat(removed).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
             });
+            return StoreCheckpoint.OnDisk(DbContext.DB_vBTC);
         }
 
         /// <summary>

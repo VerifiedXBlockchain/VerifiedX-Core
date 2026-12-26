@@ -423,6 +423,7 @@ namespace VerifiedXCore.Data
                 // transaction's data causes happens on every node alike and flags nothing.
                 using var stateWrites = new Extensions.DbExtensions.FailureScope(IsNodeLocalFault, StateCollections());
                 using var walletRecordWrites = new Extensions.DbExtensions.FailureScope(IsWalletRecordFault, DbContext.RSRV_VBTC_V2_CONTRACTS);
+                using var work = new StoreCheckpoint.WorkOnState();
                 // A query a store had no room for in time counts like them, whatever step made it and whoever caught it there.
                 using var refusals = NodeStateFaultException.Watching();
                 bool applied;
@@ -443,7 +444,18 @@ namespace VerifiedXCore.Data
                         Bitcoin.Services.VBTCWithdrawalStoreRebuildService.MarkNeedsStateRebuild(why);
                         try { VerifiedXCore.Services.StateTreiStatusService.SetFailed($"Withdrawal store: {why}."); } catch { }
                     }
+                    // A write that is still open is not saved, nor is what came after it on its thread, though each returned as if it
+                    // were. Also after an apply that threw. The mark is on disk before the exit is asked for: without a snapshot it is
+                    // what tells the next start that writes are missing.
+                    if (work.LeftOpen is { } leftOpen)
+                    {
+                        var why = $"A write to {leftOpen} was neither finished nor undone when block {block.Height} was applied, so not all of the block's state is saved.";
+                        NoteApplyStepFailed(block.Height, new System.IO.IOException(why));
+                        VerifiedXCore.Services.StateTreiStatusService.SetUnfinishedWrite(why);
+                        VerifiedXCore.Services.NodeShutdown.EndStateUnsure($"{why} Start the node again: it restores the state from a snapshot.", restartHelps: true);
+                    }
                 }
+                if (work.LeftOpen != null) return false;
                 if (storeWrites.Count > 0)
                 {
                     NoteApplyStepFailed(block.Height, new System.IO.IOException($"{storeWrites.Count} write(s) to the withdrawal store failed while block {block.Height} was applied."));
@@ -1360,6 +1372,7 @@ namespace VerifiedXCore.Data
             // as UpdateTreis counts the block's own.
             using var stateWrites = new Extensions.DbExtensions.FailureScope(IsNodeLocalFault, StateCollections());
             using var walletRecordWrites = new Extensions.DbExtensions.FailureScope(IsWalletRecordFault, DbContext.RSRV_VBTC_V2_CONTRACTS);
+            using var work = new StoreCheckpoint.WorkOnState();
             using var refusals = NodeStateFaultException.Watching();
             var settlementFaults = 0;
             foreach (var rtx in txList.OrderBy(x => x.ConfirmTimestamp).ThenBy(x => x.Height).ThenBy(x => x.Hash, StringComparer.Ordinal))
@@ -1632,6 +1645,14 @@ namespace VerifiedXCore.Data
                         else StateTreiStatusService.SetIncompleteApply(failure);
                     }
                 }
+            }
+            // As after a block's apply (UpdateTreis): what was settled may not be saved.
+            if (work.LeftOpen is { } leftOpen)
+            {
+                var why = $"A write to {leftOpen} was neither finished nor undone when the reserve transactions due at block {asOf?.Height ?? Globals.LastBlock?.Height} were settled, so not all of the state is saved.";
+                StateTreiStatusService.SetUnfinishedWrite(why);
+                VerifiedXCore.Services.NodeShutdown.EndStateUnsure($"{why} Start the node again: it restores the state from a snapshot.", restartHelps: true);
+                return false;
             }
             var lostWrites = stateWrites.Count + walletRecordWrites.Count + settlementFaults + (refusals.StoreWasFull ? 1 : 0);
             if (lostWrites > 0)

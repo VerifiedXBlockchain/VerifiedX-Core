@@ -116,7 +116,9 @@ namespace VerifiedXCore.Extensions
             try
             {
                 slim = col.GetSlim();
-                await slim.WaitAsync();  // ✅ Returns thread to pool while waiting
+                var turn = slim.WaitAsync();
+                if (!turn.IsCompleted) VerifiedXCore.Data.StoreCheckpoint.WorkOnState.LeavesThread();
+                await turn;  // ✅ Returns thread to pool while waiting
                 // From here the caller may not be waiting (a write it did not await): inside DbBackgroundWork, so closing the
                 // stores waits for it. While a close is under way nothing is written, and that counts as a failed write.
                 if (!VerifiedXCore.Data.DbBackgroundWork.Run(() => Result = cmd()))
@@ -138,7 +140,9 @@ namespace VerifiedXCore.Extensions
             try
             {
                 slim = col.GetSlim();
-                await slim.WaitAsync();  // ✅ Returns thread to pool while waiting
+                var turn = slim.WaitAsync();
+                if (!turn.IsCompleted) VerifiedXCore.Data.StoreCheckpoint.WorkOnState.LeavesThread();
+                await turn;  // ✅ Returns thread to pool while waiting
                 // As above: inside DbBackgroundWork, and a write refused while the stores close counts as failed.
                 if (!VerifiedXCore.Data.DbBackgroundWork.Run(cmd))
                     NoteFailure(col, new ObjectDisposedException("stores", "The stores are closing."));

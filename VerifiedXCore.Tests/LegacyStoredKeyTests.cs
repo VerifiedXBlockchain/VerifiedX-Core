@@ -179,7 +179,7 @@ namespace VerifiedXCore.Tests
             Assert.NotEqual(oldZfx, VerifiedXCore.Privacy.ShieldedHdDerivation.DeriveFromPrivateKey(imported.PrivateKey).ZfxAddress);
 
             var dbPath = Path.Combine(_tempRoot, "privacy_" + Guid.NewGuid().ToString("N") + ".db");
-            using var db = new LiteDB.LiteDatabase(new LiteDB.ConnectionString { Filename = dbPath, Connection = LiteDB.ConnectionType.Direct });
+            using var db = new TestStore(new LiteDB.ConnectionString { Filename = dbPath, Connection = LiteDB.ConnectionType.Direct });
             VerifiedXCore.Privacy.PrivacyDbContext.EnsurePrivacyIndexes(db);
             VerifiedXCore.Privacy.ShieldedWalletService.UpsertFromAccountKey(imported.PrivateKey, imported.Address, "test-password", db);
 

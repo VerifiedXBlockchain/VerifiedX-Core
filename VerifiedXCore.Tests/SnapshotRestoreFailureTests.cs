@@ -182,6 +182,145 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A restore or a rebuild whose last write to one store is not on disk is not marked synced: a node that ended then
+        /// would come back with a state marked whole that lacks it.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ARepairedState_IsNotMarkedSynced_WhileAStoreOwesAWrite(bool restore)
+        {
+            await ChainWithSlotAt45_ThatFailsToReplay();
+            Globals.ValidatorBondHeight = _priorBondHeight;
+            BlockchainData.GetBlocks().DeleteManySafe(x => x.Height > 45);
+            for (long h = 46; h <= 48; h++) AddBlock(h);
+            var (priorDurable, priorRepair) = (StoreCheckpoint.DurableWait, StoreCheckpoint.RepairWait);
+            StoreCheckpoint.DurableWait = StoreCheckpoint.RepairWait = TimeSpan.FromMilliseconds(200);
+            Action? release = null;
+            StateData.ApplyStepForTests = h =>
+            {
+                if (h != 48) return;
+                DbContext.DB_DNR.GetCollection("rows").Insert(new LiteDB.BsonDocument());
+                release = StoreCheckpointTests.HoldTheLogWriter(DbContext.DB_DNR);
+                DbContext.DB_DNR.GetCollection("rows").Insert(new LiteDB.BsonDocument());
+            };
+            try
+            {
+                Assert.False(restore ? await SnapshotRestoreUtility.TryRestoreAsync(48) : await BlockRollbackUtility.ResetTreis());
+                Assert.NotNull(release);
+                Assert.False(StateTreiStatusService.IsSynced());
+            }
+            finally
+            {
+                StateData.ApplyStepForTests = null;
+                (StoreCheckpoint.DurableWait, StoreCheckpoint.RepairWait) = (priorDurable, priorRepair);
+                release?.Invoke();
+            }
+            Assert.True(restore ? await SnapshotRestoreUtility.TryRestoreAsync(48) : await BlockRollbackUtility.ResetTreis());
+            Assert.True(StateTreiStatusService.IsSynced());
+        }
+
+        /// <summary>A restore sets the balance of the wallet's accounts and nothing else: a key sealed while it replays the blocks stays sealed.</summary>
+        [Fact]
+        public async Task ARestore_KeepsWhatElseChangedInAnAccountMeanwhile()
+        {
+            var account = AccountData.CreateNewAccount()!;
+            StateData.GetAccountStateTrei().Insert(new AccountStateTrei { Key = account.Address, Balance = 7M, StateRoot = "root" });
+            await ChainWithSlotAt45_ThatFailsToReplay();
+            Globals.ValidatorBondHeight = _priorBondHeight;
+            BlockchainData.GetBlocks().DeleteManySafe(x => x.Height > 45);
+            for (long h = 46; h <= 48; h++) AddBlock(h);
+            StateData.ApplyStepForTests = h =>
+            {
+                if (h == 47) Assert.Equal(1, AccountData.GetAccounts().UpdateMany(x => new Account { PrivateKey = "sealed", ADNR = "name" }, x => x.Address == account.Address));
+            };
+            try { Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(48)); }
+            finally { StateData.ApplyStepForTests = null; }
+            var row = AccountData.GetSingleAccount(account.Address)!;
+            Assert.Equal((7M, "sealed", "name"), (row.Balance, row.PrivateKey, row.ADNR));
+        }
+
+        /// <summary>
+        /// On a disk that is behind by far longer than a write is usually given, a restore, a rebuild and a rollback wait for it: one
+        /// that gave up after the wipe would leave the node with no state.
+        /// </summary>
+        [Theory]
+        [InlineData("restore")]
+        [InlineData("rebuild")]
+        [InlineData("rollback")]
+        public async Task OnADiskThatIsFarBehind_TheStateIsRepairedAllTheSame(string how)
+        {
+            StateData.GetAccountStateTrei().InsertBulk(Enumerable.Range(0, 3_000).Select(i => new AccountStateTrei { Key = $"xAccount{i}", Balance = i, StateRoot = new string('s', 100) }));
+            await ChainWithSlotAt45_ThatFailsToReplay();
+            Globals.ValidatorBondHeight = _priorBondHeight;
+            BlockchainData.GetBlocks().DeleteManySafe(x => x.Height > 45);
+            for (long h = 46; h <= 48; h++) AddBlock(h);
+            Globals.LastBlock = BlockchainData.GetLastBlock()!;
+            Assert.Null(StoreCheckpoint.AllOnDisk(TimeSpan.FromSeconds(10)));
+            var priorDurable = StoreCheckpoint.DurableWait;
+            StoreCheckpoint.DurableWait = TimeSpan.FromMilliseconds(300);
+            var end = StoreCheckpointTests.SlowDisk.Under(how == "rollback" ? DbContext.DB : DbContext.DB_AccountStateTrei, TimeSpan.Zero, TimeSpan.FromMilliseconds(how == "rollback" ? 300 : 15));
+            try
+            {
+                Assert.True(how switch
+                {
+                    "restore" => await SnapshotRestoreUtility.TryRestoreAsync(48),
+                    "rebuild" => await BlockRollbackUtility.ResetTreis(),
+                    _ => await BlockRollbackUtility.RollbackBlocksFast(2, manageIsResyncing: false),
+                });
+            }
+            finally { StoreCheckpoint.DurableWait = priorDurable; end(); }
+            Assert.False(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+            if (how == "rollback") Assert.Equal(46, BlockchainData.GetHeight());
+            else Assert.True(StateTreiStatusService.IsSynced());
+            if (how == "restore") Assert.Equal(3_000, StateData.GetAccountStateTrei().Count());
+        }
+
+        /// <summary>
+        /// A synced record that is not on disk yet, with a state that is, counts in this process: its stops are lifted. A process that
+        /// ends before the record is there leaves them to the next start, which repairs the state once more.
+        /// </summary>
+        [Fact]
+        public void ASyncedRecordThatIsNotOnDisk_Counts_AndTheNextStartFindsTheStopsOfTheOneBefore()
+        {
+            StateTreiStatusService.SetRebuildStarted();
+            StateTreiStatusService.SetRestoreDestroyed(true);
+            StateTreiStatusService.SetIncompleteApply("test");
+            // The old stops must already be on disk before the writer is held for the new record.
+            Assert.Null(StoreCheckpoint.AllOnDisk(StoreCheckpoint.DurableWait, StateSnapshotService.StateStores.Append(DbContext.DB)));
+            var (priorDurable, files) = (StoreCheckpoint.DurableWait, "");
+            StoreCheckpoint.DurableWait = TimeSpan.FromMilliseconds(200);
+            Action? release = null;
+            WatchedStore.Over(DbContext.DB_AccountStateTrei, (call, collection) =>
+            {
+                if (collection == "state_trei_status" && call is "Upsert" or "Insert") release ??= NodeShutdownTests.HoldTheLogWriter(DbContext.DB_AccountStateTrei);
+            });
+            static (bool, bool, bool, bool) Says(StateTreiStatus x) => (x.IsSynced, x.RestoreDestroyed == true, x.RebuildInProgress == true, x.IncompleteApply == true);
+            try
+            {
+                Assert.True(StateTreiStatusService.SetSynced(7));
+                Assert.NotNull(release);
+                Assert.Equal((true, false, false, false), Says(StateTreiStatusService.GetStatus()!));
+                files = NodeShutdownTests.CopyOfTheFiles();              // a process that ends here
+                Assert.Equal((false, true, true, true), NodeShutdownTests.FromFiles(files, DbContext.RSRV_DB_ASTATE_TREI,
+                    db => Says(db.GetCollection<StateTreiStatus>("state_trei_status").FindOne(x => true))));
+                StateTreiStatusService.SetFailed("another failure");
+                Assert.Equal((false, false, false, false), Says(StateTreiStatusService.GetStatus()!));
+            }
+            finally
+            {
+                StoreCheckpoint.DurableWait = priorDurable;
+                release?.Invoke();
+                if (files != "") System.IO.Directory.Delete(files, true);
+            }
+            Assert.Null(StoreCheckpoint.OnDisk(DbContext.DB_AccountStateTrei));
+            DbContext.CloseDB();
+            DbContext.Initialize();
+            Assert.Equal((false, false, false, false), Says(StateTreiStatusService.GetStatus()!));
+            Assert.Equal("another failure", StateTreiStatusService.GetStatus()!.LastFailureReason);
+        }
+
+        /// <summary>
         /// A restore brings the withdrawal store back as the slot held it: it does not clear a rebuild left unfinished
         /// (blocks stay held until a rebuild finishes).
         /// </summary>

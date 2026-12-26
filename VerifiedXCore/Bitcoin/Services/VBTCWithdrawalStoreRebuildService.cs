@@ -181,6 +181,25 @@ namespace VerifiedXCore.Bitcoin.Services
             }
         }
 
+        /// <summary>Marks the store unfinished, on disk. False when that is not known: the marker is then as it was before.</summary>
+        private static bool BeginUnfinished()
+        {
+            try
+            {
+                var before = GetMeta();
+                if (!SetUnfinished(true)) return false;
+                if (StoreCheckpoint.OnDisk(DbContext.DB_VBTCWithdrawalRequests, StoreCheckpoint.RepairWait) is not { } why) return true;
+                ErrorLogUtility.LogError($"Withdrawal-store rebuild: its marker is not known to be on disk: {why}.", "VBTCWithdrawalStoreRebuildService.BeginUnfinished()");
+                if (before == null) GetMetaDb()?.Delete(1);
+                else GetMetaDb()?.Upsert(before);
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Withdrawal-store rebuild: its marker could not be written: {ex.Message}", "VBTCWithdrawalStoreRebuildService.BeginUnfinished()");
+            }
+            return false;
+        }
+
         /// <summary>
         /// A full state rebuild (ResetTreis) has wiped this store and replayed it from the chain, and finished: a rebuild
         /// of it that did not finish no longer leaves rows unreconciled. (A snapshot restore does not clear it: it brings
@@ -381,7 +400,13 @@ namespace VerifiedXCore.Bitcoin.Services
                     result.Message = "A state rebuild or snapshot restore is running; rebuild the withdrawal store after it.";
                     return result;
                 }
-                await VerifiedXCore.Services.BlockValidatorService.ValidateBlockSemaphore.WaitAsync();
+                // An exit takes this lock for good and then waits for this unit to leave: the wait for it gives way.
+                while (!await VerifiedXCore.Services.BlockValidatorService.ValidateBlockSemaphore.WaitAsync(250))
+                    if (VerifiedXCore.Services.NodeShutdown.Stopping || DbBackgroundWork.CloseRequested)
+                    {
+                        result.Message = "The stores are closing; nothing was changed.";
+                        return result;
+                    }
                 holdingBlocks = true;
                 using var room = StoreRoom.ForABlock();
                 if (StateBeingRewritten())
@@ -394,8 +419,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 // Every write must land: one the storage swallowed (logged, a default returned) leaves the store unfinished.
                 using var storeWrites = new VerifiedXCore.Extensions.DbExtensions.FailureScope(StoreCollections.Append(REBUILD_META_COLLECTION).ToArray());
                 // Before the first row is written: a failure or a stop from here leaves it set until a rebuild (or a state
-                // rebuild or restore) finishes. Not recorded, nothing is written.
-                if (!SetUnfinished(true))
+                // rebuild or restore) finishes. Not recorded on disk, nothing is written.
+                if (!BeginUnfinished())
                 {
                     result.Message = "The withdrawal store's rebuild marker could not be written; nothing was changed.";
                     ErrorLogUtility.LogError(result.Message, "VBTCWithdrawalStoreRebuildService.RebuildFromChainAsync()");
@@ -407,7 +432,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 // (and below, as of that block).
                 using var asApplied = VerifiedXCore.Trillium.ContractReadScope.Suspend();
                 var blocks = BlockchainData.GetBlocks();
-                foreach (var block in blocks.Find(LiteDB.Query.All("Height", LiteDB.Query.Ascending)))
+                foreach (var block in BlocksInOrder.Read(blocks))
                 {
                     if (StateBeingRewritten())
                     {
@@ -417,7 +442,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         ErrorLogUtility.LogError(result.Message, "VBTCWithdrawalStoreRebuildService.RebuildFromChainAsync()");
                         return result;
                     }
-                    if (DbBackgroundWork.CloseRequested)
+                    if (VerifiedXCore.Services.NodeShutdown.Stopping || DbBackgroundWork.CloseRequested)
                     {
                         result.Message = $"Stopped at height {block.Height}: the stores are closing. The store stays unfinished and is rebuilt again.";
                         ErrorLogUtility.LogError(result.Message, "VBTCWithdrawalStoreRebuildService.RebuildFromChainAsync()");
@@ -425,6 +450,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     }
                     result.BlocksScanned++;
                     result.EndHeight = block.Height;
+                    StoreCheckpoint.Step(DbContext.DB_VBTCWithdrawalRequests); // the block lock is held for the whole scan
+                    StoreCheckpoint.Step(DbContext.DB_vBTC);
                     BlockScannedForTests?.Invoke(block.Height);
                     if (FailAtBlockForTests?.Invoke(block.Height) == true) throw new InvalidOperationException("test failure");
 
@@ -482,6 +509,17 @@ namespace VerifiedXCore.Bitcoin.Services
                     result.Errors++;
                     ErrorLogUtility.LogError($"Withdrawal-store rebuild: {storeWrites.Count} write(s) to the store failed; it stays unfinished and is rebuilt again.", "VBTCWithdrawalStoreRebuildService.RebuildFromChainAsync()");
                 }
+                // The marker is in the store of the requests, the cancellations and votes are in another: both are on disk before
+                // it says that the rebuild finished. A node that ended in between would come back with a store marked whole that
+                // lacks a cancellation.
+                void MustBeOnDisk(LiteDB.LiteDatabase? db, string what)
+                {
+                    if (result.Errors > 0 || StoreCheckpoint.OnDisk(db, StoreCheckpoint.RepairWait) is not { } why) return;
+                    result.Errors++;
+                    ErrorLogUtility.LogError($"Withdrawal-store rebuild: {what} not known to be on disk ({why}); it stays unfinished and is rebuilt again.", "VBTCWithdrawalStoreRebuildService.RebuildFromChainAsync()");
+                }
+                MustBeOnDisk(DbContext.DB_vBTC, "its cancellations and votes are");
+                MustBeOnDisk(DbContext.DB_VBTCWithdrawalRequests, "its requests are");
                 var meta = GetMeta() ?? new RebuildMeta();
                 // A row this scan could not write or reconcile may still read open: the store stays unfinished.
                 meta.Unfinished = result.Errors > 0;
@@ -490,6 +528,11 @@ namespace VerifiedXCore.Bitcoin.Services
                 meta.RequestsInserted += result.RequestsInserted;
                 meta.CompletionsApplied += result.CompletionsApplied;
                 GetMetaDb()?.Upsert(meta);
+                if (!meta.Unfinished)
+                {
+                    MustBeOnDisk(DbContext.DB_VBTCWithdrawalRequests, "that it finished is");
+                    if (result.Errors > 0) SetUnfinished(true);
+                }
 
                 result.Success = result.Errors == 0 && !result.StateRebuildNeeded;
                 result.FinishedUtc = TimeUtil.GetTime();

@@ -92,8 +92,6 @@ namespace VerifiedXCore.Privacy
                 log($"Privacy store rebuild FAILED: {message}");
                 return;
             }
-            try { File.WriteAllText(markerPath, $"{DateTime.UtcNow:O} {message}"); }
-            catch (Exception ex) { ErrorLogUtility.LogError($"Privacy rebuild: could not write marker {markerPath}: {ex.Message}", "PrivacyDbRebuildService.EnsureRebuiltOnceAtStartupAsync()"); }
             // The rebuild rewrote the privacy collections outside block application, so every existing state snapshot now
             // holds a privacy store that differs from the live one; a fork recovery restoring one would bring the old pool
             // back, and nothing would rebuild it again. They are marked invalid and are re-taken by full copy from here.
@@ -102,7 +100,15 @@ namespace VerifiedXCore.Privacy
                 Services.StateSnapshotService.InvalidateAbove(-1);
                 log("Privacy store: state snapshots taken before the rebuild were invalidated; new ones are taken from the rebuilt state.");
             }
-            catch (Exception ex) { ErrorLogUtility.LogError($"Privacy rebuild: could not invalidate state snapshots: {ex.Message}", "PrivacyDbRebuildService.EnsureRebuiltOnceAtStartupAsync()"); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Privacy rebuild: could not invalidate state snapshots, so it is done again at the next start: {ex.Message}", "PrivacyDbRebuildService.EnsureRebuiltOnceAtStartupAsync()"); return; }
+            // Last, and only once all of that is on disk: with the marker there, no later start does it again.
+            if (StoreCheckpoint.AllOnDisk(StoreCheckpoint.RepairWait) is { } why)
+            {
+                ErrorLogUtility.LogError($"Privacy rebuild: it is not known to be on disk in full ({why}), so it is done again at the next start.", "PrivacyDbRebuildService.EnsureRebuiltOnceAtStartupAsync()");
+                return;
+            }
+            try { File.WriteAllText(markerPath, $"{DateTime.UtcNow:O} {message}"); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Privacy rebuild: could not write marker {markerPath}: {ex.Message}", "PrivacyDbRebuildService.EnsureRebuiltOnceAtStartupAsync()"); }
             var vfx = ShieldedPoolService.GetState("VFX");
             log($"Privacy store rebuilt in {(DateTime.UtcNow - started).TotalSeconds:F0}s: {message} VFX pool supply {vfx?.TotalShieldedSupply ?? 0M}, commitments {vfx?.TotalCommitments ?? 0}.");
         }
@@ -181,7 +187,7 @@ namespace VerifiedXCore.Privacy
                             continue;
 
                         PrivateTxLedgerService.ApplyPrivacyStore(tx, block, payload, privacyDb);
-                        txCount++;
+                        if (++txCount % 100 == 0) StoreCheckpoint.Step(privacyDb); // no block is applied meanwhile whose step would do it
                     }
                 }
 

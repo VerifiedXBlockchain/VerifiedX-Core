@@ -44,8 +44,46 @@ namespace VerifiedXCore.Utilities
         {
             var status = StateTreiStatusService.GetStatus();
             // A rebuild that never ended (the node stopped mid-replay) left partial state in the same way.
-            if (status != null && !status.IsSynced && (status.RestoreDestroyed == true || status.RebuildInProgress == true))
+            // A store that lost its writer may likewise be missing part of an already stored block.
+            if (status != null && !status.IsSynced && (status.RestoreDestroyed == true || status.RebuildInProgress == true || status.WriterFailed == true))
                 _stateDestroyed = true;
+        }
+
+        /// <summary>
+        /// The snapshot a restore to this height would start from, or null when there is none it may use: the restore is then not
+        /// tried. Also asked at the start, before the disk space a restore needs is asked for.
+        /// </summary>
+        internal static SnapshotManifest? SlotFor(long targetHeight)
+        {
+            // Verified picker: a slot must not only sit at/below the rollback target, its recorded
+            // block hash must match the local block store at that height. This rejects snapshots
+            // taken on a fork branch that ran deeper than the detector's rollback target.
+            var slot = StateSnapshotService.PickVerifiedSlotForRestore(targetHeight);
+            if (slot != null && Refusal(slot.Height, targetHeight) is { } refusal)
+            {
+                ErrorLogUtility.LogError($"[SnapshotRestore] Refused: {refusal}.", "SnapshotRestoreUtility.TryRestoreAsync");
+                return null;
+            }
+            if (slot == null)
+            {
+                LogUtility.Log($"[SnapshotRestore] No usable, anchor-verified snapshot slot at or below height {targetHeight} — caller should fall back to ResetTreis.", "SnapshotRestoreUtility");
+                return null;
+            }
+            return slot;
+        }
+
+        /// <summary>
+        /// Holds what this validator signed for in the blocks above <paramref name="targetHeight"/> (SignedRequestCarry), on disk. Null when
+        /// that is done, or why not: the blocks must not be deleted then.
+        /// </summary>
+        internal static string? NotHeldAbove(long targetHeight)
+        {
+            try { VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.HoldAbove(targetHeight); return null; }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"[SnapshotRestore] The signed-for withdrawal requests in the blocks above {targetHeight} could not be held ({ex.Message}); the blocks stay.", "SnapshotRestoreUtility");
+                return ex.Message;
+            }
         }
 
         /// <summary>
@@ -98,6 +136,8 @@ namespace VerifiedXCore.Utilities
         /// <param name="askedByOperator">The operator asked for it: a record of the state that cannot be read is replaced with the state.</param>
         public static async Task<bool> TryRestoreAsync(long targetHeight, bool manageFlags = true, bool askedByOperator = false)
         {
+            using var stateWork = VerifiedXCore.Services.NodeShutdown.BeginStateWork(); // an exit waits for it, and none begins on the way out
+            if (stateWork == null) return false;
             if (_isRestoreRunning)
             {
                 Console.WriteLine("[SnapshotRestore] BLOCKED: restore already running. Ignoring duplicate request.");
@@ -118,22 +158,7 @@ namespace VerifiedXCore.Utilities
             }
 
             using var room = StoreRoom.ForABlock(); // from the choice of the slot on: a full store is waited for, whatever is read, wiped or replayed
-
-            // Verified picker: a slot must not only sit at/below the rollback target, its recorded
-            // block hash must match the local block store at that height. This rejects snapshots
-            // taken on a fork branch that ran deeper than the detector's rollback target.
-            var slot = StateSnapshotService.PickVerifiedSlotForRestore(targetHeight);
-            if (slot != null && Refusal(slot.Height, targetHeight) is { } refusal)
-            {
-                ErrorLogUtility.LogError($"[SnapshotRestore] Refused: {refusal}.", "SnapshotRestoreUtility.TryRestoreAsync");
-                return false;
-            }
-            if (slot == null)
-            {
-                LogUtility.Log($"[SnapshotRestore] No usable, anchor-verified snapshot slot at or below height {targetHeight} — caller should fall back to ResetTreis.", "SnapshotRestoreUtility");
-                return false;
-            }
-
+            if (SlotFor(targetHeight) is not { } slot) return false;
             _isRestoreRunning = true;
             await VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.WaitUntilStoppedAsync();
             var wasResyncing = Globals.IsResyncing;
@@ -154,12 +179,7 @@ namespace VerifiedXCore.Utilities
                 // whether it signed for them, does not start: the chain stays as it is and the caller tries again. The restore
                 // counts as running by now, so no block is added after they were read and nothing held is let go
                 // (SignedRequestCarry.LetGo).
-                try { VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.HoldAbove(targetHeight); }
-                catch (Exception ex)
-                {
-                    ErrorLogUtility.LogError($"[SnapshotRestore] The signed-for withdrawal requests in the blocks above {targetHeight} could not be held ({ex.Message}); the restore is not started.", "SnapshotRestoreUtility");
-                    return false;
-                }
+                if (NotHeldAbove(targetHeight) != null) return false;
 
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 Console.WriteLine($"[SnapshotRestore] Restoring state from slot {slot.SlotId} (height {slot.Height}) to target height {targetHeight}...");
@@ -198,7 +218,7 @@ namespace VerifiedXCore.Utilities
                 //    canonical replacements. Crash case: target == tip, nothing to delete.
                 var blockStore = Block.GetBlocks();
                 blockStore.DeleteManySafe(x => x.Height > targetHeight);
-                DbContext.DB.Checkpoint();
+                StoreCheckpoint.Require(DbContext.DB, StoreCheckpoint.RepairWait);
                 // Slots and deletion records above the target came from the removed blocks. Dropped now, while the state is
                 // still marked dirty, so no exit from here on leaves them behind a synced status.
                 StateSnapshotService.InvalidateAbove(targetHeight);
@@ -284,6 +304,7 @@ namespace VerifiedXCore.Utilities
                         replayFails++;
                         ErrorLogUtility.LogError($"[SnapshotRestore] Error replaying block {block.Height}: {ex.Message}", "SnapshotRestoreUtility");
                     }
+                    StoreCheckpoint.StepAll();
                 }
 
                 // Every height from the slot to the target must have been replayed: a block missing from the store left a
@@ -309,14 +330,14 @@ namespace VerifiedXCore.Utilities
                 var accounts = AccountData.GetAccounts();
                 foreach (var account in walletAccounts)
                 {
-                    var stateEntry = StateData.GetSpecificAccountStateTrei(account.Address);
-                    account.Balance = stateEntry?.Balance ?? 0M;
-                    accounts.UpdateSafe(account);
+                    // The balance alone: the row was read before the replay, and its key may have been sealed since.
+                    var balance = StateData.GetSpecificAccountStateTrei(account.Address)?.Balance ?? 0M;
+                    accounts.UpdateManySafe(x => new Account { Balance = balance }, x => x.Id == account.Id);
                 }
 
                 // 7) In-memory tip + queue cleanup, then flush everything.
                 BlockRollbackUtility.RefreshInMemoryTip(targetHeight);
-                await DbContext.CheckPoint();
+                StoreCheckpoint.All();
 
                 // A slot holds the attestation and bond tables as they were when it was taken. One taken from a state
                 // that was started at other heights than this release starts them at brings that state back, and
@@ -348,7 +369,8 @@ namespace VerifiedXCore.Utilities
                 }
 
                 // 8) State is verified consistent up to the target (slots above it were invalidated at step 4).
-                StateTreiStatusService.SetSynced(targetHeight);
+                if (!StateTreiStatusService.SetSynced(targetHeight, StoreCheckpoint.RepairWait))
+                    throw new IOException("what was restored is not known to be on disk in full.");
                 // The withdrawal store was wiped, restored and replayed with the rest of the state.
                 VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.StateRestoredFromSnapshot();
 

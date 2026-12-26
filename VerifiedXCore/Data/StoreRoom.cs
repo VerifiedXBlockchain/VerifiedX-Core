@@ -144,6 +144,7 @@ namespace VerifiedXCore.Data
         }
 
         private readonly ILiteEngine _store;
+        internal ILiteEngine EngineForCheckpoint => _store;
         private readonly object _gate = new();
         private readonly Dictionary<string, int> _callers = new(StringComparer.Ordinal); // the rooms each caller's requests hold
         private readonly List<Waiting> _line = new();

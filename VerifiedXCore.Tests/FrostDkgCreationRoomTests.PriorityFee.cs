@@ -572,6 +572,68 @@ namespace VerifiedXCore.Tests
             Assert.Empty(TransactionData.GetPool().Find(t => t.FromAddress == owner.Address));
         }
 
+        /// <summary>
+        /// A stop of the node that comes as the fee enters the pool waits until the owner's wallet shows it as well. One that is to be
+        /// sent after that is not sent at all.
+        /// </summary>
+        [Fact]
+        public async Task AFeeBeingSentAsTheNodeStops_IsInThePoolAndInTheWallet_AndALaterOneIsNotSent()
+        {
+            FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
+            var (owner, late) = (NewKey(), NewKey());
+            Holds(owner.Address, 10M);
+            Holds(late.Address, 10M);
+            AccountData.GetAccounts().InsertSafe(new Account { Address = owner.Address, PublicKey = owner.Pub, PrivateKey = owner.Key.secret.ToString("x"), Balance = 10M });
+            var (priorTimers, priorQuiet) = (Globals.StopAllTimers, NodeShutdown.QuietAfterSends);
+            NodeShutdown.ResetForTests();
+            NodeShutdown.QuietAfterSends = TimeSpan.FromMilliseconds(50);
+            var files = "";
+            using var chain = new Miner(owner.Address);
+            try
+            {
+                Task<bool>? stop = null;
+                var asked = 0;
+                bool Refused()
+                {
+                    using (ExecutionContext.SuppressFlow())
+                        return Task.Run(() =>
+                        {
+                            try { NodeShutdown.BeginSend().Dispose(); return false; }
+                            catch (InvalidOperationException) { return true; }
+                        }).GetAwaiter().GetResult();
+                }
+                var fee = SignedFee(owner);
+                var sending = Task.Run(() => DkgPriorityFee.SendAndWaitAsync(fee, stillWanted: () =>
+                {
+                    if (++asked < 2) return true;                                        // the second time is on the way into the pool
+                    stop = NodeShutdown.CloseAsync("test");
+                    Assert.True(SpinWait.SpinUntil(Refused, 20_000));
+                    return true;
+                }));
+                Assert.True(SpinWait.SpinUntil(() => stop != null || sending.IsCompleted, 30_000));
+                Assert.True(await stop!);
+                files = NodeShutdownTests.CopyOfTheFiles();
+                var hashes = fee.Select(t => t.Hash).OrderBy(h => h).ToList();
+                List<string> In(string file, string collection) => NodeShutdownTests.FromFiles(files, file, db =>
+                    db.GetCollection(collection).FindAll().Select(d => d["Hash"].AsString).Where(hashes.Contains).OrderBy(h => h).ToList());
+                Assert.Equal(hashes, In(DbContext.RSRV_DB_MEMPOOL, DbContext.RSRV_TRANSACTION_POOL));
+                Assert.Equal(hashes, In(DbContext.RSRV_DB_WALLET_NAME, DbContext.RSRV_TRANSACTIONS));
+
+                Assert.False(await DkgPriorityFee.SendAndWaitAsync(SignedFee(late)).WaitAsync(TimeSpan.FromSeconds(30)));
+                Assert.Empty(TransactionData.GetPool().Find(t => t.FromAddress == late.Address));
+                Assert.True(await chain.Until(sending));
+            }
+            finally
+            {
+                NodeShutdown.ResetForTests();
+                NodeShutdown.QuietAfterSends = priorQuiet;
+                Globals.StopAllTimers = priorTimers;
+                TransactionData.GetPool().DeleteManySafe(t => t.FromAddress == late.Address);
+                AccountData.GetAccounts().DeleteManySafe(a => a.Address == owner.Address);
+                try { if (files != "") System.IO.Directory.Delete(files, true); } catch { }
+            }
+        }
+
         /// <summary>A fee an outside signer wrote with the high form of s is the same signature: put in the node's form, it passes as the raw route takes it.</summary>
         [Fact]
         public async Task AFeeSignedWithTheHighFormOfS_IsTakenInTheNodesForm()

@@ -21,7 +21,7 @@ namespace VerifiedXCore.Tests
         public ShieldedAccountKeyIdentityTests()
         {
             _dbPath = Path.Combine(Path.GetTempPath(), "vfx_shielded_identity_" + Guid.NewGuid() + ".db");
-            _db = new LiteDatabase(new ConnectionString { Filename = _dbPath, Connection = ConnectionType.Direct });
+            _db = new TestStore(new ConnectionString { Filename = _dbPath, Connection = ConnectionType.Direct });
             PrivacyDbContext.EnsurePrivacyIndexes(_db);
         }
 

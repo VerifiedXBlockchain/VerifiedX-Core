@@ -185,6 +185,8 @@ namespace VerifiedXCore.Services
                         }
                         return;
                     }
+                    using var held = WalletEncryptionService.HoldPassword();
+                    if (held == null) return;       // the wallet was sealed just now, and what follows it needs the password; the next turn clears it
                     Globals.EncryptPassword.Dispose();
                     Globals.EncryptPassword = new SecureString();
                 }

@@ -41,6 +41,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         {
             VerifiedXCore.Data.StoreRoom.UseStoreRoom(app);
             app.UseBanList();      // a banned address reaches no FROST route (the other servers drop it in UseQuietCutOffBodies)
+            app.UseRequestGate(RequestGate.Side.Peers);
             app.Use(FrostConnectionLimits.TrackRequest);
             app.Use(FrostRequestBodyLimits.Bound);
             // What a body holds is judged before any route parses it (each route reads it itself).
@@ -869,6 +870,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 // The coordinator's start may come here after a copy of it: the address it came from, its signature good, keeps
                                 // a count of failed checks of its own (FrostSignatureChecks.NoteKeyEndpoint).
                                 if (leaderSignedStart) FrostSignatureChecks.NoteKeyEndpoint(alreadyOpen, contentSigner, FrostSignatureChecks.Of(context), atStart: true);
+                                // A repeat may have found the session while the first response still waits for its record.
+                                UsedDkgStartStore.WaitUntilOnDisk();
                                 context.Response.StatusCode = StatusCodes.Status200OK;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new
                                 {
@@ -881,6 +884,14 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // rather than while every other start waits for its place.
                             if (leaderSignedStart && string.IsNullOrEmpty(request.RekeyOf)) FrostSessionStorage.LeaderTicketNow(request.LeaderAddress);
                             if (await AnsweredAsAlreadyOpen()) return;
+                            // Every start is written down, taken or refused. While the log of its store has as much as it may none is
+                            // looked at: "busy", which its coordinator answers with the same start again, as nothing is known of it here.
+                            if (VerifiedXCore.Data.StoreCheckpoint.HasAsMuchAsItMay(VerifiedXCore.Data.DbContext.DB_vBTC))
+                            {
+                                context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = VerifiedXCore.Data.StoreCheckpoint.FarBehind }));
+                                return;
+                            }
                             if (StartStepForTests is { } pastOpenCheck) await pastOpenCheck("past-open-check", request.SessionId);
 
                             // FIND-0013 Fix: Cryptographic signature verification using existing SignatureService
@@ -996,7 +1007,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 // Not one that does not name this validator: it is never taken here, and somebody sending such starts
                                 // on, of attempts this validator sat out, would use up the room its leader's own are kept in.
                                 if (leaderSignedStart && request.ParticipantAddresses.Contains(Globals.ValidatorAddress ?? "") && why != FrostSessionStorage.DkgStartUsedReason && why != FrostSessionStorage.DkgStartsOfLeaderFullReason)
+                                {
                                     FrostSessionStorage.NoteDkgStartAskedForFee(request.SessionId, dkgNow, request.LeaderAddress, contentSigner);
+                                    UsedDkgStartStore.WaitUntilOnDisk();
+                                }
                             }
                             if (dkgLeaderRefusal == FrostSessionStorage.DkgRoomFullReason && leaderSignedStart)
                                 dkgLeaderRefusal = FrostSessionStorage.DkgStartRefusal(DkgSessionsBesideHeld(), dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, countRoom: false, replacesHeld: replacesHeld)
@@ -1180,6 +1194,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = reason, PriorityFeeThatWins = feeThatWins }));
                                 return;
                             }
+                            UsedDkgStartStore.WaitUntilOnDisk();
                             if (takesThePlace != null) LogUtility.Log(takesThePlace, "FrostStartup.DKGStart.Started");
                             if (superseded > 0)
                                 LogUtility.Log($"[FROST] DKG start for {request.SmartContractUID}: leader {request.LeaderAddress} restarted; superseded {superseded} stale session(s).", "FrostStartup.DKGStart.Started");
@@ -2405,8 +2420,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                         // meanwhile. A copy of a message acted on before has nothing left to do.
                         var givenUp = dkgAbortSigner == null ? null : FrostSessionStorage.GiveUpDkgStartAskedForFee(request.SessionId, request.LeaderAddress, dkgAbortSigner, startUnknown);
                         var aborted = givenUp != null && FrostSessionStorage.AbortDkg(givenUp);
-                        if (request.Finished && dkgAbortSigner != null && FrostSessionStorage.GiveBackDkgPlace(request.SessionId, request.LeaderAddress, dkgAbortSigner))
-                            context.Response.Headers[KeptDkgPlace.FreedHeader] = "1";
+                        var freed = request.Finished && dkgAbortSigner != null && FrostSessionStorage.GiveBackDkgPlace(request.SessionId, request.LeaderAddress, dkgAbortSigner);
+                        UsedDkgStartStore.WaitUntilOnDisk();
+                        if (freed) context.Response.Headers[KeptDkgPlace.FreedHeader] = "1";
                         if (aborted) LogUtility.Log($"[FROST] DKG session {request.SessionId} given up by its leader {request.LeaderAddress}.", "FrostStartup.DKGAbort");
                         context.Response.StatusCode = StatusCodes.Status200OK;
                         await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = true, Aborted = aborted }));
@@ -3875,6 +3891,15 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 ErrorLogUtility.LogError($"Invalid signature for backup store from {ownerAddress}", "FrostStartup.BackupStore");
                                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Invalid signature" }));
+                                return;
+                            }
+
+                            // Not while the disk does not keep up, and before the request is noted: its owner's node sends its backups
+                            // again, one that nobody took within minutes and all of them every few hours (FrostKeyBackupService).
+                            if (VerifiedXCore.Data.StoreCheckpoint.IsFarBehind(VerifiedXCore.Data.DbContext.DB_vBTC))
+                            {
+                                context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = VerifiedXCore.Data.StoreCheckpoint.FarBehind }));
                                 return;
                             }
 

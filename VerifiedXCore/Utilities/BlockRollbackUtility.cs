@@ -31,6 +31,8 @@ namespace VerifiedXCore.Utilities
         /// to prevent a premature clear during multi-step recovery operations.</param>
         public static async Task<bool> RollbackBlocks(int numBlocksRollback, bool manageIsResyncing = true)
         {
+            using var stateWork = VerifiedXCore.Services.NodeShutdown.BeginStateWork(); // an exit waits for it, and none begins on the way out
+            if (stateWork == null) return false;
             if (manageIsResyncing)
             {
                 Globals.IsResyncing = true;
@@ -216,6 +218,8 @@ namespace VerifiedXCore.Utilities
         /// <returns>True if rollback succeeded, false otherwise.</returns>
         public static async Task<bool> RollbackBlocksFast(int numBlocksRollback, bool manageIsResyncing = true)
         {
+            using var stateWork = VerifiedXCore.Services.NodeShutdown.BeginStateWork(); // an exit waits for it, and none begins on the way out
+            if (stateWork == null) return false;
             using var room = StoreRoom.ForABlock();
             if (manageIsResyncing)
             {
@@ -396,8 +400,8 @@ namespace VerifiedXCore.Utilities
                 // Step 4: Delete the blocks from the block store
                 var blockStore = Block.GetBlocks();
                 blockStore.DeleteManySafe(x => x.Height > targetHeight);
-                DbContext.DB.Checkpoint();
-                DbContext.DB_AccountStateTrei.Checkpoint();
+                StoreCheckpoint.Require(DbContext.DB, StoreCheckpoint.RepairWait);
+                StoreCheckpoint.Require(DbContext.DB_AccountStateTrei, StoreCheckpoint.RepairWait);
 
                 // Snapshot slots above the target hold state from the removed blocks; keep them out of any restore.
                 try { StateSnapshotService.InvalidateAbove(targetHeight); }
@@ -837,20 +841,20 @@ namespace VerifiedXCore.Utilities
             }
 
             // Checkpoint all touched databases
-            DbContext.DB_AccountStateTrei.Checkpoint();
-            DbContext.DB_WorldStateTrei.Checkpoint();
-            try { DbContext.DB_SmartContractStateTrei.Checkpoint(); } catch { }
-            try { DbContext.DB_DecShopStateTrei.Checkpoint(); } catch { }
-            try { DbContext.DB_TopicTrei.Checkpoint(); } catch { }
-            try { DbContext.DB_Vote.Checkpoint(); } catch { }
-            try { DbContext.DB_DNR.Checkpoint(); } catch { }
-            try { DbContext.DB_Reserve.Checkpoint(); } catch { }
-            try { DbContext.DB_Wallet.Checkpoint(); } catch { }
-            try { DbContext.DB_vBTC?.Checkpoint(); } catch { }
-            try { DbContext.DB_TokenizedWithdrawals?.Checkpoint(); } catch { }
-            try { DbContext.DB_VBTCWithdrawalRequests?.Checkpoint(); } catch { }
-            try { DbContext.DB_BtcAttest?.Checkpoint(); } catch { }
-            try { DbContext.DB_Privacy?.Checkpoint(); } catch { }
+            StoreCheckpoint.Require(DbContext.DB_AccountStateTrei, StoreCheckpoint.RepairWait);
+            StoreCheckpoint.Require(DbContext.DB_WorldStateTrei, StoreCheckpoint.RepairWait);
+            StoreCheckpoint.Try(DbContext.DB_SmartContractStateTrei);
+            StoreCheckpoint.Try(DbContext.DB_DecShopStateTrei);
+            StoreCheckpoint.Try(DbContext.DB_TopicTrei);
+            StoreCheckpoint.Try(DbContext.DB_Vote);
+            StoreCheckpoint.Try(DbContext.DB_DNR);
+            StoreCheckpoint.Try(DbContext.DB_Reserve);
+            StoreCheckpoint.Try(DbContext.DB_Wallet);
+            StoreCheckpoint.Try(DbContext.DB_vBTC);
+            StoreCheckpoint.Try(DbContext.DB_TokenizedWithdrawals);
+            StoreCheckpoint.Try(DbContext.DB_VBTCWithdrawalRequests);
+            StoreCheckpoint.Try(DbContext.DB_BtcAttest);
+            StoreCheckpoint.Try(DbContext.DB_Privacy);
 
             // Withdrawal rows or cancellations left from before (a fork's, say) would be read with the replayed ones: a
             // cancellation left behind kept the replayed chain's own from being recorded, and the withdrawal open here
@@ -877,6 +881,8 @@ namespace VerifiedXCore.Utilities
 
         public static async Task<bool> ResetTreis()
         {
+            using var stateWork = VerifiedXCore.Services.NodeShutdown.BeginStateWork(); // an exit waits for it, and none begins on the way out
+            if (stateWork == null) return false;
             using var room = StoreRoom.ForABlock();
             // RE-ENTRANCY GUARD: If ResetTreis is already running, reject the new request.
             // This prevents the infinite wipe→replay→wipe loop that occurs when TX-validation
@@ -935,8 +941,8 @@ namespace VerifiedXCore.Utilities
                 WipeChainDerivedState();
                 StateWipedForTests?.Invoke();
 
-                DbContext.DB.Checkpoint();
-                try { DbContext.DB_Mempool.Checkpoint(); } catch { }
+                StoreCheckpoint.Require(DbContext.DB, StoreCheckpoint.RepairWait);
+                StoreCheckpoint.Try(DbContext.DB_Mempool);
 
                 Console.WriteLine("[ResetTreis] Step 1 complete — all state databases wiped.");
 
@@ -948,8 +954,7 @@ namespace VerifiedXCore.Utilities
                 var accountList = accounts.FindAll().ToList();
                 foreach (var account in accountList)
                 {
-                    account.Balance = 0M;
-                    accounts.UpdateSafe(account);
+                    accounts.UpdateManySafe(x => new Account { Balance = 0M }, x => x.Id == account.Id); // the balance alone: what else is in the row may have changed since it was read
                 }
 
                 // ═══════════════════════════════════════════════════════════════
@@ -960,11 +965,10 @@ namespace VerifiedXCore.Utilities
                 Console.WriteLine($"[ResetTreis] Step 3: Replaying {totalBlocks:N0} blocks through UpdateTreis...");
                 LogUtility.Log($"[ResetTreis] Step 3: Starting replay of {totalBlocks:N0} blocks.", "BlockRollbackUtility.ResetTreis");
                 
-                // CRITICAL: Stream blocks lazily from LiteDB ordered by height.
+                // CRITICAL: Read the blocks a page at a time, ordered by height (BlocksInOrder).
                 // DO NOT use .FindAll().OrderBy().ToList() — that loads ALL 6.6M blocks into memory
                 // at once, causing OutOfMemory or hour-long delays before the loop even starts.
-                // LiteDB's Query.All("Height", Ascending) returns an IEnumerable that reads one block
-                // at a time from disk, keeping memory usage flat regardless of chain length.
+                // A page is bounded in heights and in size, keeping memory usage flat regardless of chain length.
                 int processedCount = 0;
                 int failCount = 0;
                 int localFaultCount = 0; // the failures caused by this node's own storage, not by the chain
@@ -983,7 +987,7 @@ namespace VerifiedXCore.Utilities
                 // store leaves state that matches no chain. (Other rebuilds keep their own rule.)
                 var liftsRestoreStop = SnapshotRestoreUtility.StateDestroyedByFailedRestore || StateTreiStatusService.GetStatus()?.RestoreDestroyed == true;
 
-                foreach (var block in blockCollection.Find(LiteDB.Query.All("Height", LiteDB.Query.Ascending)))
+                foreach (var block in BlocksInOrder.Read(blockCollection))
                 {
                     if (liftsRestoreStop && block.Height != previousHeight + 1) // from genesis (height 0), then every height
                     {
@@ -1062,6 +1066,7 @@ namespace VerifiedXCore.Utilities
                             localFaultCount++;
                         ErrorLogUtility.LogError($"[ResetTreis] Error replaying block {block.Height}: {ex.Message}", "BlockRollbackUtility.ResetTreis");
                     }
+                    StoreCheckpoint.StepAll();
                 }
 
                 if (liftsRestoreStop && previousHeight < 0)
@@ -1098,15 +1103,8 @@ namespace VerifiedXCore.Utilities
                 foreach (var account in walletAccounts)
                 {
                     var stateEntry = StateData.GetSpecificAccountStateTrei(account.Address);
-                    if (stateEntry != null)
-                    {
-                        account.Balance = stateEntry.Balance;
-                    }
-                    else
-                    {
-                        account.Balance = 0M;
-                    }
-                    accounts.UpdateSafe(account);
+                    var balance = stateEntry?.Balance ?? 0M;
+                    accounts.UpdateManySafe(x => new Account { Balance = balance }, x => x.Id == account.Id);
                 }
 
                 // 4b: Re-populate local TransactionData for wallet addresses
@@ -1137,6 +1135,7 @@ namespace VerifiedXCore.Utilities
                             }
                         }
                         scanCount++;
+                        if (scanCount % 1000 == 0) StoreCheckpoint.Step(DbContext.DB_Wallet);
                         if (scanCount % 100000 == 0)
                         {
                             double pct = (double)scanCount / totalBlocks * 100.0;
@@ -1171,9 +1170,13 @@ namespace VerifiedXCore.Utilities
                 // If the node crashes before this point, the flag stays missing,
                 // and the next startup will detect the dirty state and re-run ResetTreis.
                 // ═══════════════════════════════════════════════════════════════
+                if (failCount == 0 && !StateTreiStatusService.SetSynced(Globals.LastBlock.Height, StoreCheckpoint.RepairWait))
+                {
+                    failCount++;
+                    localFaultCount++; // this node's storage: what was replayed is not known to be on disk in full
+                }
                 if (failCount == 0)
                 {
-                    StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
                     SnapshotRestoreUtility.ClearStateDestroyed();
                     VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.StoreRewrittenFromChain();
                     Console.WriteLine($"[ResetTreis] Step 5: StateTreiStatus set to SYNCED at height {Globals.LastBlock.Height}.");

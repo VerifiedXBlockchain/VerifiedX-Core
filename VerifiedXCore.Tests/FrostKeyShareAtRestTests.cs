@@ -235,7 +235,7 @@ namespace VerifiedXCore.Tests
                 }
             }
 
-            Assert.True(places >= 9, $"found only {places} places that set the wallet password");
+            Assert.True(places >= 8, $"found only {places} places that set the wallet password");
             Assert.Empty(missing);
         }
 

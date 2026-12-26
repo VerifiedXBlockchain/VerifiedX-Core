@@ -567,7 +567,7 @@ namespace VerifiedXCore.Tests
                 SigningRecord.DurableForTests = null;
 
                 var path = GetPathUtility.GetDatabasePath() + DbContext.RSRV_DB_CONFIG;
-                DbContext.DB_Config.Dispose();
+                StoreCheckpoint.Release(DbContext.DB_Config);
                 DbContext.DB_Config = new LiteDB.LiteDatabase(new LiteDB.ConnectionString { Filename = path, Connection = LiteDB.ConnectionType.Direct, ReadOnly = false });
                 var row = Stored()!;
                 Assert.Equal((1L, "attestation", h, h + SigningRecord.RestartFloorBlocks), (row.Raised, row.LastKind, row.LastHeight, row.LastSilencedThrough));

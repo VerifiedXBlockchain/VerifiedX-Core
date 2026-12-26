@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.Mvc;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using VerifiedXCore.Services;
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
 using VerifiedXCore.Models.Privacy;
@@ -333,6 +334,7 @@ namespace VerifiedXCore.Controllers
         [HttpGet("api/stream")]
         public async Task Stream(CancellationToken cancellationToken)
         {
+            RequestGate.NotWaitedFor();     // runs until its reader leaves
             Response.Headers["Content-Type"] = "text/event-stream";
             Response.Headers["Cache-Control"] = "no-cache";
             Response.Headers["Connection"] = "keep-alive";

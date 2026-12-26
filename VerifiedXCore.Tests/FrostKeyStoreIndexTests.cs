@@ -54,7 +54,7 @@ namespace VerifiedXCore.Tests
 
         private static (string Name, string Mode) IndexOf(ILiteQueryable<FrostValidatorKeyStore> query)
         {
-            var index = query.GetPlan()["index"].AsDocument;
+            var index = query.PlanOf()["index"].AsDocument;
             return (index["name"].AsString, index["mode"].AsString);
         }
 

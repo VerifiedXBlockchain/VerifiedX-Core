@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
 using Microsoft.OpenApi.Models;
+using VerifiedXCore.Services;
 using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Models;
 using VerifiedXCore.Models.DST;
@@ -129,6 +130,7 @@ namespace VerifiedXCore
                 return Task.CompletedTask;
             }));
             app.UseQuietCutOffBodies();
+            app.UseRequestGate(RequestGate.Side.Api);
 
             //app.UseElmah();
 

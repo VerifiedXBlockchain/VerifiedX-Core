@@ -628,7 +628,8 @@ namespace VerifiedXCore.Bitcoin.Services
             var priv = KeyParsing.SigningKeyBytesFromStored(account.GetKey);
             if (priv == null) return (null, BaseBridgeAttestationService.ValidatorKeyUnreadable);
             var signature = ValidatorEthKeyService.SignDigestHex(auth.Digest, priv);
-            if (auth.LogKey != null) BaseSignerSignLog.Save(auth.LogKey, auth.Epoch, auth.LogAdded ?? Array.Empty<string>(), auth.LogRemoved ?? Array.Empty<string>());
+            if (auth.LogKey != null && BaseSignerSignLog.Save(auth.LogKey, auth.Epoch, auth.LogAdded ?? Array.Empty<string>(), auth.LogRemoved ?? Array.Empty<string>()) is { } why)
+                return (null, $"The record of this signature is not known to be on disk ({why}); ask again later");
             LogUtility.Log($"[BaseValidatorSync] Signed {auth.Action} of {(req!.TargetAddresses?.Length ?? 0) + (req.RemoveAddresses?.Length ?? 0)} for epoch {auth.Epoch} at admin nonce {auth.AdminNonce}", "BaseValidatorSyncService");
             return (signature, "");
         }

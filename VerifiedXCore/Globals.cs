@@ -2834,7 +2834,13 @@ namespace VerifiedXCore
         public static bool IsCrafting = false;
         public static bool IsResyncing = false;
         public static bool TestURL = false;
-        public static bool StopAllTimers = false;
+        /// <summary>Set for the length of a rollback, restore or resync, and for good once the node is on its way out.</summary>
+        public static bool StopAllTimers
+        {
+            get => _stopAllTimers || Services.NodeShutdown.Begun;
+            set => _stopAllTimers = value;
+        }
+        private static volatile bool _stopAllTimers;
         public static bool DatabaseCorruptionDetected = false;
         public static bool RemoteCraftLock = false;
         public static bool IsChainSynced = false;

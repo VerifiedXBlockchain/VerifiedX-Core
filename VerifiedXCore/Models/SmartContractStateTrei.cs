@@ -330,7 +330,8 @@ namespace VerifiedXCore.Models
 
         /// <summary>
         /// The contracts with these ids, each read as it is asked for. For who reads their code, or waits, between them: a query of the
-        /// state left open meanwhile holds up a block that waits for all of them (DbContext.CheckPoint), and a store has a limited number.
+        /// state left open meanwhile keeps the store's log from being moved, and where the loop goes on on another thread after a wait it
+        /// never ends (see <see cref="BlocksInOrder"/>). A store also takes a limited number of them. One that is gone by its turn is passed over.
         /// </summary>
         internal static IEnumerable<SmartContractStateTrei> OneByOne(IEnumerable<long> ids) =>
             ids.Select(id => GetSCST()?.FindById(id)).Where(contract => contract != null).Select(contract => contract!);

@@ -884,7 +884,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         }
 
         /// <summary>The oldest that was not known here goes first: a participant may pass on what ended attempts that this validator was not in, and must not have a start refused here forgotten by it.</summary>
-        private static void DropOldest(LeadersRefusedStarts of) => UsedDkgStartStore.Delete(Drop(of, Math.Max(0, of.Starts.FindIndex(s => s.Unknown))));
+        private static void DropOldest(LeadersRefusedStarts of) => UsedDkgStartStore.Delete(new[] { Drop(of, Math.Max(0, of.Starts.FindIndex(s => s.Unknown))) });
 
         /// <summary>Drops one from memory and gives its row, for the caller to delete.</summary>
         private static int Drop(LeadersRefusedStarts of, int at)

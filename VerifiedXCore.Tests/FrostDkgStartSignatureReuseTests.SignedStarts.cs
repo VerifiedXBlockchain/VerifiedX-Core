@@ -260,6 +260,23 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The raw creation route's answer. A ceremony it began is waited for: with no validators here it soon fails, but not before the
+        /// route has answered, and an owner may have only one under way.
+        /// </summary>
+        private static async Task<JObject> ExecutedToItsEnd(ExecuteMPCCeremonyRawPayload payload)
+        {
+            var answer = JObject.Parse(await new VBTCController().ExecuteMPCCeremonyRaw(payload));
+            if (!answer["Success"]!.Value<bool>()) return answer;
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            while (VBTCController.HeldCeremony(payload.CeremonyId)!.Status != VerifiedXCore.Bitcoin.Models.CeremonyStatus.Failed)
+            {
+                Assert.True(clock.Elapsed < TimeSpan.FromSeconds(60), "the ceremony did not end");
+                await Task.Delay(5);
+            }
+            return answer;
+        }
+
+        /// <summary>
         /// The raw creation route below the height: Prepare offers the delegation; Execute runs without one as before, takes
         /// one naming the key Prepare made, and refuses one that does not.
         /// </summary>
@@ -280,7 +297,7 @@ namespace VerifiedXCore.Tests
                     ShareDistributionTimestamp = t + 1, ShareDistributionSignature = SignedBy(owner, $"{sessionId}.{owner.Address}.{t + 1}"),
                     DelegationSignature = delegation,
                 };
-                return JObject.Parse(await new VBTCController().ExecuteMPCCeremonyRaw(payload));
+                return await ExecutedToItsEnd(payload);
             }
 
             // Below the height a preparation offers the delegation only while half the store is free.
@@ -325,7 +342,7 @@ namespace VerifiedXCore.Tests
                     ShareDistributionTimestamp = t + 1, ShareDistributionSignature = SignedBy(owner, $"{sessionId}.{owner.Address}.{t + 1}"),
                     DelegationSignature = delegation,
                 };
-                return JObject.Parse(await new VBTCController().ExecuteMPCCeremonyRaw(payload));
+                return await ExecutedToItsEnd(payload);
             }
 
             async Task<JObject> ExecuteWithRetry(string ceremonyId, string delegation, string? retryUid, string? retryDelegation)
@@ -346,7 +363,7 @@ namespace VerifiedXCore.Tests
                         ContractUid = retryUid, DelegationSignature = retryDelegation,
                     } },
                 };
-                return JObject.Parse(await new VBTCController().ExecuteMPCCeremonyRaw(payload));
+                return await ExecutedToItsEnd(payload);
             }
             // A rerun runs under its own UID: the owner delegates that one too, or the request is refused (and the key kept).
             var retried = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.NewContractUid();

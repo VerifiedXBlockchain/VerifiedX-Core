@@ -57,6 +57,7 @@ namespace VerifiedXCore.Data
         }
         public static async Task AddTxToWallet(Transaction transaction, bool subtract = false)
         {
+            using var step = VerifiedXCore.Services.NodeShutdown.BeginSendStep(transaction.Hash);
             var txs = GetAll();
             var txCheck = txs.FindOne(x => x.Hash == transaction.Hash);
             if(txCheck== null)
@@ -345,6 +346,7 @@ namespace VerifiedXCore.Data
         /// </summary>
         public static async Task<string?> SubmitOwnTransaction(Transaction transaction, string balanceAddress, decimal debit)
         {
+            using var send = VerifiedXCore.Services.NodeShutdown.BeginSend();
             if (!await AddToPool(transaction, oneWaitingPerSender: true))
             {
                 var limit = MempoolEvictionUtility.SenderLimitRefusal(transaction);
@@ -364,6 +366,7 @@ namespace VerifiedXCore.Data
         /// </summary>
         public static async Task<string?> SubmitOwnRecover(Transaction transaction)
         {
+            using var send = VerifiedXCore.Services.NodeShutdown.BeginSend();
             if (!await AddToPool(transaction))
                 return "this node's mempool did not take it";
             await AddTxToWallet(transaction, true);
@@ -378,6 +381,7 @@ namespace VerifiedXCore.Data
         /// one put in the pool while this one was being built and checked keeps the nonce.</param>
         public static async Task<bool> AddToPool(Transaction transaction, bool oneWaitingPerSender = false)
         {
+            using var step = VerifiedXCore.Services.NodeShutdown.BeginSendStep(transaction.Hash);
             var TransactionPool = GetPool();
 
             // A block is built only from rated transactions (MempoolSizeUtility). A peer rates what it receives; the
@@ -682,6 +686,60 @@ namespace VerifiedXCore.Data
                 if (verdict != null && !PoolContractReads.WaitsForAnAnswer(verdict)) VerifiedXCore.Trillium.ContractAdmissionReads.NoteRefusedFromPool(received);
             }
             return removed;
+        }
+
+        /// <summary>How many of a block's transactions leave the mempool in one commit.</summary>
+        internal const int MinedInOneCommit = 500;
+
+        /// <summary>Tests: given the hashes each delete is for, right before it, and may throw as the store would.</summary>
+        internal static Action<IReadOnlyList<string>>? DeletingMinedForTests;
+
+        /// <summary>
+        /// Takes a block's transactions out of the mempool, and releases the nullifier claims of those that were in it. In groups:
+        /// a commit writes about 12 pages however little it deletes, so one for each transaction made a full block's 36,000, more
+        /// than a disk takes at once, and the mempool refused what came meanwhile. A group that fails is undone as a whole and
+        /// tried again one by one, so only what cannot be deleted stays; that is logged. Returns how many stayed.
+        /// </summary>
+        internal static int RemoveMined(LiteDB.ILiteCollection<Transaction> mempool, IEnumerable<Transaction> mined)
+        {
+            int Delete(params string[] hashes) => mempool.Command(() =>
+            {
+                DeletingMinedForTests?.Invoke(hashes);
+                return mempool.DeleteMany(HashIn(hashes));
+            });
+            var stayed = new List<string>();
+            foreach (var group in mined.Select(tx => tx.Hash).Where(hash => !string.IsNullOrEmpty(hash)).Distinct(StringComparer.Ordinal).Chunk(MinedInOneCommit))
+            {
+                string[] pooled;
+                try { pooled = PooledOf(mempool, group); }
+                catch (Exception ex)
+                {
+                    ErrorLogUtility.LogError($"The mempool could not be asked for {group.Length} of a block's transactions; they are looked for one by one: {ex.Message}", "TransactionData.RemoveMined()");
+                    pooled = group.Where(hash => { try { return PooledOf(mempool, hash).Length > 0; } catch (Exception) { stayed.Add(hash); return false; } }).ToArray();
+                }
+                if (pooled.Length == 0) continue;
+                if (Delete(pooled) < pooled.Length)
+                    foreach (var hash in pooled)
+                    {
+                        Delete(hash);
+                        try { if (PooledOf(mempool, hash).Length > 0) stayed.Add(hash); }
+                        catch (Exception) { stayed.Add(hash); }
+                    }
+                foreach (var hash in pooled) ReleasePrivateMempoolNullifiersForTx(hash);
+            }
+            if (stayed.Count > 0)
+                ErrorLogUtility.LogError($"{stayed.Count} transaction(s) of a block could not be taken out of the mempool: {string.Join(", ", stayed.Take(10))}{(stayed.Count > 10 ? ", ..." : "")}", "TransactionData.RemoveMined()");
+            return stayed.Count;
+        }
+
+        /// <summary>The mempool's rows with one of these hashes, by its index on them.</summary>
+        internal static LiteDB.BsonExpression HashIn(IEnumerable<string> hashes) => DbQuery.In("Hash", hashes.Select(hash => new LiteDB.BsonValue(hash)));
+
+        // Which of them are in it, letter for letter: the look-up ignores case.
+        private static string[] PooledOf(LiteDB.ILiteCollection<Transaction> mempool, params string[] hashes)
+        {
+            var there = mempool.Query().Where(HashIn(hashes)).Select(x => x.Hash).ToList().ToHashSet(StringComparer.Ordinal);
+            return hashes.Where(there.Contains).ToArray();
         }
 
         private static List<Transaction> RowsIdenticalTo(Transaction received, LiteDB.ILiteCollection<Transaction> mempool) =>
@@ -1908,6 +1966,7 @@ namespace VerifiedXCore.Data
                     if (WasSubmitted(tx)) return (null, false);
                     if (MempoolEvictionUtility.CameInSince(tx, mark)) continue;
                     if (IsPoolConflict(tx)) return ("Transaction conflicts with one already in the mempool.", false);
+                    using var step = VerifiedXCore.Services.NodeShutdown.BeginSendStep(tx.Hash); // begun: a stop waits for what follows of it
                     return MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason) ? (null, true) : ($"Transaction was not admitted to the mempool: {reason}", false);
                 }
             }

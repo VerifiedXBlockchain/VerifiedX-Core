@@ -136,7 +136,7 @@ namespace VerifiedXCore.Tests
         {
             var keptWrong = GiveBackLocksOracle.StopAndTell();
             keptWrong.AddRange(KeptInShortWrongly());
-            try { DbContext.CloseDB(); } catch { }
+            TestStores.CloseAll();
             StateWriteContext.Clear();
             BtcChainRules.OverrideForTests = null;
             BtcAttestRules.DepthOverride = null;

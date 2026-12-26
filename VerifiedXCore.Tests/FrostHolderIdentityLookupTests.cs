@@ -104,7 +104,7 @@ namespace VerifiedXCore.Tests
             Save("ceremony-session-padded", Holder, "  " + paddedKey.ToUpperInvariant() + " ");
             Assert.Equal(Holder, FrostHolderIdentity.For("lookup-vault:4", paddedKey));
             var plan = DbContext.DB_vBTC.GetCollection("rsrv_frost_validator_keys").Query()
-                .Where("TRIM($.GroupPublicKey) = @0", new BsonValue(paddedKey)).GetPlan();
+                .Where("TRIM($.GroupPublicKey) = @0", new BsonValue(paddedKey)).PlanOf();
             Assert.True(plan["index"]["name"].AsString == "GroupKeyTrimmed", plan.ToString());       // found through its index
 
             // Two addresses of this node hold shares of the key: the leader's named signers pick one.

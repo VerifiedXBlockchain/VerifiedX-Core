@@ -268,6 +268,23 @@ namespace VerifiedXCore.Models
 
         #endregion
 
+        /// <summary>
+        /// Saves an account whose key was just made or restored. Returns once it is on disk (<see cref="KeyRows"/>), and throws
+        /// when it is not. One that is there already gets the key wrapped under the new password. A new one that was not saved is
+        /// taken out again: nobody was given its restore code, nor the key of the account that its funds are recovered to.
+        /// </summary>
+        private static void SaveKey(ReserveAccount reserveAccount)
+        {
+            var db = DbContext.DB_Wallet.GetCollection<ReserveAccount>(DbContext.RSRV_RESERVE_ACCOUNTS);
+            var added = false;
+            KeyRows.Save(DbContext.DB_Wallet, () =>
+            {
+                if (db.FindOne(x => x.Address == reserveAccount.Address) is not { } there) { db.Insert(reserveAccount); added = true; return; }
+                reserveAccount.Id = there.Id;
+                if (!db.Update(reserveAccount)) throw new KeyNotSavedException("its row is gone.");
+            }, undo: () => { if (added) db.Delete(reserveAccount.Id); });
+        }
+
         #region Get Reserve Accounts List
         public static List<ReserveAccount>? GetReserveAccounts()
         {
@@ -490,14 +507,14 @@ namespace VerifiedXCore.Models
                     {
                         accountMade = true;
                         //save account here!
-                        SaveReserveAccount(rAccount);
+                        SaveKey(rAccount);
                     }
                     if(verify && verifyRecoAccount && rAccount.Address.StartsWith("xRBX") && skipSave)
                     {
                         accountMade = true;
                     }
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is not KeyNotSavedException)
                 {
                     ErrorLogUtility.LogError($"Unknown Error: {ex.ToString()}", "ReserveAccount.CreateNewReserveAccount()");
                 }
@@ -588,7 +605,7 @@ namespace VerifiedXCore.Models
                         rAccount.IsNetworkProtected = accountStateTrei.RecoveryAccount != null ? true : false;
                     }
 
-                    SaveReserveAccount(rAccount);
+                    SaveKey(rAccount);
                 }
 
                 await AccountData.RestoreSmartContractsForAddress(rAccount.Address);
@@ -601,11 +618,11 @@ namespace VerifiedXCore.Models
                 }
                 if (Globals.IsWalletEncrypted == true)
                 {
-                    await WalletEncryptionService.EncryptWallet(account, true);
+                    await WalletEncryptionService.EncryptWallet(account, Globals.EncryptPassword.ToUnsecureString(), true);
                 }
                 
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not KeyNotSavedException)
             {
                 //restore failed			
                 return null;	
@@ -693,7 +710,7 @@ namespace VerifiedXCore.Models
                         rAccount.LockedBalance = accountStateTrei.LockedBalance;
                     }
 
-                    SaveReserveAccount(rAccount);
+                    SaveKey(rAccount);
                 }
 
                 // NOTE: this previously queried the state trei for rAccount.Address BEFORE the
@@ -711,11 +728,11 @@ namespace VerifiedXCore.Models
                     }
                     if (Globals.IsWalletEncrypted == true)
                     {
-                        await WalletEncryptionService.EncryptWallet(account, true);
+                        await WalletEncryptionService.EncryptWallet(account, Globals.EncryptPassword.ToUnsecureString(), true);
                     }
                 }
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not KeyNotSavedException)
             {
                 //restore failed				
                 Console.WriteLine("Account restore failed. Not a valid private key");

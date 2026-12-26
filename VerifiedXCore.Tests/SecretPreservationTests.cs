@@ -97,7 +97,7 @@ namespace VerifiedXCore.Tests
         }
 
         private static string TempDb() => Path.Combine(Path.GetTempPath(), $"secret_test_{Guid.NewGuid():N}.db");
-        private static LiteDatabase Open(string p) => new LiteDatabase(new ConnectionString { Filename = p, Connection = ConnectionType.Direct });
+        private static LiteDatabase Open(string p) => new TestStore(new ConnectionString { Filename = p, Connection = ConnectionType.Direct });
 
         private void SeedSecrets()
         {

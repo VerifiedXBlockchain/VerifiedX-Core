@@ -670,7 +670,8 @@ namespace VerifiedXCore.Services
         /// Puts what was just written to the config database on disk before anything is signed over it. The vendored LiteDB
         /// (5.0.15) commits a write to its log through a queue a background task drains: an insert has returned before its
         /// pages are written, and a crash or power cut then loses it. A checkpoint waits for that queue, writes the log into
-        /// the data file and flushes it. False when it cannot: the caller then signs nothing.
+        /// the data file and flushes it (StoreCheckpoint, whatever the length of the log). False when it cannot: the caller
+        /// then signs nothing.
         /// </summary>
         internal static bool Durable()
         {
@@ -679,7 +680,7 @@ namespace VerifiedXCore.Services
             {
                 var db = DbContext.DB_Config;
                 if (db == null) return false;
-                db.Checkpoint();
+                StoreCheckpoint.Require(db);
                 return true;
             }
             catch (Exception ex)

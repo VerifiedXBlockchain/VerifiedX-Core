@@ -208,6 +208,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                     ConsoleWriterService.Output(line);
                 }
             }
+            // The blocks are deleted after this. The copies have to survive a stop.
+            if (held > 0 && StoreCheckpoint.OnDisk(DbContext.DB_vBTC, StoreCheckpoint.RepairWait) is { } why)
+                throw new System.IO.IOException($"what is held is not known to be on disk: {why}");
             return held;
         }
 
@@ -366,17 +369,20 @@ namespace VerifiedXCore.Bitcoin.FROST
                 pool.DeleteManySafe(x => x.Hash == tx.Hash); // no block takes it any more: out, so its payment can be booked
             }
 
+            var notNow = false;
             var (ok, why) = heldTooLong ? (false, $"held for more than {ReportAfterSeconds / 3600} hours without being mined") : await TransactionValidatorService.VerifyTX(tx);
             if (ok)
             {
                 // Rated as the pool rates what it takes, or this node would never propose it.
                 tx.TransactionRating = await TransactionRatingService.GetTransactionRating(tx);
-                if (!MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason)) { why = reason; ok = false; }
+                var admission = MempoolEvictionUtility.Admit(tx, pool, out var reason);
+                notNow = admission == MempoolEvictionUtility.Admission.NotNow;
+                if (admission != MempoolEvictionUtility.Admission.Admitted) { why = reason; ok = false; }
             }
             // Not mined again (it is too old, say): where the chain keeps the payment this validator signed for a vault's
             // part, the payment is booked against its requester instead, while the requester still holds what it asked for.
             // The request stays held until every part stands, so a part whose payment is reported later is booked then.
-            if (!ok && await BookAsync(tx) is { Count: > 0 } booked)
+            if (!ok && !notNow && await BookAsync(tx) is { Count: > 0 } booked)
             {
                 put.AddRange(booked.Select(b => b.Hash));
                 row.Attempts++;
@@ -396,7 +402,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             var atStake = $"This validator signed its payment ({paid}), which may be paid while the request's escrow is not debited on this chain.";
             // Neither its age nor the time it was held ends the hold once payments are booked: a request no block takes is booked
             // when its payment is reported, which Bitcoin or a branch may still have to do. Before that height nothing would.
-            if (!VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.Active(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight)
+            if (!notNow && !VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.Active(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight)
                 && (heldTooLong || await TransactionData.IsTxTimestampStale(tx)))
             {
                 if (!LetGo(c, row, () => !Stands())) return;

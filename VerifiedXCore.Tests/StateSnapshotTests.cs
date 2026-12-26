@@ -35,8 +35,8 @@ namespace VerifiedXCore.Tests
         {
             _livePath = Path.Combine(Path.GetTempPath(), $"snap_live_{Guid.NewGuid():N}.db");
             _snapPath = Path.Combine(Path.GetTempPath(), $"snap_store_{Guid.NewGuid():N}.db");
-            _live = new LiteDatabase(new ConnectionString { Filename = _livePath, Connection = ConnectionType.Direct });
-            _snap = new LiteDatabase(new ConnectionString { Filename = _snapPath, Connection = ConnectionType.Direct });
+            _live = new TestStore(new ConnectionString { Filename = _livePath, Connection = ConnectionType.Direct });
+            _snap = new TestStore(new ConnectionString { Filename = _snapPath, Connection = ConnectionType.Direct });
 
             // Every chain-derived source the snapshot spec list reads from:
             DbContext.DB_AccountStateTrei = _live;

@@ -14,6 +14,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// </summary>
         internal static void RestoreKeyCeremonyStarts(long nowSeconds)
         {
+            using var unit = VerifiedXCore.Data.DbBackgroundWork.Enter();       // it writes too, and no request it could be part of is served yet
+            if (!unit.Entered) return;
             try
             {
                 Models.FrostSessionStorage.RestoreDkgStarts(nowSeconds);

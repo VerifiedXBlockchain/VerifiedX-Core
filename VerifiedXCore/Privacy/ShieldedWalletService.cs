@@ -1,3 +1,4 @@
+using VerifiedXCore.Data;
 using LiteDB;
 using VerifiedXCore.Models.Privacy;
 
@@ -91,14 +92,15 @@ namespace VerifiedXCore.Privacy
         /// Creates (or refreshes) the wallet row for a transparent account's key, and a row for each identity earlier
         /// builds could have derived from the key (<see cref="ShieldedHdDerivation.DeriveLegacyIdentities"/>), so notes
         /// paid to them are still scanned and spendable. An existing row keeps its notes and scan state. Returns the
-        /// key's identity.
+        /// key's identity, once the rows are on disk.
         /// </summary>
         public static ShieldedKeyMaterial UpsertFromAccountKey(string accountKeyHex, string transparentSourceAddress, string? password, LiteDatabase? db = null)
         {
             var material = ShieldedHdDerivation.DeriveFromPrivateKey(accountKeyHex);
-            Upsert(CreateFromKeyMaterial(material, transparentSourceAddress, password), db);
-            foreach (var legacy in ShieldedHdDerivation.DeriveLegacyIdentities(accountKeyHex))
-                Upsert(CreateFromKeyMaterial(legacy, transparentSourceAddress, password), db);
+            var target = db ?? PrivacyDbContext.GetPrivacyDb();
+            var rows = ShieldedHdDerivation.DeriveLegacyIdentities(accountKeyHex).Prepend(material)
+                .Select(x => CreateFromKeyMaterial(x, transparentSourceAddress, password)).ToList();
+            KeyRows.Save(target, () => rows.ForEach(row => Upsert(row, target)));
             return material;
         }
 

@@ -28,7 +28,7 @@ namespace VerifiedXCore.Data
         static SemaphoreSlim BlockAddLock = new SemaphoreSlim(1, 1);
 
         #region Initialize Chain
-        internal static async Task InitializeChain()
+        internal static Task InitializeChain()
         {
             var blocks = BlockData.GetBlocks();
             
@@ -52,10 +52,11 @@ namespace VerifiedXCore.Data
                 StateData.CreateGenesisWorldTrei(block);
 
                 // clear mempool
-                await trxPool.DeleteAllSafeAsync();
+                trxPool.DeleteAllSafe(); // not awaited: the commit must run on the thread the transaction began on
 
                 DbContext.Commit();
             }
+            return Task.CompletedTask;
         }
 
         #endregion

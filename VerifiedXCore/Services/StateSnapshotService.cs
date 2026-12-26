@@ -61,6 +61,9 @@ namespace VerifiedXCore.Services
         /// <summary>The collections every snapshot copies (tests).</summary>
         internal static IEnumerable<string> SourceCollectionNames => Specs.Select(s => s.SourceColl);
 
+        /// <summary>The databases that hold the state.</summary>
+        internal static IEnumerable<LiteDatabase> StateStores => Specs.Select(s => s.SourceDb()).OfType<LiteDatabase>().Distinct();
+
         private const string CheckpointCommitmentTag = "fncommit";
 
         /// <summary>
@@ -632,6 +635,12 @@ namespace VerifiedXCore.Services
         /// <summary>The background copy of the slot being retaken, if any (tests wait on it).</summary>
         internal static Task<bool>? RebuildCopy => _rebuild?.Copy;
 
+        /// <summary>
+        /// Held by the background copy for each page it writes: it writes beside the blocks, and the store must not be
+        /// checkpointed (between two blocks) while a page is being written.
+        /// </summary>
+        internal static readonly object SlotWrites = new();
+
         private static bool RebuildIsStale(SlotRebuild rebuild) =>
             rebuild.Generation != Volatile.Read(ref _stateGeneration) || !ReferenceEquals(rebuild.Store, DbContext.DB_Snapshot);
 
@@ -690,7 +699,6 @@ namespace VerifiedXCore.Services
                     if (!CopyInPages(spec, rebuild))
                         return false;
                 }
-                try { rebuild.Store.Checkpoint(); } catch { }
                 BackgroundCopyDoneForTests?.Invoke(rebuild.SlotId);
                 LogUtility.Log($"[Snapshot] Slot {rebuild.SlotId} copied in the background in {sw.ElapsedMilliseconds} ms; the next cycle finishes it.", "StateSnapshotService");
                 return true;
@@ -718,7 +726,8 @@ namespace VerifiedXCore.Services
                 if (RebuildIsStale(rebuild)) return false;
                 var page = Page(after == null ? source.Query() : source.Query().Where(DbQuery.GT("_id", after)));
                 if (page.Count == 0) return true;
-                dest.Insert(page);
+                lock (SlotWrites) dest.Insert(page);
+                StoreCheckpoint.Step(rebuild.Store);
                 after = page[^1]["_id"];
             }
         }
@@ -730,7 +739,8 @@ namespace VerifiedXCore.Services
                 if (RebuildIsStale(rebuild)) return false;
                 var ids = Page(col.Query()).Select(x => x["_id"]).ToArray();
                 if (ids.Length == 0) return true;
-                col.DeleteMany(DbQuery.In("_id", ids));
+                lock (SlotWrites) col.DeleteMany(DbQuery.In("_id", ids));
+                StoreCheckpoint.Step(rebuild.Store);
             }
         }
 
@@ -806,6 +816,7 @@ namespace VerifiedXCore.Services
                 {
                     dest.Insert(batch);
                     batch.Clear();
+                    StoreCheckpoint.Step(DbContext.DB_Snapshot);             // else the log holds the whole copy before it is moved
                 }
             }
             if (batch.Count > 0)
@@ -833,8 +844,12 @@ namespace VerifiedXCore.Services
                     dest.DeleteMany($"$.{spec.KeyField} = @0", ts.Key);
             }
 
+            var written = 0;
             foreach (var doc in source.Find(DbQuery.GT("LastModifiedHeight", sinceHeight)))
+            {
                 dest.Upsert(doc);
+                if (++written % 2000 == 0) StoreCheckpoint.Step(DbContext.DB_Snapshot);
+            }
 
             // Finality votes are pruned from below (Finality.PruneVotesBelow) with no tombstone: a vote the slot holds under
             // the lowest target the source still holds was pruned there, so it goes from the slot too. Otherwise each slot
@@ -895,7 +910,7 @@ namespace VerifiedXCore.Services
 
         private static void TryCheckpoint()
         {
-            try { DbContext.DB_Snapshot?.Checkpoint(); } catch { }
+            lock (SlotWrites) StoreCheckpoint.Try(DbContext.DB_Snapshot);
         }
 
         // ── Restore-side access (used by SnapshotRestoreUtility) ─────────────────────────────
@@ -953,11 +968,13 @@ namespace VerifiedXCore.Services
                     {
                         Write(batch);
                         batch.Clear();
+                        StoreCheckpoint.Step(sourceDb);
                     }
                 }
                 if (batch.Count > 0)
                     Write(batch);
                 if (putBack != null) VBTCContractV2.DropMadeBeside(putBack);
+                StoreCheckpoint.Step(sourceDb);
             }
             return true;
         }

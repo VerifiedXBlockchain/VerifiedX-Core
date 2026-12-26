@@ -28,7 +28,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void EveryCondition_ReadsTheRowsOfTheOneWithTheValueInItsText_ThroughTheSameIndex()
         {
-            using var db = new LiteDatabase(new MemoryStream());
+            using var db = new TestStore(new MemoryStream());
             var rows = db.GetCollection<Row>("rows");
             var names = new[] { "a", "A", "a|b", "it's", "a\"b", "c\\d", "", "\u00e9", "@0", null };
             var rnd = new Random(5);
@@ -47,7 +47,7 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(rows.Count(inText), rows.Count(asParameter));
                 string Read(BsonExpression e)
                 {
-                    var plan = rows.Query().Where(e).GetPlan()["index"];
+                    var plan = rows.Query().Where(e).PlanOf()["index"];
                     return plan["name"].AsString + " " + plan["mode"].AsString.Split('(')[0];
                 }
                 if (read.Add(asParameter.Source)) Assert.Equal(Read(inText), Read(asParameter));          // once a condition: a plan asked for holds a read of the database
@@ -126,7 +126,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void PagesByTheLastIdRead_GiveEveryRowOnce()
         {
-            using var db = new LiteDatabase(new MemoryStream());
+            using var db = new TestStore(new MemoryStream());
             foreach (var (name, ids) in new (string, Func<int, BsonValue>)[]
                 { ("guids", _ => Guid.NewGuid()), ("objects", _ => ObjectId.NewObjectId()), ("longs", i => (long)i * i - 7), ("ints", i => i), ("texts", i => $"id'{i}\"\\") })
             {
@@ -148,7 +148,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void LookingUpManyValues_LeavesNothingBehindForEach()
         {
-            using var db = new LiteDatabase(new MemoryStream());
+            using var db = new TestStore(new MemoryStream());
             var rows = db.GetCollection<Row>("rows");
             rows.EnsureIndex(x => x.Name);
             var tag = Guid.NewGuid().ToString("N");

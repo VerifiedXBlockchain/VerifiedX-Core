@@ -2,6 +2,7 @@
 using VerifiedXCore.Data;
 using VerifiedXCore.BIP39;
 using VerifiedXCore.BIP32;
+using VerifiedXCore.Services;
 using VerifiedXCore.Utilities;
 using System.Text;
 
@@ -28,6 +29,7 @@ namespace VerifiedXCore.Models
 
             public static (bool,string) CreateHDWallet(int amount, BIP39Wordlist wordList, string password = "")
             {
+                using var held = WalletEncryptionService.HoldForKeySave();
                 if (Globals.IsWalletEncrypted)
                     return (false, EncryptedWalletRefusal);
                 var hd = GetHDWalletData();
@@ -54,10 +56,17 @@ namespace VerifiedXCore.Models
                     WalletSeed = myMnemonicSeed
                 };
 
-                hd.InsertSafe(hdw);
+                SaveNew(hd, hdw);
 
                 return (true,myMnemonic);
             }
+
+            /// <summary>
+            /// Saves a wallet that was just made or restored. One that is not known to be on disk is taken out again: its phrase is
+            /// not given out, or its used addresses were not looked for, and the next start would take it for this node's.
+            /// </summary>
+            private static void SaveNew(LiteDB.ILiteCollection<HDWallet> hd, HDWallet hdw) =>
+                KeyRows.Save(DbContext.DB_HD_Wallet, () => hd.Insert(hdw), undo: () => hd.Delete(hdw.Id));
 
             /// <summary>The one spelling a phrase's seed is derived from: NFKD, words split on any whitespace,
             /// lowercased and joined by single spaces. A generated phrase is already in this form.</summary>
@@ -120,9 +129,12 @@ namespace VerifiedXCore.Models
                     WalletSeed = myMnemonicSeed
                 };
 
-                hd.InsertSafe(hdw);
-
-                Globals.HDWallet = true;
+                using (WalletEncryptionService.HoldForKeySave())
+                {
+                    if (Globals.IsWalletEncrypted) return EncryptedWalletRefusal;      // since the look above
+                    SaveNew(hd, hdw);
+                    Globals.HDWallet = true;
+                }
 
                 // Gap-limit scan: previously used addresses are not recoverable from the seed alone,
                 // so probe derivation indices against chain state and restore every active one.
@@ -138,7 +150,7 @@ namespace VerifiedXCore.Models
 
                     // Continue new-address derivation after the last used index.
                     hdw.Nonce = highestActiveIndex + 1;
-                    hd.UpdateSafe(hdw);
+                    KeyRows.SaveChange(DbContext.DB_HD_Wallet, () => hd.Update(hdw));
 
                     scanningOther = otherSeed != null;
                     if (otherSeed != null)
@@ -243,7 +255,7 @@ namespace VerifiedXCore.Models
             {
                 var hd = GetHDWalletData();
                 hdw.Nonce += 1;
-                hd.UpdateSafe(hdw);
+                KeyRows.SaveChange(DbContext.DB_HD_Wallet, () => hd.Update(hdw));
             }
         }
 

@@ -1,6 +1,7 @@
 ﻿using System.Net.Sockets;
 using System.Net;
 using System.Text;
+using VerifiedXCore.Services;
 using VerifiedXCore.P2P;
 using VerifiedXCore.Models.DST;
 using Microsoft.AspNetCore.Http;
@@ -52,7 +53,7 @@ namespace VerifiedXCore.DST
 
                 if (!string.IsNullOrEmpty(payload))
                 {
-                    _ = MessageService.ProcessMessage(payload, endPoint, udpClient);
+                    _ = RequestGate.RunAsync(RequestGate.Side.Peers, () => MessageService.ProcessMessage(payload, endPoint, udpClient));
                 }
             }
             catch (Exception ex)

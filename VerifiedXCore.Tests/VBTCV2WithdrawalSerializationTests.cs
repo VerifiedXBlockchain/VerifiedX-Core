@@ -25,7 +25,7 @@ namespace VerifiedXCore.Tests
         {
             // Point the withdrawal-request collection at an isolated temp DB for this instance.
             _dbPath = Path.Combine(Path.GetTempPath(), $"vbtc_wr_test_{Guid.NewGuid():N}.db");
-            DbContext.DB_VBTCWithdrawalRequests = new LiteDatabase(
+            DbContext.DB_VBTCWithdrawalRequests = new TestStore(
                 new ConnectionString { Filename = _dbPath, Connection = ConnectionType.Direct });
         }
 
