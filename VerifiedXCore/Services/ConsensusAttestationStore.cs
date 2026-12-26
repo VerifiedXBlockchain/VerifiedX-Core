@@ -95,8 +95,10 @@ namespace VerifiedXCore.Services
             }
             EvidenceWatcher.SawSameBlock(height, casterAddress, kept, attestation);
 
-            // The signature checks of a proof are made outside the lock; the kept entry is replaced only if it is still there.
             error = "Duplicate attestation for caster";
+            // The text kept, sent again with no witnesses, says nothing the kept one does not: anyone can send that, and judging the two reads the block.
+            if (string.Equals(kept.Text, attestation.Text, StringComparison.Ordinal) && !(attestation.Proof?.Count > 0)) return false;
+            // The signature checks of a proof are made outside the lock; the kept entry is replaced only if it is still there.
             if (proofCounts == null || ReferenceEquals(kept, attestation) || proofCounts(kept) || !proofCounts(attestation))
                 return false;
             lock (Mut)

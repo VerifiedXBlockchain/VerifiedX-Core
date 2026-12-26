@@ -1,6 +1,7 @@
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
 using VerifiedXCore.Utilities;
+using Newtonsoft.Json;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -65,7 +66,22 @@ namespace VerifiedXCore.Services
         public const string GenesisPrevHash = "GENESIS";
 
         private static readonly object Mut = new object();
-        private static CasterMembershipRecord? _cachedHead;
+
+        /// <summary>
+        /// The newest record. Read and set under <see cref="Mut"/>; whatever changes a stored record sets it after its last
+        /// write, so each change of them is counted here (<see cref="_changes"/>).
+        /// </summary>
+        private static CasterMembershipRecord? _cachedHead
+        {
+            get => _head;
+            set { Volatile.Write(ref _headToRead, null); _head = value; Interlocked.Increment(ref _changes); }
+        }
+        private static CasterMembershipRecord? _head;
+        /// <summary><see cref="_cachedHead"/> for whoever does not hold the lock; null from its change until the lock was given back.</summary>
+        private static CasterMembershipRecord? _headToRead;
+        private static long _changes;
+        /// <summary>Equal while the stored records are the same ones: what was made of them holds as long.</summary>
+        internal static (LiteDB.LiteDatabase? Db, long Change) AsStored => (DbContext.DB_Config, Interlocked.Read(ref _changes));
 
         /// <summary>Marker preventing a caster from signing two different records at the same seq (equivocation).</summary>
         public class SignedSeqMarker
@@ -468,16 +484,26 @@ namespace VerifiedXCore.Services
 
         // ── Reads ────────────────────────────────────────────────────────
 
+        /// <summary>
+        /// This node's newest record. Every signature asks for it, and the lock is held while the signatures of a record anyone
+        /// may announce are checked: so it is read without the lock, except while a change of the records is under way, which is
+        /// seen whole.
+        /// </summary>
         public static CasterMembershipRecord? GetCurrent()
         {
+            if (Volatile.Read(ref _headToRead) is { } head) return head;
+            var inAChange = Monitor.IsEntered(Mut);
             lock (Mut)
             {
-                if (_cachedHead != null) return _cachedHead;
-                var col = Collection();
-                if (col == null) return null;
-                _cachedHead = col.Query().OrderByDescending(x => x.RecordSeq).FirstOrDefault();
-                if (_cachedHead != null)
-                    TryArmFromGenesis(); // Wave 6: first load after boot re-arms cert enforcement
+                if (_cachedHead == null)
+                {
+                    var col = Collection();
+                    if (col == null) return null;
+                    _cachedHead = col.Query().OrderByDescending(x => x.RecordSeq).FirstOrDefault();
+                    if (_cachedHead != null)
+                        TryArmFromGenesis(); // Wave 6: first load after boot re-arms cert enforcement
+                }
+                if (!inAChange) Volatile.Write(ref _headToRead, _cachedHead);
                 return _cachedHead;
             }
         }
@@ -488,6 +514,48 @@ namespace VerifiedXCore.Services
             var col = Collection();
             if (col == null) return new List<CasterMembershipRecord>();
             return col.Query().Where(x => x.RecordSeq > sinceSeq).OrderBy(x => x.RecordSeq).ToList();
+        }
+
+        /// <summary>All stored records as one answer to a peer, as they were after <paramref name="Change"/> changes, and where in it the record of each sequence begins.</summary>
+        private sealed record History(LiteDB.LiteDatabase Db, long Change, byte[] Text, List<(long Seq, int At)> Starts);
+        private static History? _history;
+        private static readonly object HistoryRead = new();
+
+        /// <summary>
+        /// The records with seq &gt; <paramref name="sinceSeq"/> as the UTF-8 text of a <see cref="MembershipRecordResponse"/>, in
+        /// parts to be sent one after the other. Anyone may ask, and as often as they like: the records are read and written out
+        /// once for each change of them, by one asker while the others wait for it, and every answer is sent from that one copy.
+        /// </summary>
+        public static ReadOnlyMemory<byte>[] AnswerSince(long sinceSeq)
+        {
+            var end = Encoding.UTF8.GetBytes("]}");
+            var none = JsonConvert.SerializeObject(new MembershipRecordResponse());
+            if (DbContext.DB_Config is not { } db) return new ReadOnlyMemory<byte>[] { Encoding.UTF8.GetBytes(none) };
+            bool Current(History? h) => h != null && ReferenceEquals(h.Db, db) && h.Change == Interlocked.Read(ref _changes);
+            var history = Volatile.Read(ref _history);
+            if (!Current(history))
+                lock (HistoryRead)
+                    if (!Current(history = _history))
+                    {
+                        var change = Interlocked.Read(ref _changes); // counted before the read: a change made meanwhile has it read again
+                        var records = GetSince(long.MinValue);
+                        var opening = records.Count == 0 ? none : JsonConvert.SerializeObject(new MembershipRecordResponse { HeadSeq = records[^1].RecordSeq });
+                        using var text = new MemoryStream();
+                        text.Write(Encoding.UTF8.GetBytes(opening[..^end.Length]));
+                        var starts = new List<(long, int)>(records.Count);
+                        foreach (var record in records)
+                        {
+                            if (starts.Count > 0) text.WriteByte((byte)',');
+                            starts.Add((record.RecordSeq, (int)text.Length));
+                            text.Write(Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(record)));
+                        }
+                        text.Write(end);
+                        Volatile.Write(ref _history, history = new History(db, change, text.ToArray(), starts));
+                    }
+            var (all, begins) = (history!.Text.AsMemory(), history.Starts);
+            var first = begins.FindIndex(r => r.Seq > sinceSeq);
+            if (first == 0 || begins.Count == 0) return new ReadOnlyMemory<byte>[] { all };
+            return new ReadOnlyMemory<byte>[] { all[..begins[0].At], first < 0 ? end : all[begins[first].At..] };
         }
 
         /// <summary>
