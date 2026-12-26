@@ -87,6 +87,35 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return proof != null && MoveNamed(key, proof.Participants, anyNamedBefore: true) && !MoveNamed(key, proof.Participants, anyNamedBefore: false);
         }
 
+        /// <summary>
+        /// The generation of the key that a move mined at <paramref name="height"/> was to replace, as the state still has it, for a
+        /// move a rewind is about to remove (SignedRequestCarry); -1 when the state cannot say. The first key asked to be moved at that
+        /// height or later: a key made since then was asked for later still.
+        /// </summary>
+        internal static int GenerationMoved(Transaction move, long height)
+        {
+            try { return BtcAttestStore.ScriptRowsForVault(MoveVaultOf(move)).FirstOrDefault(k => k.MoveRequestedAtVfxHeight >= height)?.Generation ?? -1; }
+            catch { return -1; }
+        }
+
+        /// <summary>Whether the chain has a held move: its owner named its set for the vault's key of <paramref name="generation"/> (any key's when that is not known).</summary>
+        internal static bool MoveStands(Transaction move, int generation) =>
+            MoveRequestOf(move) is { } asked && BtcAttestStore.ScriptRowsForVault(asked.Vault).Any(k =>
+                (generation < 0 || k.Generation == generation) && MoveNamedBy(k, asked.To, move.FromAddress, anyNamedBefore: true));
+
+        /// <summary>
+        /// Why a held move is not sent now, or null; and whether it can come no more unless its owner asks again: the key it was for has
+        /// been replaced on this chain, or the owner has named another set for it here, which the held one would take the place of.
+        /// </summary>
+        internal static (string? Why, bool ForGood) HeldMoveWaits(Transaction move, int generation)
+        {
+            if (BtcAttestStore.ScriptRowForVault(MoveVaultOf(move)) is not { } key) return ("its vault is not on this chain yet", false);
+            if (generation >= 0 && key.Generation < generation) return ("the key it was asked for is not on this chain yet", false);
+            if (generation >= 0 && key.Generation > generation) return ("the key it was asked for has been replaced on this chain", true);
+            return key.MoveTo != null && string.Equals(key.MoveRequestedBy, move.FromAddress, StringComparison.Ordinal)
+                ? ("the vault's owner has named other validators for the move on this chain", true) : (null, false);
+        }
+
         /// <summary>The vault a move request names, or null when its data is not one.</summary>
         public static string? MoveVaultOf(Transaction tx) => MoveRequestOf(tx)?.Vault;
 

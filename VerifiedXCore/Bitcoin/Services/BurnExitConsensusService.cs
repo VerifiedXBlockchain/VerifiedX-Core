@@ -759,6 +759,37 @@ namespace VerifiedXCore.Bitcoin.Services
             return true;
         }
 
+        /// <summary>
+        /// Whether a burn waits because it may have been given back on Base: a rewind removed its refund, or its holder's
+        /// cancellation, and this node still holds that (SignedRequestCarry). Until a refund of it is due again here, this caster
+        /// proposes, votes for and sends nothing that pays it: it would be paid twice. Also while what is held cannot be read.
+        /// </summary>
+        private static bool WaitsForItsRefund(ProcessedBurnRecord record, long next)
+        {
+            string why;
+            try
+            {
+                if (RefundReasonFor(record, next) != null || !FROST.SignedRequestCarry.HoldsGivenBack(record.BaseBurnTxHash)) return false;
+                why = "a rewind removed its refund or its cancellation, and it may have been given back on Base";
+            }
+            catch (Exception ex) { why = $"what this node holds over a rewind could not be read: {ex.Message}"; }
+            var wait = NoteShortRound(record, TimeUtil.GetTime());
+            LogUtility.Log($"[BurnExitConsensus] Burn {record.BaseBurnTxHash} is put to no payout ({why}); asked again in {wait} s.", "BurnExitConsensusService");
+            return true;
+        }
+
+        /// <summary>
+        /// Takes up a burn whose refund a rewind removed and that cannot go back as it was signed, for a round on it with new votes.
+        /// Its refund was final, so no caster follows it any more. Read on Base again by its round, as any burn taken up.
+        /// </summary>
+        internal static async Task TakeUpAgain(BridgeBurnRefundRules.Refund refund)
+        {
+            if (!Globals.IsBlockCaster || Tracks(refund.BurnId)) return;
+            var vfxExit = BridgeBurnRefundRules.RefundsAVfxExit(refund.Reason);
+            await HandleDetectedBurn(refund.BurnId, vfxExit ? BurnExitType.VfxPoolUnlock : BurnExitType.BtcExit, "", vfxExit ? "" : refund.Destination,
+                refund.AmountSats / 100_000_000M, refund.Burner, vfxDestinationAddress: vfxExit ? refund.Destination : "");
+        }
+
         /// <summary>How many burns one sweep takes (two waves of rounds): the rest wait for the next sweep, so a sweep ends and the stuck-exit check runs.</summary>
         internal const int MaxRoundsPerSweep = 2 * MaxConcurrentRounds;
         /// <summary>How many of one burner's burns one sweep takes.</summary>
@@ -1207,6 +1238,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
             // From the seats' roles height the burn's attestation is recorded before its round.
             if (await WaitsForItsAttestation(record)) return;
+            if (WaitsForItsRefund(record, VBTCService.NextBlockHeight)) return;
 
             // Step 1: Generate deterministic proposal hash and sign the proposal
             var proposalTimestamp = TimeUtil.GetTime();
@@ -1688,7 +1720,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
                 // Asked again after the wait for the attestation: the chain may have moved meanwhile.
                 next = VBTCService.NextBlockHeight;
-                if (VotesNoLongerFit(record, next)) return;
+                if (VotesNoLongerFit(record, next) || WaitsForItsRefund(record, next)) return;
 
                 if (RefundReasonFor(record, next) is { } refundReason)
                     await ExecuteBurnRefund(record, refundReason);
