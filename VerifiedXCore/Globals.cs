@@ -1935,6 +1935,14 @@ namespace VerifiedXCore
         public static long BtcEventProofHeight = long.MaxValue;
         public const long BtcEventProofTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height (the block being applied) the keys each block writes are folded into the checkpoint set hash as the
+        /// next block starts (Services.CheckpointAccumulator.FoldTo), so a checkpoint reads only the rest of its epoch. Below it
+        /// each checkpoint reads all its epoch's keys. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long CheckpointFoldHeight = long.MaxValue;
+        public const long CheckpointFoldTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height (with CoinsInValueOrderHeight and VaultPinBudgetHeight) matching a waiting withdrawal or exit part to the
         /// vault's kept payments counts for the block's budget (BtcWithdrawals.PinMatchCharge for the request, and one for each kept
         /// payment to its address), and once the budget is spent no more are matched in the block: they wait as held back, and are

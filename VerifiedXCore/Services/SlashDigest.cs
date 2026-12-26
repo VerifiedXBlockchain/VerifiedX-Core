@@ -199,7 +199,7 @@ namespace VerifiedXCore.Services
                 Amount = amount,
                 Source = source,
                 Digest = Next(last?.Digest ?? Initial(), kind, address, height, amount),
-                LastModifiedHeight = StateWriteContext.StampHeight,
+                LastModifiedHeight = StateWriteContext.WriteHeight,
             };
             entries.Insert(entry);
             if (entries.FindById(entry.Id)?.Digest != entry.Digest) throw new NodeStateFaultException($"the slashing digest entry {entry.Id} of block {height} was not written");
