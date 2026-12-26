@@ -20,7 +20,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
         internal ProposalReceipts(long milliseconds) => _allowance = TimeSpan.FromMilliseconds(milliseconds);
 
-        internal async Task<T> Read<T>(Func<Task<T>> read, T pending)
+        internal async Task<T> Read<T>(Func<Task<T>> read, T pending, Action<Task<T>>? timedOut = null)
         {
             var left = _allowance - _waiting.Elapsed;
             if (left <= TimeSpan.Zero || !Slots.Wait(0)) return pending;
@@ -33,6 +33,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 catch (TimeoutException)
                 {
                     VerifiedXCore.Utilities.SafeTask.Forget(task, nameof(ProposalReceipts));
+                    timedOut?.Invoke(task);
                     return pending;
                 }
             }
@@ -71,8 +72,44 @@ namespace VerifiedXCore.Bitcoin.Services
             }, (false, BaseBridgeService.NotYetOnBase));
         }
 
-        internal static async Task<bool?> Legacy(ProposalReceipts? budget, string hash) =>
-            budget == null ? await BaseBridgeService.HasSuccessfulReceiptAsync(hash)
-                : await budget.Read<bool?>(async () => await BaseBridgeService.HasSuccessfulReceiptAsync(hash), null);
+        // Before burn binding, the provider answers for its newest block. This is not a final
+        // receipt. Hand a timed-out read to one later proposal, separately from contract receipts.
+        private readonly record struct LegacyReply(bool? Ok, long ReturnedAt);
+        private static readonly Dictionary<(long Network, int Chain, string Contract, string Hash), Task<LegacyReply>> LateLegacy = new();
+
+        internal static async Task<bool?> Legacy(ProposalReceipts? budget, string hash)
+        {
+            // Admission and block checks always ask the provider directly.
+            if (budget == null) return await BaseBridgeService.HasSuccessfulReceiptAsync(hash);
+
+            var key = (Globals.BaseEvmChainId, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress, hash);
+            Task<LegacyReply>? earlier;
+            lock (LateLegacy)
+            {
+                if (LateLegacy.TryGetValue(key, out earlier))
+                {
+                    if (!earlier.IsCompleted) return null;
+                    LateLegacy.Remove(key);
+                }
+            }
+            if (earlier?.IsCompletedSuccessfully == true)
+            {
+                var reply = await earlier;
+                // Allow the next block and its scheduling delay. Never keep a negative answer.
+                if (reply.Ok == true && Environment.TickCount64 - reply.ReturnedAt < 2L * Globals.BlockTime) return true;
+            }
+
+            var current = await budget.Read(async () =>
+                new LegacyReply(await BaseBridgeService.HasSuccessfulReceiptAsync(hash), Environment.TickCount64),
+                default(LegacyReply), late =>
+                {
+                    lock (LateLegacy)
+                    {
+                        if (LateLegacy.Count >= 1_024) LateLegacy.Clear();
+                        LateLegacy[key] = late;
+                    }
+                });
+            return current.Ok;
+        }
     }
 }
