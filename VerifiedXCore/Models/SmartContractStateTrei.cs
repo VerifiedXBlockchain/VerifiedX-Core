@@ -231,6 +231,17 @@ namespace VerifiedXCore.Models
             return row?.PurchaseKeys?.Count ?? 0;
         }
 
+        /// <summary>Whom a contract is being sold to (null when no sale is in progress) and the purchase key of that sale, read without its ledger; null when there is no contract.</summary>
+        internal static (string? Buyer, string? Key)? GetSale(string smartContractUID)
+        {
+            var scs = GetSCST();
+            if (scs == null || smartContractUID == null) return null;
+            var row = scs.Query().Where(x => x.SmartContractUID == smartContractUID).OrderBy(x => x.Id)
+                .Select(x => new { x.IsLocked, x.NextOwner, x.SaleKey }).FirstOrDefault();
+            if (row == null) return null;
+            return row.IsLocked ? (row.NextOwner, row.SaleKey) : (null, null);
+        }
+
         /// <summary>Where the contract's files are and their checksums (nulls when there is no contract), read without its ledger.</summary>
         public static (string? Locators, string? MD5List) GetAssetSources(string smartContractUID)
         {

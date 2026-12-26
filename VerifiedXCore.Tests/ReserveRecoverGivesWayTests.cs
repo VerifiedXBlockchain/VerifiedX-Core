@@ -176,6 +176,27 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Sorted(recover), Pooled());
         }
 
+        /// <summary>It is in the pool and goes out: a read of the pool that fails right after the insert does not make the answer "not sent", nor a peer's.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ARecoverThatWaits_IsAnsweredAsSent_WhenThePoolCanNotBeReadRightAfterItsInsert(bool raw)
+        {
+            var recover = Recover(0);
+            MempoolEvictionUtility.BeforeGivingWayForTests = () => throw new IOException("the pool can not be read");
+            try
+            {
+                if (raw)
+                    Assert.Contains("\"Result\":\"Success\"", await new VerifiedXCore.Controllers.TXV1Controller().SendRawTransaction(
+                        JsonConvert.SerializeObject(recover).Replace(JsonConvert.ToString(recover.Data), recover.Data)));
+                else
+                    Assert.True(await PeerTakes(recover));
+            }
+            finally { MempoolEvictionUtility.BeforeGivingWayForTests = null; }
+
+            Assert.Equal(Sorted(recover), Pooled());
+        }
+
         [Fact]
         public async Task OnceARecoverWaits_ANewSendOfItsReserve_IsRefused()
         {
@@ -269,6 +290,23 @@ namespace VerifiedXCore.Tests
             Assert.True(await PeerTakes(fresh));
 
             Assert.Equal(Sorted(fresh), Pooled());
+        }
+
+        /// <summary>No block takes a Recover() signed more than ten minutes ago: its reserve's next transaction is taken beside it, by a peer and on the raw route.</summary>
+        [Theory]
+        [InlineData(700, true)]
+        [InlineData(500, false)]
+        public async Task AWaitingRecoverPastItsTime_KeepsNoOtherTransactionOfItsReserveOut(int signedSecondsAgo, bool taken)
+        {
+            var recover = Recover(0, signedAt: TimeUtil.GetTime() - signedSecondsAgo);
+            Waiting(recover);
+            var (atAPeer, raw) = (ReserveSend(1), ReserveSend(2, 0.0002M));
+
+            Assert.Equal(taken, await PeerTakes(atAPeer));
+            var answer = await new VerifiedXCore.Controllers.TXV1Controller().SendRawTransaction(JsonConvert.SerializeObject(raw));
+
+            Assert.Contains(taken ? "\"Result\":\"Success\"" : "\"Result\":\"Fail\"", answer);
+            Assert.Equal(taken ? Sorted(recover, atAPeer, raw) : Sorted(recover), Pooled());
         }
 
         [Fact]

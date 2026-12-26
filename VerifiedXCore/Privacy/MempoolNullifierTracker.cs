@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
+using VerifiedXCore.Models.Privacy;
 
 namespace VerifiedXCore.Privacy
 {
@@ -38,13 +39,38 @@ namespace VerifiedXCore.Privacy
         /// </summary>
         public static void ReleaseClaimsIfNotPooled(string? txHash)
         {
-            if (string.IsNullOrEmpty(txHash)) return;
+            if (string.IsNullOrEmpty(txHash) || !ClaimedAtUtc.ContainsKey(txHash)) return;
             try
             {
-                if (VerifiedXCore.Data.TransactionData.GetPool().FindOne(x => x.Hash == txHash) == null)
-                    ReleaseClaimsForTxHash(txHash);
+                // Under the lock an insert claims under (ClaimForPool): another copy of it that goes in now keeps its claims.
+                lock (VerifiedXCore.Utilities.MempoolEvictionUtility.AdmitLock)
+                    if (VerifiedXCore.Data.TransactionData.GetPool().FindOne(x => x.Hash == txHash) == null)
+                        ReleaseClaimsForTxHash(txHash);
             }
             catch { }
+        }
+
+        /// <summary>
+        /// Claims the notes <paramref name="tx"/> spends as it is put in the mempool, under the admission lock; null, or why it may
+        /// not go in. Its verification claimed them, but claims are held by the hash: a copy with another signature that was
+        /// refused since released them, and the transaction then waited beside another spend of the same note.
+        /// </summary>
+        internal static string? ClaimForPool(Transaction tx)
+        {
+            if (!PrivateTransactionTypes.IsPrivateTransaction(tx.TransactionType) || !PrivateTxPayloadCodec.TryDecode(tx.Data, out var payload, out _) || payload == null)
+                return null;
+            return ClaimFor(tx, payload, null);
+        }
+
+        /// <summary>Registers what a private transaction spends, its notes and the VFX note that pays the fee of a vBTC one; null, or the refusal.</summary>
+        internal static string? ClaimFor(Transaction tx, PrivateTxPayload payload, long? height)
+        {
+            if (payload.NullsB64.Count > 0 && !TryRegisterForMempool(tx.Hash, payload.Asset, payload.NullsB64, out var refused, height))
+                return refused ?? "Mempool nullifier conflict.";
+            if (tx.TransactionType is TransactionType.VBTC_V2_UNSHIELD or TransactionType.VBTC_V2_PRIVATE_TRANSFER && !string.IsNullOrWhiteSpace(payload.FeeInputNullifierB64)
+                && !TryRegisterForMempool(tx.Hash, "VFX", new[] { payload.FeeInputNullifierB64 }, out var feeRefused, height))
+                return feeRefused ?? "Mempool VFX fee nullifier conflict.";
+            return null;
         }
 
         /// <summary>Test seam: runs after a release has read which claims it holds and before it removes them.</summary>

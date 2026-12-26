@@ -279,17 +279,11 @@ namespace VerifiedXCore.P2P
                                         if (txFound == null)
                                         {
 
-                                            var txResult = await TransactionValidatorService.VerifyTX(transaction);
-                                            if (!txResult.Item1) EvidenceAdmission.PenaliseRelayer(GetIP(Context), transaction, evidenceVerdict, "P2PAdjServer.ReceiveTX()");
-                                            if (txResult.Item1 == true)
+                                            var received = await TransactionData.AdmitReceived(transaction, mempool);
+                                            if (!received.Verified) EvidenceAdmission.PenaliseRelayer(GetIP(Context), transaction, evidenceVerdict, "P2PAdjServer.ReceiveTX()");
+                                            if (received.Verified == true)
                                             {
-                                                var dblspndChk = await TransactionData.DoubleSpendReplayCheck(transaction);
-                                                var isCraftedIntoBlock = await TransactionData.HasTxBeenCraftedIntoBlock(transaction);
-                                                var rating = await TransactionRatingService.GetTransactionRating(transaction);
-                                                transaction.TransactionRating = rating;
-
-                                                if (dblspndChk == false && isCraftedIntoBlock == false && rating != TransactionRating.F
-                                    && MempoolEvictionUtility.TryAdmitAndInsert(transaction, mempool))
+                                                if (received.Admitted)
                                                 {
                                                     var txOutput = "";
                                                     txOutput = JsonConvert.SerializeObject(transaction);
@@ -353,17 +347,11 @@ namespace VerifiedXCore.P2P
                                     else
                                     {
 
-                                        var txResult = await TransactionValidatorService.VerifyTX(transaction);
-                                        if (!txResult.Item1) EvidenceAdmission.PenaliseRelayer(GetIP(Context), transaction, evidenceVerdict, "P2PAdjServer.ReceiveTX()");
-                                        if (txResult.Item1 == true)
+                                        var received = await TransactionData.AdmitReceived(transaction, mempool);
+                                        if (!received.Verified) EvidenceAdmission.PenaliseRelayer(GetIP(Context), transaction, evidenceVerdict, "P2PAdjServer.ReceiveTX()");
+                                        if (received.Verified == true)
                                         {
-                                            var dblspndChk = await TransactionData.DoubleSpendReplayCheck(transaction);
-                                            var isCraftedIntoBlock = await TransactionData.HasTxBeenCraftedIntoBlock(transaction);
-                                            var rating = await TransactionRatingService.GetTransactionRating(transaction);
-                                            transaction.TransactionRating = rating;
-
-                                            if (dblspndChk == false && isCraftedIntoBlock == false && rating != TransactionRating.F
-                                    && MempoolEvictionUtility.TryAdmitAndInsert(transaction, mempool))
+                                            if (received.Admitted)
                                             {
                                                 var txOutput = "";
                                                 txOutput = JsonConvert.SerializeObject(transaction);
