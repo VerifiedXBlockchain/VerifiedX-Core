@@ -220,7 +220,8 @@ namespace VerifiedXCore.Controllers
         /// transfer left without its features, or one kept without texts. What the wallet already holds answers first (its
         /// vault record or V1 record, or the chain's watch of the vault). Only for a copy kept without texts is the chain's contract
         /// asked, once for each change of the contract: the answer is noted on the copy, so a wallet that was sent any number of them does not
-        /// run their code at each request.
+        /// run their code at each request. Below Globals.PathAuditRulesHeight, where more code counts as a vault's than from it on, no answer is
+        /// noted or taken from a note: it would outlast the rule.
         /// </summary>
         internal static bool NamesNoFeatureButIsAVault(SmartContractMain copy, SmartContractHolding scState, Lazy<HashSet<string>> recordIds)
         {
@@ -230,11 +231,12 @@ namespace VerifiedXCore.Controllers
             if (recordIds.Value.Contains(uid) || VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(uid))
                 return true;
             if (!copy.TextsOnChain) return false;
-            if (copy.VaultAskedAt == scState.LastModifiedHeight && copy.OfAVault is { } known) return known;
+            var ruleStands = VerifiedXCore.Bitcoin.Services.VBTCService.RuleHeight >= Globals.PathAuditRulesHeight;
+            if (ruleStands && copy.VaultAskedAt == scState.LastModifiedHeight && copy.OfAVault is { } known) return known;
             var code = SmartContractStateTrei.GetSmartContractHeader(uid)?.CodeOnly();
             var failedV1 = false;
             var vault = VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV2Contract(code, out var failedV2) || VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV1Contract(code, out failedV1);
-            if (code != null && !failedV2 && !failedV1) SmartContractMain.SmartContractData.NoteVault(copy.Id, scState, vault); // a read that failed is asked again
+            if (ruleStands && code != null && !failedV2 && !failedV1) SmartContractMain.SmartContractData.NoteVault(copy.Id, scState, vault); // a read that failed is asked again
             return vault;
         }
 

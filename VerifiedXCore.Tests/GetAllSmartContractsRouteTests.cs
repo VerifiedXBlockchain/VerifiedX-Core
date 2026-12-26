@@ -1091,24 +1091,13 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task CopiesThatKeepNoTexts_SayWhetherTheyAreVaults_WithoutTheirCode()
         {
-            var budget = SmartContractMain.SmartContractData.ReceivedCopiesBudgetBytes;
-            SmartContractMain Copy(string uid) => SmartContractMain.SmartContractData.GetSCs().FindOne(x => x.SmartContractUID == uid);
-            string Sent(int number, string body, bool withFeatures = true)
-            {
-                var uid = $"{number:x32}:1700000000";
-                var copy = SmartContractMain.GenerateSmartContractInMemory(body);
-                if (!withFeatures) copy.Features = new();
-                SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = body, MinterAddress = "xSender", OwnerAddress = Owner });
-                Assert.NotNull(SmartContractMain.SmartContractData.SaveReadCopy(copy, uid, body));
-                Assert.True(Copy(uid).TextsOnChain);
-                Assert.Null(Copy(uid).Features);
-                return uid;
-            }
+            var (budget, rule) = (SmartContractMain.SmartContractData.ReceivedCopiesBudgetBytes, Globals.PathAuditRulesHeight);
             string Vault(string kind, int number, bool withFeatures) =>
                 Sent(number, NEW29_ContractCodeTests.Body(NEW29_ContractCodeTests.Source(CodeOf(kind)).Replace($"{2:x32}:1700000000", $"{number:x32}:1700000000")), withFeatures);
             JObject? answer = null;
             async Task Ask() => answer = await List("/scapi/SCV1/GetAllSmartContracts/1/false/false");
             SmartContractMain.SmartContractData.ReceivedCopiesBudgetBytes = 1; // every copy of a contract sent here keeps no texts
+            Globals.PathAuditRulesHeight = 0;
             try
             {
                 var plain = Enumerable.Range(1, 30).Select(i => Sent(i, VbtcTestContracts.BuildContractData($"{i:x32}:1700000000", "xSender", null))).ToList();
@@ -1148,7 +1137,58 @@ namespace VerifiedXCore.Tests
                 await Ask();
                 AssertThePlainOnes();
             }
-            finally { SmartContractMain.SmartContractData.ReceivedCopiesBudgetBytes = budget; }
+            finally { (SmartContractMain.SmartContractData.ReceivedCopiesBudgetBytes, Globals.PathAuditRulesHeight) = (budget, rule); }
+        }
+
+        private static SmartContractMain Copy(string uid) => SmartContractMain.SmartContractData.GetSCs().FindOne(x => x.SmartContractUID == uid);
+
+        /// <summary>A contract sent to the wallet, whose copy keeps no texts (ReceivedCopiesBudgetBytes is down).</summary>
+        private static string Sent(int number, string body, bool withFeatures = true)
+        {
+            var uid = $"{number:x32}:1700000000";
+            var copy = SmartContractMain.GenerateSmartContractInMemory(body);
+            if (!withFeatures) copy.Features = new();
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = body, MinterAddress = "xSender", OwnerAddress = Owner });
+            Assert.NotNull(SmartContractMain.SmartContractData.SaveReadCopy(copy, uid, body));
+            Assert.True(Copy(uid).TextsOnChain);
+            Assert.Null(Copy(uid).Features);
+            return uid;
+        }
+
+        /// <summary>
+        /// Code that has the feature of a vault and reads the clock counts as a vault's below Globals.PathAuditRulesHeight only, and nothing of the
+        /// contract changes at that height. The list goes by the rule of the block that is next, whatever it said before.
+        /// </summary>
+        [Theory]
+        [InlineData("vault")]
+        [InlineData("V1")]
+        public async Task ACopyThatKeepsNoTexts_IsAVaultsByTheRuleThatStands_AlsoWhenAnotherWasAsked(string kind)
+        {
+            var (budget, rule) = (SmartContractMain.SmartContractData.ReceivedCopiesBudgetBytes, Globals.PathAuditRulesHeight);
+            var next = VerifiedXCore.Bitcoin.Services.VBTCService.RuleHeight;
+            async Task<int> RunsToSay(bool listed)
+            {
+                JObject? answer = null;
+                var runs = await RunsOfCode(async () => answer = await List("/scapi/SCV1/GetAllSmartContracts/1/false/false"));
+                Assert.Equal(listed ? 1 : 0, (int)answer!["Count"]!);
+                return runs;
+            }
+            SmartContractMain.SmartContractData.ReceivedCopiesBudgetBytes = 1;
+            try
+            {
+                Globals.PathAuditRulesHeight = next + 1;
+                var uid = Sent(2, NEW29_ContractCodeTests.Body(NEW29_ContractCodeTests.Source(CodeOf(kind)) + "\nfunction Later() : bool\n{\nreturn dateProc(\"1\")\n}\n"));
+                await RunsToSay(listed: false);
+                Assert.Equal(0, await RunsToSay(listed: false)); // the process keeps the answer meanwhile, with the rule it was given by
+
+                Globals.PathAuditRulesHeight = next;
+                Assert.Equal(1, await RunsToSay(listed: true)); // the entry
+                Assert.False(Copy(uid).OfAVault);
+
+                Globals.PathAuditRulesHeight = next + 1; // the state was taken back to before the height
+                await RunsToSay(listed: false);
+            }
+            finally { (SmartContractMain.SmartContractData.ReceivedCopiesBudgetBytes, Globals.PathAuditRulesHeight) = (budget, rule); }
         }
     }
 }
