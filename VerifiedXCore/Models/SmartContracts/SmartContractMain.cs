@@ -46,6 +46,41 @@ namespace VerifiedXCore.Models.SmartContracts
         /// <summary>A copy of a contract this wallet asked for or bought (SmartContractData.SaveReadCopy): never counted against the budget.</summary>
         public bool KeptOnRequest { get; set; }
 
+        /// <summary>
+        /// On a copy that keeps no texts (SmartContractData.Stub), whose features do not tell it: whether the contract is a vault's (vBTC V1 or V2), as
+        /// the chain's code said when a list asked (SCV1Controller.NamesNoFeatureButIsAVault). Null until then.
+        /// </summary>
+        [JsonIgnore]
+        public bool? OfAVault { get; set; }
+
+        /// <summary>The height the contract had last been changed at when <see cref="OfAVault"/> was noted, as <see cref="PhasesAskedAt"/>.</summary>
+        [JsonIgnore]
+        public long? VaultAskedAt { get; set; }
+
+        /// <summary>
+        /// Whether the contract evolves by itself, or names no feature any more, as its code in state said when it was last asked
+        /// (<see cref="PhasesAskedAt"/>). The list of minted contracts leaves such a one out. Never taken from this copy, which other code can
+        /// have been written over since, or minted in place of.
+        /// </summary>
+        [JsonIgnore]
+        public bool? EvolvesByItself { get; set; }
+
+        /// <summary>
+        /// The height the contract had last been changed at when <see cref="EvolvesByItself"/> was noted; null if it was not. Whoever owns the
+        /// contract can write other code over it, the one who minted it too, so the note holds only while that is still its last change, and
+        /// the block of that height stands (SmartContractData.ForgetNotesAbove).
+        /// </summary>
+        [JsonIgnore]
+        public long? PhasesAskedAt { get; set; }
+
+        /// <summary>
+        /// When <see cref="EvolvesByItself"/> was asked (unix time), of code that can answer otherwise later with no change of the contract: it reads
+        /// the clock, or is handed the chain's height. The note then holds for <see cref="SmartContractData.PhasesHoldSeconds"/>. Null for other
+        /// code. (Code that reads the clock is no vault's, whatever the time, so <see cref="OfAVault"/> needs none.)
+        /// </summary>
+        [JsonIgnore]
+        public long? PhasesAskedTime { get; set; }
+
         public class SmartContractData
         {
             public static LiteDB.ILiteCollection<SmartContractMain> GetSCs()
@@ -85,7 +120,7 @@ namespace VerifiedXCore.Models.SmartContracts
             /// <summary>Whether <paramref name="scUID"/> is an id a contract on the chain can have (<see cref="MaxChainIdBytes"/>).</summary>
             public static bool IdTheChainCanHold(string? scUID) => scUID != null && Encoding.UTF8.GetByteCount(scUID) <= MaxChainIdBytes;
 
-            /// <summary>A copy's record id, id, flags and the names of its features, without their texts.</summary>
+            /// <summary>A copy's record id, id, flags and the names of its features, without their texts, and what is noted on it.</summary>
             public static SmartContractMain Summary(SmartContractMain sc) => new SmartContractMain
             {
                 Id = sc.Id,
@@ -95,8 +130,75 @@ namespace VerifiedXCore.Models.SmartContracts
                 IsToken = sc.IsToken,
                 ReceivedTextBytes = sc.ReceivedTextBytes,
                 TextsOnChain = sc.TextsOnChain,
+                OfAVault = sc.OfAVault,
+                VaultAskedAt = sc.VaultAskedAt,
                 Features = sc.Features?.Where(f => f != null).Select(f => new SmartContractFeatures { FeatureName = f.FeatureName }).ToList(),
+                PhasesAskedAt = sc.PhasesAskedAt,
+                PhasesAskedTime = sc.PhasesAskedTime,
+                EvolvesByItself = sc.EvolvesByItself,
             };
+
+            /// <summary>How long a note holds of what code says of its phases that can answer otherwise later (<see cref="PhasesAskedTime"/>).</summary>
+            internal const int PhasesHoldSeconds = 60 * 60;
+
+            /// <summary>What is noted on the copy of the contract's phases, null when its code in state (<paramref name="state"/>) is to be asked.</summary>
+            internal static bool? NotedPhases(SmartContractMain copy, SmartContractHolding state) =>
+                copy.PhasesAskedAt == state.LastModifiedHeight
+                && (copy.PhasesAskedTime is not { } asked || Math.Abs(TimeUtil.GetTime() - asked) < PhasesHoldSeconds) ? copy.EvolvesByItself : null;
+
+            /// <summary>
+            /// Notes on the copy with the record id <paramref name="id"/> what the contract's code in state (<paramref name="code"/>), as of
+            /// <paramref name="state"/>, says of its phases.
+            /// </summary>
+            internal static void NotePhases(long id, SmartContractHolding state, string? code, bool evolvesByItself)
+            {
+                var changedAt = state.LastModifiedHeight;
+                long? asked = LedgerIntegrityRules.CanAnswerOtherwiseLater(code) ? TimeUtil.GetTime() : null;
+                Note(id, state, x => new SmartContractMain { PhasesAskedAt = changedAt, PhasesAskedTime = asked, EvolvesByItself = evolvesByItself });
+            }
+
+            /// <summary>Notes on the copy with the record id <paramref name="id"/> whether the contract's code in state, as of <paramref name="state"/>, makes it a vault's.</summary>
+            internal static void NoteVault(long id, SmartContractHolding state, bool ofAVault)
+            {
+                var changedAt = state.LastModifiedHeight;
+                Note(id, state, x => new SmartContractMain { VaultAskedAt = changedAt, OfAVault = ofAVault });
+            }
+
+            /// <summary>
+            /// Writes the fields <paramref name="set"/> names over those of the wallet's copy, in one update of the store: whatever else is
+            /// written to the copy meanwhile stays. Only where the answer is of the code the height of the contract's last change names from now
+            /// on. The block of that height was applied in full before <paramref name="state"/> was read, so none of its other transactions
+            /// wrote code after that. The contract still has that height now that its code was asked, so no later block wrote the code that
+            /// was asked. And the state was not taken back in between.
+            /// </summary>
+            private static void Note(long id, SmartContractHolding state, System.Linq.Expressions.Expression<Func<SmartContractMain, SmartContractMain>> set)
+            {
+                if (state.LastModifiedHeight > state.AppliedThrough
+                    || SmartContractStateTrei.GetSmartContractHolding(state.SmartContractUID)?.LastModifiedHeight != state.LastModifiedHeight) return;
+                lock (NotesGate)
+                    if (state.LastModifiedHeight <= StateData.StateAppliedThrough && state.TimesTakenBack == StateData.TimesTakenBack)
+                        GetSCs().UpdateManySafe(set, x => x.Id == id);
+            }
+
+            private static readonly object NotesGate = new();
+
+            /// <summary>
+            /// The state was taken back to block <paramref name="height"/> (StateData.NoteStateAppliedThrough, and the wipe): what was noted of a change above it
+            /// goes, as another block can change the contract at the same height. Never stops the rollback or restore it is part of.
+            /// </summary>
+            internal static void ForgetNotesAbove(long height)
+            {
+                try
+                {
+                    if (DbContext.DB_Assets == null) return;
+                    lock (NotesGate)
+                        GetSCs().UpdateManySafe(x => new SmartContractMain { PhasesAskedAt = null, VaultAskedAt = null }, x => x.PhasesAskedAt > height || x.VaultAskedAt > height);
+                }
+                catch (Exception ex)
+                {
+                    ErrorLogUtility.LogError($"What the wallet's copies of contracts note of the state above block {height} could not be cleared: {ex.Message}", "SmartContractData.ForgetNotesAbove()");
+                }
+            }
 
             public static SmartContractMain? GetSmartContract(string smartContractUID)
             {

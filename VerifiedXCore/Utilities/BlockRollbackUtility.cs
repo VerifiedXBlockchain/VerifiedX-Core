@@ -645,6 +645,8 @@ namespace VerifiedXCore.Utilities
         {
             // From here the state is applied through no block until a slot is copied back or blocks are replayed.
             StateData.NoteStateAppliedThrough(-1);
+            // Also where that took nothing back: a state marked for repair before the tip was loaded is held at no height at all.
+            Models.SmartContracts.SmartContractMain.SmartContractData.ForgetNotesAbove(-1);
             // Core state treis (state_trei_status in the same file is intentionally preserved —
             // it is managed by StateTreiStatusService, not derived from blocks)
             var stateTrei = StateData.GetAccountStateTrei();
