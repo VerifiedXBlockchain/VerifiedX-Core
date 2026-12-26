@@ -490,6 +490,7 @@ namespace VerifiedXCore.Services
                 return;
             }
             SetFailed(reason, status => status.RebuildInProgress = status.RestoreDestroyed = null);
+            SnapshotRestoreUtility.ClearStateDestroyed();
         }
     }
 }

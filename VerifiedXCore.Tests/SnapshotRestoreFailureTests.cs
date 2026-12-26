@@ -429,6 +429,24 @@ namespace VerifiedXCore.Tests
             Assert.Equal(missing, SnapshotRestoreUtility.StateDestroyedByFailedRestore);
         }
 
+        /// <summary>A rebuild of a destroyed state that replays every block, with failures the chain itself causes alone, lets the node go on at once.</summary>
+        [Fact]
+        public async Task ARebuildOfADestroyedState_WithFailuresTheChainCauses_LiftsTheStopAtOnce()
+        {
+            for (long h = 0; h <= 5; h++) AddBlock(h);
+            StateTreiStatusService.SetFailed("Snapshot restore failed after wiping the state (restore to 5).");
+            StateTreiStatusService.SetRestoreDestroyed(true);
+            SnapshotRestoreUtility.RecallStateDestroyed();
+            Assert.True(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+            StateData.ApplyStepForTests = h => { if (h == 4) throw new ArgumentException("unreadable field"); };
+            try { Assert.False(await BlockRollbackUtility.ResetTreis()); }
+            finally { StateData.ApplyStepForTests = null; }
+
+            Assert.False(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+            var status = StateTreiStatusService.GetStatus()!;
+            Assert.Equal((false, false, false), (status.IsSynced, status.RestoreDestroyed == true, status.RebuildInProgress == true));
+        }
+
         [Fact]
         public async Task ARebuildWhereATransactionHitsAStorageFault_DoesNotLiftTheStop()
         {
