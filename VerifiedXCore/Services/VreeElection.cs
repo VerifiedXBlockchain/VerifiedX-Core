@@ -1171,7 +1171,8 @@ namespace VerifiedXCore.Services
             }
             // Node-local, and never changes the answer: the electors' signatures this check verified, an elector's two texts
             // for one rung making evidence. The watcher verifies nothing itself, so a junk record costs no more than before.
-            EvidenceWatcher.SawElectionRecord(epoch, c, payload, verified);
+            using (NodeStateFaultException.ReadingOwnRecord())
+                EvidenceWatcher.SawElectionRecord(epoch, c, payload, verified);
             return refusal ?? (verified.Count >= need ? null : $"signatures {verified.Count}/{need} from the electorate");
         }
 
@@ -1502,6 +1503,7 @@ namespace VerifiedXCore.Services
         /// <summary>When this node took the block at <paramref name="height"/> as its tip, if it noted it.</summary>
         internal static long? ArrivalAt(long height)
         {
+            using var own = NodeStateFaultException.ReadingOwnRecord();
             try { return Arrivals()?.FindById(height)?.At; }
             catch (Exception ex) { ErrorLogUtility.LogError($"Reading when block {height} came: {ex.Message}", "VreeElection.ArrivalAt()"); return null; }
         }
