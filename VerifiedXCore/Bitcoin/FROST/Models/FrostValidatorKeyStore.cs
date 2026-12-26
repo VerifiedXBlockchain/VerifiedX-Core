@@ -226,26 +226,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                     "FrostValidatorKeyStore.SaveKeyPackage");
 
                 // After successful save, broadcast encrypted backup to peers
-                _ = Task.Run(async () =>
-                {
-                    try
-                    {
-                        var validators = UnlistedSeats.WithListed();
-                        if (validators != null && validators.Count > 0)
-                        {
-                            await FrostKeyBackupService.BroadcastBackupToValidators(
-                                keyStore.ValidatorAddress,
-                                keyStore.SmartContractUID,
-                                keyStore,
-                                validators);
-                        }
-                    }
-                    catch (Exception backupEx)
-                    {
-                        ErrorLogUtility.LogError($"Backup broadcast failed: {backupEx.Message}",
-                            "FrostValidatorKeyStore.SaveKeyPackage");
-                    }
-                });
+                _ = FrostKeyBackupService.BackupAfterSaveAsync(keyStore, UnlistedSeats.WithListed);
 
                 return true;
             }
@@ -369,26 +350,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                         "FrostValidatorKeyStore.UpdateSmartContractUID");
 
                     // After SCUID correction, re-broadcast backup under the new SCUID
-                    _ = Task.Run(async () =>
-                    {
-                        try
-                        {
-                            var validators = UnlistedSeats.WithListed();
-                            if (validators != null && validators.Count > 0)
-                            {
-                                await FrostKeyBackupService.BroadcastBackupToValidators(
-                                    record.ValidatorAddress,
-                                    newSmartContractUID,
-                                    opened,
-                                    validators);
-                            }
-                        }
-                        catch (Exception backupEx)
-                        {
-                            ErrorLogUtility.LogError($"Backup re-broadcast after SCUID update failed: {backupEx.Message}",
-                                "FrostValidatorKeyStore.UpdateSmartContractUID");
-                        }
-                    });
+                    _ = FrostKeyBackupService.BackupAfterSaveAsync(opened, UnlistedSeats.WithListed, relabeled: true);
                     return true;
                 }
                 return false;

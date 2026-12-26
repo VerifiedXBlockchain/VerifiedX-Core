@@ -52,9 +52,16 @@ namespace VerifiedXCore.Tests
         private sealed class Requests : DelegatingHandler
         {
             public readonly List<(string Path, HttpStatusCode Status)> Seen = new();
+            public Task? WaitForReply;
+            public readonly TaskCompletionSource<bool> Arrived = new(TaskCreationOptions.RunContinuationsAsynchronously);
             public Requests(HttpMessageHandler inner) : base(inner) { }
             protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
             {
+                if (WaitForReply != null)
+                {
+                    Arrived.TrySetResult(true);
+                    await WaitForReply.WaitAsync(ct);
+                }
                 var answer = await base.SendAsync(request, ct);
                 lock (Seen) Seen.Add((request.RequestUri!.AbsolutePath, answer.StatusCode));
                 return answer;
@@ -148,6 +155,66 @@ namespace VerifiedXCore.Tests
             });
             var answer = await _peer.CreateClient().PostAsync("/frost/backup/store", new StringContent(body, Encoding.UTF8, "application/json"));
             return (answer.StatusCode, await answer.Content.ReadAsStringAsync());
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task A_broadcast_during_close_does_not_start_its_store_reads_or_send(bool periodic)
+        {
+            var share = Share("vault-closing:1", 3);
+            using (DbBackgroundWork.BeginClose())
+            {
+                if (periodic)
+                    Assert.Equal((0, 0, 1), await FrostKeyBackupService.SmartBroadcastBackupToValidators(_me, share.SmartContractUID, share, ThePeer()));
+                else
+                    Assert.Equal((0, 1), await FrostKeyBackupService.BroadcastBackupToValidators(_me, share.SmartContractUID, share, ThePeer()));
+                Assert.Empty(_requests.Seen);
+            }
+
+            if (periodic)
+                Assert.Equal((1, 0, 0), await FrostKeyBackupService.SmartBroadcastBackupToValidators(_me, share.SmartContractUID, share, ThePeer()));
+            else
+                Assert.Equal((1, 0), await FrostKeyBackupService.BroadcastBackupToValidators(_me, share.SmartContractUID, share, ThePeer()));
+            Assert.Equal(1, Sent("/frost/backup/store"));
+        }
+
+        [Fact]
+        public async Task A_save_during_close_does_not_queue_a_registry_read()
+        {
+            var share = Share("vault-close-save:1", 3);
+            var reads = 0;
+            using (DbBackgroundWork.BeginClose())
+                await FrostKeyBackupService.BackupAfterSaveAsync(share, () => { reads++; return ThePeer(); });
+            Assert.Equal(0, reads);
+            Assert.Empty(_requests.Seen);
+        }
+
+        [Fact]
+        public async Task A_saved_share_holds_the_stores_for_the_registry_read_and_releases_them_before_the_peer_answers()
+        {
+            var share = Share("vault-await-peer:1", 3);
+            var heldAtRead = 0;
+            var reply = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _requests.WaitForReply = reply.Task;
+            var sent = FrostKeyBackupService.BackupAfterSaveAsync(share, () =>
+            {
+                heldAtRead = DbBackgroundWork.InsideForTests;
+                return ThePeer();
+            });
+            try
+            {
+                await _requests.Arrived.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.True(heldAtRead > 0);
+                Assert.True(SpinWait.SpinUntil(() => DbBackgroundWork.InsideForTests == 0, TimeSpan.FromSeconds(5)));
+                Assert.False(sent.IsCompleted);
+            }
+            finally
+            {
+                reply.TrySetResult(true);
+                await sent;
+            }
+            Assert.Equal(1, Sent("/frost/backup/store"));
         }
 
         [Fact]
