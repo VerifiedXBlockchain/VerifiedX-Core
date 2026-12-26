@@ -1183,28 +1183,28 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// The finding's workload, scaled down: a 50-block epoch whose every block writes 150 accounts already there and 150 new.
         /// Through the blocks' starts, each fold reads to choose, and folds, exactly its block's 300 keys, and the checkpoint
-        /// block only the last block's and a bucket's share; without folds the checkpoint reads all 15,000. Both give the
-        /// commitment built whole.
+        /// block only the last block's and a bucket's share; without folds the checkpoint reads all 15,000.
+        /// Before activation, the same workload batches its reads at the checkpoint. Each commitment matches a whole build.
         /// </summary>
         [Fact]
         public void ABusyEpoch_FoldsEachBlocksKeys_AndLeavesTheCheckpointOnlyTheLastBlocks()
         {
             Globals.FinalityEpochBlocks = 50;
             const int perBlock = 150;
-            (long Read, string Commitment) Run(bool fold)
+            (long Read, string Commitment) Run(bool fold, long first = 650)
             {
                 At(Gate - 40, () => StateData.GetAccountStateTrei().InsertBulkSafe(Enumerable.Range(0, 50 * perBlock).Select(i => new AccountStateTrei { Key = $"xBusy{i:D5}", Balance = 1M }).ToList()));
-                Checkpoint(650);
-                for (long h = 651; h <= 700; h++)
+                Checkpoint(first);
+                for (long h = first + 1; h <= first + 50; h++)
                 {
                     var (keys, chosen) = (CheckpointAccumulator.KeysFoldedForTests, CheckpointAccumulator.RowsChosenFromForTests);
                     Start(h);
-                    if (fold && h > 651)
+                    if (fold && h > first + 1)
                     {
                         Assert.Equal(2 * perBlock, CheckpointAccumulator.KeysFoldedForTests - keys);
                         Assert.Equal(2 * perBlock, CheckpointAccumulator.RowsChosenFromForTests - chosen);
                     }
-                    var block = h - 651;
+                    var block = h - first - 1;
                     At(h, () =>
                     {
                         var rows = Enumerable.Range((int)block * perBlock, perBlock).Select(i => Account($"xBusy{i:D5}")).ToList();
@@ -1214,7 +1214,7 @@ namespace VerifiedXCore.Tests
                     });
                 }
                 var read = CheckpointAccumulator.KeysReadForTests;
-                var row = Checkpoint(700);
+                var row = Checkpoint(first + 50);
                 return (CheckpointAccumulator.KeysReadForTests - read, row.Commitment);
             }
             var folded = Run(fold: true);
@@ -1229,6 +1229,18 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(plain.Commitment, folded.Commitment);
             }
             finally { CheckpointAccumulator.FoldForTests = null; }
+
+            // A 50-block epoch at the standard testnet accumulator height, with the earlier format.
+            Fresh();
+            Globals.FinalityEpochBlocks = 50;
+            Globals.CommitmentAccumulatorHeight = Globals.CommitmentAccumulatorTestnetHeight;
+            Globals.CheckpointFoldHeight = long.MaxValue;
+            var before = (CheckpointAccumulator.KeysFoldedForTests, CheckpointAccumulator.KeysReadAloneForTests, CheckpointAccumulator.SweepsForTests);
+            var earlier = Run(fold: false, first: Globals.CommitmentAccumulatorHeight);
+            Assert.InRange(earlier.Read, 100 * perBlock, 100 * perBlock + 50);
+            Assert.Equal(before.KeysFoldedForTests, CheckpointAccumulator.KeysFoldedForTests);
+            Assert.Equal(before.KeysReadAloneForTests, CheckpointAccumulator.KeysReadAloneForTests);
+            Assert.True(CheckpointAccumulator.SweepsForTests > before.SweepsForTests);
         }
 
         /// <summary>

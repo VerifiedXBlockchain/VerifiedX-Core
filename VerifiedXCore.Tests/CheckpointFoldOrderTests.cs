@@ -114,12 +114,12 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A large contract whose entry waits, then a small row under the same id: a start folds the key where it meets the small
-        /// row, and once more from the entry, after 2,500 other contracts. The second fold finds the element the first wrote,
-        /// though look-ups share a transaction, and counts nothing twice: the commitment is the one built whole.
+        /// A large contract waits, then a small row arrives under the same id. One fold covers both.
+        /// After 2,500 other contracts, the pending entry advances without folding its key again.
+        /// The commitment must still match a whole build.
         /// </summary>
         [Fact]
-        public async Task AKeyFoldedTwiceInOneStart_IsReadAsTheFirstFoldLeftIt()
+        public async Task AKeySeenInTheBlockAndPending_IsFoldedOnceAndItsEntryAdvances()
         {
             CheckpointAccumulator.LargeRowWork = 2 * CheckpointAccumulator.RowUnit;
             CheckpointAccumulator.FoldBudget = 16;                                                   // one small row: nothing to spare
@@ -136,7 +136,7 @@ namespace VerifiedXCore.Tests
             var (folded, spare) = (CheckpointAccumulator.KeysFoldedForTests, CheckpointAccumulator.LaterFoldedForTests);
             await Apply(Gate + 4);
             Assert.Equal(1, CheckpointAccumulator.LaterFoldedForTests - spare);
-            Assert.Equal(2_502, CheckpointAccumulator.KeysFoldedForTests - folded);                  // the key twice, each other contract once
+            Assert.Equal(2_501, CheckpointAccumulator.KeysFoldedForTests - folded);                  // the shared key and each other contract once
             Assert.Equal(2, Assert.Single(later.FindAll())["State"].AsInt32);                        // Folded: the entry written in that start
             for (var h = Gate + 5; h <= Gate + Epoch; h++) await Apply(h);
             await ApplyCheckpoint(Gate + Epoch);
