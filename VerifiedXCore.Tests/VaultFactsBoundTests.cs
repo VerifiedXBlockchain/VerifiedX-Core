@@ -70,15 +70,75 @@ namespace VerifiedXCore.Tests
 
         private static readonly string[] Holders = { "xVaultFactsHolderA", "xVaultFactsHolderB", "xVaultFactsHolderC" };
 
-        private string StoreVault(IEnumerable<string> snapshot, string deposit = Deposit)
+        private string StoreVault(IEnumerable<string> snapshot, string deposit = Deposit, string proof = "proof")
         {
             var uid = Guid.NewGuid().ToString("N") + ":1786715889";
             SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
             {
-                SmartContractUID = uid, ContractData = VbtcTestContracts.VaultContractData(uid, _owner.Address, deposit, snapshot: snapshot),
+                SmartContractUID = uid, ContractData = VbtcTestContracts.VaultContractData(uid, _owner.Address, deposit, snapshot: snapshot, dkgProof: proof),
                 MinterAddress = _owner.Address, OwnerAddress = _owner.Address, SCStateTreiTokenizationTXes = new List<SmartContractStateTreiTokenizationTX>(),
             });
             return uid;
+        }
+
+        [Fact]
+        public void AChainViewKeepsAnOrdinaryVaultAndReturnsItsListInTheOriginalOrder()
+        {
+            var listed = Holders.Reverse().ToList();
+            var uid = StoreVault(listed);
+            var first = VBTCChainView.GetVault(uid)!.Feature;
+            Assert.Equal(listed, first.ValidatorAddressesSnapshot);
+            Assert.Equal("proof", first.DKGProof);
+            Assert.Same(first, VBTCChainView.GetVault(uid)!.Feature);
+        }
+
+        [Fact]
+        public void AChainViewAnswersAnOlderLongListExactlyWithoutRetainingIt()
+        {
+            var listed = Enumerable.Range(0, VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.MaxParticipants + 1)
+                .Select(i => Holders[i % Holders.Length]).ToList();
+            var uid = StoreVault(listed);
+            var first = VBTCChainView.GetVault(uid)!.Feature;
+            var again = VBTCChainView.GetVault(uid)!.Feature;
+            Assert.Equal(listed, first.ValidatorAddressesSnapshot);
+            Assert.Equal(listed, again.ValidatorAddressesSnapshot);
+            Assert.Equal(first.DKGProof, again.DKGProof);
+            Assert.NotSame(first, again);
+        }
+
+        [Fact]
+        public void AChainViewIncludesTheProofInItsBudgetAndPreservesTheCompleteAnswer()
+        {
+            var prior = VBTCChainView.ViewBytesPerGenerationForTests;
+            try
+            {
+                VBTCChainView.ViewBytesPerGenerationForTests = 8_192;
+                var text = new string('v', 5_000);
+                var uid = StoreVault(Holders, proof: text);
+                var first = VBTCChainView.GetVault(uid)!.Feature;
+                Assert.Equal(text, first.DKGProof);
+                Assert.Equal(0, VBTCChainView.KeptViewBytesForTests());
+                Assert.Equal(text, VBTCChainView.GetVault(uid)!.Feature.DKGProof);
+
+                var small = Enumerable.Range(0, 12).Select(_ => StoreVault(Holders)).ToList();
+                foreach (var id in small)
+                {
+                    Assert.Equal(Holders, VBTCChainView.GetVault(id)!.Feature.ValidatorAddressesSnapshot);
+                    Assert.InRange(VBTCChainView.KeptViewBytesForTests(), 1L, 2L * 8_192);
+                }
+                Assert.Equal(Holders, VBTCChainView.GetVault(small[0])!.Feature.ValidatorAddressesSnapshot);
+            }
+            finally { VBTCChainView.ViewBytesPerGenerationForTests = prior; }
+        }
+
+        [Fact]
+        public void AParticipantNameInADiagnostic_Fits64CharactersAndKeepsWholeCharacters()
+        {
+            var ordinary = Holders[0];
+            Assert.Equal(ordinary, VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.ParticipantForMessage(ordinary));
+            var prefix = new string('p', 63);
+            Assert.Equal(prefix + "a", VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.ParticipantForMessage(prefix + "ab"));
+            Assert.Equal(prefix, VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.ParticipantForMessage(prefix + "🚀"));
         }
 
         private Transaction StrangersBridgeLock(string uid)

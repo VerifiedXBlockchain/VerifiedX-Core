@@ -34,6 +34,9 @@ namespace VerifiedXCore.Bitcoin.FROST
     {
         public const string ProofType = "DKG_ATTESTED_V2";
         public const int MaxParticipants = 512;
+
+        /// <summary>Only the name in a diagnostic is shortened. The checks use the original participant.</summary>
+        internal static string ParticipantForMessage(string name) => VerifiedXCore.Models.TokenAccount.Cut(name, 64);
         /// <summary>A public ceremony must include at least this share of the eligible validators.</summary>
         public const double PublicParticipationShare = 0.90;
         /// <summary>FROST minimum: a threshold key needs at least three participants.</summary>
@@ -172,7 +175,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             foreach (var participant in canonicalParticipants)
             {
                 if (!proof.Round1Proofs.TryGetValue(participant, out var round1) || round1 == null || !PossessionSignatureHolds(round1, message, out var term))
-                    return $"The key ceremony proof has no valid possession signature from participant {participant}.";
+                    return $"The key ceremony proof has no valid possession signature from participant {ParticipantForMessage(participant)}.";
                 terms.Add(term!);
             }
             if (!NBitcoin.Secp256k1.ECPubKey.TryCombine(NBitcoin.Secp256k1.Context.Instance, terms, out var sum) || sum == null)
@@ -777,7 +780,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 : EligibleSet(feature.IsS3C, judgedAt, activeAtPreviousBlock);
             var notEligible = canonical.FirstOrDefault(p => !eligible.Contains(p));
             if (notEligible != null)
-                return $"vBTC V2 contract key ceremony participant {notEligible} is not an eligible validator.";
+                return $"vBTC V2 contract key ceremony participant {ParticipantForMessage(notEligible)} is not an eligible validator.";
 
             // Participation: a public ceremony includes nearly every eligible validator; an S3C ceremony is its own pool.
             var share = rekeyOf != null ? rekeyParticipationShare ?? RekeyParticipationShare : PublicParticipationShare;
@@ -796,7 +799,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             foreach (var p in canonical)
             {
                 if (!byAddress.TryGetValue(p, out var a) || !Verify(a, contractUid, groupKey, address, owner, proof.Threshold, canonical, rekeyOf, proof.PublicKeyPackageHash))
-                    return $"vBTC V2 contract DKG proof has no valid attestation from participant {p}.";
+                    return $"vBTC V2 contract DKG proof has no valid attestation from participant {ParticipantForMessage(p)}.";
             }
             return requireKeyPossession ? KeyPossessionRefusal(proof, canonical, groupKey, contractUid, owner) : null;
         }

@@ -32,7 +32,38 @@ namespace VerifiedXCore.Bitcoin.Services
 
         // Decompiling runs the contract code, so the parsed feature is cached per contract, keyed on its code digest, and apart for a read
         // whose runs have limits and one whose runs have none (VBTCService.ReadIsRunLimited): code that catches a limit can answer otherwise.
-        private static readonly ConcurrentDictionary<(string Uid, bool RunLimited), (string Digest, TokenizationV2Feature? Feature, string Name, string Description)> _cache = new();
+        private readonly record struct Entry(string Digest, TokenizationV2Feature? Feature, string Name, string Description, long Bytes);
+
+        // Account for stored strings, including the original proof and list. These are read by
+        // other callers exactly as supplied by the contract, including on a cache miss.
+        private const long MaxEntryBytes = 2L * 1024 * 1024;
+        private static readonly TwoGenerationCache<(string Uid, bool RunLimited), Entry> _cache =
+            new(1_024, VBTCService.VaultFactsBytesPerGeneration, e => e.Bytes);
+
+        internal static long ViewBytesPerGenerationForTests
+        {
+            get => _cache.WeightPerGeneration;
+            set { _cache.Clear(); _cache.WeightPerGeneration = value; }
+        }
+
+        internal static long KeptViewBytesForTests() => _cache.ValuesForTests().Sum(v => v.Bytes);
+
+        private static Entry ViewEntry(string uid, string digest, TokenizationV2Feature? feature, string name, string description)
+        {
+            // Compute the weight once outside the cache lock. Include the key, the other strings and
+            // their object overhead. VaultFactsBytes includes the deposit and each list entry.
+            var holders = feature?.ValidatorAddressesSnapshot;
+            var bytes = 512L + 2L * (uid.Length + (long)digest.Length + name.Length + description.Length
+                + (feature?.FrostGroupPublicKey?.Length ?? 0) + (feature?.DKGProof?.Length ?? 0));
+            if (holders != null && holders.Count > FROST.FrostDkgAttestation.MaxParticipants)
+                bytes = long.MaxValue;
+            else
+            {
+                bytes += VBTCService.VaultFactsBytes(feature?.DepositAddress, holders);
+                if (bytes > MaxEntryBytes) bytes = long.MaxValue;
+            }
+            return new Entry(digest, feature, name, description, bytes);
+        }
 
         /// <summary>
         /// By contract, held while its code is run without run limits, as the apply of a vault made before Globals.ContractRunLimitsHeight ran
@@ -51,7 +82,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// The feature without the texts no reader of this view uses (asset name and ticker, image, ceremony id, linked
-        /// contract): an entry is kept in memory for every vault on chain.
+        /// contract). Entries are retained within a shared memory budget.
         /// </summary>
         private static TokenizationV2Feature? ForMemory(TokenizationV2Feature? feature)
         {
@@ -107,20 +138,20 @@ namespace VerifiedXCore.Bitcoin.Services
             var forItself = VerifiedXCore.Trillium.ContractReadScope.ForItself;
             using var asMade = AsMade(made);
             var key = (state.SmartContractUID, VBTCService.ReadIsRunLimited);
-            if (!_cache.TryGetValue(key, out var entry) || entry.Digest != digest)
+            if (!_cache.TryGet(key, out var entry) || entry.Digest != digest)
             {
                 // For a request: a few are read at a time. Waited for before the contract's lock, which a block can wait for.
                 using var place = VerifiedXCore.Trillium.ContractRequestReads.Place(forItself);
                 if (key.ReadIsRunLimited)
                 {
-                    if ((!_cache.TryGetValue(key, out entry) || entry.Digest != digest) && !ReadCode(state, key, digest, failureKey, forItself, out entry, out failed)) return null;
+                    if ((!_cache.TryGet(key, out entry) || entry.Digest != digest) && !ReadCode(state, key, digest, failureKey, forItself, out entry, out failed)) return null;
                 }
                 else
                 {
                     var reading = _readingWithoutLimits.GetOrAdd(state.SmartContractUID, _ => new object());
                     lock (forABlock ? reading : _ownReadWithoutLimits)
                     lock (reading)
-                        if ((!_cache.TryGetValue(key, out entry) || entry.Digest != digest) && !ReadCode(state, key, digest, failureKey, forItself, out entry, out failed)) return null;
+                        if ((!_cache.TryGet(key, out entry) || entry.Digest != digest) && !ReadCode(state, key, digest, failureKey, forItself, out entry, out failed)) return null;
                 }
             }
 
@@ -142,9 +173,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Globals.ContractRunLimitsHeight: its code runs without limits, and code put in its place could take more than any node has.
         /// <paramref name="failed"/>: the answer is a failure, which a later read may not have.
         /// </summary>
-        private static bool ReadCode(SmartContractStateTrei state, (string Uid, bool RunLimited) key, string digest, string failureKey, bool forItself, out (string Digest, TokenizationV2Feature? Feature, string Name, string Description) entry, out bool failed)
+        private static bool ReadCode(SmartContractStateTrei state, (string Uid, bool RunLimited) key, string digest, string failureKey, bool forItself, out Entry entry, out bool failed)
         {
-            entry = (digest, null, "", "");
+            entry = ViewEntry(key.Uid, digest, null, "", "");
             failed = true;
             if (VBTCService.DecompileFailureHeld(failureKey)) return true; // it failed each time: not run again until the hold lapses
             var plain = VBTCService.RuleHeight >= Globals.PathAuditRulesHeight;
@@ -153,7 +184,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (why != null && fault == null)
             {
                 failed = why == VerifiedXCore.Services.LedgerIntegrityRules.CannotBeRead;
-                if (failed) VBTCService.HoldDecompileFailure(failureKey); else _cache[key] = entry;
+                if (failed) VBTCService.HoldDecompileFailure(failureKey); else _cache.Set(key, entry);
                 return true;
             }
             for (int tries = 1, own = 0; ; tries++)
@@ -165,9 +196,9 @@ namespace VerifiedXCore.Bitcoin.Services
                     var raw = plain && !VerifiedXCore.Services.LedgerIntegrityRules.VaultCodeIsPlain(sc) ? null
                         : sc?.Features?.FirstOrDefault(f => f != null && f.FeatureName == FeatureName.TokenizationV2)?.FeatureFeatures;
                     var feature = raw as TokenizationV2Feature ?? (raw == null ? null : JsonConvert.DeserializeObject<TokenizationV2Feature>(raw.ToString() ?? ""));
-                    entry = (digest, ForMemory(feature), TokenAccount.Cut(sc?.Name ?? "", MaxDisplayChars), TokenAccount.Cut(sc?.Description ?? "", MaxDisplayChars));
+                    entry = ViewEntry(key.Uid, digest, ForMemory(feature), TokenAccount.Cut(sc?.Name ?? "", MaxDisplayChars), TokenAccount.Cut(sc?.Description ?? "", MaxDisplayChars));
                     VBTCService.DecompileSucceeded(failureKey);
-                    if (fault == null) _cache[key] = entry; // (else this node could not read the text, which might say otherwise)
+                    if (fault == null) _cache.Set(key, entry); // (else this node could not read the text, which might say otherwise)
                     failed = false;
                     return true;
                 }
@@ -406,7 +437,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (!VBTCService.VaultAnswerKept(contract)) return false;
             if (!VBTCService.IsVbtcV2ContractHeader(contract)) return true;
             using var asMade = AsMade(VBTCService.WatchedSince(contract.SmartContractUID));
-            return _cache.TryGetValue((contract.SmartContractUID, VBTCService.ReadIsRunLimited), out var kept) && kept.Digest == DigestOf(contract.ContractData);
+            return _cache.TryGet((contract.SmartContractUID, VBTCService.ReadIsRunLimited), out var kept) && kept.Digest == DigestOf(contract.ContractData);
         }
 
         // ── Withdrawals (tables written by every node from mined REQUEST / COMPLETE / CANCEL transactions) ─────────────
