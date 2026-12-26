@@ -47,6 +47,7 @@ namespace VerifiedXCore.Tests
             (Globals.ContractTextReadCountHeight, Globals.PathAuditRulesHeight, Globals.ContractRunLimitsHeight) = (long.MaxValue, 1, 1);
             SmartContractMain.ForgetRefusedReads();
             FrostKeyShareBinding.ResetForTests();
+            VBTCService.BackfillWorkedMs = 0;
             VBTCChainView.PassShare.ClockMs = VaultKeyDirectory.ClockMs = VBTCService.DecompileClockMs = () => Interlocked.Read(ref _now);
             ChangeOrder.RowReadForTests = () => Interlocked.Add(ref _now, RowMs);
             SmartContractMain.DecompileForTests = body =>
