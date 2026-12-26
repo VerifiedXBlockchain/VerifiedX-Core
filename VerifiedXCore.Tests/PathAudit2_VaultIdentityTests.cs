@@ -707,6 +707,43 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// No vault is created once its key's shares may be deleted (FrostKeyBackupService.AbandonedShareDays after the time its UID
+        /// names), in a block or at admission, whatever time its transaction gives itself. The oldest UID a block takes, with the
+        /// transaction as old as a block allows and the chain not yet watching the vault, is well inside that.
+        /// </summary>
+        [Fact]
+        public async Task AVault_IsNotCreated_OnceItsKeySharesMayBeDeleted()
+        {
+            Globals.VaultBurnRuleHeight = Rule;
+            const long kept = VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.AbandonedShareDays * 86_400L;
+            async Task<(bool Ok, string Why)> InABlock(long uidMade, long sent)
+            {
+                var uid = UidMadeAt(uidMade);
+                return await Verify(Create(uid, Body(uid, VaultFeature(uid)), time: sent), Rule, BlockTime);
+            }
+
+            var (ok, why) = await InABlock(BlockTime - kept, BlockTime);
+            Assert.False(ok);
+            Assert.Contains("was not made within the last 7 days", why);
+            (ok, why) = await InABlock(BlockTime - kept, BlockTime - kept);
+            Assert.False(ok);
+            Assert.Equal(LedgerIntegrityRules.TimestampOutsideItsBlockMessage, why);
+
+            var oldestSent = BlockTime - Globals.MaxTxAgeSeconds - LedgerIntegrityRules.BlockTimeMarginSeconds;
+            var oldestUid = oldestSent - LedgerIntegrityRules.VaultUidFreshSeconds;
+            (ok, why) = await InABlock(oldestUid, oldestSent);
+            Assert.True(ok, why);
+            Assert.False((await InABlock(oldestUid - 1, oldestSent)).Ok);
+            Assert.False((await InABlock(oldestUid - 1, oldestSent - 1)).Ok);
+            Assert.InRange(BlockTime - oldestUid, 0, kept - 14 * 86_400L);
+
+            var now = TimeUtil.GetTime();
+            var old = UidMadeAt(now - kept);
+            foreach (var sent in new[] { now, now - kept })
+                Assert.False((await Admit(Create(old, Body(old, VaultFeature(old)), time: sent), Rule)).Ok);
+        }
+
+        /// <summary>
         /// From Globals.VaultUidBoundHeight block validation refuses a vault created under a UID that was not made from the
         /// creating address (FrostDkgAttestation.NewContractUid(owner)), so a UID seen in another owner's key ceremony
         /// cannot be taken first. The creator's own UID is accepted, and below the height nothing changes.

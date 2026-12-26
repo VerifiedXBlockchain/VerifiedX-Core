@@ -198,7 +198,7 @@ namespace VerifiedXCore.Tests
                 OldShareOf(heldBack);
                 OldShareOf(new string('a', 32) + ":" + heldBack.KeyUid.Split(':')[1], RandomKey());                  // no key's successor
                 OldShareOf(BtcVaultKeys.NextKeyHex(k0)[..31] + ":1", RandomKey());                                  // nor this
-                OldShareOf($"{BtcVaultKeys.NextKeyHex(k0)}:{TimeUtil.GetTime()}", RandomKey());                     // nor of a re-key's ceremony
+                OldShareOf($"{BtcVaultKeys.NextKeyHex(k0)}:{TimeUtil.GetTime() - LongAgo}", RandomKey());           // nor of a re-key's ceremony
                 Assert.Equal(3, await CleanUp());
                 Assert.Equal(Sorted(recordedFirst.KeyUid, heldBack.KeyUid), SharesLeft());
 
