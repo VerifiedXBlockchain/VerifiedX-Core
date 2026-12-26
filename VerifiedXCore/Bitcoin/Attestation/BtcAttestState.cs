@@ -1052,6 +1052,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static void SaveWithdrawal(VaultWithdrawalRow row, LiteDatabase? db, bool reasonOnly)
         {
+            if (row.Pins == null) throw new ArgumentException($"Withdrawal {row.Ref} was read without its transactions; saved, it would lose them."); // WithdrawalsInShort
             GiveBackLocks.PartWritten(row);
             if (!reasonOnly) BtcWithdrawals.DropNote(row.Ref);
             BtcWithdrawals.RowSaved(row);
@@ -1209,6 +1210,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         public static List<VaultWithdrawalRow> WithdrawalsInState(VaultWithdrawalState state, LiteDatabase? db = null) =>
             (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Find(x => x.State == state).ToList();
+
+        /// <summary>How many there are, none of them read.</summary>
+        public static int CountInState(VaultWithdrawalState state) => Db.GetCollection<VaultWithdrawalRow>(Withdrawals).Count(x => x.State == state);
 
         // ── Payments nothing was open for ───────────────────────────────────────────────────────────────────
 

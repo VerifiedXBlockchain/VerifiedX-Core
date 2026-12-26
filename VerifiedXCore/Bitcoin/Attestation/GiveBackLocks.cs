@@ -59,10 +59,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _keptBy = keptBy;
                 _parts = new(asStored);
                 _burns = new(asStored);
-                foreach (var row in BtcAttestStore.WithdrawalsOf(uid, VaultWithdrawalState.Waiting)
-                             .Concat(BtcAttestStore.WithdrawalsOf(uid, VaultWithdrawalState.Pinned))
-                             .Concat(BtcAttestStore.SharesStillOwed(uid)))
-                    Set(row.Ref, row, null);
+                foreach (var row in WithdrawalsInShort.OpenExitPartsOf(uid)) Set(row.Ref, row, null);
                 // The paid ones are found from the vault's coins spent in the window, not from all its history.
                 foreach (var spent in BtcAttestStore.CoinsOfVaultSpentAbove(uid, tip - BtcAttestRules.RewindWindowBlocks)
                              .SelectMany(c => ExitPartsOn(c).Select(r => (Ref: r, Coin: c))).GroupBy(x => x.Ref, asStored))
