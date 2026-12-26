@@ -97,6 +97,8 @@ namespace VerifiedXCore.Tests
             SeedAccounts(holders);
             SeedVaults(vaults, holders);
             for (var h = Gate + 1; h < Gate + Epoch - blocks; h++) await Apply(h);
+            var built = CheckpointAccumulator.BuiltWholeForTests;
+            var folded = CheckpointAccumulator.KeysFoldedForTests;
             for (var i = 0; i < blocks; i++)
             {
                 var h = Gate + Epoch - blocks + i;
@@ -110,6 +112,8 @@ namespace VerifiedXCore.Tests
             Assert.Equal(blocks * transfers * 25 * 2, VaultLedgerStore.Entries().Count(x => x.LastModifiedHeight > Gate));
             var last = await ApplyCheckpoint(Gate + Epoch);
             Print("contracts there and back", last);
+            Assert.True(CheckpointAccumulator.KeysFoldedForTests > folded);
+            Assert.Equal(built, CheckpointAccumulator.BuiltWholeForTests);
             Assert.InRange(last.Listed, 0, contracts + vaults.Count);
         }
 

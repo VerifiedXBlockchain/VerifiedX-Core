@@ -2037,6 +2037,42 @@ namespace VerifiedXCore.Tests
             Checkpoint(Gate + 10);
         }
 
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void ACheckpointWithOnlyTheLongerSpellingWritten_LooksUpTheElementUnderTheChosenName(bool sweep)
+        {
+            var prior = CheckpointAccumulator.SweepForTests;
+            try
+            {
+                CheckpointAccumulator.SweepForTests = sweep;
+                var prefix = new string('c', 988);
+                var shorter = prefix + "\u00e9";
+                var longer = prefix + "e\u0301";
+                var same = DbContext.DB_SmartContractStateTrei.Collation.Compare(shorter, longer) == 0;
+                Assert.Equal(1000, System.Text.Encoding.UTF8.GetByteCount(CheckpointAccumulator.ElementName("scstate", shorter)));
+                Assert.Equal(1001, System.Text.Encoding.UTF8.GetByteCount(CheckpointAccumulator.ElementName("scstate", longer)));
+                var contracts = SmartContractStateTrei.GetSCST();
+                var changed = new SmartContractStateTrei { SmartContractUID = longer, OwnerAddress = "xA001", MinterAddress = "xA001" };
+                At(Gate - 40, () =>
+                {
+                    Assert.NotNull(contracts.InsertSafe(new SmartContractStateTrei { SmartContractUID = shorter, OwnerAddress = "xA001", MinterAddress = "xA001" }));
+                    Assert.NotNull(contracts.InsertSafe(changed));
+                });
+                Assert.Equal(same ? 22 : 23, Checkpoint(Gate).Rows);
+                var built = CheckpointAccumulator.BuiltWholeForTests;
+                for (var b = 2; b <= 10; b++) Start(Gate + b);
+                At(Gate + 10, () =>
+                {
+                    changed.OwnerAddress = "xA002";
+                    Assert.True(contracts.UpdateSafe(changed));
+                });
+                Checkpoint(Gate + 10);
+                Assert.Equal(built, CheckpointAccumulator.BuiltWholeForTests);
+            }
+            finally { CheckpointAccumulator.SweepForTests = prior; }
+        }
+
         /// <summary>
         /// The names the set hash meets, in the spellings a store can hold: their sort keys under the attestation store's
         /// collation are equal exactly when the collation compares them as equal, so a long name's stored id (a digest of its

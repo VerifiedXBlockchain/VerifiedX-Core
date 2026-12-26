@@ -514,7 +514,6 @@ namespace VerifiedXCore.Services
             var n = keys.Count;
             var keyCollation = sdb.Collation;                        // built anew each time it is asked for: asked once
             var idCollation = d.Collation;
-            var ids = keys.Select(k => (BsonValue)ElementId(tag, k, idCollation)).ToArray();
             var read = keys.Select(k => k.IsString).ToArray();
             List<int> InOrder(Func<int, BsonValue> of, Collation collation)
             {
@@ -525,19 +524,11 @@ namespace VerifiedXCore.Services
                 return order;
             }
             var byKey = InOrder(i => keys[i], keyCollation);
-            var byId = InOrder(i => ids[i], idCollation);
             byKey.RemoveAll(i => !read[i]);
-            byId.RemoveAll(i => !read[i]);
             var now = new byte[]?[n];
             var old = new byte[]?[n];
             var spelt = keys.ToArray();                                  // the spelling each element is taken under (SpelledAs)
             var elements = Elements(d);
-
-            // The rows are read by a seek a key: how many rows a collection holds is kept nowhere, and counting them walks its
-            // index. The kept elements are read by a seek a key too, or in one pass from their start when they are no more than
-            // ScansPerSeek a key (their number is the kept value's count): so the reads cost at most about two seeks a key.
-            var elementsInOnePass = SweepForTests ?? kept <= (long)ScansPerSeek * byId.Count;
-            if (elementsInOnePass) SweepsForTests++;
 
             var reading = sdb.BeginTrans();                              // the rows' reads in one read transaction, not one each
             try
@@ -555,6 +546,17 @@ namespace VerifiedXCore.Services
                 }
             }
             finally { if (reading) sdb.Rollback(); }
+
+            // Use the spelling selected from the source rows for both the lookup and the write.
+            // Equal spellings can fall on opposite sides of the stored name's byte limit.
+            var ids = spelt.Select(k => (BsonValue)ElementId(tag, k, idCollation)).ToArray();
+            var byId = InOrder(i => ids[i], idCollation);
+            byId.RemoveAll(i => !read[i]);
+            // The rows are read by a seek a key: how many rows a collection holds is kept nowhere, and counting them walks its
+            // index. The kept elements are read by a seek a key too, or in one pass from their start when they are no more than
+            // ScansPerSeek a key (their number is the kept value's count): so the reads cost at most about two seeks a key.
+            var elementsInOnePass = SweepForTests ?? kept <= (long)ScansPerSeek * byId.Count;
+            if (elementsInOnePass) SweepsForTests++;
 
             if (!elementsInOnePass)
             {
