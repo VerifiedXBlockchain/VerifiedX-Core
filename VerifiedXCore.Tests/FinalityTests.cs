@@ -89,10 +89,10 @@ namespace VerifiedXCore.Tests
 
         private FinalityVotePool.Received Vote(Seat s, long source, long target, string? commitment = null, string? targetHash = null)
         {
-            var targetHeight = target * 10;
+            var targetHeight = FinalityVote.HeightOf(target);
             var v = new FinalityVote
             {
-                ChainId = ConsensusMessageFormatter.ChainIdAt(targetHeight), SourceEpoch = source, SourceHash = Hex(source * 10),
+                ChainId = ConsensusMessageFormatter.ChainIdAt(targetHeight), SourceEpoch = source, SourceHash = Hex(FinalityVote.HeightOf(source)),
                 TargetEpoch = target, TargetHash = targetHash ?? Hex(targetHeight),
                 TargetCommitment = commitment ?? CheckpointCommitment.At(targetHeight)!.Commitment, Voter = s.Address,
             };
