@@ -38,7 +38,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// Reads one that is not stored. Null when it was done with in an earlier pass, or this pass has ended. The first of a pass has all of its allowance, so
-        /// the next would get no further with it: it is taken without its fee when that is all that is missing, and left out when more is.
+        /// the next would get no further with it: it is taken without its fee when it is known whether the address sent it, and left out when not.
         /// </summary>
         public async Task<Read?> ReadAsync(string txid)
         {
@@ -65,7 +65,7 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             try
             {
-                if (await _allowance.ReadAsync(_client, txid) is not { } given)
+                if (await GetAsync(txid) is not { } given)
                     return null;
                 var (tx, isOutgoing, spent) = (given.Tx, false, Money.Zero);
                 if (tx.IsCoinBase)
@@ -73,8 +73,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 // What made a coin of the address paid it, so that is in the history too: those first.
                 foreach (var made in tx.Inputs.Select(i => i.PrevOut).GroupBy(o => o.Hash).OrderByDescending(m => _history.Contains(m.Key.ToString())))
                 {
-                    if (await _allowance.ReadAsync(_client, made.Key.ToString()) is not { Tx: var previous })
-                        return withoutFee && !_history.Contains(made.Key.ToString()) ? new Read(given.Hex, tx, isOutgoing, Money.Zero) : null;
+                    if (await GetAsync(made.Key.ToString()) is not { Tx: var previous })
+                        return withoutFee && (isOutgoing || !_history.Contains(made.Key.ToString())) ? new Read(given.Hex, tx, isOutgoing, Money.Zero) : null;
                     foreach (var coin in made.Select(o => previous.Outputs[(int)o.N]))
                     {
                         isOutgoing |= coin.ScriptPubKey == _script;
@@ -88,6 +88,13 @@ namespace VerifiedXCore.Bitcoin.Services
                 ErrorLogUtility.LogError($"Bitcoin transaction {txid} of {_address} could not be read: {ex.Message}", "AddressPass.ReadAsync()");
                 return null;
             }
+        }
+
+        /// <summary>One lost connection is no answer: the server is asked once more.</summary>
+        private async Task<(string Hex, Transaction Tx)?> GetAsync(string txid)
+        {
+            var given = await _allowance.ReadAsync(_client, txid);
+            return given == null && _allowance.Another && !_client.LastCallAnswered ? await _allowance.ReadAsync(_client, txid) : given;
         }
     }
 }

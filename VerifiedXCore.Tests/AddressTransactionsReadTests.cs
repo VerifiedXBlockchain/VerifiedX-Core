@@ -176,6 +176,112 @@ namespace VerifiedXCore.Tests
             Assert.All(smaller.SpentCoins, c => Assert.Equal(coins.Single(t => t.GetHash() == c.Outpoint.Hash).Outputs[0].Value, c.Amount));
         }
 
+        /// <summary>The address's own payment that spends more of its coins than a pass reads is stored as sent, without its fee.</summary>
+        [Fact]
+        public async Task AnOwnPaymentOfVeryManyCoins_IsListed()
+        {
+            var coins = Enumerable.Range(0, 12).Select(i => Pays(Mine, 1_000 + i, signature: 50_000)).ToArray();
+            var sent = Pays(Other, 9_000, spent: coins);
+            Pays(Mine, 5_000);
+            LookupAllowance.MostOfAnAddress = 700_000;
+            for (var pass = 0; pass < 5; pass++) await AddressSyncService.SyncAddress(Mine.ToString());
+            Assert.Equal(14, Stored().Count);
+            var row = Stored().Single(t => t.Hash == sent.GetHash().ToString());
+            Assert.Equal((BTCTransactionType.Send, 0M), (row.TransactionType, row.Fee));
+        }
+
+        /// <summary>The server drops one connection: at a payment, at the transaction before it, or at the history when a pass goes on. Nothing is left out for it, nor a fee.</summary>
+        [Theory]
+        [InlineData("payment")]
+        [InlineData("before")]
+        [InlineData("history")]
+        public async Task OneLostConnection_LeavesNothingOut(string at)
+        {
+            var paid = Enumerable.Range(0, 12).Select(i => Pays(Mine, 1_000 + i, signature: at == "history" ? 50_000 : 0, change: at != "history")).ToList();
+            LookupAllowance.MostOfAnAddress = at == "history" ? 700_000 : _priorLimit;
+            if (at == "payment") _server.DropsOnce = paid[0].GetHash().ToString();
+            if (at == "before") _server.DropsOnce = paid[0].Inputs[0].PrevOut.Hash.ToString();
+            await AddressSyncService.SyncAddress(Mine.ToString());
+            if (at == "history")
+            {
+                Assert.InRange(Stored().Count, 1, 11);
+                _server.DropsOnce = "blockchain.scripthash.get_history";
+                await AddressSyncService.SyncAddress(Mine.ToString());
+                Assert.True(AddressPass.IsUnfinished(Mine.ToString()));
+                for (var pass = 0; pass < 2; pass++) await AddressSyncService.SyncAddress(Mine.ToString());
+            }
+            Assert.Null(_server.DropsOnce);
+            Assert.Equal(12, Stored().Count);
+            Assert.All(Stored(), t => Assert.True(t.Fee > 0M));
+        }
+
+        /// <summary>
+        /// The account check over an address of the wallet and over the deposit address of a vault. Payments with an output that pays no address end no pass; one that
+        /// waited is marked once it is in a block, and keeps its text; and the check goes on where it ended though the balance is as it was.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task TheAccountCheck_GoesThroughAllThatWasSent(bool vault)
+        {
+            if (vault)
+            {
+                BitcoinAccount.GetBitcoin()!.DeleteAll();
+                TokenizedBitcoin.GetDb()!.Insert(new TokenizedBitcoin { SmartContractUID = "atr:1", RBXAddress = "xOwner", DepositAddress = Mine.ToString(), TokenName = "vBTC", TokenDescription = "" });
+            }
+            var nobody = new TxOut(Money.Zero, TxNullDataTemplate.Instance.GenerateScriptPubKey(new byte[] { 1, 2, 3 }));
+            NBitcoin.Transaction WithData(long value)
+            {
+                var tx = Pays(Mine, value, onChain: false);
+                tx.Outputs.Add(nobody);
+                _server.Add(tx, listed: true);
+                return tx;
+            }
+            Pays(Mine, 500);
+            await AddressSyncService.SyncAddress(Mine.ToString());
+            Assert.Single(Stored());
+
+            var waiting = WithData(600);
+            _server.Waiting.Add(waiting.GetHash().ToString());
+            WithData(700);
+            for (var i = 0; i < 6; i++) Pays(Mine, 1_000 + i, signature: 50_000);
+            LookupAllowance.MostOfAnAddress = 700_000;
+            await AccountCheckPass();
+            Assert.InRange(Stored().Count, 4, 8);
+            Assert.False(Stored().Single(t => t.Hash == waiting.GetHash().ToString()).IsConfirmed);
+            _server.Waiting.Clear();
+            await AccountCheckPass();
+            Assert.Equal(9, Stored().Count);
+            var row = Stored().Single(t => t.Hash == waiting.GetHash().ToString());
+            Assert.True(row.IsConfirmed && row.ConfirmedHeight > 0 && row.Signature == waiting.ToHex() && row.Amount == 0.000006M);
+        }
+
+        /// <summary>
+        /// Someone pays an address many small coins in one long transaction. It is read once for all of them; and when all free coins together are not enough,
+        /// because another withdrawal holds one, nothing is read and the reason is that, which the coordinator goes by.
+        /// </summary>
+        [Fact]
+        public async Task ManyCoinsOfOneLongTransaction_AreReadOnce()
+        {
+            var large = Pays(Mine, 1_000_000);
+            var small = Pays(Mine, 330, signature: 50_000, onChain: false);
+            for (var i = 0; i < 40; i++) small.Outputs.Add(Money.Satoshis(330), Mine);
+            _server.Add(small, listed: true);
+            LookupAllowance.MostOfAnAddress = 700_000 / 4;
+
+            var asked = _server.Asked.Count;
+            var all = await BitcoinTransactionService.BuildUnsignedTaprootTransaction(Mine.ToString(), Other.ToString(), (1_000_000 + 41 * 330) / 100_000_000M, 1);
+            Assert.True(all.Success, all.ErrorMessage);
+            Assert.Equal((42, 2), (all.SpentCoins.Count, _server.Asked.Count - asked));
+
+            asked = _server.Asked.Count;
+            var refused = await BitcoinTransactionService.BuildUnsignedTaprootTransaction(Mine.ToString(), Other.ToString(), 0.005M, 1, excludedOutpoints: new HashSet<string> { $"{large.GetHash()}:0" });
+            Assert.False(refused.Success);
+            Assert.Contains(BitcoinTransactionService.PinnedCoinsShortfallMarker, refused.ErrorMessage);
+            Assert.Contains(BitcoinTransactionService.TransientUtxoErrorMarker, refused.ErrorMessage);
+            Assert.Equal(asked, _server.Asked.Count);
+        }
+
         /// <summary>A Bitcoin server over TLS on loopback, one request a connection. Each transaction is in a block of its own.</summary>
         private sealed class BitcoinServer : IDisposable
         {
@@ -205,6 +311,10 @@ namespace VerifiedXCore.Tests
             public ClientSettings Settings { get; }
             public ConcurrentQueue<string> Asked { get; } = new();
             public HashSet<string> Without { get; } = new();
+            /// <summary>In no block yet.</summary>
+            public HashSet<string> Waiting { get; } = new();
+            /// <summary>The next question with this method, or for this transaction, gets no answer.</summary>
+            public string? DropsOnce { get; set; }
             public long BytesGiven => Interlocked.Read(ref _bytesGiven);
 
             public void Add(NBitcoin.Transaction tx, bool listed)
@@ -223,10 +333,10 @@ namespace VerifiedXCore.Tests
                     case "blockchain.scripthash.get_balance":
                         return new JObject { ["confirmed"] = _listed.Where(t => Its(_transactions[t].Outputs[0]) && !Spent(t)).Sum(t => _transactions[t].Outputs[0].Value.Satoshi), ["unconfirmed"] = 0 };
                     case "blockchain.scripthash.listunspent":
-                        return new JArray(_listed.Where(t => Its(_transactions[t].Outputs[0]) && !Spent(t))
-                            .Select(t => new JObject { ["tx_hash"] = t, ["tx_pos"] = 0, ["height"] = 100 + _listed.IndexOf(t), ["value"] = _transactions[t].Outputs[0].Value.Satoshi }));
+                        return new JArray(_listed.Where(t => !Spent(t)).SelectMany(t => _transactions[t].Outputs.AsIndexedOutputs().Where(o => Its(o.TxOut))
+                            .Select(o => new JObject { ["tx_hash"] = t, ["tx_pos"] = o.N, ["height"] = 100 + _listed.IndexOf(t), ["value"] = o.TxOut.Value.Satoshi })));
                     case "blockchain.scripthash.get_history":
-                        return new JArray(_listed.Select((t, i) => new JObject { ["tx_hash"] = t, ["height"] = 100 + i }));
+                        return new JArray(_listed.Select((t, i) => new JObject { ["tx_hash"] = t, ["height"] = Waiting.Contains(t) ? 0 : 100 + i }));
                     case "blockchain.block.headers":
                         return new JObject { ["hex"] = Convert.ToHexString(Net.GetGenesis().Header.ToBytes()).ToLowerInvariant(), ["count"] = 1, ["max"] = 2016 };
                     case "blockchain.transaction.get":
@@ -248,6 +358,7 @@ namespace VerifiedXCore.Tests
                         using var reader = new StreamReader(ssl, Encoding.UTF8, false, 1024, leaveOpen: true);
                         if (await reader.ReadLineAsync() is not { } line) return;
                         var request = JObject.Parse(line);
+                        if (DropsOnce != null && line.Contains(DropsOnce)) { DropsOnce = null; return; }
                         var reply = new JObject { ["jsonrpc"] = "2.0", ["id"] = request["id"] };
                         if (Answer((string?)request["method"], request["params"] as JArray ?? new JArray()) is { } result) reply["result"] = result;
                         else reply["error"] = new JObject { ["code"] = 2, ["message"] = "not found" };

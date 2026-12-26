@@ -443,18 +443,25 @@ namespace VerifiedXCore.Bitcoin.Services
                 // The fee is deducted FROM the withdrawal amount (user receives amount - fee).
                 var ordered = OrderUtxosForSelection(spendable, amountToSend, preferredOutpoints,
                     smallestSufficientFirst: VBTCService.WithdrawalConcurrencyActive(VBTCService.NextBlockHeight));
+                // Coins that are not enough all together are not read.
+                var inAll = (ulong)ordered.Sum(u => (decimal)u.Value);
+                if (inAll < amountToSend)
+                    return (false, null, 0, new List<Coin>(), new List<BlockchainScripthashListunspentResult>(),
+                        ShortfallReason(utxos, spendable, inAll, amountToSend));
+
                 var allowance = LookupAllowance.OfAnAddress(looks: 4);
+                var read = new Dictionary<string, Dictionary<uint, TxOut>>(StringComparer.OrdinalIgnoreCase); // of each transaction, what it pays the address
                 foreach (var utxo in ordered)
                 {
-                    if (!allowance.Another)
+                    if (!read.TryGetValue(utxo.TxHash, out var paid) && !allowance.Another)
                         return (false, null, 0, new List<Coin>(), new List<BlockchainScripthashListunspentResult>(),
                             $"The coins this amount needs are in more, or longer, Bitcoin transactions than are read for one withdrawal: the {unspentCoins.Count} read so far hold {totalInputAmount * SatoshiMultiplier:F8} BTC. Withdraw a smaller amount at a time.");
 
                     // Fetch the raw transaction to get the output
-                    if (await allowance.ReadAsync(rawTxClient, utxo.TxHash) is not { } made)
+                    if (paid == null && await allowance.ReadAsync(rawTxClient, utxo.TxHash) is { } made)
+                        read[utxo.TxHash] = paid = made.Tx.Outputs.AsIndexedOutputs().Where(o => o.TxOut.ScriptPubKey == fromAddress.ScriptPubKey).ToDictionary(o => o.N, o => o.TxOut);
+                    if (paid == null || !paid.TryGetValue(utxo.TxPos, out var output))
                         continue; // not counted: a coin we cannot reconstruct cannot fund the tx
-
-                    var output = made.Tx.Outputs[utxo.TxPos];
 
                     OutPoint outPoint = new OutPoint(uint256.Parse(utxo.TxHash), utxo.TxPos);
                     unspentCoins.Add(new Coin(outPoint, output));

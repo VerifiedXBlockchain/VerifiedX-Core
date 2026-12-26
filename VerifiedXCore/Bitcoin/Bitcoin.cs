@@ -219,8 +219,8 @@ namespace VerifiedXCore.Bitcoin
                             if(checkForNewUnspent || unconfirmedFound || AddressPass.IsUnfinished(address.Address))
                             {
                                 //Also check for new TXs
-                                var transactionList = BitcoinTransaction.GetTXs(address.Address);
-                                if(transactionList?.Count > 0)
+                                var stored = BitcoinTransaction.GetStored(address.Address);
+                                if(stored.Count > 0)
                                 {
                                     var history = await client.GetHistory(address.Address);
                                     if(history?.Count > 0)
@@ -228,11 +228,10 @@ namespace VerifiedXCore.Bitcoin
                                         var pass = new AddressPass(client, address.Address, history);
                                         foreach(var bTx in history)
                                         {
-                                            var localTx = transactionList.Where(x => x.Hash == bTx.TxHash).FirstOrDefault();
-                                            if (localTx != null)
+                                            if (stored.TryGetValue(bTx.TxHash, out var known))
                                             {
                                                 //confirmed
-                                                if (bTx.Height != 0 && !localTx.IsConfirmed && localTx.ConfirmedHeight == 0)
+                                                if (bTx.Height != 0 && !known.InABlock && BitcoinTransaction.GetBitcoinTX()?.FindById(known.Id) is { } localTx)
                                                 {
                                                     var timestampUnix = TimeUtil.GetTime();
                                                     var blockHeader = await client.GetBlockHeaderHex(bTx.Height);
@@ -271,7 +270,7 @@ namespace VerifiedXCore.Bitcoin
                                                     foreach (var output in tx.Outputs)
                                                     {
                                                         var outputAddress = output.ScriptPubKey.GetDestinationAddress(Globals.BTCNetwork);
-                                                        
+                                                        if (outputAddress == null) continue; // it pays no address
 
                                                         // Heuristic: if the address is not the sender's address, it's likely a recipient
                                                         if (outputAddress == bitcoinAddress && isOutgoing)
@@ -338,7 +337,7 @@ namespace VerifiedXCore.Bitcoin
                                                     foreach (var output in tx.Outputs)
                                                     {
                                                         var outputAddress = output.ScriptPubKey.GetDestinationAddress(Globals.BTCNetwork);
-
+                                                        if (outputAddress == null) continue; // it pays no address
 
                                                         // Heuristic: if the address is not the sender's address, it's likely a recipient
                                                         if (outputAddress == bitcoinAddress && isOutgoing)
@@ -495,8 +494,8 @@ namespace VerifiedXCore.Bitcoin
                                 if (checkForNewUnspent || unconfirmedFound || AddressPass.IsUnfinished(address.DepositAddress))
                                 {
                                     //Also check for new TXs
-                                    var transactionList = BitcoinTransaction.GetTXs(address.DepositAddress);
-                                    if (transactionList?.Count > 0)
+                                    var stored = BitcoinTransaction.GetStored(address.DepositAddress);
+                                    if (stored.Count > 0)
                                     {
                                         var history = await client.GetHistory(address.DepositAddress);
                                         if (history?.Count > 0)
@@ -504,11 +503,10 @@ namespace VerifiedXCore.Bitcoin
                                             var pass = new AddressPass(client, address.DepositAddress, history);
                                             foreach (var bTx in history)
                                             {
-                                                var localTx = transactionList.Where(x => x.Hash == bTx.TxHash).FirstOrDefault();
-                                                if (localTx != null)
+                                                if (stored.TryGetValue(bTx.TxHash, out var known))
                                                 {
                                                     //confirmed
-                                                    if (bTx.Height != 0 && !localTx.IsConfirmed && localTx.ConfirmedHeight == 0)
+                                                    if (bTx.Height != 0 && !known.InABlock && BitcoinTransaction.GetBitcoinTX()?.FindById(known.Id) is { } localTx)
                                                     {
                                                         var timestampUnix = TimeUtil.GetTime();
                                                         var blockHeader = await client.GetBlockHeaderHex(bTx.Height);
@@ -547,7 +545,7 @@ namespace VerifiedXCore.Bitcoin
                                                         foreach (var output in tx.Outputs)
                                                         {
                                                             var outputAddress = output.ScriptPubKey.GetDestinationAddress(Globals.BTCNetwork);
-
+                                                            if (outputAddress == null) continue; // it pays no address
 
                                                             // Heuristic: if the address is not the sender's address, it's likely a recipient
                                                             if (outputAddress == bitcoinAddress && isOutgoing)
@@ -615,7 +613,7 @@ namespace VerifiedXCore.Bitcoin
                                                         foreach (var output in tx.Outputs)
                                                         {
                                                             var outputAddress = output.ScriptPubKey.GetDestinationAddress(Globals.BTCNetwork);
-
+                                                            if (outputAddress == null) continue; // it pays no address
 
                                                             // Heuristic: if the address is not the sender's address, it's likely a recipient
                                                             if (outputAddress == bitcoinAddress && isOutgoing)

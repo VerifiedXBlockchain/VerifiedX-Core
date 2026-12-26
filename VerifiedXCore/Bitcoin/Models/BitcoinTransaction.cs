@@ -123,6 +123,17 @@ namespace VerifiedXCore.Bitcoin.Models
         }
         #endregion
 
+        #region Get what is stored for an address
+        /// <summary>The stored transactions of an address by hash, and whether each is in a block. Not their text: who sends to an address chooses how long that is.</summary>
+        public static Dictionary<string, (ObjectId Id, bool InABlock)> GetStored(string address)
+        {
+            var stored = new Dictionary<string, (ObjectId Id, bool InABlock)>(StringComparer.Ordinal);
+            foreach (var tx in GetBitcoinTX()?.Find(x => x.FromAddress == address || x.ToAddress == address) ?? Enumerable.Empty<BitcoinTransaction>())
+                stored.TryAdd(tx.Hash, (tx.Id, tx.IsConfirmed || tx.ConfirmedHeight != 0));
+            return stored;
+        }
+        #endregion
+
         #region Get Bitcoin TX List
         public static List<BitcoinTransaction> GetAllTXs(List<string>? tokenAddressList = null)
         {

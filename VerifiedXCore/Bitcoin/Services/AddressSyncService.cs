@@ -35,7 +35,7 @@ namespace VerifiedXCore.Bitcoin.Services
         public static async Task GetTxHistory(Client client, string address)
         {
             var history = await client.GetHistory(address);
-            if (history != null)
+            if (history?.Count > 0) // (none is given as an empty one)
             {
                 var pass = new AddressPass(client, address, history);
                 foreach (var bTx in history)
@@ -64,7 +64,7 @@ namespace VerifiedXCore.Bitcoin.Services
                             foreach (var output in tx.Outputs)
                             {
                                 var outputAddress = output.ScriptPubKey.GetDestinationAddress(Globals.BTCNetwork);
-
+                                if (outputAddress == null) continue; // it pays no address
 
                                 // Heuristic: if the address is not the sender's address, it's likely a recipient
                                 if (outputAddress == bitcoinAddress && isOutgoing)
