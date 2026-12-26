@@ -202,7 +202,7 @@ namespace VerifiedXCore.Tests
             var names = DbContext.DB_SmartContractStateTrei.GetCollection("$indexes").FindAll().Where(d => d["collection"] == DbContext.RSRV_SCSTATE_TREI).Select(d => d["name"].AsString).ToList();
             Assert.Contains(SmartContractStateTrei.NamedIndexName, names);
             Assert.DoesNotContain("NamedInLedger", names);
-            Assert.Equal(SmartContractStateTrei.NamedIndexName, (string)Contracts().Query().Where(DbQuery.AnyEQ(SmartContractStateTrei.NamedIndexExpression, _reserve)).GetPlan()["index"]["name"]);
+            Assert.Equal(SmartContractStateTrei.NamedIndexName, (string)Contracts().Query().Where(DbQuery.AnyEQ(SmartContractStateTrei.NamedIndexExpression, _reserve)).PlanOf()["index"]["name"]);
             Assert.Equal(held, Ids(Holding()));
         }
 
