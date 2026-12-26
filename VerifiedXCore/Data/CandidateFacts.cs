@@ -111,9 +111,9 @@ namespace VerifiedXCore.Data
             var mostNamed = TransactionValidatorService.ContractsNamedLimit(tx.TransactionType);
             OverContractsNamed = NamedUids.Length > mostNamed
                 || NamedUids.Length > 0 && Safe(() => LedgerIntegrityRules.ReferencedContractUids(tx, anyValue: true).Count > mostNamed, false);
-            NameClaim = Safe(() => TransactionData.ClaimOf(tx), "");
+            NameClaim = TransactionData.ClaimOf(tx, forCache: true);
             BtcNameAddress = tx.TransactionType == TransactionType.ADNR ? Safe(() => TransactionData.NameCallOf(tx)?.BtcAddress, null) : null;
-            ReserveCall = Safe(() => MempoolSizeUtility.ReserveCallOf(tx), "");
+            ReserveCall = MempoolSizeUtility.ReserveCallOf(tx, forCache: true);
             Evidence = tx.TransactionType == TransactionType.VALIDATOR_EVIDENCE ? Safe(() => SlashingEvidence.PendingOf(tx), null) : null;
             StalledReport = tx.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT
                 && VerifiedXCore.Bitcoin.Attestation.BtcReport.TryParse(tx.Data, out var report, out _) ? report : null;

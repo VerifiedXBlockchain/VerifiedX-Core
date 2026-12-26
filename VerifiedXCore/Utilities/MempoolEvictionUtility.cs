@@ -417,6 +417,13 @@ namespace VerifiedXCore.Utilities
         /// <summary>The facts of <paramref name="tx"/> to keep once it is taken (none when the node holds them): read before <see cref="AdmitLock"/> is taken.</summary>
         internal static Data.CandidateFacts? FactsToKeep(Transaction tx) => Data.CandidateFacts.Holds(tx?.Hash) ? null : Data.CandidateFacts.ReadAhead(tx!);
 
+        // Both peer and local admission can displace a waiting send. Recheck under the
+        // admission lock using the pool clock, even while blocks are being downloaded.
+        internal static bool RecoveryPastDeadline(Transaction tx, Data.CandidateFacts? facts) =>
+            tx.TransactionType == TransactionType.RESERVE &&
+            (facts ?? Data.CandidateFacts.Known(tx))?.Clock is { IsRecover: true, RecoverSignedAt: long signedAt } &&
+            TimeUtil.GetTime(-600) > signedAt;
+
         /// <param name="facts">Its facts, read before the lock (<see cref="FactsToKeep"/>) by a caller that holds it.</param>
         internal static bool TryAdmitAndInsert(Transaction tx, LiteDB.ILiteCollection<Transaction> mempool, out string reason, Data.CandidateFacts? facts)
         {
@@ -449,11 +456,7 @@ namespace VerifiedXCore.Utilities
                     return false;
                 }
 
-                // Only the pool's own clock applies here, even while downloading. Recheck before a
-                // recovery can displace a waiting send. Block validation keeps its own timestamp rules.
-                if (tx.TransactionType == TransactionType.RESERVE &&
-                    (facts ?? Data.CandidateFacts.Known(tx))?.Clock is { IsRecover: true, RecoverSignedAt: long signedAt } &&
-                    TimeUtil.GetTime(-600) > signedAt)
+                if (RecoveryPastDeadline(tx, facts))
                 {
                     reason = "Recover request has expired.";
                     return false;

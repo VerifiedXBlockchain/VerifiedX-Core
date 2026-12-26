@@ -498,6 +498,7 @@ namespace VerifiedXCore.Data
             // a per-sender limit before any of them is in the pool.
             lock (MempoolEvictionUtility.AdmitLock)
             {
+                if (MempoolEvictionUtility.RecoveryPastDeadline(transaction, facts)) return false;
                 if (MempoolEvictionUtility.SenderLimitRefusal(transaction) is { } overLimit)
                 {
                     LogUtility.Log($"[Mempool] Not adding {transaction.Hash}: {overLimit}", "TransactionData.AddToPool()");
@@ -946,8 +947,8 @@ namespace VerifiedXCore.Data
         /// What <see cref="EarliestRegistrationPerName"/> keys a transaction by, empty when it claims nothing: a name (ADNR) and a
         /// shop URL (DSTR) are claimed first come, so each is keyed by what it claims.
         /// </summary>
-        internal static string ClaimOf(Transaction t) => string.IsNullOrEmpty(t.Data) ? ""
-            : t.TransactionType == TransactionType.ADNR ? ClaimedNames.Of(t.Data) : t.TransactionType == TransactionType.DSTR ? ClaimedShops.Of(t.Data) : "";
+        internal static string ClaimOf(Transaction t, bool forCache = false) => string.IsNullOrEmpty(t.Data) ? ""
+            : t.TransactionType == TransactionType.ADNR ? ClaimedNames.Of(t.Data, forCache) : t.TransactionType == TransactionType.DSTR ? ClaimedShops.Of(t.Data, forCache) : "";
 
         internal static readonly WaitingDataReads ClaimedNames = new(static data => Claim("adnr|", ConsensusData.TextOf(data, "Name")));
         internal static readonly WaitingDataReads ClaimedShops = new(static data => Claim("dstr|", ConsensusData.TextOf(data, "DecShop", "DecShopURL")));
@@ -2643,11 +2644,12 @@ namespace VerifiedXCore.Data
                         if (!crafted && RowsIdenticalTo(tx, pool).Any()) return new(true, true, true, "");
                     return new(true, false, false, $"Rating {rating}, DoubleSpend {doubleSpend}, Crafted {crafted}");
                 }
+                var facts = MempoolEvictionUtility.FactsToKeep(tx);
                 BeforeReceivedAdmittedForTests?.Invoke();
                 lock (MempoolEvictionUtility.AdmitLock)
                 {
                     if (MempoolEvictionUtility.CameInSince(tx, mark) && !pool.Exists(x => x.Hash == tx.Hash)) continue;
-                    var admitted = MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason);
+                    var admitted = MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason, facts);
                     return new(true, true, admitted, reason);
                 }
             }

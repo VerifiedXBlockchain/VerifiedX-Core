@@ -98,9 +98,9 @@ namespace VerifiedXCore.Utilities
         /// Which of a reserve's calls that stop being valid at a deadline a transaction makes, "Recover()" or "CallBack()"; empty
         /// for any other transaction, and for Data that does not read, which holds up no pool pass. For the passes over the pool.
         /// </summary>
-        internal static string ReserveCallOf(Transaction tx)
+        internal static string ReserveCallOf(Transaction tx, bool forCache = false)
         {
-            return tx.TransactionType == TransactionType.RESERVE && !string.IsNullOrEmpty(tx.Data) ? ReserveCalls.Of(tx.Data) : "";
+            return tx.TransactionType == TransactionType.RESERVE && !string.IsNullOrEmpty(tx.Data) ? ReserveCalls.Of(tx.Data, forCache) : "";
         }
 
         /// <summary>

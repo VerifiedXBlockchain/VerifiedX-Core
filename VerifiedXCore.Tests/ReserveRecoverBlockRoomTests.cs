@@ -614,6 +614,8 @@ namespace VerifiedXCore.Tests
                 var expired = Recover(_owner, 0, signedAt: TimeUtil.GetTime() - 901);
                 Assert.False(await PeerTakes(expired));
                 Assert.True(InPool(payment));
+                Assert.False(await TransactionData.AddToPool(expired));
+                Assert.True(InPool(payment));
                 Assert.False(InPool(expired));
                 Assert.True(await PeerTakes(Recover(_owner, 0)));
             }
