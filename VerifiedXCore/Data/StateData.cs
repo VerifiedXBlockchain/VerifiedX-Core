@@ -391,13 +391,14 @@ namespace VerifiedXCore.Data
         /// restore that did not finish says otherwise (that node judges no block until one completes). A state that is
         /// missing writes, or was outvoted on the slashing digest, is held below the tip: a block is stored before its state
         /// is applied, so the tip's own writes may be the missing ones, and its digest is not read until a rebuild or a
-        /// restore repairs it. Nothing changes when this process already applied or rebuilt state.
+        /// restore repairs it. Nothing changes when this process already applied or rebuilt state. While the record of the
+        /// state cannot be read it is left open, and asked again at the start's check and before a block is judged.
         /// </summary>
         internal static void SeedStateAppliedThroughAtStart()
         {
-            if (StateAppliedThrough >= 0 || Globals.LastBlock == null || Globals.LastBlock.Height < 0) return;
-            var status = Services.StateTreiStatusService.GetStatus();
-            if (status?.RestoreDestroyed == true || status?.RebuildInProgress == true || Utilities.SnapshotRestoreUtility.StateDestroyedByFailedRestore) return;
+            if (StateAppliedThrough >= 0 || Globals.LastBlock == null || Globals.LastBlock.Height < 0 || Services.StateTreiStatusService.CannotBeRead()) return;
+            Utilities.SnapshotRestoreUtility.RecallStateDestroyed(); // (not known either while the record could not be read)
+            if (Utilities.SnapshotRestoreUtility.StateDestroyedByFailedRestore) return;
             var tip = Globals.LastBlock.Height;
             Volatile.Write(ref _stateAppliedThrough, Services.StateTreiStatusService.HoldsStateAppliedThroughDown() ? tip - 1 : tip);
         }
