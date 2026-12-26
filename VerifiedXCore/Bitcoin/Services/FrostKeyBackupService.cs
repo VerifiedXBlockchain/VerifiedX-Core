@@ -1422,9 +1422,10 @@ namespace VerifiedXCore.Bitcoin.Services
             if (!Globals.IsChainSynced || Globals.IsResyncing || attest == null) return abandoned;
             // Days of the chain as this node has it: a vault made after its last block is not known here, however long ago that was.
             var before = Math.Min(nowSeconds, Globals.LastBlock?.Timestamp ?? 0) - AbandonedShareDays * 24L * 3600;
-            // Nor one whose vault's UID is dated later than that, whenever its ceremony ran: the chain takes a vault by that time. (What
-            // follows the colon of a re-key's UID is no time.)
-            bool DatedLater(string uid) => !VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.IsRekeyUidForm(uid) && VerifiedXCore.Services.LedgerIntegrityRules.VaultUidMadeAt(uid) >= before;
+            // Nor one whose vault's UID is dated later than that, whenever its ceremony ran: the chain takes a vault by that time, read as
+            // it is here. (A re-key's UID has six digits after its time, which makes it a number no block's time comes near.)
+            const long noBlocksTime = 10_000_000_000; // the year 2286
+            bool DatedLater(string uid) => VerifiedXCore.Services.LedgerIntegrityRules.VaultUidMadeAt(uid) is { } made && made >= before && made < noBlocksTime;
             var candidates = FrostValidatorKeyStore.FiledBefore(before)
                 .Where(r => !string.IsNullOrEmpty(r.Uid) && !DatedLater(r.Uid)).ToList();
             if (candidates.Count == 0) return abandoned;

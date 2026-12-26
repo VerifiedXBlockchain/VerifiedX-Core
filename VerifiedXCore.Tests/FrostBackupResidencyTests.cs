@@ -396,8 +396,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The chain takes a vault by the time its UID ends in, so a share's month counts from that time where it is later than the
-        /// ceremony: a share is deleted only once no block takes its vault. A re-key's UID has six digits after its time and
-        /// is no such date.
+        /// ceremony: a share is deleted only once no block takes its vault. A re-key's UID has six digits after its time, which
+        /// make it no such time.
         /// </summary>
         [Fact]
         public async Task A_shares_month_counts_from_the_time_its_vaults_uid_names_when_that_is_after_the_ceremony()
@@ -418,16 +418,20 @@ namespace VerifiedXCore.Tests
             File($"{Guid.NewGuid():N}:{old}123456", '2');                                                           // a re-key's
             var ahead = File($"{Guid.NewGuid():N}{Guid.NewGuid().ToString("N")[..16]}:{now + 5 * 86_400L}", '3');   // its vault can still be created
             var since = File($"{Guid.NewGuid():N}:{now - 10 * 86_400L}", '4');
+            // As long as a re-key's, and read by the chain as the times they are.
+            var padded = File($"{Guid.NewGuid():N}:000000{now + 5 * 86_400L}", '5');
+            var twice = File($"{Guid.NewGuid():N}:x:{now + 5 * 86_400L}", '6');
+            Assert.All(new[] { padded, twice }, uid => Assert.True(VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.IsRekeyUidForm(uid)));
 
             Assert.Equal(2, await FrostKeyBackupService.DeleteAbandonedKeyPackagesAsync(now));
-            Assert.Equal(Sorted(ahead, since), Left());
+            Assert.Equal(Sorted(ahead, since, padded, twice), Left());
 
             // A month after the time each names, as the chain's blocks count it.
             Globals.LastBlock.Timestamp = now + 21 * 86_400L;
             Assert.Equal(1, await FrostKeyBackupService.DeleteAbandonedKeyPackagesAsync(Globals.LastBlock.Timestamp));
-            Assert.Equal(Sorted(ahead), Left());
+            Assert.Equal(Sorted(ahead, padded, twice), Left());
             Globals.LastBlock.Timestamp = now + 5 * 86_400L + month + 1;
-            Assert.Equal(1, await FrostKeyBackupService.DeleteAbandonedKeyPackagesAsync(Globals.LastBlock.Timestamp));
+            Assert.Equal(3, await FrostKeyBackupService.DeleteAbandonedKeyPackagesAsync(Globals.LastBlock.Timestamp));
             Assert.Empty(Left());
         }
 
