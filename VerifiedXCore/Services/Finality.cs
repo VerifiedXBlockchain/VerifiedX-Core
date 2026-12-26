@@ -454,12 +454,15 @@ namespace VerifiedXCore.Services
             }
         }
 
-        /// <summary>What an answer about the committee stands on. Read before the judging: what changes during it makes the next caller judge again.</summary>
-        private static (CacheTip Tip, long StateTakenBack, long AppliedThrough, long TipHeight, string? Record, long TakenBack) CensorshipStandsOn(long tipHeight) =>
-            (CacheTip.Current(), StateData.TimesTakenBack, StateData.StateAppliedThrough, tipHeight, CasterMembershipStore.GetCurrent()?.RecordHash, SeatRollCallService.TakenBack);
+        /// <summary>
+        /// What an answer about the committee stands on. Read before the judging: what changes during it makes the next caller judge again. The
+        /// record itself and not its hash: one put back after another was judged by is a new one here.
+        /// </summary>
+        private static (CacheTip Tip, long StateTakenBack, long AppliedThrough, long TipHeight, CasterMembershipRecord? Record, long TakenBack) CensorshipStandsOn(long tipHeight) =>
+            (CacheTip.Current(), StateData.TimesTakenBack, StateData.StateAppliedThrough, tipHeight, CasterMembershipStore.GetCurrent(), SeatRollCallService.TakenBack);
 
         /// <summary>An answer of <see cref="CommitteeCensorsVotes"/>, and what it stands on.</summary>
-        private sealed record Censorship((CacheTip Tip, long StateTakenBack, long AppliedThrough, long TipHeight, string? Record, long TakenBack) On, string? Proof);
+        private sealed record Censorship((CacheTip Tip, long StateTakenBack, long AppliedThrough, long TipHeight, CasterMembershipRecord? Record, long TakenBack) On, string? Proof);
         private static Censorship? _censorship, _hurry;
         private static readonly object CensorshipLock = new();
 

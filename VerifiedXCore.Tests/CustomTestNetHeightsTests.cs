@@ -1384,6 +1384,25 @@ namespace VerifiedXCore.Tests
             Assert.True(Globals.WithdrawalOwnScriptAttributionHeight >= Globals.WithdrawalDestinationRecheckHeight, "custom testnet");
         }
 
+        /// <summary>
+        /// From VaultAccountingV3Height the fee kept back for a sweep is part of what an owner may spend; until SweepAndStepAgreeHeight it
+        /// depends on the order a key's coins are read in, which can differ on a node restored from a snapshot. The second must
+        /// never come after the first: between the two, nodes could work out a different figure. (The custom testnet has
+        /// passed both, the second later.)
+        /// </summary>
+        [Fact]
+        public void TheSweepsAgreedOrder_StartsNoLaterThanTheVaultFiguresThatNeedIt_OnMainnetAndTestnet()
+        {
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.ApplyNetworkHeights();
+            Assert.True(Globals.SweepAndStepAgreeHeight <= Globals.VaultAccountingV3Height, "mainnet");
+
+            StartTestnetNode(new Config.Config { TestNet = true });
+            Assert.False(Globals.IsCustomTestNet);
+            Assert.True(Globals.SweepAndStepAgreeHeight <= Globals.VaultAccountingV3Height, "testnet");
+        }
+
         [Fact]
         public void Mainnet_LeavesTheCanonicalInputRuleUnset()
         {

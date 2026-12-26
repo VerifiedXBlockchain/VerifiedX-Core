@@ -323,7 +323,8 @@ namespace VerifiedXCore.Tests
             var open = JObject.Parse(await _api.GetWithdrawalStatus(vault.Uid));
             Assert.True((bool)open["Attested"]!);
             Assert.True((bool)open["HasActiveWithdrawal"]!);
-            Assert.Equal(2, ((JArray)open["Bitcoin"]!["OpenWithdrawals"]!).Count);
+            var listed = (JArray)open["Bitcoin"]!["OpenWithdrawals"]!;
+            Assert.Equal(new[] { (request.Hash, 1, 1), (waiting.Hash, 0, 0) }, listed.Select(w => ((string)w["RequestHash"]!, (int)w["TransactionCount"]!, ((JArray)w["Transactions"]!).Count)));
             // Escrow is listed as open, never as "expired, cancel to get it back": consensus closes what it must.
             var balance = JObject.Parse(await _api.GetVBTCBalance(Minter.Address, vault.Uid));
             Assert.Equal(0.0012M, (decimal)balance["EscrowedWithdrawalAmount"]!);

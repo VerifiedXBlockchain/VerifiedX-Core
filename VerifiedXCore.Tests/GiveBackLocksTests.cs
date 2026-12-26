@@ -275,6 +275,64 @@ namespace VerifiedXCore.Tests
             Assert.Equal(new[] { "a" }, GiveBackLocks.Of(Vault, 100).Closed);
         }
 
+        /// <summary>A closed lock whose drawn amount is no number of sats: an error each time, not the locks read before it.</summary>
+        [Fact]
+        public void AClosedLockThatCantBeCounted_LeavesNoneKept_NotThoseReadBeforeIt()
+        {
+            Lock("a", drawnSats: 60_000);
+            GiveBackLocksOracle.Stop();
+            var rows = DbContext.DB_VBTCWithdrawalRequests.GetCollection<VBTCBridgeLockState>(VBTCBridgeLockState.CollectionName);
+            var id = rows.Insert(new VBTCBridgeLockState { LockId = "beyond", SmartContractUID = Vault, IsUnlocked = true, UnlockedAmount = 100_000_000_000M, UnlockedAmountSats = 60_000 });
+            for (var i = 0; i < 2; i++)
+                Assert.Throws<OverflowException>(() => GiveBackLocks.Of(Vault, 100).Closed.ToList());
+            rows.Delete(id);
+            Assert.Equal(new[] { "a" }, GiveBackLocks.Of(Vault, 100).Closed);
+        }
+
+        /// <summary>
+        /// A block that keeps many vaults looks at a written part for its own vault, for one whose coin paid it and for one that keeps
+        /// it already, not for all of them. Each answer is still the store's.
+        /// </summary>
+        [Fact]
+        public void AWrittenPart_IsLookedAtForTheVaultsItConcerns_NotForAllThatAreKept()
+        {
+            const int vaults = 40;
+            static string Uid(int i) => $"vault:{i:D3}";
+            var parts = Enumerable.Range(0, vaults).Select(i =>
+            {
+                Lock($"lock-{i}", vault: Uid(i));
+                return Exit(Uid(i), $"lock-{i}").Part;
+            }).ToList();
+            string[] AllFree() => Enumerable.Range(0, vaults).Select(i => Free(Uid(i))).ToArray();
+            Assert.All(AllFree(), free => Assert.Equal("", free));
+
+            var before = GiveBackLocks.PartsLookedAt;
+            foreach (var part in parts)
+            {
+                part.State = VaultWithdrawalState.Expired;
+                BtcAttestStore.SaveWithdrawal(part);
+            }
+            Assert.Equal(Enumerable.Range(0, vaults).Select(i => $"lock-{i}"), AllFree());
+            Assert.Equal(vaults, GiveBackLocks.PartsLookedAt - before);                                  // was each part for each vault
+
+            // Paid with a coin of another vault, it counts there; the coin's payment taken back, and in another vault's name, no more.
+            var (_, shared) = Exit(Uid(0), "lock-0", "lock-1");
+            Assert.Equal(("", "lock-1"), (Free(Uid(0)), Free(Uid(1))));
+            shared.State = VaultWithdrawalState.Settled;
+            shared.SettledTxid = Hash64();
+            BtcAttestStore.SaveWithdrawal(shared);
+            var coin = new VaultCoinRow { Outpoint = Hash64() + ":0", SmartContractUID = Uid(1), ValueSats = 1, CreatedInHeight = 1, Status = VaultCoinStatus.Spent, SpentByTxid = shared.SettledTxid, SpentInHeight = BitcoinTip, PinnedToRef = shared.Ref };
+            before = GiveBackLocks.PartsLookedAt;
+            BtcAttestStore.SaveCoin(coin, null);
+            Assert.Equal(("lock-0", ""), (Free(Uid(0)), Free(Uid(1))));
+            shared.State = VaultWithdrawalState.Pinned;
+            shared.SettledTxid = null;
+            shared.SmartContractUID = Uid(2);
+            BtcAttestStore.SaveWithdrawal(shared);
+            Assert.Equal(("lock-0", "lock-1", "lock-2"), (Free(Uid(0)), Free(Uid(1)), Free(Uid(2))));
+            Assert.InRange(GiveBackLocks.PartsLookedAt - before, 2, 6);
+        }
+
         /// <summary>
         /// A vault's recently spent coins through their index: the coins that judging every coin gives, for UIDs the database
         /// compares in its own way (another case, characters it passes over, too long to key) and for any height.
