@@ -477,7 +477,8 @@ namespace VerifiedXCore.Tests
 
                 SignedRequestCarry.AtNetworkHeight = () => true;
                 SignedRequestCarry.Broadcast = _ => Task.CompletedTask;
-                int Hold() => SignedRequestCarry.Hold(new[] { new VfxBlock { Height = Tip, Hash = "removed", Transactions = new List<VfxTx> { earlier } } });
+                var removedAt = Tip;
+                int Hold() => SignedRequestCarry.Hold(new[] { new VfxBlock { Height = removedAt, Hash = "removed", Transactions = new List<VfxTx> { earlier } } });
                 Globals.ValidatorAddress = "";
                 Assert.Equal(1, Hold()); // a former validator may still have shares
                 AccountData.GetAccounts().InsertSafe(new Account { Address = Signers[0].Address, IsValidating = true });
@@ -504,7 +505,7 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(2, Assert.Single(SignedRequestCarry.Held()).Attempts);
                 Assert.True(Assert.Single(SignedRequestCarry.Held()).Reported);                                  // the operator, though it is kept
                 Assert.Empty(await SignedRequestCarry.ResubmitDueAsync());
-                Assert.Equal(1, TestStores.TimesInTheErrorLog($"Vault re-key {earlier.Hash} (removed with block", 1));    // once
+                Assert.Equal(1, TestStores.TimesInTheErrorLog($"Vault re-key {earlier.Hash} of {vault} (removed with block {removedAt})", 1));    // once
                 StoreCheckpoint.MostWaiting = priorWaiting;
                 TransactionData.GetPool().DeleteMany(x => x.Hash.StartsWith("waiting-"));
                 MempoolEvictionUtility.InvalidateAdmissionStats();
