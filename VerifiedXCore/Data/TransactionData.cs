@@ -303,17 +303,22 @@ namespace VerifiedXCore.Data
             // its own deadline (a CallBack() of a payment no longer pending, a Recover() past its ten minutes) does not: it can no
             // longer be mined, and the pool's upkeep removes it.
             var now = TimeUtil.GetTime();
+            var noncesEnforced = WalletService.ReplaceByFeeIsActive();
             var waiting = GetAll().Find(x => x.FromAddress == address)
                 .Where(x => x.TransactionStatus is null or TransactionStatus.Pending && x.Hash != null && pool.Exists(p => p.Hash == x.Hash)
-                    && !MempoolEvictionUtility.PastItsDeadline(x, now)).ToList();
+                    && !MempoolEvictionUtility.PastItsDeadline(x, now)
+                    && StillPayable(x.TransactionType, Math.Abs(x.Amount) + Math.Abs(x.Fee), x.Nonce,
+                        state, state.Balance, noncesEnforced, reserveKeeps: 0.5M)).ToList();
             // (The wallet keeps a sent transaction's amount and fee as negative figures.) Never below nothing: a second Recover()
             // still waiting when the first is mined, which took the whole balance, cannot pay its fee and is never mined.
-            reserve.AvailableBalance = Math.Max(0M, state.Balance - waiting.Sum(x => Math.Abs(x.Amount) + Math.Abs(x.Fee)));
+            var available = Math.Max(0M, state.Balance - waiting.Sum(x => Math.Abs(x.Amount) + Math.Abs(x.Fee)));
             // A recovery in a peer's block can empty this reserve before upkeep removes our pending
             // payment. Only the balance still on the reserve can be locked by transactions in the pool.
             var pendingLocks = waiting.Where(x => x.TransactionType != TransactionType.RESERVE).Sum(x => Math.Abs(x.Amount));
-            reserve.LockedBalance = state.LockedBalance + Math.Min(Math.Max(0M, state.Balance), pendingLocks);
+            var locked = state.LockedBalance + Math.Min(Math.Max(0M, state.Balance), pendingLocks);
             if (BeforeReconcileSaveForTests is { } beforeSave) await beforeSave();
+            if (reserve.AvailableBalance == available && reserve.LockedBalance == locked) return;
+            (reserve.AvailableBalance, reserve.LockedBalance) = (available, locked);
             await ReserveAccount.SaveReserveAccount(reserve);
         }
 
@@ -2711,12 +2716,17 @@ namespace VerifiedXCore.Data
         /// </summary>
         private static List<WaitingRow> StillPayable(List<WaitingRow> waiting, AccountStateTrei account, decimal spendable)
         {
-            // A reserve keeps 0.5 VFX whatever it sends (TransactionValidatorService.VerifyTX); its own calls are judged by their own rules.
-            var reserveKeeps = account.Key.StartsWith("xRBX") ? 0.5M : 0M;
             var noncesEnforced = WalletService.ReplaceByFeeIsActive();
-            return waiting.Where(x => x.Amount + x.Fee is var takes
-                && (takes == 0M || takes <= (x.TransactionType == TransactionType.RESERVE ? spendable : spendable - reserveKeeps))
-                && !(noncesEnforced && x.Nonce < account.Nonce)).ToList();
+            var reserveKeeps = account.Key.StartsWith("xRBX") ? 0.5M : 0M;
+            return waiting.Where(x => StillPayable(x.TransactionType, x.Amount + x.Fee, x.Nonce,
+                account, spendable, noncesEnforced, reserveKeeps)).ToList();
+        }
+
+        // A payment left in the pool after a recovery must satisfy the same balance and nonce
+        // checks before it reserves a later deposit in the wallet or counts against a new send.
+        private static bool StillPayable(TransactionType type, decimal takes, long nonce, AccountStateTrei account, decimal spendable, bool noncesEnforced, decimal reserveKeeps)
+        {
+            return (takes == 0M || takes <= (type == TransactionType.RESERVE ? spendable : spendable - reserveKeeps)) && !(noncesEnforced && nonce < account.Nonce);
         }
 
         /// <summary>What a contract call of a sender is to the block's rules for calls of one contract, as it stands in a <see cref="ContractSteps"/> key.</summary>

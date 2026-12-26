@@ -78,10 +78,12 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>A Recover()'s recovery signature, made at <paramref name="signatureTime"/>, is past its ten minutes.</summary>
-        public static bool RecoverExpired(long signatureTime, long? blockTime)
+        public static bool RecoverExpired(long signatureTime, long? blockTime, bool forPool = false)
         {
             if (blockTime != null) return LedgerIntegrityRules.NowForAgeRules(blockTime) - 600 > signatureTime;
-            if (Globals.BlocksDownloadSlim.CurrentCount != 0 && Globals.BlocksDownloadV2Slim.CurrentCount != 0) return TimeUtil.GetTime(-600) > signatureTime;
+            // A download can begin after the producer has loaded its pool. Its local deadline still applies.
+            if (forPool || (Globals.BlocksDownloadSlim.CurrentCount != 0 && Globals.BlocksDownloadV2Slim.CurrentCount != 0))
+                return TimeUtil.GetTime(-600) > signatureTime;
             return false;
         }
 
@@ -150,7 +152,7 @@ namespace VerifiedXCore.Services
             var callBackNow = CallBackClock();
             if (f.CallBackHash is { Length: > 0 } paymentHash && MempoolEvictionUtility.CallBackDeadlineOf(paymentHash) is { } settles && CallBackPassed(settles, null, callBackNow))
                 return "This TX has already passed and can no longer be called back.";
-            if (f.IsRecover && f.RecoverSignedAt is { } signedAt && RecoverExpired(signedAt, null))
+            if (f.IsRecover && f.RecoverSignedAt is { } signedAt && RecoverExpired(signedAt, null, forPool: true))
                 return "Recover request has expired.";
             return null;
         }

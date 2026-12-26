@@ -141,30 +141,8 @@ namespace VerifiedXCore.Services
                 }
             }
 
-            if (reserveAccountList.Count > 0)
-            {
-                foreach (var account in reserveAccountList)
-                {
-                    bool save = false;
-                    var stateAccount = StateData.GetSpecificAccountStateTrei(account.Address);
-                    if (stateAccount == null) continue;
-
-                    if (stateAccount.Balance != account.AvailableBalance)
-                    {
-                        account.AvailableBalance = stateAccount.Balance;
-                        save = true;
-                    }
-
-                    if (stateAccount.LockedBalance != account.LockedBalance)
-                    {
-                        account.LockedBalance = stateAccount.LockedBalance;
-                        save = true;
-                    }
-
-                    if (save) { reserveDb.UpdateSafe(account); }
-                    save = false;
-                }
-            }
+            // Include payments still in the pool after a restart, even if cleanup removes nothing.
+            await TransactionData.ReconcileReserveWallets(reserveAccountList.Select(x => x.Address));
         }
 
         /// <summary>

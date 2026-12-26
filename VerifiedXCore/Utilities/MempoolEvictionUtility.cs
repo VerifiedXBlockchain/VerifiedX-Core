@@ -422,7 +422,7 @@ namespace VerifiedXCore.Utilities
         internal static bool RecoveryPastDeadline(Transaction tx, Data.CandidateFacts? facts) =>
             tx.TransactionType == TransactionType.RESERVE &&
             (facts ?? Data.CandidateFacts.Known(tx))?.Clock is { IsRecover: true, RecoverSignedAt: long signedAt } &&
-            TimeUtil.GetTime(-600) > signedAt;
+            VerifiedXCore.Services.ClockRules.RecoverExpired(signedAt, null, forPool: true);
 
         /// <param name="facts">Its facts, read before the lock (<see cref="FactsToKeep"/>) by a caller that holds it.</param>
         internal static bool TryAdmitAndInsert(Transaction tx, LiteDB.ILiteCollection<Transaction> mempool, out string reason, Data.CandidateFacts? facts)

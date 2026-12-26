@@ -356,6 +356,61 @@ namespace VerifiedXCore.Tests
             Assert.Equal(state.Balance, ReserveAccount.GetReserveAccountSingle(reserve.Address)!.AvailableBalance);
         }
 
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ADownloadStartingAfterPoolLoad_DoesNotProposeAnExpiredRecovery(bool v2)
+        {
+            await Start();
+            var signedAt = Now - 597;
+            var recovery = Recover(AReserve(), signedAt: signedAt);
+            var payment = Pay(Funded(), 0);
+            Assert.True(await PeerTakes(recovery));
+            Assert.True(await PeerTakes(payment));
+            while (Now - 600 <= signedAt) await Task.Delay(200);
+            var gate = v2 ? Globals.BlocksDownloadV2Slim : Globals.BlocksDownloadSlim;
+            var held = false;
+            var before = TransactionData.LoadedForTests;
+            try
+            {
+                TransactionData.LoadedForTests = () => held = gate.Wait(0);
+                var chosen = await TransactionData.ProcessTxPool();
+                Assert.True(held);
+                Assert.Contains(chosen, t => t.Hash == payment.Hash);
+                Assert.DoesNotContain(chosen, t => t.Hash == recovery.Hash);
+            }
+            finally
+            {
+                TransactionData.LoadedForTests = before;
+                if (held) gate.Release();
+            }
+        }
+
+        [Fact]
+        public async Task AStartupBalanceCheck_KeepsALivePendingReservePayment()
+        {
+            await Start();
+            var reserve = AReserve(10M);
+            await ReserveAccount.SaveReserveAccount(new ReserveAccount { Address = reserve.Address, PublicKey = reserve.Vault.Pub, RecoveryAddress = reserve.Recovery.Address, AvailableBalance = 10M });
+            var send = Sign(new Transaction
+            {
+                FromAddress = reserve.Address, ToAddress = AKey().Address, Amount = (2M).ToNormalizeDecimal(), Nonce = 0,
+                TransactionType = TransactionType.TX, UnlockTime = TimeUtil.GetReserveTime(),
+            }, reserve.Vault);
+            send.TransactionRating = TransactionRating.A;
+            send.TransactionStatus = TransactionStatus.Pending;
+            Assert.True(await TransactionData.AddToPool(send));
+            await TransactionData.AddTxToWallet(send, true);
+            ReserveAccount.UpdateLocalBalance(reserve.Address, send.Fee + send.Amount, send.Amount);
+            DbContext.CloseDB();
+            DbContext.Initialize();
+            await WalletService.BalanceRectify();
+            await StartupService.ClearStaleMempool();
+            Assert.True(TransactionData.GetPool().Exists(x => x.Hash == send.Hash));
+            var wallet = ReserveAccount.GetReserveAccountSingle(reserve.Address)!;
+            Assert.Equal((8M - send.Fee, 2M), (wallet.AvailableBalance, wallet.LockedBalance));
+        }
+
         [Fact]
         public async Task ARecoveryMinedByAPeer_LeavesNoLockedBalanceForAPaymentStillInOurPool()
         {
@@ -380,6 +435,22 @@ namespace VerifiedXCore.Tests
             Assert.Equal((0M, 0M), (state.Balance, state.LockedBalance));
             var wallet = ReserveAccount.GetReserveAccountSingle(reserve.Address)!;
             Assert.Equal((0M, 0M), (wallet.AvailableBalance, wallet.LockedBalance));
+
+            // A new deposit cannot cover the original payment. It is available for a smaller one.
+            var payer = Funded();
+            var deposit = Sign(new Transaction { FromAddress = payer.Address, ToAddress = reserve.Address, Amount = (1M).ToNormalizeDecimal(), Nonce = 0, TransactionType = TransactionType.TX }, payer);
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, deposit)), false));
+            Assert.True(TransactionData.GetPool().Exists(x => x.Hash == send.Hash));
+            state = StateData.GetSpecificAccountStateTrei(reserve.Address)!;
+            Assert.Equal((1M, 0M), (state.Balance, state.LockedBalance));
+            wallet = ReserveAccount.GetReserveAccountSingle(reserve.Address)!;
+            Assert.Equal((1M, 0M), (wallet.AvailableBalance, wallet.LockedBalance));
+            var smaller = Sign(new Transaction
+            {
+                FromAddress = reserve.Address, ToAddress = AKey().Address, Amount = (0.1M).ToNormalizeDecimal(), Nonce = state.Nonce,
+                TransactionType = TransactionType.TX, UnlockTime = TimeUtil.GetReserveTime(),
+            }, reserve.Vault);
+            Assert.True(await PeerTakes(smaller));
         }
 
         /// <summary>
@@ -1290,7 +1361,8 @@ namespace VerifiedXCore.Tests
         [Theory]
         [InlineData(4_000)]
         [InlineData(6_000)]
-        public async Task ALongLoadOfThePool_LeavesEachLaneTimeForItsCandidates(long loadMs)
+        [InlineData(7_000)]
+        public async Task ALongLoadOfThePool_LeavesEachLaneTimeUntilTheCheckDeadline(long loadMs)
         {
             await Start();
             var (priorClock, priorLoaded, priorChecking) = (TransactionData.ProposalMilliseconds, TransactionData.LoadedForTests, TransactionData.FullCheckingForTests);
@@ -1307,6 +1379,13 @@ namespace VerifiedXCore.Tests
 
                 var chosen = await TransactionData.ProcessTxPool();
 
+                if (loadMs == 7_000)
+                {
+                    Assert.Empty(chosen);
+                    Assert.Equal(loadMs, Interlocked.Read(ref clock));
+                    TransactionData.LoadedForTests = null;
+                    chosen = await TransactionData.ProcessTxPool();
+                }
                 Assert.Contains(chosen, t => t.Hash == payment.Hash);
                 Assert.Contains(chosen, t => t.Hash == owners.Hash);
                 Assert.Contains(chosen, t => t.Hash == reserveRow.Hash);
