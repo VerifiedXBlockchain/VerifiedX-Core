@@ -133,7 +133,8 @@ namespace VerifiedXCore.Tests
         private void TurnOf(int seat, int second = 5, params int[] after)
         {
             var electors = _seats.Skip(5).Select(s => s.Address).ToList();
-            var turn = Enumerable.Range(1, 100_000).First(t => ElectorTurns.OrderIn(t, electors) is var order && after.Append(seat).Select((s, i) => order[i] == _seats[s].Address).All(x => x));
+            var seed = VreeService.CurrentView()?.Epoch.Seed ?? "";
+            var turn = Enumerable.Range(1, 100_000).First(t => ElectorTurns.OrderIn(t, seed, electors) is var order && after.Append(seat).Select((s, i) => order[i] == _seats[s].Address).All(x => x));
             ElectorTurns.Now = () => turn * ElectorTurns.TurnSeconds + second;
         }
 
@@ -226,29 +227,28 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Who has the turn, and when a node goes over: to an elector that is not behind, in the first minute, once a turn. A block of the
-        /// committee's own, or one several seats show whose turn it is not, moves nobody.
+        /// Who has the turn, and when a node goes over: to an elector on another block, in the first minute, once a turn. A block of the
+        /// committee's own, or one several seats show whose turn it is not, moves nobody, and neither does an elector that is only behind.
         /// </summary>
         [Theory]
         [InlineData("its turn", true)]
         [InlineData("late in its turn", false)]
         [InlineData("this node's turn", false)]
         [InlineData("the turn of one on the same block", false)]
-        [InlineData("the one before it is behind", true)]
+        [InlineData("the one before it still catches up", true)]
         [InlineData("the one before it does not answer", true)]
-        [InlineData("it is behind", false)]
+        [InlineData("it is one behind on this node's chain", false)]
         [InlineData("not stalled for long enough", false)]
         public async Task ANodeGoesOver_ToTheElectorWhoseTurnItIs(string when, bool goes)
         {
             var (mine, theirs) = await Split(when == "not stalled for long enough" ? 299 : 610);
             var tips = new Dictionary<int, Shown> { [0] = new(701, theirs.Hash), [1] = new(701, theirs.Hash), [2] = new(701, theirs.Hash), [8] = new(701, theirs.Hash), [9] = new(701, theirs.Hash) };
-            if (when == "the one before it is behind") tips[7] = new(700, Hex(700));
+            if (when == "the one before it still catches up") tips[7] = new(Finality.FinalThrough()!.Value, Hex(700));
             if (when == "the one before it does not answer") tips[7] = new(-1, "");
-            if (when == "it is behind") (tips[8], tips[9]) = (new(700, Hex(700)), new(701, mine.Hash));
+            if (when.StartsWith("it is one behind")) tips[8] = new(700, mine.PrevHash);
             if (when == "this node's turn") TurnOf(5);
             else if (when == "the turn of one on the same block") TurnOf(6);
             else if (when.StartsWith("the one before it")) TurnOf(8, after: 7);
-            else if (when == "it is behind") TurnOf(9, after: 8);
             else TurnOf(8, second: when == "late in its turn" ? 60 : 59);
             if (when == "not stalled for long enough") Assert.Null(VreeService.CurrentView());
             await SurveyAndTick(tips, new[] { theirs, mine }, survey: VreeService.CurrentView() != null);
@@ -326,17 +326,10 @@ namespace VerifiedXCore.Tests
         {
             var (_, theirs) = await Split();
             TurnOf(8);
-            var (seven, eight) = (new Shown(705, Hex(9_705)), new Shown(705, Hex(9_705)));
-            var chain = new Dictionary<int, Shown> { [6] = seven, [7] = seven, [8] = eight, [9] = seven };
-            await WithSeats(async _ =>
-            {
-                Globals.HttpClientFactory = new ClientsOf(NodeHttp.PeerHandlerForTests!);
-                await VreeService.RunSurveyAsync(VreeService.CurrentView()!);
-                await VreeService.TickAsync();
-            }, (seat, path, _) => path == "Health" ? JsonConvert.SerializeObject(new { Height = chain.TryGetValue(seat, out var t) ? t.Height : 705, TipHash = Hex(9_705), Casting = seat < 5 })
-                : path == "GetBlockHash/701" ? JsonConvert.SerializeObject(new { theirs.Hash, theirs.Validator, Height = 701, Committed = true })
-                : path == "GetBlock/701" ? JsonConvert.SerializeObject(theirs) : "0");
-            Assert.Equal(theirs.Hash, Globals.LastBlock.Hash);
+            var chain = new List<Block> { theirs };
+            for (var ago = 830; ago > 790; ago -= 10) chain.Add(Above(chain[^1], ago));
+            await Turn(Enumerable.Range(0, 10).Where(i => i != 5).ToDictionary(i => i, _ => new Shown(705, chain[^1].Hash)), chain);
+            Assert.Equal((702, chain[1].Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash)); // and the rest as any node that is behind
         }
 
         // ── An elected committee that never begins ──────────────────────────────────────────────────────────

@@ -9,7 +9,9 @@ namespace VerifiedXCore.Services
     /// the validators. An election is for the block its electors stand on, so then no two thirds sign the same one, and what the
     /// casters say is no way out: they split the validators. So while an election is open the electors take turns by the clock, and in each
     /// turn the others go over to the block of the one whose turn it is. In the turn of an honest one all honest electors stand on one
-    /// block, and they elect in the rest of it. Everything taken is judged in full, as any other block.
+    /// block, and they elect in the rest of it. That holds only if all of them go, also from a higher block to a lower one: one elector the
+    /// committee gave a block more can be the one that is missing. Everything taken is judged in full, as any other block, and what is
+    /// final is never taken back.
     /// </summary>
     internal static class ElectorTurns
     {
@@ -32,17 +34,24 @@ namespace VerifiedXCore.Services
             Now = () => TimeUtil.GetTime();
         }
 
+        /// <summary>How long what the electors answered counts for <see cref="Decide"/>: longer than a survey takes, and than the next one of a tip this node just went over to.</summary>
+        private const long AnsweredSeconds = 120;
+        /// <summary>The blocks of its own a node keeps for the way back, and their size. One that would have to take back more stays where it is.</summary>
+        internal const int KeptBlocks = 300;
+        internal const long KeptBytes = 64L * 1_048_576;
+
         /// <summary>
         /// Whether an election is open here in which this node takes turns: then nothing else takes back a block of its chain, neither a
-        /// correction a caster sends nor what most peers or casters say they have. The chain that goes on is where the electors
-        /// are, so a node on a dead branch gets there by the turns too. Not before enough electors to elect answered this node.
+        /// correction a caster sends nor what most peers or casters say they have. Not before enough electors to elect answered this node, and
+        /// not while more than half of all electors are ahead of it: then the chain goes on elsewhere, perhaps too far away for a turn.
         /// </summary>
         internal static bool Decide()
         {
             var self = Globals.ValidatorAddress;
             if (string.IsNullOrEmpty(self) || !Globals.IsChainSynced || Globals.IsResyncing || Globals.StopAllTimers) return false;
-            if (VreeService.CurrentView() is not { } view || !Open(view) || !view.Epoch.Electors.ContainsKey(self) || VreeService.SurveyedTips(view) is not { } tips) return false;
-            return view.Epoch.Electors.Count(e => e.Key != self && TipOf(e.Value, tips) is { } tip && tip.Height >= view.TipHeight) >= VreeElection.MinElectors - 1;
+            if (VreeService.CurrentView() is not { } view || !Open(view) || !view.Epoch.Electors.ContainsKey(self) || VreeService.LastTips(AnsweredSeconds) is not { } tips) return false;
+            var heights = view.Epoch.Electors.Where(e => e.Key != self).Select(e => TipOf(e.Value, tips)?.Height).OfType<long>().ToList();
+            return heights.Count >= VreeElection.MinElectors - 1 && heights.Count(h => h > view.TipHeight) * 2 <= view.Epoch.Electors.Count;
         }
 
         private static bool Open(VreeElection.ElectionView view) =>
@@ -51,49 +60,74 @@ namespace VerifiedXCore.Services
         private static (string Ip, long Height, string Hash)? TipOf(Bitcoin.Models.VBTCValidator elector, IReadOnlyDictionary<string, (long Height, string Hash)> tips) =>
             VreeService.ContactIp(elector) is { } ip && tips.TryGetValue(ip, out var tip) ? (ip, tip.Height, tip.Hash) : null;
 
-        /// <summary>The electors in the order in which one has the turn: the first that answers and is not behind.</summary>
-        internal static List<string> OrderIn(long turn, IEnumerable<string> electors) => VreeElection.Ranked($"VFX_ELECTOR_TURN|{turn}", electors);
+        /// <summary>
+        /// The electors in the order in which one has the turn: the first that answers. Drawn from the seed of the election, or whoever
+        /// picks an address or the moment of the stall would know long before which turns are its own.
+        /// </summary>
+        internal static List<string> OrderIn(long turn, string seed, IEnumerable<string> electors) => VreeElection.Ranked($"VFX_ELECTOR_TURN|{seed}|{turn}", electors);
 
         /// <summary>
-        /// Goes over to the block at this node's height of the elector whose turn it is, when that is another one. Never to a lower tip,
-        /// and never away from a tip whose election was ratified and has not begun, unless the chain went on elsewhere. When the
-        /// branch cannot be taken this node goes back to its own blocks. True when the chain was changed.
+        /// The height up to which this node keeps its blocks: the last final one. Where votes make nothing final yet, as deep as a chain
+        /// changes by itself: what is done on Bitcoin for a block waits for no more than that (FrostSigningAuthorization.WithdrawalSigningDepth). Null when it cannot be read.
+        /// </summary>
+        private static long? KeptThrough(long tip) =>
+            Finality.FinalThrough() is not long final ? null
+            : final >= 0 && tip + 1 >= Globals.FinalityEnforceHeight ? final : Math.Max(0, tip - ForkChoiceUtility.MAX_REORG_DEPTH);
+
+        /// <summary>Whether an election for this very tip was ratified and is about to begin. The record of a rotation takes effect on whichever block comes before it.</summary>
+        private static bool Ratified(VreeElection.ElectionView view) =>
+            CasterMembershipStore.GetCurrent() is { } head && VreeElection.IsElectionRecord(head) && head.EffectiveFromHeight == view.TipHeight + 1
+            && ConsensusMessageFormatter.NormalizeHash(head.EpochHash) == ConsensusMessageFormatter.NormalizeHash(view.TipHash);
+
+        /// <summary>
+        /// Goes over to the block of the elector whose turn it is, higher or lower, when it is not on this node's chain. Not away from a tip
+        /// whose election was ratified and has not begun, unless that elector has a certified block above this node's. When the branch
+        /// cannot be taken this node goes back to its own blocks. True when the chain was changed.
         /// </summary>
         internal static async Task<bool> TakeTurnAsync(VreeElection.ElectionView view, string self)
         {
             var now = Now();
             var turn = now / TurnSeconds;
-            if (now % TurnSeconds >= BeginSeconds || turn == _takenBackIn || !Open(view) || VreeService.SurveyedTips(view) is not { } tips) return false;
-            foreach (var address in OrderIn(turn, view.Epoch.Electors.Keys))
+            if (now % TurnSeconds >= BeginSeconds || turn == _takenBackIn || !Open(view) || VreeService.SurveyedTips(view) is not { } tips || KeptThrough(view.TipHeight) is not long kept) return false;
+            foreach (var address in OrderIn(turn, view.Epoch.Seed, view.Epoch.Electors.Keys))
             {
                 if (address == self) return false;
-                if (TipOf(view.Epoch.Electors[address], tips) is not { } tip || tip.Height < view.TipHeight) continue;
-                if (tip.Height == view.TipHeight && CasterMembershipStore.GetCurrent() is { } head && VreeElection.IsElectionRecord(head) && head.EffectiveFromHeight == view.TipHeight + 1) return false;
-                var hash = tip.Height == view.TipHeight ? tip.Hash : await ForkDetectionService.GetPeerHashAtHeightAsync(tip.Ip, view.TipHeight);
-                return !string.IsNullOrEmpty(hash) && !string.Equals(hash, view.TipHash, StringComparison.OrdinalIgnoreCase)
-                    && await GoOverAsync(view.TipHeight, hash, tip.Ip, turn);
+                if (TipOf(view.Epoch.Electors[address], tips) is not { } tip || tip.Height <= kept) continue; // no answer, or it still catches up
+                if (tip.Height <= view.TipHeight && Ratified(view)) return false;
+                // One block above this node's at most: that it is ahead is only a word until it gives that block. The rest comes as to any node that is behind.
+                var height = Math.Min(tip.Height, view.TipHeight + 1);
+                var hash = tip.Height == height ? tip.Hash : await ForkDetectionService.GetPeerHashAtHeightAsync(tip.Ip, height);
+                return !string.IsNullOrEmpty(hash) && await GoOverAsync(height, hash, tip.Ip, kept, turn);
             }
             return false;
         }
 
-        private static async Task<bool> GoOverAsync(long height, string hash, string ip, long turn)
+        private static async Task<bool> GoOverAsync(long height, string hash, string ip, long kept, long turn)
         {
             using var unit = DbBackgroundWork.Enter(); // closing the stores waits for it
             if (!unit.Entered || ForkRecoveryUtility.IsRecoveryInProgress || RecoverySourcePolicy.IsActive) return false;
-            if (await TermEndService.BranchDownAsync(height, hash, Finality.FinalThrough() ?? 0, ip) is not { Count: > 0 } branch) return false;
-
-            // Kept for the way back, as nobody may have them once every elector went over.
+            if (await TermEndService.BranchDownAsync(height, hash, kept, ip) is not { Count: > 0 } branch) return false;
             var from = branch.Peek().Height;
-            var own = new List<Block>();
-            for (var h = from; h <= Globals.LastBlock.Height && own.Count <= ForkChoiceUtility.MAX_REORG_DEPTH; h++)
-                if (BlockchainData.GetBlockByHeight(h) is { } block) own.Add(block);
+            if (from > Globals.LastBlock.Height || OwnFrom(from) is not { } own) return false; // on this node's own chain, only ahead of it
 
             var times = StateData.TimesTakenBack;
             var taken = await TermEndService.TakeBranchAsync(branch, ip, "ElectorTurns", _ => true, _ => _takenBackIn = turn);
             CasterLogUtility.Log($"VREE: {(taken ? "went over" : "did not get over")} from block {height} of this node to {hash[..Math.Min(16, hash.Length)]} of the elector at {ip}, whose turn it is.", "VREE");
             if (StateData.TimesTakenBack == times) return taken;
-            if (!taken && own.Count <= ForkChoiceUtility.MAX_REORG_DEPTH) await PutBackAsync(own);
+            if (!taken) await PutBackAsync(own);
             return true;
+        }
+
+        /// <summary>This node's blocks from a height on, kept for the way back, as nobody may have them once every elector went over. Null when they are too many.</summary>
+        private static List<Block>? OwnFrom(long from)
+        {
+            var (own, bytes) = (new List<Block>(), 0L);
+            for (var height = from; height <= Globals.LastBlock.Height; height++)
+            {
+                if (own.Count >= KeptBlocks || BlockchainData.GetBlockByHeight(height) is not { } block || (bytes += BlockStaging.LocalSize(block)) > KeptBytes) return null;
+                own.Add(block);
+            }
+            return own;
         }
 
         private static async Task PutBackAsync(List<Block> own)

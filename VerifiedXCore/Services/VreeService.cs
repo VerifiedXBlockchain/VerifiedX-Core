@@ -208,6 +208,10 @@ namespace VerifiedXCore.Services
         internal static IReadOnlyDictionary<string, (long Height, string Hash)>? SurveyedTips(VreeElection.ElectionView view) =>
             _survey is { Tips: { } tips } survey && survey.TipHash == view.TipHash && SurveyCounts(survey, view, 2 * SurveySeconds) ? tips : null;
 
+        /// <summary>The tips the nodes said they have in the last survey, for whichever tip it was, when it is no older than <paramref name="maxAge"/> seconds.</summary>
+        internal static IReadOnlyDictionary<string, (long Height, string Hash)>? LastTips(long maxAge) =>
+            _survey is { Tips: { } tips } survey && TimeUtil.GetTime() - survey.At < maxAge ? tips : null;
+
         private static void StartSurveyIfDue(VreeElection.ElectionView view)
         {
             if (SurveyCounts(_survey, view, SurveySeconds)) return;
@@ -339,7 +343,8 @@ namespace VerifiedXCore.Services
                 VerifiedEvidenceAgainstTip = HasEvidenceAgainst(view.TipHeight, view.TipHash),
                 CommitteeUnreachable = fresh && survey!.CommitteeUnreachable,
                 SurveyFresh = fresh,
-                HoldActive = !ended && VreeElection.HoldActive(recent, view.TipHeight, Globals.LastBlock?.Timestamp ?? 0, now, VreeElection.BlockAt),
+                // Counted from the start of the stall: another block at the tip's height, made just now, begins no hold anew.
+                HoldActive = !ended && VreeElection.HoldActive(recent, view.TipHeight, Math.Min(Globals.LastBlock?.Timestamp ?? 0, now - view.TipAgeSeconds), now, VreeElection.BlockAt),
                 RatifiedHold = VreeElection.WithinRatifiedHold(head, view.Epoch.EpochHash, now),
                 Down = fresh && survey!.Down != null ? survey.Down : new HashSet<string>(StringComparer.Ordinal),
                 FinalityCensored = Finality.CommitteeCensorsVotes(view.TipHeight) != null,
@@ -448,12 +453,15 @@ namespace VerifiedXCore.Services
         /// members found down, so with all of rung 0's answering no later rung exists, and every elector still signs rung 0.
         /// Collected only in the two minutes after it opened, rung 0 was never collected again after a stall that outlasted
         /// them (a maintenance hold of more than about seven minutes), and the chain stayed halted.
+        /// It is also collected late in each later rung while no rung of this election was ratified: a member of rung 0 that answers some electors
+        /// and not others, or the lack of a candidate to take its place, would otherwise keep every rung from being collected.
         /// </summary>
         internal static List<int> RungsToCollect(VreeElection.ElectionView view, VreeElection.SignFacts facts)
         {
             var rungs = new List<int> { view.ClockRung, view.ClockRung - 1 };
             if (!rungs.Contains(0) && !view.IsRotation && view.ReplacesUnreachable(0) && facts.SurveyFresh
-                && !VreeElection.Composition(view.Epoch.Ranked, null).Any(facts.Down.Contains))
+                && (!VreeElection.Composition(view.Epoch.Ranked, null).Any(facts.Down.Contains)
+                    || (view.SecondsOpen(view.ClockRung) >= (VreeElection.RungSize - 1) * CollectorStaggerSeconds && CasterMembershipStore.GetCurrent()?.RecordHash == view.Prev.RecordHash)))
                 rungs.Add(0);
             return rungs.Where(r => r >= 0).Distinct().ToList();
         }

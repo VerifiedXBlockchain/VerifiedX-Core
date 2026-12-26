@@ -1,0 +1,409 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.AspNetCore.Hosting;
+using Newtonsoft.Json;
+using VerifiedXCore.Data;
+using VerifiedXCore.Models;
+using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>What keeps electors apart or an election from being collected, once a committee that stopped is no longer believed.</summary>
+    public partial class SeatRollCallTests
+    {
+        // ── All electors go, whatever their height ──────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// Every seat says it is at <paramref name="tips"/> by its place (at this node's tip otherwise) and serves its chain from
+        /// <paramref name="blocks"/>, and this node surveys and takes its turn of the loop. Nobody signs for it unless <paramref name="signs"/>.
+        /// </summary>
+        private async Task Turn(Dictionary<int, Shown> tips, IEnumerable<Block> blocks, bool signs = false)
+        {
+            var served = blocks.GroupBy(b => b.Hash).ToDictionary(g => g.Key, g => g.First());
+            Block? At(int seat, long height)
+            {
+                var block = tips.TryGetValue(seat, out var shown) ? served.GetValueOrDefault(shown.Hash) : null;
+                while (block != null && block.Height > height) block = served.GetValueOrDefault(block.PrevHash);
+                return block?.Height == height ? block : null;
+            }
+            await WithSeats(async _ =>
+            {
+                Globals.HttpClientFactory = new ClientsOf(NodeHttp.PeerHandlerForTests!);
+                VreeService.HttpGet = _priorVree.Item2;
+                await VreeService.RunSurveyAsync(VreeService.CurrentView()!);
+                await VreeService.TickAsync();
+            }, (seat, path, _) =>
+                path == "Health" ? JsonConvert.SerializeObject(tips.TryGetValue(seat, out var t) ? new { t.Height, TipHash = t.Hash, Casting = seat < 5 } : new { Globals.LastBlock.Height, TipHash = Globals.LastBlock.Hash, Casting = seat < 5 })
+                : path.StartsWith("GetBlock/") && At(seat, long.Parse(path[9..])) is { } b ? JsonConvert.SerializeObject(b)
+                : path.StartsWith("GetBlockHash/") && At(seat, long.Parse(path[13..])) is { } h ? JsonConvert.SerializeObject(new { h.Hash, h.Validator, h.Height, Committed = true })
+                : path.StartsWith("GetElectionSignature/") ? (signs ? null : "") : "0");
+        }
+
+        /// <summary>The committee's certified block on top of <paramref name="below"/>, which this node need not have.</summary>
+        private Block Above(Block below, long ago, List<Seat>? office = null, CasterMembershipRecord? carries = null)
+        {
+            var tip = Globals.LastBlock;
+            Globals.LastBlock = below;
+            try { return RealBlock(office ?? Office, carries, TimeUtil.GetTime() - ago); } finally { Globals.LastBlock = tip; }
+        }
+
+        /// <summary>
+        /// The committee gave this node a block more than the others, on its other block. It is the fourth of four that must sign, so it goes
+        /// over to their lower block in the turn of any of them, and no correction brings it back.
+        /// </summary>
+        [Fact]
+        public async Task AnElectorOneBlockHigher_GoesOverToTheLowerBlockOfTheOthers()
+        {
+            var (mine, theirs) = await Split();
+            var up = Above(mine, 830);
+            Assert.True((await Takes(up)).Taken);
+            Stands(610);
+            var tips = Enumerable.Range(6, 4).ToDictionary(i => i, _ => new Shown(701, theirs.Hash));
+            TurnOf(8);
+            await Turn(tips, new[] { theirs });
+            Assert.Equal((701, theirs.Hash, 701), (Globals.LastBlock.Height, Globals.LastBlock.Hash, StateData.StateAppliedThrough));
+            Assert.InRange(VreeElection.StallSeconds(), 610, 700);                                   // the wait does not begin again
+            Assert.True(ElectorTurns.Decide());
+            foreach (var block in new[] { mine, up })
+                await ForkCorrectionService.HandleForkCorrectionAsync(block.Height, JsonConvert.SerializeObject(block), AddressOf(0));
+            Assert.Equal(theirs.Hash, Globals.LastBlock.Hash);
+        }
+
+        /// <summary>
+        /// Right after a node went over its last survey is of the block it left. A certified correction of a committee member that comes in that
+        /// moment does not take it back, in no turn.
+        /// </summary>
+        [Fact]
+        public async Task ACorrectionRightAfterATurn_DoesNotTakeTheNodeBack()
+        {
+            var (mine, theirs) = await Split();
+            var (own, other) = (new Shown(701, mine.Hash), new Shown(701, theirs.Hash));
+            foreach (var (seat, to, back) in new[] { (8, theirs, mine), (7, mine, theirs) })
+            {
+                TurnOf(seat);
+                await Turn(Enumerable.Range(6, 4).ToDictionary(i => i, _ => to == theirs ? other : own), new[] { theirs, mine });
+                Assert.Equal(to.Hash, Globals.LastBlock.Hash);
+                Assert.True(ElectorTurns.Decide());
+                await ForkCorrectionService.HandleForkCorrectionAsync(701, JsonConvert.SerializeObject(back), AddressOf(0));
+                Assert.Equal(to.Hash, Globals.LastBlock.Hash);
+            }
+        }
+
+        /// <summary>
+        /// An election was ratified on this node's block and has not begun. An elector on the committee's other block takes the node off it neither
+        /// by its turn nor by saying that it is a block higher. When it has that block the chain went on there, and the node goes; the
+        /// electors that stayed get it back in a turn of theirs.
+        /// </summary>
+        [Fact]
+        public async Task ATipWithARatifiedElection_IsLeftForABlockAboveIt_NotForAWord()
+        {
+            var (mine, theirs) = await Split();
+            TurnOf(5);
+            await Turn(new(), Array.Empty<Block>(), signs: true);
+            var ratified = CasterMembershipStore.GetCurrent()!;
+            Assert.Equal((VreeElection.EmergencyElectionChangeType, mine.Hash.ToLowerInvariant()), (ratified.ChangeType, ratified.EpochHash.ToLowerInvariant()));
+            void HoldOver() => VreeElection.NoteRatified(ratified.EpochHash, $"{Guid.NewGuid()}", TimeUtil.GetTime() - 200);
+
+            foreach (var claimed in new[] { new Shown(701, theirs.Hash), new Shown(702, Hex(9_702)) })
+            {
+                HoldOver();
+                TurnOf(8);
+                await Turn(new() { [8] = claimed }, new[] { theirs });
+                Assert.Equal(mine.Hash, Globals.LastBlock.Hash);
+            }
+
+            HoldOver();
+            TurnOf(8);
+            var up = Above(theirs, 830);
+            await Turn(new() { [8] = new(702, up.Hash) }, new[] { theirs, up });
+            Assert.Equal((702, up.Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+
+            // On the other branch the election of this one says nothing.
+            Stands(610);
+            HoldOver();
+            TurnOf(6);
+            await Turn(Enumerable.Range(6, 4).ToDictionary(i => i, _ => new Shown(701, mine.Hash)), new[] { mine });
+            Assert.Equal(mine.Hash, Globals.LastBlock.Hash);
+        }
+
+        /// <summary>
+        /// The next committee is ratified and takes over at 1,212, and the outgoing one gives the validators two blocks for 1,211. The record of the rotation
+        /// is for both alike, so the electors take turns there as anywhere.
+        /// </summary>
+        [Fact]
+        public async Task TwoBlocksJustBeforeARotationTakesOver_KeepNobodyApart()
+        {
+            await NetworkThatEndsTerms();
+            Globals.VreeRungReplaceHeight = Start;
+            DbContext.DB_BtcAttest.GetCollection<CommitteeSeedRow>(CommitteeSeed.Collection).Upsert(new CommitteeSeedRow { TermStartHeight = 1_200, CommittedAtHeight = 1, BitcoinHeight = 1, Seed = Hex(77), SeedFixedAtHeight = 1_140 });
+            await RunCommittee(1_150, _ => _seats, Honest);
+            TipMade(12);
+            await Turn(new(), Array.Empty<Block>(), signs: true);
+            var next = CasterMembershipStore.GetCurrent()!;
+            Assert.Equal((VreeElection.ScheduledRotationChangeType, 1_212L), (next.ChangeType, next.EffectiveFromHeight));
+
+            await RunCommittee(1_210, _ => _seats, Honest, tip => { if (tip > 1_205) Snapshots(tip); });
+            TipMade(900);
+            var (mine, theirs) = (Certified(850), Certified(845));
+            var (at, why) = await Takes(mine);
+            Assert.True(at, why);
+            Stands(610);
+            VreeElection.NoteRatified(next.EpochHash, "older", TimeUtil.GetTime() - 3_000);            // ratified an hour before the handover
+            TurnOf(8);
+            await Turn(Enumerable.Range(6, 4).ToDictionary(i => i, _ => new Shown(1_211, theirs.Hash)), new[] { theirs });
+            Assert.Equal(theirs.Hash, Globals.LastBlock.Hash);
+        }
+
+        /// <summary>
+        /// The electors replaced the stopped committee at 700 and their chain goes on, while this node and three others were given the old
+        /// committee's blocks up to 703. It gets to the elected chain by the block that carries the election, or by the turn of an
+        /// elector there, also when that chain is still the lower one.
+        /// </summary>
+        [Theory]
+        [InlineData("a correction", 702)]
+        [InlineData("a turn", 702)]
+        [InlineData("a turn", 704)]
+        public async Task AnElectorOnTheOldBranch_GetsToTheElectedChain(string by, long electedAt)
+        {
+            await NetworkThatEndsTerms(seats: 20);
+            Globals.VreeRungReplaceHeight = Start;
+            await RunCommittee(700, _ => _seats, Honest, Snapshots);
+            var (record, refusals) = ElectedAtTheTip(Outside, stood: 1_500);
+            Assert.True(record != null, string.Join(" | ", refusals));
+            TipMade(1_500);
+            var elected = new List<Block>();
+            for (var i = 0; i < 4; i++) elected.Add(Above(i == 0 ? Globals.LastBlock : elected[^1], 700 - i * 10, MembersOf(record!), i == 0 ? record : null));
+            for (var i = 0; i < 3; i++) { var (taken, why) = await Takes(RealBlock(Office, made: TimeUtil.GetTime() - 1_400 + i * 10)); Assert.True(taken, why); }
+            var mine = Globals.LastBlock;
+            Stands(610);
+            var tips = Enumerable.Range(6, 14).ToDictionary(i => i, i => i <= 8 ? new Shown(703, mine.Hash) : new Shown(electedAt, elected[(int)(electedAt - 701)].Hash));
+            TurnOf(by == "a turn" ? 12 : 7);
+            await Turn(tips, elected);
+            if (by == "a correction")
+            {
+                Assert.Equal((mine.Hash, true), (Globals.LastBlock.Hash, ElectorTurns.Decide()));
+                await ForkCorrectionService.HandleForkCorrectionAsync(701, JsonConvert.SerializeObject(elected[0]), AddressOf(_seats.IndexOf(MembersOf(record!)[0])));
+            }
+            Assert.Equal(elected[0].Hash, BlockchainData.GetBlockHashByHeight(701));
+        }
+
+        // ── How far a turn takes a node back ────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// The branch of the elector whose turn it is parts from this node's chain some blocks down, and its first block cannot be taken. The node
+        /// ends on its own blocks, however many they were. Where nothing is final yet it goes back no further than a chain does by itself, as
+        /// deeper blocks may have been paid for on Bitcoin.
+        /// </summary>
+        [Theory]
+        [InlineData(10, true, true, true)]
+        [InlineData(15, true, true, true)]
+        [InlineData(15, true, false, true)]
+        [InlineData(10, false, false, true)]
+        [InlineData(11, false, false, false)]
+        public async Task ATurn_LeavesANodeOnTheBranchOrOnAllItsOwnBlocks(int deep, bool final, bool broken, bool wentBack)
+        {
+            await NetworkThatEndsTerms();
+            Globals.VreeRungReplaceHeight = Start;
+            await RunCommittee(700, _ => _seats, Honest, Snapshots);
+            TipMade(1_500);
+            var theirs = new List<Block>();
+            for (var i = 0; i < deep; i++) theirs.Add(i == 0 ? Altered(Above(Globals.LastBlock, 1_395), !broken) : Above(theirs[^1], 1_395 - i * 10));
+            for (var i = 0; i < deep; i++) { var (taken, why) = await Takes(RealBlock(Office, made: TimeUtil.GetTime() - 1_400 + i * 10)); Assert.True(taken, why); }
+            var mine = Globals.LastBlock;
+            Stands(610);
+            if (!final) Globals.FinalityEnforceHeight = long.MaxValue;
+            TurnOf(8);
+            var before = StateData.TimesTakenBack;
+            await Turn(new() { [8] = new(mine.Height, theirs[^1].Hash) }, theirs);
+            Assert.Equal(wentBack, StateData.TimesTakenBack != before);
+            Assert.Equal((mine.Height, wentBack && !broken ? theirs[^1].Hash : mine.Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+            Assert.Equal(mine.Height, StateData.StateAppliedThrough);
+        }
+
+        /// <summary>When more than half of the electors are ahead the chain goes on elsewhere, and what else brings a node there may do so.</summary>
+        [Theory]
+        [InlineData(2, true)]
+        [InlineData(3, false)]
+        public async Task ANodeMostElectorsAreAheadOf_IsNotLeftToTheTurns(int ahead, bool decide)
+        {
+            var (_, theirs) = await Split();
+            TurnOf(5);
+            await Turn(Enumerable.Range(6, ahead).ToDictionary(i => i, _ => new Shown(705, Hex(705))), new[] { theirs });
+            Assert.Equal(decide, ElectorTurns.Decide());
+        }
+
+        /// <summary>Whose turn comes when depends on the seed of the election, so nobody can pick an address or a moment for it far ahead.</summary>
+        [Fact]
+        public void TheOrderOfTheTurns_IsDrawnFromTheSeed()
+        {
+            var electors = Enumerable.Range(0, 7).Select(i => $"elector{i}").ToList();
+            var orders = Enumerable.Range(0, 200).Select(t => (One: ElectorTurns.OrderIn(t, "one", electors)[0], Two: ElectorTurns.OrderIn(t, "two", electors)[0])).ToList();
+            Assert.InRange(orders.Count(o => o.One == o.Two), 1, 70);
+            Assert.Equal(7, orders.Select(o => o.One).Distinct().Count());
+        }
+
+        // ── The maintenance hold ────────────────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// The committee announced a hold of an hour, and it is over. A second block for the same height, certified just now, begins no hold anew.
+        /// </summary>
+        [Fact]
+        public async Task ASecondBlockMadeNow_DoesNotBeginTheHoldAgain()
+        {
+            var (mine, _) = await Split(3_500);
+            var head = CasterMembershipStore.GetCurrent()!;
+            var hold = new CasterMembershipRecord
+            {
+                RecordSeq = head.RecordSeq + 1, EffectiveFromHeight = 702, PrevRecordHash = head.RecordHash,
+                ChangeType = VreeElection.MaintenanceHoldChangeType, HoldSeconds = 3_600, Casters = head.Casters,
+            };
+            hold.RecordHash = CasterMembershipStore.ComputeRecordHash(hold);
+            DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership").Upsert(hold.RecordSeq, hold);
+            CasterMembershipStore.InvalidateCache();
+            string Asked()
+            {
+                VreeService.NoteSurveyForTests(Globals.LastBlock.Hash, committeeUnreachable: false);
+                return VreeService.AnswerSignature(701, 0).Refusal;
+            }
+            foreach (var (stood, refusal) in new[] { (3_500, "rule 4: a maintenance hold is active"), (3_610, "") })
+            {
+                Globals.LastBlock.Timestamp = TimeUtil.GetTime() - stood;
+                Stands(stood);
+                Assert.Equal(refusal, Asked());
+            }
+            var fresh = Above(BlockchainData.GetBlockByHeight(700)!, 5);
+            Assert.True(await ForkRecoveryUtility.DeepReorgAsync(701, fresh.Hash, "", "Test", fresh, download: false));
+            Assert.NotEqual(mine.Hash, Globals.LastBlock.Hash);
+            Assert.Equal("", Asked());
+        }
+
+        // ── Collecting the first rung ───────────────────────────────────────────────────────────────────────
+
+        private static FieldInfo VreeField(string name) => typeof(VreeService).GetField(name, BindingFlags.NonPublic | BindingFlags.Static)!;
+
+        /// <summary>The seats as nodes of their own, each with its own survey: one can find a seat down that another finds up.</summary>
+        private sealed class OwnSurveys : DelegatingHandler
+        {
+            private readonly List<Seat> _seats;
+            private readonly SemaphoreSlim _one = new(1);
+            private readonly Func<int, int, string, string?> _instead;
+            public readonly Dictionary<int, object?> Surveys = new();
+            public OwnSurveys(List<Seat> seats, HttpMessageHandler host, Func<int, int, string, string?> instead) : base(host) => (_seats, _instead) = (seats, instead);
+
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel)
+            {
+                var seat = Enumerable.Range(0, _seats.Count).First(i => AddressOf(i) == request.RequestUri!.Host);
+                await _one.WaitAsync(cancel);
+                var (key, address, survey) = (VreeService.LocalKey, Globals.ValidatorAddress, VreeField("_survey").GetValue(null));
+                try
+                {
+                    if (_instead(_seats.FindIndex(s => s.Address == address), seat, request.RequestUri!.AbsolutePath.Replace("/valapi/validator/", "")) is { } answer)
+                        return answer.Length == 0 ? throw new HttpRequestException("no answer") : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(answer) };
+                    var s = _seats[seat];
+                    (VreeService.LocalKey, Globals.ValidatorAddress) = (() => (s.Address, s.Key, s.Pub), s.Address);
+                    VreeField("_survey").SetValue(null, Surveys.GetValueOrDefault(seat));
+                    return await base.SendAsync(request, cancel);
+                }
+                finally
+                {
+                    (VreeService.LocalKey, Globals.ValidatorAddress) = (key, address);
+                    VreeField("_survey").SetValue(null, survey);
+                    _one.Release();
+                }
+            }
+        }
+
+        /// <summary>
+        /// Every elector but those of <paramref name="silent"/> surveys and then takes its turn of the loop, every ten seconds of the stall from
+        /// <paramref name="from"/> on. <paramref name="up"/>: whether a seat answers an asker. Those of <paramref name="silent"/> sign and collect nothing.
+        /// With <paramref name="sayDown"/> they say they found that one down. How long the stall lasted when an election was ratified, null when none was within two minutes.
+        /// </summary>
+        private async Task<long?> RatifiedAt(long from, Func<int, int, bool> up, HashSet<int> silent, string? sayDown = null)
+        {
+            var before = CasterMembershipStore.GetCurrent()!.RecordHash;
+            using var host = new Microsoft.AspNetCore.TestHost.TestServer(new WebHostBuilder().UseStartup<StartupP2PCaster>());
+            using var nodes = new OwnSurveys(_seats, host.CreateHandler(), (asker, seat, path) =>
+                path == "Health" ? (up(asker, seat) ? JsonConvert.SerializeObject(new { Globals.LastBlock.Height, TipHash = Globals.LastBlock.Hash, Casting = seat < 5 }) : "")
+                : path.StartsWith("GetElectionSignature/") ? (!silent.Contains(seat) ? null : sayDown == null ? "" : JsonConvert.SerializeObject(new VreeSignatureAnswer { SignerAddress = _seats[seat].Address, Refusal = "no", Down = new() { sayDown } })) : "0");
+            var (handler, factory, get, key, address) = (NodeHttp.PeerHandlerForTests, Globals.HttpClientFactory, VreeService.HttpGet, VreeService.LocalKey, Globals.ValidatorAddress);
+            (NodeHttp.PeerHandlerForTests, Globals.HttpClientFactory, VreeService.HttpGet) = (nodes, new ClientsOf(nodes), _priorVree.Item2);
+            try
+            {
+                for (var age = from; age < from + 120; age += 10)
+                {
+                    Globals.LastBlock.Timestamp = TimeUtil.GetTime() - age;
+                    Stands(age);
+                    foreach (var pass in new[] { "survey", "tick" })
+                        foreach (var i in Enumerable.Range(5, _seats.Count - 5).Where(i => !silent.Contains(i)))
+                        {
+                            var s = _seats[i];
+                            (VreeService.LocalKey, Globals.ValidatorAddress) = (() => (s.Address, s.Key, s.Pub), s.Address);
+                            VreeField("_survey").SetValue(null, nodes.Surveys.GetValueOrDefault(i));
+                            if (pass == "survey")
+                            {
+                                await VreeService.RunSurveyAsync(VreeService.CurrentView()!);
+                                nodes.Surveys[i] = VreeField("_survey").GetValue(null);
+                                continue;
+                            }
+                            ((System.Collections.IDictionary)VreeField("_electorViews").GetValue(null)!).Clear();
+                            await VreeService.TickAsync();
+                            if (CasterMembershipStore.GetCurrent()!.RecordHash != before) return age;
+                        }
+                }
+                return null;
+            }
+            finally { (NodeHttp.PeerHandlerForTests, Globals.HttpClientFactory, VreeService.HttpGet, VreeService.LocalKey, Globals.ValidatorAddress) = (handler, factory, get, key, address); }
+        }
+
+        /// <summary>
+        /// A committee stopped and says it is casting, so nobody signs before ten minutes. Five electors, one of them off: no later rung can be filled, and
+        /// rung 0 has a member that is down. It is collected all the same, and its other four begin.
+        /// </summary>
+        [Fact]
+        public async Task WithOneOfFiveElectorsOff_ACommitteeThatStops_IsReplaced()
+        {
+            await NetworkThatEndsTerms();
+            Globals.VreeRungReplaceHeight = Start;
+            await RunCommittee(700, _ => _seats, Honest);
+            Assert.InRange(await RatifiedAt(610, (_, seat) => seat != 8, new() { 8 }) ?? -1, 610, 660);
+            Assert.Equal((VreeElection.EmergencyElectionChangeType, 0), (CasterMembershipStore.GetCurrent()!.ChangeType, CasterMembershipStore.GetCurrent()!.Rung));
+        }
+
+        /// <summary>
+        /// Twelve electors, three of them against the election, one of those in the first five of the ranking. Whomever that one answers, a committee is
+        /// ratified within a minute: a later rung when enough find it down, rung 0 when they do not agree.
+        /// </summary>
+        [Theory]
+        [InlineData("everyone", true)]
+        [InlineData("nobody", false)]
+        [InlineData("all but the members of rung 0", true)]
+        [InlineData("four honest electors, and all three say it is down", true)]
+        public async Task WhomeverAMemberOfTheFirstRungAnswers_ACommitteeThatStops_IsReplaced(string answers, bool rung0)
+        {
+            await NetworkThatEndsTerms(seats: 17);
+            Globals.VreeRungReplaceHeight = Start;
+            await RunCommittee(700, _ => _seats, Honest);
+            TipMade(610);
+            Stands(610);
+            var ranked = VreeService.CurrentView()!.Epoch.Ranked;
+            Assert.Equal((12, 8), (ranked.Count, VreeService.CurrentView()!.Epoch.RatifyNeeded));
+            int Place(int rank) => _seats.FindIndex(s => s.Address == ranked[rank]);
+            var (one, against) = (Place(2), new HashSet<int> { Place(2), Place(7), Place(9) });
+            var first = Enumerable.Range(0, 5).Select(Place).ToHashSet();
+            var four = new[] { 0, 1, 5, 6 }.Select(Place).ToHashSet();
+            var at = await RatifiedAt(610, (asker, seat) => seat != one || answers == "everyone" || (answers.StartsWith("all but") && !first.Contains(asker)) || (answers.StartsWith("four") && four.Contains(asker)), against,
+                sayDown: answers.StartsWith("four") ? ranked[2] : null);
+            _output.WriteLine($"answers {answers}: ratified at {at}, rung {CasterMembershipStore.GetCurrent()!.Rung}");
+            Assert.InRange(at ?? -1, 610, 660);
+            Assert.Equal((VreeElection.EmergencyElectionChangeType, rung0), (CasterMembershipStore.GetCurrent()!.ChangeType, CasterMembershipStore.GetCurrent()!.Rung == 0));
+        }
+    }
+}
