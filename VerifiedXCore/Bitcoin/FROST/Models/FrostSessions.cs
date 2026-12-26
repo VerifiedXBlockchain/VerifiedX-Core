@@ -1659,13 +1659,13 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <summary>Tests only: <see cref="BlocksAFeeStillCounts"/>, where <see cref="TicketFeesForTests"/> stands in place of the blocks.</summary>
         internal static Func<string, decimal, long>? BlocksAFeeStillCountsForTests;
 
-        /// <summary>For how many blocks from now on what <paramref name="leader"/> paid still comes to <paramref name="fee"/>: 0 in the last block it does, below 0 where it does not now.</summary>
-        internal static long BlocksAFeeStillCounts(string leader, decimal fee)
+        /// <summary>For how many blocks from now on what <paramref name="leader"/> paid still comes to <paramref name="fee"/>: 0 in the last block it does, below 0 where it does not now. Of all its fees, as validators count them, or of those paid for a place alone.</summary>
+        internal static long BlocksAFeeStillCounts(string leader, decimal fee, bool onlyPriorityFees = false)
         {
             if (TicketFeesForTests != null) return BlocksAFeeStillCountsForTests?.Invoke(leader, fee) ?? -1;
             var (tip, paid) = (Globals.LastBlock?.Height ?? 0, 0M);
             for (var h = tip; h > tip - DkgTicketBlocks && h >= 0; h--)
-                if ((paid += FeesPaid(leader, h, h)) >= fee) return h + DkgTicketBlocks - 1 - tip;
+                if ((paid += FeesPaid(leader, h, h, onlyPriorityFees)) >= fee) return h + DkgTicketBlocks - 1 - tip;
             return -1;
         }
 

@@ -872,9 +872,11 @@ namespace VerifiedXCore.Bitcoin.Services
             // that was paid later, enough for a place, still wins one then.
             async Task WaitToAskAgain()
             {
-                long CountsFor(decimal paid) => VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.BlocksAFeeStillCounts(ownerAddress, paid) - 1;
+                long CountsFor(decimal paid, bool onlyPriorityFees = false) => VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.BlocksAFeeStillCounts(ownerAddress, paid, onlyPriorityFees) - 1;
                 var (counts, left) = (CountsFor(fee), attempts - run.Attempts);
                 if (counts <= 0) counts = CountsFor(VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.DkgPriorityFeePerPlace);
+                // Nor asked in one go where what was paid for it is less than that by itself: places come free while it counts, as for the waits (FeeCountsOn).
+                if (counts <= 0 && paidTheRest) counts = CountsFor(0.00000001M, onlyPriorityFees: true);
                 // Nor past the time its owner's signatures are good for, as LeftToWait.
                 var usable = Math.Min(counts, (startsGoodUntil - 30 - TimeUtil.GetTime()) * 1000 / Globals.BlockTime ?? counts);
                 if (usable <= 0) return;
