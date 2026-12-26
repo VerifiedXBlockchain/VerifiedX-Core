@@ -44,6 +44,7 @@ namespace VerifiedXCore.Arbiter
         public void Configure(IApplicationBuilder app)
         {
             app.UseRequestGate(RequestGate.Side.Peers);
+            VerifiedXCore.Data.StoreRoom.UseStoreRoom(app);
             app.Use(VerifiedXCore.Utilities.BoundedJsonBodies.ForPaths(_ => VerifiedXCore.Utilities.BoundedJson.Arbiter, VerifiedXCore.Utilities.BoundedJson.ArbiterBodies));
             app.UseRouting();
             VerifiedXCore.Trillium.ContractRequestReads.UseContractRequestReads(app);

@@ -461,7 +461,7 @@ namespace VerifiedXCore.Tests
                     var rows = DbContext.DB_vBTC.GetCollection<VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.Carried>(VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.CollectionName);
                     var row = rows.FindAll().Single(x => x.TxHash == request.Hash);
                     var heldAt = row.HeldAt;
-                    if (heldTooLong) row.HeldAt -= VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.GiveUpSeconds + 60;
+                    if (heldTooLong) row.HeldAt -= VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.ReportAfterSeconds + 60;
                     rows.Update(row);
                     try
                     {
@@ -476,7 +476,7 @@ namespace VerifiedXCore.Tests
                     Assert.Empty(sent);
                     // Past its time the operator is told of it, once, though it is kept.
                     var told = TestStores.TimesInTheErrorLog($"Withdrawal request {request.Hash} (removed with block", heldTooLong ? 1 : 0);
-                    Assert.Equal((heldTooLong, heldTooLong ? 1 : 0), (row.Told, told));
+                    Assert.Equal((heldTooLong, heldTooLong ? 1 : 0), (row.Reported, told));
                     row.HeldAt = heldAt;
                     rows.Update(row);
                 }

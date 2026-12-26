@@ -214,6 +214,7 @@ namespace VerifiedXCore.Tests
             SignedRequestCarry.SignedFor = _ => throw new System.IO.IOException("the evidence store cannot be read");
             Assert.False(await SnapshotRestoreUtility.TryRestoreAsync(slotHeight));
             Assert.False(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+            Assert.False(SnapshotRestoreUtility.IsRestoreRunning);
             Assert.True(StateTreiStatusService.IsSynced());
             Assert.NotNull(BlockchainData.GetBlockByHeight(requestHeight));
             Assert.NotNull(VBTCWithdrawalRequest.GetByTransactionHash(request.Hash, vault.Uid));
@@ -415,7 +416,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(1, SignedRequestCarry.Hold(new[] { new Block { Height = Tip + 20, Transactions = new List<VfxTx> { stuck } } }));
             var rows = DbContext.DB_vBTC.GetCollection<SignedRequestCarry.Carried>(SignedRequestCarry.CollectionName);
             var row = rows.FindOne(x => x.TxHash == stuck.Hash);
-            row.HeldAt = TimeUtil.GetTime() - SignedRequestCarry.GiveUpSeconds - 1;
+            row.HeldAt = TimeUtil.GetTime() - SignedRequestCarry.ReportAfterSeconds - 1;
             rows.Update(row);
             _sent.Clear();
             Assert.Empty(await SignedRequestCarry.ResubmitDueAsync());

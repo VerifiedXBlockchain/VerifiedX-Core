@@ -232,6 +232,10 @@ namespace VerifiedXCore.Data
         public const string RSRV_STATE_TOMBSTONES = "state_tombstones";
         public const string RSRV_RESERVE_STATUS_CHANGES = "reserve_status_changes";
 
+        /// <summary>One of this node's stores, opened with the room in it shared out between requests and blocks (<see cref="StoreRoom"/>).</summary>
+        internal static LiteDatabase OpenForCheckpoint(string file, BsonMapper? mapper = null) =>
+            new(new StoreRoom(new LiteDB.Engine.LiteEngine(new LiteDB.Engine.EngineSettings { Filename = file })), mapper);
+
         /// <summary>Whether the config database (which holds the signing record) was on disk when <see cref="Initialize"/> opened it.</summary>
         internal static bool ConfigExistedAtOpen { get; private set; }
 

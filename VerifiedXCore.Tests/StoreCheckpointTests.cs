@@ -73,7 +73,7 @@ namespace VerifiedXCore.Tests
         // ── Stores and their files ───────────────────────────────────────────────────────────────
 
         private static object Get(object o, string name) => o.GetType().GetField(name, Any)?.GetValue(o) ?? o.GetType().GetProperty(name, Any)!.GetValue(o)!;
-        private static object Disk(LiteDatabase db) => Get(Get(db, "_engine"), "_disk");
+        private static object Disk(LiteDatabase db) => Get(StoreCheckpoint.EngineOf(db), "_disk");
 
         /// <summary>The pages of the store that wait to be written.</summary>
         internal static int WaitingPages(LiteDatabase db) => (int)Get(Get(Disk(db), "Queue"), "Length");
@@ -885,7 +885,7 @@ namespace VerifiedXCore.Tests
             stores.ForEach(x => { Commits(x.Db, 1); });
             var end = HoldAReadOf(held);
             stores.ForEach(x => { Commits(x.Db, 60); Assert.Null(StoreCheckpoint.OnDisk(x.Db)); });
-            string LogFileOf(LiteDatabase db) => (string)Get(Get(Get(db, "_engine"), "_settings"), "Filename");
+            string LogFileOf(LiteDatabase db) => (string)Get(Get(StoreCheckpoint.EngineOf(db), "_settings"), "Filename");
             for (var i = 0; i < 4; i++) { StoreCheckpoint.StepAll(); Thread.Sleep(100); }
             var left = behind.Where(x => LogPages(LogFileOf(x)) > 0).Select(LogFileOf).ToList();
             Assert.True(LogPages(LogFileOf(held)) > 0);
@@ -1150,7 +1150,7 @@ namespace VerifiedXCore.Tests
             Assert.Null(StoreCheckpoint.Try(db));
             Assert.Equal(50, Rows(db).FindAll().ToList().Count);    // the old pages are in memory
             for (var i = 0; i < 50; i++) Rows(db).Upsert(Row(i, 1000));
-            var engineLock = (ReaderWriterLockSlim)Get(Get(Get(db, "_engine"), "_locker"), "_transaction");
+            var engineLock = (ReaderWriterLockSlim)Get(Get(StoreCheckpoint.EngineOf(db), "_locker"), "_transaction");
             var read = new System.Collections.Concurrent.ConcurrentBag<int>();
             var readers = Enumerable.Range(0, 4).Select(_ => new Thread(() => { foreach (var row in Rows(db).FindAll().ToList()) read.Add(row["V"].AsInt32); })).ToList();
             StoreCheckpoint.BeforeCheckpointForTests = x =>
@@ -1659,7 +1659,7 @@ namespace VerifiedXCore.Tests
             for (var i = 0; i < 5; i++) rows.Insert(new BsonDocument { ["_id"] = i, ["V"] = 0 });
             Assert.Null(StoreCheckpoint.Try(db));
 
-            var index = Get(Get(db, "_engine"), "_walIndex");
+            var index = Get(StoreCheckpoint.EngineOf(db), "_walIndex");
             var last = index.GetType().GetField("_lastTransactionID", Any)!;
             rows.Update(new BsonDocument { ["_id"] = 1, ["V"] = 1 });
             var number = (int)last.GetValue(index)!;
@@ -1704,9 +1704,9 @@ namespace VerifiedXCore.Tests
             rows.Insert(Enumerable.Range(1, count).Select(i => Of(i, 1)));
             Commits(db, 2);                                          // something for the held reads
             for (var i = 0; i < 20; i++) rows.FindById(1);
-            var last = Get(Get(db, "_engine"), "_walIndex").GetType().GetField("_lastTransactionID", Any)!;
-            int Last() => (int)last.GetValue(Get(Get(db, "_engine"), "_walIndex"))!;
-            var gate = (ReaderWriterLockSlim)Get(Get(Get(db, "_engine"), "_locker"), "_transaction");
+            var last = Get(StoreCheckpoint.EngineOf(db), "_walIndex").GetType().GetField("_lastTransactionID", Any)!;
+            int Last() => (int)last.GetValue(Get(StoreCheckpoint.EngineOf(db), "_walIndex"))!;
+            var gate = (ReaderWriterLockSlim)Get(Get(StoreCheckpoint.EngineOf(db), "_locker"), "_transaction");
 
             using var begun = new ManualResetEventSlim();
             using var go = new ManualResetEventSlim();

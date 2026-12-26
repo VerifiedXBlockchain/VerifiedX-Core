@@ -28,6 +28,7 @@ namespace VerifiedXCore.Beacon
         public void Configure(IApplicationBuilder app)
         {
             app.UseRequestGate(RequestGate.Side.Peers);
+            VerifiedXCore.Data.StoreRoom.UseStoreRoom(app);
             // Configure the request pipeline
             app.UseRouting();
 

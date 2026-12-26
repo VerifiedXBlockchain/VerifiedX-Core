@@ -125,7 +125,7 @@ namespace VerifiedXCore.Tests
         /// <summary>How many reads hold the store's lock.</summary>
         private static int Held(LiteDatabase db)
         {
-            var engine = typeof(LiteDatabase).GetField("_engine", Any)!.GetValue(db)!;
+            var engine = StoreCheckpoint.EngineOf(db);
             var locker = engine.GetType().GetField("_locker", Any)!.GetValue(engine)!;
             return ((ReaderWriterLockSlim)locker.GetType().GetField("_transaction", Any)!.GetValue(locker)!).CurrentReadCount;
         }

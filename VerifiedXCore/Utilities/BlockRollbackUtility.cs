@@ -220,6 +220,7 @@ namespace VerifiedXCore.Utilities
         {
             using var stateWork = VerifiedXCore.Services.NodeShutdown.BeginStateWork(); // an exit waits for it, and none begins on the way out
             if (stateWork == null) return false;
+            using var room = StoreRoom.ForABlock();
             if (manageIsResyncing)
             {
                 Globals.IsResyncing = true;
@@ -877,6 +878,7 @@ namespace VerifiedXCore.Utilities
         {
             using var stateWork = VerifiedXCore.Services.NodeShutdown.BeginStateWork(); // an exit waits for it, and none begins on the way out
             if (stateWork == null) return false;
+            using var room = StoreRoom.ForABlock();
             // RE-ENTRANCY GUARD: If ResetTreis is already running, reject the new request.
             // This prevents the infinite wipe→replay→wipe loop that occurs when TX-validation
             // failures keep triggering ResetTreis while a previous ResetTreis is still replaying 6.6M blocks.

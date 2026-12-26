@@ -123,7 +123,7 @@ namespace VerifiedXCore.Data
 
             public Inside(LiteDatabase db)
             {
-                var engine = typeof(LiteDatabase).GetField("_engine", Any)!.GetValue(db)!;
+                var engine = EngineOf(db);
                 var locker = engine.GetType().GetField("_locker", Any)!.GetValue(engine)!;
                 Lock = (ReaderWriterLockSlim)locker.GetType().GetField("_transaction", Any)!.GetValue(locker)!;
                 _log = engine.GetType().GetField("_walIndex", Any)!.GetValue(engine)!;
@@ -240,6 +240,12 @@ namespace VerifiedXCore.Data
             }
         }
 
+        internal static object EngineOf(LiteDatabase db)
+        {
+            var engine = typeof(LiteDatabase).GetField("_engine", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(db)!;
+            return engine is StoreRoom room ? room.EngineForCheckpoint : engine;
+        }
+
         private static Inside InsideOf(LiteDatabase db, Known store) => store.Inside ??= new Inside(db);
 
         private static readonly ConditionalWeakTable<LiteDatabase, Known> Stores = new();
@@ -259,7 +265,7 @@ namespace VerifiedXCore.Data
         /// </summary>
         internal static LiteDatabase Open(string path, BsonMapper? mapper = null)
         {
-            var db = new LiteDatabase(new ConnectionString { Filename = path, Connection = ConnectionType.Direct, ReadOnly = false }, mapper);
+            var db = DbContext.OpenForCheckpoint(path, mapper);
             Inside inside;
             try
             {

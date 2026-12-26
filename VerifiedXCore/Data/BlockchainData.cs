@@ -636,6 +636,10 @@ namespace VerifiedXCore.Data
             return string.IsNullOrEmpty(held[0]) ? throw new InvalidDataException("the stored block has none") : held[0];
         });
 
+        /// <summary>The VRF mix of this node's block at <paramref name="height"/> (BlockVrf), or null when it holds none or the block has none: read as <see cref="GetBlockHashByHeight"/> reads the hash.</summary>
+        public static string? GetBlockVrfMixByHeight(long height) => NodeStateFaultException.OnRead($"The VRF mix of block {height}", () =>
+            GetBlocks().Query().Where(x => x.Height == height).Select(x => x.VrfMix).Limit(1).ToList().FirstOrDefault());
+
         public static Block? GetBlockByHeight(long height)
         {
             var blocks = GetBlocks();

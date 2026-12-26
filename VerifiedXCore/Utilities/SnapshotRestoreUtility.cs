@@ -80,7 +80,7 @@ namespace VerifiedXCore.Utilities
         /// </summary>
         internal static string? NotHeldAbove(long targetHeight)
         {
-            try { VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.Hold(Block.GetBlocks().Query().Where(x => x.Height > targetHeight).ToEnumerable()); return null; }
+            try { VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.HoldAbove(targetHeight); return null; }
             catch (Exception ex)
             {
                 ErrorLogUtility.LogError($"[SnapshotRestore] The signed-for withdrawal requests in the blocks above {targetHeight} could not be held ({ex.Message}); the blocks stay.", "SnapshotRestoreUtility");
@@ -113,13 +113,8 @@ namespace VerifiedXCore.Utilities
                 return false;
             }
 
+            using var room = StoreRoom.ForABlock(); // from the choice of the slot on: a full store is waited for, whatever is read, wiped or replayed
             if (SlotFor(targetHeight) is not { } slot) return false;
-
-            // The withdrawal requests this validator signed for go with the blocks above the target. They are held first
-            // (SignedRequestCarry), before anything is wiped or deleted. A restore that cannot hold them, or cannot read
-            // whether it signed for them, does not start: the chain stays as it is and the caller tries again.
-            if (NotHeldAbove(targetHeight) != null) return false;
-
             _isRestoreRunning = true;
             await VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.WaitUntilStoppedAsync();
             var wasResyncing = Globals.IsResyncing;
@@ -135,6 +130,13 @@ namespace VerifiedXCore.Utilities
             var replayedButUnverified = false;
             try
             {
+                // The withdrawal requests this validator signed for go with the blocks above the target. They are held first
+                // (SignedRequestCarry), before anything is wiped or deleted. A restore that cannot hold them, or cannot read
+                // whether it signed for them, does not start: the chain stays as it is and the caller tries again. The restore
+                // counts as running by now, so no block is added after they were read and nothing held is let go
+                // (SignedRequestCarry.LetGo).
+                if (NotHeldAbove(targetHeight) != null) return false;
+
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 Console.WriteLine($"[SnapshotRestore] Restoring state from slot {slot.SlotId} (height {slot.Height}) to target height {targetHeight}...");
                 LogUtility.Log($"[SnapshotRestore] Start: slot={slot.SlotId} slotHeight={slot.Height} target={targetHeight}", "SnapshotRestoreUtility");

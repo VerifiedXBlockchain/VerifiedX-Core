@@ -166,6 +166,31 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A reserve's next call is rated and judged beside its waiting ones without their Data: which call each makes is read once
+        /// while it waits, whatever blocks come meanwhile.
+        /// </summary>
+        [Fact]
+        public void AReservesNextCall_IsRatedAndJudged_WithoutTheDataOfItsWaitingOnes()
+        {
+            static string Call(string function, int i, int chars) => JsonConvert.SerializeObject(new { Function = function, Hash = i.ToString("x64"), Note = new string('p', chars) });
+            void Fill(int chars)
+            {
+                Pool.DeleteAll();
+                for (var i = 0; i < 50; i++) Pool.InsertSafe(Row(TransactionType.RESERVE, i, Call(i % 2 == 0 ? "CallBack()" : "Other()", i, chars), fee: Fee));
+            }
+            foreach (var function in new[] { "CallBack()", "Register()", "Recover()", "Other()" })
+            {
+                var next = Row(TransactionType.RESERVE, 2_000, Call(function, 1_000, 0), fee: Fee);
+                DoesNotGrowWithTheData($"the rating of {function}", Fill, () => Assert.Equal(TransactionRating.A, TransactionRatingService.GetTransactionRating(next).GetAwaiter().GetResult()));
+                DoesNotGrowWithTheData($"the overspend check of {function} after a block", Fill, () =>
+                {
+                    Globals.LastBlock = new Block { Height = Globals.LastBlock.Height + 1 };
+                    Assert.False(TransactionData.DoubleSpendReplayCheck(next).GetAwaiter().GetResult());
+                });
+            }
+        }
+
+        /// <summary>
         /// The waiting token-vote check (a holder's second vote on a topic is refused at admission) finds the keys reading
         /// the votes whole finds, and reads each vote's data once for a tip, not for every later transaction of its sender.
         /// </summary>
@@ -207,7 +232,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// For every kind, the guard over a pending row passed without its Data gives the verdict it gives over the row read
-        /// whole, and reads it whole only for a kind whose judging reads its data (<see cref="SameBlockDebitGuard.JudgingReadsData"/>).
+        /// whole, and reads it whole only for a kind whose judging reads its data (<see cref="SameBlockDebitGuard.JudgingReadsData"/>)
+        /// or that may wait in vain for what its data says (<see cref="WaitingInVain.ReadsData"/>).
         /// </summary>
         [Fact]
         [Trait("Category", "CodeRules")]
@@ -234,7 +260,7 @@ namespace VerifiedXCore.Tests
                             Nonce = pending.Nonce, TransactionType = pending.TransactionType, Signature = pending.Signature, Timestamp = pending.Timestamp,
                         } }, _ => { readWhole++; return pending; });
                         Assert.Equal(SameBlockDebitGuard.CheckAgainstPending(tx, new[] { pending }), lazy);
-                        if (!SameBlockDebitGuard.JudgingReadsData(type))
+                        if (!SameBlockDebitGuard.JudgingReadsData(type) && !WaitingInVain.ReadsData(type))
                             Assert.Equal(0, readWhole);
                     }
         }

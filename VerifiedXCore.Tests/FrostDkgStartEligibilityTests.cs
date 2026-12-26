@@ -59,14 +59,14 @@ namespace VerifiedXCore.Tests
         private static string SignedBy(V signer, string message) => VerifiedXCore.Services.SignatureService.CreateSignature(message, signer.Key, signer.Pub);
 
         /// <summary>A start as the leader's own node sends it, for the participants given.</summary>
-        private FrostDKGStartRequest LeadersStart(IEnumerable<V> participants)
+        private FrostDKGStartRequest LeadersStart(IEnumerable<V> participants, string? uid = null)
         {
             var leader = Signers[0];
             var timestamp = TimeUtil.GetTime();
             var sessionId = FrostDkgLeaderAuth.NewSessionId(leader.Address);
             var start = new FrostDKGStartRequest
             {
-                SessionId = sessionId, SmartContractUID = "vault-" + Guid.NewGuid().ToString("N"), LeaderAddress = leader.Address, Timestamp = timestamp,
+                SessionId = sessionId, SmartContractUID = uid ?? "vault-" + Guid.NewGuid().ToString("N"), LeaderAddress = leader.Address, Timestamp = timestamp,
                 LeaderSignature = SignedBy(leader, $"{sessionId}.{leader.Address}.{timestamp}"),
                 ParticipantAddresses = participants.Select(s => s.Address).ToList(), RequiredThreshold = 51,
             };
@@ -110,6 +110,47 @@ namespace VerifiedXCore.Tests
 
             Assert.True(status == HttpStatusCode.OK, body);
             Assert.True(FrostSessionStorage.DKGSessions.ContainsKey(start.SessionId));
+        }
+
+        /// <summary>A vault UID dated <paramref name="time"/>: made for the leader (FrostDkgAttestation.NewContractUid(owner)), or a GUID and the time.</summary>
+        private string UidDated(long time, bool madeForItsOwner)
+        {
+            if (!madeForItsOwner) return $"{Guid.NewGuid():N}:{time}";
+            var salt = Guid.NewGuid().ToString("N")[..16];
+            var hash = System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes($"VFX-VAULT-UID|{Signers[0].Address}|{time}|{salt}"));
+            var uid = Convert.ToHexString(hash).ToLowerInvariant()[..32] + salt + ":" + time;
+            Assert.True(FrostDkgAttestation.UidBoundTo(uid, Signers[0].Address));
+            return uid;
+        }
+
+        /// <summary>
+        /// A vault's UID ends in the time it was made. The chain takes the vault for hours after that time, and every participant of
+        /// its key ceremony signs the UID, so none joins a ceremony under a UID dated ahead: its vault could be created when the
+        /// key's shares are deleted. One dated up to the hour ahead that the chain allows, now or earlier is joined as before.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AStartUnderAUidDatedAhead_IsNotJoined(bool madeForItsOwner)
+        {
+            var client = await Participant();
+            var now = TimeUtil.GetTime();
+            foreach (var ahead in new[] { now + 40 * 86_400L, now + 3600 + 120, long.MaxValue })
+            {
+                var start = LeadersStart(Signers, UidDated(ahead, madeForItsOwner));
+                var (status, body) = await Post(client, start);
+                Assert.True(status == HttpStatusCode.Forbidden, $"{ahead - now} s ahead: {status} {body}");
+                // (A GUID with so many digits has the form of a re-key's UID, which no creation runs under.)
+                Assert.Contains(ahead == long.MaxValue && !madeForItsOwner ? "the form of a re-key's" : "dated ahead", body);
+                Assert.False(FrostSessionStorage.DKGSessions.ContainsKey(start.SessionId));
+            }
+            foreach (var taken in new[] { now + 3600 - 120, now, now - 2 * 86_400L })
+            {
+                var start = LeadersStart(Signers, UidDated(taken, madeForItsOwner));
+                var (status, body) = await Post(client, start);
+                Assert.True(status == HttpStatusCode.OK, $"{taken - now} s ahead: {body}");
+                Assert.True(FrostSessionStorage.DKGSessions.ContainsKey(start.SessionId));
+            }
         }
 
         /// <summary>The bond's rules apply to the next block, and each validator's stake has been funded since the height given for it.</summary>

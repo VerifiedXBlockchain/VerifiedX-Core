@@ -453,6 +453,138 @@ namespace VerifiedXCore.Tests
             finally { FrostMPCService.AttemptRunnerForTests = null; }
         }
 
+        /// <summary>
+        /// The owner was outbid with a fee it paid 35 blocks before, and pays the rest to a higher one. Once the first counts no more, what is left is less than a
+        /// place's price. The creation has its places by then, and one validator has room later: it is asked with each new block for as long as the rest
+        /// counts, not until the attempts are used up in the same block. Where it never has room, the creation ends with the rest: what its owner pays for an ordinary
+        /// transfer meanwhile keeps no place.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ARestPaidToAHigherFee_IsAskedWithForAsLongAsItCounts(bool hasRoomInTime)
+        {
+            FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
+            var owner = NewKey();
+            Holds(owner.Address, 20M);
+            using var chain = new Miner(owner.Address) { Steadily = true };
+            await chain.Mine(true, SignedFee(owner, 1M).ToArray());
+            for (var i = 0; i < 34; i++) await chain.Mine();
+            var (askedAt, begun, signed) = (new List<long>(), Globals.LastBlock.Height, SignedFee(owner, 1.5M));
+            var validators = Enumerable.Range(0, 20).Select(i => new VBTCValidator { ValidatorAddress = $"xV{i:D2}", IPAddress = "127.0.0.1" }).ToList();
+            var transfer = false;
+            FrostMPCService.AttemptRunnerForTests = async (_, _, participants, _, _) =>
+            {
+                askedAt.Add(Globals.LastBlock.Height);
+                if (!hasRoomInTime && !transfer && Globals.LastBlock.Height >= begun + 40)
+                {
+                    transfer = true;
+                    var tx = new Transaction { FromAddress = owner.Address, ToAddress = NewKey().Address, Amount = 1.0M, Fee = 0.00001M, Nonce = StateData.GetSpecificAccountStateTrei(owner.Address)!.Nonce,
+                        Timestamp = VerifiedXCore.Utilities.TimeUtil.GetTime(), TransactionType = TransactionType.TX };
+                    tx.Build();
+                    await chain.Mine(true, Signed(tx, owner));
+                }
+                var (attempt, here) = (new FrostMPCService.DkgAttempt { Error = "places full" }, participants.Select(p => p.ValidatorAddress).ToList());
+                attempt.KeepPlaces.UnionWith(here);
+                if (askedAt.Count == 1) foreach (var a in here.Take(6)) (attempt.Failed[a], attempt.FeeThatWins[a]) = (FrostMPCService.PriorityFeeNeededFailure, 1.5M);
+                else if (!hasRoomInTime || Globals.LastBlock.Height < begun + 30) attempt.Failed["xV00"] = "refused the DKG start (HTTP 429)";
+                else attempt.Result = new FrostDKGResult { TaprootAddress = "tb1q", ParticipantAddresses = here };
+                attempt.Busy.UnionWith(attempt.Failed.Keys);
+                return attempt;
+            };
+            try
+            {
+                var run = await chain.Until(FrostMPCService.CoordinateDKGCeremony("c", owner.Address, validators, 51, participantShortfall: n => n >= 20 ? null : $"Only {n}",
+                    payPriorityFee: () => DkgPriorityFee.SendAndWaitAsync(signed, begun), priorityFee: 1.5M));
+                Assert.True((run.Result != null) == hasRoomInTime, $"{run.Error} after {run.Attempts} attempts, asked at {string.Join(" ", askedAt.Select(at => at - begun))}");
+                if (!hasRoomInTime)
+                {
+                    Assert.True(transfer);
+                    Assert.InRange(askedAt.Last() - begun, 45, 55);                          // the rest was mined in the first block or two, and counts in fifty
+                    return;
+                }
+                Assert.Equal(1.5M, chain.Paid);
+                Assert.Equal(askedAt.Skip(1).Distinct(), askedAt.Skip(1));
+            }
+            finally { FrostMPCService.AttemptRunnerForTests = null; }
+        }
+
+        /// <summary>
+        /// The block with the fee is dropped during the last attempt, and one fewer is needed from then on: the ceremony goes on without all that stayed full, so
+        /// nobody comes back. The fee is looked for before the attempt that is added for it all the same: others keep their places for it.
+        /// </summary>
+        [Fact]
+        public async Task AFeeDroppedDuringTheLastAttempt_IsMinedAgain_WhereNobodyComesBack()
+        {
+            FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
+            var owner = NewKey();
+            Holds(owner.Address, 10M);
+            using var chain = new Miner(owner.Address);
+            var (last, dropped, priorTime, signed, sentAt) = (FrostMPCService.MaxDkgAttempts(4), new List<Transaction>(), Globals.BlockTime, SignedFee(owner), Globals.LastBlock.Height);
+            Globals.BlockTime = 1;                                                              // no block comes, and is waited for a moment: the fee counts to the end
+            var validators = Enumerable.Range(0, 20).Select(i => new VBTCValidator { ValidatorAddress = $"xV{i:D2}", IPAddress = "127.0.0.1" }).ToList();
+            var (attempts, withoutTheFee, needed, lastAsked) = (0, 0, 16, new List<string>());
+            FrostMPCService.AttemptRunnerForTests = (_, _, participants, _, _) =>
+            {
+                attempts++;
+                lastAsked = participants.Select(v => v.ValidatorAddress).ToList();
+                var attempt = new FrostMPCService.DkgAttempt { Error = "places full" };
+                attempt.KeepPlaces.UnionWith(lastAsked);
+                if (attempts == last) (dropped, needed) = (chain.Drop(1), 15);
+                var feeCounts = FrostSessionStorage.LeaderTicketNow(owner.Address) >= 1M;
+                if (attempts > last && !feeCounts) withoutTheFee++;
+                // Five stay full. A sixth has room for the fee alone.
+                foreach (var address in lastAsked.Where(a => string.CompareOrdinal(a, "xV05") < 0 || (a == "xV05" && !feeCounts)))
+                {
+                    attempt.Failed[address] = feeCounts ? "refused the DKG start (HTTP 429)" : FrostMPCService.PriorityFeeNeededFailure;
+                    attempt.Busy.Add(address);
+                }
+                if (attempts == last) attempt.Failed.Remove("xV05");                             // it is asked before the fee is gone
+                if (attempt.Failed.Count == 0) attempt.Result = new FrostDKGResult { TaprootAddress = "tb1q", ParticipantAddresses = lastAsked };
+                return Task.FromResult(attempt);
+            };
+            try
+            {
+                var run = await chain.Until(FrostMPCService.CoordinateDKGCeremony("c", owner.Address, validators, 51,
+                    participantShortfall: count => count >= needed ? null : $"Only {count}.", payPriorityFee: () => DkgPriorityFee.SendAndWaitAsync(signed, sentAt)));
+                Assert.Equal(2, dropped.Count);
+                Assert.True(run.Result != null, run.Error);
+                Assert.Equal((last + 1, 0, 15), (run.Attempts, withoutTheFee, lastAsked.Count));
+                Assert.Equal((1M, 0), (chain.Paid, chain.Waiting().Count));
+            }
+            finally { (FrostMPCService.AttemptRunnerForTests, Globals.BlockTime) = (null, priorTime); }
+        }
+
+        /// <summary>
+        /// The fee takes some blocks to be mined, the first time and once the chain dropped its block. The ceremony says that it goes on with each of them: whoever
+        /// waits for it gave it up ten minutes after its last word, which a chain that stands still takes too.
+        /// </summary>
+        [Fact]
+        public async Task WhileTheFeeIsWaitedFor_TheCreationSaysThatItGoesOn()
+        {
+            FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
+            var owner = NewKey();
+            Holds(owner.Address, 10M);
+            using var chain = new Miner(owner.Address) { LeftOutOf = 6 };
+            var (waitsFor, said) = (1, new[] { new HashSet<long>(), new HashSet<long>(), new HashSet<long>() });
+            try
+            {
+                var run = await chain.Until(CreationThatNeedsTheFee(owner, attempt =>
+                {
+                    waitsFor = attempt;
+                    if (attempt != 2) return Task.CompletedTask;
+                    while (chain.Mined.Count > 0) chain.Drop(1);
+                    chain.LeftOutOf = 6;
+                    return Task.CompletedTask;
+                }, SignedFee(owner), progress: () => { if (waitsFor <= 2 && chain.Paid == 0M) lock (said) said[waitsFor].Add(Globals.LastBlock.Height); }));
+                Assert.True(run.Result != null, run.Error);
+                Assert.Equal((1M, 3), (chain.Paid, run.Attempts));
+                Assert.InRange(said[1].Count, 4, 10);
+                Assert.InRange(said[2].Count, 4, 10);
+            }
+            finally { FrostMPCService.AttemptRunnerForTests = null; }
+        }
+
         /// <summary>For how many blocks a fee still counts, as validators count it: with the blocks its latest parts are in.</summary>
         [Fact]
         public async Task TheBlocksAFeeStillCounts_AreThoseInWhichValidatorsCountIt()

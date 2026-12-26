@@ -408,6 +408,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         return result;
                     }
                 holdingBlocks = true;
+                using var room = StoreRoom.ForABlock();
                 if (StateBeingRewritten())
                 {
                     result.Message = "A state rebuild or snapshot restore started; rebuild the withdrawal store after it.";

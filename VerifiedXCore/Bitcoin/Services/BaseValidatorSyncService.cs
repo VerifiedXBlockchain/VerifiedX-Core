@@ -1358,8 +1358,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// The request in which a new validator gives the validators on the list its signatures for its own seat, ahead of time:
         /// AcceptSeat names a change point and an admin nonce, and both can be told in advance. So it can come on while it is away, where
-        /// the list needs it (<see cref="BaseSignerSetPolicy.BySignaturesV6"/>), and only one that has not run for days is missing then.
-        /// The request is signed with its VFX key; SeatSignatures holds its signatures as hex, for <see cref="SeatChangePointsAhead"/>
+        /// the list needs it or some have to wait and it is drawn (<see cref="BaseSignerSetPolicy.BySignaturesV6"/>), and only one that has
+        /// not run for days is missing then. The request is signed with its VFX key; SeatSignatures holds its signatures as hex, for <see cref="SeatChangePointsAhead"/>
         /// change points from VfxBlockHeight on and for each of them <see cref="SeatNoncesAhead"/> nonces from AdminNonce on.
         /// </summary>
         public const string SeatAhead = "SEAT";

@@ -17,7 +17,7 @@ namespace VerifiedXCore.Tests
             ["Bitcoin/Attestation/VaultFigures.cs"] = 9,
             ["Bitcoin/Attestation/VaultLedgerStore.cs"] = 6,
             ["Bitcoin/Controllers/BTCV2Controller.cs"] = 1,
-            ["Bitcoin/FROST/SignedRequestCarry.cs"] = 7,
+            ["Bitcoin/FROST/SignedRequestCarry.cs"] = 5,
             ["Bitcoin/Models/BitcoinAdnr.cs"] = 1,
             ["Bitcoin/Models/TokenizedBitcoin.cs"] = 6,
             ["Bitcoin/Models/VBTCContractV2.cs"] = 8,
