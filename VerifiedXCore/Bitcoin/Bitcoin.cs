@@ -293,7 +293,7 @@ namespace VerifiedXCore.Bitcoin
                                                     TransactionType = isOutgoing ? BTCTransactionType.Send : BTCTransactionType.Receive,
                                                     };
 
-                                                    BitcoinTransaction.SaveBitcoinTX(nTx);
+                                                    pass.Store(nTx);
                                                 }
                                                 else
                                                 {
@@ -329,7 +329,7 @@ namespace VerifiedXCore.Bitcoin
                                                         TransactionType = isOutgoing ? BTCTransactionType.Send : BTCTransactionType.Receive,
                                                     };
 
-                                                    BitcoinTransaction.SaveBitcoinTX(nTx);
+                                                    pass.Store(nTx);
                                                 }
                                             }
                                         }
@@ -507,7 +507,7 @@ namespace VerifiedXCore.Bitcoin
                                                             TransactionType = isOutgoing ? BTCTransactionType.Send : BTCTransactionType.Receive,
                                                         };
 
-                                                        BitcoinTransaction.SaveBitcoinTX(nTx);
+                                                        pass.Store(nTx);
                                                     }
                                                     else
                                                     {
@@ -543,7 +543,7 @@ namespace VerifiedXCore.Bitcoin
                                                             TransactionType = isOutgoing ? BTCTransactionType.Send : BTCTransactionType.Receive,
                                                         };
 
-                                                        BitcoinTransaction.SaveBitcoinTX(nTx);
+                                                        pass.Store(nTx);
                                                     }
                                                 }
                                             }

@@ -221,6 +221,59 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The import reads a payment and does not store it: the header of its block does not come at all, or the store refuses the row. It is not done with then: later
+        /// passes read it again, whether the import went through the rest or ended before (<paramref name="inParts"/>), and though the balance is as it was.
+        /// </summary>
+        [Theory]
+        [InlineData("header", false)]
+        [InlineData("header", true)]
+        [InlineData("store", false)]
+        [InlineData("store", true)]
+        public async Task APaymentThatWasReadAndNotStored_IsReadAgain(string at, bool inParts)
+        {
+            for (var i = 0; i < 12; i++) Pays(Mine, 1_000 + i, signature: inParts ? 50_000 : 0);
+            LookupAllowance.MostOfAnAddress = inParts ? 700_000 : _priorLimit;
+            var rows = BitcoinTransaction.GetBitcoinTX()!;
+            if (at == "header") _server.HeadersLost = 2;
+            else
+            {
+                rows.Insert(new BitcoinTransaction { Hash = "in the way", FromAddress = "x", ToAddress = "x", ConfirmedHeight = 100, BitcoinUTXOs = new() });
+                rows.EnsureIndex("only_one", "$.ConfirmedHeight", unique: true);
+            }
+            await AddressSyncService.SyncAddress(Mine.ToString());
+            Assert.Equal(0, _server.HeadersLost);
+            if (at == "store")
+            {
+                rows.DropIndex("only_one");
+                rows.DeleteMany(t => t.Hash == "in the way");
+            }
+            Assert.InRange(Stored().Count, 1, 11);
+            Assert.DoesNotContain(Stored(), t => t.Amount == 0.00001M);
+            for (var pass = 0; pass < (inParts ? 3 : 1); pass++) await AccountCheckPass();
+            Assert.Equal(12, Stored().Count);
+            Assert.False(AddressPass.IsUnfinished(Mine.ToString()));
+        }
+
+        /// <summary>What is stored of an address is looked up by a few fields: the text of its transactions, 48 MB here once read, is not made for it.</summary>
+        [Fact]
+        public void WhatIsStored_IsLookedUpWithoutItsText()
+        {
+            var text = new string('a', 800_000);
+            for (var i = 0; i < 30; i++)
+                Assert.True(BitcoinTransaction.SaveBitcoinTX(new BitcoinTransaction { Hash = $"{i}", ToAddress = Mine.ToString(), IsConfirmed = i % 2 == 0, Signature = text, BitcoinUTXOs = new() }));
+            long Made(Action look)
+            {
+                look(); // (the first one fills the database's own store of pages)
+                var before = GC.GetAllocatedBytesForCurrentThread();
+                look();
+                return GC.GetAllocatedBytesForCurrentThread() - before;
+            }
+            Assert.InRange(Made(() => Assert.Equal(15, BitcoinTransaction.GetStored(Mine.ToString()).Values.Count(s => s.InABlock))), 1, 4_000_000);
+            Assert.InRange(Made(() => Assert.True(BitcoinTransaction.SaveBitcoinTX(new BitcoinTransaction { Hash = "7", ToAddress = Mine.ToString() }))), 1, 4_000_000);
+            Assert.Equal(30, BitcoinTransaction.GetBitcoinTX()!.Count());
+        }
+
+        /// <summary>
         /// The account check over an address of the wallet and over the deposit address of a vault. Payments with an output that pays no address end no pass; one that
         /// waited is marked once it is in a block, and keeps its text; and the check goes on where it ended though the balance is as it was.
         /// </summary>
@@ -365,6 +418,8 @@ namespace VerifiedXCore.Tests
             public long Unconfirmed { get; set; }
             /// <summary>The next question with this method, or for this transaction, gets no answer.</summary>
             public string? DropsOnce { get; set; }
+            /// <summary>So many of the next questions for a header get no answer.</summary>
+            public int HeadersLost { get; set; }
             public long BytesGiven => Interlocked.Read(ref _bytesGiven);
 
             public void Add(NBitcoin.Transaction tx, bool listed)
@@ -409,6 +464,7 @@ namespace VerifiedXCore.Tests
                         if (await reader.ReadLineAsync() is not { } line) return;
                         var request = JObject.Parse(line);
                         if (DropsOnce != null && line.Contains(DropsOnce)) { DropsOnce = null; return; }
+                        if (HeadersLost > 0 && line.Contains("blockchain.block.headers")) { HeadersLost--; return; }
                         var reply = new JObject { ["jsonrpc"] = "2.0", ["id"] = request["id"] };
                         if (Answer((string?)request["method"], request["params"] as JArray ?? new JArray()) is { } result) reply["result"] = result;
                         else reply["error"] = new JObject { ["code"] = 2, ["message"] = "not found" };

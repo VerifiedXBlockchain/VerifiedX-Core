@@ -45,7 +45,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         if (await pass.ReadAsync(bTx.TxHash) is not { } read)
                             continue;
 
-                        // One lost connection is no answer: asked once more, or the transaction would be left out.
+                        // One lost connection is no answer: asked once more. Without it the transaction waits for the next pass.
                         var blockHeader = await client.GetBlockHeaderHex(bTx.Height) ?? await client.GetBlockHeaderHex(bTx.Height);
                         if (blockHeader != null)
                         {
@@ -75,7 +75,7 @@ namespace VerifiedXCore.Bitcoin.Services
                                 TransactionType = isOutgoing ? BTCTransactionType.Send : BTCTransactionType.Receive,
                             };
 
-                            BitcoinTransaction.SaveBitcoinTX(nTx);
+                            pass.Store(nTx);
                         }
                     }
                 }

@@ -45,6 +45,7 @@ namespace VerifiedXCore.Bitcoin.Models
         #endregion
 
         #region Save Bitcoin TX
+        /// <summary>Whether the transaction is stored, by this or already before.</summary>
         public static bool SaveBitcoinTX(BitcoinTransaction btcUTXO)
         {
             var bitcoin = GetBitcoinTX();
@@ -55,14 +56,16 @@ namespace VerifiedXCore.Bitcoin.Models
             else
             {
                 // (The database keeps an empty address as none.)
-                var same = bitcoin.Find(x => x.Hash == btcUTXO.Hash).Select(x => (x.Id, From: x.FromAddress ?? "", To: x.ToAddress ?? "")).ToList();
+                var same = bitcoin.Query().Where(x => x.Hash == btcUTXO.Hash).Select(x => new { x.Id, x.FromAddress, x.ToAddress }).ToEnumerable()
+                    .Select(x => (x.Id, From: x.FromAddress ?? "", To: x.ToAddress ?? "")).ToList();
                 if (same.Any(x => x.From == (btcUTXO.FromAddress ?? "") && x.From + x.To != ""))
+                    return true;
+                if (bitcoin.InsertSafe(btcUTXO) == null)
                     return false;
 
                 // Rows with neither address, which earlier versions stored at every pass, are found under no address: this one takes their place.
                 foreach (var lost in same.Where(x => x.From + x.To == ""))
                     bitcoin.DeleteSafe(lost.Id);
-                bitcoin.InsertSafe(btcUTXO);
                 return true;
             }
 
@@ -124,11 +127,13 @@ namespace VerifiedXCore.Bitcoin.Models
         #endregion
 
         #region Get what is stored for an address
-        /// <summary>The stored transactions of an address by hash, and whether each is in a block. Not their text: who sends to an address chooses how long that is.</summary>
+        /// <summary>The stored transactions of an address by hash, and whether each is in a block. Their text is not read: who sends to an address chooses how long that is.</summary>
         public static Dictionary<string, (ObjectId Id, bool InABlock)> GetStored(string address)
         {
             var stored = new Dictionary<string, (ObjectId Id, bool InABlock)>(StringComparer.Ordinal);
-            foreach (var tx in GetBitcoinTX()?.Find(x => x.FromAddress == address || x.ToAddress == address) ?? Enumerable.Empty<BitcoinTransaction>())
+            if (GetBitcoinTX() is not { } bitcoin)
+                return stored;
+            foreach (var tx in bitcoin.Query().Where(x => x.FromAddress == address || x.ToAddress == address).Select(x => new { x.Id, x.Hash, x.IsConfirmed, x.ConfirmedHeight }).ToEnumerable())
                 stored.TryAdd(tx.Hash, (tx.Id, tx.IsConfirmed || tx.ConfirmedHeight != 0));
             return stored;
         }

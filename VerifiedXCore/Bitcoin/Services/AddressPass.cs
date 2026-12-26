@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using NBitcoin;
 using VerifiedXCore.Bitcoin.ElectrumX;
 using VerifiedXCore.Bitcoin.ElectrumX.Results;
+using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Utilities;
 
 namespace VerifiedXCore.Bitcoin.Services
@@ -15,7 +16,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>The addresses whose last pass did not get to the end, with the transactions that are done with. (Not kept over a restart.)</summary>
         private static readonly ConcurrentDictionary<string, HashSet<string>> _unfinished = new(StringComparer.Ordinal);
 
-        /// <summary>Whether the last pass over the address left transactions unread.</summary>
+        /// <summary>Whether the last pass over the address left transactions unread, or read and not stored.</summary>
         public static bool IsUnfinished(string address) => _unfinished.ContainsKey(address);
 
         private readonly Client _client;
@@ -25,6 +26,7 @@ namespace VerifiedXCore.Bitcoin.Services
         private readonly HashSet<string> _done;
         private readonly LookupAllowance _allowance = LookupAllowance.OfAnAddress();
         private bool _begun, _stopped;
+        private int _notStored;
 
         public AddressPass(Client client, string address, IEnumerable<BlockchainScripthashGetHistoryResult> history)
         {
@@ -47,11 +49,22 @@ namespace VerifiedXCore.Bitcoin.Services
             var first = !_begun;
             _begun = true;
             var read = await ReadAsync(txid, first);
-            if (read == null && !first)
-                _stopped = true;
-            else
+            if (read != null)
+                _notStored++;
+            else if (first)
                 _done.Add(txid);
+            else
+                _stopped = true;
             return read;
+        }
+
+        /// <summary>Stores one that was read. Only then it is done with: one that could not be stored, or whose block did not come, is read again by the next pass.</summary>
+        public void Store(BitcoinTransaction row)
+        {
+            if (!BitcoinTransaction.SaveBitcoinTX(row))
+                return;
+            _done.Add(row.Hash);
+            _notStored--;
         }
 
         /// <summary>
@@ -77,7 +90,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>The pass has gone through the history.</summary>
         public void End()
         {
-            if (_stopped)
+            if (_stopped || _notStored > 0)
                 _unfinished[_address] = _done;
         }
 
