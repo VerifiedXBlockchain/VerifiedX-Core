@@ -222,6 +222,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             /// <summary>The waiting open rows by destination, and the fixed ones apart: each found without walking the other.</summary>
             private Dictionary<string, HashSet<string>>? _byDestination;
             private Dictionary<string, HashSet<string>>? _fixedByDestination;
+            // Retained payments belong to this report even if its view of the rows has to be rebuilt.
+            private HashSet<string>? _keptDestinations;
+            private Dictionary<string, HashSet<string>>? _waitingExits;
             /// <summary>The fixed ones again, at each destination by the amounts each accepts (<see cref="FixedByAmount"/>).</summary>
             private Dictionary<string, FixedByAmount>? _fixedByAmount;
             public HashSet<string> OwnScripts { get; }
@@ -271,6 +274,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (_open.Remove(row.Ref, out var was) && !string.IsNullOrEmpty(was.Row.DestinationScriptHex))
                 {
                     if (_byDestination.TryGetValue(was.Row.DestinationScriptHex, out var wasAt)) wasAt.Remove(row.Ref);
+                    if (_waitingExits!.TryGetValue(was.Row.DestinationScriptHex, out var exits)) exits.Remove(row.Ref);
                     if (_fixedByDestination!.TryGetValue(was.Row.DestinationScriptHex, out var wasFixedAt)) wasFixedAt.Remove(row.Ref);
                     if (_fixedByAmount!.TryGetValue(was.Row.DestinationScriptHex, out var wasByAmount)) wasByAmount.Remove(row.Ref);
                 }
@@ -284,6 +288,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 if (_open != null && _byDestination != null) return;
                 (_open, _byDestination) = (new Dictionary<string, (VaultWithdrawalRow, long)>(StringComparer.Ordinal), new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase));
+                _waitingExits = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
                 _fixedByDestination = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
                 _fixedByAmount = new Dictionary<string, FixedByAmount>(StringComparer.OrdinalIgnoreCase);
                 foreach (var row in BtcAttestStore.WithdrawalsOf(_vault, VaultWithdrawalState.Waiting, _db).Concat(BtcAttestStore.WithdrawalsOf(_vault, VaultWithdrawalState.Pinned, _db)))
@@ -304,6 +309,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return false;
             }
 
+            public void NoteKept(IReadOnlyList<BtcTxOutput> outputs) =>
+                (_keptDestinations ??= new(StringComparer.OrdinalIgnoreCase)).UnionWith(PaymentOutputs.DestinationsOf(outputs));
+
+            // Look once per destination, even when many payments went there. Do not walk ordinary requests.
+            public IEnumerable<string> WaitingExitsAtKeptDestinations()
+            {
+                if (_keptDestinations == null) yield break;
+                EnsureRead();
+                foreach (var address in _keptDestinations)
+                    if (_waitingExits!.TryGetValue(address, out var exits))
+                        foreach (var reference in exits) yield return reference;
+            }
+
             private void Put(VaultWithdrawalRow row)
             {
                 _open![row.Ref] = (row, row.ShortfallShareSats);
@@ -311,6 +329,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var map = row.State == VaultWithdrawalState.Pinned ? _fixedByDestination! : _byDestination!;
                 if (!map.TryGetValue(row.DestinationScriptHex, out var at)) map[row.DestinationScriptHex] = at = new HashSet<string>(StringComparer.Ordinal);
                 at.Add(row.Ref);
+                if (row.IsBridgeExit && row.State == VaultWithdrawalState.Waiting)
+                {
+                    if (!_waitingExits!.TryGetValue(row.DestinationScriptHex, out var exits))
+                        _waitingExits[row.DestinationScriptHex] = exits = new HashSet<string>(StringComparer.Ordinal);
+                    exits.Add(row.Ref);
+                }
                 if (row.State != VaultWithdrawalState.Pinned) return;
                 if (!_fixedByAmount!.TryGetValue(row.DestinationScriptHex, out var byAmount)) _fixedByAmount[row.DestinationScriptHex] = byAmount = new FixedByAmount(_vfxHeight);
                 byAmount.Add(row);
@@ -871,6 +895,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return false;
             }
             _reportKept?.Add(key); // kept below, or found kept and open
+            if (ReportBudgeted(vfxHeight, db)) rowsOfVault?.NoteKept(spend.Outputs);
             var kept = BtcAttestStore.Payment(spend.Txid, vault, db);
             if (kept != null)
             {

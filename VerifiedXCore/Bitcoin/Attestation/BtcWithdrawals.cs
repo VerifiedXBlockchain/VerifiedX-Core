@@ -383,7 +383,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 ReportBudgetUsedForTests = 0;
                 var outerHeight = _reportHeight;
                 _reportHeight = vfxHeight;
-                _reportOpenRows = new Dictionary<string, ReportOpenRows>(StringComparer.Ordinal); // AttributeSpend: each vault's open rows, read once
+                var openRows = _reportOpenRows = new Dictionary<string, ReportOpenRows>(StringComparer.Ordinal); // AttributeSpend: each vault's open rows, read once
                 _reportOpenRowsByVault = new Dictionary<string, List<ReportOpenRows>>(StringComparer.Ordinal);
                 _reportMatches = new Dictionary<string, ReportMatch>(StringComparer.Ordinal);
                 _reportSpends = new Dictionary<string, (List<string>, long)>(StringComparer.Ordinal);
@@ -470,6 +470,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
 
                 RetryWaiting(vaults, vfxHeight, db);
+                // The retry has written its waiting reasons. Read the current rows before adding any holds.
+                if (openRows.Count != 0) HoldDeferredExitParts(openRows, vfxHeight, db);
                 // What a replaced key of these vaults now holds free (change of an earlier withdrawal, a late deposit) moves on.
                 foreach (var vault in vaults)
                     PlanSweeps(vault, vfxHeight, db);
@@ -581,6 +583,25 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         TryPin(waiting, vfxHeight, db);
                     }
                 }
+        }
+
+        // A report over its allowance can keep a payment without matching it to a reopened exit part.
+        // If the retry stopped short of it too, give that part a turn next block, even beyond the first page.
+        private static void HoldDeferredExitParts(Dictionary<string, ReportOpenRows> openRows, long height, LiteDatabase? db)
+        {
+            using var reads = RetryReadsOnce(db);
+            if (!MatchBudgeted(height, db)) return;
+            foreach (var (vault, rows) in openRows.OrderBy(pair => pair.Key, StringComparer.Ordinal))
+            {
+                if (!MatchSpent(vault, height, db)) continue;
+                foreach (var reference in rows.WaitingExitsAtKeptDestinations().OrderBy(r => r, StringComparer.Ordinal))
+                {
+                    var part = BtcAttestStore.Withdrawal(reference, db);
+                    if (part is not { State: VaultWithdrawalState.Waiting, IsBridgeExit: true } || HeldSince(part) != null) continue;
+                    NoteWaiting(part, PinBudgetWaitingReason, height, db);
+                    ChargeMatch(vault, PinCoinWriteCharge);
+                }
+            }
         }
 
         // From WithdrawalMatchBudgetHeight, leave the rest untouched for the regular retry pass. Close the
