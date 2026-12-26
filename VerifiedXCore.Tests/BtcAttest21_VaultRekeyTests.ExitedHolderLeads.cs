@@ -93,6 +93,33 @@ namespace VerifiedXCore.Tests
             }));
 
         /// <summary>
+        /// The operator's list of the shares this validator holds says what each is of: a contract's own key, a later key of a vault, which holds its
+        /// Bitcoin now, or one under an id that nothing on chain here has. Only the last may be of no use, and it does not say that it is.
+        /// </summary>
+        [Fact]
+        public async Task TheReportOfTheShares_SaysWhichVaultsLaterKeyAShareIsOf()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+            await Deposit(vault.Script, 200_000);
+            var stillHere = Signers.Take(3).ToList();
+            await ToNextEpoch(stillHere, leaving: Signers.Skip(3));
+            var first = BtcAttestStore.ScriptRowForVault(vault.Uid)!;
+            var ceremony = Ceremony(vault.Uid, stillHere, 2, Signers[0].Address);
+            await Apply(Tip + 1, RekeyTx(vault.Uid, ceremony.Proof));
+            var current = BtcAttestStore.ScriptRowForVault(vault.Uid)!;
+            Assert.Equal((ceremony.KeyUid, 0L), (BtcVaultKeys.KeyUidOf(current), current.RetiredAtVfxHeight));          // the key that holds the vault's Bitcoin now
+            var nowhere = FrostDkgAttestation.NewContractUid();
+            FileRecord(vault.Uid, Signers[0].Address, first.GroupKeyHex, "package");
+            FileRecord(ceremony.KeyUid, Signers[0].Address, current.GroupKeyHex, "package");
+            FileRecord(nowhere, Signers[0].Address, "02" + new string('7', 64), "package");
+            string Of(string filedUnder) => FrostKeyShareBinding.Report(Signers[0].Address).Keys.Single(k => k.FiledUnder == filedUnder).Status;
+            Assert.StartsWith("filed under its contract", Of(vault.Uid));
+            Assert.StartsWith($"filed under a later key of vault {vault.Uid}", Of(ceremony.KeyUid));
+            Assert.StartsWith("filed under an id that no contract and no vault's key has on chain here", Of(nowhere));
+        }
+
+        /// <summary>
         /// This node leads a signing run for a key as the sweep of its coins does: named by the UID its holders file its
         /// shares under, with its holders to ask. <paramref name="validatingAs"/> is the node's validator address, empty
         /// for one that has stopped validating.
