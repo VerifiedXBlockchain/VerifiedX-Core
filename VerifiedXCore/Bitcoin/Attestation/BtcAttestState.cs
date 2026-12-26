@@ -511,6 +511,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public long BackingSats { get; set; }
         /// <summary>How many key rows the vault had, and what the row had been given back, at the turn.</summary>
         public int KeyRows { get; set; }
+        /// <summary>The scripts matched so far, in creation order. A different set can have the same count.</summary>
+        public string? KeyStamp { get; set; }
         public long GivenBackSats { get; set; }
         /// <summary>Since when the row has waited: kept when the mark falls void, so the row keeps its place.</summary>
         public long Since { get; set; }

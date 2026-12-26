@@ -180,15 +180,23 @@ namespace VerifiedXCore.Tests
         [InlineData(2, true)]
         [InlineData(2, false)]
         [InlineData(3, false)]
+        [InlineData(4, true)] // the new key is a sibling, sorted before the one already matched
         public async Task RowsMatchedAcrossAReKey_EndAsOnANodeWhosePassStartsAfterIt(int shape, bool paymentFirst)
         {
             var prior = LargeRekeyHeights();
+            var siblings = (Globals.SiblingKeyHeight, Globals.ReplacedKeyCoinsHeight);
             try
             {
                 var vault = await LargeS3CVaultWithNoCoins(); // short by 500,000: owed 100,000 to the owner and 400,000 to a holder, no coins
+                if (shape == 4) (Globals.SiblingKeyHeight, Globals.ReplacedKeyCoinsHeight) = (1, 1);
                 await Mine(MoveBy(Minter, vault));
                 var (address, proof) = CeremonyOf(vault, NewSecrets(_pool.Count));
                 var key = ScriptOf(address).ToHex();
+                if (shape == 4)
+                {
+                    var current = CeremonyOf(vault, NewSecrets(_pool.Count));
+                    await Mine(RekeyTx(vault, current.Proof));
+                }
                 var rekey = RekeyTx(vault, proof);
                 VfxTx Asked(string to) => SignedBy(Signers[0], Signers[0].Address, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST,
                     new { Function = "VBTCWithdrawalRequest()", ContractUID = vault, BTCAddress = to, Amount = 0.001M, FeeRate = 2, UniqueId = Guid.NewGuid().ToString("N") });
@@ -214,6 +222,12 @@ namespace VerifiedXCore.Tests
                 Assert.True(Row(rows[0]).MatchMark is { Pass: > 0 }, $"the pass is not half done: {Row(rows[0]).State}");
                 var place = (Row(rows[0]).MatchMark!.UptoHeight, Row(rows[0]).MatchMark!.UptoId);
                 await Mine(rekey);
+                if (shape == 4)
+                {
+                    var keys = BtcAttestStore.ScriptRowsForVault(vault);
+                    Assert.NotNull(keys.Single(r => r.ScriptHex == key).SiblingOfScriptHex);
+                    Assert.NotEqual(key, keys.Last().ScriptHex);
+                }
                 if (!paymentFirst) { KeptPaying(vault, 0, payment); }
                 await Apply(Tip + 1);
                 if (Row(rows[0]).MatchMark is { Pass: > 0 } mark) Assert.False(mark.UptoHeight < place.UptoHeight, "the re-key took the row's place back");
@@ -235,7 +249,11 @@ namespace VerifiedXCore.Tests
                 if (shape == 2) Assert.True(across.Split(" / ").Count(s => s.StartsWith("Settled")) == 1, $"across the re-key: {across}; afresh: {afresh}");
                 else Assert.Equal(afresh, across);
             }
-            finally { RestoreLargeRekeyHeights(prior); }
+            finally
+            {
+                (Globals.SiblingKeyHeight, Globals.ReplacedKeyCoinsHeight) = siblings;
+                RestoreLargeRekeyHeights(prior);
+            }
         }
     }
 }

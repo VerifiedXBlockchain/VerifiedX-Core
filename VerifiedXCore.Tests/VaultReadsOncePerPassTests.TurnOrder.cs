@@ -155,12 +155,12 @@ namespace VerifiedXCore.Tests
                     var mark = now(row).MatchMark!;
                     if (mark.Pass > 0)
                     {
-                        Assert.False(BtcWithdrawals.MarkStands(now(row), BtcWithdrawals.ShortfallOf(vault, Tip + 1), BtcAttestStore.ScriptRowsForVault(vault).Count));
+                        Assert.False(BtcWithdrawals.MarkStands(now(row), BtcWithdrawals.ShortfallOf(vault, Tip + 1), BtcWithdrawals.KeyRowsOf(vault)));
                         Assert.Equal(VaultWithdrawalState.Waiting, now(row).State);
                     }
                 }
                 Assert.True(parts >= 4, $"{parts} parts for 4 payments one a part");
-                Assert.True(BtcWithdrawals.MarkStands(now(row), BtcWithdrawals.ShortfallOf(vault, Tip + 1), BtcAttestStore.ScriptRowsForVault(vault).Count));
+                Assert.True(BtcWithdrawals.MarkStands(now(row), BtcWithdrawals.ShortfallOf(vault, Tip + 1), BtcWithdrawals.KeyRowsOf(vault)));
             }
             finally { ResetPassSizes(); RestoreMatchHeights(prior); }
         }

@@ -75,14 +75,15 @@ namespace VerifiedXCore.Tests
             Assert.True(BtcWithdrawals.AnyPays(givenBack, kept, atMark, own, 10, null), "with more given back the payment still does not pay the row");
             // So a mark stands only with the same given back, no less backing, no more shortfall and the same key rows.
             var marked = Row();
-            marked.MatchMark = new MatchMark { Height = 9, ShortSats = 20_000_000, BackingSats = 130_000_000, KeyRows = 1, GivenBackSats = 0, Since = 9 };
-            Assert.True(BtcWithdrawals.MarkStands(marked, atMark, 1));
-            Assert.True(BtcWithdrawals.MarkStands(marked, Figure(19_000_000, 140_000_000), 1), "a vault less short does not void it");
-            Assert.False(BtcWithdrawals.MarkStands(marked, Figure(20_000_000, 100_000_000), 1), "less backing");
-            Assert.False(BtcWithdrawals.MarkStands(marked, Figure(20_000_001, 130_000_000), 1), "shorter");
-            Assert.False(BtcWithdrawals.MarkStands(marked, atMark, 2), "a key more");
+            marked.MatchMark = new MatchMark { Height = 9, ShortSats = 20_000_000, BackingSats = 130_000_000, KeyRows = 1, KeyStamp = "first", GivenBackSats = 0, Since = 9 };
+            Assert.True(BtcWithdrawals.MarkStands(marked, atMark, (1, "first")));
+            Assert.True(BtcWithdrawals.MarkStands(marked, Figure(19_000_000, 140_000_000), (1, "first")), "a vault less short does not void it");
+            Assert.False(BtcWithdrawals.MarkStands(marked, Figure(20_000_000, 100_000_000), (1, "first")), "less backing");
+            Assert.False(BtcWithdrawals.MarkStands(marked, Figure(20_000_001, 130_000_000), (1, "first")), "shorter");
+            Assert.False(BtcWithdrawals.MarkStands(marked, atMark, (2, "both")), "a key more");
+            Assert.False(BtcWithdrawals.MarkStands(marked, atMark, (1, "second")), "another script at the same count");
             givenBack.MatchMark = marked.MatchMark;
-            Assert.False(BtcWithdrawals.MarkStands(givenBack, atMark, 1), "more given back");
+            Assert.False(BtcWithdrawals.MarkStands(givenBack, atMark, (1, "first")), "more given back");
             }
             finally { RestoreMatchHeights(prior); }
         }

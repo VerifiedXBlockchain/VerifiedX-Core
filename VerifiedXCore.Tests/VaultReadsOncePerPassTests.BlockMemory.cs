@@ -128,13 +128,13 @@ namespace VerifiedXCore.Tests
                 }
                 finally { VerifiedXCore.Data.StateWriteContext.Clear(); }
                 Assert.True(BtcWithdrawals.IsLargeVault(first.Uid, height, null));
-                var keyRows = BtcAttestStore.ScriptRowsForVault(first.Uid).Count;
+                var keysAtMark = BtcWithdrawals.KeyRowsOf(first.Uid);
                 VaultWithdrawalRow RequestAtMark() => new()
                 {
                     Ref = $"{Guid.NewGuid():N}|{first.Uid}", SmartContractUID = first.Uid, RequestHash = Guid.NewGuid().ToString("N"),
                     Requester = Signers[0].Address, AmountSats = 100_000, FeeRate = 5, RequestVfxHeight = Tip,
                     State = VaultWithdrawalState.Waiting, DestinationScriptHex = "0014" + new string('a', 40),
-                    MatchMark = new MatchMark { Height = Tip, ShortSats = long.MaxValue / 4, BackingSats = 0, KeyRows = keyRows, Since = Tip },
+                    MatchMark = new MatchMark { Height = Tip, ShortSats = long.MaxValue / 4, BackingSats = 0, KeyRows = keysAtMark.Count, KeyStamp = keysAtMark.Stamp, Since = Tip },
                 };
                 void Claim(string uid)
                 {
@@ -157,6 +157,24 @@ namespace VerifiedXCore.Tests
                 KeptPaymentsCache.ForgetAll();
                 Assert.False(BtcWithdrawals.HeldForVaultTurn(RequestAtMark(), height, null));
                 Assert.Equal(before + 3, KeptPaymentsCache.StoreReadsForTests);
+
+                // Moving two scripts between vaults leaves the count unchanged but invalidates the old mark.
+                var oldKey = BtcAttestStore.ScriptRowForVault(first.Uid)!;
+                var replacement = BtcAttestStore.ScriptRowForVault(other.Uid)!;
+                (oldKey.SmartContractUID, replacement.SmartContractUID) = (other.Uid, first.Uid);
+                VerifiedXCore.Data.StateWriteContext.SetHeight(height);
+                try
+                {
+                    BtcAttestStore.SaveScript(oldKey);
+                    BtcAttestStore.SaveScript(replacement);
+                    var changed = BtcWithdrawals.KeyRowsOf(first.Uid);
+                    Assert.Equal(keysAtMark.Count, changed.Count);
+                    Assert.NotEqual(keysAtMark.Stamp, changed.Stamp);
+                    var row = RequestAtMark();
+                    Assert.True(BtcWithdrawals.HeldForVaultTurn(row, height, null));
+                    Assert.True(row.MatchMark!.Void);
+                }
+                finally { VerifiedXCore.Data.StateWriteContext.Clear(); }
             }
             finally
             {
@@ -189,7 +207,7 @@ namespace VerifiedXCore.Tests
             At(older, 6, 30);     // since the older mark only
             At(newer, 4, 36);     // since both
             Assert.True(BtcWithdrawals.IsLargeVault(vault.Uid, Tip + 1, null));
-            var keyRows = BtcAttestStore.ScriptRowsForVault(vault.Uid).Count;
+            var keysAtMark = BtcWithdrawals.KeyRowsOf(vault.Uid);
             var refs = new List<string>();
             foreach (var (mark, heldSince) in new[] { (newer, Tip - 5), (older, Tip - 4) })
             {
@@ -199,7 +217,7 @@ namespace VerifiedXCore.Tests
                     AmountSats = 100_000, FeeRate = 5, RequestVfxHeight = Tip - 6, State = VaultWithdrawalState.Waiting,
                     WaitingReason = BtcWithdrawals.PinBudgetWaitingReason, HeldSinceVfxHeight = heldSince,
                     DestinationScriptHex = "0014" + new string((char)('a' + refs.Count), 40),
-                    MatchMark = new MatchMark { Height = mark, ShortSats = long.MaxValue / 4, BackingSats = 0, KeyRows = keyRows, Since = heldSince },
+                    MatchMark = new MatchMark { Height = mark, ShortSats = long.MaxValue / 4, BackingSats = 0, KeyRows = keysAtMark.Count, KeyStamp = keysAtMark.Stamp, Since = heldSince },
                 };
                 BtcAttestStore.SaveWithdrawal(row);
                 refs.Add(row.Ref);
