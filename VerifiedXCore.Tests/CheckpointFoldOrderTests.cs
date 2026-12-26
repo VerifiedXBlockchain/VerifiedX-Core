@@ -134,8 +134,10 @@ namespace VerifiedXCore.Tests
             At(Gate + 3, () => { scs.InsertSafe(Twice("small", 100)); scs.InsertBulkSafe(Contracts(Address("owner"), 2_500)); });
             CheckpointAccumulator.FoldBudget = 10_000 * CheckpointAccumulator.RowUnit;
             var (folded, spare) = (CheckpointAccumulator.KeysFoldedForTests, CheckpointAccumulator.LaterFoldedForTests);
+            var visits = CheckpointAccumulator.RowsFoldReadForTests;
             await Apply(Gate + 4);
-            Assert.Equal(1, CheckpointAccumulator.LaterFoldedForTests - spare);
+            Assert.Equal(2, CheckpointAccumulator.LaterFoldedForTests - spare);                     // the small row and its queued sibling
+            Assert.Equal(2_502, CheckpointAccumulator.RowsFoldReadForTests - visits);                // each row read once
             Assert.Equal(2_501, CheckpointAccumulator.KeysFoldedForTests - folded);                  // the shared key and each other contract once
             Assert.Equal(2, Assert.Single(later.FindAll())["State"].AsInt32);                        // Folded: the entry written in that start
             for (var h = Gate + 5; h <= Gate + Epoch; h++) await Apply(h);

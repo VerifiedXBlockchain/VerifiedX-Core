@@ -14,7 +14,7 @@ using Xunit.Abstractions;
 namespace VerifiedXCore.Tests
 {
     /// <summary>
-    /// A block whose rows' work (CheckpointAccumulator.WorkOf) fits one fold's budget adds nothing to what is left to the checkpoint:
+    /// A block whose changed keys fit one fold's budget adds nothing to what is left to the checkpoint:
     /// the next block's start folds all its rows, whatever they are, whether they were folded before, and whatever is behind. Only a
     /// block that does not fit leaves rows.
     /// </summary>
@@ -247,9 +247,41 @@ namespace VerifiedXCore.Tests
             Assert.Equal((0L, 0L), (last.Listed, CheckpointAccumulator.LaterTakenInForTests - taken));
         }
 
+        /// <summary>Only the small row is changed in the new epoch, but folding reads both.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AKeyWithAnUnchangedLargeRow_IsPricedBeforeFolding(bool fits)
+        {
+            const int keys = 24;
+            var characters = CharactersOf(600);
+            var small = Enumerable.Range(0, keys).Select(i => Contract($"pair {i}", 1)).ToList();
+            var big = Enumerable.Range(0, keys).Select(i => Contract($"pair {i}", characters)).ToList();
+            await Apply(Gate + 1);
+            await Apply(Gate + 2);
+            var work = Write(Gate + 2, small.Concat(big).ToList());
+            for (var block = Gate + 3; block <= Gate + Epoch; block++) await Apply(block);
+            var h = Gate + Epoch;
+            await ApplyIncrementalCheckpoint(h);
+            foreach (var row in small) row.Nonce++;
+            var budget = (int)(fits ? work : work / 4);
+            Assert.True(Write(h + 1, small) < budget);
+            CheckpointAccumulator.FoldBudget = budget;
+            var visits = CheckpointAccumulator.RowsFoldReadForTests;
+            var start = await Apply(h + 2);
+            visits = CheckpointAccumulator.RowsFoldReadForTests - visits;
+            Assert.Equal(2L * start.Folded, visits);
+            if (fits) Assert.Equal(keys, start.Folded);
+            else Assert.InRange(start.Folded, 1, keys / 4 + 1);
+            Assert.Equal(keys - start.Folded, Pending());
+            for (var block = h + 3; block <= h + Epoch; block++) await Apply(block);
+            Assert.Equal(0, Pending());
+            await ApplyIncrementalCheckpoint(h + Epoch);
+        }
+
         /// <summary>
         /// Contracts of two rows under one key, a small one and one of 600 units, all written again in a block of exactly the budget.
-        /// In the epoch they were folded in, both rows are passed; in the next, the small one is taken and the other passed. Each key
+        /// In either epoch the shared key passes with both rows, even when the small row has no entry of its own. Each key
         /// is weighed once, with both rows, so the block is found to fit and is folded whole.
         /// </summary>
         [Theory]
@@ -280,7 +312,7 @@ namespace VerifiedXCore.Tests
             visits = CheckpointAccumulator.RowsFoldReadForTests - visits;
             passed = CheckpointAccumulator.RowsPassedForTests - passed;
             Out.WriteLine($"{rows.Count} rows of {keys} keys, {work:N0} units: {passed} rows passed, {start.Folded} folds of a key; {Pending()} waiting");
-            Assert.Equal((nextEpoch ? keys : 2 * keys, keys, 0), (passed, start.Folded, Pending()));
+            Assert.Equal((2 * keys, keys, 0), (passed, start.Folded, Pending()));
             Assert.Equal(rows.Count, visits);
             var checkpoint = Gate + (nextEpoch ? 2 : 1) * Epoch;
             for (var block = h + 2; block <= checkpoint; block++) await Apply(block);

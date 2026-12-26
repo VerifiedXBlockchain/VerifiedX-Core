@@ -1283,7 +1283,8 @@ namespace VerifiedXCore.Services
         /// and multiplies in its new one, so the products are those of its element at the checkpoint before and its last one: the
         /// value at the checkpoint is the one the checkpoint's update alone gives (the value is a product modulo a prime, in any
         /// order). Each fold is one transaction of the store, so a stop leaves the one before.
-        /// <para>A block whose rows' work (<see cref="WorkOf"/>) fits <see cref="FoldBudget"/> adds nothing to what is left to the
+        /// <para>When all rows of the changed keys (including unchanged siblings) fit <see cref="FoldBudget"/> by
+        /// <see cref="WorkOf"/>, the block adds nothing to what is left to the
         /// checkpoint when the fold at the next block's start is made (a start that only takes folds back makes none, nor does one
         /// that fails; the block is then behind): it folds all the block's rows, whatever they are and whatever is behind. Rows and
         /// waiting keys (Pending, below) that are behind get the greater of the remaining budget and a quarter of the budget.
@@ -1297,7 +1298,7 @@ namespace VerifiedXCore.Services
         /// and the checkpoint reads only the gaps and what follows the last run. Keys the collation takes as one may so be taken
         /// out of that order: their element is taken under one spelling, whichever row's key is taken (<see cref="SpelledAs"/>).
         /// What is read to choose is about the budget's work, row by row, and the next row of each collection.</para>
-        /// <para>A row larger than <see cref="LargeRowWork"/>, or whose key was folded this epoch and weighed more than
+        /// <para>A row sharing a key, one larger than <see cref="LargeRowWork"/>, or one whose key was folded this epoch and weighed more than
         /// <see cref="FoldWhereMetWork"/>, is passed where a run meets it, for less than its work, so such rows written again
         /// in every block do not use up the budget of the small rows beside them; one known in <see cref="LaterCollection"/> is
         /// passed on its place alone. When the run has reached the end of the block, the rows passed are weighed as they are now,
@@ -1349,9 +1350,11 @@ namespace VerifiedXCore.Services
                     colls[s] = Source(sdb, sources[s].Coll, sources[s].Tag);
                     collations[s] = sdb.Collation;
                 }
-                var written = new List<(long Height, int Source, BsonValue Key, string Place, long Work)>();
+                var byKey = Comparer<(int Source, BsonValue Key)>.Create((a, b) =>
+                    a.Source != b.Source ? a.Source.CompareTo(b.Source) : collations[a.Source].Compare(a.Key, b.Key));
+                var written = new List<(int Source, BsonValue Key)>();
                 // The rows a run passed (LaterCollection): the row's collection, id, its key, what the pass
-                // counted, and what the row weighs if it was read whole to be passed (0 if it was not).
+                // counted, and what the whole key weighs if it was read to be passed (0 if it was not).
                 var passed = new List<(int Source, BsonValue RowId, BsonValue Key, long Work, long Weighs)>();
                 // Where the run of the block before stood when it had used three quarters of the budget (see "The budget" below).
                 (Region Cursor, int Written, int Passed, long Work)? shared = null;
@@ -1370,13 +1373,15 @@ namespace VerifiedXCore.Services
                 // one read whole and found large is passed for an eighth of its work and a small row's, about what reading it costs.
                 (Region Cursor, bool Exhausted, long Work) Run(Region region, long upTo, long allowance, long shareFrom)
                 {
-                    var buffers = new Queue<(long Height, string Place, BsonValue RowId, BsonDocument? Row, BsonValue? Key, long Work, bool Pass, long Weighs)>[sources.Count];
+                    var buffers = new Queue<(long Height, string Place, BsonValue RowId, BsonValue Key, long Work, bool Pass, long Weighs)>[sources.Count];
+                    // Each run can stop part way through a block. Keep the cost, never the documents.
+                    var sharedKeys = new SortedDictionary<(int Source, BsonValue Key), long>(byKey);
                     var places = new string?[sources.Count];                  // the last row read of each, to read on after it
                     var done = new bool[sources.Count];
                     for (var s = 0; s < sources.Count; s++) buffers[s] = new();
                     long work = 0;                                           // of the rows taken
                     long ahead = 0;                                          // of the rows read and not yet taken
-                    // Places a part at a time, then each row not known as large read whole by its id, each read ended before the
+                    // Places a part at a time, then each key not known as large read whole, each read ended before the
                     // next, so no two reads of one store are open at once. A part stops after the row that brings what is taken and
                     // held to the allowance, or a collection's held rows to PartWork: what is read beyond what is taken is the
                     // allowance's worth at most, and the next row of each collection (whose height orders it among the others).
@@ -1417,26 +1422,28 @@ namespace VerifiedXCore.Services
                                     && e.TryGetValue("W", out var foldedWork) && foldedWork.IsInt64 && foldedWork.AsInt64 > FoldWhereMetWork)
                             {
                                 rowWork = RowUnit;                                  // a pass costs about a small row
-                                buffers[s].Enqueue((height, atPlace, at["id"], null, atKey, rowWork, true, 0));
+                                buffers[s].Enqueue((height, atPlace, at["id"], atKey, rowWork, true, 0));
+                            }
+                            else if (sharedKeys.TryGetValue((s, atKey), out var known))
+                            {
+                                rowWork = RowUnit;
+                                buffers[s].Enqueue((height, atPlace, at["id"], atKey, rowWork, true, known));
                             }
                             else
                             {
+                                // A change to one row commits all the rows the source considers its peers,
+                                // including ones outside this run. Give shared keys the same turn as large
+                                // rows. Reserve a small row for every peer so all their passes still fit.
                                 reads.Next(sdb);
-                                var row = colls[s].FindById(at["id"]);
-                                RowsChosenFromForTests++;
-                                if (row == null) continue;
-                                var full = WorkOf(row);
+                                var rows = RowsUnder(colls[s], sources[s].Tag, atKey);
+                                RowsChosenFromForTests += rows.Count;
+                                if (rows.Count == 0) continue;
+                                var full = rows.Sum(WorkOf);
                                 reads.Took(full);
-                                if (full > LargeRowWork)
-                                {
-                                    rowWork = full / 8 + RowUnit;
-                                    buffers[s].Enqueue((height, atPlace, at["id"], null, KeyOf(row, sources[s].Tag), rowWork, true, full));
-                                }
-                                else
-                                {
-                                    rowWork = full;
-                                    buffers[s].Enqueue((height, atPlace, at["id"], row, null, rowWork, false, full));
-                                }
+                                if (rows.Count > 1) sharedKeys.Add((s, atKey), full);
+                                var pass = rows.Count > 1 || full > LargeRowWork;
+                                rowWork = pass ? RowUnit + Math.Min(full / 8, full - (long)rows.Count * RowUnit) : full;
+                                buffers[s].Enqueue((height, atPlace, at["id"], atKey, rowWork, pass, full));
                             }
                             held += rowWork;
                             ahead += rowWork;
@@ -1457,8 +1464,8 @@ namespace VerifiedXCore.Services
                         if (work == allowance) break;
                         var item = buffers[next].Dequeue();
                         ahead -= item.Work;
-                        if (item.Pass) passed.Add((next, item.RowId, item.Key!, item.Work, item.Weighs));
-                        else written.Add((item.Height, next, KeyOf(item.Row!, sources[next].Tag), item.Place, item.Work));
+                        if (item.Pass) passed.Add((next, item.RowId, item.Key, item.Work, item.Weighs));
+                        else written.Add((next, item.Key));
                         stoppedAt = new Region(region.From, item.Height - 1, (item.Height, sources[next].Tag, (BsonValue)item.Place));
                         work += item.Work;
                         if (shared == null && work >= shareFrom) shared = (stoppedAt, written.Count, passed.Count, work);
@@ -1466,40 +1473,30 @@ namespace VerifiedXCore.Services
                     return (stoppedAt, false, work);
                 }
 
-                // Passing a row already paid part of its cost. Sum the remainder once per key, including
-                // rows taken directly under the same key. For a row skipped by its index entry, read the
-                // current weight. A previous fold's weight can be stale in either direction.
-                // Keep the weights only if the block fits, so Fold below can credit the same work.
-                var weighed = new SortedDictionary<(int Source, BsonValue Key), long>(Comparer<(int Source, BsonValue Key)>.Create((a, b) =>
-                    a.Source != b.Source ? a.Source.CompareTo(b.Source) : collations[a.Source].Compare(a.Key, b.Key)));
+                // Every pass pays part of its key's cost. The weight on each is the whole
+                // group, so count it once. If only the index was read, get the current weight.
                 long? RestOfPassed(long left)
                 {
                     if (passed.Count == 0) return 0;
-                    var keys = new SortedDictionary<(int Source, BsonValue Key), (long Counted, long Weighs, bool Known)>(weighed.Comparer);
+                    var keys = new SortedDictionary<(int Source, BsonValue Key), (long Counted, long Weighs)>(byKey);
                     foreach (var (s, _, key, counted, weighs) in passed)
                     {
-                        var k = keys.TryGetValue((s, key), out var was) ? was : (Counted: 0L, Weighs: 0L, Known: true);
-                        keys[(s, key)] = (k.Counted + counted, k.Weighs + weighs, k.Known && weighs > 0);
+                        keys.TryGetValue((s, key), out var was);
+                        keys[(s, key)] = (was.Counted + counted, Math.Max(was.Weighs, weighs));
                     }
-                    foreach (var (_, s, key, _, work) in written)
-                        if (keys.TryGetValue((s, key), out var k)) keys[(s, key)] = (k.Counted + work, k.Weighs + work, k.Known);
-                    var rest = keys.Values.Where(k => k.Known).Sum(k => Math.Max(0, k.Weighs - k.Counted));
+                    var rest = keys.Values.Sum(k => Math.Max(0, k.Weighs - k.Counted));
                     foreach (var (at, k) in keys)
                     {
-                        if (rest > left) break;
-                        weighed[at] = k.Weighs;
-                        if (k.Known) continue;
+                        if (rest > left) return null;
+                        if (k.Weighs > 0) continue;
                         reads.Next(sources[at.Source].Db()!);
                         var rows = RowsUnder(colls[at.Source], sources[at.Source].Tag, at.Key);
                         RowsChosenFromForTests += rows.Count;
                         var now = rows.Sum(WorkOf);
                         reads.Took(now);
-                        weighed[at] = now;
                         rest += Math.Max(0, now - k.Counted);
                     }
-                    if (rest <= left) return rest;
-                    weighed.Clear();
-                    return null;
+                    return rest <= left ? rest : null;
                 }
 
                 // The budget: the block before first. When all its rows fit, those passed counted as they weigh, they are all
@@ -1579,9 +1576,9 @@ namespace VerifiedXCore.Services
                 var began = d.BeginTrans();
                 try
                 {
-                    // Direct and passed rows can share a key. The first fold reads every row under it.
+                    // Several passed rows can share a key. The first fold reads every row under it.
                     // Keep only the ids still large for the later entries, never the rows themselves.
-                    var multiple = new SortedDictionary<(int Source, BsonValue Key), HashSet<string>>(weighed.Comparer);
+                    var multiple = new SortedDictionary<(int Source, BsonValue Key), HashSet<string>>(byKey);
                     IReadOnlyList<BsonDocument> lastRows = Array.Empty<BsonDocument>();
                     long Fold(int source, ILiteCollection<BsonDocument> coll, BsonValue taken, BsonDocument? defaults)
                     {
@@ -1620,35 +1617,16 @@ namespace VerifiedXCore.Services
                     }
 
                     var byTag = new Dictionary<int, (ILiteCollection<BsonDocument> Coll, BsonDocument? Defaults)>();
-                    // A key's rows are read whole when it is folded, all those the collation takes as one key together: so such
-                    // a key is folded once (the rows do not change within the fold), and what its rows cost beyond what the rows
-                    // taken were charged is charged too, leaving that much less to spare.
-                    var groups = new Dictionary<int, SortedDictionary<BsonValue, (long Charged, bool Folded)>>();
-                    foreach (var (_, s, key, _, work) in written)
-                    {
-                        if (!groups.TryGetValue(s, out var ofSource))
-                        {
-                            var collation = collations[s];
-                            groups[s] = ofSource = new SortedDictionary<BsonValue, (long, bool)>(Comparer<BsonValue>.Create((a, b) => collation.Compare(a, b)));
-                        }
-                        var charged = (ofSource.TryGetValue(key, out var was) ? was.Charged : 0) + work;
-                        ofSource[key] = (charged, false);
-                    }
-                    foreach (var (_, s, key, _, _) in written)
+                    // Only single-row keys whose whole cost the run paid are folded directly.
+                    foreach (var (s, key) in written)
                     {
                         var tag = sources[s].Tag;
-                        var group = groups[s];
-                        if (group[key].Folded) continue;
                         if (!byTag.TryGetValue(s, out var src))
                         {
                             var sdb = sources[s].Db()!;
                             byTag[s] = src = (Source(sdb, sources[s].Coll, tag), CheckpointCommitment.DefaultFields(tag, sdb));
                         }
-                        var read = Fold(s, src.Coll, key, src.Defaults);
-                        var charged = group[key].Charged;
-                        if (weighed.TryGetValue((s, key), out var whole)) charged = Math.Max(charged, whole);
-                        spent += Math.Max(0, read - charged);
-                        group[key] = (group[key].Charged, true);
+                        Fold(s, src.Coll, key, src.Defaults);
                     }
                     // The later entries, each change kept beside it for taking the fold back.
                     void Drop(string id)
@@ -1685,6 +1663,14 @@ namespace VerifiedXCore.Services
                         else Drop(e["_id"].AsString);
                         return work;
                     }
+                    BsonDocument Entry(int i)
+                    {
+                        var (s, rowId, key, _, _) = passed[i];
+                        return new BsonDocument { ["_id"] = LaterId(sources[s].Tag, rowId, key, own), ["Tag"] = sources[s].Tag, ["RowId"] = rowId, ["Key"] = key, ["Since"] = height };
+                    }
+                    // The whole cost of these keys has been charged. Fold them before the
+                    // queue so an older entry for a sibling advances without paying twice.
+                    for (var i = 0; i < foldedNow; i++) FoldPassed(passed[i].Source, Entry(i));
                     for (var page = fromLater; page.Count > 0; page = NextPending())
                     {
                         foreach (var e in page)
@@ -1696,13 +1682,11 @@ namespace VerifiedXCore.Services
                             spent += FoldPassed(s, e);
                         }
                     }
-                    // Then the rows passed in this fold: those of a block that fits, whose work is counted (RestOfPassed), and of any
-                    // others as many as the budget still holds; the rest become Pending.
-                    for (var i = 0; i < passed.Count; i++)
+                    // Give the remaining passes what is left after the queue.
+                    for (var i = foldedNow; i < passed.Count; i++)
                     {
-                        var (s, rowId, key, counted, _) = passed[i];
-                        var e = new BsonDocument { ["_id"] = LaterId(sources[s].Tag, rowId, key, own), ["Tag"] = sources[s].Tag, ["RowId"] = rowId, ["Key"] = key, ["Since"] = height };
-                        if (i < foldedNow) { FoldPassed(s, e); continue; }
+                        var (s, _, _, counted, _) = passed[i];
+                        var e = Entry(i);
                         if (spent < budget) { spent += Math.Max(0, FoldPassed(s, e) - counted); continue; }
                         var state = later.FindById(e["_id"])?["State"].AsInt32 ?? LaterState.Idle;
                         if (state is LaterState.Pending or LaterState.PendingAgain) continue;          // Pending already
