@@ -1015,16 +1015,25 @@ namespace VerifiedXCore.Data
             }).OrderBy(x => x.price).Select(x => x.tx).ToList();
         }
 
-        /// <summary>Keep withdrawals in their own order from the cut, even beside transfers on the
-        /// same vault. Share slow ledger turns with priced readers. Ordinary calls alone give
-        /// no additional places to readers before the end of the lane.</summary>
+        private static string? SenderOf(Transaction t) =>
+            VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(t.TransactionType) ? null : PrivateTransactionTypes.CutSender(t);
+
+        /// <summary>Share withdrawal and ledger turns with priced readers. Keep each sender's order
+        /// from the cut, even across kinds of work. Ordinary calls alone give no additional places
+        /// to readers before the end of the lane.</summary>
         internal static List<(Transaction Tx, bool ByPrice)> RestTurns(IEnumerable<Transaction> order)
         {
             var withdrawals = new List<Transaction>();
             var others = new List<(Transaction Tx, bool Ledger)>();
             var readers = new List<Transaction>();
+            var senders = new Dictionary<string, Queue<Transaction>>(StringComparer.Ordinal);
             foreach (var tx in order)
             {
+                if (SenderOf(tx) is { } sender)
+                {
+                    if (!senders.TryGetValue(sender, out var rows)) senders[sender] = rows = new Queue<Transaction>();
+                    rows.Enqueue(tx);
+                }
                 var facts = CandidateFacts.Of(tx);
                 if (facts.MayReadCode) readers.Add(tx);
                 else if (tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_REQUEST) withdrawals.Add(tx);
@@ -1032,20 +1041,42 @@ namespace VerifiedXCore.Data
             }
             var priced = BestPaidReadsFirst(readers);
             var result = new List<(Transaction, bool)>(withdrawals.Count + others.Count + priced.Count);
+            var waiting = new Dictionary<Transaction, bool>(ReferenceEqualityComparer.Instance);
+
+            // If a later row gets a turn first, wait for its predecessors. Never give an earlier
+            // reader a better place on the strength of a later withdrawal. Each row leaves once.
+            void Turn(Transaction tx, bool byPrice)
+            {
+                if (SenderOf(tx) is not { } sender)
+                {
+                    result.Add((tx, byPrice));
+                    return;
+                }
+                var rows = senders[sender];
+                if (!ReferenceEquals(rows.Peek(), tx))
+                {
+                    waiting.Add(tx, byPrice);
+                    return;
+                }
+                result.Add((rows.Dequeue(), byPrice));
+                while (rows.TryPeek(out var next) && waiting.Remove(next, out var pricedNext))
+                    result.Add((rows.Dequeue(), pricedNext));
+            }
+
             var reader = 0;
             for (var i = 0; i < withdrawals.Count || i < others.Count; i++)
             {
                 var ledgerTurn = i < withdrawals.Count;
-                if (ledgerTurn) result.Add((withdrawals[i], false));
+                if (ledgerTurn) Turn(withdrawals[i], false);
                 if (i < others.Count)
                 {
                     var (tx, ledger) = others[i];
-                    result.Add((tx, false));
+                    Turn(tx, false);
                     ledgerTurn |= ledger;
                 }
-                if (ledgerTurn && reader < priced.Count) result.Add((priced[reader++], true));
+                if (ledgerTurn && reader < priced.Count) Turn(priced[reader++], true);
             }
-            while (reader < priced.Count) result.Add((priced[reader++], true));
+            while (reader < priced.Count) Turn(priced[reader++], true);
             return result;
         }
 
@@ -1270,7 +1301,6 @@ namespace VerifiedXCore.Data
             var created = new HashSet<string>(StringComparer.OrdinalIgnoreCase);          // LiteDB lookups ignore case
             var readAsCreated = new HashSet<string>(StringComparer.OrdinalIgnoreCase);    // by approved rows of types that create nothing
             void CountLeftOut(string sender) => leftOut[sender] = leftOut.GetValueOrDefault(sender) + 1;
-            string? SenderOf(Transaction t) => VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(t.TransactionType) ? null : PrivateTransactionTypes.CutSender(t);
             bool Approved(Transaction t) => approvedMemPoolList.Any(a => ReferenceEquals(a, t));
             void Recount() => budget.Holds(approvedMemPoolList, cut.LaneOf, cut.SizeOf);
 

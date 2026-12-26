@@ -293,6 +293,56 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task RestTurns_CheckTheEarlierTransferBeforeTheSameSendersWithdrawal()
+        {
+            var sender = Funded();
+            var now = TimeUtil.GetTime();
+            var transfer = TokenCall(sender, "a:1", _otherAddress, now - 1, TransactionType.VBTC_V2_TRANSFER, "TransferVBTCV2()");
+            var withdrawal = TokenCall(sender, "a:1", _otherAddress, now, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, "WithdrawalRequest()");
+            withdrawal.Nonce = 1;
+            Sign(withdrawal, (sender.Key, sender.Pub), now);
+            var seen = new List<string>();
+            var prior = TransactionData.PrecheckingForTests;
+            var height = Globals.StoredBodyReadCountHeight;
+            try
+            {
+                Globals.StoredBodyReadCountHeight = long.MaxValue;
+                Pooled(withdrawal);
+                Pooled(transfer);
+                var order = new[] { transfer.Hash, withdrawal.Hash };
+                Assert.Equal(order, LaneOrder(MempoolSizeUtility.Lane.Rest));
+                TransactionData.PrecheckingForTests = t => seen.Add(t.Hash);
+                await TransactionData.ProcessTxPool();
+                Assert.Equal(order, seen);
+            }
+            finally
+            {
+                TransactionData.PrecheckingForTests = prior;
+                Globals.StoredBodyReadCountHeight = height;
+            }
+        }
+
+        [Fact]
+        public void RestTurns_KeepAPricedReaderBeforeItsSendersLaterTransferAndWithdrawal()
+        {
+            var old = Globals.StoredBodyReadCountHeight;
+            try
+            {
+                Globals.StoredBodyReadCountHeight = long.MaxValue;
+                var sender = Funded();
+                var now = TimeUtil.GetTime();
+                var read = TokenCall(sender, "a:1", _otherAddress, now - 3, TransactionType.NFT_SALE, "Sale_Complete()");
+                var transfer = TokenCall(sender, "a:1", _otherAddress, now - 2, TransactionType.VBTC_V2_TRANSFER, "TransferVBTCV2()");
+                var withdrawal = TokenCall(sender, "a:1", _otherAddress, now - 1, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, "WithdrawalRequest()");
+                var ordinary = TokenCall(Funded(), "b:1", _otherAddress, now);
+                var turns = TransactionData.RestTurns(new[] { read, ordinary, transfer, withdrawal });
+                Assert.Equal(new[] { ordinary, read, transfer, withdrawal }, turns.Select(t => t.Tx));
+                Assert.Same(read, Assert.Single(turns.Where(t => t.ByPrice)).Tx);
+            }
+            finally { Globals.StoredBodyReadCountHeight = old; }
+        }
+
+        [Fact]
         public void RestTurns_WithdrawalsAndPaidReadsTakeTurnsBesideTransfers()
         {
             var old = Globals.StoredBodyReadCountHeight;
