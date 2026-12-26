@@ -454,27 +454,29 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// For how many checkpoints finality has stood still at <paramref name="height"/>, and whether the 100-block slot is one this node could go
-        /// back by to the end of a term (TermEnd). A node an order reaches late goes back there, and only a slot between
+        /// back by to the end of a term (TermEnd), and to every block an order can have it go back to. The electors may be on a branch that parts
+        /// from this node's right above the checkpoint an order names, so the second is a slot at the first such checkpoint or below it. A node an order reaches late goes back there, and only a slot between
         /// the last final block and the end takes it: the fine slots reach thirty blocks, and a committee that hurries is past
         /// them before the order is round. One a background copy finished after the first block a term could end at takes no node
         /// back there. Zero checkpoints where no term is ended early.
         /// </summary>
-        private static (long StoodStill, bool SlotServes) ForATermsEnd(long height)
+        private static (long StoodStill, bool SlotServes, bool ServesEveryBranch) ForATermsEnd(long height)
         {
-            if (!TermEnd.Active(TermEnd.EndsAtFor(height))) return (0, false);
+            if (!TermEnd.Active(TermEnd.EndsAtFor(height))) return (0, false, false);
             try
             {
-                if (Finality.LastFinal() is not { } final) return (0, false);
+                if (Finality.LastFinal() is not { } final) return (0, false, false);
                 var stood = FinalityVote.EpochOf(height) - final.Epoch;
-                if (stood < Globals.FinalityCensorshipEpochs - 1) return (stood, false);
+                if (stood < Globals.FinalityCensorshipEpochs - 1) return (stood, false, false);
                 var slot = GetSlots().FirstOrDefault(x => x.SlotId == SnapshotManifest.AnchorSlot100);
-                var firstEnd = TermEnd.EndsAtFor(FinalityVote.HeightOf(final.Epoch + Globals.FinalityCensorshipEpochs - 1));
-                return (stood, slot != null && slot.Height < firstEnd && CanGoBackBy(slot));
+                var first = FinalityVote.HeightOf(final.Epoch + Globals.FinalityCensorshipEpochs - 1);
+                var serves = slot != null && slot.Height < TermEnd.EndsAtFor(first) && CanGoBackBy(slot);
+                return (stood, serves, serves && slot!.Height <= first);
             }
             catch (Exception ex)
             {
                 ErrorLogUtility.LogError($"[Snapshot] Whether the 100-block slot serves at height {height} could not be read: {ex.Message}", "StateSnapshotService.ForATermsEnd");
-                return (0, false); // refreshed as ever
+                return (0, false, false); // refreshed as ever
             }
         }
 
@@ -482,12 +484,12 @@ namespace VerifiedXCore.Services
         private static bool CanGoBackBy(SnapshotManifest slot) => IsUsable(slot) && Finality.RollbackRefusal(slot.Height) == null && VerifySlotAnchor(slot);
 
         /// <summary>
-        /// The fine slot that stays where it is while the 100-block slot does not serve, or 0: that one is copied in the background, and
-        /// may be whole only after the end of the term. The lowest one above the last final block, which lies below every
-        /// end an order can name. The other two go on in turn.
+        /// The fine slot that stays where it is while the 100-block slot does not serve every branch, or 0: that one is copied in the background, and
+        /// may be whole only after the end of the term, or above the block the branches part at. The lowest one above the last final
+        /// block, which lies below every checkpoint an order can name. The other two go on in turn.
         /// </summary>
         private static int KeptForATermsEnd(long height, List<SnapshotManifest> fine) =>
-            ForATermsEnd(height) is { SlotServes: false } at && at.StoodStill >= Globals.FinalityCensorshipEpochs - 1
+            ForATermsEnd(height) is { ServesEveryBranch: false } at && at.StoodStill >= Globals.FinalityCensorshipEpochs - 1
                 ? fine.Where(CanGoBackBy).OrderBy(x => x.Height).FirstOrDefault()?.SlotId ?? 0 : 0;
 
         /// <summary>Whether the 100-block slot stays where it is: finality has stood still so long that the electors may end the committee's term. It is refreshed again once finality goes on.</summary>

@@ -638,10 +638,12 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// The reserved snapshot is not usable when finality stops, and its copy in the background is whole only after the end of the term. An earlier
-        /// one stays meanwhile, and takes the node back. It goes on in turn once the reserved one serves.
+        /// The reserved snapshot is not usable when finality stops, and its copy in the background is whole only after the end of the term, or after
+        /// the block the committee's branches part at. An earlier one stays meanwhile, and takes the node back to either. It goes on in turn where the
+        /// reserved one is taken in time (0).
         /// </summary>
         [Theory]
+        [InlineData(0, true)]
         [InlineData(680, true)]
         [InlineData(800, true)]
         [InlineData(800, false)]
@@ -665,22 +667,25 @@ namespace VerifiedXCore.Tests
                     if (tip == 660) Assert.Equal(allFineOnes, StateSnapshotService.GetSlots().Take(SnapshotManifest.SlotCount).All(s => s.Status == SnapshotSlotStatus.Valid));
                     if (tip % StateSnapshotService.SnapshotCadence != 0) return;
                     StateTreiStatusService.SetSynced(tip);
-                    if (tip == 660) SnapshotManifest.GetManifest()!.Upsert(new SnapshotManifest { SlotId = SnapshotManifest.AnchorSlot100, Status = SnapshotSlotStatus.Invalid });
+                    if (tip == 660 && wholeAt > 0) SnapshotManifest.GetManifest()!.Upsert(new SnapshotManifest { SlotId = SnapshotManifest.AnchorSlot100, Status = SnapshotSlotStatus.Invalid });
                     if (tip == wholeAt)
                     {
                         release.Set();
                         Assert.True(StateSnapshotService.RebuildCopy!.Wait(TimeSpan.FromSeconds(30)));
                     }
-                    (tip % SnapshotManifest.AnchorCadence100 == 0 || StateSnapshotService.DueForATermsEnd(tip) ? StateSnapshotService.UpdateAnchorCycleAsync(tip, Globals.LastBlock.Hash, SnapshotManifest.AnchorSlot100, rebuildInBackground: true)
+                    (tip % SnapshotManifest.AnchorCadence100 == 0 || StateSnapshotService.DueForATermsEnd(tip) ? StateSnapshotService.UpdateAnchorCycleAsync(tip, Globals.LastBlock.Hash, SnapshotManifest.AnchorSlot100, rebuildInBackground: wholeAt > 0)
                         : StateSnapshotService.UpdateCycleAsync(tip, Globals.LastBlock.Hash, rebuildInBackground: true)).GetAwaiter().GetResult();
                 });
                 Assert.Equal(610, Finality.FinalThrough());
                 var slots = StateSnapshotService.GetSlots();
-                Assert.Equal(wholeAt < 782 ? 0 : 1, slots.Count(s => s.SlotId <= SnapshotManifest.SlotCount && s.Height < 782));
+                Assert.Equal(wholeAt == 0 ? 0 : 1, slots.Count(s => s.SlotId <= SnapshotManifest.SlotCount && s.Height < 782));
                 Assert.Equal(wholeAt < 782, slots.Single(s => s.SlotId == SnapshotManifest.AnchorSlot100).Height < 782);
                 Assert.Null(TermEndService.Take(Order(750, Outside.Take(4))));
                 await TermEndService.AtTheEndAsync();
                 Assert.Equal((781, Hex(781)), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+                // The first checkpoint an order can name is 660: the electors may be on a branch that parts at 661.
+                Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(660));
+                Assert.Equal((660, Hex(660)), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
             }
             finally
             {
