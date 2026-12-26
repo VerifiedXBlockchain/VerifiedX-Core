@@ -3854,7 +3854,7 @@ namespace VerifiedXCore.Bitcoin.Services
                             if (localContract != null)
                             {
                                 localContract.FrostPubkeyPackage = pubkeyPackage;
-                                VBTCContractV2.UpdateContract(localContract);
+                                VBTCContractV2.SavePublicPackage(localContract);
                                 LogUtility.Log($"[FROST MPC] Cached pubkey package to local VBTCContractV2", "FrostMPCService.AggregateSignature");
                             }
                         }

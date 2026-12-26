@@ -1279,7 +1279,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 if (rec == null) return;
                 rec.CreateTxHash = txHash;
                 rec.CreateTxTimestamp = txTimestamp;
-                VBTCContractV2.UpdateContract(rec);
+                VBTCContractV2.SaveCreation(rec);
             }
             catch { }
         }

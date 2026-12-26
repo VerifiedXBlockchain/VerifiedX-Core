@@ -889,7 +889,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (local != null && local.Balance != attested)
                 {
                     local.Balance = attested;
-                    VBTCContractV2.UpdateContract(local);
+                    VBTCContractV2.SaveScannedBalance(local);
                 }
                 return (attested, false);
             }
@@ -902,7 +902,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (local != null && local.Balance != answer.ConfirmedBtc)
             {
                 local.Balance = answer.ConfirmedBtc;
-                VBTCContractV2.UpdateContract(local);
+                VBTCContractV2.SaveScannedBalance(local);
             }
             return (answer.ConfirmedBtc, false);
         }
@@ -1057,7 +1057,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (contract.Balance != attested)
                     {
                         contract.Balance = attested;
-                        VBTCContractV2.UpdateContract(contract);
+                        VBTCContractV2.SaveScannedBalance(contract);
                     }
                     return attested;
                 }
@@ -1089,7 +1089,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (contract.Balance != btcBalance)
                 {
                     contract.Balance = btcBalance;
-                    VBTCContractV2.UpdateContract(contract);
+                    VBTCContractV2.SaveScannedBalance(contract);
                     SCLogUtility.Log($"Updated vBTC V2 balance for {contract.SmartContractUID}: {btcBalance} BTC", 
                         "VBTCService.ScanSingleContractBalance()");
                 }
@@ -3285,7 +3285,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (hasLocalContract && vbtcContract != null)
                     {
                         vbtcContract.LastValidatorActivityBlock = Globals.LastBlock.Height;
-                        VBTCContractV2.UpdateContract(vbtcContract);
+                        VBTCContractV2.SaveValidatorActivity(vbtcContract);
                         SCLogUtility.Log($"Updated LastValidatorActivityBlock to {Globals.LastBlock.Height}", "VBTCService.CompleteWithdrawal()");
                     }
                     

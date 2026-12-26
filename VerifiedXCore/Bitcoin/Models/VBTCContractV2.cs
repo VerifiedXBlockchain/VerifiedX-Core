@@ -99,6 +99,14 @@ namespace VerifiedXCore.Bitcoin.Models
             return null;
         }
 
+        /// <summary>The scan can outlive an ownership change. Write only the balance of the same deposit address.</summary>
+        internal static void SaveScannedBalance(VBTCContractV2 record)
+        {
+            var (id, uid, deposit, balance) = (record.Id, record.SmartContractUID, record.DepositAddress, record.Balance);
+            UpdateFields(x => new VBTCContractV2 { Balance = balance },
+                x => x.Id == id && x.SmartContractUID == uid && x.DepositAddress == deposit);
+        }
+
         public static List<VBTCContractV2>? GetContractsByOwner(string ownerAddress)
         {
             var contracts = GetDb();
@@ -261,7 +269,7 @@ namespace VerifiedXCore.Bitcoin.Models
                 if (contract != null)
                 {
                     contract.Balance = newBalance;
-                    contracts.UpdateSafe(contract);
+                    SaveScannedBalance(contract);
                 }
             }
             catch (Exception ex)
@@ -275,36 +283,40 @@ namespace VerifiedXCore.Bitcoin.Models
         {
             try
             {
-                var contracts = GetDb();
-                var contract = contracts.FindOne(x => x.SmartContractUID == smartContractUID);
-
-                if (contract != null)
-                {
-                    contract.WithdrawalStatus = status;
-                    
-                    if (status == VBTCWithdrawalStatus.Requested)
-                    {
-                        contract.ActiveWithdrawalBTCDestination = btcDestination;
-                        contract.ActiveWithdrawalAmount = amount;
-                        contract.ActiveWithdrawalRequestHash = requestHash;
-                        contract.WithdrawalRequestBlock = requestBlock;
-                    }
-                    else if (status == VBTCWithdrawalStatus.None || status == VBTCWithdrawalStatus.Completed || status == VBTCWithdrawalStatus.Cancelled)
-                    {
-                        // Clear active withdrawal data
-                        contract.ActiveWithdrawalBTCDestination = null;
-                        contract.ActiveWithdrawalAmount = null;
-                        contract.ActiveWithdrawalRequestHash = null;
-                        contract.WithdrawalRequestBlock = null;
-                    }
-
-                    contracts.UpdateSafe(contract);
-                }
+                var contract = GetContract(smartContractUID);
+                if (contract == null) return;
+                SaveWithdrawalStatus(contract, status, btcDestination, amount, requestHash, requestBlock);
             }
             catch (Exception ex)
             {
                 ErrorLogUtility.LogError(ex.ToString(), "VBTCContractV2.UpdateWithdrawalStatus()");
             }
+        }
+
+        // A later request or a later step of this request owns the fields once it is stored.
+        internal static void SaveWithdrawalStatus(VBTCContractV2 contract, VBTCWithdrawalStatus status,
+            string? btcDestination = null, decimal? amount = null, string? requestHash = null, long? requestBlock = null)
+        {
+            var smartContractUID = contract.SmartContractUID;
+            var (id, previous, priorHash) = (contract.Id, contract.WithdrawalStatus, contract.ActiveWithdrawalRequestHash);
+            System.Linq.Expressions.Expression<Func<VBTCContractV2, bool>> sameRequest = x =>
+                x.Id == id && x.SmartContractUID == smartContractUID
+                && x.WithdrawalStatus == previous && x.ActiveWithdrawalRequestHash == priorHash;
+            if (status == VBTCWithdrawalStatus.Requested || status == VBTCWithdrawalStatus.None
+                || status == VBTCWithdrawalStatus.Completed || status == VBTCWithdrawalStatus.Cancelled)
+            {
+                var requested = status == VBTCWithdrawalStatus.Requested;
+                if (!requested) (btcDestination, amount, requestHash, requestBlock) = (null, null, null, null);
+                UpdateFields(x => new VBTCContractV2
+                {
+                    WithdrawalStatus = status,
+                    ActiveWithdrawalBTCDestination = btcDestination,
+                    ActiveWithdrawalAmount = amount,
+                    ActiveWithdrawalRequestHash = requestHash,
+                    WithdrawalRequestBlock = requestBlock
+                }, sameRequest);
+            }
+            else UpdateFields(x => new VBTCContractV2 { WithdrawalStatus = status }, sameRequest);
         }
 
         /// <summary>
@@ -338,7 +350,8 @@ namespace VerifiedXCore.Bitcoin.Models
 
                     contract.WithdrawalHistory.Add(record);
                     KeepNewestHistory(contract);
-                    contracts.UpdateSafe(contract);
+                    var history = contract.WithdrawalHistory;
+                    SaveLocalFields(contract, x => new VBTCContractV2 { WithdrawalHistory = history });
                 }
             }
             catch (Exception ex)
@@ -451,6 +464,43 @@ namespace VerifiedXCore.Bitcoin.Models
                 ErrorLogUtility.LogError(ex.ToString(), "VBTCContractV2.KeepBounded()");
             }
             return vault || ownerWritten;
+        }
+
+        // A local operation can finish after a transfer or a block's withdrawal update.
+        // Persist only the fields that operation owns and only on the record it read.
+        internal static void SaveValidatorActivity(VBTCContractV2 record)
+        {
+            var height = record.LastValidatorActivityBlock;
+            SaveLocalFields(record, x => new VBTCContractV2 { LastValidatorActivityBlock = height });
+        }
+
+        internal static void SaveCompanionTaken(VBTCContractV2 record) =>
+            SaveLocalFields(record, x => new VBTCContractV2 { TakenByAnotherVault = true });
+
+        internal static void SavePublicPackage(VBTCContractV2 record)
+        {
+            var package = record.FrostPubkeyPackage;
+            SaveLocalFields(record, x => new VBTCContractV2 { FrostPubkeyPackage = package });
+        }
+
+        internal static void SaveCreation(VBTCContractV2 record)
+        {
+            var (hash, time) = (record.CreateTxHash, record.CreateTxTimestamp);
+            SaveLocalFields(record, x => new VBTCContractV2 { CreateTxHash = hash, CreateTxTimestamp = time });
+        }
+
+        private static void SaveLocalFields(VBTCContractV2 record,
+            System.Linq.Expressions.Expression<Func<VBTCContractV2, VBTCContractV2>> fields)
+        {
+            try
+            {
+                var (id, uid) = (record.Id, record.SmartContractUID);
+                UpdateFields(fields, x => x.Id == id && x.SmartContractUID == uid);
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError(ex.ToString(), "VBTCContractV2.SaveLocalFields()");
+            }
         }
 
         /// <summary>The one partial update of records: the fields <paramref name="set"/> names, where <paramref name="where"/> holds as the store writes.</summary>
