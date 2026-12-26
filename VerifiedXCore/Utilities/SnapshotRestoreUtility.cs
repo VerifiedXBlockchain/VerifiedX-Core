@@ -71,6 +71,8 @@ namespace VerifiedXCore.Utilities
                 return false;
             }
 
+            using var room = StoreRoom.ForABlock(); // from the choice of the slot on: a full store is waited for, whatever is read, wiped or replayed
+
             // Verified picker: a slot must not only sit at/below the rollback target, its recorded
             // block hash must match the local block store at that height. This rejects snapshots
             // taken on a fork branch that ran deeper than the detector's rollback target.

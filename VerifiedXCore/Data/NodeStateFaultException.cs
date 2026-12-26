@@ -61,6 +61,7 @@ namespace VerifiedXCore.Data
                 if (Watch.Current.Value == null || e.Exception is NodeStateFaultException) return;
                 if (StateData.IsStoreFull(e.Exception))
                 {
+                    if (StoreRoom.IsAskedAgain(e.Exception)) return; // a block's work waits for room: no answer yet
                     _ = new NodeStateFaultException($"this node's store had no room for a query: {e.Exception.Message}", e.Exception);
                     return;
                 }
