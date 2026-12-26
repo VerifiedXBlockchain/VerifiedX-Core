@@ -501,7 +501,19 @@ namespace VerifiedXCore.Tests
                     removing.Add(file);
                     if (file == "Utilities/BlockRollbackUtility.cs") continue;
                     var before = code[..(store.Index + removal.Index)];
-                    Assert.True(before.LastIndexOf($"SignedRequestCarry.HoldAbove({removal.Groups[1].Value}", StringComparison.Ordinal) >= 0, $"{file} removes blocks above {removal.Groups[1].Value} without holding what they carry");
+                    var height = removal.Groups[1].Value;
+                    if (file == "Program.cs")
+                    {
+                        var hold = before.LastIndexOf($"SnapshotRestoreUtility.NotHeldAbove({height}.Value)", StringComparison.Ordinal);
+                        var refusal = before.LastIndexOf("if (notHeld != null)", StringComparison.Ordinal);
+                        var rebuild = before.LastIndexOf("else if (rebuildStateRequested)", StringComparison.Ordinal);
+                        Assert.True(hold >= 0 && hold < refusal && refusal < rebuild, "A rebuild must leave the blocks in place if their requests cannot be saved.");
+                    }
+                    else
+                    {
+                        Assert.Contains($"if (NotHeldAbove({height}) != null) return false;", before);
+                        Assert.Contains($"SignedRequestCarry.HoldAbove({height}); return null;", before);
+                    }
                 }
             }
             Assert.Equal(new[] { "Program.cs", "Utilities/BlockRollbackUtility.cs", "Utilities/SnapshotRestoreUtility.cs" }, removing.Distinct().OrderBy(f => f, StringComparer.Ordinal));

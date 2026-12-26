@@ -89,6 +89,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>LiteDB's GetPlan leaves its read open (QueryPlan): the store cannot be closed, and the end of that read ends the process.</summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void NobodyAsksLiteDbForAPlan()
         {
             foreach (var folder in new[] { Source(), Path.Combine(Path.GetDirectoryName(Source())!, "VerifiedXCore.Tests") })
@@ -97,6 +98,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void NoLoopAwaitsInsideAReadOfAStore()
         {
             var found = Found(Trees());
@@ -122,6 +124,7 @@ namespace VerifiedXCore.Tests
         /// (DbExtensions.CommandAsync) and at their end. A wait of any other kind could move them to another thread unseen.
         /// </summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void TheApplyOfABlock_WaitsForNothingButAStoresCollection()
         {
             var all = Compile(Trees());

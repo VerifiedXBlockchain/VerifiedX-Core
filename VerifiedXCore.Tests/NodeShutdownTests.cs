@@ -646,6 +646,7 @@ namespace VerifiedXCore.Tests
         /// refused on the way out leaves its notes spendable.
         /// </summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void NotesAreSetAside_OnlyByASendThatHasBegun()
         {
             var callers = 0;
@@ -1016,6 +1017,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>Every way a running node ends goes through NodeShutdown, and nothing else sets the mark.</summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void NoOtherCodeEndsARunningNode_OrMarksAShutdownClean()
         {
             var root = AppContext.BaseDirectory;

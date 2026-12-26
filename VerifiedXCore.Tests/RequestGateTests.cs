@@ -176,6 +176,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>Every server of the node has the gate, and every hub its filter.</summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void EveryServerHasTheGate()
         {
             var root = AppContext.BaseDirectory;

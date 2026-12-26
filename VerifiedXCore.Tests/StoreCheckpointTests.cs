@@ -1869,6 +1869,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>The timer runs before the start rebuilds, reverts or resets anything: those take long, and a log writer that dies meanwhile is seen.</summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void TheTimer_RunsBeforeTheStartChangesTheState()
         {
             var dir = new DirectoryInfo(AppContext.BaseDirectory);
@@ -1951,6 +1952,7 @@ namespace VerifiedXCore.Tests
         /// memory that is only read (OpenCopy).
         /// </summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void NoOtherCodeClosesAStore()
         {
             var found = new List<string>();
@@ -1986,6 +1988,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void NoOtherCodeOpensAStore_OrCheckpointsOne()
         {
             // The opener supplies the node's wrapper and the wrapper forwards the checkpoint.

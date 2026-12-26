@@ -33,6 +33,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>A service whose one client could be made with a test's handler is among those made before any test.</summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void AClientMadeOnce_HasNoTestsHandler()
         {
             var handler = typeof(HttpMessageInvoker).GetField("_handler", BindingFlags.Instance | BindingFlags.NonPublic)!;
