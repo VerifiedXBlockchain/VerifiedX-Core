@@ -321,7 +321,9 @@ namespace VerifiedXCore.Utilities
                     return restored;
                 }
 
-                // Step 3: Reverse state changes for each block (newest first)
+                // Step 3: Reverse state changes for each block (newest first). The rows put back are stamped above the tip they
+                // are taken back from, as they always were (an over-stamp only copies them again), with that height set.
+                using var stamping = StateWriteContext.WritingAt(currentHeight + 1);
                 var accStTrei = StateData.GetAccountStateTrei();
                 var txDataStore = TransactionData.GetAll();
 

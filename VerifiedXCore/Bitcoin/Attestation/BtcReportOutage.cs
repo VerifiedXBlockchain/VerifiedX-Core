@@ -320,7 +320,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 Id = report.Hash(), Epoch = report.SignerEpoch, AtVfxHeight = vfxHeight, BaseKey = BaseKey(meta), CoverageKey = CoverageKey(meta, report), TxHash = tx.Hash,
                 Signers = (report.Signatures ?? new List<BtcReportSignature>()).Select(s => s.ValidatorAddress).Distinct(StringComparer.Ordinal).OrderBy(a => a, StringComparer.Ordinal).ToList(),
-                LastModifiedHeight = StateWriteContext.StampHeight,
+                LastModifiedHeight = StateWriteContext.WriteHeight,
             };
             if (meta.PendingNextPart != 0)
                 (row.EventBlock, row.DoneFrom, row.DoneTo) = (report.BlockHeight, 1, 0); // the next part of a block: it says nothing of other blocks
@@ -345,7 +345,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (!other.Incomplete && Omits(other, row))
                 {
                     other.Incomplete = true;
-                    other.LastModifiedHeight = StateWriteContext.StampHeight;
+                    other.LastModifiedHeight = StateWriteContext.WriteHeight;
                     col.Update(other);
                 }
             }
@@ -369,7 +369,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // When each joined: a seat suspended after the record was made earns its return by a signature added since.
                 existing.AddedAt ??= new Dictionary<string, long>(StringComparer.Ordinal);
                 foreach (var a in added) existing.AddedAt[a] = vfxHeight;
-                existing.LastModifiedHeight = StateWriteContext.StampHeight;
+                existing.LastModifiedHeight = StateWriteContext.WriteHeight;
                 col.Update(existing);
                 LogUtility.Log($"Stalled Bitcoin report {existing.Id}: {added.Count} more signature(s) at block {vfxHeight}.", "BtcReportOutage.Apply()");
                 return;
@@ -377,7 +377,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var row = Claim(meta, report, vfxHeight);
             row.TxHash = tx.Hash;
             row.Proven = ProvenEvents(report, outcome, db);
-            row.LastModifiedHeight = StateWriteContext.StampHeight;
+            row.LastModifiedHeight = StateWriteContext.WriteHeight;
             var stale = col.Find(r => r.BaseKey != row.BaseKey).ToList();
             if (stale.Count > 0) KeepEarnedReturns(vfxHeight, db);
             foreach (var s in stale) col.Delete(s.Id);
@@ -387,7 +387,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (!other.Incomplete && Omits(other, row))
                 {
                     Mark(other, vfxHeight);
-                    other.LastModifiedHeight = StateWriteContext.StampHeight;
+                    other.LastModifiedHeight = StateWriteContext.WriteHeight;
                     col.Update(other);
                 }
             }
@@ -423,7 +423,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 if (HeldBack(row.Id, row.SuspendedAtHeight, vfxHeight, db)) continue;
                 row.Earned = true;
-                row.LastModifiedHeight = StateWriteContext.StampHeight;
+                row.LastModifiedHeight = StateWriteContext.WriteHeight;
                 col.Update(row);
             }
         }
@@ -546,7 +546,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>Records that a seat was suspended for an attestation outage at this change point.</summary>
         public static void NoteSuspended(string address, long height, LiteDatabase? db = null) =>
-            SuspendedRows(db).Upsert(new SuspendedRow { Id = address, SuspendedAtHeight = height, LastModifiedHeight = StateWriteContext.StampHeight });
+            SuspendedRows(db).Upsert(new SuspendedRow { Id = address, SuspendedAtHeight = height, LastModifiedHeight = StateWriteContext.WriteHeight });
 
         /// <summary>Whether this address is a seat suspended for an attestation outage (its endorsements are taken, so it can come back).</summary>
         public static bool IsSuspended(string? address, LiteDatabase? db = null) =>
