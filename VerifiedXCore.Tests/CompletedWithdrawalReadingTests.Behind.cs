@@ -423,6 +423,7 @@ namespace VerifiedXCore.Tests
                 (order[0].Settings.CooldownUntilUtc, order[0].Settings.FailCount) = (DateTime.MinValue, 0);
             }
             HalfAMinuteLater();
+            Use(_server, other); // (the first is asked first, however long either took until now)
             _server.AfterAnswer = method =>
             {
                 if (method != "blockchain.scripthash.get_balance") return;
@@ -434,6 +435,47 @@ namespace VerifiedXCore.Tests
             using var pass = fillsABlock ? ElectrumCheckScope.Enter(ElectrumCheckMode.BlockProposal) : null;
             Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
             Assert.Null(_server.AfterAnswer);
+        }
+
+        /// <summary>
+        /// Several servers are put back at the same time, over and over. None is missed in the count, and a look that begins with a count finds noted on its server what
+        /// the count has in it.
+        /// </summary>
+        [Fact]
+        public async Task PutBacks_AreAllCounted_AndNotedOnTheServerFirst()
+        {
+            var (before, falls, missed) = (PutBacks, 0L, 0L);
+            var until = Environment.TickCount64 + 600;
+            var several = Enumerable.Range(0, 4).Select(k => Task.Factory.StartNew(() =>
+            {
+                while (Environment.TickCount64 < until)
+                {
+                    SaidLastBlock($"server {k % 2}", 1_000);
+                    var count = PutBacks;
+                    if (SaidLastBlock($"server {k % 2}", 980)) continue;
+                    Interlocked.Increment(ref falls);
+                    if (!PutBackSince($"server {k % 2}", count)) Interlocked.Increment(ref missed);
+                }
+            }, TaskCreationOptions.LongRunning)).ToArray();
+            await Task.WhenAll(several);
+            Assert.Equal((falls, 0L), (PutBacks - before, missed));
+
+            SaidLastBlock("alone", 1_000);
+            SaidLastBlock("alone", 980);
+            var stop = false;
+            var looks = Enumerable.Range(0, 2).Select(_ => Task.Factory.StartNew(() =>
+            {
+                while (!Volatile.Read(ref stop))
+                    if (!PutBackSince("alone", PutBacks - 1)) Interlocked.Increment(ref missed);
+            }, TaskCreationOptions.LongRunning)).ToArray();
+            for (until = Environment.TickCount64 + 600; Environment.TickCount64 < until;)
+            {
+                SaidLastBlock("alone", 1_000);
+                SaidLastBlock("alone", 980);
+            }
+            Volatile.Write(ref stop, true);
+            await Task.WhenAll(looks);
+            Assert.Equal(0L, missed);
         }
 
         /// <summary>One look serves several transactions. When a withdrawal is found gone in between, the balance it has from before that is asked for again.</summary>
