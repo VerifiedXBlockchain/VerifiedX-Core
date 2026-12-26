@@ -1003,7 +1003,8 @@ namespace VerifiedXCore.Tests
         /// 18 validators, six of them a group's, and two new seats that never signed. Three of the others leave and one of the group's, and one of the
         /// four stays. Which one is drawn by the change point at which the newest of them left, whose seed nobody knows when they ask to leave: a draw
         /// that is known before would let the group pick the one of its six that then stays. And it lasts: no day and no nonce brings another draw, or
-        /// the group could wait for one that suits it, also when they have been gone for so long that their keys are not looked up any more. Others that leave do.
+        /// the group could wait for one that suits it. Nor does it when the newest of them stops its node, so that its key alone is not looked up any
+        /// more, or when all have been gone for that long. Others that leave do.
         /// </summary>
         [Fact]
         public async Task WhichOfThoseThatLeftStays_IsDrawnAfterTheyAskedToLeave()
@@ -1011,9 +1012,13 @@ namespace VerifiedXCore.Tests
             var (honest, group, late) = (New(12), New(6), New(2));
             await Start(honest.Concat(group).ToList(), late);
             for (var day = 0; day < 2; day++) await NextChangePoint(honest.Concat(group).Concat(late.Take(day + 1)));
-            var leave = honest.Take(3).Append(group[0]).ToList();
-            await Apply(Tip + 10, leave.Select(v => Tx(v, TransactionType.VBTC_V2_VALIDATOR_EXIT)));
-            for (var day = 0; day < 12 && leave.Any(v => ValidatorSeats.InReference(Row(v))); day++) await NextChangePoint(_all.Except(leave));
+            var (leave, newest) = (honest.Take(3).Append(group[0]).ToList(), group[0]);
+            await Apply(Tip + 10, leave.Except(new[] { newest }).Select(v => Tx(v, TransactionType.VBTC_V2_VALIDATOR_EXIT)));
+            await Apply(Tip + 10, new[] { Tx(newest, TransactionType.VBTC_V2_VALIDATOR_EXIT) });
+            // The group's asks last and soon stops its node; the others run on until they are out.
+            for (var day = 0; day < 12 && leave.Any(v => ValidatorSeats.InReference(Row(v))); day++)
+                await NextChangePoint(_all.Where(v => !leave.Contains(v) || ValidatorSeats.InReference(Row(v)) && (v != newest || day == 0)));
+            Assert.All(leave.Except(new[] { newest }), v => Assert.InRange(Row(v).ExitPointHeight, 1, Row(newest).ExitPointHeight - Day));
             string Stays() => Assert.Single(Bases(leave).Except(RuleNow().Goes(Array.Empty<string>()).Remove));
             var (nonce, hash, mix, stays) = (_contract.Nonce, VrfSeed.BlockHashAt, VrfSeed.MixAt, new Dictionary<string, int>());
             try
@@ -1028,14 +1033,23 @@ namespace VerifiedXCore.Tests
             Assert.Equal(4, stays.Count);
             Assert.All(stays.Values, times => Assert.InRange(times, 5, 50));
 
-            var last = InDrawOrderOfLeaving(leave).Last();
-            for (var day = 0; day < 36; day++)
+            var (point, known) = (Row(newest).ExitPointHeight, new List<string>());
+            for (var day = 0; day < 40; day++)
             {
-                for (var i = 0; i < 3; i++) { _contract.Nonce = nonce + i; Assert.Equal(last.Base, Stays()); }
-                _contract.Nonce = nonce;
+                try
+                {
+                    for (var i = 0; i < 6; i++)
+                    {
+                        (_contract.Nonce, VrfSeed.BlockHashAt, VrfSeed.MixAt) = (nonce + i % 3, height => $"{height}|{i}", height => $"{height}|{i}");
+                        Assert.Equal(InDrawOrderOfLeaving(leave, point).Last().Base, Stays());
+                    }
+                }
+                finally { (_contract.Nonce, VrfSeed.BlockHashAt, VrfSeed.MixAt) = (nonce, hash, mix); }
+                var contacts = BaseSignerSetPolicy.SeatContactsV6(Tip);
+                known.Add($"{(contacts.ContainsKey(newest.Vfx) ? "the newest, " : "")}{(leave.Any(v => v != newest && contacts.ContainsKey(v.Vfx)) ? "others" : "none")}");
                 await NextChangePoint(_all.Except(leave));
             }
-            Assert.Empty(leave.Select(v => v.Vfx).Intersect(BaseSignerSetPolicy.SeatContactsV6(Tip).Keys));
+            Assert.Equal(new[] { "the newest, others", "others", "none" }, known.Distinct());
             var before = leave.Max(v => Row(v).ExitPointHeight);
             var more = honest.Skip(3).Take(3).ToList();
             await Apply(Tip + 10, more.Select(v => Tx(v, TransactionType.VBTC_V2_VALIDATOR_EXIT)));
@@ -1050,10 +1064,10 @@ namespace VerifiedXCore.Tests
             Assert.Equal(goes, _contract.Remove);
         }
 
-        /// <summary>By the draw as every node makes it for those that leave: by the change point at which the newest of them left.</summary>
-        private List<V> InDrawOrderOfLeaving(IReadOnlyCollection<V> who)
+        /// <summary>By the draw as every node makes it for those that leave: by the newest change point at which one left by request.</summary>
+        private List<V> InDrawOrderOfLeaving(IReadOnlyCollection<V> who, long? point = null)
         {
-            var seed = VrfSeed.SeedMaterialAt(who.Max(v => Row(v).ExitPointHeight))!;
+            var seed = VrfSeed.SeedMaterialAt(point ?? who.Max(v => Row(v).ExitPointHeight))!;
             return who.OrderBy(v => BaseSignerSetPolicy.RankOf(seed, v.Base), StringComparer.Ordinal).ToList();
         }
 

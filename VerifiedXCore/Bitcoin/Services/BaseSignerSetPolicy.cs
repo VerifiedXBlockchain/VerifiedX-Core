@@ -413,7 +413,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// at that moment, or a silent group could wait for one at which others are not.</item>
         /// <item>Then one that is due to leave stays where the list needs no more signatures with it and is harder to block: a list of 9 for one
         /// of 8. That costs nothing, even if it signs nothing. Never one that goes anyway, ejected by evidence or in a pending removal, and
-        /// which one is drawn by the change point at which the newest of them left (<see cref="LeaversSeedV6"/>): that block comes after it asked to leave.</item>
+        /// which one is drawn by the newest change point at which one left (<see cref="LeaversSeedV6"/>): that block comes after it asked to leave.</item>
         /// <item>If a validator is due to leave and so neither it nor anybody else would go, all that signed go: they are what the
         /// floor waits for.</item>
         /// <item>If more is due than one change has room for (<see cref="MaxChangeV6"/>), nobody waits but those away that the list does not
@@ -502,7 +502,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 // Whoever is due to come on is missing while it does not sign, whether its row counts now or not: else its signature, given to one
                 // validator alone, changed what goes for that one.
                 return new BySignaturesV6(floor, LastingSeedV6(contract, contacts) ?? drawSeed, contract, change.Leavers, (pendingRemoval ?? Enumerable.Empty<string>()).Concat(ejected),
-                    seats.Concat(change.Add.Except(seats)), notAhead, noRoomForAll ? change.Remove.Count : null, change.Uncounted, dueOfLate, LeaversSeedV6(change.Leavers, contacts) ?? drawSeed);
+                    seats.Concat(change.Add.Except(seats)), notAhead, noRoomForAll ? change.Remove.Count : null, change.Uncounted, dueOfLate, LeaversSeedV6() ?? drawSeed);
             }
 
             /// <summary>
@@ -676,16 +676,16 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>
-        /// What <see cref="BySignaturesV6"/> draws those that leave by: the chain's seed at the change point at which the newest of them left by request.
+        /// What <see cref="BySignaturesV6"/> draws those that leave by: the chain's seed at the newest change point at which any validator left by request
+        /// (<see cref="VerifiedXCore.Services.ValidatorSeatRow.ExitPointHeight"/>); null while none ever has. One that asks to leave does not know it yet.
         /// As <see cref="LastingSeedV6"/> it lasts: with a draw made anew at every change point, a group that can keep everybody waiting could wait for the
-        /// one after which its own stays. Only another one that leaves brings another draw. Where none of them did, or the key of one that did is no longer
-        /// known (<see cref="SeatContactsV6"/>), it goes by the newest that anybody left at by request; null while nobody ever has.
+        /// one after which its own stays. Of any validator, not of those on the list: which of them those are goes by their keys, and one that has left is
+        /// not known by its key for good (<see cref="SeatContactsV6"/>), so by stopping its node it could bring back an older draw.
         /// </summary>
-        private static string? LeaversSeedV6(IReadOnlyCollection<string> leavers, IReadOnlyDictionary<string, (string PublicKey, string IPAddress)> contacts)
+        private static string? LeaversSeedV6()
         {
-            var left = VerifiedXCore.Services.ValidatorSeats.AllRows().Where(r => r.ExitPointHeight > 0).ToList();
-            var theirs = left.Where(r => r.ExitPointHeight > r.EnteredAtHeight && !VerifiedXCore.Services.ValidatorSeats.InReference(r) && leavers.Contains(BaseOf(r.Address, contacts))).ToList();
-            return left.Count == 0 ? null : SeedOfV6((theirs.Count > 0 ? theirs : left).Max(r => r.ExitPointHeight));
+            var left = VerifiedXCore.Services.ValidatorSeats.AllRows().Select(r => r.ExitPointHeight).DefaultIfEmpty(0).Max();
+            return left == 0 ? null : SeedOfV6(left);
         }
 
         private static string SeedOfV6(long changePoint) => VerifiedXCore.Utilities.VrfSeed.SeedMaterialAt(changePoint)
