@@ -351,8 +351,9 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 if (height >= blocks.Highest - ElectrumServerPool.MaxTipLagBlocks)
                 {
-                    if (height > blocks.Highest)
-                        foreach (var one in blocks.Withdrawals.Where(w => w.Value.Confirmations < CacheAfterConfirmations))
+                    // (Its last blocks are others. In fewer of them there is no withdrawal that was in none.)
+                    if (height != blocks.Highest)
+                        foreach (var one in blocks.Withdrawals.Where(w => w.Value.Confirmations < CacheAfterConfirmations && (height > blocks.Highest || w.Value.Confirmations > 0)))
                             blocks.Withdrawals.TryRemove(one);
                     blocks.Highest = Math.Max(blocks.Highest, height);
                     return true;

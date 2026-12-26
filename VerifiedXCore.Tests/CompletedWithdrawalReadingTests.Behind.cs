@@ -339,13 +339,15 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Left, await OwnerNeeds(0.95M, _vault));
         }
 
-        /// <summary>In one of the last blocks a withdrawal can go out of it again: that it was there is taken until the next block, and for ten minutes at most.</summary>
+        /// <summary>In one of the last blocks a withdrawal can go out of it again: that it was there is taken until the server's height is another, and for ten minutes at most.</summary>
         [Theory]
-        [InlineData(true, true)]
-        [InlineData(true, false)]
-        [InlineData(false, true)]
-        [InlineData(false, false)]
-        public async Task OneThatIsNotDeepThere_IsAskedAboutAgain(bool histories, bool aBlockLater)
+        [InlineData(true, 1)]
+        [InlineData(true, 0)]
+        [InlineData(true, -3)]
+        [InlineData(false, 1)]
+        [InlineData(false, 0)]
+        [InlineData(false, -3)]
+        public async Task OneThatIsNotDeepThere_IsAskedAboutAgain(bool histories, int blocksLater)
         {
             var withdrawal = Withdrawal(10, 10);
             Completed(withdrawal);
@@ -356,8 +358,8 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
             second.Balance = 100_000_000;
             second.Confirm(withdrawal.Txid, 0);
-            if (aBlockLater) second.Tip++;
-            else Later(TimeSpan.FromMinutes(11));
+            second.Tip += blocksLater;
+            if (blocksLater == 0) Later(TimeSpan.FromMinutes(11));
             await Probe(second);
             DepositBalanceLookup.ClearCache();
             Assert.Equal(NotVerified, await OwnerNeeds(0.95M, _vault));
@@ -586,7 +588,11 @@ namespace VerifiedXCore.Tests
                 Assert.True(looks < 5, $"asked {none.Asked.Count}");
             }
             Assert.Equal(150, none.Asked.Count);
-            none.Tip++;
+            none.Tip--;                                            // (what is in no block of its is in none of fewer)
+            await Probe(none);
+            _ = await OwnerNeeds(1.5M, _vault);
+            Assert.Equal(150, none.Asked.Count);
+            none.Tip += 2;
             await Probe(none);
             _ = await OwnerNeeds(1.5M, _vault);
             Assert.Equal(300, none.Asked.Count);
