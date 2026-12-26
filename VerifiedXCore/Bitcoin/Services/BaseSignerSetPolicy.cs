@@ -234,10 +234,20 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// The last address a seat named on chain, from the first change point of the roll call on: the one its row keeps, else the one
-        /// <see cref="FindAddresses"/> found. Null when it named none, or was not looked up yet (<see cref="ToFind"/>).
+        /// <see cref="FindAddresses"/> found, if a node can dial it, as every address a row keeps is. Null when it named none, or was not looked up yet (<see cref="ToFind"/>).
         /// </summary>
         internal static string? LastAddressOf(VerifiedXCore.Services.ValidatorSeatRow r) =>
-            r.LastIPAddress ?? (_earlierContacts.TryGetValue(r.Address, out var e) && e.Below >= Globals.SeatRollCallHeight && e.IPAddress.Length > 0 ? e.IPAddress : null);
+            r.LastIPAddress ?? (_earlierContacts.TryGetValue(r.Address, out var e) && e.Below >= Globals.SeatRollCallHeight && VerifiedXCore.Services.VreeElection.IsDialable(e.IPAddress) ? e.IPAddress : null);
+
+        /// <summary>
+        /// Where this node asks a validator for something when the registry lists no address for it: at the one this node's directory holds, else, of a
+        /// seat, at the last it named on chain (<see cref="LastAddressOf"/>). A seat need not be in the registry, as blocks may leave its heartbeats out, and
+        /// the directory is empty just after a start. Null when neither has one. Only whom this node asks depends on it.
+        /// </summary>
+        internal static string? AddressToAskAt(string? validator) =>
+            string.IsNullOrEmpty(validator) ? null
+            : Globals.NetworkValidators.TryGetValue(validator, out var known) && !string.IsNullOrEmpty(known?.IPAddress) ? known.IPAddress
+            : VerifiedXCore.Services.ValidatorSeats.Row(validator) is { } row ? LastAddressOf(row) : null;
 
         /// <summary>Those of <paramref name="rows"/> whose address has to be looked up in the blocks, and was not yet.</summary>
         internal static List<string> ToFind(IEnumerable<VerifiedXCore.Services.ValidatorSeatRow> rows) =>

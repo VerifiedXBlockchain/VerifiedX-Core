@@ -1032,7 +1032,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// Where this node can reach the members of a report's signer set: each member's address from the validators active at
-        /// the tip, and, for a member that is not among them, from this node's validator directory (Globals.NetworkValidators).
+        /// the tip, and, for a member that is not among them, from this node's validator directory or the seat's last one on chain
+        /// (BaseSignerSetPolicy.AddressToAskAt).
         /// From the seats' roles height the set is the seats, whose heartbeats need not have been mined: a seat left out of the
         /// active list still signs, and must still be reachable to trade signatures with. Who is asked is this node's choice;
         /// what counts is decided by the signatures themselves.
@@ -1044,8 +1045,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 .GroupBy(v => v.ValidatorAddress, StringComparer.Ordinal).Select(g => g.First())
                 .ToDictionary(v => v.ValidatorAddress, StringComparer.Ordinal);
             foreach (var member in members)
-                if (!peers.ContainsKey(member) && Globals.NetworkValidators.TryGetValue(member, out var known) && !string.IsNullOrEmpty(known?.IPAddress))
-                    peers[member] = new VerifiedXCore.Bitcoin.Models.VBTCValidator { ValidatorAddress = member, IPAddress = known.IPAddress };
+                if (!peers.ContainsKey(member) && BaseSignerSetPolicy.AddressToAskAt(member) is { } ip)
+                    peers[member] = new VerifiedXCore.Bitcoin.Models.VBTCValidator { ValidatorAddress = member, IPAddress = ip };
             return peers.Values.ToList();
         }
 
