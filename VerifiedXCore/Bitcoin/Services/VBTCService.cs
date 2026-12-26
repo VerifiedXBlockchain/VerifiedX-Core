@@ -4763,16 +4763,39 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// <see cref="ChainVaultForRecord(string?, string?)"/> for a wallet that is brought in line with the state again, where it has no record
         /// yet: null where it has one, and where the contract was looked at before and nothing changed (<see cref="LocalVaultCheck"/>). Its code is
-        /// not run for either, and what is found of it is kept, as the backfill does. <paramref name="readNow"/>: the caller has just read
-        /// the code, so one that could not be read before is not left for later.
+        /// not run for either, and what is settled of it is kept, as the backfill does.
         /// </summary>
-        internal static SmartContractMain? VaultWithoutRecord(string scUid, string? contractData, bool readNow)
+        internal static SmartContractMain? VaultWithoutRecord(string scUid, string? contractData)
         {
-            if (BackfillLook.At(scUid, asked: false) is not { Record: null } look || (look.Stands && !(look.Failed && readNow))) return null;
+            var look = LookAtCode(scUid, contractData);
+            if (look is { Record: not null } or { Stands: true }) return null;
             var vault = ChainVaultForRecord(scUid, contractData);
-            if (vault == null && !string.IsNullOrEmpty(contractData)) LocalVaultCheck.Keep(scUid, look.Of, NotAVaultSettled(scUid, contractData));
+            // (Only what is settled. That its code cannot be read is for the read of its copy to keep: ReadWithoutCopy.)
+            if (vault == null && look != null && NotAVaultSettled(scUid, contractData!)) LocalVaultCheck.Keep(scUid, look.Of, settled: true);
             return vault;
         }
+
+        /// <summary>
+        /// The contract read for a wallet that is brought in line with the state again and has no copy of it (AccountData.ReadForRestore). Null
+        /// where its code could not be read before and it is too early to read it again: a read that fails is kept, as the backfill does,
+        /// unless the fault is this node's own, which passes: no other pass brings the contract when the wait is over.
+        /// </summary>
+        internal static SmartContractMain? ReadWithoutCopy(string scUid, string contractData)
+        {
+            var look = LookAtCode(scUid, contractData);
+            if (look is { Failed: true }) return null;
+            try { return AccountData.ReadForRestore(scUid, contractData); }
+            catch (Exception ex) when (look != null && !DecompileFaultIsNodeLocal(ex))
+            {
+                LocalVaultCheck.Keep(scUid, look.Of, settled: false);
+                throw;
+            }
+        }
+
+        /// <summary>What was found before of a contract whose code the caller has; null for one that is not the first the state has under its id, of which the answers are.</summary>
+        private static BackfillLook? LookAtCode(string scUid, string? contractData) =>
+            !string.IsNullOrEmpty(contractData) && string.Equals(SmartContractStateTrei.GetSmartContractHeader(scUid)?.ContractData, contractData, StringComparison.Ordinal)
+                ? BackfillLook.At(scUid, asked: false) : null;
 
         /// <summary>
         /// Before the tip is loaded (at startup), contracts are read on this flow at the height after the stored tip, as they will be once it

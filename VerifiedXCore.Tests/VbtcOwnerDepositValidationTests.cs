@@ -338,7 +338,10 @@ namespace VerifiedXCore.Tests
                     {
                         var fault = await Assert.ThrowsAsync<NodeStateFaultException>(() => TransactionData.DoubleSpendReplayCheck(tx));
                         Assert.Contains("could not be read on this node", fault.Message);
-                        Assert.Null(TransactionData.PendingOverspendReason(tx));
+                        var (refused, added) = await TransactionData.AdmitSubmitted(tx, () => Task.FromResult<string?>(null));       // a raw route
+                        Assert.Contains("could not check it", refused);
+                        Assert.False(added);
+                        Assert.Null(TransactionData.GetPool().FindOne(t => t.Hash == tx.Hash));
                     }
                     Assert.False(await TransactionData.DoubleSpendReplayCheck(tx));
                     Assert.True(await TransactionData.DoubleSpendReplayCheck(OwnerTransfer(1.5M)));

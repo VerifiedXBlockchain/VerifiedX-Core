@@ -1842,16 +1842,13 @@ namespace VerifiedXCore.Data
         /// Why a transaction would be dropped by every peer for overspending, alone or together with its sender's
         /// transactions already waiting in the mempool; null when it would not. The check peers make on receipt
         /// (<see cref="OverspendWithWaiting"/>, which DoubleSpendReplayCheck asks too), for a route that submits a
-        /// transaction signed elsewhere: without it the route answered "broadcast" for a transaction nobody kept.
+        /// transaction signed elsewhere: without it the route answered "broadcast" for a transaction nobody kept. It throws
+        /// when this node can not read what it judges by: that says nothing of the transaction.
         /// </summary>
         public static string? PendingOverspendReason(Transaction tx)
         {
-            try
-            {
-                var pool = GetPool();
-                return OverspendWithWaiting(tx, WaitingRows(pool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash), pool);
-            }
-            catch { return null; }
+            var pool = GetPool();
+            return OverspendWithWaiting(tx, WaitingRows(pool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash), pool);
         }
 
         /// <summary>
@@ -1890,7 +1887,15 @@ namespace VerifiedXCore.Data
                 if (await verified() is { } refused) return (refused, false);
                 tx.TransactionRating = await TransactionRatingService.GetTransactionRating(tx); // the node's own; one supplied by the caller is ignored
                 if (tx.TransactionRating == TransactionRating.F) return ("Transaction was rated F and cannot be added to the mempool.", false);
-                if (PendingOverspendReason(tx) is { } overspend) return (NotBroadcast(tx, overspend, pool), false);
+                try
+                {
+                    if (PendingOverspendReason(tx) is { } overspend) return (NotBroadcast(tx, overspend, pool), false);
+                }
+                catch (Exception ex)
+                {
+                    ErrorLogUtility.LogError($"{tx.Hash} could not be judged beside its sender's waiting transactions: {ex.Message}", "TransactionData.JudgeAndAdmit()");
+                    return ("Not broadcast: this node could not check it against this address's balance and waiting transactions just now. It was not sent. Submit it again.", false);
+                }
                 BeforeSubmittedAdmittedForTests?.Invoke();
                 lock (MempoolEvictionUtility.AdmitLock)
                 {

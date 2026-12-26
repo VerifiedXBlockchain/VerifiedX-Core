@@ -477,8 +477,11 @@ namespace VerifiedXCore.Tests
 
         // ── A wallet that catches up ───────────────────────────────────────────────────────────────────
 
-        /// <summary>A start of the node, and a block for <paramref name="address"/> whose wallet work finds no place: the address is brought in line with the state behind it.</summary>
-        private async Task CatchUp(string address)
+        /// <summary>
+        /// A start of the node, and a block for <paramref name="address"/>, with a transfer of each of <paramref name="named"/>, whose wallet work
+        /// finds no place: the address is brought in line with the state behind it.
+        /// </summary>
+        private async Task CatchUp(string address, params string[] named)
         {
             ForgetWhatWasRead();
             var (most, hold) = (WalletContractWork.MostWaiting, new SemaphoreSlim(0));              // (not disposed: the piece below may still wait on it)
@@ -486,7 +489,16 @@ namespace VerifiedXCore.Tests
             {
                 using (WalletContractWork.BeginBlock()) await WalletContractWork.RunAsync("x", () => hold.WaitAsync(TimeSpan.FromSeconds(60)));
                 WalletContractWork.MostWaiting = 0;                                               // that one runs, and nothing may wait behind it
-                using (WalletContractWork.BeginBlock()) await WalletContractWork.RunAsync(address, () => Task.CompletedTask);
+                using (WalletContractWork.BeginBlock())
+                {
+                    await WalletContractWork.RunAsync(address, () => Task.CompletedTask);
+                    foreach (var uid in named)
+                        await WalletContractWork.RunAsync(new Models.Transaction
+                        {
+                            ToAddress = address, TransactionType = TransactionType.NFT_TX,
+                            Data = new JArray(new JObject { ["Function"] = "Transfer()", ["ContractUID"] = uid, ["ToAddress"] = address, ["Data"] = "x", ["Locators"] = "NA", ["MD5List"] = "NA" }).ToString(),
+                        }, address, () => Task.CompletedTask);
+                }
             }
             finally
             {
@@ -525,7 +537,7 @@ namespace VerifiedXCore.Tests
             async Task<int> Documents()
             {
                 counted.Clear();
-                await CatchUp(me);
+                await CatchUp(me, sent[0], owned);
                 Assert.Equal(BodyOf(held), Assert.Single(_reads.Keys));
                 return counted.Read(DbContext.RSRV_SCSTATE_TREI) + counted.Read(Bitcoin.Attestation.VaultLedgerStore.CollectionName);
             }
@@ -544,6 +556,72 @@ namespace VerifiedXCore.Tests
             Assert.Equal(new[] { BodyOf(held), BodyOf(owned), BodyOf(late) }.OrderBy(b => b), _reads.Keys.OrderBy(b => b));
             await CatchUp(me);
             Assert.Equal(BodyOf(held), Assert.Single(_reads.Keys));
+        }
+
+        /// <summary>Code that cannot be read is not run at every catch-up either, but after a wait that doubles, as for the pass at the start; the contract is taken once it reads.</summary>
+        [Fact]
+        public async Task AWalletThatCatchesUp_LeavesCodeThatCouldNotBeRead_ForAWhile()
+        {
+            var me = await StartWallet();
+            var (never, now) = (StoredFailing(me), StoredNft(me));
+            lock (_failing) _failing.Add(BodyOf(now));
+            var (clock, time) = (LocalVaultCheck.Now, 1_000_000L);
+            async Task<int> Ran()
+            {
+                await CatchUp(me, never, now);
+                return _reads.Count;
+            }
+            try
+            {
+                LocalVaultCheck.Now = () => time;
+                Assert.Equal(2, await Ran());
+                Assert.Equal(0, await Ran());
+                time += LocalVaultCheck.FirstWaitSeconds;
+                Assert.Equal(2, await Ran());
+                time += LocalVaultCheck.FirstWaitSeconds;
+                Assert.Equal(0, await Ran());
+                time += LocalVaultCheck.FirstWaitSeconds;
+                lock (_failing) _failing.Clear();                                                  // the fault passed
+                Assert.Equal(2, await Ran());
+                Assert.NotNull(SmartContractMain.SmartContractData.GetSmartContract(now));
+                Assert.Null(SmartContractMain.SmartContractData.GetSmartContract(never));
+            }
+            finally { LocalVaultCheck.Now = clock; }
+        }
+
+        /// <summary>A disk that fails for a moment says nothing of the code: the next catch-up brings the contract, as no other pass would.</summary>
+        [Fact]
+        public async Task AWalletThatCatchesUp_BringsAContract_AsSoonAsItsOwnDiskReadsAgain()
+        {
+            var me = await StartWallet();
+            var (nft, read, fails) = (StoredNft(me), SmartContractMain.DecompileForTests!, true);
+            SmartContractMain.DecompileForTests = body => { read(body); if (fails) throw new IOException("the disk failed"); };
+            await CatchUp(me, nft);
+            Assert.NotEmpty(_reads);
+            Assert.Null(SmartContractMain.SmartContractData.GetSmartContract(nft));
+            fails = false;
+            await CatchUp(me, nft);
+            Assert.NotNull(SmartContractMain.SmartContractData.GetSmartContract(nft));
+        }
+
+        /// <summary>An older state can hold two contracts under one id, and what is found of a contract is kept for the first of them: what the later one is says nothing of a vault.</summary>
+        [Fact]
+        public async Task WhatIsFoundOfALaterContractUnderTheSameId_IsNotKeptForTheFirst()
+        {
+            var me = await StartWallet();
+            var vault = StoredVault(Casters[1].Address);
+            SmartContractStateTrei.GetSCST().InsertBulk(new[] { new SmartContractStateTrei
+            {
+                SmartContractUID = vault, ContractData = VbtcTestContracts.BuildContractData(vault, me, null, "Picture"), MinterAddress = me, OwnerAddress = me,
+            } });
+            await CatchUp(me);
+            Assert.Null(VBTCContractV2.GetContract(vault));
+            var first = SmartContractStateTrei.GetSmartContractState(vault)!;
+            Assert.Equal(Casters[1].Address, first.OwnerAddress);
+            first.OwnerAddress = me;
+            SmartContractStateTrei.UpdateSmartContract(first);
+            await CatchUp(me);
+            Assert.NotNull(VBTCContractV2.GetContract(vault));
         }
 
         // ── Whose contracts, and which ──────────────────────────────────────────────────────────────────────────
