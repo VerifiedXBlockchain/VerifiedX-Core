@@ -61,6 +61,7 @@ namespace VerifiedXCore.Data
         }
 
         [ThreadStatic] private static int _ownRecords;
+        internal static bool IsReadingOwnRecord => _ownRecords > 0;
 
         /// <summary>
         /// Until disposed, this thread reads what this node keeps for itself, in a reader that has an answer for when it cannot be read
@@ -95,7 +96,7 @@ namespace VerifiedXCore.Data
                     _ = new NodeStateFaultException($"this node's store had no room for a query: {e.Exception.Message}", e.Exception);
                     return;
                 }
-                if (_ownRecords > 0) return; // its reader has an answer for it
+                if (IsReadingOwnRecord) return; // its reader has an answer for it
                 // What the mapper throws for a row it cannot build (a value that does not convert, a shape that does not fit the
                 // class), and whatever the engine throws at a query, a failed read of the disk too. Both throw what is the
                 // runtime's or LiteDB's own; the stack, which costs more, is looked at for nothing else.

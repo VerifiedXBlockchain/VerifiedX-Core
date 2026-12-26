@@ -271,6 +271,39 @@ namespace VerifiedXCore.Tests
             Assert.False(MarkedCleanAtTheEnd());
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AnUnreadableStatusIsAnsweredLocally_EvenBesideAnOpenWrite(bool open)
+        {
+            await Start();
+            Assert.True(StateTreiStatusService.SetSynced(Tip));
+            var db = DbContext.DB_AccountStateTrei;
+            var restore = ProbationWhileRunningTests.DamageTheRecord();
+            ProbationWhileRunningTests.StartAgain();
+            try
+            {
+                if (open) Assert.True(db.BeginTrans());
+                try
+                {
+                    if (open) StateData.GetAccountStateTrei().Insert(new AccountStateTrei { Key = "open", Balance = 1M });
+                    Assert.Equal(open, StoreCheckpoint.HasWriteOpenHere(db));
+                    using var watch = NodeStateFaultException.Watching();
+                    Assert.True(StateTreiStatusService.GetStatus()?.IncompleteApply);
+                    Assert.True(StateTreiStatusService.CannotBeRead());
+                    Assert.Null(watch.Seen);
+                }
+                finally { if (open) db.Rollback(); }
+
+                // A normal query still reports the same unreadable field to its caller.
+                using var other = NodeStateFaultException.Watching();
+                Assert.ThrowsAny<Exception>(() => db.GetCollection<StateTreiStatus>("state_trei_status").FindById(1));
+                Assert.NotNull(other.Seen);
+            }
+            finally { restore(); }
+            Assert.True(StateTreiStatusService.IsSynced());
+        }
+
         /// <summary>
         /// The state's record is kept in the accounts' store. When the write left open is in that one, the record of it does not join it: it is
         /// on disk when the process ends, with the write still open. The same after an apply that threw.

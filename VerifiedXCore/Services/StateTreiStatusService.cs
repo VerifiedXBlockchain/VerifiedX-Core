@@ -79,10 +79,15 @@ namespace VerifiedXCore.Services
         private static T Beside<T>(LiteDB.LiteDatabase db, Func<T> work)
         {
             if (!StoreCheckpoint.HasWriteOpenHere(db)) return work();
+            // The watch follows the task. The scope for a read answered here is local to each thread.
+            var ownRecord = NodeStateFaultException.IsReadingOwnRecord;
             var beside = Task.Factory.StartNew(() =>
             {
                 using var unit = DbBackgroundWork.Enter();              // it may go on after its caller gave it up: a close waits for it
-                return unit.Entered ? work() : throw new InvalidOperationException("the stores are being closed");
+                if (!unit.Entered) throw new InvalidOperationException("the stores are being closed");
+                if (!ownRecord) return work();
+                using var own = NodeStateFaultException.ReadingOwnRecord();
+                return work();
             }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
             if (Task.WaitAny(new Task[] { beside }, BesideWait) < 0) throw new TimeoutException("the state's record could not be reached in time");
             return beside.GetAwaiter().GetResult();
