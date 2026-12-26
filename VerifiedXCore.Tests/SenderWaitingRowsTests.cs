@@ -231,7 +231,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// For every kind, the guard over a pending row passed without its Data gives the verdict it gives over the row read
-        /// whole, and reads it whole only for a kind whose judging reads its data (<see cref="SameBlockDebitGuard.JudgingReadsData"/>).
+        /// whole, and reads it whole only for a kind whose judging reads its data (<see cref="SameBlockDebitGuard.JudgingReadsData"/>)
+        /// or that may wait in vain for what its data says (<see cref="WaitingInVain.ReadsData"/>).
         /// </summary>
         [Fact]
         [Trait("Category", "CodeRules")]
@@ -258,7 +259,7 @@ namespace VerifiedXCore.Tests
                             Nonce = pending.Nonce, TransactionType = pending.TransactionType, Signature = pending.Signature, Timestamp = pending.Timestamp,
                         } }, _ => { readWhole++; return pending; });
                         Assert.Equal(SameBlockDebitGuard.CheckAgainstPending(tx, new[] { pending }), lazy);
-                        if (!SameBlockDebitGuard.JudgingReadsData(type))
+                        if (!SameBlockDebitGuard.JudgingReadsData(type) && !WaitingInVain.ReadsData(type))
                             Assert.Equal(0, readWhole);
                     }
         }
