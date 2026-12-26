@@ -47,19 +47,19 @@ namespace VerifiedXCore.Services
         public const string UndoCollection = "finality_commit_undo";
         /// <summary>
         /// Rows a fold met that are larger than <see cref="LargeRowWork"/>, one entry a row: the row's collection, its id, its
-        /// key and its State in this epoch (<see cref="LaterState"/>). A fold does not fold such a row where it meets it; it marks
-        /// its entry Pending and goes on, so small rows behind it keep the budget, and a row with an entry is passed again without
-        /// being read whole (its entry looked up by id). The checkpoint takes in the key of every Pending entry (<see cref="BringTo"/>).
+        /// key and its State in this epoch (<see cref="LaterState"/>). A fold passes such a row where it meets it and goes
+        /// on, so small rows behind it keep the budget, and marks its entry Pending if it does not fold it at its end; a row with
+        /// an entry is passed again without being read whole (its entry looked up by id). The checkpoint takes in the key of every Pending entry (<see cref="BringTo"/>).
         /// With budget left a fold folds Pending keys, those not yet folded this epoch first, then the longest waiting, read a
-        /// page at a time through an index of their order (Queue), and then the rows it passed itself; the rows of a block that
-        /// fits the budget it folds all, with no entry left Pending. Entries are otherwise read only by id or key, and by the
+        /// page at a time through an index of their order (Queue), and then the rows it passed itself; the rows of the block
+        /// before, when that fits the budget, it folds all, with no entry left Pending. Entries are otherwise read only by id or key, and by the
         /// checkpoint by State, so what a fold or a checkpoint reads of them is what was written since, whatever their number.
         /// </summary>
         public const string LaterCollection = "finality_commit_later";
         /// <summary>
         /// The work one block start's fold does (<see cref="FoldTo"/>), the same on every node, from the chain alone: at most this
-        /// many units of rows' work folded, and a row's more (<see cref="WorkOf"/>; a small row is <see cref="RowUnit"/>), about as
-        /// many read to choose them, and at most as many again read to find whether the block before fits; the entries of an
+        /// many units of rows' work folded, a quarter as many more while rows are behind a block that fits, and a row's more
+        /// (<see cref="WorkOf"/>; a small row is <see cref="RowUnit"/>), about as many read to choose them, and at most as many again read to find whether the block before fits; the entries of an
         /// earlier epoch's folds deleted, and the elements put back when folds are taken back, are counted in small rows (<see cref="FoldEntries"/>). It holds the dearest full block ordinary transfers write, with
         /// everything in it, written again in every block of an epoch, and a tenth to spare: 380 transfers over 25 vaults each, a
         /// megabyte, write 19,000 ledger rows (16 units each), the contract rows of up to 9,500 vaults (20 each, a vault of three
@@ -93,7 +93,8 @@ namespace VerifiedXCore.Services
         /// epoch (above it the row is passed for a small row's work and its key folded once later): a small row and a half.
         /// It keeps the starts cheap: rows blocks write again in numbers and that cost more are not folded again at each start,
         /// only once with budget to spare or at the checkpoint. That is for blocks over the budget: a block whose rows' work fits
-        /// <see cref="FoldBudget"/> leaves nothing, whatever its rows weigh (<see cref="FoldTo"/>), and one over it leaves keys of
+        /// <see cref="FoldBudget"/> leaves nothing when the next start's fold is made, whatever its rows weigh
+        /// (<see cref="FoldTo"/>), and one over it leaves keys of
         /// rows above this line. Vault rows of up to 3 validators (20 units) are folded where they are met: beside the 19,000 ledger rows and 380 payers' accounts of a full block of transfers the budget leaves
         /// 26 units for each of up to 9,500 vaults. A higher line leaves fewer keys in most mixes of large rows, but starts cost
         /// more, and the epochs that leave the checkpoint the most work (contracts of many vote topics written anew beside
@@ -1274,8 +1275,11 @@ namespace VerifiedXCore.Services
         /// value at the checkpoint is the one the checkpoint's update alone gives (the value is a product modulo a prime, in any
         /// order). Each fold is one transaction of the store, so a stop leaves the one before.
         /// <para>A block whose rows' work (<see cref="WorkOf"/>) fits <see cref="FoldBudget"/> adds nothing to what is left to the
-        /// checkpoint: the fold at the next block's start folds all its rows, whatever they are and whatever is behind. A block over
-        /// the budget may leave rows, and keys waiting (Pending, below), for the next folds' spare budget or the checkpoint.</para>
+        /// checkpoint when the fold at the next block's start is made (a start that only takes folds back makes none, nor does one
+        /// that fails; the block is then behind): it folds all the block's rows, whatever they are and whatever is behind. Rows and
+        /// waiting keys (Pending, below) that are behind get the greater of the remaining budget and a quarter of the budget.
+        /// This clears older work even when the blocks that follow it use the whole budget. A
+        /// block over the budget may leave rows and waiting keys for the next folds or the checkpoint.</para>
         /// <para>A fold takes rows in the folds' order (by write height, then collection (<see cref="FoldRank"/>), then id) within
         /// each run of rows, those of the block before first. When that block does not fit and rows are left behind, it has three
         /// quarters of the budget and the rows behind the rest, so a large backlog does not hold back the rows written after it.
@@ -1285,10 +1289,11 @@ namespace VerifiedXCore.Services
         /// out of that order: their element is taken under one spelling, whichever row's key is taken (<see cref="SpelledAs"/>).
         /// What is read to choose is about the budget's work, row by row, and the next row of each collection.</para>
         /// <para>A row larger than <see cref="LargeRowWork"/>, or whose key was folded this epoch and weighed more than
-        /// <see cref="FoldWhereMetWork"/>, is passed where a run meets it, for a small part of its work, so such rows written again
+        /// <see cref="FoldWhereMetWork"/>, is passed where a run meets it, for less than its work, so such rows written again
         /// in every block do not use up the budget of the small rows beside them; one known in <see cref="LaterCollection"/> is
         /// passed on its place alone. When the run has reached the end of the block, the rows passed are weighed as they are now,
-        /// and all folded if the block fits. Otherwise the budget left goes to the keys Pending from before, those not yet folded
+        /// each key once with all its rows (one the block did not write counts too, since it is read with the key), and all folded
+        /// if the block fits. Otherwise the budget left goes to the keys Pending from before, those not yet folded
         /// this epoch first, then to the rows passed in this fold; the others are marked Pending. A key so folded and written again
         /// is Pending again; the checkpoint takes in every Pending key. The entries change in the fold's transaction, with the runs,
         /// and taking the fold back puts them back.</para>
@@ -1395,8 +1400,8 @@ namespace VerifiedXCore.Services
                             if (height > upTo) { done[s] = true; stopped = true; break; }
                             long rowWork;
                             var atKey = at.TryGetValue("k", out var listedKey) ? listedKey : at["id"];
-                            // Passed on its place: a row with an entry, or one whose key this epoch's folds folded already (a row
-                            // written again in every block is so folded once an epoch where it is met, whatever its size).
+                            // Passed on its place: a row with an entry, or one whose key this epoch's folds folded already (such a
+                            // row written again in every block is so folded where it is met once an epoch at most).
                             reads.Next(d);
                             if (later.FindById(LaterId(sources[s].Tag, at["id"], atKey, own)) != null
                                 || keptElements.FindById(ElementId(sources[s].Tag, atKey, own)) is { } e && e.TryGetValue("Folded", out var f) && f.IsInt64 && f.AsInt64 == through
@@ -1452,29 +1457,45 @@ namespace VerifiedXCore.Services
                     return (stoppedAt, false, work);
                 }
 
-                // What the rows passed so far weigh as they are now, beyond what passing them counted, when that is at most what is
-                // left (otherwise null): first those read when they were passed, then each other, read once more, until they are found
-                // to weigh more. Of the rows and not of what is kept of their last fold, which may be more or less: a block that
-                // fits is found to, and no other.
+                // Passing a row already paid part of its cost. Sum the remainder once per key, including
+                // rows taken directly under the same key. For a row skipped by its index entry, read the
+                // current weight. A previous fold's weight can be stale in either direction.
+                // Keep the weights only if the block fits, so Fold below can credit the same work.
+                var weighed = new SortedDictionary<(int Source, BsonValue Key), long>(Comparer<(int Source, BsonValue Key)>.Create((a, b) =>
+                    a.Source != b.Source ? a.Source.CompareTo(b.Source) : collations[a.Source].Compare(a.Key, b.Key)));
                 long? RestOfPassed(long left)
                 {
-                    var rest = passed.Sum(p => Math.Max(0, p.Weighs - p.Work));
+                    if (passed.Count == 0) return 0;
+                    var keys = new SortedDictionary<(int Source, BsonValue Key), (long Counted, long Weighs, bool Known)>(weighed.Comparer);
                     foreach (var (s, _, key, counted, weighs) in passed)
                     {
-                        if (rest > left) return null;
-                        if (weighs > 0) continue;
-                        reads.Next(sources[s].Db()!);
-                        var rows = RowsUnder(colls[s], sources[s].Tag, key);
+                        var k = keys.TryGetValue((s, key), out var was) ? was : (Counted: 0L, Weighs: 0L, Known: true);
+                        keys[(s, key)] = (k.Counted + counted, k.Weighs + weighs, k.Known && weighs > 0);
+                    }
+                    foreach (var (_, s, key, _, work) in written)
+                        if (keys.TryGetValue((s, key), out var k)) keys[(s, key)] = (k.Counted + work, k.Weighs + work, k.Known);
+                    var rest = keys.Values.Where(k => k.Known).Sum(k => Math.Max(0, k.Weighs - k.Counted));
+                    foreach (var (at, k) in keys)
+                    {
+                        if (rest > left) break;
+                        weighed[at] = k.Weighs;
+                        if (k.Known) continue;
+                        reads.Next(sources[at.Source].Db()!);
+                        var rows = RowsUnder(colls[at.Source], sources[at.Source].Tag, at.Key);
                         RowsChosenFromForTests += rows.Count;
                         var now = rows.Sum(WorkOf);
                         reads.Took(now);
-                        rest += Math.Max(0, now - counted);
+                        weighed[at] = now;
+                        rest += Math.Max(0, now - k.Counted);
                     }
-                    return rest > left ? null : rest;
+                    if (rest <= left) return rest;
+                    weighed.Clear();
+                    return null;
                 }
 
                 // The budget: the block before first. When all its rows fit, those passed counted as they weigh, they are all
-                // folded now, so such a block adds nothing to what is left, whatever its rows are and whatever is behind. When they
+                // folded now, so such a block adds nothing to what is left, whatever its rows are and whatever is behind; and what is
+                // behind, rows and Pending keys, gets a quarter of the budget at least, on top when the block leaves less. When they
                 // do not and rows are behind, its run goes back to where it had used three quarters of the budget; then the
                 // backlog, shared among its gaps, the earliest first, what one leaves going to the next; then the run of the block
                 // before again with what is left. So one large backlog neither holds back the rows written after it nor, behind
@@ -1492,9 +1513,15 @@ namespace VerifiedXCore.Services
                     spent += work;
                 }
                 var newest = regions.Count - 1;
-                Take(newest, FoldBudget, newest > 0 ? FoldBudget - Math.Max(1, FoldBudget / 4) : long.MaxValue);
+                long budget = FoldBudget;
+                var quarter = Math.Max(1, FoldBudget / 4);
+                Take(newest, budget, newest > 0 ? budget - quarter : long.MaxValue);
                 var foldedNow = 0;                                           // the rows passed that this fold folds all the same, the first ones
-                if (exhausted[newest] && RestOfPassed(FoldBudget - spent) is { } rest) (foldedNow, spent) = (passed.Count, spent + rest);
+                if (exhausted[newest] && RestOfPassed(budget - spent) is { } rest)
+                {
+                    (foldedNow, spent) = (passed.Count, spent + rest);
+                    budget = Math.Max(budget, spent + quarter);
+                }
                 else if (shared is { } back)
                 {
                     written.RemoveRange(back.Written, written.Count - back.Written);
@@ -1504,9 +1531,9 @@ namespace VerifiedXCore.Services
                 for (var r = 0; r < newest; r++)
                 {
                     var gapsLeft = newest - r;
-                    Take(r, (FoldBudget - spent + gapsLeft - 1) / gapsLeft);
+                    Take(r, (budget - spent + gapsLeft - 1) / gapsLeft);
                 }
-                Take(newest, FoldBudget - spent);
+                Take(newest, budget - spent);
                 RowsPassedForTests += passed.Count;
                 reads.End();                                                 // before the fold's own transaction begins
                 // A run whose gap is all folded is joined to the next.
@@ -1523,9 +1550,9 @@ namespace VerifiedXCore.Services
                 var readAfter = "";
                 List<BsonDocument> NextPending()
                 {
-                    if (spent >= FoldBudget) return new List<BsonDocument>();
+                    if (spent >= budget) return new List<BsonDocument>();
                     var page = later.Query().Where(BsonExpression.Create("Queue > @0", readAfter)).OrderBy("Queue")
-                        .Limit((int)Math.Max(1, (FoldBudget - spent) / (LargeRowWork + 1) + 1)).ToList();
+                        .Limit((int)Math.Max(1, (budget - spent) / (LargeRowWork + 1) + 1)).ToList();
                     RowsChosenFromForTests += page.Count;
                     if (page.Count > 0) readAfter = page[^1]["Queue"].AsString;
                     return page;
@@ -1608,7 +1635,9 @@ namespace VerifiedXCore.Services
                             byTag[s] = src = (Source(sdb, sources[s].Coll, tag), CheckpointCommitment.DefaultFields(tag, sdb));
                         }
                         var read = Fold(s, src.Coll, key, src.Defaults);
-                        spent += Math.Max(0, read - group[key].Charged);
+                        var charged = group[key].Charged;
+                        if (weighed.TryGetValue((s, key), out var whole)) charged = Math.Max(charged, whole);
+                        spent += Math.Max(0, read - charged);
                         group[key] = (group[key].Charged, true);
                     }
                     // The later entries, each change kept beside it for taking the fold back.
@@ -1646,7 +1675,7 @@ namespace VerifiedXCore.Services
                     {
                         foreach (var e in page)
                         {
-                            if (spent >= FoldBudget) break;
+                            if (spent >= budget) break;
                             if (passedNow.Contains(e["_id"].AsString)) continue;
                             var s = sources.FindIndex(x => x.Tag == e["Tag"].AsString);
                             if (s < 0) continue;
@@ -1660,7 +1689,7 @@ namespace VerifiedXCore.Services
                         var (s, rowId, key, counted, _) = passed[i];
                         var e = new BsonDocument { ["_id"] = LaterId(sources[s].Tag, rowId, key, own), ["Tag"] = sources[s].Tag, ["RowId"] = rowId, ["Key"] = key, ["Since"] = height };
                         if (i < foldedNow) { FoldPassed(s, e); continue; }
-                        if (spent < FoldBudget) { spent += Math.Max(0, FoldPassed(s, e) - counted); continue; }
+                        if (spent < budget) { spent += Math.Max(0, FoldPassed(s, e) - counted); continue; }
                         var state = later.FindById(e["_id"])?["State"].AsInt32 ?? LaterState.Idle;
                         if (state is LaterState.Pending or LaterState.PendingAgain) continue;          // Pending already
                         e["State"] = state == LaterState.Folded ? LaterState.PendingAgain : LaterState.Pending;

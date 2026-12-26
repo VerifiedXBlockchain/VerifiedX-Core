@@ -23,6 +23,14 @@ namespace VerifiedXCore.Tests
     {
         public CheckpointFittingBlocksTests(ITestOutputHelper output) : base(output) { }
 
+        private async Task<Applied> ApplyIncrementalCheckpoint(long height)
+        {
+            var builds = CheckpointAccumulator.BuiltWholeForTests;
+            var checkpoint = await ApplyCheckpoint(height);
+            Assert.Equal(builds, CheckpointAccumulator.BuiltWholeForTests);
+            return checkpoint;
+        }
+
         private static int Pending() => DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.LaterCollection).Count(BsonExpression.Create("State = 1 OR State = 3"));
 
         /// <summary>A contract with code that takes three bytes a character.</summary>
@@ -103,7 +111,7 @@ namespace VerifiedXCore.Tests
                 Assert.InRange(work, 1, CheckpointAccumulator.FoldBudget);
             }
             var taken = CheckpointAccumulator.LaterTakenInForTests;
-            var last = await ApplyCheckpoint(Gate + Epoch);
+            var last = await ApplyIncrementalCheckpoint(Gate + Epoch);
             taken = CheckpointAccumulator.LaterTakenInForTests - taken;
             Out.WriteLine($"waiting at most {waited:N0}; the checkpoint took in {taken:N0} waiting keys and listed {last.Listed:N0} rows");
             Assert.Equal((0, 0L, 0L), (waited, taken, last.Listed));
@@ -140,17 +148,17 @@ namespace VerifiedXCore.Tests
             Out.WriteLine($"{rows.Count} rows, {work:N0} units, budget {CheckpointAccumulator.FoldBudget:N0}: {start.Folded:N0} folded, {start.Chosen:N0} read to choose");
             Assert.Equal((rows.Count, 0), (CheckpointAccumulator.LaterFoldedForTests - folded, Pending()));
             for (var h = Gate + 6; h <= Gate + Epoch; h++) await Apply(h);
-            await ApplyCheckpoint(Gate + Epoch);
+            await ApplyIncrementalCheckpoint(Gate + Epoch);
         }
 
         /// <summary>
-        /// One block of three budgets, then blocks of 0.99 of a budget, their rows written twice: what is left after the start that
-        /// follows the large block does not grow to the end of the epoch.
+        /// One block of three budgets, then blocks of 0.99 of a budget, their rows written twice: they add nothing to what is left
+        /// after the start that follows the large block, and their starts clear it.
         /// </summary>
         [Fact]
-        public async Task AfterABlockThatDoesNotFit_BlocksThatFitAddNothingToWhatIsLeft()
+        public async Task AfterABlockThatDoesNotFit_BlocksThatFitClearWhatItLeft()
         {
-            const int sets = 8, blocks = 40;
+            const int sets = 8, blocks = 16;
             CheckpointAccumulator.FoldBudget /= 64;
             var characters = CharactersOf(25);
             var perBlock = (int)(CheckpointAccumulator.FoldBudget * 0.99 / 25);
@@ -173,15 +181,107 @@ namespace VerifiedXCore.Tests
                 Assert.InRange(WriteSet(h, $"set {h % sets}", perBlock), CheckpointAccumulator.FoldBudget * 97 / 100, CheckpointAccumulator.FoldBudget);
                 Assert.InRange((await Apply(h + 1)).Folded, perBlock, int.MaxValue);
             }
-            // Nothing is folded in the blocks between: the budget would take what is left.
+            // Nothing is folded in the blocks between: what was left would now be the checkpoint's.
             CheckpointAccumulator.FoldForTests = false;
             for (var h = Gate + 4 + blocks; h <= Gate + Epoch; h++) await Apply(h);
             CheckpointAccumulator.FoldForTests = null;
             var taken = CheckpointAccumulator.LaterTakenInForTests;
-            var last = await ApplyCheckpoint(Gate + Epoch);
+            var last = await ApplyIncrementalCheckpoint(Gate + Epoch);
             taken = CheckpointAccumulator.LaterTakenInForTests - taken;
             Out.WriteLine($"left after the large block {left:N0}; at the checkpoint {last.Listed + taken:N0}, {taken:N0} of them waiting");
-            Assert.InRange(last.Listed + taken, 1, left);
+            Assert.True(left > perBlock);
+            Assert.Equal(0, last.Listed + taken);
+        }
+
+        /// <summary>
+        /// One block of 200,000 small rows, then blocks of exactly the budget (both a sixteenth of full size): each start folds its
+        /// whole block and a quarter of the budget of the rows behind, 544 rows, so those are gone after as many starts as that takes.
+        /// The same, a 128th of full size, when what is behind is waiting keys. Then the starts fold their block alone, and nothing is left at the checkpoint.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task BlocksOfTheWholeBudget_LeaveAQuarterMoreForWhatIsBehind(bool waiting)
+        {
+            CheckpointAccumulator.FoldBudget /= waiting ? 128 : 16;
+            var budget = CheckpointAccumulator.FoldBudget;
+            var perBlock = budget / CheckpointAccumulator.RowUnit;
+            List<AccountStateTrei> Small(string name, int number) => Enumerable.Range(0, number).Select(i => new AccountStateTrei { Key = Address($"{name} {i}"), Balance = 1M, StateRoot = "root" }).ToList();
+            static int Unfolded() => DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.LaterCollection).Count(BsonExpression.Create("State = 1"));
+            await Apply(Gate + 1);
+            await Apply(Gate + 2);
+            long left, aStart;
+            if (waiting)
+            {
+                // Rows of 600 units met for the first time, passed for 91 each: more are passed than the start has budget to fold.
+                var large = Enumerable.Range(0, budget / 100).Select(i => Contract($"large {i}", CharactersOf(600))).ToList();
+                Assert.True(Write(Gate + 2, large) > 5 * budget);
+                await Apply(Gate + 3);
+                (left, aStart) = (Unfolded(), (budget / 4 + 599) / 600);
+            }
+            else
+            {
+                Assert.True(Write(Gate + 2, Small("large", 200_000 / 16)) > 5 * budget);
+                (left, aStart) = (200_000 / 16 - (await Apply(Gate + 3)).Folded, perBlock / 4);
+            }
+            Assert.True(left > 3 * aStart);
+            var starts = (left + aStart - 1) / aStart;
+            Out.WriteLine($"{left:N0} left after the large block, {aStart} a start: {starts} starts");
+            var set = Small("again", perBlock);
+            var h = Gate + 3;
+            for (var n = 1; n <= starts + 2; n++, h++)
+            {
+                foreach (var r in set) r.Balance = n + 1;
+                Assert.Equal(budget, Write(h, set));
+                var start = await Apply(h + 1);
+                var behind = Math.Min(aStart, Math.Max(0, left - (n - 1) * aStart));
+                Assert.Equal((n, perBlock + behind), (n, start.Folded));
+                if (waiting) Assert.Equal((n, Math.Max(0, left - n * aStart)), (n, (long)Unfolded()));
+            }
+            // Nothing is folded in the blocks between: what was left would now be the checkpoint's.
+            CheckpointAccumulator.FoldForTests = false;
+            for (h++; h <= Gate + Epoch; h++) await Apply(h);
+            CheckpointAccumulator.FoldForTests = null;
+            var taken = CheckpointAccumulator.LaterTakenInForTests;
+            var last = await ApplyIncrementalCheckpoint(Gate + Epoch);
+            Assert.Equal((0L, 0L), (last.Listed, CheckpointAccumulator.LaterTakenInForTests - taken));
+        }
+
+        /// <summary>
+        /// Contracts of two rows under one key, a small one and one of 600 units, all written again in a block of exactly the budget.
+        /// In the epoch they were folded in, both rows are passed; in the next, the small one is taken and the other passed. Each key
+        /// is weighed once, with both rows, so the block is found to fit and is folded whole.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task KeysOfTwoRows_AreWeighedOnce(bool nextEpoch)
+        {
+            const int keys = 30;
+            var characters = CharactersOf(600);
+            var rows = Enumerable.Range(0, keys).SelectMany(i => new[] { Contract($"row {i}", 1), Contract($"row {i}", characters) }).ToList();
+            await Apply(Gate + 1);
+            await Apply(Gate + 2);
+            Write(Gate + 2, rows);
+            await Apply(Gate + 3);
+            var h = Gate + 3;
+            if (nextEpoch)
+            {
+                while (h < Gate + Epoch) await Apply(++h);
+                await ApplyIncrementalCheckpoint(h);
+                h++; // The checkpoint was stored at the start of this block.
+            }
+            foreach (var r in rows) r.Nonce++;
+            var work = Write(h, rows);
+            CheckpointAccumulator.FoldBudget = (int)work;
+            var passed = CheckpointAccumulator.RowsPassedForTests;
+            var start = await Apply(h + 1);
+            passed = CheckpointAccumulator.RowsPassedForTests - passed;
+            Out.WriteLine($"{rows.Count} rows of {keys} keys, {work:N0} units: {passed} rows passed, {start.Folded} folds of a key; {Pending()} waiting");
+            Assert.Equal((nextEpoch ? keys : 2 * keys, 2 * keys, 0), (passed, start.Folded, Pending()));
+            var checkpoint = Gate + (nextEpoch ? 2 : 1) * Epoch;
+            for (var block = h + 2; block <= checkpoint; block++) await Apply(block);
+            await ApplyIncrementalCheckpoint(checkpoint);
         }
 
         /// <summary>
@@ -227,7 +327,7 @@ namespace VerifiedXCore.Tests
                 Assert.InRange(start.Chosen * 25, 1, 2 * (budget + heaviest));
             }
             for (var h = Gate + 6; h <= Gate + Epoch; h++) await Apply(h);
-            await ApplyCheckpoint(Gate + Epoch);
+            await ApplyIncrementalCheckpoint(Gate + Epoch);
         }
     }
 }
