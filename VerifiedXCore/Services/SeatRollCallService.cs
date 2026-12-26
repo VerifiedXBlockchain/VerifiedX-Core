@@ -387,7 +387,7 @@ namespace VerifiedXCore.Services
             if (VreeElection.TermStartAt(tipHeight) is not long term) return null;
             var countable = new Countable();
             var look = new Finality.VotingLook(Finality.NewestDueTarget(tipHeight));
-            var voters = new Dictionary<long, List<string>>();
+            var voters = new Dictionary<long, Finality.Quorum>();
             var heldBack = new List<long>();
             var hurried = orHurries ? Hurried(Finality.NewestDueTarget(tipHeight), final.Epoch, term) : new List<long>();
             foreach (var target in look.Targets.TakeWhile(t => Finality.VotingLook.OpensAt(t) >= term))
