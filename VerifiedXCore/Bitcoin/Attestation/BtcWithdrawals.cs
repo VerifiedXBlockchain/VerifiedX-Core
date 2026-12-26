@@ -692,7 +692,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                             waitedForByVault[row.SmartContractUID] = waitedFor =
                                 LowestRateWaitedFor(row.SmartContractUID, FixedWithdrawal.OfVault(row.SmartContractUID, db), vfxHeight);
                         if (waitedFor < row.FeeRate && CanWaitForTakeover(row, vfxHeight, ownScriptsByVault)) continue;
-                        if (CheckPaymentBeforeExpiry(row, vfxHeight, db)) { closed++; continue; }
+                        if (CheckPaymentBeforeRefund(row, vfxHeight, db)) { closed++; continue; }
                         Close(row, VaultWithdrawalState.Expired, vfxHeight, db, $"it could not be pinned within {VBTCWithdrawalRequest.EXPIRY_BLOCKS} blocks ({row.WaitingReason})");
                         closed++;
                     }
@@ -717,27 +717,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
         }
 
-        // A bounded report retry can leave a waiting row untouched. A payment kept since the
-        // request (including one kept later in the same block) may still have to be matched.
-        private static bool PaymentSinceRequest(VaultWithdrawalRow row, long height, LiteDatabase? db) =>
+        // A bounded report retry can leave a waiting row untouched. A change of backing can
+        // make an older payment sufficient. Use the same window as ClaimRememberedPayment.
+        private static bool HasRememberedPayment(VaultWithdrawalRow row, long height, LiteDatabase? db) =>
             height >= Globals.WithdrawalMatchBudgetHeight && height >= Globals.CoinsInValueOrderHeight
             && height >= Globals.VaultPinBudgetHeight && Matchable(row, height)
-            && BtcAttestStore.HasPaymentsSeenSince(row.SmartContractUID, Math.Max(Globals.WithdrawalMatchBudgetHeight, row.RequestVfxHeight), db);
+            && BtcAttestStore.HasPaymentsSeenSince(row.SmartContractUID, height - BtcAttestRules.RememberedPaymentBlocks, db);
 
-        // An unvisited row may expire before the periodic pass gets to it. Use the same allowance as
-        // for held closes. If there is no room, move it into that queue without refunding or pinning it.
-        private static bool CheckPaymentBeforeExpiry(VaultWithdrawalRow row, long height, LiteDatabase? db)
+        // True when a remembered payment settles the row or the check must wait. No refund in either case.
+        private static bool CheckPaymentBeforeRefund(VaultWithdrawalRow row, long height, LiteDatabase? db, bool cancel = false)
         {
-            if (!PaymentSinceRequest(row, height, db)) return false;
-            if (ClosesSpent(height, db))
-            {
-                NoteWaiting(row, PinBudgetWaitingReason, height, db);
-                return true;
-            }
+            if (!HasRememberedPayment(row, height, db)) return false;
             return ChargingCloses(() =>
             {
-                if (HeldForVaultTurn(row, height, db))
+                if (ClosesSpent(height, db) || (cancel && PinBudgetSpent(height, db)) || HeldForVaultTurn(row, height, db))
                 {
+                    if (cancel) row.CancelRequestedAtVfxHeight = height;
                     NoteWaiting(row, PinBudgetWaitingReason, height, db);
                     return true;
                 }
@@ -764,17 +759,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     // From Globals.WithdrawalMatchBudgetHeight a held row has not been matched to every payment Bitcoin shows for its
                     // vault (the block's budget held it back): one may pay it. Its cancel is only taken here, and it is closed at its
                     // vault's turn among the held rows, matched first (ResolveCancelTaken): settled if a payment pays it, else refunded.
-                    if (vfxHeight >= Globals.WithdrawalMatchBudgetHeight && (HeldSince(row) != null || PaymentSinceRequest(row, vfxHeight, db)))
+                    if (vfxHeight >= Globals.WithdrawalMatchBudgetHeight && HeldSince(row) != null)
                     {
-                        if (HeldSince(row) == null)
-                        {
-                            (row.WaitingReason, row.HeldSinceVfxHeight) = (PinBudgetWaitingReason, vfxHeight);
-                            EnterIfUnmarked(row, vfxHeight, db, save: false);
-                        }
                         row.CancelRequestedAtVfxHeight = vfxHeight;
                         BtcAttestStore.SaveWithdrawal(row, db);
                         return true;
                     }
+                    if (CheckPaymentBeforeRefund(row, vfxHeight, db, cancel: true)) return true;
                     Close(row, VaultWithdrawalState.Cancelled, vfxHeight, db, CancelledWhy);
                 }
             }
@@ -805,11 +796,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var height = (Globals.LastBlock?.Height ?? 0) + 1;
             if (height < Globals.WithdrawalMatchBudgetHeight) return "When it is mined the withdrawal is closed and its vBTC returned at once; no vote is held.";
-            var held = BtcVaultView.Row(scUID, requestHash) is { } row && row.State == VaultWithdrawalState.Waiting
-                && (HeldSince(row) != null || PaymentSinceRequest(row, height, null));
+            var held = BtcVaultView.Row(scUID, requestHash) is { } row && HeldSince(row) != null;
             return held
                 ? "This withdrawal is held back by its block's budget. When the cancel is mined it is taken, and the withdrawal is closed at its vault's turn among the held ones, a block or a few later: paid by the payment if Bitcoin already shows one for it, and then not refunded; otherwise its vBTC is returned in full. No vote is held."
-                : "When it is mined the withdrawal is closed and its vBTC returned at once, unless its block's budget has held it back by then: it is then closed at its vault's turn a block or a few later, paid instead of refunded if Bitcoin already shows a payment of it. No vote is held.";
+                : "When the cancel is mined, the node checks for a Bitcoin payment before returning the vBTC. A matching payment settles the withdrawal. If the check has to wait, the withdrawal is closed at its vault's turn. No vote is held.";
         }
 
         internal const string CancelTakenMessage = "This withdrawal's cancellation is already taken: it is closed at its vault's next turn, settled if Bitcoin shows a payment of it and refunded otherwise.";

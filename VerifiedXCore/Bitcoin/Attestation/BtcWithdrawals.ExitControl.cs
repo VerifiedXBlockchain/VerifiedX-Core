@@ -240,7 +240,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // is fixed on coins or signed from now on), and the exit is closed at its turn among the held rows, its waiting parts matched
             // first (ResolveExitCancel). Until then it stands, so the burn is not refunded (BridgeBurnRefundRules.HolderCancelledRefusal).
             if (vfxHeight >= Globals.WithdrawalMatchBudgetHeight && allParts.Any(p => p.State == VaultWithdrawalState.Waiting
-                && (HeldSince(p) != null || PaymentSinceRequest(p, vfxHeight, db))))
+                && (HeldSince(p) != null || HasRememberedPayment(p, vfxHeight, db))))
             {
                 foreach (var part in allParts.Where(p => p.State is VaultWithdrawalState.Waiting or VaultWithdrawalState.Pinned).OrderBy(p => p.Ref, StringComparer.Ordinal))
                 {
