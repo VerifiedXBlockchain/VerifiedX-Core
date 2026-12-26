@@ -917,9 +917,14 @@ namespace VerifiedXCore.Tests
             Assert.Equal(2, asked);
         }
 
-        /// <summary>Of four new seats two signed ahead of time and are away, and the list needs one of them. The one the draw takes first was ejected by evidence since: the other goes on.</summary>
-        [Fact]
-        public async Task ANewSeatThatWasEjected_DoesNotGoOnByWhatItSignedBefore()
+        /// <summary>
+        /// Of four new seats two signed ahead of time and are away, and the list needs one of them. The one the draw takes first was ejected by
+        /// evidence since: the other goes on. So it is where the ejected one runs and answers: it is not due to come on any more.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ANewSeatThatWasEjected_DoesNotGoOn(bool runs)
         {
             Set("SlashBurnHeight", Seats);
             var (honest, late) = (New(6), New(4));
@@ -927,16 +932,24 @@ namespace VerifiedXCore.Tests
             for (var day = 0; day < 4; day++) await NextChangePoint(honest.Concat(late.Take(day + 1)));
             var away = late.Take(2).ToList();
             await Loops(away, hours: 0);
-            Down(away);
             var (first, other) = (InDrawOrder(away)[0], InDrawOrder(away)[1]);
-            var bond = ValidatorBond.Row(first.Vfx)!;
+            Down(runs ? new[] { other } : away);
+            Assert.Contains(first.Base, Due().Add);
+            await Eject(first);
+            Assert.DoesNotContain(first.Base, Due().Add);
+            await Loops(honest, hours: 0);
+            Assert.Equal(Bases(late.Skip(2).Append(other)), _contract.Add);
+        }
+
+        /// <summary>Evidence in the block at the tip ejects <paramref name="v"/>.</summary>
+        private async Task Eject(V v)
+        {
+            var bond = ValidatorBond.Row(v.Vfx)!;
             bond.SlashedAtHeight = Tip;
             ValidatorBond.PutBack(bond, null);
             await Apply(Tip + 1);
             BaseSignerSetPolicy.ForgetEjections();
-            Assert.Contains(first.Base, BaseSignerSetPolicy.EjectionsAt(Tip).Keys);
-            await Loops(honest, hours: 0);
-            Assert.Equal(Bases(late.Skip(2).Append(other)), _contract.Add);
+            Assert.Contains(v.Base, BaseSignerSetPolicy.EjectionsAt(Tip).Keys);
         }
 
         /// <summary>What a new seat signed ahead of time no longer counts once it has asked to leave, though it is due to come on until the next change point.</summary>

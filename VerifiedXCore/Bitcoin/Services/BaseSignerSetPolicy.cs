@@ -353,6 +353,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <see cref="Globals.SeatSuspendedExitBlocks"/> at the latest, and goes then. One that is not in the number of seats meanwhile
         /// (<see cref="UncountedAt"/>) does not come on until it is again, and <see cref="BySignaturesV6"/> says when it makes room.
         /// </para>
+        /// A new seat that evidence has ejected since the change point (<see cref="EjectionsAt"/>) does not come on: it would only be taken off again.
         /// </summary>
         public static ChangeV6 ChangeTo(long changePoint, IEnumerable<string> target, IEnumerable<string> contract, string drawSeed,
             IEnumerable<string>? pendingRemoval = null, IReadOnlyDictionary<string, (string PublicKey, string IPAddress)>? contacts = null)
@@ -361,7 +362,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var have = new HashSet<string>(contract.Select(a => a.ToLowerInvariant()), StringComparer.Ordinal);
             var floor = FloorV6(changePoint);
             var uncounted = floor == null ? new List<string>() : UncountedAt(changePoint, contacts);
-            var adds = want.Except(have).Except(uncounted).OrderBy(a => a, StringComparer.Ordinal).ToList();
+            var adds = want.Except(have).Except(uncounted).Except(EjectionsAt(Globals.LastBlock?.Height ?? -1).Keys).OrderBy(a => a, StringComparer.Ordinal).ToList();
             var removes = have.Except(want).OrderBy(a => a, StringComparer.Ordinal).ToList();
             var alsoLeaving = (pendingRemoval ?? Enumerable.Empty<string>()).Select(a => (a ?? "").Trim().ToLowerInvariant()).Where(have.Contains).Distinct().ToList();
             // From the Base list rule a change keeps at least FloorV6 of the validators already on the contract, a pending
@@ -486,7 +487,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 IEnumerable<string>? pendingRemoval, IReadOnlyDictionary<string, (string PublicKey, string IPAddress)> contacts)
             {
                 if (FloorV6(change.ChangePoint) is not { } floor) return null;
-                var noRoomForAll = target.Select(Norm).Except(contract.Select(Norm)).Except(change.Uncounted).Count() + change.Leavers.Count > MaxChangeV6;
+                var ejected = EjectionsAt(Globals.LastBlock?.Height ?? -1).Keys;
+                var noRoomForAll = target.Select(Norm).Except(contract.Select(Norm)).Except(change.Uncounted).Except(ejected).Count() + change.Leavers.Count > MaxChangeV6;
                 var seats = SeatsAt(change.ChangePoint, contacts);
                 // What one signed ahead of time counts neither once it has asked to leave nor once evidence has ejected it.
                 var notAhead = VerifiedXCore.Services.ValidatorSeats.AllRows().Where(r => r.LeaveRequestedAtHeight > 0).Select(r => BaseOf(r.Address, contacts))
