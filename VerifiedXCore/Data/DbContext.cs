@@ -343,6 +343,8 @@ namespace VerifiedXCore.Data
                 // (Under these names an earlier build ordered texts of any characters: ChangeOrder.)
                 scTrei.DropIndex("OwnerByChange");
                 vaultLedger.DropIndex("HolderByChange");
+                // (The same keys by a longer text: SmartContractStateTrei.NamedIndexExpression. A changed text is refused under the old name.)
+                scTrei.DropIndex("NamedInLedger");
                 scTrei.EnsureIndex(SmartContractStateTrei.OwnerIndexName, SmartContractStateTrei.OwnerIndexExpression);
                 scTrei.EnsureIndex(SmartContractStateTrei.TokenOwnerIndexName, SmartContractStateTrei.TokenOwnerIndexExpression);
                 scTrei.EnsureIndex(SmartContractStateTrei.LedgerIndexName, SmartContractStateTrei.LedgerIndexExpression);
