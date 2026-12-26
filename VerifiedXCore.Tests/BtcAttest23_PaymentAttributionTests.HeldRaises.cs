@@ -178,6 +178,41 @@ namespace VerifiedXCore.Tests
             Assert.Single(SignedRequestCarry.Held());
         }
 
+        /// <summary>
+        /// The same release at the same rate is another Bitcoin transaction when the withdrawal has other coins on the new chain: the
+        /// signed one is still held then. Where the chain fixes the very transaction again, it is let go.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AHeldRelease_MinedAgain_IsLetGo_OnlyWhenItIsTheSameBitcoinTransaction(bool otherCoins)
+        {
+            using var node = new Resending();
+            var vault = await StoredChainWithAVaultTheValidatorsHold();
+            var slot = await Snapshot();
+            var request = await MineStored(RequestTx(vault.Uid, 0.0003M));
+            Assert.True(FrostSignedWithdrawalEvidence.Record(vault.Uid, request.Hash, Assert.Single(Row(request, vault.Uid).Pins).Txid, Array.Empty<string>()));
+            var release = await MineStored(Raise(vault.Uid, request.Hash, 40, release: true));
+            var signed = Row(request, vault.Uid).Pins.Single(p => p.IsRelease).Txid;
+            await Restore(slot);
+            SignedRequestCarry.Carried Held() => SignedRequestCarry.Held().Single(h => h.TxHash == release.Hash);
+            Assert.Equal(new[] { signed }, Held().ReleaseTxids);
+
+            if (otherCoins) await MineAndReport(Pay(vault.Script, 60_000));
+            await MineStored(request);
+            Assert.Contains(release.Hash, await SignedRequestCarry.ResubmitDueAsync());
+            await MineStored(release);
+            TransactionData.GetPool().DeleteAll();
+            Assert.Equal(!otherCoins, Row(request, vault.Uid).Pins.Single(p => p.IsRelease).Txid == signed);
+            await SignedRequestCarry.ResubmitDueAsync();
+            Assert.Equal(otherCoins, SignedRequestCarry.Held().Any(h => h.TxHash == release.Hash));
+
+            // Removed a second time, both transactions made for it are kept in mind.
+            if (!otherCoins) return;
+            SignedRequestCarry.Hold(new[] { new VfxBlock { Height = Tip, Transactions = new List<VfxTx> { release } } });
+            Assert.Equal(new[] { signed, Row(request, vault.Uid).Pins.Single(p => p.IsRelease).Txid }, Held().ReleaseTxids);
+        }
+
         private void HoldersWallet() =>
             AccountData.GetAccounts().InsertSafe(new Account { Address = _holder.Address, PublicKey = _holder.Pub, PrivateKey = "0" + _holder.Key.secret.ToString("x"), Balance = 100M });
 
