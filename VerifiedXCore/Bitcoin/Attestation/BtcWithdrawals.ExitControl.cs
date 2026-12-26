@@ -178,7 +178,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     row.CancelledAtHeight = height;
                     if (live) CancelExit(exit!, height, db);
                 }
-                row.LastModifiedHeight = StateWriteContext.StampHeight;
+                row.LastModifiedHeight = StateWriteContext.WriteHeight;
                 ExitControls(db).Upsert(row);
                 SCLogUtility.Log($"Bridge exit for burn {burn}: its holder asked for {(c.Action == RateAction ? $"a fee rate of {c.FeeRate} sat/vB" : "its cancellation")} at block {height}.", "BtcWithdrawals.ApplyExitControl()");
             }

@@ -601,7 +601,7 @@ namespace VerifiedXCore.Services
             Checkpoints(db).Upsert(new FinalityCheckpointRow
             {
                 Epoch = FirstEpoch, Hash = block.PrevHash ?? "", Justified = true, JustifiedBySource = FirstEpoch, JustifiedAtHeight = block.Height,
-                Final = true, FinalAtHeight = block.Height, LastModifiedHeight = StateWriteContext.StampHeight,
+                Final = true, FinalAtHeight = block.Height, LastModifiedHeight = StateWriteContext.WriteHeight,
             });
         }
 
@@ -709,7 +709,7 @@ namespace VerifiedXCore.Services
                     Id = $"{v.TargetEpoch}|{v.Voter}", Voter = v.Voter, SourceEpoch = v.SourceEpoch, SourceHash = v.SourceHash,
                     TargetEpoch = v.TargetEpoch, TargetHash = v.TargetHash, Commitment = v.TargetCommitment, Text = v.Text, Signature = c.Signature,
                     Counted = mine != null && string.Equals(mine, v.TargetCommitment, StringComparison.Ordinal),
-                    IncludedAtHeight = height, LastModifiedHeight = StateWriteContext.StampHeight,
+                    IncludedAtHeight = height, LastModifiedHeight = StateWriteContext.WriteHeight,
                 });
                 links.Add((v.SourceEpoch, v.TargetEpoch));
                 // From the enforce height a vote carried is a sign of life for the seat that cast it.
@@ -748,14 +748,14 @@ namespace VerifiedXCore.Services
                 targetRow.Justified = true;
                 targetRow.JustifiedBySource = source;
                 targetRow.JustifiedAtHeight = height;
-                targetRow.LastModifiedHeight = StateWriteContext.StampHeight;
+                targetRow.LastModifiedHeight = StateWriteContext.WriteHeight;
                 Checkpoints(db).Upsert(targetRow);
             }
             if (target == source + 1 && Checkpoints(db).FindById(source) is { Final: false } sourceRow)
             {
                 sourceRow.Final = true;
                 sourceRow.FinalAtHeight = height;
-                sourceRow.LastModifiedHeight = StateWriteContext.StampHeight;
+                sourceRow.LastModifiedHeight = StateWriteContext.WriteHeight;
                 Checkpoints(db).Upsert(sourceRow);
                 if (db == null) NoteFinal(FinalityVote.HeightOf(sourceRow.Epoch), sourceRow.Hash);
             }

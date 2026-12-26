@@ -164,7 +164,7 @@ namespace VerifiedXCore.Bitcoin.Models
             {
                 if (GetByBurnHash(rec.BaseBurnTxHash) != null)
                     return false;
-                rec.LastModifiedHeight = StateWriteContext.StampHeight;
+                rec.LastModifiedHeight = StateWriteContext.WriteHeight;
                 Attestation.GiveBackLocks.ExitWritten(rec.BaseBurnTxHash);
                 GetCollection().Insert(rec);
                 return true;
@@ -219,7 +219,7 @@ namespace VerifiedXCore.Bitcoin.Models
         {
             try
             {
-                rec.LastModifiedHeight = StateWriteContext.StampHeight;
+                rec.LastModifiedHeight = StateWriteContext.WriteHeight;
                 Attestation.GiveBackLocks.ExitWritten(rec.BaseBurnTxHash);
                 return GetCollection().Update(rec);
             }
@@ -240,7 +240,7 @@ namespace VerifiedXCore.Bitcoin.Models
                 if (r == null) return;
                 r.IsComplete = true;
                 r.BtcTxHash = btcTxHash;
-                r.LastModifiedHeight = StateWriteContext.StampHeight;
+                r.LastModifiedHeight = StateWriteContext.WriteHeight;
                 Attestation.GiveBackLocks.ExitWritten(r.BaseBurnTxHash);
                 c.Update(r);
             }

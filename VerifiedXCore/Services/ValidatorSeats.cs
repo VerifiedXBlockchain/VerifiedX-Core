@@ -328,7 +328,7 @@ namespace VerifiedXCore.Services
 
         private static void Save(ValidatorSeatRow row, LiteDatabase? db)
         {
-            row.LastModifiedHeight = StateWriteContext.StampHeight;
+            row.LastModifiedHeight = StateWriteContext.WriteHeight;
             Rows(db).Upsert(row);
         }
 
@@ -713,7 +713,7 @@ namespace VerifiedXCore.Services
                 addresses = members.Select(m => byAddress[m]).ToList();
             }
             var silent = height >= Globals.KeyHoldersBySeatHeight && named != null ? SilentForTheirKeys(rows, named, previous, height) : null;
-            Sets(db).Upsert(new SeatSetRow { ChangePointHeight = height, Members = members, Reference = reference, MemberAddresses = addresses, SilentMembers = silent, LastModifiedHeight = StateWriteContext.StampHeight });
+            Sets(db).Upsert(new SeatSetRow { ChangePointHeight = height, Members = members, Reference = reference, MemberAddresses = addresses, SilentMembers = silent, LastModifiedHeight = StateWriteContext.WriteHeight });
         }
 
         /// <summary>

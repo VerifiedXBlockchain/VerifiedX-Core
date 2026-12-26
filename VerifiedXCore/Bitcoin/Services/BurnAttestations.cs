@@ -216,7 +216,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 BurnHash = Hash(a.Claim.BurnHash), BurnType = a.Claim.BurnType, AmountSats = a.Claim.AmountSats,
                 Destination = a.Claim.Destination, Burner = (a.Claim.Burner ?? "").ToLowerInvariant(), MinPayoutSats = a.Claim.MinPayoutSats,
                 Epoch = a.Epoch, Signers = a.Signatures.Select(s => s.Signer).OrderBy(s => s, StringComparer.Ordinal).ToList(),
-                TransactionHash = tx.Hash ?? "", RecordedAtHeight = height, LastModifiedHeight = StateWriteContext.StampHeight,
+                TransactionHash = tx.Hash ?? "", RecordedAtHeight = height, LastModifiedHeight = StateWriteContext.WriteHeight,
                 BaseBlockNumber = height >= Globals.BaseBurnFloorHeight ? a.Claim.BaseBlockNumber : null,
             });
         }

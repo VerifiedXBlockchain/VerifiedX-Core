@@ -22,7 +22,7 @@ namespace VerifiedXCore.Extensions
     {
         private static AccountStateTrei Stamp(AccountStateTrei entity)
         {
-            entity.LastModifiedHeight = StateWriteContext.StampHeight;
+            entity.LastModifiedHeight = StateWriteContext.WriteHeight;
             return entity;
         }
 
@@ -30,20 +30,20 @@ namespace VerifiedXCore.Extensions
         // is written: at StatusHeight, which is the same block for a settlement made live and in a rebuild.
         private static SmartContractStateTrei Stamp(SmartContractStateTrei entity)
         {
-            entity.LastModifiedHeight = StateWriteContext.StampHeight;
+            entity.LastModifiedHeight = StateWriteContext.WriteHeight;
             entity.TokenDetails?.BoundText(StateWriteContext.StatusHeight);
             return entity;
         }
 
         private static ReserveTransactions Stamp(ReserveTransactions entity)
         {
-            entity.LastModifiedHeight = StateWriteContext.StampHeight;
+            entity.LastModifiedHeight = StateWriteContext.WriteHeight;
             return entity;
         }
 
         private static IEnumerable<ReserveTransactions> Stamp(IEnumerable<ReserveTransactions> entities)
         {
-            var h = StateWriteContext.StampHeight;
+            var h = StateWriteContext.WriteHeight;
             foreach (var e in entities)
             {
                 e.LastModifiedHeight = h;
@@ -64,7 +64,7 @@ namespace VerifiedXCore.Extensions
 
         private static IEnumerable<AccountStateTrei> Stamp(IEnumerable<AccountStateTrei> entities)
         {
-            var h = StateWriteContext.StampHeight;
+            var h = StateWriteContext.WriteHeight;
             foreach (var e in entities)
             {
                 e.LastModifiedHeight = h;
