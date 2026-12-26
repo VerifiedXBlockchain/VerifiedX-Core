@@ -309,6 +309,12 @@ namespace VerifiedXCore.Services
             public int RatifyNeeded => RatifyNeed(Electors.Count);
             public bool Dark => Electors.Count < MinElectors;
 
+            /// <summary>This epoch with its hash spelled as the caller did: who votes and who stands does not depend on it, a record built from the epoch names it as given.</summary>
+            internal ElectionEpoch SpelledAs(string epochHash) => string.Equals(epochHash, EpochHash, StringComparison.Ordinal) ? this : new ElectionEpoch
+            {
+                ChangeType = ChangeType, EpochHash = epochHash, Seed = Seed, Anchor = Anchor, BondHeight = BondHeight, Excluded = Excluded, Electors = Electors, Ranked = Ranked,
+            };
+
             /// <summary>
             /// The record of rung <paramref name="rung"/> as this node computes it. Under scheme 1 there is no other valid one;
             /// under scheme 2 it is the one passing over <paramref name="replaced"/> (<see cref="Composition"/>).
@@ -396,12 +402,17 @@ namespace VerifiedXCore.Services
         private sealed record CachedEpoch(string Key, long At, ElectionEpoch Epoch);
         /// <summary>
         /// The epochs computed last, newest first. A node is asked for more than one at a tip: the election open there, the
-        /// electorate it shows (a rounded height's), a caster's own reach set. With one kept, asking for two in turn computed each
-        /// again every time, from a row for every seat.
+        /// electorate it shows (a rounded height's), a caster's own reach set, and that of any block a record announced late may still
+        /// be carried after (MembershipChain.CarryWindowBlocks of them). With fewer kept, asking for them in turn computed each again
+        /// every time, from a row for every seat.
         /// </summary>
         private static volatile CachedEpoch[] _epochCache = Array.Empty<CachedEpoch>();
         private static readonly object _epochCacheLock = new();
-        private const int EpochsKept = 4;
+        private const int EpochsKept = 4 + MembershipChain.CarryWindowBlocks;
+        /// <summary>Held by the one that computes an epoch, so that those who ask for it meanwhile are given its answer.</summary>
+        private static readonly object _epochComputing = new();
+        /// <summary>The longest one of them waits: then it computes the epoch itself, so nothing ever stands still behind this lock.</summary>
+        private const int EpochWaitMilliseconds = 1_000;
         /// <summary>Seconds a computed epoch is reused: a signing tick and every collected signature read it.</summary>
         private const long EpochCacheSeconds = 30;
 
@@ -419,13 +430,27 @@ namespace VerifiedXCore.Services
             if (string.IsNullOrEmpty(seed) || anchor < 0)
                 return null;
             // With the state it is read from: a block is the tip before its state is applied, and seats and slashes are read as of the bond height.
+            // The hash in one spelling: a record may give its letters in either case, and the electorate is the same.
             var (takenBack, applied) = (StateData.TimesTakenBack, StateData.StateAppliedThrough);
-            var key = $"{changeType}|{epochHash}|{seed}|{anchor}|{bondHeight}|{CasterMembershipStore.ComputeCasterSetHash(excluded)}|{takenBack}|{Math.Min(applied, bondHeight)}";
-            var now = TimeUtil.GetTime();
-            var cached = Array.Find(_epochCache, e => e.Key == key && now - e.At < EpochCacheSeconds);
-            if (cached != null)
-                return cached.Epoch;
+            var key = $"{changeType}|{epochHash?.ToLowerInvariant()}|{seed}|{anchor}|{bondHeight}|{CasterMembershipStore.ComputeCasterSetHash(excluded)}|{takenBack}|{Math.Min(applied, bondHeight)}";
+            if (KeptEpoch(key) is { } kept) return kept.SpelledAs(epochHash!);
+            var alone = !VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.IsReadingAside && Monitor.TryEnter(_epochComputing, EpochWaitMilliseconds); // nothing read aside is kept
+            try
+            {
+                return KeptEpoch(key)?.SpelledAs(epochHash!) ?? ComputeEpoch(key, changeType, epochHash!, seed, anchor, bondHeight, excluded);
+            }
+            finally { if (alone) Monitor.Exit(_epochComputing); }
+        }
 
+        private static ElectionEpoch? KeptEpoch(string key)
+        {
+            var now = TimeUtil.GetTime();
+            return Array.Find(_epochCache, e => e.Key == key && now - e.At < EpochCacheSeconds)?.Epoch;
+        }
+
+        private static ElectionEpoch ComputeEpoch(string key, string changeType, string epochHash, string seed, long anchor, long bondHeight, HashSet<string> excluded)
+        {
+            var now = TimeUtil.GetTime();
             // The IP and key as of the bond height, for one that is still heartbeating; as of the anchor otherwise.
             var latest = VrfSeed.ActiveAt(bondHeight).Where(v => !string.IsNullOrEmpty(v.ValidatorAddress))
                 .GroupBy(v => v.ValidatorAddress, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
