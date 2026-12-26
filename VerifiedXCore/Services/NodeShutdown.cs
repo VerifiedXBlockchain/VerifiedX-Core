@@ -54,6 +54,7 @@ namespace VerifiedXCore.Services
         internal static Action? BeforeStoresCloseForTests;
         /// <summary>Test seam: runs once every store had its last checkpoint, before the mark.</summary>
         internal static Action? BeforeTheMarkForTests;
+        internal static Action? StoresClosedForTests;
 
         private static readonly object Gate = new();
         private static Task<bool>? _exit;
@@ -368,7 +369,11 @@ namespace VerifiedXCore.Services
                 if (!await EndSendsAsync(Left)) return NotClean("a transaction being sent was not recorded in time");
                 BeforeStoresCloseForTests?.Invoke();
 
-                var stores = Task.Factory.StartNew(() => CloseStores(Left()), TaskCreationOptions.LongRunning);
+                var stores = Task.Factory.StartNew(() =>
+                {
+                    try { return CloseStores(Left()); }
+                    finally { StoresClosedForTests?.Invoke(); }
+                }, TaskCreationOptions.LongRunning);
                 if (await Task.WhenAny(stores, Task.Delay(Left())) != stores)
                 {
                     if (Interlocked.CompareExchange(ref _verdict, 2, 0) == 0) return NotClean("the stores did not close in time");

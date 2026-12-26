@@ -472,7 +472,7 @@ namespace VerifiedXCore
                 {
                     // Both ways delete the blocks above: what this validator signed for in them is held first, or nothing is done.
                     var notHeld = rebuildStateRequested || SnapshotRestoreUtility.SlotFor(revertToHeight.Value) != null ? SnapshotRestoreUtility.NotHeldAbove(revertToHeight.Value) : null;
-                    var reverted = notHeld == null && await SnapshotRestoreUtility.TryRestoreAsync(revertToHeight.Value);
+                    var reverted = notHeld == null && await SnapshotRestoreUtility.TryRestoreAsync(revertToHeight.Value, askedByOperator: true);
                     if (notHeld != null)
                     {
                         Console.WriteLine($"[REVERT] REFUSED: the withdrawal requests and vault re-keys in the blocks above {revertToHeight.Value} that this validator signed for could not be saved ({notHeld}).");
@@ -490,8 +490,6 @@ namespace VerifiedXCore
                     else if (rebuildStateRequested)
                     {
                         Console.WriteLine($"[REVERT] No snapshot covers height {revertToHeight.Value} — rebuildstate passed, running full revert + genesis replay...");
-                        // What the blocks hold for this node's shares and signatures, before they go. If it cannot be held, nothing is removed.
-                        VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.HoldAbove(revertToHeight.Value);
                         StateTreiStatusService.SetRebuildStarted(); // before the blocks go: a crash from here on leaves the node stopped
 
                         var revertBlocks = Block.GetBlocks();

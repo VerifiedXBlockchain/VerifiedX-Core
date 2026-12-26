@@ -98,7 +98,8 @@ namespace VerifiedXCore.Utilities
         /// <param name="targetHeight">Chain height state should be restored to (inclusive).</param>
         /// <param name="manageFlags">If true, sets/restores Globals.IsResyncing + StopAllTimers.
         /// Pass false when the caller manages those flags itself.</param>
-        public static async Task<bool> TryRestoreAsync(long targetHeight, bool manageFlags = true)
+        /// <param name="askedByOperator">The operator asked for it: a record of the state that cannot be read is replaced with the state.</param>
+        public static async Task<bool> TryRestoreAsync(long targetHeight, bool manageFlags = true, bool askedByOperator = false)
         {
             using var stateWork = VerifiedXCore.Services.NodeShutdown.BeginStateWork(); // an exit waits for it, and none begins on the way out
             if (stateWork == null) return false;
@@ -110,6 +111,14 @@ namespace VerifiedXCore.Utilities
             if (BlockRollbackUtility.IsResetTreisRunning)
             {
                 Console.WriteLine("[SnapshotRestore] BLOCKED: ResetTreis is running.");
+                return false;
+            }
+
+            if (!askedByOperator && StateTreiStatusService.CannotBeRead())
+            {
+                // The state may be good, or its record hold a mark that leaves the choice to the operator.
+                Console.WriteLine("[SnapshotRestore] REFUSED: this node's record of its state cannot be read. Nothing was changed; 'revertblock=<height>' restores and 'rebuildstate' rebuilds the state without it.");
+                ErrorLogUtility.LogError($"[SnapshotRestore] The record of the state cannot be read; the restore to {targetHeight} is not started.", "SnapshotRestoreUtility.TryRestoreAsync");
                 return false;
             }
 

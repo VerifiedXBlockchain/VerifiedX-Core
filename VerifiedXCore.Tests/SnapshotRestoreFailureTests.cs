@@ -529,6 +529,61 @@ namespace VerifiedXCore.Tests
             Assert.True(StateTreiStatusService.IsSynced());
         }
 
+        /// <summary>
+        /// A record that cannot be read may hold a restore's stop: a rebuild over it has to find a block of every height, as one over that stop
+        /// has. A failure the chain itself causes strands no node after it either.
+        /// </summary>
+        [Theory]
+        [InlineData("every block", true)]
+        [InlineData("a block is missing", false)]
+        [InlineData("a transaction fails on every node", false)]
+        public async Task ARebuildOverARecordThatCannotBeRead_NeedsABlockOfEveryHeight(string store, bool rebuilt)
+        {
+            var missing = store == "a block is missing";
+            for (long h = 0; h <= 5; h++)
+            {
+                if (missing && h == 3) continue;
+                if (h != 4) { AddBlock(h); continue; }
+                BlockchainData.GetBlocks().InsertSafe(new Block
+                {
+                    Height = 4, Hash = "hash-4", PrevHash = "hash-3", StateRoot = "root-4", Timestamp = TimeUtil.GetTime(),
+                    Transactions = new List<Transaction> { new Transaction { Hash = "tx-4", FromAddress = "xA", ToAddress = "xB", Amount = 0M, TransactionType = TransactionType.TX, Timestamp = TimeUtil.GetTime() } },
+                });
+            }
+            StateTreiStatusService.SetFailed("Snapshot restore failed after wiping the state (restore to 5).");
+            StateTreiStatusService.SetRestoreDestroyed(true);
+            ProbationWhileRunningTests.DamageTheRecord();
+            ProbationWhileRunningTests.StartAgain();
+            if (store.StartsWith("a transaction"))
+                StateData.ApplyStepForTests = h => { if (h == 4) throw new ArgumentException("unreadable field"); }; // what the data causes, on every node
+            try { Assert.Equal(rebuilt, await BlockRollbackUtility.ResetTreis()); }
+            finally { StateData.ApplyStepForTests = null; }
+
+            Assert.Equal(rebuilt, StateTreiStatusService.IsSynced());
+            var status = StateTreiStatusService.GetStatus()!;
+            Assert.Equal((missing, missing), (status.RestoreDestroyed == true, status.RebuildInProgress == true));
+            SnapshotRestoreUtility.RecallStateDestroyed(); // the next start
+            Assert.Equal(missing, SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+        }
+
+        /// <summary>A rebuild of a destroyed state that replays every block, with failures the chain itself causes alone, lets the node go on at once.</summary>
+        [Fact]
+        public async Task ARebuildOfADestroyedState_WithFailuresTheChainCauses_LiftsTheStopAtOnce()
+        {
+            for (long h = 0; h <= 5; h++) AddBlock(h);
+            StateTreiStatusService.SetFailed("Snapshot restore failed after wiping the state (restore to 5).");
+            StateTreiStatusService.SetRestoreDestroyed(true);
+            SnapshotRestoreUtility.RecallStateDestroyed();
+            Assert.True(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+            StateData.ApplyStepForTests = h => { if (h == 4) throw new ArgumentException("unreadable field"); };
+            try { Assert.False(await BlockRollbackUtility.ResetTreis()); }
+            finally { StateData.ApplyStepForTests = null; }
+
+            Assert.False(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+            var status = StateTreiStatusService.GetStatus()!;
+            Assert.Equal((false, false, false), (status.IsSynced, status.RestoreDestroyed == true, status.RebuildInProgress == true));
+        }
+
         [Fact]
         public async Task ARebuildWhereATransactionHitsAStorageFault_DoesNotLiftTheStop()
         {

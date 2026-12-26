@@ -98,6 +98,43 @@ namespace VerifiedXCore.Services
             return status;
         }
 
+        /// <summary>
+        /// Whether nothing is known of what the stored record says: this process could never read it. A mark made meanwhile is tried to be
+        /// written first, which reads it. While it is so nothing is restored, and what the state is applied through stays open.
+        /// </summary>
+        internal static bool CannotBeRead()
+        {
+            var db = DbContext.DB_AccountStateTrei;
+            if (db == null) return false;
+            if (Held(db) is { Unread: true } made)
+                lock (_marking)
+                {
+                    try { if (ReferenceEquals(_held, made)) Write(made); }
+                    catch (Exception) { } // it stays held, and is tried again
+                }
+            if (Held(db) is { } held) return held.Unread;
+            Stored(db, out var unread);
+            return unread;
+        }
+
+        /// <summary>How long after a read of the record at the start that failed the next is made, in milliseconds. (Tests lower it.)</summary>
+        internal static int ReadAgainMs = 500;
+
+        /// <summary>At the start: a record that cannot be read is asked for a few times more, as the storage may fail for a moment alone.</summary>
+        internal static async Task WaitForTheRecordAsync()
+        {
+            for (var i = 0; i < 10 && CannotBeRead(); i++) await Task.Delay(ReadAgainMs);
+        }
+
+        /// <summary>
+        /// The start could not restore a state it had marked as failed (an improper stop), as the record cannot be read. Enough clean blocks
+        /// would lift that mark once it reads: the state counts as one that misses writes instead, until the next start restores it.
+        /// </summary>
+        internal static void KeepFailureForTheNextStart()
+        {
+            if (Held(DbContext.DB_AccountStateTrei) is { Status: { IsSynced: false } made }) SetIncompleteApply(made.LastFailureReason ?? "The state is marked as failed.");
+        }
+
         /// <summary>The state database is being closed: a read of it from here on fails, which says nothing of the record.</summary>
         internal static void NoteClosing(LiteDB.LiteDatabase? db)
         {
@@ -285,7 +322,8 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Marks a rebuild as started, durably and before anything is destroyed: IsSynced=false with
-        /// <see cref="StateTreiStatus.RebuildInProgress"/> set, keeping any restore stop. Only the rebuild's end clears it.
+        /// <see cref="StateTreiStatus.RebuildInProgress"/> set, keeping any restore stop. Only the rebuild's end clears it. A record that
+        /// cannot be read may hold one, and counts as one that does: the rebuild then has to find a block of every height.
         /// </summary>
         public static void SetRebuildStarted()
         {
@@ -300,7 +338,7 @@ namespace VerifiedXCore.Services
                     LastSyncedHeight = Globals.LastBlock?.Height ?? 0,
                     LastSyncTime = DateTime.UtcNow,
                     LastFailureReason = "A state rebuild started and did not complete.",
-                    RestoreDestroyed = GetStatus()?.RestoreDestroyed,
+                    RestoreDestroyed = CannotBeRead() ? true : GetStatus()?.RestoreDestroyed,
                     RebuildInProgress = true,
                 };
                 ReplaceRecord(db, status, StoreCheckpoint.RepairWait);
@@ -504,7 +542,8 @@ namespace VerifiedXCore.Services
         /// A rebuild ended with replay failures. With a fault of this node's own storage among them the rebuilt state is
         /// not the chain's, and replaying the same store again cannot repair it: the durable rebuild stop stays (no
         /// validation, no probation, no snapshot) and the operator is told to resync. Failures the chain itself causes
-        /// strand no node: the stop is lifted, and the node continues on probation as before.
+        /// strand no node: the stop is lifted, a restore's with it (every height was replayed), and the node continues on
+        /// probation as before.
         /// </summary>
         public static void EndRebuildWithFailures(string reason, bool nodeLocalFault)
         {
@@ -514,7 +553,8 @@ namespace VerifiedXCore.Services
                 ErrorLogUtility.LogError($"{reason} This node's storage failed during the rebuild: resync the node (a fresh block store), then run rebuildstate.", "StateTreiStatusService.EndRebuildWithFailures");
                 return;
             }
-            SetFailed(reason, status => status.RebuildInProgress = null);
+            SetFailed(reason, status => status.RebuildInProgress = status.RestoreDestroyed = null);
+            SnapshotRestoreUtility.ClearStateDestroyed();
         }
     }
 }
