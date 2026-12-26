@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using NBitcoin;
 using VerifiedXCore;
+using VerifiedXCore.Bitcoin.ElectrumX;
 using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Bitcoin.Services;
 using VerifiedXCore.Data;
@@ -39,6 +40,7 @@ namespace VerifiedXCore.Tests
 
         private readonly string _tempRoot;
         private readonly string? _priorCustomPath;
+        private readonly List<ClientSettings>? _priorServers = Globals.ClientSettings;
         private readonly Func<string, Task<BtcTxFacts?>> _priorLookup;
         private readonly Func<string, string?> _priorResolve;
         private readonly string _vault = "vault:" + Guid.NewGuid().ToString("N");
@@ -60,6 +62,7 @@ namespace VerifiedXCore.Tests
                 _asked.Add(txid);
                 return Task.FromResult(_chain.TryGetValue(txid, out var f) ? f : null); // unknown to every server: no answer
             };
+            Globals.ClientSettings = new List<ClientSettings> { new() { Host = "one.test", Port = 50002, UseSsl = true } };
             ResetForTests();
             DbContext.Initialize();
         }
@@ -71,6 +74,7 @@ namespace VerifiedXCore.Tests
             ResetForTests();
             try { DbContext.CloseDB(); } catch { }
             Globals.CustomPath = _priorCustomPath;
+            Globals.ClientSettings = _priorServers;
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
         }
 
@@ -129,7 +133,19 @@ namespace VerifiedXCore.Tests
             return hash;
         }
 
-        private Task<decimal?> NotCounted() => NotYetCountedAmountAsync(_vault, Height);
+        private Task<decimal?> NotCounted()
+        {
+            ServersHaveThem();
+            return NotYetCountedAmountAsync(_vault, Height);
+        }
+
+        /// <summary>Every server has what is mined in its own blocks. (Which has what is for CompletedWithdrawalReadingTests.)</summary>
+        private void ServersHaveThem()
+        {
+            foreach (var server in Globals.ClientSettings)
+                foreach (var (txid, facts) in _chain)
+                    if (facts is { Confirmations: > 0 }) Found(server.Label, txid, DateTime.MinValue, CacheAfterConfirmations, PutBacks);
+        }
 
         // ── The rule, through the production entry point ───────────────────────────────────────────────────
 
@@ -425,6 +441,7 @@ namespace VerifiedXCore.Tests
 
             // The real withdrawal, confirmed: counted, the full deposit stands.
             _chain[txid] = BuildFacts(tx, h => prev.TryGetValue(h, out var q) ? q : null, 6, Net);
+            ServersHaveThem();
             var real = await VbtcOwnerDeposit.CheckAsync(() => Deposit, 0.8M, false, false, _vault, Height);
             Assert.Equal(1.0M, real.DepositBalance);
 

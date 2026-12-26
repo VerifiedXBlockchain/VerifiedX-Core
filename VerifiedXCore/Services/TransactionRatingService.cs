@@ -287,7 +287,7 @@ namespace VerifiedXCore.Services
                 if (pool.Count() > 0)
                 {
                     var waiting = TransactionData.WaitingRows(pool, x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.DSTR);
-                    if (waiting.Count > 0)
+                    if (waiting.Any(x => !WaitingInVain.Is(x.WithoutData(), row => pool.FindById(row.Id)))) // one whose URL is taken by now fills no place
                     {
                         rating = TransactionRating.F; // Fail. you can only have 1 dec shop mempool item per address 
                     }
@@ -331,7 +331,7 @@ namespace VerifiedXCore.Services
                 if (pool.Count() > 0)
                 {
                     var waiting = TransactionData.WaitingRows(pool, x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.ADNR);
-                    if (waiting.Count > 0)
+                    if (waiting.Any(x => !WaitingInVain.Is(x.WithoutData(), row => pool.FindById(row.Id)))) // one whose name is taken by now fills no place
                     {
                         rating = TransactionRating.F; // Fail. you can only have 1 ADNR per address 
                     }

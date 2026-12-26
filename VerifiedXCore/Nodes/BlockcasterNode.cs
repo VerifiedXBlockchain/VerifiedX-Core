@@ -3709,17 +3709,11 @@ namespace VerifiedXCore.Nodes
                             var twSkipVerify = transaction.TransactionType == TransactionType.TKNZ_WD_OWNER ? true : false;
                             // Evidence refused for good costs the peer that relayed it (EvidenceAdmission).
                             using var evidenceVerdict = EvidenceAdmission.Watch();
-                            var txResult = !twSkipVerify ? await TransactionValidatorService.VerifyTX(transaction) : await TransactionValidatorService.VerifyTX(transaction, false, false, true);
-                            if (!txResult.Item1) EvidenceAdmission.PenaliseRelayer(ipAddress, transaction, evidenceVerdict, "BlockcasterNode.TxMessage()");
-                            if (txResult.Item1 == true)
+                            var received = await TransactionData.AdmitReceived(transaction, mempool, twSkipVerify);
+                            if (!received.Verified) EvidenceAdmission.PenaliseRelayer(ipAddress, transaction, evidenceVerdict, "BlockcasterNode.TxMessage()");
+                            if (received.Verified == true)
                             {
-                                var dblspndChk = await TransactionData.DoubleSpendReplayCheck(transaction);
-                                var isCraftedIntoBlock = await TransactionData.HasTxBeenCraftedIntoBlock(transaction);
-                                var rating = await TransactionRatingService.GetTransactionRating(transaction);
-                                transaction.TransactionRating = rating;
-
-                                if (dblspndChk == false && isCraftedIntoBlock == false && rating != TransactionRating.F
-                                    && MempoolEvictionUtility.TryAdmitAndInsert(transaction, mempool))
+                                if (received.Admitted)
                                 {
                                     _ = Broadcast("7777", data, "SendTxToMempoolVals");
 
@@ -3754,17 +3748,11 @@ namespace VerifiedXCore.Nodes
                         var twSkipVerify = transaction.TransactionType == TransactionType.TKNZ_WD_OWNER ? true : false;
                         // Evidence refused for good costs the peer that relayed it (EvidenceAdmission).
                         using var evidenceVerdict = EvidenceAdmission.Watch();
-                        var txResult = !twSkipVerify ? await TransactionValidatorService.VerifyTX(transaction) : await TransactionValidatorService.VerifyTX(transaction, false, false, true);
-                        if (!txResult.Item1) EvidenceAdmission.PenaliseRelayer(ipAddress, transaction, evidenceVerdict, "BlockcasterNode.TxMessage()");
-                        if (txResult.Item1 == true)
+                        var received = await TransactionData.AdmitReceived(transaction, mempool, twSkipVerify);
+                        if (!received.Verified) EvidenceAdmission.PenaliseRelayer(ipAddress, transaction, evidenceVerdict, "BlockcasterNode.TxMessage()");
+                        if (received.Verified == true)
                         {
-                            var dblspndChk = await TransactionData.DoubleSpendReplayCheck(transaction);
-                            var isCraftedIntoBlock = await TransactionData.HasTxBeenCraftedIntoBlock(transaction);
-                            var rating = await TransactionRatingService.GetTransactionRating(transaction);
-                            transaction.TransactionRating = rating;
-
-                            if (dblspndChk == false && isCraftedIntoBlock == false && rating != TransactionRating.F
-                                && MempoolEvictionUtility.TryAdmitAndInsert(transaction, mempool))
+                            if (received.Admitted)
                             {
                             }
                             else
