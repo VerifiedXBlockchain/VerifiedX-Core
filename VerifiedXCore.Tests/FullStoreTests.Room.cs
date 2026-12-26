@@ -93,6 +93,8 @@ namespace VerifiedXCore.Tests
             }
 
             public bool Answered => _open.Task.IsCompleted;
+            /// <summary>Whether its thread is held up by another's lock, or waits.</summary>
+            public bool HeldUp => (_thread.ThreadState & System.Threading.ThreadState.WaitSleepJoin) != 0;
             /// <summary>What came of it: null when it is open, or what it was refused with.</summary>
             public Exception? Outcome(int ms = 20_000) => _open.Task.Wait(ms) ? _open.Task.Result : new TimeoutException("still waiting");
             public void Dispose() { _end.Set(); _thread.Join(); }
@@ -332,6 +334,34 @@ namespace VerifiedXCore.Tests
             Assert.Null(other.Outcome());
             Assert.Equal(4, room.NowForTests.Waiting);
             many.ForEach(m => m.Dispose());
+        }
+
+        /// <summary>The places in the line are those of all stores together, also for requests that ask different stores at the same moment.</summary>
+        [Fact]
+        public void TheLineHasOneLimit_ForAllStores()
+        {
+            var stores = Enumerable.Range(0, 6).Select(_ => Fresh()).ToList();
+            (StoreRoom.MostOfRequests, StoreRoom.MostOfRequestsInAll, StoreRoom.MostWaiting, StoreRoom.RequestWaitMs) = (0, 0, 2, 60_000);
+            var asked = new List<Asked>();
+            int Waiting() => stores.Sum(s => s.Room.NowForTests.Waiting);
+            try
+            {
+                lock (typeof(StoreRoom).GetField("Crowd", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!)
+                {
+                    asked.AddRange(stores.Select((s, i) => new Asked("caller " + i, s.Rows)));
+                    Until(() => asked.All(a => a.HeldUp), "each asks its store"); // and goes on with the others, in the midst of asking
+                    Thread.Sleep(200);
+                }
+                Until(() => asked.Count(a => a.Answered) + Waiting() == 6, "each was refused or waits");
+                Assert.Equal(2, Waiting());
+            }
+            finally
+            {
+                StoreRoom.RequestWaitMs = 0;
+                asked.ForEach(a => { a.Outcome(); a.Dispose(); });
+            }
+            Assert.All(asked, a => Assert.True(StateData.IsStoreFull(a.Outcome())));
+            Assert.Equal(0, Waiting());
         }
 
         [Fact]

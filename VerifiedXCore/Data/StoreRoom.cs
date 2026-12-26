@@ -207,19 +207,28 @@ namespace VerifiedXCore.Data
             {
                 var inner = here.Rooms > 0;
                 if (_ofRequests < Most(inner || write)) Take(caller);
-                else if (write || here.Writes > 0 || !MayLineUp(caller) || !RequestsMayWait()) throw new NoRoom();
-                else
-                {
-                    _line.Add(waiting = new Waiting { Caller = caller, Inner = inner });
-                    Interlocked.Increment(ref _waiting);
-                }
+                else if (write || here.Writes > 0 || !RequestsMayWait() || !HasPlaceInLine(caller)) throw new NoRoom();
+                else _line.Add(waiting = new Waiting { Caller = caller, Inner = inner });
             }
             if (waiting != null) WaitFor(waiting);
             return new Room(this, caller, here, write);
         }
 
-        /// <summary>One caller's do not fill the line: one with none in it finds a place while there is any.</summary>
-        private bool MayLineUp(string caller) => _line.Count(w => w.Caller == caller) < MostWaiting - Volatile.Read(ref _waiting);
+        /// <summary>
+        /// Takes a place in the line, given back by <see cref="Leave(Waiting)"/>. One caller's do not fill it: one with none in it finds a
+        /// place while there is any. The places are those of all stores together, and each store asks under its own lock: looked up and
+        /// taken in one step, so that no two take the same.
+        /// </summary>
+        private bool HasPlaceInLine(string caller)
+        {
+            var ofCaller = _line.Count(w => w.Caller == caller);
+            while (true)
+            {
+                var waiting = Volatile.Read(ref _waiting);
+                if (ofCaller >= MostWaiting - waiting) return false;
+                if (Interlocked.CompareExchange(ref _waiting, waiting + 1, waiting) == waiting) return true;
+            }
+        }
 
         private void Take(string caller)
         {
