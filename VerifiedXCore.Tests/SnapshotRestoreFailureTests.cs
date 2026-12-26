@@ -286,6 +286,8 @@ namespace VerifiedXCore.Tests
             StateTreiStatusService.SetRebuildStarted();
             StateTreiStatusService.SetRestoreDestroyed(true);
             StateTreiStatusService.SetIncompleteApply("test");
+            // The old stops must already be on disk before the writer is held for the new record.
+            Assert.Null(StoreCheckpoint.AllOnDisk(StoreCheckpoint.DurableWait, StateSnapshotService.StateStores.Append(DbContext.DB)));
             var (priorDurable, files) = (StoreCheckpoint.DurableWait, "");
             StoreCheckpoint.DurableWait = TimeSpan.FromMilliseconds(200);
             Action? release = null;
