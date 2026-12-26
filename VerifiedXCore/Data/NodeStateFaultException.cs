@@ -31,6 +31,19 @@ namespace VerifiedXCore.Data
             /// </summary>
             public bool StoreWasFull { get; private set; }
 
+            /// <summary>
+            /// Whether a store's engine failed at a query. What a catch made of that is not kept either way before a block is taken: a
+            /// guard that passed by it may refuse the block on the other nodes. Not at a read of this node's own (<see cref="ReadingOwnRecord"/>).
+            /// </summary>
+            public bool StoreFailed { get; private set; }
+
+            internal void NoteStoreFailed()
+            {
+                if (_disposed) return;
+                StoreFailed = true;
+                _outer?.NoteStoreFailed();
+            }
+
             internal void Note(NodeStateFaultException fault)
             {
                 if (_disposed) return;
@@ -46,12 +59,27 @@ namespace VerifiedXCore.Data
             }
         }
 
+        [ThreadStatic] private static int _ownRecords;
+
+        /// <summary>
+        /// Until disposed, this thread reads what this node keeps for itself, in a reader that has an answer for when it cannot be read
+        /// which a node may go on with. What the engine throws there is then no reason to give no verdict (<see cref="Watch.StoreFailed"/>):
+        /// a damaged row stays damaged, and the node would take no block any more.
+        /// </summary>
+        internal static OwnRecord ReadingOwnRecord() => new(true);
+
+        internal readonly ref struct OwnRecord
+        {
+            internal OwnRecord(bool _) => _ownRecords++;
+            public void Dispose() => _ownRecords--;
+        }
+
         /// <summary>
         /// A stored row that no longer decodes throws, from LiteDB's mapper, what a transaction's own data throws (format, cast,
         /// overflow), and a rule's catch may answer for it before any classifier sees it. Every exception is announced on its
         /// thread before a catch runs: inside a watch, one thrown while the mapper decodes a stored document is noted as a
-        /// fault of this node there, so the verdict reached through it is known to be none. So is a query the store had no room for
-        /// (<see cref="StateData.IsStoreFull"/>), which says nothing about what was asked.
+        /// fault of this node there, so the verdict reached through it is known to be none. So is one the store's engine throws at a
+        /// query, and a query the store had no room for (<see cref="StateData.IsStoreFull"/>), which says nothing about what was asked.
         /// </summary>
         private static void OnFirstChance(object? sender, System.Runtime.ExceptionServices.FirstChanceExceptionEventArgs e)
         {
@@ -65,11 +93,15 @@ namespace VerifiedXCore.Data
                     _ = new NodeStateFaultException($"this node's store had no room for a query: {e.Exception.Message}", e.Exception);
                     return;
                 }
-                // What the mapper throws for a row it cannot build: a value that does not convert, or a shape that does not fit
-                // the class (a member missing, a projection's constructor not found).
-                if (e.Exception is not (FormatException or InvalidCastException or OverflowException or ArgumentException
-                    or MissingMemberException or NullReferenceException)) return;
-                if (!StateData.IsStoreDecodeFailure(new System.Diagnostics.StackTrace(false))) return;
+                // What the mapper throws for a row it cannot build (a value that does not convert, a shape that does not fit the
+                // class), and whatever the engine throws at a query, a failed read of the disk too. Both throw what is the
+                // runtime's or LiteDB's own; the stack, which costs more, is looked at for nothing else.
+                var library = e.Exception.GetType().Assembly;
+                if (library != typeof(Exception).Assembly && library != typeof(LiteDB.LiteException).Assembly) return;
+                var stack = new System.Diagnostics.StackTrace(1, false); // from what threw on, without this method
+                var failed = _ownRecords == 0 && StateData.IsStoreQueryFailure(e.Exception, stack);
+                if (!failed && !StateData.IsStoreDecodeFailure(stack)) return;
+                if (failed) Watch.Current.Value.NoteStoreFailed();
                 _ = new NodeStateFaultException($"a stored row could not be read on this node: {e.Exception.Message}", e.Exception);
             }
             catch (Exception) { }

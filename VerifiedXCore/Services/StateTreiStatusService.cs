@@ -51,6 +51,7 @@ namespace VerifiedXCore.Services
         {
             unread = false;
             var before = Volatile.Read(ref _lastRead);
+            using var own = NodeStateFaultException.ReadingOwnRecord();
             try
             {
                 var status = db.GetCollection<StateTreiStatus>(COLLECTION_NAME).FindOne(x => true);

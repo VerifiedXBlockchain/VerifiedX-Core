@@ -356,6 +356,7 @@ namespace VerifiedXCore.Services
         /// <summary>The height of the highest final checkpoint this node accepted on this chain, -1 for none, or null when it cannot be read.</summary>
         internal static long? AcceptedFinalHeight()
         {
+            using var own = NodeStateFaultException.ReadingOwnRecord();
             try
             {
                 if (AcceptedFinalReadFailsForTests) throw new IOException("test");
