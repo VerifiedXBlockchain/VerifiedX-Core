@@ -811,6 +811,17 @@ namespace VerifiedXCore.Services
         public const long VaultUidFreshSeconds = 7 * 24 * 60 * 60;
         /// <summary>The same for a vault the chain watches, from Globals.PathAuditRulesHeight: inside the look-back its Bitcoin is watched from.</summary>
         public const long WatchedVaultUidFreshSeconds = 12 * 60 * 60;
+        /// <summary>How far ahead of its creation a vault's UID may be dated (two clocks apart).</summary>
+        public const long VaultUidAheadSeconds = 60 * 60;
+
+        /// <summary>
+        /// The time a vault's UID ends in, when it was made; null when it ends in none. One reading for the chain's rule
+        /// (<see cref="VaultUidIsNew"/>), the validators that join the UID's key ceremony (FrostDkgAttestation.UidDatedAheadRefusal) and
+        /// those that keep the key's shares until no block takes the vault (FrostKeyBackupService.DeleteAbandonedKeyPackagesAsync).
+        /// </summary>
+        internal static long? VaultUidMadeAt(string? uid) =>
+            uid != null && uid.LastIndexOf(':') is >= 0 and var colon
+            && long.TryParse(uid.AsSpan(colon + 1), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var made) ? made : null;
 
         /// <summary>
         /// Burn() deletes a contract's state record. A vault's ledger is on that record, so burning a vault destroys
@@ -932,14 +943,13 @@ namespace VerifiedXCore.Services
             if (VBTCBridgeLockState.AnyOfVault(uid))
                 return again;
 
-            var colon = uid.LastIndexOf(':');
-            if (colon < 0 || !long.TryParse(uid.AsSpan(colon + 1), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var made))
+            if (VaultUidMadeAt(uid) is not { } made)
                 return "A vBTC V2 vault's UID ends in the time it was made (the UID the key ceremony ran under).";
             // From the height a vault's UID is made from its owner's address: a vault created under another's UID (one seen in
             // that owner's key ceremony, created first) made the owner's creation fail and its deposit address the creator's.
             if (height >= Globals.VaultUidBoundHeight && !VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.UidBoundTo(uid, tx.FromAddress))
                 return "A vBTC V2 vault's UID is made from its owner's address: this one was not made for the address creating the vault.";
-            if (made > tx.Timestamp + 3600 || made < tx.Timestamp - VaultUidFreshSeconds)
+            if (made > tx.Timestamp + VaultUidAheadSeconds || made < tx.Timestamp - VaultUidFreshSeconds)
                 return $"This vBTC V2 vault's UID was not made within the last {VaultUidFreshSeconds / 86400} days. Run the key ceremony again for a new vault.";
             if (height >= Globals.PathAuditRulesHeight)
             {
@@ -3575,8 +3585,8 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// How old a withdrawal request may be in a key holder's block. An automatic rewind reaches at most the oldest
-        /// snapshot (about a thousand blocks), and the validator that holds the request gives up after three days
-        /// (SignedRequestCarry.GiveUpSeconds): past this a signed request is as expired as any other transaction.
+        /// snapshot (about a thousand blocks), and the validator that holds the request tells its operator after three days
+        /// (SignedRequestCarry.ReportAfterSeconds): past this a signed request is as expired as any other transaction.
         /// </summary>
         public const long AgedRequestMaxAgeSeconds = 4 * 24 * 60 * 60;
 

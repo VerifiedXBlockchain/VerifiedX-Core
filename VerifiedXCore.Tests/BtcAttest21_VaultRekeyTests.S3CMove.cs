@@ -477,7 +477,7 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(1, SignedRequestCarry.Hold(new[] { new VfxBlock { Height = Tip, Hash = "removed", Transactions = new List<VfxTx> { earlier } } }));
                 var carried = DbContext.DB_vBTC.GetCollection<SignedRequestCarry.Carried>(SignedRequestCarry.CollectionName);
                 var row = carried.FindAll().Single();
-                row.HeldAt -= SignedRequestCarry.GiveUpSeconds + 60;                                         // held longer than the usual hold
+                row.HeldAt -= SignedRequestCarry.ReportAfterSeconds + 60;                                         // held longer than the usual hold
                 carried.Update(row);
 
                 Assert.Empty(await SignedRequestCarry.ResubmitDueAsync());

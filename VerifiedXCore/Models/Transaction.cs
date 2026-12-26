@@ -186,13 +186,6 @@ namespace VerifiedXCore.Models
         VBTC_V2_BRIDGE_EXIT_CONTROL = 54, // Sender-less: a Base burn's holder sets its exit's fee rate or cancels it, signed with the burning key (BtcWithdrawals.ExitControlRefusal, Globals.ExitHolderControlHeight)
     }
 
-    public enum ReserveTransactionType
-    {
-        Register,
-        Callback,
-        Recover
-    }
-
     public enum TransactionStatus
     {
         Pending,

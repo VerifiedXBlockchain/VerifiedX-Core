@@ -305,111 +305,21 @@ namespace VerifiedXCore.Services
             return rating;
         }
 
+        /// <summary>
+        /// A reserve calls a payment back once: a second CallBack() of a payment is rated F while one waits. No other call of a
+        /// reserve depends on its waiting ones. Which payment each of them calls back is read once while it waits
+        /// (SameBlockDebitGuard.WaitingReserveCalls), so the rating does not grow with what they carry.
+        /// </summary>
         private static async Task<TransactionRating> ReserveRating(Transaction tx)
         {
-            TransactionRating rating = TransactionRating.A;
+            var call = tx.Data != null ? JObject.Parse(tx.Data) : null;
+            if ((string?)call?["Function"] != "CallBack()")
+                return TransactionRating.A;
+
+            var callBack = SameBlockDebitGuard.CallBackOf(call["Hash"]?.ToObject<string>());
             var pool = TransactionData.GetPool();
-            var txData = tx.Data;
-            string? hash = null;
-            ReserveTransactionType? reserveType = null;
-            if (txData != null)
-            {
-                var jobj = JObject.Parse(txData);
-                if (jobj != null)
-                {
-                    var function = (string?)jobj["Function"];
-                    if (function != null)
-                    {
-                        if (function == "Register()")
-                        {
-                            reserveType = ReserveTransactionType.Register;
-                        }
-
-                        if (function == "CallBack()")
-                        {
-                            reserveType = ReserveTransactionType.Callback;
-                            hash = jobj["Hash"]?.ToObject<string>();
-                        }
-
-                        
-                        if (function == "Recover()")
-                        {
-                            reserveType = ReserveTransactionType.Recover;
-                        }
-                    }
-                }
-            }
-
-            if (pool != null)
-            {
-                if (pool.Count() > 0)
-                {
-                    // Only the sender's reserve transactions are read whole: their Data is compared below.
-                    var txs = TransactionData.WholeRows(pool, TransactionData.WaitingRows(pool, x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.RESERVE));
-                    if (txs.Count() > 0)
-                    {
-                        var dupFoundOrFail = false;
-                        foreach(var mTx in txs)
-                        {
-                            var mtxData = mTx.Data;
-                            if(mtxData != null)
-                            {
-                                var jobj = JObject.Parse(mtxData);
-                                if (jobj != null)
-                                {
-                                    var function = (string?)jobj["Function"];
-                                    if(function != null)
-                                    {
-                                        if (function == "CallBack()")
-                                        {
-                                            if (reserveType != ReserveTransactionType.Callback)
-                                                continue;
-
-                                            string? mHash = jobj["Hash"]?.ToObject<string>();
-                                            if (mHash == null)
-                                            {
-                                                dupFoundOrFail = true;
-                                                break;
-                                            }
-                                            if(mHash == hash)
-                                            {
-                                                dupFoundOrFail = true;
-                                                break;
-                                            }
-
-                                        }
-
-                                        if (function == "Register()")
-                                        {
-                                            if (reserveType != ReserveTransactionType.Register)
-                                                continue;
-                                        }
-
-                                        if (function == "Recover()")
-                                        {
-                                            if (reserveType != ReserveTransactionType.Recover)
-                                                continue;
-                                        }
-
-                                    }
-                                }
-                            }
-                            //scan for same callback hash
-                        }
-                        rating = dupFoundOrFail ? TransactionRating.F : TransactionRating.A; // Fail. you can only have 1 dec shop mempool item per address 
-                    }
-                    else
-                    {
-                        rating = TransactionRating.A;
-                    }
-                }
-                else
-                {
-                    rating = TransactionRating.A;
-                }
-            }
-
-            return rating;
+            return pool != null && TransactionData.WaitingRows(pool, x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.RESERVE)
+                .Any(waiting => SameBlockDebitGuard.WaitingReserveCalls.Of(waiting, pool).Contains(callBack)) ? TransactionRating.F : TransactionRating.A;
         }
 
         private static async Task<TransactionRating> ADNRRating(Transaction tx)
