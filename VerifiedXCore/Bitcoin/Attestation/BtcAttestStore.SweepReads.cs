@@ -1,0 +1,56 @@
+using LiteDB;
+using VerifiedXCore.Data;
+
+namespace VerifiedXCore.Bitcoin.Attestation
+{
+    public static partial class BtcAttestStore
+    {
+        internal static bool Watches(string? uid, LiteDatabase? db) =>
+            !string.IsNullOrEmpty(uid) && (db ?? Db).GetCollection<VaultDepositScriptRow>(Scripts).Exists(x => x.SmartContractUID == uid);
+
+        private const string GenerationExpression = VaultKeyExpression + " + '|' + FORMAT(IIF($.Generation = null, 0, $.Generation), 'D19')";
+
+        // The same ends as ScriptRowsForVault. The store only orders generations. Order the keys of
+        // that generation here, including keys from another branch and any tie on a single generation.
+        internal static (VaultDepositScriptRow? Key, bool Several) EndKey(string uid, bool newest, LiteDatabase? db)
+        {
+            var d = db ?? Db;
+            var prefix = VaultKeyOf(uid) + "|";
+            var rows = d.GetCollection<VaultDepositScriptRow>(Scripts).Query()
+                .Where(DbQuery.Between(GenerationExpression, prefix + D19(0), prefix + D19(int.MaxValue)));
+            var order = BsonExpression.Create(GenerationExpression);
+            var end = newest ? rows.OrderByDescending(order) : rows.OrderBy(order);
+            VaultDepositScriptRow? chosen = null;
+            var several = false;
+            foreach (var key in end.ToEnumerable())
+            {
+                if (string.IsNullOrEmpty(key.SmartContractUID) || d.Collation.Compare(key.SmartContractUID, uid) != 0) continue;
+                if (chosen == null) { chosen = key; continue; }
+                several = true;
+                if (key.Generation != chosen.Generation) break;
+                var compare = (key.SiblingOfScriptHex == null).CompareTo(chosen.SiblingOfScriptHex == null);
+                if (compare == 0) compare = string.CompareOrdinal(key.ScriptHex, chosen.ScriptHex);
+                if (newest ? compare > 0 : compare < 0) chosen = key;
+            }
+            return (chosen, several);
+        }
+
+        // As FreeCoinsWorth at SweepFeeRate. Put the script between the vault and a final digit, so two
+        // ranges can leave out the whole current key without looking up any replaced key that holds nothing.
+        private const string SweepCoinsExpression =
+            "IIF($.FreeOf = null OR $.ValueSats <= 575, '', IIF(LENGTH($.FreeOf) <= 200, $.FreeOf, '|long')"
+            + " + '|' + IIF($.ScriptHex = null, '0', '1' + IIF(LENGTH($.ScriptHex) <= 200, $.ScriptHex, '|long')) + '|1')";
+
+        internal static IEnumerable<VaultCoinRow> SweepCoins(string uid, string? staying, LiteDatabase? db)
+        {
+            var coins = (db ?? Db).GetCollection<VaultCoinRow>(Coins);
+            var prefix = VaultKeyOf(uid) + "|";
+            IEnumerable<VaultCoinRow> Between(string low, string high) =>
+                coins.Find(DbQuery.Between(SweepCoinsExpression, prefix + low, prefix + high))
+                    .Where(c => c.Status == VaultCoinStatus.Unspent && c.SmartContractUID == uid);
+            if (staying == null || staying.Length > 200) return Between("0", "2");
+            var skip = "1" + staying + "|";
+            return Between("0", skip + "0").Concat(Between(skip + "2", "2"));
+        }
+    }
+}

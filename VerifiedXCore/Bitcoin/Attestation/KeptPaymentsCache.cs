@@ -51,6 +51,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public string? ReportHash, ClaimedByRef;
             public bool Dropped;
             public int WholeOutputCount;
+            public long WholeItems;
             public PackedOutputs Outputs = null!;
             public string TxKey = "";
         }
@@ -91,7 +92,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             internal static KeptSet Of(List<PackedPayment> payments) => new()
             {
                 Payments = payments, PaymentCount = payments.Count,
-                Items = payments.Sum(p => (long)p.WholeOutputCount + (p.Inputs != null ? p.Inputs.Length / 36 : p.OddInputs!.Count)),
+                Items = payments.Sum(p => p.WholeItems),
             };
         }
 
@@ -300,7 +301,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (OffForTests || store == null || string.IsNullOrEmpty(scUID))
             {
                 Interlocked.Increment(ref _storeReads);
-                return KeptSet.Of(BtcAttestStore.EachPaymentSeenSince(scUID, seenFrom, db).Select(w => Pack(ViewOf(w), store, share: false)).ToList());
+                return KeptSet.Of(BtcAttestStore.EachPaymentSeenSince(scUID, seenFrom, db).Select(w => Pack(w, store, share: false)).ToList());
             }
             var key = KeyOf(store, scUID);
             long writes;
@@ -350,7 +351,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var heldForBlock = true;
             foreach (var whole in BtcAttestStore.EachPaymentSeenSince(scUID, seenFrom, db))
             {
-                var one = Pack(ViewOf(whole), store, share: false);
+                var one = Pack(whole, store, share: false);
                 bytes += BytesOf(one) + one.Outputs.Bytes;
                 packed.Add(one);
                 if (!heldForBlock) continue;
@@ -629,7 +630,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>One payment read from the store, packed as a set holds it: what matching reads of it, held by nobody.</summary>
-        internal static PackedPayment PackOne(VaultPaymentRow whole, LiteDatabase store) => Pack(ViewOf(whole), store, share: false);
+        internal static PackedPayment PackOne(VaultPaymentRow whole, LiteDatabase store) => Pack(whole, store, share: false);
 
         /// <summary>
         /// A claim made through a view (BtcWithdrawals.ClaimKept): made on the packed payment it came from too, so the views made of it
@@ -657,10 +658,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             foreach (var whole in BtcAttestStore.EachPaymentChangedSince(scUID, afterHeight, seenFrom, db))
             {
                 count++;
-                items += (whole.Outputs?.Count ?? 0) + (whole.Inputs?.Count ?? 0);
+                items += BtcAttestStore.PaymentItems(whole);
                 unitsRead = count + (items + BtcWithdrawals.OutputsPerUnit - 1) / BtcWithdrawals.OutputsPerUnit;
                 if (unitsRead > mostUnits) { unitsRead = mostUnits + 1; return null; }
-                payments.Add(Pack(ViewOf(whole), store!, share: false));
+                payments.Add(Pack(whole, store!, share: false));
             }
             return KeptSet.Of(payments);
         }
@@ -780,14 +781,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
             foreach (var payment in gone.Payments) Release(payment);
         }
 
-        private static PackedPayment Pack(VaultPaymentRow view, LiteDatabase store, bool share = true)
+        private static PackedPayment Pack(VaultPaymentRow whole, LiteDatabase store, bool share = true)
         {
+            var view = ViewOf(whole);
             var payment = new PackedPayment
             {
                 Id = view.Id, Txid = view.Txid, SmartContractUID = view.SmartContractUID, InputSats = view.InputSats, BitcoinHeight = view.BitcoinHeight,
                 SeenAtVfxHeight = view.SeenAtVfxHeight, ReportHash = view.ReportHash, ReportTimestamp = view.ReportTimestamp, ClaimedByRef = view.ClaimedByRef,
                 Dropped = view.Dropped, LastModifiedHeight = view.LastModifiedHeight, WholeOutputCount = view.WholeOutputCount ?? view.Outputs.Count,
-                TxKey = TxKey(store, view.Txid),
+                TxKey = TxKey(store, view.Txid), WholeItems = BtcAttestStore.PaymentItems(whole),
             };
             var inputs = new byte[36 * view.Inputs.Count];
             for (var i = 0; i < view.Inputs.Count && inputs != null; i++)
@@ -911,8 +913,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var scripts = new List<string>();
             foreach (var output in whole.Outputs)
             {
-                if (output.Sats >= BtcCanonicalWithdrawal.DustSats) { outputs.Add(output); continue; }
-                var script = output.ScriptHex ?? "";
+                // A longer script is neither a withdrawal address nor a vault key. Keep the sats and place of
+                // every such output. The empty script cannot match a destination. The stored row stays whole.
+                var longScript = output.ScriptHex?.Length > BtcAttestStore.AddressScriptChars;
+                if (output.Sats >= BtcCanonicalWithdrawal.DustSats)
+                {
+                    outputs.Add(longScript ? new BtcTxOutput { ScriptHex = "", Sats = output.Sats } : output);
+                    continue;
+                }
+                var script = longScript ? "" : output.ScriptHex ?? "";
                 if (!underDust.ContainsKey(script)) { underDust[script] = 0; scripts.Add(script); }
                 underDust[script] += output.Sats;
             }

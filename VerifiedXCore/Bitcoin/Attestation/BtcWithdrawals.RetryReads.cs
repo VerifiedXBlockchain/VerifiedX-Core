@@ -680,8 +680,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (_pinBudget == null || _retryReads == null) return;
             // With the vaults whose free coins are counted, and dropped with them; no contract's id begins so.
             if (!(_chargedVaults ??= new HashSet<string>(StringComparer.Ordinal)).Add("figures|" + scUID)) return;
-            var keys = vfxHeight >= Globals.WithdrawalMatchBudgetHeight ? BtcAttestStore.ScriptRowCountForVault(scUID, db) / KeyRowsPerUnit : 0;
-            ChargePinWork(vfxHeight, PinVaultCharge + keys);
+            ChargeVaultKeys(scUID, vfxHeight, db);
+            ChargePinWork(vfxHeight, PinVaultCharge);
+        }
+
+        // Count once in the same interval as the figures. A request can read the keys before it needs the figures.
+        private static void ChargeVaultKeys(string scUID, long vfxHeight, LiteDatabase? db)
+        {
+            if (vfxHeight < Globals.WithdrawalMatchBudgetHeight || _pinBudget == null || _retryReads == null) return;
+            if (!(_chargedVaults ??= new HashSet<string>(StringComparer.Ordinal)).Add("keys|" + scUID)) return;
+            ChargePinWork(vfxHeight, BtcAttestStore.ScriptRowCountForVault(scUID, db) / KeyRowsPerUnit);
         }
 
         /// <summary>From Globals.WithdrawalMatchBudgetHeight: how many of a vault's key rows its figures' read counts as one (<see cref="ChargeVaultRead"/>).</summary>

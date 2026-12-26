@@ -569,11 +569,45 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // Each vault's figures, coins and payments are read once for its rows (RetryReadsOnce), not once per row.
             using (RetryReadsOnce(db))
                 foreach (var vault in vaults)
+                {
+                    if (MatchBudgeted(vfxHeight, db))
+                    {
+                        RetryReportPageByPage(vault, vfxHeight, db);
+                        continue;
+                    }
                     foreach (var waiting in InTurn(BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Waiting, db).Where(w => w.IsBridgeExit || w.RequestVfxHeight != vfxHeight)))
                     {
                         BeginRowReads();
                         TryPin(waiting, vfxHeight, db);
                     }
+                }
+        }
+
+        // From WithdrawalMatchBudgetHeight, leave the rest untouched for the regular retry pass. Close the
+        // reader before writing. A row first given a tag during this report can move ahead of the cursor.
+        private static void RetryReportPageByPage(string vault, long vfxHeight, LiteDatabase? db)
+        {
+            const int page = 32;
+            var visited = new HashSet<string>(StringComparer.Ordinal);
+            string? after = null;
+            while (!MatchSpent(vault, vfxHeight, db))
+            {
+                var rows = BtcAttestStore.ReportRetryPage(vault, after, page, db);
+                foreach (var (waiting, order) in rows)
+                {
+                    after = order;
+                    if (!visited.Add(waiting.Ref)) continue;
+                    if (waiting.IsBridgeExit || waiting.RequestVfxHeight != vfxHeight)
+                    {
+                        BeginRowReads();
+                        TryPin(waiting, vfxHeight, db);
+                    }
+                    // Even a row passed over or given up before matching took a read.
+                    ChargeMatch(vault, 1);
+                    if (MatchSpent(vault, vfxHeight, db)) return;
+                }
+                if (rows.Count < page) return;
+            }
         }
 
         /// <summary>The order waiting withdrawals are tried in: higher fee rate, then older, then by reference.</summary>
@@ -786,7 +820,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // From the height a row whose matching the budget had room for is tried in full, though its own matching spent the rest
             // (its charge alone can be more than a block's budget): otherwise it is matched in every block and never tried.
             var triedInFull = MatchBudgeted(vfxHeight, db) && !MatchSpent(row.SmartContractUID, vfxHeight, db);
-            if (ClaimRememberedPayment(row, vfxHeight, db, ref figure)) return true; // paid already, by a transaction the chain had not seen a request for
+            // Matching and the two checks below it read the keys even when this request never reaches coin selection.
+            // The row that had room at entry finishes its match even if its own keys spend the last unit.
+            if (triedInFull) ChargeVaultKeys(row.SmartContractUID, vfxHeight, db);
+            if (ClaimRememberedPayment(row, vfxHeight, db, ref figure, evenIfSpent: triedInFull)) return true; // paid already, by a transaction the chain had not seen a request for
             // Not fixed on a key that cannot sign any more (plan 8.8): pinned, it could be neither paid nor given up; waiting,
             // it expires and its requester is refunded.
             if (CannotSignRead(row.SmartContractUID, db) is { } cannotSign) // once per pass

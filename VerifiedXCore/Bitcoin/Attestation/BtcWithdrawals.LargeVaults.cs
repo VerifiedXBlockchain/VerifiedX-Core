@@ -487,7 +487,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static void ForgetLargeVaultReads() => (_changedReads, _largeAnswers) = (null, null);
 
         private static long PaymentUnits(VaultPaymentRow payment) =>
-            1 + ((payment.Outputs?.Count ?? 0) + (long)(payment.Inputs?.Count ?? 0) + OutputsPerUnit - 1) / OutputsPerUnit;
+            1 + (BtcAttestStore.PaymentItems(payment) + OutputsPerUnit - 1) / OutputsPerUnit;
 
         /// <summary>
         /// The vault's kept payments in the window that pay a key the vault has had since a mark counted <paramref name="markKeys"/> keys, whenever

@@ -26,7 +26,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // fails to answer is another matter and is not swallowed: answering "not watched" would hand a watched
             // vault to the earlier rules for that one call, which take the block producer's word for its balance.
             if (db == null && DbContext.DB_BtcAttest == null) return false;
-            return (db == null ? VaultKeyCheckReads.CurrentKey(scUID) : BtcAttestStore.ScriptRowForVault(scUID, db)) != null; // once per vault in a check
+            return BtcAttestStore.Watches(scUID, db);
         }
 
         /// <summary>

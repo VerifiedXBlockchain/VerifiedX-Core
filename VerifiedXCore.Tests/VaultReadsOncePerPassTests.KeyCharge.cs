@@ -13,7 +13,7 @@ namespace VerifiedXCore.Tests
     /// </summary>
     public partial class VaultReadsOncePerPassTests
     {
-        private async Task<long> UsedByATryOnAVaultOf(int keyRows, bool fromTheHeight)
+        private async Task<long> UsedByATryOnAVaultOf(int keyRows, bool fromTheHeight, bool own = false)
         {
             await Start();
             BudgetFrom(fromTheHeight);
@@ -35,14 +35,31 @@ namespace VerifiedXCore.Tests
             }
             Assert.Equal(Math.Max(keyRows, rows.Count), BtcAttestStore.ScriptRowsForVault(vault.Uid).Count);
             while ((Tip + 1) % BtcAttestRules.TakeRetryBlocks != 0) await Apply(Tip + 1);
+            var reference = $"{Guid.NewGuid():N}|{vault.Uid}";
             BtcAttestStore.SaveWithdrawal(new VaultWithdrawalRow
             {
-                Ref = $"{Guid.NewGuid():N}|{vault.Uid}", SmartContractUID = vault.Uid, RequestHash = Guid.NewGuid().ToString("N"), Requester = Signers[0].Address,
+                Ref = reference, SmartContractUID = vault.Uid, RequestHash = Guid.NewGuid().ToString("N"), Requester = Signers[0].Address,
                 AmountSats = 50_000_000, FeeRate = 5, RequestVfxHeight = Tip, State = VaultWithdrawalState.Waiting, WaitingReason = "coins",
-                DestinationScriptHex = "0014" + new string('d', 40),
+                DestinationScriptHex = own ? current.ScriptHex : "0014" + new string('d', 40),
             });
             await Apply(Tip + 1); // a 30th block: the row is tried
+            if (own) Assert.Contains("an address of vault", BtcAttestStore.Withdrawal(reference)!.WaitingReason);
             return BtcWithdrawals.PinBudgetUsedForTests;
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ATryThatStopsAtItsOwnDestination_CountsKeysBeforeChoosingCoins(bool fromTheHeight)
+        {
+            var prior = BudgetHeights();
+            try
+            {
+                var few = await UsedByATryOnAVaultOf(1, fromTheHeight, own: true);
+                var many = await UsedByATryOnAVaultOf(401, fromTheHeight, own: true);
+                Assert.Equal(fromTheHeight ? 400 / BtcWithdrawals.KeyRowsPerUnit : 0L, many - few);
+            }
+            finally { RestoreBudgetHeights(prior); }
         }
 
         [Theory]

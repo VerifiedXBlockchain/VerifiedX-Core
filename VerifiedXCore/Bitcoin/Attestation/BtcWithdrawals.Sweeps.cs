@@ -215,11 +215,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         private static long ReadSweepFeesAhead(string scUID, LiteDatabase? db, long vfxHeight)
         {
-            var keys = BtcAttestStore.ScriptRowsForVault(scUID, db);
-            if (keys.Count == 0) return 0;
-            var current = keys[^1];
+            var (current, several) = BtcAttestStore.EndKey(scUID, newest: true, db);
+            if (current == null) return 0;
             var currentDue = current.RekeyDueSinceVfxHeight > 0;
-            if (keys.Count < 2 && !currentDue) return 0;
+            if (!several && !currentDue) return 0;
             long fees = 0;
             // From VaultAccountingV3Height at the most a sweep of those coins can be fixed or raised to: SweepMaxFeeRate, or
             // BtcCanonicalWithdrawal.MaxFeeRate for a key one of whose coins an exit part holds (a sweep outbids a stuck exit
@@ -252,7 +251,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (coin == null) return null;
                 var script = coin.ScriptHex ?? "\0" + coin.SmartContractUID;   // a coin with no script is its vault's first key's
                 if (!keyOfScript.TryGetValue(script, out var key))
-                    keyOfScript[script] = key = BtcAttestStore.ScriptRowOfCoin(coin, db);
+                    keyOfScript[script] = key = coin.ScriptHex == null
+                        ? BtcAttestStore.EndKey(coin.SmartContractUID, newest: false, db).Key
+                        : BtcAttestStore.ScriptRowOfCoin(coin, db);
                 return key;
             }
             var payments = new List<FixedWithdrawal>();
@@ -310,12 +311,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var movableOnly = vfxHeight >= Globals.SweepAndStepAgreeHeight;
             // Only those worth their input, of the keys that move; below that height the order they come in counts, so all are read.
             var free = movableOnly
-                ? keys.Where(Moves).SelectMany(k => BtcAttestStore.FreeCoinsWorth(scUID, k.ScriptHex, withScriptless: k.ScriptHex == keys[0].ScriptHex, 115 * SweepFeeRate / 2 + 1, db))
+                ? BtcAttestStore.SweepCoins(scUID, Moves(current) ? null : current.ScriptHex, db)
                 : BtcAttestStore.FreeCoinsOf(scUID, db);
             foreach (var coin in free)
             {
                 if (fixedFor.Contains(coin.Outpoint) || !BtcCanonicalWithdrawal.WorthItsInput(coin.ValueSats, SweepFeeRate)) continue;
                 var key = KeyOf(coin);
+                // FreeCoinsWorth used to be asked with this vault's scripts, compared as written.
+                if (movableOnly && key != null && ((coin.ScriptHex != null && key.ScriptHex != coin.ScriptHex)
+                    || (db ?? BtcAttestStore.Db).Collation.Compare(key.SmartContractUID, scUID) != 0)) continue;
                 if (Moves(key))
                     Add(key!.ScriptHex, coin.ValueSats);
             }

@@ -15,7 +15,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public const string PaymentSizes = "btc_vault_payment_sizes";
         internal const long SizeBucketBlocks = 1_000;
-        private const string SizesBuiltMarker = "~built";
+        // An earlier sum counted the outputs without their script lengths. Rebuild those sums from the whole rows.
+        private const string SizesBuiltMarker = "~builtWithScriptLengths";
 
         internal sealed class PaymentSizeRow
         {

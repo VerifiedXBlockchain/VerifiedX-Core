@@ -602,9 +602,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             scripts.EnsureIndex(x => x.LastModifiedHeight);
             scripts.EnsureIndex(x => x.KeyUID);
             scripts.EnsureIndex(x => x.RetiredAtVfxHeight);
+            try { scripts.EnsureIndex("VaultGeneration", GenerationExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Vault generation index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             var coins = db.GetCollection<VaultCoinRow>(Coins);
             coins.EnsureIndex(x => x.SmartContractUID);
             coins.EnsureIndex(x => x.FreeOf);
+            try { coins.EnsureIndex("SweepCoins", SweepCoinsExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Vault sweep coin index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             coins.EnsureIndex(x => x.CreatedInHeight);
             coins.EnsureIndex(x => x.SpentInHeight);
             coins.EnsureIndex(x => x.SpentByTxid); // a change coin's inputs: the coins its transaction spent
@@ -658,6 +662,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             try { withdrawals.EnsureIndex(PassIndexName, PassIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal pass index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             // The waiting rows in the order a 30th block's retry tries them in: it reads as many as it can try.
+            try { withdrawals.EnsureIndex("ReportRetryOrder", ReportRetryExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Report retry order index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             try { withdrawals.EnsureIndex(RetryOrderIndexName, RetryOrderIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal retry order index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             // The rows fixed on coins whose values are not on them yet: noted at a block's start without reading every fixed row.
@@ -1450,6 +1456,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
             + " + '|' + FORMAT($.RequestVfxHeight, 'D19') + '|' + " + TagEndExpression + ", '')";
         internal const string RetryOrderIndexName = "RetryOrderTag";
 
+        // A Bitcoin report retries one vault at a time, in fee order without putting exit parts first.
+        private const string ReportRetryExpression = "IIF($.State = 'Waiting', " + VaultKeyExpression
+            + " + '|' + FORMAT(1000000000000000 - $.FeeRate, 'D19') + '|' + FORMAT($.RequestVfxHeight, 'D19') + '|' + " + TagEndExpression + ", '')";
+
+        internal static List<(VaultWithdrawalRow Row, string Order)> ReportRetryPage(string vault, string? after, int most, LiteDatabase? db)
+        {
+            var d = db ?? Db;
+            var prefix = VaultKeyOf(vault) + "|";
+            var from = prefix + (after == null ? D19(0) : IndexKeyAt(after, 2));
+            var to = AboveAll(prefix + D19(long.MaxValue) + "|" + D19(long.MaxValue));
+            (string Index, string Order)? Place(VaultWithdrawalRow row) =>
+                row.State == VaultWithdrawalState.Waiting && d.Collation.Compare(row.SmartContractUID, vault) == 0
+                ? Keys(D19(1_000_000_000_000_000 - row.FeeRate) + "|" + D19(row.RequestVfxHeight), row.OrderTag, row.Ref) : null;
+            return InKeyOrder(d.GetCollection<VaultWithdrawalRow>(Withdrawals), ReportRetryExpression, from, to,
+                    Place, after, () => Interlocked.Increment(ref _waitingRowsRead), r => VaultKeyOf(r.SmartContractUID) + "|" + Place(r)!.Value.Index)
+                .Take(most).Select(r => (r, Place(r)!.Value.Order)).ToList();
+        }
+
         /// <summary>Tests only: how many waiting rows were read in the retry's order (<see cref="WaitingInRetryOrder"/>).</summary>
         internal static long WaitingRowsReadForTests => Interlocked.Read(ref _waitingRowsRead);
         private static long _waitingRowsRead;
@@ -1800,7 +1824,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal const string PaymentSeenIndexName = "PaymentVaultSeen";
 
         /// <summary>How many outputs and coins a kept payment holds as stored (the vaults' sums, <see cref="PaymentSizes"/>).</summary>
-        private static long PaymentItems(VaultPaymentRow row) => (row.Outputs?.Count ?? 0) + (row.Inputs?.Count ?? 0);
+        // Count a coin or output once, including an address script. Each further 32 bytes of script, or part of
+        // them, counts as another item. Use the whole outputs, even when the matching view keeps just their amounts.
+        internal static long PaymentItems(VaultPaymentRow row)
+        {
+            long items = row.Inputs?.Count ?? 0;
+            if (row.Outputs != null)
+                foreach (var output in row.Outputs)
+                {
+                    var chars = output.ScriptHex?.Length ?? 0;
+                    items += 1 + (Math.Max(0L, chars - AddressScriptChars) + 63) / 64;
+                }
+            return items;
+        }
+
+        // Up to a 40-byte witness program, with its version and length. Two hex characters per byte.
+        internal const int AddressScriptChars = 2 * (2 + 40);
 
         /// <summary>Every kept payment's vault, when it was seen and how many outputs and coins it holds: what the vaults' sums are built from.</summary>
         private static IEnumerable<(string Vault, long SeenAt, long Items)> EachPaymentSize(LiteDatabase d) =>

@@ -1038,7 +1038,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// What reading a vault's kept payments counts for the vault's share of the block's budget (<see cref="ChargeMatch"/>): one for
-        /// each payment, and one for each <see cref="OutputsPerUnit"/> of their outputs and coins, as all of them are read, however
+        /// each payment, and one for each <see cref="OutputsPerUnit"/> items (outputs, coins and extra script bytes), however
         /// many. A read larger than the share spends it, and the vault's rows after it wait for the next block (MatchHeldBack);
         /// another vault's rows are not held back by it.
         /// </summary>
