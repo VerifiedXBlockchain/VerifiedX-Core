@@ -239,18 +239,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
         [HttpGet("GetBitcoinTXList/{includeTokens?}")]
         public async Task<string> GetBitcoinTXList(bool? includeTokens)
         {
-            List<BitcoinTransaction>? btcList = null;
-            if(includeTokens == false)
-            {
-                var tokenizeList = await TokenizedBitcoin.GetTokenizedList();
-                if(tokenizeList?.Count() != 0)
-                {
-                    var addressList = tokenizeList.Select(x => x.DepositAddress).ToList();
-                    btcList = BitcoinTransaction.GetAllTXs(addressList);
-                }
-            }
-
-            btcList = BitcoinTransaction.GetAllTXs();
+            // This answer has always returned the full transaction list.
+            var btcList = BitcoinTransaction.GetAllTXs();
 
             if (btcList?.Count() == 0)
                 return JsonConvert.SerializeObject(new { Success = true, Message = $"No TXs Found." });
@@ -650,9 +640,10 @@ namespace VerifiedXCore.Bitcoin.Controllers
         /// </summary>
         /// <returns></returns>
         [HttpGet("GetTokenizedBTCList")]
-        public async Task<string> GetTokenizedBTCList()
+        public async Task<string> GetTokenizedBTCList([FromQuery] long after = 0)
         {
-            var tknzList = TokenizedBitcoin.GetTokenizedList();
+            var tknzList = TokenizedBitcoin.GetTokenizedList(after, out var next);
+            if (next != null) Response.Headers["X-Next"] = next.ToString();
             return JsonConvert.SerializeObject(new { Success = true, Message = "If no tokenized elements TokenizedList will be 'NULL'", TokenizedList = tknzList });
         }
 

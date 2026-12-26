@@ -84,19 +84,34 @@ namespace VerifiedXCore.Bitcoin.Models
             return null;
         }
 
-        public static List<VBTCContractV2>? GetAllContracts()
+        /// <summary>Only the ids for startup and cleanup. Close each read before a caller can delete a record or await work.</summary>
+        internal static IEnumerable<string> ContractUids()
         {
-            var contracts = GetDb();
-            if (contracts != null)
+            long after = 0;
+            var records = GetDb();
+            if (records == null) yield break;
+            var last = records.Query().OrderByDescending(x => x.Id).Select(x => new { x.Id }).FirstOrDefault()?.Id ?? 0;
+            while (after < last)
             {
-                var contractList = contracts.FindAll().ToList();
-                if (contractList.Any())
+                var from = after;
+                var page = records.Query().Where(x => x.Id > from).OrderBy(x => x.Id)
+                    .Select(x => new { x.Id, x.SmartContractUID }).Limit(WalletRecordPage.Size).ToList();
+                if (page.Count == 0) yield break;
+                foreach (var row in page)
                 {
-                    return contractList;
+                    if (row.Id > last) yield break;
+                    after = row.Id;
+                    yield return row.SmartContractUID;
                 }
             }
+        }
 
-            return null;
+        /// <summary>The scan can outlive an ownership change. Write only the balance of the same deposit address.</summary>
+        internal static void SaveScannedBalance(VBTCContractV2 record)
+        {
+            var (id, uid, deposit, balance) = (record.Id, record.SmartContractUID, record.DepositAddress, record.Balance);
+            UpdateFields(x => new VBTCContractV2 { Balance = balance },
+                x => x.Id == id && x.SmartContractUID == uid && x.DepositAddress == deposit);
         }
 
         public static List<VBTCContractV2>? GetContractsByOwner(string ownerAddress)

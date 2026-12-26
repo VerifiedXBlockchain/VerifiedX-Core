@@ -350,13 +350,9 @@ namespace VerifiedXCore.Bitcoin
                     }
 
                     //Tokenized Address Check
-                    // Read one record at a time, keeping only what this check uses (not the token's name and description).
-                    var tokenizeList = TokenizedBitcoin.GetDb()?.FindAll()
-                        .Select(r => new TokenizedBitcoin { Id = r.Id, SmartContractUID = r.SmartContractUID, RBXAddress = r.RBXAddress, DepositAddress = r.DepositAddress?.Length <= 128 ? r.DepositAddress : null, Balance = r.Balance }) // longer is no Bitcoin address
-                        .ToList();
-                    if(tokenizeList != null && tokenizeList?.Count() != 0)
+                    if (TokenizedBitcoin.GetDb() is { } tokens)
                     {
-                        foreach (var address in tokenizeList)
+                        foreach (var address in TokenizedBitcoin.Deposits(tokens))
                         {
                             if(address.DepositAddress != null)
                             {

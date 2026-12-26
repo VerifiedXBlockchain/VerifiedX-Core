@@ -289,6 +289,22 @@ namespace VerifiedXCore.Models
             return owned.Count > 0 ? OneByOne(owned).Where(contract => contract.OwnerAddress == address) : null; // not one that has changed hands since
         }
 
+        /// <summary>Read at most one page of the owner's contracts. The ordered index supplies only ids ahead of those reads.</summary>
+        internal static IEnumerable<SmartContractStateTrei> GetSmartContractsOwnedByAddress(string address, long after, out long? next)
+        {
+            // The owner index is in change order. Keep only this page's lowest ids, in the wallet's usual order.
+            var ids = new SortedSet<long>();
+            var more = false;
+            foreach (var id in OwnedIds(address))
+            {
+                if (id <= after || !ids.Add(id) || ids.Count <= WalletRecordPage.Size) continue;
+                ids.Remove(ids.Max);
+                more = true;
+            }
+            next = more ? ids.Max : null;
+            return OneByOne(ids).Where(contract => contract.OwnerAddress == address);
+        }
+
         /// <summary>
         /// The address's contracts and those whose ledger names it, in the order they were made: an answer that ends before the last goes on
         /// in a later one, with the id of the contract it got to as <paramref name="after"/>. Only the ids are found ahead. Each contract is read
@@ -300,10 +316,12 @@ namespace VerifiedXCore.Models
                 .Select(id => (id, GetSCST()?.FindById(id) is { } c && (c.OwnerAddress == address || VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Names(c, address)) ? c : null));
 
         /// <summary>The ids of the contracts <paramref name="address"/> owns.</summary>
-        private static List<long> OwnedBy(string address) =>
+        private static List<long> OwnedBy(string address) => OwnedIds(address).Distinct().OrderBy(id => id).ToList();
+
+        private static IEnumerable<long> OwnedIds(string address) =>
             ChangeOrder.After(GetSCST, OwnerIndexExpression, address, "", q => q.Select(x => new { x.Id, x.OwnerAddress, x.LastModifiedHeight }),
                     c => ChangeOrder.Key(c.OwnerAddress, c.LastModifiedHeight, ChangeOrder.Number(c.Id)))
-                .Where(c => c.Row.OwnerAddress == address).Select(c => c.Row.Id).Distinct().OrderBy(id => id).ToList();
+                .Where(c => c.Row.OwnerAddress == address).Select(c => c.Row.Id);
 
         /// <summary>
         /// The ids of the contracts whose ledger names <paramref name="address"/>, found by the index of the holders, and, until all ledgers have

@@ -32,9 +32,14 @@ namespace VerifiedXCore.Controllers
         }
 
         [HttpGet("api/nfts/{address}")]
-        public IActionResult GetNFTs(string address)
+        public IActionResult GetNFTs(string address, [FromQuery] long after = 0)
         {
-            try { return Ok(WalletVfxService.GetNFTs(address)); }
+            try
+            {
+                var records = WalletVfxService.GetNFTs(address, after, out var next);
+                if (next != null) Response.Headers["X-Next"] = next.ToString();
+                return Ok(records);
+            }
             catch (Exception ex) { return StatusCode(500, new { error = ApiErrorText.For(ex) }); }
         }
 

@@ -1022,15 +1022,13 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 if (!allAddresses.Any()) return;
 
-                foreach (var address in allAddresses)
+                var owners = allAddresses.ToHashSet(StringComparer.Ordinal);
+                var records = VBTCContractV2.GetDb();
+                foreach (var id in VerifiedXCore.Data.WalletRecordPage.ScanIds(records))
                 {
-                    var contracts = VBTCContractV2.GetContractsByOwner(address);
-                    if (contracts == null || !contracts.Any()) continue;
-
-                    foreach (var contract in contracts)
-                    {
-                        await ScanSingleContractBalance(contract);
-                    }
+                    var record = records.FindById(id);
+                    if (record != null && owners.Contains(record.OwnerAddress))
+                        await ScanSingleContractBalance(record);
                 }
             }
             catch (Exception ex)
@@ -1057,7 +1055,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (contract.Balance != attested)
                     {
                         contract.Balance = attested;
-                        VBTCContractV2.UpdateContract(contract);
+                        VBTCContractV2.SaveScannedBalance(contract);
                     }
                     return attested;
                 }
@@ -1089,7 +1087,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (contract.Balance != btcBalance)
                 {
                     contract.Balance = btcBalance;
-                    VBTCContractV2.UpdateContract(contract);
+                    VBTCContractV2.SaveScannedBalance(contract);
                     SCLogUtility.Log($"Updated vBTC V2 balance for {contract.SmartContractUID}: {btcBalance} BTC", 
                         "VBTCService.ScanSingleContractBalance()");
                 }
