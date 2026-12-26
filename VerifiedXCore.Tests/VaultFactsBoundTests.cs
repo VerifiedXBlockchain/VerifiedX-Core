@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
 using VerifiedXCore.Bitcoin.Services;
+using VerifiedXCore.Bitcoin.FROST;
 using VerifiedXCore.Data;
 using VerifiedXCore.EllipticCurve;
 using VerifiedXCore.Extensions;
@@ -93,7 +94,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public void AChainViewAnswersAnOlderLongListExactlyWithoutRetainingIt()
+        public void AChainViewReturnsAnOlderLongListExactlyFromItsCompactCopy()
         {
             var listed = Enumerable.Range(0, VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.MaxParticipants + 1)
                 .Select(i => Holders[i % Holders.Length]).ToList();
@@ -117,16 +118,40 @@ namespace VerifiedXCore.Tests
                 var uid = StoreVault(Holders, proof: text);
                 var first = VBTCChainView.GetVault(uid)!.Feature;
                 Assert.Equal(text, first.DKGProof);
-                Assert.Equal(0, VBTCChainView.KeptViewBytesForTests());
+                Assert.InRange(VBTCChainView.KeptViewBytesForTests(), 1L, 8_192L);
+                Assert.NotSame(first, VBTCChainView.GetVault(uid)!.Feature);
                 Assert.Equal(text, VBTCChainView.GetVault(uid)!.Feature.DKGProof);
 
-                var small = Enumerable.Range(0, 12).Select(_ => StoreVault(Holders)).ToList();
+                var small = Enumerable.Range(0, 32).Select(_ => StoreVault(Holders)).ToList();
+                var oldest = VBTCChainView.GetVault(small[0])!.Feature;
                 foreach (var id in small)
                 {
                     Assert.Equal(Holders, VBTCChainView.GetVault(id)!.Feature.ValidatorAddressesSnapshot);
                     Assert.InRange(VBTCChainView.KeptViewBytesForTests(), 1L, 2L * 8_192);
                 }
-                Assert.Equal(Holders, VBTCChainView.GetVault(small[0])!.Feature.ValidatorAddressesSnapshot);
+                var reread = VBTCChainView.GetVault(small[0])!.Feature;
+                Assert.NotSame(oldest, reread);
+                Assert.Equal(Holders, reread.ValidatorAddressesSnapshot);
+            }
+            finally { VBTCChainView.ViewBytesPerGenerationForTests = prior; }
+        }
+
+        [Fact]
+        public void AProofThatDoesNotFitEvenPacked_IsStillReadInFull()
+        {
+            var prior = VBTCChainView.ViewBytesPerGenerationForTests;
+            try
+            {
+                VBTCChainView.ViewBytesPerGenerationForTests = 4_096;
+                var text = string.Concat(Enumerable.Range(0, 3_000).Select(i => i.ToString("X4")));
+                var uid = StoreVault(Holders, proof: text);
+                for (var pass = 0; pass < 2; pass++)
+                {
+                    var feature = VBTCChainView.GetVault(uid)!.Feature;
+                    Assert.Equal(text, feature.DKGProof);
+                    Assert.Equal(Holders, feature.ValidatorAddressesSnapshot);
+                    Assert.Equal(0L, VBTCChainView.KeptViewBytesForTests());
+                }
             }
             finally { VBTCChainView.ViewBytesPerGenerationForTests = prior; }
         }
@@ -134,11 +159,19 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void AParticipantNameInADiagnostic_Fits64CharactersAndKeepsWholeCharacters()
         {
-            var ordinary = Holders[0];
-            Assert.Equal(ordinary, VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.ParticipantForMessage(ordinary));
+            string? Refusal(string name)
+            {
+                var proof = new FrostDkgAttestation.Proof
+                {
+                    Round1Proofs = new Dictionary<string, FrostDkgAttestation.Round1Proof> { ["other"] = new() }
+                };
+                return FrostDkgAttestation.KeyPossessionRefusal(proof, new[] { name }, "group", "vault", "owner");
+            }
+            const string start = "The key ceremony proof has no valid possession signature from participant ";
+            Assert.Equal(start + Holders[0] + ".", Refusal(Holders[0]));
             var prefix = new string('p', 63);
-            Assert.Equal(prefix + "a", VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.ParticipantForMessage(prefix + "ab"));
-            Assert.Equal(prefix, VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.ParticipantForMessage(prefix + "🚀"));
+            Assert.Equal(start + prefix + "a.", Refusal(prefix + "ab"));
+            Assert.Equal(start + prefix + ".", Refusal(prefix + "🚀"));
         }
 
         private Transaction StrangersBridgeLock(string uid)

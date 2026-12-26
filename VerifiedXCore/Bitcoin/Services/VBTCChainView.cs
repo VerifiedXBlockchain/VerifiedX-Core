@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text;
+using System.IO.Compression;
 using Newtonsoft.Json;
 using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Data;
@@ -32,7 +33,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
         // Decompiling runs the contract code, so the parsed feature is cached per contract, keyed on its code digest, and apart for a read
         // whose runs have limits and one whose runs have none (VBTCService.ReadIsRunLimited): code that catches a limit can answer otherwise.
-        private readonly record struct Entry(string Digest, TokenizationV2Feature? Feature, string Name, string Description, long Bytes);
+        private readonly record struct Entry(string Digest, TokenizationV2Feature? Feature, string Name, string Description, long Bytes, long BytesWithoutTexts, byte[]? Packed = null);
 
         // Account for stored strings, including the original proof and list. These are read by
         // other callers exactly as supplied by the contract, including on a cache miss.
@@ -53,16 +54,81 @@ namespace VerifiedXCore.Bitcoin.Services
             // Compute the weight once outside the cache lock. Include the key, the other strings and
             // their object overhead. VaultFactsBytes includes the deposit and each list entry.
             var holders = feature?.ValidatorAddressesSnapshot;
-            var bytes = 512L + 2L * (uid.Length + (long)digest.Length + name.Length + description.Length
-                + (feature?.FrostGroupPublicKey?.Length ?? 0) + (feature?.DKGProof?.Length ?? 0));
-            if (holders != null && holders.Count > FROST.FrostDkgAttestation.MaxParticipants)
-                bytes = long.MaxValue;
-            else
+            var fixedBytes = 544L + 2L * (uid.Length + (long)digest.Length + name.Length + description.Length
+                + (feature?.FrostGroupPublicKey?.Length ?? 0)) + VBTCService.VaultFactsBytes(feature?.DepositAddress, null);
+            var bytes = holders != null && holders.Count > FROST.FrostDkgAttestation.MaxParticipants
+                ? long.MaxValue
+                : fixedBytes + 2L * (feature?.DKGProof?.Length ?? 0)
+                    + VBTCService.VaultFactsBytes(null, holders) - VBTCService.VaultFactsBytes(null, null);
+            return new Entry(digest, feature, name, description, bytes, fixedBytes);
+        }
+
+        // Repeated names and long proofs in older contracts can be large even when the
+        // contract text is short. Keep a lossless copy within the same budget, so waiting
+        // readers need not run that code again. Only this process writes or reads it.
+        private static Entry ForCache(Entry entry)
+        {
+            var feature = entry.Feature;
+            var limit = Math.Min(MaxEntryBytes, _cache.WeightPerGeneration);
+            if (entry.Bytes <= limit) return entry;
+            if (feature == null) return entry with { Bytes = long.MaxValue };
+            var withoutTexts = feature.WithViewTexts(null, null);
+            var small = entry with { Feature = withoutTexts, Bytes = entry.BytesWithoutTexts };
+            if (small.Bytes >= limit) return entry with { Bytes = long.MaxValue };
+            var space = (int)(limit - small.Bytes);
+            var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(space);
+            try
             {
-                bytes += VBTCService.VaultFactsBytes(feature?.DepositAddress, holders);
-                if (bytes > MaxEntryBytes) bytes = long.MaxValue;
+                using var packed = new MemoryStream(buffer, 0, space);
+                using (var zip = new DeflateStream(packed, CompressionLevel.Fastest, leaveOpen: true))
+                using (var output = new BinaryWriter(zip))
+                {
+                    // Copy UTF-16 code units verbatim, including nulls and the original list order.
+                    void Text(string? value)
+                    {
+                        output.Write(value?.Length ?? -1);
+                        if (value != null) output.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes(value.AsSpan()));
+                    }
+                    Text(feature.DKGProof);
+                    output.Write(feature.ValidatorAddressesSnapshot?.Count ?? -1);
+                    if (feature.ValidatorAddressesSnapshot != null)
+                        foreach (var address in feature.ValidatorAddressesSnapshot) Text(address);
+                }
+                return small with { Packed = buffer.AsSpan(0, (int)packed.Position).ToArray(), Bytes = small.Bytes + packed.Position };
             }
-            return new Entry(digest, feature, name, description, bytes);
+            catch (NotSupportedException) // the fixed-size buffer is full
+            {
+                return entry with { Bytes = long.MaxValue };
+            }
+            finally { System.Buffers.ArrayPool<byte>.Shared.Return(buffer); }
+        }
+
+        private static TokenizationV2Feature? ForReader(Entry entry)
+        {
+            if (entry.Packed == null) return entry.Feature;
+            using var source = new MemoryStream(entry.Packed, writable: false);
+            using var zip = new DeflateStream(source, CompressionMode.Decompress);
+            using var input = new BinaryReader(zip);
+            string? Text()
+            {
+                var length = input.ReadInt32();
+                if (length < 0) return null;
+                return string.Create(length, input, static (chars, reader) =>
+                {
+                    var left = System.Runtime.InteropServices.MemoryMarshal.AsBytes(chars);
+                    while (!left.IsEmpty)
+                    {
+                        var read = reader.Read(left);
+                        if (read == 0) throw new EndOfStreamException();
+                        left = left[read..];
+                    }
+                });
+            }
+            var proof = Text();
+            var count = input.ReadInt32();
+            var names = count < 0 ? null : new List<string>(count);
+            for (int i = 0; i < count; i++) names!.Add(Text()!);
+            return entry.Feature!.WithViewTexts(proof, names);
         }
 
         /// <summary>
@@ -156,7 +222,7 @@ namespace VerifiedXCore.Bitcoin.Services
             }
 
             read = true;
-            return entry.Feature == null ? null : new Vault { State = state, Feature = entry.Feature, Name = entry.Name, Description = entry.Description };
+            return entry.Feature == null ? null : new Vault { State = state, Feature = ForReader(entry)!, Name = entry.Name, Description = entry.Description };
         }
 
         /// <summary>The limits a watched vault's code is run with: those of the block it was made in (<paramref name="made"/>: VBTCService.WatchedSince).</summary>
@@ -198,7 +264,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     var feature = raw as TokenizationV2Feature ?? (raw == null ? null : JsonConvert.DeserializeObject<TokenizationV2Feature>(raw.ToString() ?? ""));
                     entry = ViewEntry(key.Uid, digest, ForMemory(feature), TokenAccount.Cut(sc?.Name ?? "", MaxDisplayChars), TokenAccount.Cut(sc?.Description ?? "", MaxDisplayChars));
                     VBTCService.DecompileSucceeded(failureKey);
-                    if (fault == null) _cache.Set(key, entry); // (else this node could not read the text, which might say otherwise)
+                    if (fault == null) _cache.Set(key, ForCache(entry)); // (else this node could not read the text, which might say otherwise)
                     failed = false;
                     return true;
                 }

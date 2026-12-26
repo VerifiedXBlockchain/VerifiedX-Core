@@ -111,10 +111,13 @@ function getProperties(p : string) : any
 ");
         }
 
-        private VfxTx CreationOf(int texts, out string uid, out string body, bool hidden = false)
+        private VfxTx CreationOf(int texts, out string uid, out string body, bool hidden = false, bool repeatNames = false)
         {
             uid = FrostDkgAttestation.NewContractUid();
-            body = AnswersByALimit(VbtcTestContracts.VaultContractData(uid, Minter.Address, NewTaprootAddress(), snapshot: Signers.Select(s => s.Address)), Minter.Address, texts, hidden);
+            var names = Signers.Select(s => s.Address).ToList();
+            if (repeatNames)
+                names.AddRange(Enumerable.Repeat(names[0], FrostDkgAttestation.MaxParticipants));
+            body = AnswersByALimit(VbtcTestContracts.VaultContractData(uid, Minter.Address, NewTaprootAddress(), snapshot: names), Minter.Address, texts, hidden);
             var tx = new VfxTx
             {
                 Timestamp = TimeUtil.GetTime(), FromAddress = Minter.Address, ToAddress = Minter.Address, TransactionType = TransactionType.VBTC_V2_CONTRACT_CREATE,
@@ -372,13 +375,15 @@ function getProperties(p : string) : any
         }
 
         /// <summary>Such code runs without limits: once, however many requests ask for the vault after a start.</summary>
-        [Fact]
-        public async Task AVaultMadeBeforeTheRunLimits_IsReadOnce_HoweverManyAskAtOnce()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AVaultMadeBeforeTheRunLimits_IsReadOnce_HoweverManyAskAtOnce(bool repeatNames)
         {
             using var heights = new ReadHeights();
             ReadHeights.All(long.MaxValue);
             await Start();
-            await Apply(Tip + 1, CreationOf(PastARunsLimits, out var uid, out var body));
+            await Apply(Tip + 1, CreationOf(PastARunsLimits, out var uid, out var body, repeatNames: repeatNames));
             ReadHeights.All(Tip + 1);
             Restart();
             int reads = 0, atOnce = 0, most = 0;
