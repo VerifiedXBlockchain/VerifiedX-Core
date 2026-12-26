@@ -116,7 +116,7 @@ function getProperties(p : string) : any
             uid = FrostDkgAttestation.NewContractUid();
             var names = Signers.Select(s => s.Address).ToList();
             if (repeatNames)
-                names.AddRange(Enumerable.Repeat(names[0], FrostDkgAttestation.MaxParticipants));
+                names.AddRange(Enumerable.Repeat(names[0], FrostDkgAttestation.MaxParticipants + 1 - names.Count));
             body = AnswersByALimit(VbtcTestContracts.VaultContractData(uid, Minter.Address, NewTaprootAddress(), snapshot: names), Minter.Address, texts, hidden);
             var tx = new VfxTx
             {
