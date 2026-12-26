@@ -1232,7 +1232,7 @@ namespace VerifiedXCore.Services
         /// there that branch's own blocks say: whom its committee took out or let in, and who was slashed. So nothing is read
         /// from this node's chain above <paramref name="shared"/>, a block both branches have, and a third of the seats there is asked for: fewer
         /// than a third are dishonest, so an honest one stood at that parent. The two thirds of the electors that ratify are more, with room
-        /// for those slashed on that branch alone. The electors, the two thirds, whom the record seats and who certified the block are
+        /// for those slashed on that branch alone in all but a few of the smallest networks. The electors, the two thirds, whom the record seats and who certified the block are
         /// judged with its parent in place, as for every block (<see cref="JudgeCarried"/>).
         /// </summary>
         internal static bool SignedForItsParent(Block block, long shared)

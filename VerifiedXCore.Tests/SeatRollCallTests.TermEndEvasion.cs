@@ -462,27 +462,100 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Four seats signed the election where five ratify, which only the electors' branch says. This node goes over once and does not take it.
-        /// Back on its own branch the same election does not take it back again while it could wait for one, and the ratified one does after that.
+        /// Four seats signed the election where five ratify, which only the electors' branch says. This node goes over and does not take it.
+        /// Back on its own branch neither the same election nor one for another block of that branch takes it back again before electors
+        /// had the time to elect, and the ratified one does after that.
         /// </summary>
-        [Fact]
-        public async Task AnElectionThatDoesNotHold_TakesANodeBackOnce()
+        [Theory]
+        [InlineData(782, 782)]
+        [InlineData(782, 781)]
+        [InlineData(781, 782)]
+        public async Task AnElectionThatDoesNotHold_TakesANodeBackOnce(long first, long second)
         {
             var (theirs, mine, _) = await TwoBranches(781, 0, 2);
-            var few = JsonConvert.DeserializeObject<Block>(JsonConvert.SerializeObject(theirs[782]))!;
-            few.MembershipRecord!.Signatures.RemoveAt(4);
-            var short1 = new Dictionary<long, Block>(theirs) { [782] = few };
+            Dictionary<long, Block> Few(long height) => new(theirs) { [height] = ElectedByFew(theirs[height], theirs[782].MembershipRecord!) };
 
-            await PullFrom(short1);
-            Assert.Equal((781, theirs[781].Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+            await PullFrom(Few(first), first);
+            Assert.Equal((first - 1, theirs[first - 1].Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
 
             Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(778));
             for (var h = 779L; h <= 781; h++) Assert.True((await Takes(mine[h])).Taken);
             var times = StateData.TimesTakenBack;
-            await PullFrom(short1);
+            _seconds += TermEndService.BackAgainSeconds - 2 * TermEndService.PullSeconds;
+            await PullFrom(Few(second), second);
             Assert.Equal((781, mine[781].Hash, times), (Globals.LastBlock.Height, Globals.LastBlock.Hash, StateData.TimesTakenBack));
 
-            _seconds += TermEnd.WaitsSeconds;
+            await PullFrom(theirs);
+            Assert.Equal((782, theirs[782].Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+        }
+
+        /// <summary>The block with an election for its height that four seats signed.</summary>
+        private Block ElectedByFew(Block block, CasterMembershipRecord like)
+        {
+            var few = JsonConvert.DeserializeObject<Block>(JsonConvert.SerializeObject(block))!;
+            var record = few.MembershipRecord = JsonConvert.DeserializeObject<CasterMembershipRecord>(JsonConvert.SerializeObject(like))!;
+            (record.EffectiveFromHeight, record.EpochHash) = (few.Height, few.PrevHash);
+            record.RecordHash = CasterMembershipStore.ComputeRecordHash(record);
+            var payload = CasterMembershipStore.CanonicalPayload(record);
+            record.Signatures = Outside.Take(4).Select(s => new RecordSignature { SignerAddress = s.Address, Signature = SignatureService.CreateSignature(payload, s.Key, s.Pub) }).ToList();
+            return few;
+        }
+
+        /// <summary>
+        /// A third branch parts from this node's one block further up, and has an election that does not hold either. Shown right after the first, it
+        /// does not take this node back. A seat that serves a block nobody certified takes it nowhere, and does not hold the next seat up.
+        /// </summary>
+        [Fact]
+        public async Task ABranchThatPartsFurtherUp_DoesNotTakeANodeBackRightAfterAnother()
+        {
+            var (theirs, mine, _) = await TwoBranches(781, 0, 2);
+            async Task OnMine(long to)
+            {
+                Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(778));
+                for (var h = 779L; h <= to; h++) Assert.True((await Takes(mine[h])).Taken);
+            }
+            await OnMine(779);
+            var third = new Dictionary<long, Block> { [779] = mine[779] };
+            for (var h = 780L; h <= 781; h++)
+            {
+                third[h] = RealBlock(Office, made: mine[h].Timestamp + 1);
+                Assert.True((await Takes(third[h])).Taken);
+            }
+            third[781] = ElectedByFew(third[781], theirs[782].MembershipRecord!);
+            await OnMine(781);
+
+            var bare = JsonConvert.DeserializeObject<Block>(JsonConvert.SerializeObject(theirs[779]))!;
+            bare.ConsensusCertificate = null;
+            await PullFrom(new Dictionary<long, Block>(theirs) { [779] = bare, [782] = ElectedByFew(theirs[782], theirs[782].MembershipRecord!) });
+            Assert.Equal((781, mine[781].Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+            await PullFrom(new Dictionary<long, Block>(theirs) { [782] = ElectedByFew(theirs[782], theirs[782].MembershipRecord!) });
+            Assert.Equal((781, theirs[781].Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+
+            await OnMine(781);
+            await PullFrom(third, 781);
+            Assert.Equal((781, mine[781].Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+            _seconds += TermEndService.BackAgainSeconds;
+            await PullFrom(third, 781);
+            Assert.Equal((780, third[780].Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+        }
+
+        /// <summary>
+        /// The first seat takes this node over to the elected branch and stops after one block, and the committee gives it another one there. The next
+        /// seat takes it on to the election at once, from the block that is not the electors'.
+        /// </summary>
+        [Fact]
+        public async Task ANodeLeftHalfWayUpTheElectedBranch_IsTakenOnByTheNextSeat()
+        {
+            var (theirs, _, _) = await TwoBranches(781);
+            var asked = 0;
+            _seconds += TermEndService.PullSeconds;
+            await WithSeats(async _ => Assert.False(await TermEndService.TakeElectedAsync(TermEnd.Unanswered()[0], theirs[782], AddressOf(6))),
+                (_, path, _) => path == "GetBlock/780" && asked++ > 0 ? "0" : path.StartsWith("GetBlock/") ? JsonConvert.SerializeObject(theirs[long.Parse(path[9..])]) : "0");
+            Assert.Equal((779, theirs[779].Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+            var other = RealBlock(Office, made: theirs[780].Timestamp + 1);
+            Assert.NotEqual(theirs[780].Hash, other.Hash);
+            Assert.True((await Takes(other)).Taken);
+
             await PullFrom(theirs);
             Assert.Equal((782, theirs[782].Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
         }
@@ -546,11 +619,11 @@ namespace VerifiedXCore.Tests
             Assert.Equal(enough, VreeElection.SignedForItsParent(theirs[782], 750));
         }
 
-        /// <summary>A pull with every seat on <paramref name="branch"/>.</summary>
-        private async Task PullFrom(Dictionary<long, Block> branch)
+        /// <summary>A pull with every seat on <paramref name="branch"/>, its election at <paramref name="elected"/>.</summary>
+        private async Task PullFrom(Dictionary<long, Block> branch, long elected = 782)
         {
             _seconds += TermEndService.PullSeconds;
-            await WithSeats(async _ => await TermEndService.PullAsync(), (_, path, _) => path.StartsWith("GetElectionAbove/") ? "782"
+            await WithSeats(async _ => await TermEndService.PullAsync(), (_, path, _) => path.StartsWith("GetElectionAbove/") ? elected.ToString()
                 : path.StartsWith("GetBlock/") && branch.TryGetValue(long.Parse(path[9..]), out var block) ? JsonConvert.SerializeObject(block) : "0");
         }
 
