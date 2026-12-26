@@ -71,6 +71,14 @@ namespace VerifiedXCore.Utilities
                 return false;
             }
 
+            if (StateTreiStatusService.CannotBeRead())
+            {
+                // The state may be good, or hold a mark this restore's own would be written over.
+                Console.WriteLine("[SnapshotRestore] REFUSED: this node's record of its state cannot be read. Nothing was changed; 'rebuildstate' rebuilds the state without it.");
+                ErrorLogUtility.LogError($"[SnapshotRestore] The record of the state cannot be read; the restore to {targetHeight} is not started.", "SnapshotRestoreUtility.TryRestoreAsync");
+                return false;
+            }
+
             using var room = StoreRoom.ForABlock(); // from the choice of the slot on: a full store is waited for, whatever is read, wiped or replayed
 
             // Verified picker: a slot must not only sit at/below the rollback target, its recorded
