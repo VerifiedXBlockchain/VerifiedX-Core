@@ -44,7 +44,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// The vault's withdrawals waiting or fixed on coins that <paramref name="listed"/> takes, the oldest request first, for a list of them:
-        /// each with what its transactions say in short. One that waits has none that can confirm, and is given whole.
+        /// each with what its transactions say in short, and without them, also where its row had to be read whole for that.
         /// </summary>
         public static List<(VaultWithdrawalRow Row, FixedFigures Says)> ForAList(string scUID, Func<VaultWithdrawalRow, bool> listed)
         {
@@ -53,11 +53,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var waiting = BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Waiting).Where(listed).ToList();
             var rows = WithWhose(d, Read(d, InState(scUID, VaultWithdrawalState.Pinned), r => r.State == VaultWithdrawalState.Pinned && IsOf(r, scUID, d))).Where(listed).ToList();
             var kept = FixedFigures.KeptOf(rows.Select(r => r.Ref), d);
-            var found = waiting.ExceptBy(rows.Select(r => r.Ref), r => r.Ref).Select(r => (Row: r, Says: FixedFigures.Of(r))).ToList();
+            var found = waiting.ExceptBy(rows.Select(r => r.Ref), r => r.Ref).Select(WithoutThem).ToList();
             foreach (var row in rows)
                 if (kept.TryGetValue(row.Ref, out var says)) found.Add((row, says));
-                else if (BtcAttestStore.Withdrawal(row.Ref) is { } whole) found.Add((whole, FixedFigures.Of(whole)));   // nothing kept of it: read whole
+                else if (BtcAttestStore.Withdrawal(row.Ref) is { } whole) found.Add(WithoutThem(whole));   // nothing kept of it: read whole
             return found.OrderBy(f => f.Row.RequestVfxHeight).ThenBy(f => f.Row.Ref, StringComparer.Ordinal).ToList();
+        }
+
+        /// <summary>A row that was read whole, as the others here: what its transactions say in short, and the row without them.</summary>
+        private static (VaultWithdrawalRow Row, FixedFigures Says) WithoutThem(VaultWithdrawalRow whole)
+        {
+            var says = FixedFigures.Of(whole);
+            whole.Pins = null!;
+            return (whole, says);
         }
 
         // As BtcAttestStore.WithdrawalsOf and SharesStillOwed find them.

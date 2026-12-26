@@ -93,14 +93,26 @@ namespace VerifiedXCore.Tests
             Assert.Empty(await BtcWithdrawalSigner.TickAsync("xNoHolder", Tip));
             Assert.Equal(all, counts.WithTransactions);
 
-            // Without anything kept in short, the lists say the same from the whole rows.
+            // Without anything kept in short, the lists say the same from the whole rows, and show no more transactions.
+            JArray Listed() => (JArray)JObject.FromObject(BtcVaultView.Vault(vault.Uid)!)["OpenWithdrawals"]!;
             KeptInShort.DeleteAll();
-            Assert.Equal(listed.Select(w => w.ToString()), ((JArray)JObject.FromObject(BtcVaultView.Vault(vault.Uid)!)["OpenWithdrawals"]!).Select((w, i) =>
-            {
-                if (i >= BtcVaultView.ListedWithTransactions) w["Transactions"] = new JArray();
-                return w.ToString();
-            }));
+            Assert.Equal(listed.Select(w => w.ToString()), Listed().Select(w => w.ToString()));
+            Assert.All(WithdrawalsInShort.ForAList(vault.Uid, _ => true), w => Assert.Null(w.Row.Pins));
             FixedFigures.WorkOutAll(BtcAttestStore.Db);
+
+            // Nor does one that waits again after its transactions died: the last is past the first hundred, the first is not.
+            foreach (var row in new[] { rows[0], rows[^1] })
+            {
+                row.Pins.ForEach(p => p.Dead = true);
+                (row.State, row.WaitingReason) = (VaultWithdrawalState.Waiting, "coins");
+                BtcAttestStore.SaveWithdrawal(row);
+            }
+            listed = Listed();
+            foreach (var (row, entry, shown) in new[] { (rows[0], listed[0], rows[0].Pins.Count), (rows[^1], listed[all - 1], 0) })
+            {
+                Assert.Equal(("Waiting", row.RequestHash, row.Pins.Count, shown), ((string)entry["State"]!, (string)entry["RequestHash"]!, (int)entry["TransactionCount"]!, ((JArray)entry["Transactions"]!).Count));
+                Assert.Equal("coins", (string)entry["WaitingFor"]!);
+            }
         }
 
         /// <summary>
