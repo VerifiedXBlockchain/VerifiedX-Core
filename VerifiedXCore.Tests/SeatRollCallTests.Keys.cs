@@ -464,7 +464,7 @@ namespace VerifiedXCore.Tests
         });
 
         /// <summary>
-        /// Two of sixteen seats cannot vote yet, so the others hear them by their heartbeats alone, and blocks carried one of each just
+        /// Two of sixteen seats cannot vote yet, so the others hear them by their heartbeats alone, and blocks carried one of each
         /// before the window. One is away since. The other's node writes its next one an interval later, and it waits in the
         /// mempools. A committee with three dishonest seats leaves that one out and carries of the others' heartbeats only those that
         /// name this seat: there is none, as nobody names a seat whose next heartbeat is not overdue, and it still counts for its
@@ -475,7 +475,7 @@ namespace VerifiedXCore.Tests
         [InlineData(false)]
         public Task ASeatThatCannotVoteYet_IsNotNamedBetweenTwoOfItsHeartbeats(bool dishonest) => OnMainnetsClock(16, async () =>
         {
-            const long last = 1_990;
+            const long last = 1_840;
             var (three, others, here, away) = (_seats.Take(3).ToList(), _seats.Skip(3).Take(11).ToList(), _seats[14], _seats[15]);
             Key("aa", _seats, FrostDkgAttestation.PairThreshold(16));
             var next = Enumerable.Range(0, 1_000).Select(i => last + i).First(tip =>
@@ -500,7 +500,7 @@ namespace VerifiedXCore.Tests
                     if (dishonest) txs.AddRange(three.Select(s => Life(s, rollCall: Naming(new[] { here, away }, 3_000))));
                     var written = others.Select(s => OwnHeartbeat(s, h)).ToList();
                     Assert.All(written, t => Assert.False(Names(t, h, here), $"named at {h}"));
-                    Assert.All(written, t => Assert.Equal(h > last + SeatRollCallService.HeartbeatOverdueBlocks, Names(t, h, away)));
+                    Assert.All(written, t => Assert.Equal(h > last + SeatRollCallService.SilentForKeysBlocks, Names(t, h, away)));
                     if (!dishonest) txs.AddRange(written);
                 }
                 await Apply(h, txs.ToArray());
