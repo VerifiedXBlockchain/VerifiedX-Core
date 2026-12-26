@@ -89,7 +89,7 @@ namespace VerifiedXCore.Tests
                     if (attempt != 2) return;                                                   // the first with the fee
                     Assert.Equal(1M, chain.Paid);
                     if (after == DroppedFee.WasMinedWithAnEmptyBlockAfterIt) await chain.Mine();
-                    while (paid.Count == 0) paid = chain.Drop(1);
+                    paid = await chain.DropThroughFee();
                     if (after == DroppedFee.WaitsInThePool) foreach (var tx in paid) TransactionData.GetPool().InsertSafe(tx);
                     if (after == DroppedFee.IsMinedAgainSomeBlocksLater) chain.LeftOutOf = 7;
                     if (after != DroppedFee.IsMinedInPartInALaterBlock) return;
@@ -192,12 +192,11 @@ namespace VerifiedXCore.Tests
             var (paid, droppedAt) = (new List<Transaction>(), 0L);
             try
             {
-                var run = await chain.Until(CreationThatNeedsTheFee(owner, attempt =>
+                var run = await chain.Until(CreationThatNeedsTheFee(owner, async attempt =>
                 {
-                    if (attempt != 2) return Task.CompletedTask;
-                    while (paid.Count == 0) paid = chain.Drop(1);
+                    if (attempt != 2) return;
+                    paid = await chain.DropThroughFee();
                     (chain.LeftOutOf, droppedAt) = (int.MaxValue, Globals.LastBlock.Height);
-                    return Task.CompletedTask;
                 }));
                 Assert.Null(run.Result);
                 Assert.Contains("was not in time", run.Error);
@@ -222,14 +221,13 @@ namespace VerifiedXCore.Tests
             var (paid, attempts, wanted) = (new List<Transaction>(), 0, true);
             try
             {
-                var creation = CreationThatNeedsTheFee(owner, attempt =>
+                var creation = CreationThatNeedsTheFee(owner, async attempt =>
                 {
                     attempts = attempt;
-                    if (attempt != 2) return Task.CompletedTask;
-                    while (paid.Count == 0) paid = chain.Drop(1);
+                    if (attempt != 2) return;
+                    paid = await chain.DropThroughFee();
                     chain.LeftOutOf = int.MaxValue;
                     wanted = !beforeItIsSentAgain;
-                    return Task.CompletedTask;
                 }, SignedFee(owner), () => wanted && (attempts < 2 || chain.LeftOutOf > int.MaxValue - 3));
                 var run = await chain.Until(creation);
                 Assert.Null(run.Result);

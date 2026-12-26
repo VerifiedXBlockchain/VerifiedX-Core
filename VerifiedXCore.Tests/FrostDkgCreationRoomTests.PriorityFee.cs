@@ -275,6 +275,25 @@ namespace VerifiedXCore.Tests
                 finally { _one.Release(); }
             }
 
+            /// <summary>
+            /// Roll back the empty blocks and the block paying the fee in one turn. Otherwise a steady
+            /// miner can add an empty block between each pair of drops and the fee is never reached.
+            /// </summary>
+            public async Task<List<Transaction>> DropThroughFee()
+            {
+                await _one.WaitAsync();
+                try
+                {
+                    while (Globals.LastBlock.Height > _begin)
+                    {
+                        var dropped = DropLast(1);
+                        if (dropped.Count > 0) return dropped;
+                    }
+                    throw new InvalidOperationException("The test chain has no payment to roll back.");
+                }
+                finally { _one.Release(); }
+            }
+
             private List<Transaction> DropLast(int count)
             {
                 var dropped = new List<Transaction>();
