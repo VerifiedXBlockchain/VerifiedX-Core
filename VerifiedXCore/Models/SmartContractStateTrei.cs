@@ -136,11 +136,13 @@ namespace VerifiedXCore.Models
         /// <summary>
         /// The index (name and expression) of the contracts that keep a ledger in their document by the addresses its rows name. One with
         /// more rows than <see cref="MostRowsNamed"/> has the key <see cref="ManyRows"/> instead, which is no address: a write compares each
-        /// of a contract's keys with every other. A text that is no address has no key, as in <see cref="ChangeOrder.IndexBy"/>.
+        /// of a contract's keys with every other. A text that is no address has no key, as in <see cref="ChangeOrder.IndexBy"/>. The database
+        /// reads the text of each index again at every look-up of a contract, and this one is the longest: one condition, not one each for the
+        /// characters and the length. (The last of it keeps out a text that ends in a line break, which $ alone lets pass.)
         /// </summary>
-        internal const string NamedIndexName = "NamedInLedger";
+        internal const string NamedIndexName = "NamedInItsLedger";
         internal static readonly string NamedIndexExpression = $"ITEMS(IIF(COUNT($.SCStateTreiTokenizationTXes[*]) > {MostRowsNamed}, ['{ManyRows}'], ARRAY(FILTER("
-            + "CONCAT($.SCStateTreiTokenizationTXes[*].FromAddress, $.SCStateTreiTokenizationTXes[*].ToAddress) => IS_MATCH(@, '[^0-9A-Za-z]') = false AND LENGTH(@) > 0 AND LENGTH(@) <= 128))))";
+            + "CONCAT($.SCStateTreiTokenizationTXes[*].FromAddress, $.SCStateTreiTokenizationTXes[*].ToAddress) => IS_MATCH(@, '^[0-9A-Za-z]{1,128}(?![^0-9A-Za-z])$')))))";
         internal const string ManyRows = "+";
         internal const int MostRowsNamed = 16;
 
