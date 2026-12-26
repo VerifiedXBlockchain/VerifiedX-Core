@@ -97,15 +97,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var touched = BtcAttestStore.CoinsTouchedAbove(bitcoinHeight, db).OrderBy(c => c.Outpoint, StringComparer.Ordinal).ToList();
             if (touched.Count == 0) return;
+            using var rowReads = RowReadsOnce(db); // a row once until it is saved, not again for each of its coins
 
             // Completions that rested on an orphaned block.
             var completed = new SortedDictionary<string, VaultWithdrawalRow>(StringComparer.Ordinal);
+            var settled = new Dictionary<string, VaultWithdrawalRow?>(StringComparer.Ordinal); // by reference, as first read: nothing is written until all are found; null: not a settled one
             foreach (var coin in touched.Where(c => c.Status == VaultCoinStatus.Spent && c.SpentInHeight > bitcoinHeight && c.PinnedToRef != null))
             {
                 foreach (var reference in RefsOn(coin)) // after a takeover the one that was paid need not be the first
                 {
-                    var row = BtcAttestStore.Withdrawal(reference, db);
-                    if (row != null && row.State == VaultWithdrawalState.Settled && row.SettledTxid == coin.SpentByTxid)
+                    if (!settled.TryGetValue(reference, out var row))
+                        settled[reference] = row = BtcAttestStore.Withdrawal(reference, db) is { State: VaultWithdrawalState.Settled } read ? read : null;
+                    if (row != null && row.SettledTxid == coin.SpentByTxid)
                         completed[row.Ref] = row;
                 }
             }
