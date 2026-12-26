@@ -421,6 +421,57 @@ namespace VerifiedXCore.Tests
             Assert.Equal((string?)sent["Hash"], Assert.Single(Pooled()));
         }
 
+        /// <summary>The same of what peers send, each judged and then held until both are.</summary>
+        private static async Task<bool[]> ArriveAtOnce(params Transaction[] txs)
+        {
+            using var judged = new Barrier(txs.Length);
+            var arrived = 0;
+            TransactionData.BeforeReceivedAdmittedForTests = () => { if (Interlocked.Increment(ref arrived) <= txs.Length) judged.SignalAndWait(TimeSpan.FromSeconds(20)); };
+            try { return await Task.WhenAll(txs.Select(tx => Task.Run(() => ArrivesFromAPeer(tx)))); }
+            finally { TransactionData.BeforeReceivedAdmittedForTests = null; }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task TwoOfOneSenderArrivingFromPeersAtOnceThatNoBlockTakesTogether_OneWaits(bool ofOneNft)
+        {
+            BalanceIsNow(100M);
+            var two = ofOneNft
+                ? new[] { CallNft("Transfer()", TransactionType.NFT_TX, 0), CallNft("Burn()", TransactionType.NFT_BURN, 1) }
+                : new[] { Pay(60M, 0), Pay(60M, 1) };
+
+            var taken = await ArriveAtOnce(two);
+
+            Assert.Single(taken, x => x);
+            Assert.Equal(two[Array.IndexOf(taken, true)].Hash, Assert.Single(Pooled()));
+        }
+
+        [Fact]
+        public async Task PaymentsOfOneSenderArrivingFromPeersAtOnceThatFit_AllWait()
+        {
+            var payments = Enumerable.Range(0, 3).Select(i => Pay(10M + i / 10M, i)).ToArray();
+
+            Assert.All(await ArriveAtOnce(payments), Assert.True);
+            Assert.Equal(payments.Length, Pooled().Length);
+        }
+
+        /// <summary>One this node sends itself, put in the pool while a peer's is judged, is judged beside too.</summary>
+        [Fact]
+        public async Task APaymentArrivingFromAPeer_WhileThisNodeSendsAnotherOfItsSender_IsJudgedBesideIt()
+        {
+            BalanceIsNow(100M);
+            var own = Pay(60M, 0);
+            TransactionData.BeforeReceivedAdmittedForTests = () =>
+            {
+                TransactionData.BeforeReceivedAdmittedForTests = null;
+                Assert.True(TransactionData.AddToPool(own).GetAwaiter().GetResult());
+            };
+            try { Assert.False(await ArrivesFromAPeer(Pay(60M, 1))); }
+            finally { TransactionData.BeforeReceivedAdmittedForTests = null; }
+            Assert.Equal(own.Hash, Assert.Single(Pooled()));
+        }
+
         [Fact]
         public async Task ManyPaymentsSubmittedAtOnceThatFit_AreAllSent()
         {

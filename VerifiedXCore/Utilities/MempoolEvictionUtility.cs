@@ -609,9 +609,45 @@ namespace VerifiedXCore.Utilities
             LogUtility.Log($"Recover() {tx.Hash} of {tx.FromAddress} takes the place of its {replaced.Count} other waiting transactions.", "MempoolEvictionUtility.GiveWayToRecover()");
         }
 
+        /// <summary>
+        /// The latest arrival of each sender in the pool, numbered: a transaction judged beside its sender's waiting ones is put in
+        /// the pool only when none of its sender's came in since it was judged (<see cref="CameInSince"/>), and no waiting transaction
+        /// is read to know it. Every insert into the pool notes its own, after it and under <see cref="AdmitLock"/>. Node-local.
+        /// </summary>
+        private static readonly Dictionary<string, long> LatestArrivals = new(StringComparer.Ordinal);
+        private static long _arrivals;
+        private static long _arrivalsForgotten;
+
+        /// <summary>To be read before a transaction is judged, for <see cref="CameInSince"/>.</summary>
+        internal static long ArrivalMark => Interlocked.Read(ref _arrivals);
+
+        /// <summary>Whether a transaction of the sender of <paramref name="tx"/> was put in the pool after <paramref name="mark"/> was read; never for one whose sender is a name that others share (the shielded pool's).</summary>
+        internal static bool CameInSince(Transaction tx, long mark)
+        {
+            if (VerifiedXCore.Services.LedgerIntegrityRules.ProposalCutSender(tx) is not { } sender) return false;
+            lock (AdmitLock)
+                return mark < _arrivalsForgotten || (LatestArrivals.TryGetValue(sender, out var latest) && latest > mark);
+        }
+
+        internal static void NoteArrival(Transaction tx)
+        {
+            if (string.IsNullOrEmpty(tx.FromAddress)) return;
+            lock (AdmitLock)
+            {
+                var number = Interlocked.Increment(ref _arrivals);
+                if (LatestArrivals.Count >= Globals.MaxMempoolEntries && !LatestArrivals.ContainsKey(tx.FromAddress))
+                {
+                    LatestArrivals.Clear();
+                    _arrivalsForgotten = number; // what is being judged now is judged once more
+                }
+                LatestArrivals[tx.FromAddress] = number;
+            }
+        }
+
         /// <summary>Counts a transaction just inserted into the mempool toward the byte total and records when it arrived.</summary>
         public static void NoteInserted(Transaction tx)
         {
+            NoteArrival(tx);
             lock (AdmissionStatsLock) _cachedSizeBytes += SizeOf(tx);
             if (!string.IsNullOrEmpty(tx.Hash))
                 ArrivedAtUtc[tx.Hash] = DateTime.UtcNow;

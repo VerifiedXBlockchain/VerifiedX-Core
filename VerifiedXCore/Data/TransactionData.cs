@@ -409,6 +409,7 @@ namespace VerifiedXCore.Data
                 }
                 if (TransactionPool.InsertSafe(transaction) == null)
                     return false;
+                MempoolEvictionUtility.NoteArrival(transaction);
                 MempoolSizeUtility.ReadAhead(transaction);
                 VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(transaction);
                 VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.DropCopiesReplacedBy(transaction);
@@ -1886,7 +1887,7 @@ namespace VerifiedXCore.Data
             for (var judged = 0; judged < MostSubmittedJudgements; judged++)
             {
                 // Read before anything is judged: what comes in from here on may not have been judged with.
-                var beside = OthersOfItsSender(tx, pool);
+                var mark = MempoolEvictionUtility.ArrivalMark;
                 if (await verified() is { } refused) return (refused, false);
                 tx.TransactionRating = await TransactionRatingService.GetTransactionRating(tx); // the node's own; one supplied by the caller is ignored
                 if (tx.TransactionRating == TransactionRating.F) return ("Transaction was rated F and cannot be added to the mempool.", false);
@@ -1895,7 +1896,7 @@ namespace VerifiedXCore.Data
                 lock (MempoolEvictionUtility.AdmitLock)
                 {
                     if (WasSubmitted(tx)) return (null, false);
-                    if (!OthersOfItsSender(tx, pool).IsSubsetOf(beside)) continue;
+                    if (MempoolEvictionUtility.CameInSince(tx, mark)) continue;
                     if (IsPoolConflict(tx)) return ("Transaction conflicts with one already in the mempool.", false);
                     return MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason) ? (null, true) : ($"Transaction was not admitted to the mempool: {reason}", false);
                 }
@@ -1909,10 +1910,49 @@ namespace VerifiedXCore.Data
         /// <summary>Tests only: runs once a submitted transaction is judged, before it is put in the pool.</summary>
         internal static Action? BeforeSubmittedAdmittedForTests;
 
-        /// <summary>The hashes of its sender's other waiting transactions; none for one whose sender is a name that others share (the shielded pool's).</summary>
-        private static HashSet<string> OthersOfItsSender(Transaction tx, LiteDB.ILiteCollection<Transaction> pool) =>
-            LedgerIntegrityRules.ProposalCutSender(tx) == null ? new HashSet<string>()
-            : WaitingRows(pool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash).Select(x => x.Hash).ToHashSet(StringComparer.Ordinal);
+        /// <summary>What became of a transaction a peer sent (<see cref="AdmitReceived"/>).</summary>
+        /// <param name="Verified">The rules take it.</param>
+        /// <param name="Stands">So do its sender's waiting transactions, the blocks and its rating.</param>
+        /// <param name="Admitted">It is in the pool.</param>
+        /// <param name="Why">The reason when it is not.</param>
+        internal sealed record Received(bool Verified, bool Stands, bool Admitted, string Why);
+
+        /// <summary>
+        /// Judges a transaction a peer sent and puts it in the pool when it stands. Every path a peer's transaction comes in by goes
+        /// through here. It is judged beside its sender's waiting transactions, which can ask the network, and put in the pool under
+        /// the admission lock only when none of its sender's has come in since; when one has, it is judged again: two arriving at the
+        /// same moment were each judged without the other, and both waited although no block takes them together. As
+        /// <see cref="AdmitSubmitted"/> does for one submitted here.
+        /// </summary>
+        internal static async Task<Received> AdmitReceived(Transaction tx, LiteDB.ILiteCollection<Transaction> pool, bool twSkipVerify = false)
+        {
+            for (var judged = 0; judged < MostReceivedJudgements; judged++)
+            {
+                var mark = MempoolEvictionUtility.ArrivalMark; // before anything is judged
+                var (verified, why) = await TransactionValidatorService.VerifyTX(tx, false, false, twSkipVerify);
+                if (!verified) return new(false, false, false, why);
+                var doubleSpend = await DoubleSpendReplayCheck(tx);
+                var crafted = await HasTxBeenCraftedIntoBlock(tx);
+                var rating = await TransactionRatingService.GetTransactionRating(tx);
+                tx.TransactionRating = rating;
+                if (doubleSpend || crafted || rating == TransactionRating.F)
+                    return new(true, false, false, $"Rating {rating}, DoubleSpend {doubleSpend}, Crafted {crafted}");
+                BeforeReceivedAdmittedForTests?.Invoke();
+                lock (MempoolEvictionUtility.AdmitLock)
+                {
+                    if (MempoolEvictionUtility.CameInSince(tx, mark)) continue;
+                    var admitted = MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason);
+                    return new(true, true, admitted, reason);
+                }
+            }
+            return new(true, true, false, "Other transactions of its sender kept coming in while it was judged.");
+        }
+
+        /// <summary>Fewer than for one submitted here: a peer sends it again, and each judgement costs this node a verification.</summary>
+        private const int MostReceivedJudgements = 10;
+
+        /// <summary>Tests only: runs once a transaction a peer sent is judged, before it is put in the pool.</summary>
+        internal static Action? BeforeReceivedAdmittedForTests;
 
         /// <summary>
         /// Records and sends a transaction a raw route has put in the pool. It goes out whatever fails here (a waiting transaction

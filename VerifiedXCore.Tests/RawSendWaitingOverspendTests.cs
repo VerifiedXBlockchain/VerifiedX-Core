@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.SignalR;
@@ -166,19 +167,26 @@ namespace VerifiedXCore.Tests
         /// <summary>What a peer with this pool answers <paramref name="tx"/>, through the hub method peers call; the pool is left as it was.</summary>
         private static async Task<bool> APeerTakes(Transaction tx)
         {
-            var context = new Mock<HubCallerContext>();
-            var features = new FeatureCollection();
-            var connection = new Mock<IHttpConnectionFeature>();
-            connection.Setup(x => x.RemoteIpAddress).Returns(IPAddress.Parse($"172.28.0.{++_peer}"));
-            features.Set(connection.Object);
-            context.Setup(x => x.Features).Returns(features);
-            context.Setup(x => x.ConnectionId).Returns(Guid.NewGuid().ToString());
             var before = Pooled();
-            var answer = await new P2PServer { Context = context.Object }.SendTxToMempool(JsonConvert.DeserializeObject<Transaction>(JsonConvert.SerializeObject(tx))!);
+            var taken = await ArrivesFromAPeer(tx);
             if (!before.Contains(tx.Hash)) TransactionData.GetPool().DeleteManySafe(x => x.Hash == tx.Hash);
             MempoolEvictionUtility.InvalidateAdmissionStats();
             MempoolNullifierTracker.ReleaseClaimsIfNotPooled(tx.Hash);
             Assert.Equal(before, Pooled());
+            return taken;
+        }
+
+        /// <summary>Whether this node takes <paramref name="tx"/> from a peer, through the hub method peers call; it waits then.</summary>
+        private static async Task<bool> ArrivesFromAPeer(Transaction tx)
+        {
+            var context = new Mock<HubCallerContext>();
+            var features = new FeatureCollection();
+            var connection = new Mock<IHttpConnectionFeature>();
+            connection.Setup(x => x.RemoteIpAddress).Returns(IPAddress.Parse($"172.28.0.{Interlocked.Increment(ref _peer)}"));
+            features.Set(connection.Object);
+            context.Setup(x => x.Features).Returns(features);
+            context.Setup(x => x.ConnectionId).Returns(Guid.NewGuid().ToString());
+            var answer = await new P2PServer { Context = context.Object }.SendTxToMempool(JsonConvert.DeserializeObject<Transaction>(JsonConvert.SerializeObject(tx))!);
             return answer is "ATMP" or "AIMP";
         }
 
