@@ -1341,7 +1341,10 @@ namespace VerifiedXCore.Bitcoin.Services
 
         internal static void ResetAwaitingVaultForTests() { _awaitingVault.Clear(); _lastOnChainLook = 0; _lastKeyRecordSeen = 0; }
 
-        /// <summary>How long after a ceremony made its share the share is kept when nothing on chain records its key.</summary>
+        /// <summary>
+        /// How long after a ceremony made its share, and after the time its vault's UID names, the share is kept when nothing on chain
+        /// records its key. Longer than the chain takes a vault after that time (<see cref="VerifiedXCore.Services.LedgerIntegrityRules.VaultUidFreshSeconds"/>).
+        /// </summary>
         internal const int AbandonedShareDays = 30;
 
         /// <summary>
@@ -1418,8 +1421,12 @@ namespace VerifiedXCore.Bitcoin.Services
             var attest = VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Db;
             if (!Globals.IsChainSynced || Globals.IsResyncing || attest == null) return abandoned;
             // Days of the chain as this node has it: a vault made after its last block is not known here, however long ago that was.
-            var candidates = FrostValidatorKeyStore.FiledBefore(Math.Min(nowSeconds, Globals.LastBlock?.Timestamp ?? 0) - AbandonedShareDays * 24L * 3600)
-                .Where(r => !string.IsNullOrEmpty(r.Uid)).ToList();
+            var before = Math.Min(nowSeconds, Globals.LastBlock?.Timestamp ?? 0) - AbandonedShareDays * 24L * 3600;
+            // Nor one whose vault's UID is dated later than that, whenever its ceremony ran: the chain takes a vault by that time. (What
+            // follows the colon of a re-key's UID is no time.)
+            bool DatedLater(string uid) => !VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.IsRekeyUidForm(uid) && VerifiedXCore.Services.LedgerIntegrityRules.VaultUidMadeAt(uid) >= before;
+            var candidates = FrostValidatorKeyStore.FiledBefore(before)
+                .Where(r => !string.IsNullOrEmpty(r.Uid) && !DatedLater(r.Uid)).ToList();
             if (candidates.Count == 0) return abandoned;
             // Every group key the chain knows a vault by: the recorded vault keys (current or retired), every vault contract
             // on chain, and the vault contract rows kept before keys were recorded. A key in any of them is kept, also one

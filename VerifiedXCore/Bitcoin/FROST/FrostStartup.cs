@@ -740,6 +740,13 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "This UID was made for another owner: only that owner leads a key ceremony under it." }));
                                 return;
                             }
+                            // Nor is a new vault's UID dated ahead: this validator's attestation is what the chain knows its time by.
+                            if (string.IsNullOrEmpty(request.RekeyOf) && FrostDkgAttestation.UidDatedAheadRefusal(request.SmartContractUID, dkgNow) is { } datedAhead)
+                            {
+                                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = datedAhead }));
+                                return;
+                            }
 
                             // Verify all participants are registered active validators, or seats that take part without a recent heartbeat on chain (UnlistedSeats)
                             var participantKeys = new Dictionary<string, string>(StringComparer.Ordinal);
