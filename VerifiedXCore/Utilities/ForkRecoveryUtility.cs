@@ -135,6 +135,13 @@ namespace VerifiedXCore.Utilities
                 return false;
             }
 
+            // Its peers are ahead on a branch this node does not follow; the tip it waits at is theirs too.
+            if (TermEnd.Waiting)
+            {
+                LogCertifiedTipRefusal(caller, "this node waits at the end of a committee's term for the block that carries the election");
+                return false;
+            }
+
             // Prevent concurrent recovery attempts
             if (Interlocked.CompareExchange(ref _recoveryInProgress, 1, 0) != 0)
             {
@@ -291,12 +298,13 @@ namespace VerifiedXCore.Utilities
                     // the ones that disagree as the only sources. If NOBODY disagrees this is not a
                     // fork we can cross (we may well be the majority) — say so, and download from
                     // anyone so the rolled-back tip is at least restored.
+                    IDisposable? sources = null;
                     try
                     {
                         var verdict = await ForkDetectionService.ProbeMajorityAsync(preRollbackHeight, preRollbackHash ?? "");
                         if (verdict.IsMinority && verdict.MajorityPeers.Count > 0)
                         {
-                            RecoverySourcePolicy.Set(verdict.MajorityPeers, verdict.AgreeingPeers);
+                            sources = RecoverySourcePolicy.Hold(verdict.MajorityPeers, verdict.AgreeingPeers, replace: true);
                             await RecoverySourcePolicy.EnsureSourcesConnectedAsync();
                             LogUtility.Log(
                                 $"[{caller}] FORK-RECOVERY: source policy — {verdict.MajorityPeers.Count} peer(s) hold {verdict.MajorityHash?[..Math.Min(16, verdict.MajorityHash?.Length ?? 0)]} at h={preRollbackHeight} " +
@@ -350,7 +358,7 @@ namespace VerifiedXCore.Utilities
                         // Restore IsResyncing and clear download phase flag
                         _isInDownloadPhase = false;
                         Globals.IsResyncing = true; // Re-set until the outer finally restores it
-                        RecoverySourcePolicy.Clear(); // SOURCE-POLICY: never leak into normal sync
+                        sources?.Dispose(); // SOURCE-POLICY: never leak into normal sync
                     }
 
                     // Step 4: Reset stuck tracking
@@ -588,7 +596,9 @@ namespace VerifiedXCore.Utilities
         /// simply returns false and the detector retries on its backoff.
         /// Every adopted block runs the full ValidateBlock consensus path.
         /// </summary>
-        public static async Task<bool> DeepReorgAsync(long divergenceHeight, string expectedHash, string sourceIP, string caller = "StallResolve")
+        /// <param name="replacement">The block to take at the divergence when the caller has it; fetched from the source otherwise.</param>
+        /// <param name="download">False when the caller brings the blocks above it itself: the sources are neither connected to nor waited for.</param>
+        public static async Task<bool> DeepReorgAsync(long divergenceHeight, string expectedHash, string sourceIP, string caller = "StallResolve", Models.Block? replacement = null, bool download = true)
         {
             const int MAX_FALLBACK_ROLLBACK = 500;
 
@@ -624,9 +634,9 @@ namespace VerifiedXCore.Utilities
                     $"{caller}.DeepReorg");
                 ConsoleWriterService.Output($"[{caller}] DEEP-REORG: fork is {depth} blocks deep — restoring snapshot below height {divergenceHeight} and resyncing from the majority…");
 
-                if (RecoverySourcePolicy.IsActive)
+                if (download && RecoverySourcePolicy.IsActive)
                     await RecoverySourcePolicy.EnsureSourcesConnectedAsync();
-                var prefetched = await TryFetchBeforeRollbackAsync(sourceIP, divergenceHeight);
+                var prefetched = replacement ?? await TryFetchBeforeRollbackAsync(sourceIP, divergenceHeight);
                 var refusal = ReplacementRefusal(prefetched, divergenceHeight, expectedHash);
                 if (refusal != null)
                 {
@@ -673,7 +683,7 @@ namespace VerifiedXCore.Utilities
                     _isInDownloadPhase = true;
                     try
                     {
-                        if (RecoverySourcePolicy.IsActive)
+                        if (download && RecoverySourcePolicy.IsActive)
                             await RecoverySourcePolicy.EnsureSourcesConnectedAsync();
 
                         if (Globals.LastBlock.Height == divergenceHeight - 1)
@@ -687,9 +697,12 @@ namespace VerifiedXCore.Utilities
                             }
                         }
 
-                        BanService.UnbanAllForForkRecovery();
-                        await Task.Delay(2000);
-                        BlockDownloadService.RequestAbort(); await BlockDownloadService.GetAllBlocks(); // STALL-RESOLVE: yield any spinning downloader first, or we wait on its semaphore forever
+                        if (download)
+                        {
+                            BanService.UnbanAllForForkRecovery();
+                            await Task.Delay(2000);
+                            BlockDownloadService.RequestAbort(); await BlockDownloadService.GetAllBlocks(); // STALL-RESOLVE: yield any spinning downloader first, or we wait on its semaphore forever
+                        }
                     }
                     finally
                     {
@@ -734,6 +747,51 @@ namespace VerifiedXCore.Utilities
             }
 
             return success;
+        }
+
+        /// <summary>
+        /// Takes this node's chain back to the last block of a committee's term that the electors ended (TermEnd): the blocks
+        /// from the end on are the ended committee's. With the guards of <see cref="DeepReorgAsync"/>, and nothing
+        /// downloaded: the block that carries the election may not be made yet. False when nothing was taken back.
+        /// </summary>
+        internal static async Task<bool> RewindToTermEndAsync(TermEndOrder order)
+        {
+            const string caller = "TermEnd";
+            var target = order.EndsAt - 1;
+            if (WaitsForWithdrawalStore(caller, "TERM-END")) return false;
+            if (OutvotedRefusal() is { } outvoted) { LogCertifiedTipRefusal(caller, outvoted); return false; }
+            if (Interlocked.CompareExchange(ref _recoveryInProgress, 1, 0) != 0) return false;
+            try
+            {
+                if (!await DrainValidationAsync())
+                {
+                    LogCertifiedTipRefusal(caller, "a block validation under way did not finish; nothing is rewound");
+                    return false;
+                }
+                // Read again once nothing more is added: the order may stand no longer.
+                var tip = Globals.LastBlock.Height;
+                if (tip <= target || TermEnd.Standing()?.EndsAt != order.EndsAt) return false;
+                if (ForkDetectionService.CrossingRefusalAt(order.EndsAt, tip, null) is { } crossing) { LogCertifiedTipRefusal(caller, crossing); return false; }
+
+                LogUtility.Log($"[{caller}] taking back {tip - target} block(s) of a committee whose term ended before block {order.EndsAt}.", $"{caller}.Rewind");
+                ConsoleWriterService.Output($"[{caller}] Taking back {tip - target} block(s): the electors ended the committee's term before block {order.EndsAt}.");
+                var (wasResyncing, wasStopTimers) = (Globals.IsResyncing, Globals.StopAllTimers);
+                Globals.IsResyncing = Globals.StopAllTimers = true;
+                try
+                {
+                    // The one way back once votes finalize blocks. StateSnapshotService keeps a slot that covers it.
+                    var rewound = await SnapshotRestoreUtility.TryRestoreAsync(target, manageFlags: false);
+                    LogUtility.Log($"[{caller}] {(rewound ? "taken back" : "NOT taken back")}: tip {Globals.LastBlock.Height}.", $"{caller}.Rewind");
+                    return rewound;
+                }
+                finally { (Globals.IsResyncing, Globals.StopAllTimers) = (wasResyncing, wasStopTimers); }
+            }
+            catch (Exception ex)
+            {
+                LogUtility.Log($"[{caller}] rewind: exception — {ex.Message}", $"{caller}.Rewind");
+                return false;
+            }
+            finally { Interlocked.Exchange(ref _recoveryInProgress, 0); }
         }
 
         /// <summary>

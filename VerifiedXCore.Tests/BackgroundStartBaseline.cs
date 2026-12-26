@@ -54,7 +54,7 @@ namespace VerifiedXCore.Tests
             ["P2P/P2PValidatorServer.cs"] = 2,
             ["Privacy/PrivacyApiHelper.cs"] = 1,
             ["Privacy/ShieldedNoteAutoScanner.cs"] = 2,
-            ["Program.cs"] = 36,
+            ["Program.cs"] = 37,
             ["Services/APICallURLService.cs"] = 1,
             ["Services/AssetSendService.cs"] = 2,
             ["Services/BlockDownloadService.cs"] = 1,
