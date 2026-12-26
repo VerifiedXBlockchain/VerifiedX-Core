@@ -242,6 +242,7 @@ namespace VerifiedXCore.Tests
             ["Services/StartupService.cs|contract-state"] = 5,
             ["Services/StartupService.cs|json-parse"] = 7,
             ["Services/StartupService.cs|log-write"] = 1,
+            ["Services/TermEndService.cs|json-parse"] = 1,
             ["Services/TransactionRatingService.cs|json-parse"] = 1,
             ["Services/TransactionValidatorService.cs|base58"] = 1,
             ["Services/TransactionValidatorService.cs|contract-state"] = 29,
