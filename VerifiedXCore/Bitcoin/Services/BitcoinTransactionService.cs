@@ -942,7 +942,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         public static long WithdrawalFeeSats(int inputCount, long feeRate) => (int)(57.5 * inputCount + 43 * 2 + 10.5) * feeRate;
 
-        /// <param name="allowance">What the caller may still read; when it is used up nothing is asked and the answer is unknown.</param>
+        /// <param name="allowance">What the caller may still read; when it is used up nothing is asked and the answer is unknown. With one, a server that
+        /// says it does not know the transaction is not one of the three: who asks again and again would get no further than the same ones.</param>
         /// <param name="enough">The confirmations with which no further server is asked. When none says as many, the most that one said counts.</param>
         public static async Task<TxConfirmationLookup> GetTransactionConfirmationsResilient(string txHash, LookupAllowance? allowance = null, int enough = 1)
         {
@@ -956,15 +957,21 @@ namespace VerifiedXCore.Bitcoin.Services
             if (!candidates.Any())
                 ErrorLogUtility.LogError("No Electrum server available", "BitcoinTransactionService.GetTransactionConfirmationsResilient()");
 
+            var withoutIt = 0;
             foreach (var server in candidates)
             {
-                if (serversTried >= MaxElectrumServersForUTXOQuery)
+                if (serversTried - withoutIt >= MaxElectrumServersForUTXOQuery || (serversTried >= MaxElectrumServersForUTXOQuery && allowance is { Another: false }))
                     break;
                 serversTried++;
 
                 // AttemptAsync records server health: a server that answers "unknown transaction" is up (it used to
                 // be penalized like a dead one, which could cool down the whole pool over one conflicted-away tx).
-                var (ok, answer) = await LookupAllowance.AskAsync(allowance, server, c => c.GetConfirms(txHash));
+                var (ok, answer) = await LookupAllowance.AskAsync(allowance, server, async c =>
+                {
+                    var said = await c.GetConfirms(txHash);
+                    if (allowance != null && c.LastCallAnswered && said < 0) withoutIt++;
+                    return said;
+                });
                 var confirms = ok ? answer : -1; // -1 = no answer, never 0 (0 means "known, unconfirmed")
                 answers.Add(confirms);
 

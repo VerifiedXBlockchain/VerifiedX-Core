@@ -197,6 +197,9 @@ namespace VerifiedXCore.Bitcoin.Services
             var second = await ReadAsync(scUID, currentHeight, depositAddress, secondTo: first);
             if (!second.Balance.Answered && !second.Balance.NoOtherServer)
                 return NoAnswer(mode);
+            // The look that left the first server out for its history can have the balance from it all the same: that is no second opinion.
+            if (second.Balance.Answered && second.Balance.Server == first.Balance.Server)
+                return NoAnswer(mode);
             var there = second.Balance.Answered ? Math.Max(first.Btc, second.Btc) : first.Btc;
             // Too little, but enough if a withdrawal that counts as still in the vault has left it: that is no shortfall yet.
             var most = Math.Max(first.MostBtc, second.MostBtc);
