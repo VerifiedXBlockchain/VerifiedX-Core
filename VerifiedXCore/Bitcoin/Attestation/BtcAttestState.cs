@@ -821,7 +821,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static VaultDepositScriptRow? ScriptRowOfCoin(VaultCoinRow? coin, LiteDatabase? db = null)
         {
             Interlocked.Increment(ref _scriptRowOfCoinCalls);
-            return coin == null ? null : (coin.ScriptHex != null ? ScriptRow(coin.ScriptHex, db) : ScriptRowsForVault(coin.SmartContractUID, db).FirstOrDefault());
+            return coin == null ? null : (coin.ScriptHex != null ? ScriptRow(coin.ScriptHex, db) : EndKey(coin.SmartContractUID, newest: false, db).Key);
         }
         private static long _scriptRowOfCoinCalls;
         /// <summary>Tests only: how many times a coin's key was looked up.</summary>
@@ -1469,9 +1469,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
             (string Index, string Order)? Place(VaultWithdrawalRow row) =>
                 row.State == VaultWithdrawalState.Waiting && d.Collation.Compare(row.SmartContractUID, vault) == 0
                 ? Keys(D19(1_000_000_000_000_000 - row.FeeRate) + "|" + D19(row.RequestVfxHeight), row.OrderTag, row.Ref) : null;
-            return InKeyOrder(d.GetCollection<VaultWithdrawalRow>(Withdrawals), ReportRetryExpression, from, to,
-                    Place, after, () => Interlocked.Increment(ref _waitingRowsRead), r => VaultKeyOf(r.SmartContractUID) + "|" + Place(r)!.Value.Index)
-                .Take(most).Select(r => (r, Place(r)!.Value.Order)).ToList();
+            var rows = new List<(VaultWithdrawalRow Row, string Order)>();
+            // As in the periodic retry, a tie from below the height has no tags. The store gives the tie in
+            // one group, ordered here by ref. Finish that group so the next page does not sort it all again.
+            string? tied = null;
+            foreach (var row in InKeyOrder(d.GetCollection<VaultWithdrawalRow>(Withdrawals), ReportRetryExpression, from, to,
+                         Place, after, () => Interlocked.Increment(ref _waitingRowsRead), r => VaultKeyOf(r.SmartContractUID) + "|" + Place(r)!.Value.Index))
+            {
+                var place = Place(row)!.Value;
+                if (tied != null && tied != place.Index) break;
+                rows.Add((row, place.Order));
+                if (rows.Count < most) continue;
+                if (row.OrderTag != null) break;
+                tied = place.Index;
+            }
+            return rows;
         }
 
         /// <summary>Tests only: how many waiting rows were read in the retry's order (<see cref="WaitingInRetryOrder"/>).</summary>

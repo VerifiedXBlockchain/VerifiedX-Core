@@ -251,9 +251,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (coin == null) return null;
                 var script = coin.ScriptHex ?? "\0" + coin.SmartContractUID;   // a coin with no script is its vault's first key's
                 if (!keyOfScript.TryGetValue(script, out var key))
-                    keyOfScript[script] = key = coin.ScriptHex == null
-                        ? BtcAttestStore.EndKey(coin.SmartContractUID, newest: false, db).Key
-                        : BtcAttestStore.ScriptRowOfCoin(coin, db);
+                    keyOfScript[script] = key = BtcAttestStore.ScriptRowOfCoin(coin, db);
                 return key;
             }
             var payments = new List<FixedWithdrawal>();

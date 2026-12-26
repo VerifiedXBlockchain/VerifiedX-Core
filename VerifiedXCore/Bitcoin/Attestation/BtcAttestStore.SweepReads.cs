@@ -14,6 +14,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         // that generation here, including keys from another branch and any tie on a single generation.
         internal static (VaultDepositScriptRow? Key, bool Several) EndKey(string uid, bool newest, LiteDatabase? db)
         {
+            if (string.IsNullOrEmpty(uid)) return (null, false);
             var d = db ?? Db;
             var prefix = VaultKeyOf(uid) + "|";
             var rows = d.GetCollection<VaultDepositScriptRow>(Scripts).Query()

@@ -812,6 +812,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (row.CancelRequestedAtVfxHeight != null) return ResolveCancelTaken(row, vfxHeight, db); // never fixed on coins once its cancel is taken
             VaultShortfall? figure = null; // the vault's figures, read once for this row: nothing below writes before its share is set
             // From Globals.WithdrawalMatchBudgetHeight, with the block's budget spent, not even matched to the kept payments: held back.
+            // Checking a standing mark can itself spend the last unit. Remember admission before checking it.
+            var triedInFull = MatchBudgeted(vfxHeight, db) && !MatchSpent(row.SmartContractUID, vfxHeight, db);
             if (MatchHeldBack(row, vfxHeight, db))
             {
                 NoteWaiting(row, PinBudgetWaitingReason, vfxHeight, db);
@@ -819,7 +821,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             // From the height a row whose matching the budget had room for is tried in full, though its own matching spent the rest
             // (its charge alone can be more than a block's budget): otherwise it is matched in every block and never tried.
-            var triedInFull = MatchBudgeted(vfxHeight, db) && !MatchSpent(row.SmartContractUID, vfxHeight, db);
             // Matching and the two checks below it read the keys even when this request never reaches coin selection.
             // The row that had room at entry finishes its match even if its own keys spend the last unit.
             if (triedInFull) ChargeVaultKeys(row.SmartContractUID, vfxHeight, db);

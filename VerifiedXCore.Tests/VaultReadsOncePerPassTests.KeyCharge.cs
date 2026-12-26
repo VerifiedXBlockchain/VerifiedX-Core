@@ -43,7 +43,14 @@ namespace VerifiedXCore.Tests
                 DestinationScriptHex = own ? current.ScriptHex : "0014" + new string('d', 40),
             });
             await Apply(Tip + 1); // a 30th block: the row is tried
-            if (own) Assert.Contains("an address of vault", BtcAttestStore.Withdrawal(reference)!.WaitingReason);
+            if (own)
+            {
+                var waiting = BtcAttestStore.Withdrawal(reference)!;
+                Assert.Contains("an address of vault", waiting.WaitingReason);
+                // Both measurements use this store. Leave no waiting row for the other measurement's retry.
+                waiting.State = VaultWithdrawalState.Cancelled;
+                BtcAttestStore.SaveWithdrawal(waiting);
+            }
             return BtcWithdrawals.PinBudgetUsedForTests;
         }
 
