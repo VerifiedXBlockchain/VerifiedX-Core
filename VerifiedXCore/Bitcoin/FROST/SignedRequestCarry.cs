@@ -50,11 +50,10 @@ namespace VerifiedXCore.Bitcoin.FROST
             /// </summary>
             public List<string> ReleaseTxids { get; set; } = new();
             /// <summary>
-            /// Of a held exit rate: whether the chain had fixed a transaction of the exit at it, so one may be signed, and whether each
-            /// part of the exit had one at it or a higher rate. False when it had not, or the state could not say.
+            /// Of a held exit rate: the parts of the exit when the chain had fixed a transaction of one at it, so one may be signed. Empty when
+            /// it had not, or the state could not say.
             /// </summary>
-            public bool RateFixed { get; set; }
-            public bool RateBorne { get; set; }
+            public List<VerifiedXCore.Bitcoin.Attestation.ExitPartPays> ExitParts { get; set; } = new();
         }
 
         /// <summary>
@@ -242,8 +241,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                         row.HeldAt = TimeUtil.GetTime();
                         row.Reported = false;
                         if (ReleaseTxidOf(keep.Kept, block.Height) is { } txid && !row.ReleaseTxids.Contains(txid)) row.ReleaseTxids.Add(txid);
-                        var (rateFixed, rateBorne) = RateFixedOf(keep.Kept, block.Height);
-                        (row.RateFixed, row.RateBorne) = (row.RateFixed || rateFixed, row.RateBorne || rateBorne);
+                        if (ExitPartsOf(keep.Kept, block.Height) is { Count: > 0 } parts) row.ExitParts = parts;
                         if (row.Id == 0) c.Insert(row); else c.Update(row);
                     }
                     held++;
@@ -270,15 +268,15 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
         }
 
-        /// <summary>What the chain has of a held exit rate (<see cref="Carried.RateFixed"/>), read as <see cref="ReleaseTxidOf"/> reads.</summary>
-        private static (bool Fixed, bool Borne) RateFixedOf(Transaction tx, long height)
+        /// <summary>The <see cref="Carried.ExitParts"/> of a held exit rate, read as <see cref="ReleaseTxidOf"/> reads.</summary>
+        private static List<VerifiedXCore.Bitcoin.Attestation.ExitPartPays>? ExitPartsOf(Transaction tx, long height)
         {
-            if (tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL || VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ParseExitControl(tx.Data, height) is not { } asked) return default;
-            try { return VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitRateFixed(asked); }
+            if (tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL || VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ParseExitControl(tx.Data, height) is not { } asked) return null;
+            try { return VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.PartsWithRateFixed(asked); }
             catch (Exception ex)
             {
                 LogUtility.Log($"The exit that {tx.Hash} asks a rate for could not be read: {ex.Message}", "SignedRequestCarry.Hold()");
-                return default;
+                return null;
             }
         }
 
@@ -374,14 +372,14 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         /// <summary>
         /// One control of a burn's exit waits in the mempool at a time, and a rate is taken only above the last: a cancellation
-        /// goes first, then the highest rate each part of the exit had a transaction at: a payment signed at it or at a lower one is
+        /// goes first, then the highest rate the exit had a transaction at: a payment signed at it or at a lower one is
         /// then the exit's own, however soon it is reported. The others follow, the lowest first: after one that a part cannot bear,
         /// or can no more on other coins, that part would have no transaction at a lower one. All else in the order it was held.
         /// </summary>
         private static long Turn(Carried row, Transaction? tx) =>
             tx?.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL || VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ParseExitControl(tx.Data, row.RemovedAtHeight) is not { } control ? 0
             : control.Action != VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.RateAction ? -1
-            : row.RateFixed && row.RateBorne && !CannotBear(control) ? VerifiedXCore.Bitcoin.Attestation.BtcCanonicalWithdrawal.MaxFeeRate + 1 - control.FeeRate
+            : row.ExitParts.Count > 0 && !CannotBear(control) ? VerifiedXCore.Bitcoin.Attestation.BtcCanonicalWithdrawal.MaxFeeRate + 1 - control.FeeRate
             : VerifiedXCore.Bitcoin.Attestation.BtcCanonicalWithdrawal.MaxFeeRate + control.FeeRate;
 
         private static bool CannotBear(VerifiedXCore.Bitcoin.Attestation.ExitControl rate)
@@ -732,7 +730,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             var rate = asked.Action == VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.RateAction;
             var exit = VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.LiveExitOf(asked.BurnHash);
             var tx = VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.Create(held.TransactionType, held.Data);
-            var why = (rate ? VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitRateWaits(asked, row.RateFixed, row.RateBorne) : null) ?? await PutBackAsync(tx);
+            var why = (rate ? VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitRateWaits(asked, row.ExitParts) : null) ?? await PutBackAsync(tx);
             if (why != null)
             {
                 // Told at once where it can come no more: a cancellation once the exit's transactions are fixed on coins, and a rate
