@@ -69,6 +69,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
+        /// What a fee bump or a release mined at <paramref name="height"/> asks for, read from the transaction alone; null when
+        /// it does not say. For a node that keeps one over a rewind, which takes away the state <see cref="FeeBumpRef"/> reads.
+        /// </summary>
+        internal static (string RequestHash, long FeeRate, bool IsRelease)? FeeBumpAsked(Transaction tx, long height)
+        {
+            try
+            {
+                if (tx?.TransactionType != TransactionType.VBTC_V2_COIN_PIN || string.IsNullOrWhiteSpace(tx.Data)) return null;
+                var data = ConsensusData.ParseObject(tx.Data, height);
+                return data["WithdrawalRequestHash"]?.ToObject<string?>() is { Length: > 0 } hash && data["FeeRate"]?.ToObject<long?>() is { } rate
+                    ? (hash, rate, data["Function"]?.ToObject<string?>() == ReleaseFunction) : null;
+            }
+            catch { return null; }
+        }
+
+        /// <summary>
         /// Why a fee bump or a release is refused; null when it is accepted. <paramref name="replacement"/> is the
         /// transaction it would pin, and <paramref name="isRelease"/> which of the two it is (one transaction type, two
         /// functions: both fix one more Bitcoin transaction on the withdrawal's own coins, at its requester's wish).

@@ -2505,8 +2505,9 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task test_drill_4_one_way_a_validator_that_acknowledges_a_block_above_its_tip_refuses_to_sign()
         {
-            // The validator's tip stopped at H; the casters' probes still reach it, with H + 2.
-            StallAt(H, 400);
+            // The validator's tip stopped at H; the casters' probes still reach it, with H + 2. While the blocks may still come it
+            // acknowledges them, and no election is open.
+            StallAt(H, 290);
             var committee = _committee;
             var ahead = BlockAt(H + 2, "p", 5, committee.Take(3));
             _who.Value = _electors[0];
@@ -2515,7 +2516,17 @@ namespace VerifiedXCore.Tests
             var answer = await VreeService.AnswerProbeAsync(ProbeFor(ahead, committee[0].Address), null);
 
             Assert.True(answer.Ack);
-            Assert.Contains("rule 2", VreeService.AnswerSignature(H, 0).Refusal);
+            Assert.Contains("no election is open", VreeService.AnswerSignature(H, 0).Refusal);
+
+            // Then it does neither, until what the committee shows no longer counts: never both.
+            foreach (var (stood, signs) in new[] { (310, false), (590, false), (610, true) })
+            {
+                StallAt(H, stood);
+                VreeService.NoteSurveyForTests(Globals.LastBlock.Hash, committeeUnreachable: true);
+                Assert.False((await VreeService.AnswerProbeAsync(ProbeFor(ahead, committee[0].Address), null)).Ack);
+                var signed = VreeService.AnswerSignature(H, 0);
+                Assert.True(signs ? signed.Signature.Length > 0 : signed.Refusal.StartsWith("rule 2"), signed.Refusal);
+            }
         }
 
         [Fact]
