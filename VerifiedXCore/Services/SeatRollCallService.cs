@@ -13,8 +13,13 @@ namespace VerifiedXCore.Services
     /// </summary>
     public static class SeatRollCallService
     {
-        /// <summary>The most votes this node begins to pass on in a turn of the loop, and to how many of the committee it sends each.</summary>
-        internal const int MostRelayed = 16;
+        /// <summary>
+        /// The votes this node begins to pass on in a turn of the loop, more when it takes that to begin all of them within
+        /// <see cref="BegunWithinTurns"/> turns, and to how many of the committee it sends each. A vote not sent in time counts for no
+        /// proof, so with hundreds of seats a fixed number a turn let a committee hold some back that no node had come to.
+        /// </summary>
+        internal const int RelayedATurn = 16;
+        internal const int BegunWithinTurns = 10;
         internal const int RelayTargets = 2;
         /// <summary>The most turns of the loop in which it sends one: the first, and again while members do not take it.</summary>
         internal const int RelayTries = 3;
@@ -48,6 +53,8 @@ namespace VerifiedXCore.Services
         internal static void NoteTakenBack() => Interlocked.Increment(ref _takenBack);
         /// <summary>The votes for <see cref="_relayTarget"/> still to pass on, those begun first; null before they are chosen.</summary>
         private static List<Passing>? _toRelay;
+        /// <summary>How many of them are begun in a turn.</summary>
+        private static int _begunATurn;
 
         /// <summary>A vote being passed on: the members that took it, and the turns it was sent in.</summary>
         private sealed class Passing
@@ -275,13 +282,14 @@ namespace VerifiedXCore.Services
                 var look = new Finality.VotingLook(target);
                 _toRelay = FinalityVotePool.ForTarget(target).Where(r => HeardInTime(r.Vote.Voter, target, look, countable) && countable.Counts(r.Vote))
                     .OrderBy(_ => Random.Shared.Next()).Select(r => new Passing { Vote = r }).ToList();
+                _begunATurn = Math.Max(RelayedATurn, (_toRelay.Count + BegunWithinTurns - 1) / BegunWithinTurns);
                 PassedOn[target] = (Seconds(), Seconds());
             }
             var turn = new List<Passing>();
             for (var begun = 0; turn.Count < _toRelay.Count;)
             {
                 var v = _toRelay[turn.Count];
-                if (v.Turns == 0 && begun == MostRelayed) break;
+                if (v.Turns == 0 && begun == _begunATurn) break;
                 if (Finality.VoteCarried(target, v.Vote.Vote.Voter)) { _toRelay.RemoveAt(turn.Count); continue; }
                 if (v.Turns++ == 0) { begun++; Offered[(v.Vote.Vote.Voter, target)] = Seconds(); }
                 turn.Add(v);
