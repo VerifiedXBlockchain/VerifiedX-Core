@@ -13,6 +13,7 @@ using VerifiedXCore.Data;
 using VerifiedXCore.EllipticCurve;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
+using VerifiedXCore.Services;
 using Xunit;
 using VfxTx = VerifiedXCore.Models.Transaction;
 
@@ -147,6 +148,38 @@ namespace VerifiedXCore.Tests
 
             Assert.NotNull(FrostValidatorKeyStore.GetKeyPackage("vault-a:1", _me));
             Assert.NotNull(FrostValidatorKeyStore.GetKeyPackage("vault-b:2", _me));
+        }
+
+        /// <summary>
+        /// A set of seats that cannot be read leaves the recovery without the validators to ask, as it starts and in the rounds after: it goes on, and
+        /// recovers the missing share once the set can be read.
+        /// </summary>
+        [Fact]
+        public async Task A_failed_read_of_the_seats_does_not_end_the_recovery()
+        {
+            var prior = (Globals.KeyHoldersBySeatHeight, Globals.SeatPopulationHeight);
+            try
+            {
+                // Before anything reads the seats: saving a share does, on a thread of its own.
+                var sets = DbContext.DB_BtcAttest.GetCollection(ValidatorSeats.SetsCollection);
+                sets.Upsert(new LiteDB.BsonDocument { ["_id"] = 1L, ["Members"] = "not a list" });
+                (Globals.KeyHoldersBySeatHeight, Globals.SeatPopulationHeight) = (1, 1);
+                Assert.Equal(1, ValidatorSeats.ChangePointAtOrBelow(_height));
+                Assert.True(FrostValidatorKeyStore.SaveKeyPackage(Share("vault-a:1")));
+                AddBlock(Register(_me));
+                Assert.ThrowsAny<Exception>(() => UnlistedSeats.WithListed());
+                PeersHold(new[] { BackupOf("vault-a:1"), BackupOf("vault-b:2") });
+
+                var recovery = StartRecovery();
+                await Task.Delay(300);
+                Assert.False(recovery.IsCompleted);
+                Assert.Equal(0, Volatile.Read(ref _asked));
+
+                sets.DeleteAll();
+                Assert.True(await Within(recovery, 10_000));
+                Assert.NotNull(FrostValidatorKeyStore.GetKeyPackage("vault-b:2", _me));
+            }
+            finally { (Globals.KeyHoldersBySeatHeight, Globals.SeatPopulationHeight) = prior; }
         }
 
         [Fact]
