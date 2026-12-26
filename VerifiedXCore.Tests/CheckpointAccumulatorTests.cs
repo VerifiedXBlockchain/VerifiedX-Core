@@ -2341,6 +2341,35 @@ namespace VerifiedXCore.Tests
             Checkpoint(Gate + 10);
         }
 
+        [Fact]
+        public void ACheckpointReadsEveryPendingRowOfOneKeyInOneRefresh()
+        {
+            CheckpointAccumulator.LargeRowWork = CheckpointAccumulator.RowUnit;
+            Checkpoint(Gate);
+            for (var b = 2; b <= 9; b++) Start(Gate + b);
+            At(Gate + 9, () =>
+            {
+                foreach (var key in new[] { "xTriple", "XTRIPLE", "xTRIPLE" })
+                    StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei
+                    {
+                        Key = key, Balance = 1M,
+                        TokenAccounts = Enumerable.Range(0, 20).Select(t => TokenAccount.CreateTokenAccount($"uid-{t}", $"T{t}", $"T{t}", 1M, 0, Gate + 9)).ToList(),
+                    });
+            });
+            var rows = DbContext.DB_AccountStateTrei.GetCollection(DbContext.RSRV_ASTATE_TREI)
+                .Find(BsonExpression.Create("Key = @0", "xTriple")).ToList();
+            Assert.Equal(3, rows.Count);
+            CheckpointAccumulator.FoldBudget = (int)rows.Sum(r => CheckpointAccumulator.WorkOf(r) / 8 + CheckpointAccumulator.RowUnit);
+            Start(Gate + 10);
+            Assert.Equal(3, LaterEntries());
+            var before = CheckpointAccumulator.LaterTakenInForTests;
+            var built = CheckpointAccumulator.BuiltWholeForTests;
+            Checkpoint(Gate + 10);
+            Assert.Equal(built, CheckpointAccumulator.BuiltWholeForTests);
+            Assert.Equal(1, CheckpointAccumulator.LaterTakenInForTests - before);
+            Assert.Equal(3, LaterEntries());
+        }
+
         /// <summary>
         /// 200 accounts of 1,000 tokens each passed by the folds and left Pending (no fold after with budget to spare): the
         /// checkpoint takes their keys in one at a time, and what it holds at once stays about one key's rows, not all of them

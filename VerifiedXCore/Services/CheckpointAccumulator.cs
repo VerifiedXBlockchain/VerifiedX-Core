@@ -109,7 +109,7 @@ namespace VerifiedXCore.Services
         internal static long FoldsForTests;
         internal static long KeysFoldedForTests;
         /// <summary>Test seams: the large rows folds passed (LaterCollection), the later keys folds folded with budget left, and those the checkpoint took in.</summary>
-        internal static long RowsPassedForTests, LaterFoldedForTests, LaterTakenInForTests;
+        internal static long RowsPassedForTests, LaterFoldedForTests, LaterTakenInForTests, LaterRowsReadForTests;
         /// <summary>Test seam: runs as a fold writes a later entry.</summary>
         internal static Action? NoteStepForTests;
         internal static long FoldsTakenInForTests;
@@ -920,7 +920,7 @@ namespace VerifiedXCore.Services
                 var laterRows = Later(d);
                 using var reads = new ReadTransactions();                    // of the rows' stores: from here every key is read on its own
                 // Of each key taken in, only which of its rows are still large is kept, not the rows: one key's rows at a time.
-                var takenLater = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+                var takenLater = new Dictionary<string, SortedDictionary<BsonValue, HashSet<string>>>(StringComparer.Ordinal);
                 foreach (var e in laterRows.Find(BsonExpression.Create("State > @0", LaterState.Idle)).OrderBy(e => e["_id"].AsString, StringComparer.Ordinal).ToList())
                 {
                     if (!sources.TryGetValue(e["Tag"].AsString, out var ls) || ls.Db() is not { } ldb) continue;
@@ -931,13 +931,17 @@ namespace VerifiedXCore.Services
                     else if (!pending) keep = true;
                     else
                     {
-                        if (!takenLater.TryGetValue(named, out var stillLarge))
+                        // Every spelling in the source index's group reads the same rows and chooses the same element.
+                        if (!takenLater.TryGetValue(ls.Tag, out var byKey))
+                            takenLater[ls.Tag] = byKey = new SortedDictionary<BsonValue, HashSet<string>>(Comparer<BsonValue>.Create(ldb.Collation.Compare));
+                        if (!byKey.TryGetValue(e["Key"], out var stillLarge))
                         {
                             LaterTakenInForTests++;
                             reads.Next(ldb);
                             var rowsNow = Refresh(ls.Tag, Source(ldb, ls.Coll, ls.Tag), e["Key"], CheckpointCommitment.DefaultFields(ls.Tag, ldb), healing: false, spell: spelling);
+                            LaterRowsReadForTests += rowsNow.Count;
                             reads.Took(rowsNow.Sum(WorkOf));
-                            takenLater[named] = stillLarge = LargeIds(rowsNow);
+                            byKey[e["Key"]] = stillLarge = LargeIds(rowsNow);
                         }
                         keep = stillLarge.Contains(CheckpointCommitment.Canonical(e["RowId"]));
                     }
