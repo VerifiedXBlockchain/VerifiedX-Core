@@ -47,6 +47,7 @@ namespace VerifiedXCore.Tests
             (Globals.ContractTextReadCountHeight, Globals.PathAuditRulesHeight, Globals.ContractRunLimitsHeight) = (long.MaxValue, 1, 1);
             SmartContractMain.ForgetRefusedReads();
             FrostKeyShareBinding.ResetForTests();
+            VBTCService.BackfillWorkedMs = 0;
             VaultKeyDirectory.ClockMs = VBTCService.DecompileClockMs = () => Interlocked.Read(ref _now);
             VBTCChainView.PassShare.ClockMs = () => { Interlocked.Increment(ref _shareClockReads); return Interlocked.Read(ref _now); };
             ChangeOrder.RowReadForTests = () => Interlocked.Add(ref _now, RowMs);
@@ -307,6 +308,46 @@ namespace VerifiedXCore.Tests
             Assert.True(withdrawal.Ok, withdrawal.Error);
             Assert.Equal(held, Assert.Single(withdrawal.Allocations).SCUID);
             Assert.All(others, uid => Assert.False(_reads.ContainsKey(BodyOf(uid))));
+        }
+
+        /// <summary>
+        /// The ledgers move one contract after another, and a move that was cut short goes on at the next block. In between, balances and
+        /// plans have every vault an address holds, those that have moved and those that have not.
+        /// </summary>
+        [Fact]
+        public async Task WhileTheLedgersAreMoved_EveryVaultAnAddressHolds_IsFound()
+        {
+            await Start();
+            var holder = Casters[1].Address;
+            var held = Enumerable.Range(0, 3).Select(_ => StoredVault(Casters[0].Address, holder)).ToList();
+            var failedAt = StateData.BlockStartFailedAtHeight;
+            async Task AllAreFound()
+            {
+                var balances = await Balances(holder);
+                Assert.True((bool)balances["Complete"]!);
+                Assert.Equal(held.OrderBy(u => u), Listed(balances).OrderBy(u => u));
+                var transfer = await VBTCService.BuildTransferAllocationPlan(holder, 3M);
+                Assert.True(transfer.Ok, transfer.Error);
+                var withdrawal = await VBTCService.BuildWithdrawalAllocationPlan(holder, 3M);
+                Assert.True(withdrawal.Ok, withdrawal.Error);
+            }
+            Task<bool> ABlock() => StateData.UpdateTreis(new Models.Block { Height = Tip + 1, Hash = "moves", StateRoot = "r", Timestamp = TimeUtil.GetTime(), Transactions = new List<Models.Transaction>() });
+            try
+            {
+                await AllAreFound();
+                Globals.VaultLedgerHeight = Tip + 1;
+                SmartContractStateTrei.HeaderReadForTests = uid => { if (uid == held[1]) throw new System.IO.IOException("the disk"); };
+                try { await ABlock(); }
+                finally { SmartContractStateTrei.HeaderReadForTests = null; }
+                Assert.Equal(new[] { true, false, false }, held.Select(uid => SmartContractStateTrei.GetSmartContractState(uid)!.LedgerMoved == true));
+                Assert.False(VaultLedgerStore.MovedInThisState());
+                await AllAreFound();
+
+                await ABlock();
+                Assert.True(VaultLedgerStore.MovedInThisState());
+                await AllAreFound();
+            }
+            finally { StateData.BlockStartFailedAtHeight = failedAt; }
         }
 
         /// <summary>Contracts anyone sends an address are read a few an answer, and never before the vaults the chain watches.</summary>
