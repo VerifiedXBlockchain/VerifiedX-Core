@@ -259,13 +259,14 @@ namespace VerifiedXCore.Tests
             var real = MineWithdrawal(10, 0.7M);
             var first = Completed(0.5M, real);                                    // 0.7 left the vault: covers this row
             Assert.Equal(0M, await NotCounted());
+            Assert.True(IsBtcTxidAlreadyUsed(real, "another-request", out var by));
+            Assert.Equal(first, by);                                              // (asked while it is the only one: of several, any is named)
             Completed(0.7M, real.ToUpperInvariant());                             // the same txid again, any case
             Assert.Equal(0.7M, await NotCounted());
             Completed(0.1M, real);
             Assert.Equal(0.8M, await NotCounted());
 
-            Assert.True(IsBtcTxidAlreadyUsed(real, "another-request", out var by));
-            Assert.Equal(first, by);
+            Assert.True(IsBtcTxidAlreadyUsed(real, "another-request", out _));
             Assert.False(IsBtcTxidAlreadyUsed(new string('b', 64), "another-request", out _));
             Assert.False(IsBtcTxidAlreadyUsed(null, "another-request", out _));
         }
