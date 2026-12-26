@@ -12,6 +12,62 @@ namespace VerifiedXCore.Tests
 {
     public partial class ProducerBlockRoomTests
     {
+        // A larger reader has first use of shared room. When the other lanes leave too
+        // little for it, a smaller reader can still use the space in the same proposal.
+        [Theory]
+        [InlineData(0)]
+        [InlineData(820)]
+        public async Task MeasuredTime_SmallerReaderFitsAfterTheLargerReaderHasItsTurn(int paymentsKb)
+        {
+            var priorSize = Globals.VbtcVaultTxSizeHeight;
+            var priorSearch = TransactionData.FirstReadersSearchForTests;
+            try
+            {
+                await Start();
+                Globals.VbtcVaultTxSizeHeight = 1;
+                var large = AVaultCreation(440, 10M);
+                var small = AMintAt(1M);
+                Assert.True(await PeerTakes(large));
+                Assert.True(await PeerTakes(small));
+                Assert.Equal(large.Hash, TransactionData.BestPaidReadsFirst(new() { small, large })[0].Hash);
+                Crowd(110, paymentsKb);
+                var rest = MempoolSizeUtility.Lane.Rest;
+                var part = MempoolSizeUtility.PartOf(MempoolSizeUtility.PriorityLaneBytes, rest);
+                var ms = MempoolSizeUtility.PartOf(MempoolSizeUtility.ProposalTimeMs, rest);
+                var rows = TransactionData.GetPool().FindAll().ToList();
+                var nonReaders = rows.Where(t => t.TransactionType == TransactionType.RESERVE).ToList();
+                var occupied = nonReaders.Sum(MempoolSizeUtility.CandidateBytes);
+                var total = rows.Sum(MempoolSizeUtility.CandidateBytes);
+                Assert.True(occupied < part);
+                Assert.True(occupied + PooledBytes(large) > part);
+                Assert.Equal(paymentsKb == 0, total < MempoolSizeUtility.PriorityLaneBytes);
+                Assert.True(total - PooledBytes(large) < MempoolSizeUtility.PriorityLaneBytes);
+
+                long clock = 0;
+                var readers = new List<string>();
+                var checkedOthers = 0;
+                TransactionData.ProposalMilliseconds = () => clock;
+                TransactionData.FirstReadersSearchForTests = () => clock += ms / 4;
+                TransactionData.FullCheckingForTests = tx =>
+                {
+                    if (tx.TransactionType == TransactionType.RESERVE && ++checkedOthers == nonReaders.Count)
+                        clock += ms / 8;
+                    if (tx.Hash == large.Hash || tx.Hash == small.Hash) readers.Add(tx.Hash);
+                };
+                var chosen = await Proposed();
+                Assert.Equal(nonReaders.Count, checkedOthers);
+                Assert.Contains(chosen, t => t.Hash == small.Hash);
+                Assert.Equal(paymentsKb == 0, chosen.Any(t => t.Hash == large.Hash));
+                Assert.Equal(paymentsKb == 0 ? new[] { large.Hash, small.Hash } : new[] { small.Hash }, readers);
+            }
+            finally
+            {
+                TransactionData.FirstReadersSearchForTests = priorSearch;
+                Globals.VbtcVaultTxSizeHeight = priorSize;
+                RestoreLanes();
+            }
+        }
+
         // None of these payments is classified as a code reader. Their costs are observed
         // only while proposing. They all have different senders and name different contracts.
         [Theory]
