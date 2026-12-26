@@ -39,6 +39,7 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         public void Configure(IApplicationBuilder app)
         {
+            VerifiedXCore.Data.StoreRoom.UseStoreRoom(app);
             app.UseBanList();      // a banned address reaches no FROST route (the other servers drop it in UseQuietCutOffBodies)
             app.Use(FrostConnectionLimits.TrackRequest);
             app.Use(FrostRequestBodyLimits.Bound);
@@ -830,6 +831,13 @@ namespace VerifiedXCore.Bitcoin.FROST
                             {
                                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = rekeyForm }));
+                                return;
+                            }
+                            // Nor is a new vault's UID dated ahead: this validator's attestation is what the chain knows its time by.
+                            if (string.IsNullOrEmpty(request.RekeyOf) && FrostDkgAttestation.UidDatedAheadRefusal(request.SmartContractUID, dkgNow) is { } datedAhead)
+                            {
+                                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = datedAhead }));
                                 return;
                             }
                             // The leader's signed start replaces a session that a copy with other content opened first under the

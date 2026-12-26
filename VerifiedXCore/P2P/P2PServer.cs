@@ -120,6 +120,9 @@ namespace VerifiedXCore.P2P
         // HAL-16 Fix: New SignalRQueue with message type support
         public static async Task<T> SignalRQueue<T>(HubCallerContext context, int sizeCost, SignalRMessageType messageType, Func<Task<T>> func)
         {
+            // What a hub looks up about a block a peer brings, before the block is judged, is the block's too: a store with no
+            // room for more requests then neither refuses the block nor makes its header look wrong, for which the peer is banned.
+            using var room = messageType == SignalRMessageType.Block ? StoreRoom.ForABlock() : null;
             var now = TimeUtil.GetMillisecondTime();
             var ipAddress = GetIP(context);
             if(Globals.AdjudicateAccount == null)
