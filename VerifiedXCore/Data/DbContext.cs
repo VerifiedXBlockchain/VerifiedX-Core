@@ -492,6 +492,7 @@ namespace VerifiedXCore.Data
             DB_Shares.Commit();
             DB_Privacy.Commit();
             DB_BtcAttest.Commit();
+            VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.NoteCommitted(); // what a check of transactions kept of vault keys is read again
         }
 
         public static void Rollback(string location = "", string message = "")
@@ -586,6 +587,7 @@ namespace VerifiedXCore.Data
             DB_Shares.Commit();
             DB_Privacy.Commit();
             DB_BtcAttest.Commit();
+            VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.NoteCommitted(); // what a check of transactions kept of vault keys is read again
 
             //dispose connection to DB
             CloseDB();
@@ -737,6 +739,7 @@ namespace VerifiedXCore.Data
         public static void CloseDB()
         {
             Services.StateSnapshotService.StopRebuild(); // no background snapshot copy may read a store being closed
+            VerifiedXCore.Bitcoin.Attestation.KeptPaymentsCache.ForgetAll(); // nothing kept of the stores being closed
             using var closing = DbBackgroundWork.BeginClose(); // nor any other background work (DbBackgroundWork) while the stores are disposed
             Services.StateTreiStatusService.NoteClosing(DB_AccountStateTrei);
             DB.Dispose();

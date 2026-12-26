@@ -263,6 +263,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public int PendingNextPart { get; set; }
         /// <summary>The block position of the last event applied from the parts so far (parts continue in block order).</summary>
         public long PendingLastPosition { get; set; }
+        /// <summary>
+        /// From Globals.WithdrawalMatchBudgetHeight: where the passes over the waiting rows (a 30th block's retry) and over the held rows
+        /// have got to, as the last key they tried in their index's order; null when none is running. Rolled back with the state.
+        /// </summary>
+        public string? RetryPassAfter { get; set; }
+        public string? HeldPassAfter { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
@@ -429,6 +435,37 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public List<long>? CoinHeights { get; set; }
         /// <inheritdoc cref="CoinSats"/>
         public string? CoinsKeyScriptHex { get; set; }
+        /// <summary>
+        /// From Globals.WithdrawalMatchBudgetHeight: the block a waiting row was held back by the block's budget in, since it last
+        /// waited for anything else (BtcWithdrawals.PinBudgetWaitingReason). Held rows are tried by turns the longest held first
+        /// (BtcWithdrawals.HeldInTurn). Null on every other row and before the height, so such a row reads, and commits, as it did.
+        /// </summary>
+        public long? HeldSinceVfxHeight { get; set; }
+        /// <summary>
+        /// From Globals.WithdrawalMatchBudgetHeight: the block its requester's cancel was taken in, for a held row
+        /// (BtcWithdrawals.ApplyCancel). From then on it is never fixed on coins: at its vault's turn among the held rows it is matched
+        /// to the vault's kept payments first, settled when one pays it, and otherwise cancelled and refunded in full. Null on every
+        /// other row and before the height, so such a row reads, and commits, as it did.
+        /// </summary>
+        public long? CancelRequestedAtVfxHeight { get; set; }
+        /// <summary>
+        /// From Globals.WithdrawalMatchBudgetHeight, on a large vault's row (BtcWithdrawals.IsLargeVault): matched in its vault's turn to every
+        /// kept payment and not paid. While the vault is no shorter than <see cref="MatchMark.ShortSats"/> with no less backing than
+        /// <see cref="MatchMark.BackingSats"/>, the same key rows and the same given back, only payments written after the mark's height
+        /// are matched to it (none older can pay it then); otherwise it waits for its vault's next turn. Null elsewhere and below the height.
+        /// </summary>
+        public MatchMark? MatchMark { get; set; }
+        /// <summary>
+        /// From Globals.WithdrawalMatchBudgetHeight, on a large vault's row that needs a part of its vault's pass (BtcWithdrawals.RunLargeVaultTurn):
+        /// its place in the turns, the height it waits from as 19 digits, then '1' and its tag (a whole key: BtcAttestStore.TurnKeyOf). Null on every other row and below the height.
+        /// </summary>
+        public string? TurnKey { get; set; }
+        /// <summary>
+        /// From Globals.WithdrawalMatchBudgetHeight, on every row written from then on: its place among rows whose order keys are otherwise
+        /// equal (<see cref="BtcAttestStore.OrderTagOf"/> of its ref). Null on a row last written below the height, so such a row reads,
+        /// and commits, as it did.
+        /// </summary>
+        public string? OrderTag { get; set; }
         /// <summary>The coins its live transactions spend, each once, in the order they name them.</summary>
         public List<string> LiveCoins() => Pins.Where(p => !p.Dead).SelectMany(p => p.Inputs).Distinct(StringComparer.Ordinal).ToList();
         public string? SettledTxid { get; set; }
@@ -464,6 +501,38 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// on after a deep VFX rewind has not seen the request whose payment this is. The id is "txid|scUID". Never deleted;
     /// one is claimable for <see cref="BtcAttestRules.RememberedPaymentBlocks"/> blocks after it was seen.
     /// </summary>
+    /// <summary>What a large vault's turn found for a row it matched and nothing paid (VaultWithdrawalRow.MatchMark), all from the state.</summary>
+    public sealed class MatchMark
+    {
+        /// <summary>The block of the turn: payments written after it are matched to the row as any are.</summary>
+        public long Height { get; set; }
+        /// <summary>The most the vault may be short (sats), and the least backing it may hold, for the mark to stand.</summary>
+        public long ShortSats { get; set; }
+        public long BackingSats { get; set; }
+        /// <summary>How many key rows the vault had, and what the row had been given back, at the turn.</summary>
+        public int KeyRows { get; set; }
+        /// <summary>The scripts matched so far, in creation order. A different set can have the same count.</summary>
+        public string? KeyStamp { get; set; }
+        public long GivenBackSats { get; set; }
+        /// <summary>Since when the row has waited: kept when the mark falls void, so the row keeps its place.</summary>
+        public long Since { get; set; }
+        /// <summary>It no longer stands (the vault got shorter, its keys or the row's given back changed, or too much was written since): the row waits for its vault's turn.</summary>
+        public bool Void { get; set; }
+        /// <summary>
+        /// Of a row in its vault's pass, not yet matched to every kept payment: the block the pass started in. Until the pass is complete the
+        /// mark stands nowhere (BtcWithdrawals.MarkStands), and the row is neither fixed, closed nor cancelled.
+        /// </summary>
+        public long Pass { get; set; }
+        /// <summary>
+        /// How far the row has been matched: to every kept payment of its vault up to this place in the change index (the payment's last
+        /// write's height, then its id). A pass's parts move it on; a figure outside the mark's cover takes it back to the start.
+        /// </summary>
+        public long UptoHeight { get; set; }
+        public string? UptoId { get; set; }
+        /// <summary>Whether <see cref="ShortSats"/> and <see cref="BackingSats"/> hold the cover of the parts so far (none before the first).</summary>
+        public bool Covered { get; set; }
+    }
+
     public sealed class VaultPaymentRow
     {
         [BsonId] public string Id { get; set; } = "";
@@ -482,7 +551,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public string? ClaimedByRef { get; set; }
         /// <summary>Bitcoin dropped the block it confirmed in (a rewind): not claimable until it confirms again.</summary>
         public bool Dropped { get; set; }
+        /// <summary>
+        /// From Globals.WithdrawalMatchBudgetHeight, on every payment written from then on: its place among the vault's payments written in
+        /// one block (<see cref="BtcAttestStore.OrderTagOf"/> of its id). Null on one last written below the height.
+        /// </summary>
+        public string? OrderTag { get; set; }
         public long LastModifiedHeight { get; set; }
+
+        /// <summary>Node-local, never stored: a view of the payment as matching reads it (KeptPaymentsCache), not the payment whole.</summary>
+        [BsonIgnore] internal bool IsMatchingView { get; set; }
+        /// <summary>Node-local, never stored: of a matching view, how many outputs the payment has whole (what reading it counts).</summary>
+        [BsonIgnore] internal int? WholeOutputCount { get; set; }
+        /// <summary>Node-local, never stored: of a matching view, how many coins the payment spent (its view names none).</summary>
+        [BsonIgnore] internal int? WholeInputCount { get; set; }
+        /// <summary>Node-local, never stored: of a matching view of one destination, each output's place among the payment's outputs of at least dust (-1 for one it sums).</summary>
+        [BsonIgnore] internal int[]? WholePlaces { get; set; }
+        /// <summary>Node-local, never stored: of a matching view, the packed payment it was made from (a claim through the view is made there too).</summary>
+        [BsonIgnore] internal object? PackedOrigin { get; set; }
 
         public static string IdOf(string txid, string scUID) => $"{txid}|{scUID}";
     }
@@ -492,7 +577,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// block being applied (<see cref="StateWriteContext.StampHeight"/>), which is what the snapshot diff copies by.
     /// Methods take the database so a replay into a scratch database uses the same code as the live node.
     /// </summary>
-    public static class BtcAttestStore
+    public static partial class BtcAttestStore
     {
         public const string Headers = "btc_attested_headers";
         public const string Scripts = "btc_vault_scripts";
@@ -510,15 +595,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         public static void EnsureIndexes(LiteDatabase db)
         {
+            KeptPaymentsCache.ForgetAll(); // a store opened: nothing kept of one before it is used for it
             db.GetCollection<AttestedHeaderRow>(Headers).EnsureIndex(x => x.LastModifiedHeight);
             var scripts = db.GetCollection<VaultDepositScriptRow>(Scripts);
             scripts.EnsureIndex(x => x.SmartContractUID);
             scripts.EnsureIndex(x => x.LastModifiedHeight);
             scripts.EnsureIndex(x => x.KeyUID);
             scripts.EnsureIndex(x => x.RetiredAtVfxHeight);
+            try { scripts.EnsureIndex("VaultGeneration", GenerationExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Vault generation index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             var coins = db.GetCollection<VaultCoinRow>(Coins);
             coins.EnsureIndex(x => x.SmartContractUID);
             coins.EnsureIndex(x => x.FreeOf);
+            try { coins.EnsureIndex("SweepCoins", SweepCoinsExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Vault sweep coin index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             coins.EnsureIndex(x => x.CreatedInHeight);
             coins.EnsureIndex(x => x.SpentInHeight);
             coins.EnsureIndex(x => x.SpentByTxid); // a change coin's inputs: the coins its transaction spent
@@ -555,6 +645,27 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // The rows the block's coin-read budget held back: tried again at the next block's start without reading every waiting row.
             try { withdrawals.EnsureIndex(PinBudgetHeldIndexName, PinBudgetHeldIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal held-back index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            // And in the order they are tried in, and by vault: a block's start reads as many as it can try, not all there are.
+            try { withdrawals.EnsureIndex(HeldOrderIndexName, HeldOrderIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal held order index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            try { withdrawals.EnsureIndex(HeldVaultIndexName, HeldVaultIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal held vault index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            // The same orders once kept without the rows' tags (keys not whole): no longer read.
+            foreach (var old in new[] { "HeldOrder", "HeldVault", "RetryOrder" })
+                try { withdrawals.DropIndex(old); }
+                catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal index {old}: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            // A large vault's rows in the turns, by their place and by vault, and the rows of each vault's pass.
+            try { withdrawals.EnsureIndex(TurnIndexName, TurnIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal turn index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            try { withdrawals.EnsureIndex(TurnVaultIndexName, TurnVaultIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal turn vault index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            try { withdrawals.EnsureIndex(PassIndexName, PassIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal pass index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            // The waiting rows in the order a 30th block's retry tries them in: it reads as many as it can try.
+            try { withdrawals.EnsureIndex("ReportRetryOrder", ReportRetryExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Report retry order index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            try { withdrawals.EnsureIndex(RetryOrderIndexName, RetryOrderIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal retry order index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             // The rows fixed on coins whose values are not on them yet: noted at a block's start without reading every fixed row.
             try { withdrawals.EnsureIndex(CoinsToNoteIndexName, CoinsToNoteIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal coin values index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
@@ -576,6 +687,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Payment vault and height index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             payments.EnsureIndex(x => x.BitcoinHeight);
             payments.EnsureIndex(x => x.LastModifiedHeight);
+            try { payments.EnsureIndex(PaymentChangedIndexName, PaymentChangedIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Payment vault and change index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            // And by tag after the height: a large vault's pass reads its payments in parts, from where it stopped.
+            try { payments.EnsureIndex(PaymentChangedIdIndexName, PaymentChangedIdIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Payment vault and change index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            try { payments.EnsureIndex(PaymentKeyScriptsIndexName, PaymentKeyScriptsIndexExpression); } // the key scripts a payment pays (BtcWithdrawals.PaymentsPayingNewKeys)
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Payment key scripts index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            try { payments.DropIndex("PaymentVaultChangedId"); } // the same order once kept by id (not whole on every node): no longer read
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Payment index PaymentVaultChangedId: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            // Built whole at every start, never in a block: a node that ran an older build kept payments without them, and a stop between a
+            // payment's write and its sum's would leave them short with the marker in place. Read one payment at a time.
+            RebuildPaymentSizes(db);
             VerifiedXCore.Services.ValidatorBond.EnsureIndexes(db); // validator bonds are kept with the other height-stamped tables
             VerifiedXCore.Services.ValidatorSeats.EnsureIndexes(db); // and the seats, which are read from them
             VerifiedXCore.Services.SlashingEvidence.EnsureIndexes(db); // and the evidence recorded against validators
@@ -626,8 +749,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         // ── Vault scripts ───────────────────────────────────────────────────────────────────────────────────
 
-        public static VaultDepositScriptRow? ScriptRow(string? scriptHex, LiteDatabase? db = null) =>
-            string.IsNullOrEmpty(scriptHex) ? null : (db ?? Db).GetCollection<VaultDepositScriptRow>(Scripts).FindById(scriptHex.ToLowerInvariant());
+        public static VaultDepositScriptRow? ScriptRow(string? scriptHex, LiteDatabase? db = null)
+        {
+            if (string.IsNullOrEmpty(scriptHex)) return null;
+            Interlocked.Increment(ref _scriptRowCalls);
+            return (db ?? Db).GetCollection<VaultDepositScriptRow>(Scripts).FindById(scriptHex.ToLowerInvariant());
+        }
+        private static long _scriptRowCalls;
+        /// <summary>Tests only: how many times a script's key row was looked up.</summary>
+        internal static long ScriptRowCallsForTests => Interlocked.Read(ref _scriptRowCalls);
 
         /// <summary>The vault's current key: its newest generation. Null when the chain does not watch the vault.</summary>
         public static VaultDepositScriptRow? ScriptRowForVault(string? scUID, LiteDatabase? db = null) =>
@@ -638,10 +768,49 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// its generation on this branch (<see cref="VaultDepositScriptRow.SiblingOfScriptHex"/>), so the last is always the
         /// vault's current key and the first its key of creation.
         /// </summary>
-        public static List<VaultDepositScriptRow> ScriptRowsForVault(string? scUID, LiteDatabase? db = null) =>
-            string.IsNullOrEmpty(scUID) ? new List<VaultDepositScriptRow>()
-                : (db ?? Db).GetCollection<VaultDepositScriptRow>(Scripts).Find(x => x.SmartContractUID == scUID)
-                    .OrderBy(r => r.Generation).ThenBy(r => r.SiblingOfScriptHex == null ? 1 : 0).ThenBy(r => r.ScriptHex, StringComparer.Ordinal).ToList();
+        public static List<VaultDepositScriptRow> ScriptRowsForVault(string? scUID, LiteDatabase? db = null)
+        {
+            if (string.IsNullOrEmpty(scUID)) return new List<VaultDepositScriptRow>();
+            Interlocked.Increment(ref _scriptRowsForVaultCalls);
+            return (db ?? Db).GetCollection<VaultDepositScriptRow>(Scripts).Find(x => x.SmartContractUID == scUID)
+                .OrderBy(r => r.Generation).ThenBy(r => r.SiblingOfScriptHex == null ? 1 : 0).ThenBy(r => r.ScriptHex, StringComparer.Ordinal).ToList();
+        }
+        private static long _scriptRowsForVaultCalls;
+
+        /// <summary>
+        /// How many key rows the vault has (<see cref="ScriptRowsForVault"/>), counted through the index without reading the rows, and kept
+        /// while no key of any vault is written (<see cref="ScriptsVersion"/>, <see cref="AllKeysVersion"/>).
+        /// </summary>
+        public static int ScriptRowCountForVault(string? scUID, LiteDatabase? db = null)
+        {
+            if (string.IsNullOrEmpty(scUID)) return 0;
+            var d = db ?? Db;
+            var key = $"{StoreKey(d)}|{scUID}";
+            var version = (ScriptsVersion, AllKeysVersion);
+            lock (_scriptCounts)
+                if (_scriptCounts.TryGetValue(key, out var known) && known.Version == version) return known.Count;
+            var count = d.GetCollection<VaultDepositScriptRow>(Scripts).Count(x => x.SmartContractUID == scUID);
+            lock (_scriptCounts)
+            {
+                if (_scriptCounts.Count > 100_000) _scriptCounts.Clear();
+                _scriptCounts[key] = (version, count);
+            }
+            return count;
+        }
+        private static readonly Dictionary<string, ((long, long) Version, int Count)> _scriptCounts = new(StringComparer.Ordinal);
+        /// <summary>Tests only: the key-row counts kept are let go (BtcWithdrawals.ForgetNodeMemoryForTests).</summary>
+        internal static void ForgetKeptCountsForTests() { lock (_scriptCounts) _scriptCounts.Clear(); }
+
+        /// <summary>
+        /// A number for each store this node opens, never given to another (a hash of the object may be): what this node keeps of a store's
+        /// rows in memory is kept under it, so a figure read of one store is never an answer for another.
+        /// </summary>
+        internal static long StoreKey(LiteDatabase d) => _storeKeys.GetValue(d, _ => new System.Runtime.CompilerServices.StrongBox<long>(Interlocked.Increment(ref _lastStoreKey))).Value;
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LiteDatabase, System.Runtime.CompilerServices.StrongBox<long>> _storeKeys = new();
+        private static long _lastStoreKey;
+
+        /// <summary>Tests only: how many times every key of a vault was read.</summary>
+        internal static long ScriptRowsForVaultCallsForTests => Interlocked.Read(ref _scriptRowsForVaultCalls);
 
         /// <summary>The vaults with a key made from <paramref name="from"/> on and before <paramref name="until"/>, their first or a later one.</summary>
         public static List<string> VaultsWithAKeyMadeBetween(long from, long until) =>
@@ -652,7 +821,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static VaultDepositScriptRow? ScriptRowOfCoin(VaultCoinRow? coin, LiteDatabase? db = null)
         {
             Interlocked.Increment(ref _scriptRowOfCoinCalls);
-            return coin == null ? null : (coin.ScriptHex != null ? ScriptRow(coin.ScriptHex, db) : ScriptRowsForVault(coin.SmartContractUID, db).FirstOrDefault());
+            return coin == null ? null : (coin.ScriptHex != null ? ScriptRow(coin.ScriptHex, db) : EndKey(coin.SmartContractUID, newest: false, db).Key);
         }
         private static long _scriptRowOfCoinCalls;
         /// <summary>Tests only: how many times a coin's key was looked up.</summary>
@@ -663,7 +832,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             row.ScriptHex = row.ScriptHex.ToLowerInvariant();
             row.LastModifiedHeight = StateWriteContext.WriteHeight;
             try { (db ?? Db).GetCollection<VaultDepositScriptRow>(Scripts).Upsert(row); }
-            finally { NoteScriptsWritten(); }
+            finally { NoteScriptsWritten(row.SmartContractUID); }
         }
 
         /// <summary>
@@ -675,12 +844,46 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static long ScriptsVersion => Interlocked.Read(ref _scriptsVersion);
         private static long _scriptsVersion;
 
-        /// <summary>The vault key rows may have changed: read after the write, so a reader that saw the old number reads the rows again.</summary>
-        internal static void NoteScriptsWritten()
+        /// <summary>
+        /// Moves on after every commit of the store's writes (DbContext.Commit). Another thread's writes are counted in
+        /// <see cref="ScriptsVersion"/> when made, before they are committed; a reader that read the rows in between read the
+        /// committed ones, so it reads them again once this has moved too (VaultKeyCheckReads). Node-local; never stored.
+        /// </summary>
+        public static long Commits => Interlocked.Read(ref _commits);
+        private static long _commits;
+
+        internal static void NoteCommitted() => Interlocked.Increment(ref _commits);
+
+        /// <summary>
+        /// The vault key rows may have changed: read after the write, so a reader that saw the old number reads the rows again.
+        /// <paramref name="vault"/>: the one vault whose key was written (<see cref="KeysVersionOf"/>); none for every vault's (a
+        /// wipe, a restore, a rollback: <see cref="AllKeysVersion"/>).
+        /// </summary>
+        internal static void NoteScriptsWritten(string? vault = null)
         {
+            if (vault == null)
+            {
+                Interlocked.Increment(ref _withdrawalWrites); // a wipe, a restore, a rollback: the withdrawal rows too may have changed
+                Interlocked.Increment(ref _allKeysVersion); // before the per-vault counts are let go: a reader that saw them sees this moved
+                _keysVersionOf.Clear();
+            }
+            else _keysVersionOf.AddOrUpdate(vault, 1, (_, n) => n + 1);
             Interlocked.Increment(ref _scriptsVersion);
             NoteWritten();
         }
+
+        /// <summary>Moves on when the key rows of every vault may have changed (a wipe, a snapshot restore, a rollback). Node-local.</summary>
+        public static long AllKeysVersion => Interlocked.Read(ref _allKeysVersion);
+        private static long _allKeysVersion;
+
+        /// <summary>
+        /// Moves on after every key row saved for <paramref name="vault"/> (<see cref="SaveScript"/>), under the vault UID the row
+        /// is stored with (a reader looks it up under the UIDs of the rows it read, not the spelling it asked with). With
+        /// <see cref="AllKeysVersion"/>, a reader of one vault's keys reads them again only when they may have changed
+        /// (VaultKeyCheckReads). Let go of when every vault's keys may have changed. Node-local.
+        /// </summary>
+        public static long KeysVersionOf(string vault) => _keysVersionOf.TryGetValue(vault, out var n) ? n : 0;
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _keysVersionOf = new(StringComparer.Ordinal);
 
         /// <summary>
         /// Moves on after every write to the coins, totals, keys, meta, withdrawals or kept payments, through this class (and
@@ -1040,10 +1243,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         // ── Withdrawals ─────────────────────────────────────────────────────────────────────────────────────
 
-        public static VaultWithdrawalRow? Withdrawal(string? reference, LiteDatabase? db = null) =>
-            string.IsNullOrEmpty(reference) ? null : (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).FindById(reference);
+        public static VaultWithdrawalRow? Withdrawal(string? reference, LiteDatabase? db = null)
+        {
+            if (string.IsNullOrEmpty(reference)) return null;
+            Interlocked.Increment(ref _withdrawalReads);
+            return (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).FindById(reference);
+        }
+        private static long _withdrawalReads;
+        /// <summary>Tests only: how many withdrawal rows were read, one by one or through the pin index (<see cref="WithdrawalsPinnedBy"/>).</summary>
+        internal static long WithdrawalReadsForTests => Interlocked.Read(ref _withdrawalReads);
 
         public static void SaveWithdrawal(VaultWithdrawalRow row, LiteDatabase? db = null) => SaveWithdrawal(row, db, reasonOnly: false);
+
+        /// <summary>
+        /// Moves on with every withdrawal row written, a waiting reason alone included (unlike <see cref="WritesVersion"/>): a list of
+        /// rows read while it has not moved is what a read now would give. Node-local; never stored.
+        /// </summary>
+        public static long WithdrawalWritesVersion => Interlocked.Read(ref _withdrawalWrites);
+        private static long _withdrawalWrites;
 
         /// <summary>
         /// Saves a withdrawal row. <paramref name="reasonOnly"/>: a waiting row saved with nothing changed but why it waits and
@@ -1053,8 +1270,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static void SaveWithdrawal(VaultWithdrawalRow row, LiteDatabase? db, bool reasonOnly)
         {
             if (row.Pins == null) throw new ArgumentException($"Withdrawal {row.Ref} was read without its transactions; saved, it would lose them."); // WithdrawalsInShort
+            Interlocked.Increment(ref _withdrawalWrites);
             GiveBackLocks.PartWritten(row);
             if (!reasonOnly) BtcWithdrawals.DropNote(row.Ref);
+            if (row.State != VaultWithdrawalState.Waiting) row.HeldSinceVfxHeight = null; // held only while waiting (set from Globals.WithdrawalMatchBudgetHeight)
+            if (row.State != VaultWithdrawalState.Waiting) row.MatchMark = null; // and marked: a row reopened is matched at its vault's next turn
+            if (row.State != VaultWithdrawalState.Waiting) row.TurnKey = null; // and out of the turns
             BtcWithdrawals.RowSaved(row);
             // No figure of a vault's held coins reads a withdrawal row (HeldCoinsVersion).
             if (!(reasonOnly && row.State == VaultWithdrawalState.Waiting)) NoteWritten(keepsHeldCoins: true);
@@ -1065,6 +1286,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 row.CoinsKeyScriptHex = null;
             }
             row.LastModifiedHeight = StateWriteContext.WriteHeight;
+            TagFromTheHeight(row);
             var col = (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals);
             var before = VaultFigures.Built(db) ? col.FindById(row.Ref) : null; // what it claimed, for the holder count (VaultClaims)
             var stillWaits = reasonOnly && row.State == VaultWithdrawalState.Waiting; // nothing is kept in short of a waiting row
@@ -1072,6 +1294,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             col.Upsert(row);
             if (!stillWaits) FixedFigures.RowWritten(row, inStep, db);
             VaultClaims.OnWithdrawalSaved(before, row);
+            BtcWithdrawals.NoteRowSaved(row, db); // the open rows a report being applied keeps take it as saved
             if (!(reasonOnly && row.State == VaultWithdrawalState.Waiting)) NoteWritten(keepsHeldCoins: true); // and after, as for a coin
         }
 
@@ -1082,9 +1305,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         internal static void SaveWaitingReasons(IReadOnlyCollection<VaultWithdrawalRow> rows, LiteDatabase? db)
         {
-            foreach (var row in rows) row.LastModifiedHeight = StateWriteContext.WriteHeight;
+            Interlocked.Increment(ref _withdrawalWrites);
+            foreach (var row in rows) { row.LastModifiedHeight = StateWriteContext.WriteHeight; TagFromTheHeight(row); }
             BtcWithdrawals.RowsSaved();
             (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Update(rows);
+            BtcWithdrawals.NoteRowsWritten(); // the open rows a report being applied keeps are read again
         }
 
         /// <summary>
@@ -1158,7 +1383,289 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// The waiting withdrawals the coin-read budget held back, read through <see cref="PinBudgetHeldIndexExpression"/>:
         /// no other row is loaded. The same rows whether or not this node's index exists.
         /// </summary>
-        public static List<VaultWithdrawalRow> WithdrawalsHeldByPinBudget(LiteDatabase? db = null) =>
+        /// <summary>Tests only: how many times the rows held back by the budget were read.</summary>
+        internal static long HeldReadsForTests => Interlocked.Read(ref _heldReads);
+        private static long _heldReads;
+
+        public static List<VaultWithdrawalRow> WithdrawalsHeldByPinBudget(LiteDatabase? db = null)
+        {
+            Interlocked.Increment(ref _heldReads);
+            return HeldByPinBudget(db);
+        }
+
+        /// <summary>
+        /// The index on a held row's place in the order the held rows are tried in from Globals.WithdrawalMatchBudgetHeight: since when it is
+        /// held (0 for one held before the height, which wrote no height), when it was asked for, its tag (a whole key, <see cref="InKeyOrder"/>);
+        /// '' for every other row.
+        /// </summary>
+        internal const string HeldOrderIndexExpression = "IIF($.State = 'Waiting' AND $.WaitingReason = '" + BtcWithdrawals.PinBudgetWaitingReason
+            + "', FORMAT(IIF($.HeldSinceVfxHeight = null, 0, $.HeldSinceVfxHeight), 'D19') + '|' + FORMAT($.RequestVfxHeight, 'D19') + '|' + " + TagEndExpression + ", '')";
+        internal const string HeldOrderIndexName = "HeldOrderTag";
+
+        /// <summary>
+        /// The index on a held row's vault and since when it is held: the vault UID (at most 200 characters, '|long' for a longer one), then
+        /// that height as 19 digits, then its tag (a whole key, <see cref="InKeyOrder"/>); '' for every other row. Whether a vault has a row held
+        /// since an earlier block is one look-up.
+        /// </summary>
+        internal const string HeldVaultIndexExpression = "IIF($.State = 'Waiting' AND $.WaitingReason = '" + BtcWithdrawals.PinBudgetWaitingReason
+            + "', IIF(LENGTH($.SmartContractUID) <= 200, $.SmartContractUID, '|long') + '|' + FORMAT(IIF($.HeldSinceVfxHeight = null, 0, $.HeldSinceVfxHeight), 'D19') + '|' + "
+            + TagEndExpression + ", '')";
+        internal const string HeldVaultIndexName = "HeldVaultTag";
+
+        /// <summary>Tests only: how many held rows were read in order (<see cref="HeldInOrder"/>).</summary>
+        internal static long HeldRowsReadForTests => Interlocked.Read(ref _heldRowsRead);
+        private static long _heldRowsRead;
+
+        /// <summary>
+        /// The first <paramref name="most"/> held rows in the order they are tried in (held since, asked at, ref), read through
+        /// <see cref="HeldOrderIndexExpression"/>: no other held row is loaded. The same rows whether or not this node's index exists.
+        /// </summary>
+        internal static List<VaultWithdrawalRow> HeldInOrder(int most, LiteDatabase? db = null) => HeldInOrderAfter(null, most, db).Rows;
+
+        /// <summary>The held rows in order after the key <paramref name="after"/> (<see cref="InKeyOrder"/>), at most <paramref name="most"/>; whether the end was reached.</summary>
+        internal static (List<VaultWithdrawalRow> Rows, bool End) HeldInOrderAfter(string? after, int most, LiteDatabase? db = null) =>
+            Taken(InKeyOrder((db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals), HeldOrderIndexExpression, after == null ? "0" : IndexKeyAt(after, 2),
+                AboveAll(D19(long.MaxValue) + "|" + D19(long.MaxValue)), HeldOrderKeys, after, () => Interlocked.Increment(ref _heldRowsRead)), _ => true, most, most);
+
+        /// <summary>A held row's key in the held rows' order, as the index holds it and as this node orders it (<see cref="InKeyOrder"/>); null for any other row.</summary>
+        private static (string Index, string Order)? HeldOrderKeys(VaultWithdrawalRow x) =>
+            x.State == VaultWithdrawalState.Waiting && x.WaitingReason == BtcWithdrawals.PinBudgetWaitingReason
+                ? Keys($"{D19(x.HeldSinceVfxHeight ?? 0)}|{D19(x.RequestVfxHeight)}", x.OrderTag, x.Ref) : null;
+
+        internal static string? HeldOrderKey(VaultWithdrawalRow x) => HeldOrderKeys(x)?.Order;
+
+        /// <summary>
+        /// Whether the vault <paramref name="scUID"/> (as stored on its rows) has a row the budget holds since before <paramref name="vfxHeight"/>,
+        /// read through <see cref="HeldVaultIndexExpression"/>.
+        /// </summary>
+        internal static bool HasRowHeldBefore(string scUID, long vfxHeight, LiteDatabase? db = null)
+        {
+            var col = (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals);
+            var key = scUID.Length <= 200 ? scUID : "|long";
+            return col.Find(DbQuery.Between(HeldVaultIndexExpression, key + "|" + D19(0), AboveAll(key + "|" + D19(vfxHeight - 1))))
+                .Any(x => x.State == VaultWithdrawalState.Waiting && string.Equals(x.SmartContractUID, scUID, StringComparison.Ordinal)
+                    && BtcWithdrawals.HeldSince(x) is { } since && since < vfxHeight);
+        }
+
+        /// <summary>
+        /// The index on a waiting row's place in the order a 30th block's retry tries waiting rows in from Globals.WithdrawalMatchBudgetHeight
+        /// (BtcWithdrawals.ExitsFirst over BtcWithdrawals.InTurn): exit parts first, then the higher fee rate, the earlier request, the ref;
+        /// '' for every row not waiting.
+        /// </summary>
+        internal const string RetryOrderIndexExpression = "IIF($.State = 'Waiting', IIF($.IsBridgeExit = true, '0', '1') + '|' + FORMAT(1000000000000000 - $.FeeRate, 'D19')"
+            + " + '|' + FORMAT($.RequestVfxHeight, 'D19') + '|' + " + TagEndExpression + ", '')";
+        internal const string RetryOrderIndexName = "RetryOrderTag";
+
+        // A Bitcoin report retries one vault at a time, in fee order without putting exit parts first.
+        private const string ReportRetryExpression = "IIF($.State = 'Waiting', " + VaultKeyExpression
+            + " + '|' + FORMAT(1000000000000000 - $.FeeRate, 'D19') + '|' + FORMAT($.RequestVfxHeight, 'D19') + '|' + " + TagEndExpression + ", '')";
+
+        internal static List<(VaultWithdrawalRow Row, string Order)> ReportRetryPage(string vault, string? after, int most, LiteDatabase? db)
+        {
+            var d = db ?? Db;
+            var prefix = VaultKeyOf(vault) + "|";
+            var from = prefix + (after == null ? D19(0) : IndexKeyAt(after, 2));
+            var to = AboveAll(prefix + D19(long.MaxValue) + "|" + D19(long.MaxValue));
+            (string Index, string Order)? Place(VaultWithdrawalRow row) =>
+                row.State == VaultWithdrawalState.Waiting && d.Collation.Compare(row.SmartContractUID, vault) == 0
+                ? Keys(D19(1_000_000_000_000_000 - row.FeeRate) + "|" + D19(row.RequestVfxHeight), row.OrderTag, row.Ref) : null;
+            var rows = new List<(VaultWithdrawalRow Row, string Order)>();
+            // As in the periodic retry, a tie from below the height has no tags. The store gives the tie in
+            // one group, ordered here by ref. Finish that group so the next page does not sort it all again.
+            string? tied = null;
+            foreach (var row in InKeyOrder(d.GetCollection<VaultWithdrawalRow>(Withdrawals), ReportRetryExpression, from, to,
+                         Place, after, () => Interlocked.Increment(ref _waitingRowsRead), r => VaultKeyOf(r.SmartContractUID) + "|" + Place(r)!.Value.Index))
+            {
+                var place = Place(row)!.Value;
+                if (tied != null && tied != place.Index) break;
+                rows.Add((row, place.Order));
+                if (rows.Count < most) continue;
+                if (row.OrderTag != null) break;
+                tied = place.Index;
+            }
+            return rows;
+        }
+
+        /// <summary>Tests only: how many waiting rows were read in the retry's order (<see cref="WaitingInRetryOrder"/>).</summary>
+        internal static long WaitingRowsReadForTests => Interlocked.Read(ref _waitingRowsRead);
+        private static long _waitingRowsRead;
+
+        /// <summary>
+        /// The first <paramref name="most"/> waiting rows in the order a 30th block's retry tries them in, read through
+        /// <see cref="RetryOrderIndexExpression"/>: no other waiting row is loaded.
+        /// </summary>
+        internal static List<VaultWithdrawalRow> WaitingInRetryOrder(int most, LiteDatabase? db = null) => WaitingInRetryOrderAfter(null, most, _ => true, most, db).Rows;
+
+        /// <summary>
+        /// The waiting rows in the retry's order after the key <paramref name="after"/> (<see cref="InKeyOrder"/>): at most <paramref name="most"/>
+        /// that <paramref name="take"/> accepts, no more than <paramref name="mostRead"/> given; whether the end was reached.
+        /// </summary>
+        internal static (List<VaultWithdrawalRow> Rows, bool End) WaitingInRetryOrderAfter(string? after, int most, Func<VaultWithdrawalRow, bool> take, int mostRead, LiteDatabase? db = null) =>
+            Taken(InKeyOrder((db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals), RetryOrderIndexExpression, after == null ? "0" : IndexKeyAt(after, 3),
+                AboveAll("1|" + D19(long.MaxValue) + "|" + D19(long.MaxValue)), RetryOrderKeys, after, () => Interlocked.Increment(ref _waitingRowsRead)), take, most, mostRead);
+
+        private static (string Index, string Order)? RetryOrderKeys(VaultWithdrawalRow x) => x.State == VaultWithdrawalState.Waiting
+            ? Keys($"{(x.IsBridgeExit ? "0" : "1")}|{D19(1_000_000_000_000_000 - x.FeeRate)}|{D19(x.RequestVfxHeight)}", x.OrderTag, x.Ref) : null;
+
+        internal static string? RetryOrderKey(VaultWithdrawalRow x) => RetryOrderKeys(x)?.Order;
+
+        private const string VaultKeyExpression = "IIF(LENGTH($.SmartContractUID) <= 200, $.SmartContractUID, '|long')";
+        private static string VaultKeyOf(string scUID) => scUID.Length <= 200 ? scUID : "|long";
+        private static string D19(long n) => Math.Max(0, n).ToString("D19", System.Globalization.CultureInfo.InvariantCulture);
+
+        // ── Whole order keys ─────────────────────────────────────────────────────────────────────────────────────────────────
+        //
+        // An order a consensus step reads only the start of must be the same on every node. The store gives rows of equal keys in the order
+        // it holds them, which a snapshot restore, a rollback or a rebuilt index changes; and it orders text by the language of the machine
+        // it was made on (punctuation, letters and pairs of letters sort differently between them). So each such key is whole, one row's
+        // alone, and after its vault (where it has one) made of digits and '|' at the same places in every key: fixed-width numbers, then
+        // '1' and the row's tag, forty digits of a hash of its ref (a payment's: of its id). Every node orders those as their characters do.
+        // A row last written below Globals.WithdrawalMatchBudgetHeight has no tag: its key ends in '0', shared by every such row with the
+        // same numbers. Those few are read together and ordered by their refs here (InKeyOrder); no row gets such a key from the height on,
+        // so no such group grows.
+
+        /// <summary>Forty digits of the SHA-256 of a ref or id (its first sixteen bytes as two numbers of twenty digits): its place among equal keys.</summary>
+        public static string OrderTagOf(string id)
+        {
+            var hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(id));
+            return System.Buffers.Binary.BinaryPrimitives.ReadUInt64BigEndian(hash.AsSpan(0, 8)).ToString("D20", System.Globalization.CultureInfo.InvariantCulture)
+                + System.Buffers.Binary.BinaryPrimitives.ReadUInt64BigEndian(hash.AsSpan(8, 8)).ToString("D20", System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        private static void TagFromTheHeight(VaultWithdrawalRow row)
+        {
+            if (row.LastModifiedHeight >= Globals.WithdrawalMatchBudgetHeight) row.OrderTag ??= OrderTagOf(row.Ref);
+        }
+
+        /// <summary>The end of a whole key in an index: '1' and the tag, or '0' for a row with none.</summary>
+        private const string TagEndExpression = "IIF($.OrderTag = null, '0', '1' + $.OrderTag)";
+
+        /// <summary>
+        /// A row's key after <paramref name="numbers"/> as the index holds it ('1' and its tag, or '0') and as this node orders it (the same,
+        /// or '0|' and its ref for a row with no tag, among the others with none).
+        /// </summary>
+        private static (string Index, string Order) Keys(string numbers, string? tag, string id) =>
+            tag != null ? (numbers + "|1" + tag, numbers + "|1" + tag) : (numbers + "|0", numbers + "|0|" + id);
+
+        /// <summary>The index's key of an order key whose first <paramref name="fields"/> fields are fixed-width numbers: '0|' and a ref is '0'.</summary>
+        private static string IndexKeyAt(string order, int fields)
+        {
+            var at = -1;
+            for (var f = 0; f < fields; f++) at = order.IndexOf('|', at + 1);
+            return at >= 0 && order.Length > at + 1 && order[at + 1] == '0' ? order[..(at + 2)] : order;
+        }
+
+        /// <summary>A key above every whole key that begins with <paramref name="numbers"/>: a digit above '0' and '1' after them.</summary>
+        private static string AboveAll(string numbers) => numbers + "|2";
+
+        /// <summary>
+        /// The rows of a whole-key index from <paramref name="from"/> to <paramref name="to"/> (keys as the index holds them, after a vault's
+        /// where the index has one), in this node's order (<paramref name="keysOf"/>; null for a row not in it), those at or before
+        /// <paramref name="after"/> passed over. The store's order is followed: for whole keys it is this one on every node. A row with no
+        /// tag is given with every row of its index key, read together and ordered here; the next of them the store gives are passed over.
+        /// Every row read from the store is counted (<paramref name="read"/>), as many times as it is read.
+        /// </summary>
+        private static IEnumerable<T> InKeyOrder<T>(ILiteCollection<T> col, string expression, string from, string to, Func<T, (string Index, string Order)?> keysOf,
+            string? after, Action read, Func<T, string>? indexWithVault = null)
+        {
+            string? group = null;
+            foreach (var x in col.Query().Where(DbQuery.Between(expression, from, to)).OrderBy(BsonExpression.Create(expression)).ToEnumerable())
+            {
+                read();
+                if (keysOf(x) is not { } keys) continue;
+                if (keys.Index == keys.Order)
+                {
+                    if (after == null || string.CompareOrdinal(keys.Order, after) > 0) yield return x;
+                    continue;
+                }
+                var stored = indexWithVault?.Invoke(x) ?? keys.Index;
+                if (stored == group) continue; // given with its group
+                group = stored;
+                var tied = new List<(T Row, string Order)>();
+                foreach (var t in col.Find(DbQuery.EQ(expression, stored)))
+                {
+                    read();
+                    if (keysOf(t) is { } k && k.Index == keys.Index && k.Index != k.Order) tied.Add((t, k.Order));
+                }
+                foreach (var t in tied.OrderBy(t => t.Order, StringComparer.Ordinal))
+                    if (after == null || string.CompareOrdinal(t.Order, after) > 0) yield return t.Row;
+            }
+        }
+
+        /// <summary>
+        /// From rows in order: those up to the <paramref name="most"/>th that <paramref name="take"/> accepts, no more than <paramref name="mostRead"/>
+        /// (the ones refused among them too, for the caller to pass over and its place to move past); whether the end was reached. Counted
+        /// by the rows given, as every node gives the same.
+        /// </summary>
+        private static (List<VaultWithdrawalRow> Rows, bool End) Taken(IEnumerable<VaultWithdrawalRow> rows, Func<VaultWithdrawalRow, bool> take, int most, int mostRead)
+        {
+            var given = new List<VaultWithdrawalRow>();
+            var accepted = 0;
+            foreach (var x in rows)
+            {
+                given.Add(x);
+                if (take(x)) accepted++;
+                if (accepted >= most || given.Count >= mostRead) return (given, false); // not read past the last given
+            }
+            return (given, true);
+        }
+
+        /// <summary>The index on a row's place in the large vaults' turns (<see cref="VaultWithdrawalRow.TurnKey"/>); '' for every other row.</summary>
+        internal const string TurnIndexExpression = "IIF($.TurnKey = null, '', $.TurnKey)";
+        internal const string TurnIndexName = "Turn";
+        /// <summary>The same by vault: whether a vault has a row in the turns is one look-up.</summary>
+        internal const string TurnVaultIndexExpression = "IIF($.TurnKey = null, '', " + VaultKeyExpression + ")";
+        internal const string TurnVaultIndexName = "TurnVault";
+        /// <summary>The index on the rows of a vault's pass (<see cref="MatchMark.Pass"/>): the vault UID; '' for every other row.</summary>
+        internal const string PassIndexExpression = "IIF($.MatchMark.Pass > 0, " + VaultKeyExpression + ", '')";
+        internal const string PassIndexName = "VaultPass";
+
+        /// <summary>
+        /// The first waiting rows in the turns, in their order (<see cref="TurnIndexExpression"/>: whole keys, the height and '1' and the row's
+        /// tag, <see cref="InKeyOrder"/>), at most <paramref name="most"/>.
+        /// </summary>
+        internal static List<VaultWithdrawalRow> FirstInTurns(int most, LiteDatabase? db = null) =>
+            InKeyOrder((db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals), TurnIndexExpression, "0", AboveAll(D19(long.MaxValue)),
+                x => x.TurnKey is { } key ? (key, key) : null, null, () => { }).Where(x => x.State == VaultWithdrawalState.Waiting).Take(most).ToList();
+
+        /// <summary>A row's place in the turns from <paramref name="height"/>: that height as 19 digits, then '1' and its tag (a whole key).</summary>
+        internal static string TurnKeyOf(long height, VaultWithdrawalRow row) => D19(height) + "|1" + (row.OrderTag ?? OrderTagOf(row.Ref));
+
+        /// <summary>Whether the vault (as stored on its rows) has a row in the turns.</summary>
+        internal static bool HasRowInTurns(string scUID, LiteDatabase? db = null) =>
+            (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Find(DbQuery.EQ(TurnVaultIndexExpression, VaultKeyOf(scUID)))
+                .Any(x => x.TurnKey != null && string.Equals(x.SmartContractUID, scUID, StringComparison.Ordinal));
+
+        /// <summary>The rows of the vault's pass, by ref (at most a pass's rows).</summary>
+        internal static List<VaultWithdrawalRow> PassRowsOf(string scUID, LiteDatabase? db = null) =>
+            (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Find(DbQuery.EQ(PassIndexExpression, VaultKeyOf(scUID)))
+                .Where(x => x.MatchMark is { Pass: > 0 } && x.State == VaultWithdrawalState.Waiting && string.Equals(x.SmartContractUID, scUID, StringComparison.Ordinal))
+                .GroupBy(x => x.Ref, StringComparer.Ordinal).Select(g => g.First()).OrderBy(x => x.Ref, StringComparer.Ordinal).ToList();
+
+        /// <summary>
+        /// The vault's oldest held rows by since when they are held, then their tags (<see cref="HeldVaultIndexExpression"/>, whole keys:
+        /// <see cref="InKeyOrder"/>), at most <paramref name="most"/> that <paramref name="take"/> accepts, no more than <paramref name="mostRead"/>
+        /// of the index's rows under the vault's key gone through (the same rows on every node).
+        /// </summary>
+        internal static List<VaultWithdrawalRow> OldestHeldOf(string scUID, int most, Func<VaultWithdrawalRow, bool> take, LiteDatabase? db = null, int mostRead = int.MaxValue)
+        {
+            var key = VaultKeyOf(scUID);
+            (string Index, string Order)? KeysOf(VaultWithdrawalRow x) =>
+                x.State == VaultWithdrawalState.Waiting && x.WaitingReason == BtcWithdrawals.PinBudgetWaitingReason ? Keys(D19(x.HeldSinceVfxHeight ?? 0), x.OrderTag, x.Ref) : null;
+            var found = new List<VaultWithdrawalRow>();
+            var gone = 0;
+            foreach (var x in InKeyOrder((db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals), HeldVaultIndexExpression, key + "|" + D19(0), AboveAll(key + "|" + D19(long.MaxValue)),
+                         KeysOf, null, () => { }, x => VaultKeyOf(x.SmartContractUID) + "|" + KeysOf(x)!.Value.Index))
+            {
+                if (++gone > mostRead) break;
+                if (!string.Equals(x.SmartContractUID, scUID, StringComparison.Ordinal) || !take(x)) continue;
+                found.Add(x);
+                if (found.Count >= most) break;
+            }
+            return found;
+        }
+
+        private static List<VaultWithdrawalRow> HeldByPinBudget(LiteDatabase? db) =>
             (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Find(DbQuery.EQ(PinBudgetHeldIndexExpression, "held"))
                 .Where(x => x.State == VaultWithdrawalState.Waiting && x.WaitingReason == BtcWithdrawals.PinBudgetWaitingReason)
                 .GroupBy(x => x.Ref, StringComparer.Ordinal).Select(g => g.First())
@@ -1199,13 +1706,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var d = db ?? Db;
             var collation = d.Collation;
-            return d.GetCollection<VaultWithdrawalRow>(Withdrawals)
+            var found = d.GetCollection<VaultWithdrawalRow>(Withdrawals)
                 .Find(BsonExpression.Create(PinTxidIndexExpression + " ANY = @0", new BsonValue(txid)))
                 .Where(x => x.Pins.Any(p => p.Txid == txid)
                     && (string.IsNullOrEmpty(scUID) ? string.IsNullOrEmpty(x.SmartContractUID) && scUID == x.SmartContractUID
                         : !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0))
                 .GroupBy(x => x.Ref, StringComparer.Ordinal).Select(g => g.First())
                 .ToList();
+            Interlocked.Add(ref _withdrawalReads, found.Count);
+            return found;
         }
 
         public static List<VaultWithdrawalRow> WithdrawalsInState(VaultWithdrawalState state, LiteDatabase? db = null) =>
@@ -1216,15 +1725,39 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         // ── Payments nothing was open for ───────────────────────────────────────────────────────────────────
 
-        public static VaultPaymentRow? Payment(string txid, string scUID, LiteDatabase? db = null) =>
-            (db ?? Db).GetCollection<VaultPaymentRow>(Payments).FindById(VaultPaymentRow.IdOf(txid, scUID));
-
-        public static void SavePayment(VaultPaymentRow row, LiteDatabase? db = null)
+        public static VaultPaymentRow? Payment(string txid, string scUID, LiteDatabase? db = null)
         {
+            Interlocked.Increment(ref _paymentReads);
+            return (db ?? Db).GetCollection<VaultPaymentRow>(Payments).FindById(VaultPaymentRow.IdOf(txid, scUID));
+        }
+        private static long _paymentReads;
+        /// <summary>Tests only: how many kept payments were read one by one.</summary>
+        internal static long PaymentReadsForTests => Interlocked.Read(ref _paymentReads);
+
+        public static void SavePayment(VaultPaymentRow row, LiteDatabase? db = null) => SavePayment(row, db, null);
+
+        /// <summary>
+        /// What the store held of a payment before it is saved, as its writer knows it: none (a new one), or one seen at
+        /// <paramref name="SeenAtVfxHeight"/> (its outputs and coins never change). Keeps the vaults' sums in step without reading it again.
+        /// </summary>
+        internal readonly record struct PaymentWas(bool New, long SeenAtVfxHeight);
+
+        internal static void SavePayment(VaultPaymentRow row, LiteDatabase? db, PaymentWas? was)
+        {
+            if (row.IsMatchingView) throw new InvalidOperationException($"Kept payment {row.Id}: a matching view is never written (read it whole).");
+            KeptPaymentsCache.NoteWriting(row, db);
             row.Id = VaultPaymentRow.IdOf(row.Txid, row.SmartContractUID);
             row.LastModifiedHeight = StateWriteContext.WriteHeight;
+            if (row.LastModifiedHeight >= Globals.WithdrawalMatchBudgetHeight) row.OrderTag = OrderTagOf(row.Id); // the same at every write
             NoteWritten();
-            (db ?? Db).GetCollection<VaultPaymentRow>(Payments).Upsert(row);
+            var payments = (db ?? Db).GetCollection<VaultPaymentRow>(Payments);
+            var built = PaymentSizesBuilt(db ?? Db);
+            (string Vault, long SeenAt, long Items)? stored = !built ? null
+                : was is { } known ? (known.New ? null : (row.SmartContractUID, known.SeenAtVfxHeight, PaymentItems(row)))
+                : payments.FindById(row.Id) is { } before ? (before.SmartContractUID, before.SeenAtVfxHeight, PaymentItems(before)) : null;
+            payments.Upsert(row);
+            if (built) NotePaymentSize(db ?? Db, stored, (row.SmartContractUID, row.SeenAtVfxHeight, PaymentItems(row))); // in the same transaction as the row
+            KeptPaymentsCache.NoteWritten(row, db); // and after: a read between the two is not kept, and what is kept of it changes
             NoteWritten(); // and after, as for a coin
         }
 
@@ -1302,29 +1835,144 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal const string PaymentSeenIndexExpression = "IIF(LENGTH($.SmartContractUID) <= 200, $.SmartContractUID, '|long') + '|' + FORMAT($.SeenAtVfxHeight, 'D19')";
         internal const string PaymentSeenIndexName = "PaymentVaultSeen";
 
+        /// <summary>How many outputs and coins a kept payment holds as stored (the vaults' sums, <see cref="PaymentSizes"/>).</summary>
+        // Count a coin or output once, including an address script. Each further 32 bytes of script, or part of
+        // them, counts as another item. Use the whole outputs, even when the matching view keeps just their amounts.
+        internal static long PaymentItems(VaultPaymentRow row)
+        {
+            long items = row.Inputs?.Count ?? 0;
+            if (row.Outputs != null)
+                foreach (var output in row.Outputs)
+                {
+                    var chars = output.ScriptHex?.Length ?? 0;
+                    items += 1 + (Math.Max(0L, chars - AddressScriptChars) + 63) / 64;
+                }
+            return items;
+        }
+
+        // Up to a 40-byte witness program, with its version and length. Two hex characters per byte.
+        internal const int AddressScriptChars = 2 * (2 + 40);
+
+        /// <summary>Every kept payment's vault, when it was seen and how many outputs and coins it holds: what the vaults' sums are built from.</summary>
+        private static IEnumerable<(string Vault, long SeenAt, long Items)> EachPaymentSize(LiteDatabase d) =>
+            d.GetCollection<VaultPaymentRow>(Payments).FindAll().Where(p => !string.IsNullOrEmpty(p.SmartContractUID)).Select(p => (p.SmartContractUID, p.SeenAtVfxHeight, PaymentItems(p)));
+
+        /// <summary>The index on a payment's vault and the block it was last written in (as <see cref="PaymentSeenIndexExpression"/>): those changed since a height.</summary>
+        internal const string PaymentChangedIndexExpression = "IIF(LENGTH($.SmartContractUID) <= 200, $.SmartContractUID, '|long') + '|' + FORMAT($.LastModifiedHeight, 'D19')";
+        internal const string PaymentChangedIndexName = "PaymentVaultChanged";
+        /// <summary>
+        /// The same, then the payment's tag: one place for every payment, in the order a large vault's pass reads them in (whole keys,
+        /// <see cref="InKeyOrder"/>).
+        /// </summary>
+        internal const string PaymentChangedIdIndexExpression = PaymentChangedIndexExpression + " + '|' + " + TagEndExpression;
+        internal const string PaymentChangedIdIndexName = "PaymentVaultChangedTag";
+
+        /// <summary>
+        /// The index on the scripts of the kind a vault's key has (P2TR: OP_1 and 32 bytes) that a kept payment's outputs pay, one entry each
+        /// (no other script, so no key is past the store's length limit whatever an output holds). Node-local, over what every row holds.
+        /// </summary>
+        internal const string PaymentKeyScriptsIndexExpression = "$.Outputs[LENGTH(@.ScriptHex) = 68 AND SUBSTRING(@.ScriptHex, 0, 4) = '5120'].ScriptHex";
+        internal const string PaymentKeyScriptsIndexName = "PaymentKeyScripts";
+
+        /// <summary>The kept payments, of any vault, with an output to <paramref name="script"/> (a key's), read through <see cref="PaymentKeyScriptsIndexExpression"/>.</summary>
+        internal static IEnumerable<VaultPaymentRow> PaymentsPayingKeyScript(string script, LiteDatabase? db = null) =>
+            (db ?? Db).GetCollection<VaultPaymentRow>(Payments).Find(BsonExpression.Create(PaymentKeyScriptsIndexExpression + " ANY = @0", new BsonValue(script.ToLowerInvariant())));
+
+        /// <summary>A kept payment's place in the change index (<see cref="EachPaymentChangedAfter"/>): its last write's height, then its tag.</summary>
+        internal static (long Height, string Key) ChangePlaceOf(VaultPaymentRow payment) =>
+            (payment.LastModifiedHeight, payment.OrderTag != null ? "1" + payment.OrderTag : "0|" + payment.Id);
+
+        /// <summary>
+        /// The vault's kept payments after the place (<paramref name="afterHeight"/>, <paramref name="afterKey"/>) in the change index (the
+        /// height of their last write, then their tag: '1' and it, or '0|' and the id of one with none), in that order, one at a time, with
+        /// each one's place. Those seen before <paramref name="seenFrom"/> are passed over but their place is given (a pass moves past them).
+        /// </summary>
+        internal static IEnumerable<(VaultPaymentRow? Row, long Height, string Key)> EachPaymentChangedAfter(string scUID, long afterHeight, string? afterKey, long seenFrom, LiteDatabase? db = null)
+        {
+            // From the window's first block at the earliest: a payment last written before it was seen before it too (a write never comes
+            // before its sight), so it is none of the window's.
+            if (afterHeight < seenFrom) (afterHeight, afterKey) = (seenFrom, null);
+            var d = db ?? Db;
+            var collation = d.Collation;
+            var vaultKey = VaultKeyOf(scUID);
+            var after = afterKey == null ? null : D19(afterHeight) + "|" + afterKey;
+            (string Index, string Order)? KeysOf(VaultPaymentRow p) => Keys(D19(p.LastModifiedHeight), p.OrderTag, p.Id);
+            var from = vaultKey + "|" + (after == null ? D19(afterHeight) : IndexKeyAt(after, 1));
+            foreach (var row in InKeyOrder(d.GetCollection<VaultPaymentRow>(Payments), PaymentChangedIdIndexExpression, from, AboveAll(vaultKey + "|" + D19(long.MaxValue)),
+                         KeysOf, after, () => { }, p => VaultKeyOf(p.SmartContractUID) + "|" + KeysOf(p)!.Value.Index))
+            {
+                if (string.IsNullOrEmpty(row.SmartContractUID) || collation.Compare(row.SmartContractUID, scUID) != 0) continue;
+                var key = KeysOf(row)!.Value.Order;
+                yield return (row.SeenAtVfxHeight >= seenFrom ? row : null, row.LastModifiedHeight, key[(key.IndexOf('|') + 1)..]);
+            }
+        }
+
+        /// <summary>
+        /// The vault's kept payments written after <paramref name="afterHeight"/> and seen from <paramref name="seenFrom"/>, one at a time as
+        /// the index on the vault and the block a payment was last written in gives them: new ones, ones confirmed again, claimed, dropped or
+        /// no longer dropped. Only those are read.
+        /// </summary>
+        internal static IEnumerable<VaultPaymentRow> EachPaymentChangedSince(string scUID, long afterHeight, long seenFrom, LiteDatabase? db = null)
+        {
+            var d = db ?? Db;
+            var collation = d.Collation;
+            var vaultKey = scUID.Length <= 200 ? scUID : "|long";
+            var from = vaultKey + "|" + Math.Max(0, afterHeight + 1).ToString("D19", System.Globalization.CultureInfo.InvariantCulture);
+            var to = vaultKey + "|" + long.MaxValue.ToString("D19", System.Globalization.CultureInfo.InvariantCulture);
+            foreach (var row in d.GetCollection<VaultPaymentRow>(Payments).Find(DbQuery.Between(PaymentChangedIndexExpression, from, to)))
+                if (row.LastModifiedHeight > afterHeight && row.SeenAtVfxHeight >= seenFrom && !string.IsNullOrEmpty(row.SmartContractUID)
+                    && collation.Compare(row.SmartContractUID, scUID) == 0)
+                    yield return row;
+        }
+
+
+
         /// <summary>
         /// The vault's kept payments seen at or above <paramref name="seenFrom"/>: those <see cref="PaymentsOf"/> returns
         /// with <see cref="VaultPaymentRow.SeenAtVfxHeight"/> at or above it, read through
         /// <see cref="PaymentSeenIndexExpression"/>, so the vault's older payments are not loaded. A UID the index does not
         /// key (empty, or over 200 characters) is read as before.
         /// </summary>
-        public static List<VaultPaymentRow> PaymentsOfSeenSince(string scUID, long seenFrom, LiteDatabase? db = null)
+        public static List<VaultPaymentRow> PaymentsOfSeenSince(string scUID, long seenFrom, LiteDatabase? db = null) =>
+            EachPaymentSeenSince(scUID, seenFrom, db).ToList();
+
+        /// <summary>
+        /// <see cref="PaymentsOfSeenSince"/> one row at a time, in the same order: nothing holds the rows read before the one given
+        /// (KeptPaymentsCache keeps what matching needs of each and lets the row go).
+        /// </summary>
+        internal static IEnumerable<VaultPaymentRow> EachPaymentSeenSince(string scUID, long seenFrom, LiteDatabase? db = null)
         {
             var d = db ?? Db;
             var col = d.GetCollection<VaultPaymentRow>(Payments);
             if (string.IsNullOrEmpty(scUID) || scUID.Length > 200 || seenFrom < 0)
-                return col.Find(x => x.SmartContractUID == scUID).Where(x => x.SeenAtVfxHeight >= seenFrom).ToList();
+                return col.Find(x => x.SmartContractUID == scUID).Where(x => x.SeenAtVfxHeight >= seenFrom);
             var collation = d.Collation;
             // The range starts a height below and ends past every height: a UID equal to this one only as the database
             // compares it (another case, a character it passes over) can sort just outside exact bounds. The window itself is
             // applied below, row by row.
             static string From(string vault, long height) => height <= 0 ? vault + "|" : vault + "|" + (height - 1).ToString("D19", System.Globalization.CultureInfo.InvariantCulture);
             static string To(string vault) => vault + "|" + new string('9', 20);
+            // The first row of each id, as grouping by id and taking the first gave, without holding the rows.
+            var ids = new HashSet<string>(StringComparer.Ordinal);
             return col.Find(DbQuery.Between(PaymentSeenIndexExpression, From(scUID, seenFrom), To(scUID)))
                 .Concat(col.Find(DbQuery.Between(PaymentSeenIndexExpression, From("|long", seenFrom), To("|long"))))
-                .GroupBy(x => x.Id, StringComparer.Ordinal).Select(g => g.First())
-                .Where(x => x.SeenAtVfxHeight >= seenFrom && !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0)
-                .ToList();
+                .Where(x => ids.Add(x.Id))
+                .Where(x => x.SeenAtVfxHeight >= seenFrom && !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0);
+        }
+
+        /// <summary>Whether the vault has a kept payment seen at or above <paramref name="seenFrom"/> (<see cref="PaymentsOfSeenSince"/> would give one), read to the first.</summary>
+        public static bool HasPaymentsSeenSince(string scUID, long seenFrom, LiteDatabase? db = null)
+        {
+            var d = db ?? Db;
+            var col = d.GetCollection<VaultPaymentRow>(Payments);
+            if (string.IsNullOrEmpty(scUID) || scUID.Length > 200 || seenFrom < 0)
+                return col.Find(x => x.SmartContractUID == scUID).Any(x => x.SeenAtVfxHeight >= seenFrom);
+            var collation = d.Collation;
+            static string From(string vault, long height) => height <= 0 ? vault + "|" : vault + "|" + (height - 1).ToString("D19", System.Globalization.CultureInfo.InvariantCulture);
+            static string To(string vault) => vault + "|" + new string('9', 20);
+            return col.Find(DbQuery.Between(PaymentSeenIndexExpression, From(scUID, seenFrom), To(scUID)))
+                .Concat(col.Find(DbQuery.Between(PaymentSeenIndexExpression, From("|long", seenFrom), To("|long"))))
+                .Any(x => x.SeenAtVfxHeight >= seenFrom && !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0);
         }
 
         /// <summary>The kept payments confirmed above a Bitcoin height and not yet marked dropped (what a rewind to that height drops).</summary>
@@ -1470,6 +2118,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     d.GetCollection(name).DeleteAll();
                 d.GetCollection(FixedFigures.Collection).DeleteAll(); // this node's own, as is what follows
                 VerifiedXCore.Services.CheckpointAccumulator.Wipe(d);
+                RebuildPaymentSizes(d); // of no payments, its marker kept
             }
             finally { NoteScriptsWritten(); GiveBackLocks.Forget(); BtcReportSignatures.ForgetSignerSets(); }
         }

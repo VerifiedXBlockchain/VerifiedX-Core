@@ -35,6 +35,7 @@ namespace VerifiedXCore.Tests
             ((CountingEngine)(object)counted).Init(engine, counts);
             DbContext.DB_BtcAttest = new LiteDatabase(counted, mapper);
             BtcAttestStore.EnsureIndexes(DbContext.DB_BtcAttest);
+            counts.Reset(); // what opening the store read (its indexes, the vaults' sums built whole) is not the reads counted after
             return counts;
         }
 

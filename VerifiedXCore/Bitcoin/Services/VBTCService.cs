@@ -141,7 +141,10 @@ namespace VerifiedXCore.Bitcoin.Services
                         : r.RequestBlockHeight + VBTCWithdrawalRequest.EXPIRY_BLOCKS,
                     Expired = isExpired,
                     Unpayable = watched == null && GetUnpayableWithdrawalMessage(r) != null,
-                    CancellationPending = watched == null && VBTCWithdrawalCancellation.HasPendingCancellation(r.TransactionHash, now, scUID),
+                    // On a watched vault, a held withdrawal whose cancel is taken and closes it at its vault's turn (from WithdrawalMatchBudgetHeight).
+                    CancellationPending = watched == null
+                        ? VBTCWithdrawalCancellation.HasPendingCancellation(r.TransactionHash, now, scUID)
+                        : watched.State == Attestation.VaultWithdrawalState.Waiting && watched.CancelRequestedAtVfxHeight != null,
                     Attested = watched != null,
                     AttestedState = watched?.State.ToString(),
                     BitcoinTxid = watched?.Pins.LastOrDefault(p => !p.Dead)?.Txid,
@@ -462,7 +465,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         internal static long? WatchedSince(string? scUID) =>
             string.IsNullOrEmpty(scUID) || DbContext.DB_BtcAttest == null ? null
-                : Attestation.BtcAttestStore.ScriptRowsForVault(scUID).FirstOrDefault()?.CreatedAtVfxHeight;
+                : Attestation.VaultKeyCheckReads.Rows(scUID).FirstOrDefault()?.CreatedAtVfxHeight;
 
         /// <summary>
         /// Whether a transaction is being judged within a read budget in a block below <see cref="Globals.ContractTextReadCountHeight"/>. There

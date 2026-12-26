@@ -48,11 +48,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// The withdrawals that hold a coin now: each is still to be paid and has a transaction, not dead, that spends
         /// it. In the order recorded on the coin.
         /// </summary>
-        internal static List<VaultWithdrawalRow> HoldersOf(VaultCoinRow coin, LiteDatabase? db)
+        /// <remarks><paramref name="except"/>: a row known to hold it no longer, not read.</remarks>
+        internal static List<VaultWithdrawalRow> HoldersOf(VaultCoinRow coin, LiteDatabase? db, string? except = null)
         {
             var holders = new List<VaultWithdrawalRow>();
             foreach (var reference in RefsOn(coin))
+            {
+                if (except != null && reference == except) continue;
                 if (HolderAt(reference, coin.Outpoint, db) is { } row) holders.Add(row);
+            }
             return holders;
         }
 
@@ -132,8 +136,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         internal static List<(VaultCoinRow Coin, List<FixedWithdrawal> Holders)> TakeableCoins(string scUID, long feeRate, long vfxHeight, LiteDatabase? db,
             VaultDepositScriptRow? under = null) =>
-            TakeableCoinsRead(scUID, vfxHeight, db, () => ReadTakeableFacts(scUID, vfxHeight, db)) // once per vault in a retry pass, whatever the rates
-                .Where(c => c.MinListingPays < feeRate && c.MaxHolderPays < feeRate)
+            TakeableAtRate(TakeableCoinsRead(scUID, vfxHeight, db, () => ReadTakeableFacts(scUID, vfxHeight, db)), feeRate, under);
+
+        private static List<(VaultCoinRow Coin, List<FixedWithdrawal> Holders)> TakeableAtRate(
+            IEnumerable<TakeableFact> facts, long feeRate, VaultDepositScriptRow? under) =>
+            facts.Where(c => c.MinListingPays < feeRate && c.MaxHolderPays < feeRate)
                 .Where(c => under == null || string.Equals(c.KeyScriptHex, under.ScriptHex, StringComparison.Ordinal))
                 .Select(c => (c.Coin, c.Holders)).ToList();
 
@@ -445,6 +452,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
             !waiting.IsBridgeExit && waiting.State == VaultWithdrawalState.Waiting && !string.IsNullOrEmpty(waiting.DestinationScriptHex)
             && OwnVaultDestination(waiting, vfxHeight, null) == null;
 
+        /// <summary>
+        /// <see cref="CanWaitForTakeover(VaultWithdrawalRow, long)"/> with each vault's key scripts read once into
+        /// <paramref name="ownScriptsByVault"/> for all its waiting rows (a block start's): the same answer as
+        /// <see cref="OwnVaultDestination"/> gives, as nothing a block start writes between its rows changes a vault's keys.
+        /// </summary>
+        private static bool CanWaitForTakeover(VaultWithdrawalRow waiting, long vfxHeight, Dictionary<string, HashSet<string>> ownScriptsByVault)
+        {
+            if (waiting.IsBridgeExit || waiting.State != VaultWithdrawalState.Waiting || string.IsNullOrEmpty(waiting.DestinationScriptHex)) return false;
+            if (vfxHeight < Globals.WithdrawalDestinationRecheckHeight) return true;
+            if (!ownScriptsByVault.TryGetValue(waiting.SmartContractUID, out var own))
+                ownScriptsByVault[waiting.SmartContractUID] = own =
+                    BtcAttestStore.ScriptRowsForVault(waiting.SmartContractUID).Select(k => k.ScriptHex).ToHashSet(StringComparer.Ordinal);
+            return !own.Contains(waiting.DestinationScriptHex);
+        }
+
         /// <summary>The coins of the newest transaction of each fixed withdrawal that can be taken once it stops moving, the fee rate it pays, and the last block one that pays more is kept for it.</summary>
         private static IEnumerable<(List<string> Coins, long Pays, long Until)> PinsWaitedFor(IEnumerable<FixedWithdrawal> pinnedRows, long vfxHeight)
         {
@@ -473,18 +495,38 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// The first block at which a waiting withdrawal is closed and refunded if it is still not pinned: the next one at
         /// the earliest for a request past its window that the last block left waiting (OnBlockStart closes only so many).
         /// </summary>
+        /// <remarks>
+        /// For the node's own views only (never consensus): a vault's pinned withdrawals are read once while the store is not
+        /// written, not once for each waiting request a listing describes (<see cref="PinnedForViews"/>).
+        /// </remarks>
         public static long ExpiresAtVfxHeight(VaultWithdrawalRow waiting, LiteDatabase? db = null) =>
             Math.Max(waiting.RequestVfxHeight + VBTCWithdrawalRequest.EXPIRY_BLOCKS,
-                Math.Max(waiting.IsBridgeExit ? 0 : KeptForTakeoverUntil(waiting, FixedWithdrawal.OfVault(waiting.SmartContractUID, db)),
+                Math.Max(waiting.IsBridgeExit ? 0 : KeptForTakeoverUntil(waiting, PinnedForViews(waiting.SmartContractUID, db)),
                     HeldBackUntried(waiting, (Globals.LastBlock?.Height ?? 0) + 1) ? (Globals.LastBlock?.Height ?? 0) + 1 : waiting.IsBridgeExit ? 0 : Globals.LastBlock?.Height ?? 0)) + 1; // the next block tries it first
+
+        private static readonly object _viewPinnedLock = new();
+        private static (string Vault, LiteDatabase? Db, long Version, List<FixedWithdrawal> Rows)? _viewPinned;
+
+        /// <summary>The vault's pinned withdrawals for a view, the last vault's kept while the store's write version has not moved. Only read.</summary>
+        private static List<FixedWithdrawal> PinnedForViews(string scUID, LiteDatabase? db)
+        {
+            var version = BtcAttestStore.WritesVersion;
+            lock (_viewPinnedLock)
+                if (_viewPinned is { } kept && kept.Vault == scUID && ReferenceEquals(kept.Db, db) && kept.Version == version) return kept.Rows;
+            var rows = FixedWithdrawal.OfVault(scUID, db);
+            lock (_viewPinnedLock) _viewPinned = (scUID, db, version, rows);
+            return rows;
+        }
 
         /// <summary>
         /// Every <see cref="BtcAttestRules.TakeRetryBlocks"/> blocks the withdrawals still waiting for coins are tried
         /// again: nothing else tells them that a withdrawal holding the vault's coins has just stopped moving (time
-        /// passing changes no coin). In the order of every retry.
+        /// passing changes no coin). In the order of every retry. From Globals.WithdrawalMatchBudgetHeight no more than the block's budget
+        /// can try are read, in that order (exit parts first): read whole, every waiting row was read and tried, 7 s at 100,000.
         /// </summary>
         private static void RetryWaitingForTakeover(long vfxHeight, LiteDatabase? db)
         {
+            if (vfxHeight >= Globals.WithdrawalMatchBudgetHeight) { RetryPass(vfxHeight, db); return; }
             if (vfxHeight % BtcAttestRules.TakeRetryBlocks != 0) return;
             // And a bridge exit's part reopened after its transactions were voided: its wait ends with Bitcoin's height,
             // whether or not its vault's coins move. From Globals.DepthAtCreditHeight every waiting exit part: a coin that
@@ -499,6 +541,60 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
         }
 
+        /// <summary>
+        /// From Globals.WithdrawalMatchBudgetHeight, the retry of every waiting row as one pass with its place kept in the state: a 30th block
+        /// starts it when none is running, and each block's start goes on from the kept place, in the retry's order (exit parts first, the
+        /// higher fee rate, the earlier request, the tag), one row at least, until the block's start has counted a quarter of the budget while
+        /// held rows or a large vault's rows wait to be tried in the block, and its half (<see cref="StartShare"/>) when nothing else waits;
+        /// it ends at the last row. A pass still running at the next 30th block goes on. Rows this retry does not try (an exit part not
+        /// reopened, before Globals.DepthAtCreditHeight) are passed over, no more read than four times the rows it may try. Read from the
+        /// top each time, rows that can never be paid at a high rate kept every row behind them from this retry for good.
+        /// </summary>
+        private static void RetryPass(long vfxHeight, LiteDatabase? db)
+        {
+            var meta = BtcAttestStore.GetMeta(db);
+            if (meta == null) return;
+            var after = meta.RetryPassAfter;
+            if (after == null && vfxHeight % BtcAttestRules.TakeRetryBlocks != 0) return;
+            var everyExit = vfxHeight >= Globals.DepthAtCreditHeight;
+            bool Tried(VaultWithdrawalRow w) => !w.IsBridgeExit || w.ReopenedAtBitcoinHeight > 0 || everyExit;
+            // A quarter of the budget while rows of earlier blocks wait for the held rows' tries or a large vault's part in this block, so
+            // neither starves the other within the start's half; the whole half when nothing else waits.
+            var othersWait = vfxHeight % BtcAttestRules.TakeRetryBlocks != 0 && BtcAttestStore.HeldInOrder(1, db).Count > 0 || BtcAttestStore.FirstInTurns(1, db).Count > 0;
+            var share = othersWait ? StartShareNow / 2 : StartShareNow;
+            var most = (int)Math.Max(1, share / PinTryCharge);
+            var (rows, end) = BtcAttestStore.WaitingInRetryOrderAfter(string.IsNullOrEmpty(after) ? null : after, most, Tried, 4 * most, db);
+            string? last = after ?? "";
+            var stopped = false;
+            var budget = _pinBudget;
+            if (budget != null) budget.InRetry = true;
+            try
+            {
+                using (RetryReadsOnce(db))
+                    foreach (var waiting in rows)
+                    {
+                        if (budget != null && budget.StartWork >= share) { stopped = true; break; }
+                        last = BtcAttestStore.RetryOrderKey(waiting) ?? last;
+                        if (!Tried(waiting)) continue;
+                        BeginRowReads();
+                        var before = budget?.Used ?? 0;
+                        TryPin(waiting, vfxHeight, db);
+                        if (budget != null) budget.StartWork += budget.Used - before; // all of a try's work, its matching too
+                    }
+            }
+            finally { if (budget != null) budget.InRetry = false; }
+            var next = !stopped && end ? null : last;
+            RetryPassRowsForTests += rows.Count;
+            if (meta.RetryPassAfter == next) return;
+            meta = BtcAttestStore.GetMeta(db)!;
+            meta.RetryPassAfter = next;
+            BtcAttestStore.SaveMeta(meta, db);
+        }
+
+
+        /// <summary>Tests only: the rows the retry pass has read.</summary>
+        internal static long RetryPassRowsForTests;
+
         // ── Release ─────────────────────────────────────────────────────────────────────────────────────────
 
         /// <summary>
@@ -508,6 +604,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         private static void CloseReleased(VaultWithdrawalRow row, VaultPin release, Transaction report, long vfxHeight, LiteDatabase? db, string? why = null)
         {
+            OnClosingForTests?.Invoke(row, db);
             row.State = VaultWithdrawalState.Released;
             row.SettledTxid = release.Txid;
             row.ClosedAtVfxHeight = vfxHeight;

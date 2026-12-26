@@ -29,19 +29,124 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// Every attribution of a payment to a row asks here, and an output to the row's own vault is never its payment
         /// (<see cref="PaysOwnVault"/>).
         /// </summary>
-        internal static BtcTxOutput? PaidOutput(VaultWithdrawalRow row, IReadOnlyList<BtcTxOutput>? outputs, long inputSats, long vfxHeight, LiteDatabase? db)
+        /// <remarks>
+        /// Every output looked at pays the row's destination, so whether it pays the row's own vault is the same for all of them:
+        /// worked out at the first, with the vault's scripts read once per pass (<see cref="OwnScriptsOf"/>) or given in
+        /// <paramref name="ownScripts"/>. Before, every key row of the vault was read again for each such output.
+        /// </remarks>
+        internal static BtcTxOutput? PaidOutput(VaultWithdrawalRow row, IReadOnlyList<BtcTxOutput>? outputs, long inputSats, long vfxHeight, LiteDatabase? db,
+            HashSet<string>? ownScripts = null)
         {
             if (outputs == null || outputs.Count == 0 || row.IsSweep || string.IsNullOrEmpty(row.DestinationScriptHex)) return null;
+            if (!PaymentIndexOffForTests) return PaymentOutputs.Of(outputs, inputSats).Paid(row, outputs, vfxHeight, db, ownScripts);
             var feeSats = inputSats - outputs.Sum(o => o.Sats);
             if (feeSats < 0) return null; // not every input is a coin this layer knows: the fee cannot be read
+            bool? toOwnVault = null;
             foreach (var output in outputs)
             {
+                OutputsLookedAtForTests++;
                 if (!string.Equals(output.ScriptHex, row.DestinationScriptHex, StringComparison.OrdinalIgnoreCase) || output.Sats < BtcCanonicalWithdrawal.DustSats) continue;
-                if (PaysOwnVault(row, output.ScriptHex, vfxHeight, db)) continue;
+                if (toOwnVault ??= PaysOwnVault(row, output.ScriptHex, vfxHeight, db, ownScripts)) continue;
                 var amount = output.Sats + feeSats;
                 if (amount <= OwedSats(row) && amount >= PayableSats(row) - BtcCanonicalWithdrawal.DustSats && PaysAtLeastItsOwn(row, output.Sats, vfxHeight)) return output;
             }
             return null;
+        }
+
+        /// <summary>Tests only: payments are matched output by output, as before they were worked out once (<see cref="PaymentOutputs"/>).</summary>
+        internal static bool PaymentIndexOffForTests;
+        /// <summary>Tests only: outputs looked at to match payments to rows, on this thread.</summary>
+        [ThreadStatic] internal static long OutputsLookedAtForTests;
+
+        /// <summary>
+        /// What a Bitcoin transaction's outputs say for matching it to rows, worked out once for the transaction: the fee it paid
+        /// (its inputs less its outputs), and for each destination it pays at least dust, those outputs by value. Matched output by
+        /// output, every waiting request walked every output of every kept payment of its vault at every retry, and every coin a
+        /// payment spent walked them again for each open row it could pay. A row's payment is the first output, in the
+        /// transaction's order, to its destination whose amount (with the fee) lies between what the row is owed and what it is
+        /// paid less dust and that pays at least its own transactions (<see cref="PaidOutput"/>): the outputs to that destination
+        /// in that range are the same, so the first of them is too. The outputs and what the inputs held never change; what is
+        /// kept of the vault's own scripts (<see cref="LeftTheVault"/>) is kept with the set it was worked out from.
+        /// </summary>
+        internal sealed class PaymentOutputs
+        {
+            private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<IReadOnlyList<BtcTxOutput>, PaymentOutputs> _ofOutputs = new();
+            private long _inputSats;
+            private long _outputSats;
+            private long _fee;
+            private Dictionary<string, (long Sats, int Index)[]> _byDestination = new(StringComparer.OrdinalIgnoreCase);
+            private sealed record LeftOf(HashSet<string> Scripts, long Sats);
+            private volatile LeftOf? _leftTheVault; // one reference, written whole
+
+            /// <summary>The outputs' figures, kept with the outputs (a report's spends of one transaction share them, as kept payments do their row).</summary>
+            public static PaymentOutputs Of(IReadOnlyList<BtcTxOutput> outputs, long inputSats)
+            {
+                if (_ofOutputs.TryGetValue(outputs, out var known))
+                {
+                    if (known._inputSats == inputSats) return known;
+                    // The same outputs with what other inputs held: only the fee differs.
+                    var again = new PaymentOutputs { _inputSats = inputSats, _outputSats = known._outputSats, _fee = inputSats - known._outputSats, _byDestination = known._byDestination };
+                    _ofOutputs.AddOrUpdate(outputs, again);
+                    return again;
+                }
+                var made = new PaymentOutputs { _inputSats = inputSats, _outputSats = outputs.Sum(o => o.Sats) };
+                made._fee = inputSats - made._outputSats;
+                var byDestination = new Dictionary<string, List<(long Sats, int Index)>>(StringComparer.OrdinalIgnoreCase);
+                for (var i = 0; i < outputs.Count; i++)
+                {
+                    var output = outputs[i];
+                    if (output.ScriptHex == null || output.Sats < BtcCanonicalWithdrawal.DustSats) continue; // never a payment (CouldPay)
+                    if (!byDestination.TryGetValue(output.ScriptHex, out var list)) byDestination[output.ScriptHex] = list = new List<(long, int)>();
+                    list.Add((output.Sats, i));
+                }
+                made._byDestination = byDestination.ToDictionary(e => e.Key, e => e.Value.OrderBy(o => o.Sats).ThenBy(o => o.Index).ToArray(), StringComparer.OrdinalIgnoreCase);
+                _ofOutputs.AddOrUpdate(outputs, made);
+                return made;
+            }
+
+            /// <summary><see cref="CouldPay"/>: an output pays the row's destination at least dust.</summary>
+            public bool CouldPay(VaultWithdrawalRow row) => !string.IsNullOrEmpty(row.DestinationScriptHex) && _byDestination.ContainsKey(row.DestinationScriptHex);
+
+            /// <summary>What it pays <paramref name="destination"/> in outputs of at least dust, each with the fee (none when the fee cannot be read), and the output.</summary>
+            public IEnumerable<(long Amount, int Index)> AmountsTo(string destination) =>
+                _fee < 0 || !_byDestination.TryGetValue(destination, out var byValue) ? Enumerable.Empty<(long, int)>() : byValue.Select(o => (o.Sats + _fee, o.Index));
+
+            /// <summary>The destinations it pays at least dust (<see cref="ReportOpenRows.ThoseItCouldPay"/>).</summary>
+            public IEnumerable<string> Destinations => _byDestination.Keys;
+
+            /// <summary>The destinations these outputs pay at least dust, whatever the inputs held.</summary>
+            public static IEnumerable<string> DestinationsOf(IReadOnlyList<BtcTxOutput> outputs) =>
+                (_ofOutputs.TryGetValue(outputs, out var known) ? known : Of(outputs, 0)).Destinations;
+
+            /// <summary><see cref="LeftTheVault"/> on the vault's scripts <paramref name="scripts"/>, kept with them.</summary>
+            public long LeftTheVault(IReadOnlyList<BtcTxOutput> outputs, HashSet<string> scripts)
+            {
+                if (_leftTheVault is { } kept && ReferenceEquals(kept.Scripts, scripts)) return kept.Sats;
+                var sats = Math.Max(0, _inputSats - outputs.Where(o => scripts.Contains(o.ScriptHex ?? "")).Sum(o => o.Sats));
+                _leftTheVault = new LeftOf(scripts, sats);
+                return sats;
+            }
+
+            /// <summary><see cref="PaidOutput"/> on these outputs.</summary>
+            public BtcTxOutput? Paid(VaultWithdrawalRow row, IReadOnlyList<BtcTxOutput> outputs, long vfxHeight, LiteDatabase? db, HashSet<string>? ownScripts)
+            {
+                if (_fee < 0) return null; // not every input is a coin this layer knows: the fee cannot be read
+                if (!_byDestination.TryGetValue(row.DestinationScriptHex!, out var byValue)) return null;
+                if (PaysOwnVault(row, outputs[byValue[0].Index].ScriptHex, vfxHeight, db, ownScripts)) return null;
+                // Below what the row's own transactions pay it no output is its payment (PaysAtLeastItsOwn): the search starts there,
+                // so every output left in the range pays it, and the first of them is found in one pass, on a match.
+                long lowest = Math.Max(PayableSats(row) - BtcCanonicalWithdrawal.DustSats - _fee, PayoutFloor(row, vfxHeight)), highest = OwedSats(row) - _fee;
+                int from = 0, to = byValue.Length; // the first of at least the lowest
+                while (from < to)
+                {
+                    var middle = (from + to) / 2;
+                    if (byValue[middle].Sats < lowest) from = middle + 1; else to = middle;
+                }
+                var first = -1;
+                for (var i = from; i < byValue.Length && byValue[i].Sats <= highest; i++, OutputsLookedAtForTests++)
+                    if ((first < 0 || byValue[i].Index < first) && PaysAtLeastItsOwn(row, byValue[i].Sats, vfxHeight)) first = byValue[i].Index;
+                return first < 0 ? null : outputs[first];
+            }
         }
 
         /// <summary>
@@ -53,6 +158,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// Refused here, the stuck row's transactions die with its coin and it is refunded in full; the taker is paid by its
         /// own transaction. A row never fixed (paid by a transaction signed for it before a rewind) has nothing to hold to.
         /// </summary>
+        /// <summary>
+        /// The least <see cref="PaysAtLeastItsOwn"/> takes: every amount from it up passes, every one below fails. 0 below the height
+        /// or with nothing to hold to.
+        /// </summary>
+        private static long PayoutFloor(VaultWithdrawalRow row, long vfxHeight)
+        {
+            if (vfxHeight < Globals.TakeoverPayoutBoundHeight) return 0;
+            long floor = row.IsBridgeExit && row.MinPayoutShareSats > 0 ? row.MinPayoutShareSats : 0;
+            var own = row.Pins.Where(p => !p.IsRelease && p.DestinationSats > 0).Select(p => p.DestinationSats).ToList();
+            return own.Count == 0 ? floor : Math.Max(floor, own.Min());
+        }
+
         private static bool PaysAtLeastItsOwn(VaultWithdrawalRow row, long paidSats, long vfxHeight)
         {
             if (vfxHeight < Globals.TakeoverPayoutBoundHeight) return true;
@@ -69,9 +186,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// own after it was mined or fixed, and every release and sweep pays the vault's current key: matched by script,
         /// one of them settled that withdrawal while nothing reached its requester. False below the height.
         /// </summary>
-        private static bool PaysOwnVault(VaultWithdrawalRow row, string? scriptHex, long vfxHeight, LiteDatabase? db) =>
+        /// <remarks>The vault's scripts as a set, read once per pass (<see cref="OwnScriptsOf"/>), or the caller's (<paramref name="ownScripts"/>).</remarks>
+        private static bool PaysOwnVault(VaultWithdrawalRow row, string? scriptHex, long vfxHeight, LiteDatabase? db, HashSet<string>? ownScripts = null) =>
             vfxHeight >= Globals.WithdrawalOwnScriptAttributionHeight && !string.IsNullOrEmpty(scriptHex)
-            && BtcAttestStore.ScriptRowsForVault(row.SmartContractUID, db).Any(k => string.Equals(k.ScriptHex, scriptHex, StringComparison.OrdinalIgnoreCase));
+            && (ownScripts ?? OwnScriptsOf(row.SmartContractUID, db)).Contains(scriptHex);
 
         /// <summary>Whether a transaction already settled a row of the vault: one transaction pays one, whichever of its coins is looked at.</summary>
         /// The transaction that settled a row is always among its pins (a pin is never removed), so the rows read are those
@@ -84,6 +202,543 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var spends = effects.Where(e => e.IsSpend && e.Txid == txid && e.SmartContractUID == vault).ToList();
             return (spends.Select(s => s.Outpoint).Distinct(StringComparer.Ordinal).ToList(), spends.Sum(s => s.Sats));
+        }
+
+        /// <summary>
+        /// What the spends of one Bitcoin report that the chain had not fixed read of a vault, once for the report: its key scripts,
+        /// and its open rows (waiting or pinned) by the destination each is paid at. Each such spend read and sorted every open row
+        /// of the vault again. No key of a vault is written while a report's spends are applied. Every withdrawal row saved meanwhile
+        /// (a settlement, a void, an exit part fixed again) is put in as it was saved, a copy made as the store makes it, and taken
+        /// out once it is no longer open (<see cref="NoteRowSaved"/>); rows written any other way make all of it be read again
+        /// (<see cref="NoteRowsWritten"/>). So the rows a spend is matched to are those a read now would give, in the same order
+        /// (oldest first, then by reference). The one thing matching changes on a row without saving it is the share it would be
+        /// fixed with (<see cref="ShareOfWaiting"/>, worked out again before every use): it is put back as saved before each spend.
+        /// </summary>
+        internal sealed class ReportOpenRows
+        {
+            private readonly string _vault;
+            private readonly LiteDatabase _db;
+            private Dictionary<string, (VaultWithdrawalRow Row, long Share)>? _open;
+            /// <summary>The waiting open rows by destination, and the fixed ones apart: each found without walking the other.</summary>
+            private Dictionary<string, HashSet<string>>? _byDestination;
+            private Dictionary<string, HashSet<string>>? _fixedByDestination;
+            /// <summary>The fixed ones again, at each destination by the amounts each accepts (<see cref="FixedByAmount"/>).</summary>
+            private Dictionary<string, FixedByAmount>? _fixedByAmount;
+            public HashSet<string> OwnScripts { get; }
+
+            /// <summary>The height of the report being applied: what a fixed row's floor is worked out at (<see cref="FixedByAmount"/>).</summary>
+            private readonly long _vfxHeight;
+
+            public ReportOpenRows(string vault, LiteDatabase? db, long vfxHeight)
+            {
+                (_vault, _db, _vfxHeight) = (vault, db ?? BtcAttestStore.Db, vfxHeight);
+                OwnScripts = BtcAttestStore.ScriptRowsForVault(vault, db).Select(k => k.ScriptHex).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            }
+
+            /// <summary>Whether this is what the report read of <paramref name="db"/>.</summary>
+            public bool Of(LiteDatabase? db) => ReferenceEquals(db ?? BtcAttestStore.Db, _db);
+
+            /// <summary>Everything kept is read again when next needed.</summary>
+            public void Drop() => (_open, _byDestination, _fixedByDestination, _fixedByAmount, Generation) = (null, null, null, null, Generation + 1);
+
+            /// <summary>Moves on each time what is kept is dropped (<see cref="Drop"/>): a stamp of <see cref="Stamp"/> holds within one generation.</summary>
+            public int Generation { get; private set; }
+            /// <summary>Moves on with each row saved since the rows were read (<see cref="RowSaved"/>).</summary>
+            public long Stamp { get; private set; }
+            private readonly List<(long Stamp, string Ref)> _changed = new();
+
+            /// <summary>The rows saved after <paramref name="stamp"/> in this generation.</summary>
+            public HashSet<string> SavedSince(long stamp)
+            {
+                var refs = new HashSet<string>(StringComparer.Ordinal);
+                for (var i = _changed.Count - 1; i >= 0 && _changed[i].Stamp > stamp; i--) refs.Add(_changed[i].Ref);
+                return refs;
+            }
+
+            /// <summary>Whether the rows are read (a stamp taken now holds for them).</summary>
+            public bool Read => _open != null && _byDestination != null;
+
+            /// <summary>
+            /// A withdrawal row was saved to <paramref name="db"/> as <paramref name="row"/> stands: what is kept of it is replaced by a
+            /// copy of it as saved, or dropped once it is not an open row of this vault (as <see cref="BtcAttestStore.WithdrawalsOf"/>
+            /// compares vaults).
+            /// </summary>
+            public void RowSaved(VaultWithdrawalRow row, LiteDatabase? db)
+            {
+                RowsOfferedForTests++;
+                if (_open == null || _byDestination == null) return;
+                if (!ReferenceEquals(db ?? BtcAttestStore.Db, _db)) { Drop(); return; }
+                if (_open.Remove(row.Ref, out var was) && !string.IsNullOrEmpty(was.Row.DestinationScriptHex))
+                {
+                    if (_byDestination.TryGetValue(was.Row.DestinationScriptHex, out var wasAt)) wasAt.Remove(row.Ref);
+                    if (_fixedByDestination!.TryGetValue(was.Row.DestinationScriptHex, out var wasFixedAt)) wasFixedAt.Remove(row.Ref);
+                    if (_fixedByAmount!.TryGetValue(was.Row.DestinationScriptHex, out var wasByAmount)) wasByAmount.Remove(row.Ref);
+                }
+                var ofVault = !string.IsNullOrEmpty(row.SmartContractUID) && _db.Collation.Compare(row.SmartContractUID, _vault) == 0;
+                if (ofVault && row.State is VaultWithdrawalState.Waiting or VaultWithdrawalState.Pinned)
+                    Put(_db.Mapper.ToObject<VaultWithdrawalRow>(_db.Mapper.ToDocument(row)));
+                _changed.Add((++Stamp, row.Ref));
+            }
+
+            private void EnsureRead()
+            {
+                if (_open != null && _byDestination != null) return;
+                (_open, _byDestination) = (new Dictionary<string, (VaultWithdrawalRow, long)>(StringComparer.Ordinal), new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase));
+                _fixedByDestination = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+                _fixedByAmount = new Dictionary<string, FixedByAmount>(StringComparer.OrdinalIgnoreCase);
+                foreach (var row in BtcAttestStore.WithdrawalsOf(_vault, VaultWithdrawalState.Waiting, _db).Concat(BtcAttestStore.WithdrawalsOf(_vault, VaultWithdrawalState.Pinned, _db)))
+                    Put(row);
+            }
+
+            /// <summary>
+            /// Whether these outputs could pay any open row (<see cref="ThoseItCouldPay"/> would give one); with
+            /// <paramref name="fixedOnly"/>, any fixed one.
+            /// </summary>
+            public bool AnyItCouldPay(IReadOnlyList<BtcTxOutput> outputs, bool fixedOnly)
+            {
+                EnsureRead();
+                foreach (var destination in PaymentOutputs.DestinationsOf(outputs))
+                    if (_fixedByDestination!.TryGetValue(destination, out var fixedAt) && fixedAt.Count > 0
+                        || !fixedOnly && _byDestination!.TryGetValue(destination, out var at) && at.Count > 0)
+                        return true;
+                return false;
+            }
+
+            private void Put(VaultWithdrawalRow row)
+            {
+                _open![row.Ref] = (row, row.ShortfallShareSats);
+                if (string.IsNullOrEmpty(row.DestinationScriptHex)) return; // never paid by any (CouldPay)
+                var map = row.State == VaultWithdrawalState.Pinned ? _fixedByDestination! : _byDestination!;
+                if (!map.TryGetValue(row.DestinationScriptHex, out var at)) map[row.DestinationScriptHex] = at = new HashSet<string>(StringComparer.Ordinal);
+                at.Add(row.Ref);
+                if (row.State != VaultWithdrawalState.Pinned) return;
+                if (!_fixedByAmount!.TryGetValue(row.DestinationScriptHex, out var byAmount)) _fixedByAmount[row.DestinationScriptHex] = byAmount = new FixedByAmount(_vfxHeight);
+                byAmount.Add(row);
+            }
+
+            /// <summary>
+            /// The open rows these outputs could pay (an output to their destination of at least dust), oldest first; with
+            /// <paramref name="only"/>, those of them only.
+            /// </summary>
+            /// <remarks>
+            /// With <paramref name="figures"/> (the transaction's, <see cref="PaymentOutputs"/>), of all the fixed rows at a destination
+            /// only those that accept an amount the transaction pays there (<see cref="FixedByAmount"/>): the others are not paid by it.
+            /// </remarks>
+            public List<VaultWithdrawalRow> ThoseItCouldPay(IReadOnlyList<BtcTxOutput> outputs, HashSet<string>? only = null, PaymentOutputs? figures = null) =>
+                Collect(outputs, waiting: true, waitingAmong: only, fixedAmong: only, figures);
+
+            /// <summary>
+            /// The fixed rows these outputs could pay, oldest first; with <paramref name="only"/>, those of them only. Walks the
+            /// fixed rows at each destination, never the waiting ones.
+            /// </summary>
+            public List<VaultWithdrawalRow> FixedItCouldPay(IReadOnlyList<BtcTxOutput> outputs, HashSet<string>? only = null, PaymentOutputs? figures = null) =>
+                Collect(outputs, waiting: false, waitingAmong: null, fixedAmong: only, figures);
+
+            /// <summary>
+            /// Every waiting row these outputs could pay, and of the fixed ones those in <paramref name="fixedAmong"/> only: the rows
+            /// to ask again once the vault's figures have moved (a fixed row's answer does not move with them).
+            /// </summary>
+            public List<VaultWithdrawalRow> WaitingAndFixedAmong(IReadOnlyList<BtcTxOutput> outputs, HashSet<string> fixedAmong) =>
+                Collect(outputs, waiting: true, waitingAmong: null, fixedAmong: fixedAmong);
+
+            private List<VaultWithdrawalRow> Collect(IReadOnlyList<BtcTxOutput> outputs, bool waiting, HashSet<string>? waitingAmong, HashSet<string>? fixedAmong,
+                PaymentOutputs? figures = null)
+            {
+                EnsureRead();
+                var paid = new HashSet<string>(StringComparer.Ordinal);
+                // Each destination once, however many outputs pay it (PaymentOutputs): those that pay at least dust.
+                foreach (var destination in PaymentOutputs.DestinationsOf(outputs))
+                {
+                    if (waiting && _byDestination!.TryGetValue(destination, out var at))
+                    {
+                        RowsWalkedForTests += waitingAmong?.Count ?? at.Count;
+                        if (waitingAmong == null) paid.UnionWith(at);
+                        else foreach (var reference in waitingAmong) if (at.Contains(reference)) paid.Add(reference);
+                    }
+                    if (!_fixedByDestination!.TryGetValue(destination, out var fixedAt)) continue;
+                    if (fixedAmong == null && figures != null && _fixedByAmount!.TryGetValue(destination, out var byAmount))
+                    {
+                        // Of the fixed rows here, the oldest that an output of the transaction pays (FixedByAmount): matched in age order,
+                        // it is the first fixed row the transaction pays, and no younger fixed row is paid before it.
+                        string? oldest = null;
+                        long oldestHeight = 0;
+                        foreach (var (amount, index) in figures.AmountsTo(destination))
+                            if (byAmount.OldestAccepting(amount, outputs[index].Sats) is { } reference && _open![reference].Row is var candidate
+                                && (oldest == null || candidate.RequestVfxHeight < oldestHeight || candidate.RequestVfxHeight == oldestHeight && string.CompareOrdinal(reference, oldest) < 0))
+                                (oldest, oldestHeight) = (reference, candidate.RequestVfxHeight);
+                        if (oldest != null) paid.Add(oldest);
+                        continue;
+                    }
+                    RowsWalkedForTests += fixedAmong?.Count ?? fixedAt.Count;
+                    if (fixedAmong == null) paid.UnionWith(fixedAt);
+                    else foreach (var reference in fixedAmong) if (fixedAt.Contains(reference)) paid.Add(reference);
+                }
+                var rows = new List<VaultWithdrawalRow>(paid.Count);
+                foreach (var reference in paid)
+                {
+                    var (row, share) = _open[reference];
+                    row.ShortfallShareSats = share; // as saved: a match before this one may have worked another out
+                    rows.Add(row);
+                }
+                return rows.OrderBy(r => r.RequestVfxHeight).ThenBy(r => r.Ref, StringComparer.Ordinal).ToList();
+            }
+        }
+
+        /// <summary>
+        /// The fixed rows at one destination, by what each accepts as its payment. A fixed row keeps the share it was fixed with, so what
+        /// pays it does not move: an output of a transaction pays it only when the output with the transaction's fee lies between what
+        /// the row is paid less dust and what it is owed, and the output itself is at least the row's floor (its own transactions'
+        /// payout, an exit part's least share: <see cref="PaidOutput"/>, <see cref="PayoutFloor"/>). A sweep is paid by none. For one
+        /// output, the oldest row that accepts it is found in a tree over those three figures (a k-d tree, each span keeping their
+        /// bounds and its oldest live row), not by trying every fixed row at the address: a report's payments were each tried on all
+        /// of them, and rows alike only in part (amounts a sat apart, other fee rates) all overlapped.
+        /// </summary>
+        internal sealed class FixedByAmount
+        {
+            private sealed class Point
+            {
+                public string Ref = "";
+                public long Height;
+                public long Lowest, Highest, Floor; // (output + fee) from Lowest to Highest, and the output at least Floor
+                public bool Live = true;
+                public int At = -1; // its place in the tree, -1 while it waits for the next build
+                public int Rank; // its age among the points of the last build
+            }
+
+            private readonly long _vfxHeight;
+            private readonly Dictionary<string, Point> _byRef = new(StringComparer.Ordinal);
+            private readonly List<Point> _since = new(); // added since the tree was built: looked at one by one
+            private Point[] _tree = Array.Empty<Point>();
+            private long[] _minLowest = Array.Empty<long>(), _maxLowest = Array.Empty<long>(), _minHighest = Array.Empty<long>(),
+                _maxHighest = Array.Empty<long>(), _minFloor = Array.Empty<long>(), _maxFloor = Array.Empty<long>();
+            private int[] _oldest = Array.Empty<int>(); // of each span, the place of its oldest live point, -1 for none
+
+            public FixedByAmount(long vfxHeight) => _vfxHeight = vfxHeight;
+
+            public void Add(VaultWithdrawalRow row)
+            {
+                if (row.IsSweep) return; // never paid by a transaction the chain did not fix
+                Remove(row.Ref);
+                var point = new Point
+                {
+                    Ref = row.Ref, Height = row.RequestVfxHeight,
+                    Lowest = PayableSats(row) - BtcCanonicalWithdrawal.DustSats, Highest = OwedSats(row), Floor = PayoutFloor(row, _vfxHeight),
+                };
+                _byRef[row.Ref] = point;
+                _since.Add(point); // built into the tree at the next query (OldestAccepting), all the rows read first at once
+            }
+
+            public void Remove(string reference)
+            {
+                if (!_byRef.Remove(reference, out var point)) return;
+                point.Live = false;
+                if (point.At < 0) { _since.Remove(point); return; }
+                Update(0, _tree.Length, point.At);
+            }
+
+            private static bool Older(Point a, Point b) =>
+                a.Height != b.Height ? a.Height < b.Height : string.CompareOrdinal(a.Ref, b.Ref) < 0;
+
+            private bool _built;
+
+            /// <summary>Tests only: how many times a tree was built, on this thread.</summary>
+            [ThreadStatic] internal static long BuildsForTests;
+
+            private void Build()
+            {
+                BuildsForTests++;
+                _built = true;
+                var points = _byRef.Values.ToList();
+                points.Sort((a, b) => a.Height != b.Height ? a.Height.CompareTo(b.Height) : string.CompareOrdinal(a.Ref, b.Ref));
+                for (var i = 0; i < points.Count; i++) points[i].Rank = i;
+                _tree = points.ToArray();
+                var n = _tree.Length;
+                (_minLowest, _maxLowest, _minHighest, _maxHighest, _minFloor, _maxFloor) = (new long[n], new long[n], new long[n], new long[n], new long[n], new long[n]);
+                _oldest = new int[n];
+                _since.Clear();
+                Split(0, n, 0);
+            }
+
+            private static long Key(Point p, int axis) => axis == 0 ? p.Lowest : axis == 1 ? p.Highest : p.Floor;
+
+            private void Split(int from, int to, int depth)
+            {
+                if (from >= to) return;
+                var axis = depth % 3;
+                Array.Sort(_tree, from, to - from, Comparer<Point>.Create((a, b) => Key(a, axis) != Key(b, axis) ? Key(a, axis).CompareTo(Key(b, axis)) : a.Rank.CompareTo(b.Rank)));
+                var middle = (from + to) / 2;
+                Split(from, middle, depth + 1);
+                Split(middle + 1, to, depth + 1);
+                _tree[middle].At = middle;
+                Gather(from, to, middle);
+            }
+
+            /// <summary>Works a span's bounds and oldest live point out again from its point and its two halves.</summary>
+            private void Gather(int from, int to, int middle)
+            {
+                var p = _tree[middle];
+                (_minLowest[middle], _maxLowest[middle], _minHighest[middle], _maxHighest[middle], _minFloor[middle], _maxFloor[middle]) =
+                    (p.Lowest, p.Lowest, p.Highest, p.Highest, p.Floor, p.Floor);
+                var oldest = p.Live ? middle : -1;
+                foreach (var (lo, hi) in new[] { (from, middle), (middle + 1, to) })
+                {
+                    if (lo >= hi) continue;
+                    var c = (lo + hi) / 2;
+                    _minLowest[middle] = Math.Min(_minLowest[middle], _minLowest[c]); _maxLowest[middle] = Math.Max(_maxLowest[middle], _maxLowest[c]);
+                    _minHighest[middle] = Math.Min(_minHighest[middle], _minHighest[c]); _maxHighest[middle] = Math.Max(_maxHighest[middle], _maxHighest[c]);
+                    _minFloor[middle] = Math.Min(_minFloor[middle], _minFloor[c]); _maxFloor[middle] = Math.Max(_maxFloor[middle], _maxFloor[c]);
+                    if (_oldest[c] >= 0 && (oldest < 0 || _tree[_oldest[c]].Rank < _tree[oldest].Rank)) oldest = _oldest[c];
+                }
+                _oldest[middle] = oldest;
+            }
+
+            private void Update(int from, int to, int at)
+            {
+                if (from >= to) return;
+                var middle = (from + to) / 2;
+                if (at < middle) Update(from, middle, at);
+                else if (at > middle) Update(middle + 1, to, at);
+                Gather(from, to, middle);
+            }
+
+            /// <summary>The oldest live row that accepts an output of <paramref name="output"/> sats paid with a fee that makes it <paramref name="amount"/>; null for none.</summary>
+            public string? OldestAccepting(long amount, long output)
+            {
+                // Built once at the first query, with every row the report read; again only when rows added since are so many that
+                // looking at them one by one would cost more (each a settlement or a fix of the report, counted).
+                if (!_built || _since.Count * _since.Count > _tree.Length + 64) Build();
+                Point? best = null;
+                foreach (var p in _since)
+                {
+                    RowsWalkedForTests++;
+                    if (p.Live && p.Lowest <= amount && amount <= p.Highest && p.Floor <= output && (best == null || Older(p, best))) best = p;
+                }
+                var found = -1;
+                Find(0, _tree.Length, amount, output, ref found);
+                if (found >= 0 && (best == null || Older(_tree[found], best))) best = _tree[found];
+                return best?.Ref;
+            }
+
+            private void Find(int from, int to, long amount, long output, ref int found)
+            {
+                if (from >= to) return;
+                var m = (from + to) / 2;
+                RowsWalkedForTests++;
+                if (_oldest[m] < 0 || found >= 0 && _tree[_oldest[m]].Rank >= _tree[found].Rank) return; // nothing older left in it
+                if (_minLowest[m] > amount || _maxHighest[m] < amount || _minFloor[m] > output) return; // nothing in it accepts
+                if (_maxLowest[m] <= amount && _minHighest[m] >= amount && _maxFloor[m] <= output) { found = _oldest[m]; return; } // all of it accepts
+                var p = _tree[m];
+                if (p.Live && p.Lowest <= amount && amount <= p.Highest && p.Floor <= output && (found < 0 || p.Rank < _tree[found].Rank)) found = m;
+                // The half with the older oldest first: the other is often passed over then.
+                int lc = m > from ? (from + m) / 2 : -1, rc = m + 1 < to ? (m + 1 + to) / 2 : -1;
+                var leftFirst = rc < 0 || _oldest[rc] < 0 || lc >= 0 && _oldest[lc] >= 0 && _tree[_oldest[lc]].Rank <= _tree[_oldest[rc]].Rank;
+                if (leftFirst) { Find(from, m, amount, output, ref found); Find(m + 1, to, amount, output, ref found); }
+                else { Find(m + 1, to, amount, output, ref found); Find(from, m, amount, output, ref found); }
+            }
+        }
+
+        /// <summary>
+        /// What one transaction of the report being applied was matched against with no row taking it (<see cref="AttributeSpend"/>):
+        /// the vault's open rows as they stood (their generation and stamp), the vault's figures then, and whether it is kept, and
+        /// open, as a payment. Each coin of the transaction it spends asks again, after the coin's holder is voided.
+        /// </summary>
+        private sealed record ReportMatch(int Generation, long Stamp, VaultShortfall Figure, bool KeptOpen);
+
+        /// <summary>The report's <see cref="ReportMatch"/> of each vault and transaction; null outside a report.</summary>
+        [ThreadStatic] private static Dictionary<string, ReportMatch>? _reportMatches;
+        /// <summary>The report's spends of each vault and transaction (<see cref="SpendsOf"/>), worked out once; null outside a report.</summary>
+        [ThreadStatic] private static Dictionary<string, (List<string> Inputs, long Sats)>? _reportSpends;
+        /// <summary>The report's transactions (vault and transaction) kept as payments, or found kept and open, by an earlier coin; null outside a report.</summary>
+        [ThreadStatic] private static HashSet<string>? _reportKept;
+        /// <summary>
+        /// The report's transactions (vault and transaction) that settled a row which is the only one with a pin of the transaction, and
+        /// the row; null outside a report. A further coin of such a transaction held by that row alone changes nothing
+        /// (<see cref="SettledAloneEarlier"/>).
+        /// </summary>
+        [ThreadStatic] private static Dictionary<string, string>? _reportSettledAlone;
+        /// <summary><see cref="_reportSettledAlone"/> by row: its key and the transaction.</summary>
+        [ThreadStatic] private static Dictionary<string, (string Key, string Txid)>? _reportSettledAloneByRef;
+
+        /// <summary>
+        /// From Globals.WithdrawalMatchBudgetHeight: the work one Bitcoin report's coin changes may do matching transactions to the
+        /// open rows of their vaults and settling rows by transactions the chain had not fixed, as much as a block's
+        /// (<see cref="PinCoinReadBudget"/>). Matching counts <see cref="PinMatchCharge"/> and one for each open row a transaction is
+        /// tried on; a settlement counts as a fix (<see cref="PinFixCharge"/>, <see cref="PinCoinWriteCharge"/> for each coin). Once
+        /// it is spent, a transaction no row holds is matched to the vault's fixed rows only (and fixed exit parts), still counted,
+        /// and otherwise kept as a payment: the passes after it match it to the waiting rows (counted by the block's budget), and a
+        /// fixed row it pays would be paid again by its own transaction. A transaction that spends a held coin is still matched to the
+        /// coin's holders, which would otherwise be voided though it paid them.
+        /// </summary>
+        private sealed class ReportBudget { public LiteDatabase? Db; public long Height; public long Used; }
+        [ThreadStatic] private static ReportBudget? _reportBudget;
+        /// <summary>Tests only: a smaller report budget.</summary>
+        internal static int? ReportBudgetForTests;
+        /// <summary>Tests only: the work the last report's coin changes counted (<see cref="ReportBudget"/>), on this thread.</summary>
+        [ThreadStatic] internal static long ReportBudgetUsedForTests;
+
+        private static ReportBudget? OpenReportBudget(long vfxHeight, LiteDatabase? db) =>
+            vfxHeight >= Globals.WithdrawalMatchBudgetHeight && vfxHeight >= Globals.CoinsInValueOrderHeight && vfxHeight >= Globals.VaultPinBudgetHeight
+                ? new ReportBudget { Db = db, Height = vfxHeight } : null;
+
+        private static bool ReportBudgeted(long vfxHeight, LiteDatabase? db) =>
+            _reportBudget is { } budget && budget.Height == vfxHeight && ReferenceEquals(budget.Db, db);
+
+        private static bool ReportBudgetSpent(long vfxHeight, LiteDatabase? db) =>
+            ReportBudgeted(vfxHeight, db) && _reportBudget!.Used >= (ReportBudgetForTests ?? PinCoinReadBudget);
+
+        private static void ChargeReport(long vfxHeight, LiteDatabase? db, int units)
+        {
+            if (!ReportBudgeted(vfxHeight, db)) return;
+            _reportBudget!.Used += units;
+            ReportBudgetUsedForTests = _reportBudget.Used;
+        }
+
+        /// <summary>
+        /// From Globals.WithdrawalMatchBudgetHeight a settlement by a transaction the chain had not fixed counts as a fix does, for the
+        /// coins it writes: in a report for its budget, in a pass of a block's apply for the block's, and outside one (an exit's own
+        /// routes) for the block's too, without holding anything back.
+        /// </summary>
+        private static void ChargeSettlement(int coins, long vfxHeight, LiteDatabase? db, int keyLookups = 0)
+        {
+            var units = PinFixCharge + PinCoinWriteCharge * coins + (vfxHeight >= Globals.WithdrawalMatchBudgetHeight ? keyLookups : 0);
+            if (_partCharges != null) { _partCharges += units; return; } // a large vault's part: counted against its own share
+            if (_chargingCloses && _pinBudget != null) { _pinBudget.Closes += units; return; } // a close matched first, settled
+            if (ReportBudgeted(vfxHeight, db)) ChargeReport(vfxHeight, db, units);
+            else if (MatchBudgeted(vfxHeight, db)) ChargePinWork(vfxHeight, units);
+            else if (MatchCountedOutsidePass(vfxHeight, db)) _pinBudget!.Used += units;
+        }
+
+        /// <summary>
+        /// A further coin of a transaction of the report being applied that settled a row, the only one with a pin of the
+        /// transaction, held by that row alone: as it is not a holder any more (settled), and the transaction settled it, nothing
+        /// is written for the coin, so the row is not read again for it (once as its holder, and once for each state a row can be
+        /// in, all the coins and the whole transaction with it).
+        /// </summary>
+        private static bool SettledAloneEarlier(VaultCoinRow coin, BtcCoinEffect spend)
+        {
+            if (SettledAloneOffForTests || _reportSettledAlone == null || coin.PinnedToRef == null || coin.AlsoPinnedTo is { Count: > 0 } also && also.Any(r => r != coin.PinnedToRef)) return false;
+            return _reportSettledAlone.TryGetValue(SpendKey(coin.SmartContractUID, spend.Txid), out var settled) && settled == coin.PinnedToRef;
+        }
+
+        /// <summary>
+        /// The row a transaction of the report being applied settled, the only one with a pin of it, when it is written on this coin
+        /// beside other holders; null otherwise. It is no holder of the coin (settled), and for the coin nothing is written of it: a
+        /// read of it as a holder, and the walk of the rows with a pin of the transaction (it, once for each state), find nothing.
+        /// </summary>
+        private static string? SettledAloneOn(VaultCoinRow coin, BtcCoinEffect spend)
+        {
+            if (SettledAloneOffForTests || _reportSettledAlone == null || coin.PinnedToRef == null
+                || !_reportSettledAlone.TryGetValue(SpendKey(coin.SmartContractUID, spend.Txid), out var settled)) return null;
+            return RefsOn(coin).Contains(settled, StringComparer.Ordinal) ? settled : null;
+        }
+
+        /// <summary>Tests only: each report's first fixed row paid is found both by amount and one by one, and a difference noted.</summary>
+        internal static bool CheckFixedByAmountForTests;
+        internal static readonly List<string> FixedByAmountMismatchesForTests = new();
+        [ThreadStatic] internal static long FixedByAmountChecksForTests;
+
+        /// <summary>Tests only: every coin is looked at as before (<see cref="SettledAloneEarlier"/> never answers).</summary>
+        internal static bool SettledAloneOffForTests;
+
+        /// <summary>After a row was settled by <paramref name="txid"/> in the report being applied: noted when it is the only row with a pin of it.</summary>
+        private static void NoteSettledInReport(VaultWithdrawalRow row, string? vault, string txid, LiteDatabase? db)
+        {
+            if (_reportSettledAlone == null || row.State != VaultWithdrawalState.Settled || row.SettledTxid != txid) return;
+            var pinnedBy = BtcAttestStore.WithdrawalsPinnedBy(vault ?? "", txid, db);
+            if (pinnedBy.Count != 1 || pinnedBy[0].Ref != row.Ref) return;
+            var key = SpendKey(vault, txid);
+            _reportSettledAlone[key] = row.Ref;
+            if (_reportSettledAloneByRef != null) _reportSettledAloneByRef[row.Ref] = (key, txid);
+        }
+
+        private static void MarkKeptOpen(string key)
+        {
+            if (_reportMatches != null && _reportMatches.TryGetValue(key, out var match)) _reportMatches[key] = match with { KeptOpen = true };
+        }
+
+        /// <summary><see cref="SpendsOf"/>, once per vault and transaction of the report being applied: its effects do not change.</summary>
+        private static (List<string> Inputs, long Sats) ReportSpendsOf(string txid, string vault, IReadOnlyList<BtcCoinEffect> effects)
+        {
+            if (_reportSpends == null) return SpendsOf(txid, vault, effects);
+            // Every vault's and transaction's at once, the first time: worked out for each, a report spending a coin of each of many
+            // vaults went through all its effects once per vault. The same inputs, in the same order, and the same sum.
+            if (_reportSpends.Count == 0)
+                foreach (var group in effects.Where(e => e.IsSpend).GroupBy(e => SpendKey(e.SmartContractUID, e.Txid), StringComparer.Ordinal))
+                    _reportSpends[group.Key] = (group.Select(s => s.Outpoint).Distinct(StringComparer.Ordinal).ToList(), group.Sum(s => s.Sats));
+            return _reportSpends.TryGetValue(SpendKey(vault, txid), out var spends) ? spends : (new List<string>(), 0); // callers copy the inputs before keeping them
+        }
+
+        private static string SpendKey(string? vault, string txid) => $"{vault?.Length ?? -1}:{vault}{txid}";
+
+        /// <summary>The vault's key scripts, read once for the report being applied (<see cref="ReportOpenRows"/>); null outside one.</summary>
+        private static HashSet<string>? ReportOwnScripts(string vault, LiteDatabase? db)
+        {
+            if (_reportOpenRows == null || string.IsNullOrEmpty(vault)) return null;
+            var ofVault = ReportOpenRowsOf(vault, db);
+            return ofVault.Of(db) ? ofVault.OwnScripts : null;
+        }
+
+        /// <summary>The height of the report being applied (<see cref="OnCoinsChanged"/>).</summary>
+        [ThreadStatic] private static long _reportHeight;
+
+        /// <summary>The open rows of each vault the report being applied has read (<see cref="OnCoinsChanged"/>); null otherwise.</summary>
+        [ThreadStatic] private static Dictionary<string, ReportOpenRows>? _reportOpenRows;
+
+        /// <summary>A withdrawal row was saved whole (<see cref="BtcAttestStore.SaveWithdrawal(VaultWithdrawalRow, LiteDatabase?, bool)"/>): the open rows the report being applied keeps take it as saved.</summary>
+        internal static void NoteRowSaved(VaultWithdrawalRow row, LiteDatabase? db)
+        {
+            // A row noted as settled alone and saved otherwise is not (SettledAloneEarlier).
+            if (_reportSettledAloneByRef is { Count: > 0 } byRef && byRef.TryGetValue(row.Ref, out var noted)
+                && !(row.State == VaultWithdrawalState.Settled && row.SettledTxid == noted.Txid))
+            {
+                byRef.Remove(row.Ref);
+                _reportSettledAlone?.Remove(noted.Key);
+            }
+            // Nor is a row alone with a pin of a transaction once another row saved has one.
+            if (_reportSettledAlone is { Count: > 0 } alone)
+                foreach (var pin in row.Pins)
+                    if (alone.TryGetValue(SpendKey(row.SmartContractUID, pin.Txid), out var settledRef) && settledRef != row.Ref)
+                    {
+                        alone.Remove(SpendKey(row.SmartContractUID, pin.Txid));
+                        _reportSettledAloneByRef?.Remove(settledRef);
+                    }
+            if (_reportOpenRows == null || _reportOpenRowsByVault == null || _reportOpenRows.Count == 0) return;
+            // Only to the vault the row is of, as the store matches vaults (its collation): offered to every vault read so far, each
+            // save of a report spending coins of many vaults cost every one of them. A row of another vault is in none of its rows
+            // (a vault's are those the store matches to it), and a row saved to another database changes none of them.
+            if ((db ?? BtcAttestStore.Db) is not { } store || string.IsNullOrEmpty(row.SmartContractUID)
+                || !_reportOpenRowsByVault.TryGetValue(VaultKeyOf(store, row.SmartContractUID), out var ofVault)) return;
+            foreach (var open in ofVault) open.RowSaved(row, db);
+        }
+
+        /// <summary>The open rows the report being applied keeps for this vault, read when first needed.</summary>
+        private static ReportOpenRows ReportOpenRowsOf(string vault, LiteDatabase? db)
+        {
+            if (_reportOpenRows!.TryGetValue(vault, out var ofVault)) return ofVault;
+            _reportOpenRows[vault] = ofVault = new ReportOpenRows(vault, db, _reportHeight);
+            if (_reportOpenRowsByVault != null && (db ?? BtcAttestStore.Db) is { } store)
+            {
+                var key = VaultKeyOf(store, vault);
+                if (!_reportOpenRowsByVault.TryGetValue(key, out var same)) _reportOpenRowsByVault[key] = same = new List<ReportOpenRows>();
+                same.Add(ofVault);
+            }
+            return ofVault;
+        }
+
+        /// <summary>The same for every spelling the store takes for one vault (its collation: equal sort keys, equal UIDs).</summary>
+        private static string VaultKeyOf(LiteDatabase store, string uid) =>
+            Convert.ToBase64String(store.Collation.Culture.CompareInfo.GetSortKey(uid, store.Collation.SortOptions).KeyData);
+
+        /// <summary><see cref="_reportOpenRows"/> by <see cref="VaultKeyOf"/>.</summary>
+        [ThreadStatic] private static Dictionary<string, List<ReportOpenRows>>? _reportOpenRowsByVault;
+
+        /// <summary>Withdrawal rows were written some other way (<see cref="BtcAttestStore.SaveWaitingReasons"/>): the open rows the report being applied keeps are read again.</summary>
+        internal static void NoteRowsWritten()
+        {
+            _reportSettledAlone?.Clear();
+            _reportSettledAloneByRef?.Clear();
+            if (_reportOpenRows == null) return;
+            foreach (var open in _reportOpenRows.Values) open.Drop();
         }
 
         /// <summary>
@@ -104,47 +759,147 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (PaidAlready(vault, spend.Txid, db)) return true;
             var key = vault + "|" + spend.Txid;
             if (unmatched != null && unmatched.TryGetValue(key, out var keptAt) && keptAt == BtcAttestStore.WritesVersion) return false;
-            var (inputs, inputSats) = SpendsOf(spend.Txid, vault, effects);
-            var open = BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Waiting, db).Concat(BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Pinned, db))
-                .OrderBy(r => r.RequestVfxHeight).ThenBy(r => r.Ref, StringComparer.Ordinal);
+            var (inputs, inputSats) = ReportSpendsOf(spend.Txid, vault, effects);
+            IEnumerable<VaultWithdrawalRow> open;
+            HashSet<string>? ownScripts = null;
+            ReportOpenRows? rowsOfVault = null;
+            ReportMatch? before = null;
+            VaultShortfall? figureNow = null;
+            // From Globals.WithdrawalMatchBudgetHeight, once the report's budget is spent the transaction is matched to the vault's
+            // fixed rows only (and exit parts), counted still: a waiting row it pays is settled by the passes after the report, which
+            // match it to the kept payment (ReportBudget), but a fixed one would be paid again by its own transaction.
+            var fixedOnly = ReportBudgetSpent(vfxHeight, db);
+            var figures = PaymentIndexOffForTests ? null : PaymentOutputs.Of(spend.Outputs, inputSats); // worked out once for the transaction
+            // No open row it could pay: nothing is matched, and the vault's figures are not read for it.
+            var noneItCouldPay = false;
+            if (_reportOpenRows == null)
+                open = BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Waiting, db).Concat(BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Pinned, db))
+                    .OrderBy(r => r.RequestVfxHeight).ThenBy(r => r.Ref, StringComparer.Ordinal);
+            else
+            {
+                // The vault's open rows and scripts, read once for the report (ReportOpenRows).
+                rowsOfVault = ReportOpenRowsOf(vault, db);
+                ownScripts = rowsOfVault.OwnScripts;
+                if (!PaymentAmountsOffForTests && !PaymentIndexOffForTests && !rowsOfVault.AnyItCouldPay(spend.Outputs, fixedOnly))
+                {
+                    noneItCouldPay = true;
+                    open = Array.Empty<VaultWithdrawalRow>();
+                }
+                else
+                {
+                    // Matched before in this report to every row it could pay, and none took it: of those rows only the ones saved since
+                    // can answer otherwise now, as long as the vault's figures are as they were (a waiting row's share is worked out from
+                    // them). A fixed row keeps the share it was fixed with, so its answer does not move with the figures: when they have
+                    // moved, every waiting row is matched again but of the fixed ones only those saved since. Once the budget is spent it
+                    // stays spent for the report, and only fixed rows are matched: the figures are not read for them.
+                    ReportMatch? sameRows = null;
+                    if (!PaymentAmountsOffForTests && !PaymentIndexOffForTests && _reportMatches != null && _reportMatches.TryGetValue(key, out var earlier) && rowsOfVault.Read
+                        && earlier.Generation == rowsOfVault.Generation)
+                        sameRows = earlier;
+                    List<VaultWithdrawalRow> could;
+                    if (sameRows == null)
+                    {
+                        open = fixedOnly ? rowsOfVault.FixedItCouldPay(spend.Outputs, null, figures) : rowsOfVault.ThoseItCouldPay(spend.Outputs, null, figures);
+                        if (CheckFixedByAmountForTests && figures != null)
+                        {
+                            // The first fixed row paid, found by amount and by trying every fixed row at the address: the same, or noted.
+                            string? FirstPaid(IEnumerable<VaultWithdrawalRow> rows) =>
+                                rows.Where(r => r.State == VaultWithdrawalState.Pinned).FirstOrDefault(r => PaidOutput(r, spend.Outputs, inputSats, vfxHeight, db, ownScripts) != null)?.Ref;
+                            var byAmount = FirstPaid(open);
+                            var walkedBefore = RowsWalkedForTests;
+                            var oneByOne = FirstPaid(rowsOfVault.FixedItCouldPay(spend.Outputs));
+                            RowsWalkedForTests = walkedBefore; // the check's own walk is not the report's
+                            FixedByAmountChecksForTests++;
+                            if (byAmount != oneByOne) FixedByAmountMismatchesForTests.Add($"{spend.Txid}: {byAmount} by amount, {oneByOne} one by one");
+                        }
+                    }
+                    else
+                    {
+                        var savedSince = rowsOfVault.SavedSince(sameRows.Stamp);
+                        if (fixedOnly)
+                        {
+                            before = sameRows;
+                            open = rowsOfVault.FixedItCouldPay(spend.Outputs, savedSince);
+                        }
+                        else if (sameRows.Figure == (figureNow = ShortfallOf(vault, vfxHeight, db)))
+                        {
+                            before = sameRows;
+                            open = rowsOfVault.ThoseItCouldPay(spend.Outputs, savedSince);
+                        }
+                        else open = rowsOfVault.WaitingAndFixedAmong(spend.Outputs, savedSince);
+                    }
+                }
+            }
             long? leftTheVault = null; // read for the first row the transaction could pay
             VaultShortfall? figure = null; // read once: nothing is written until a row takes the payment
+            if (!noneItCouldPay) ChargeReport(vfxHeight, db, PinMatchCharge);
             foreach (var row in open)
             {
+                ChargeReport(vfxHeight, db, 1); // each open row it is tried on
                 // A row whose destination the transaction does not pay is never matched: its share is not worked out (the
                 // row is not saved, so the share it would have had is nowhere).
-                if (!CouldPay(row, spend.Outputs)) continue;
-                ShareOfWaiting(row, leftTheVault ??= LeftTheVault(vault, inputSats, spend.Outputs, db), vfxHeight, db, ref figure);
-                var paid = PaidOutput(row, spend.Outputs, inputSats, vfxHeight, db);
+                if (!(figures?.CouldPay(row) ?? CouldPay(row, spend.Outputs))) continue;
+                RowsMatchedForTests++;
+                ShareOfWaiting(row, leftTheVault ??= figures != null && ownScripts != null ? figures.LeftTheVault(spend.Outputs, ownScripts)
+                    : LeftTheVault(vault, inputSats, spend.Outputs, db, ownScripts), vfxHeight, db, ref figure);
+                var paid = PaidOutput(row, spend.Outputs, inputSats, vfxHeight, db, ownScripts);
                 if (paid == null) continue;
-                SettleByPayment(row, spend.Txid, spend.TxHex ?? "", inputs, inputSats, spend.Outputs, paid, report, vfxHeight, db);
+                _reportMatches?.Remove(key);
+                SettleByPayment(row, spend.Txid, spend.TxHex ?? "", inputs.ToList(), inputSats, spend.Outputs, paid, report, vfxHeight, db);
+                NoteSettledInReport(row, vault, spend.Txid, db);
                 return true;
             }
+            // No row took it: what it was matched against, for a later coin of it in this report.
+            var keptAlready = before?.KeptOpen == true;
+            if (!noneItCouldPay && rowsOfVault is { Read: true } && _reportMatches != null)
+                // Once the budget is spent the figures a match keeps are never asked again (fixed rows only): those of the last match kept.
+                _reportMatches[key] = new ReportMatch(rowsOfVault.Generation, rowsOfVault.Stamp,
+                    figureNow ?? (fixedOnly && before != null ? before.Figure : ShortfallOf(vault, vfxHeight, db)), keptAlready);
+            if (keptAlready)
+            {
+                // Kept, and open, since an earlier coin of it in this report: as reading it again would find it.
+                if (unmatched != null) unmatched[key] = BtcAttestStore.WritesVersion;
+                return false;
+            }
 
+            // Kept, or found kept and open, by an earlier coin of it in this report: reading it again (the whole transaction) would find
+            // it so. With the vault's figures changed since (a void on a short vault) the match memo above does not answer.
+            if (_reportKept != null && _reportKept.Contains(key))
+            {
+                MarkKeptOpen(key);
+                if (unmatched != null) unmatched[key] = BtcAttestStore.WritesVersion;
+                return false;
+            }
+            _reportKept?.Add(key); // kept below, or found kept and open
             var kept = BtcAttestStore.Payment(spend.Txid, vault, db);
             if (kept != null)
             {
                 // Confirmed again after a Bitcoin rewind dropped it: claimable again, as of this confirmation.
                 if (!kept.Dropped)
                 {
+                    MarkKeptOpen(key);
                     if (unmatched != null) unmatched[key] = BtcAttestStore.WritesVersion;
                     return false;
                 }
+                var wasSeenAt = kept.SeenAtVfxHeight;
                 kept.Dropped = false;
                 kept.BitcoinHeight = spend.BitcoinHeight;
                 kept.SeenAtVfxHeight = vfxHeight;
                 kept.ReportHash = report?.Hash;
                 kept.ReportTimestamp = report?.Timestamp ?? 0;
-                BtcAttestStore.SavePayment(kept, db);
+                BtcAttestStore.SavePayment(kept, db, new BtcAttestStore.PaymentWas(false, wasSeenAt));
+                MarkKeptOpen(key);
                 if (unmatched != null) unmatched[key] = BtcAttestStore.WritesVersion;
                 return false;
             }
+            ChargeReport(vfxHeight, db, 1 + spend.Outputs.Count + inputs.Count); // from Globals.WithdrawalMatchBudgetHeight, its size (SizeOf)
             BtcAttestStore.SavePayment(new VaultPaymentRow
             {
-                Txid = spend.Txid, SmartContractUID = vault, TxHex = spend.TxHex ?? "", Inputs = inputs, InputSats = inputSats,
+                Txid = spend.Txid, SmartContractUID = vault, TxHex = spend.TxHex ?? "", Inputs = inputs.ToList(), InputSats = inputSats,
                 Outputs = spend.Outputs.Select(o => new BtcTxOutput { ScriptHex = o.ScriptHex, Sats = o.Sats }).ToList(),
                 BitcoinHeight = spend.BitcoinHeight, SeenAtVfxHeight = vfxHeight, ReportHash = report?.Hash, ReportTimestamp = report?.Timestamp ?? 0,
-            }, db);
+            }, db, new BtcAttestStore.PaymentWas(true, 0)); // none was kept (read above)
+            MarkKeptOpen(key);
             if (unmatched != null) unmatched[key] = BtcAttestStore.WritesVersion;
             SCLogUtility.Log($"Vault {vault}: Bitcoin transaction {spend.Txid} spent its coins and paid nothing open on it; kept for a request or exit part for what it paid, for {BtcAttestRules.RememberedPaymentBlocks} blocks.", "BtcWithdrawals.AttributeSpend()");
             return false;
@@ -167,9 +922,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>What a transaction took out of a vault: the coins it spent less what it paid back to an address of the vault.</summary>
-        private static long LeftTheVault(string vault, long inputSats, IReadOnlyList<BtcTxOutput>? outputs, LiteDatabase? db)
+        private static long LeftTheVault(string vault, long inputSats, IReadOnlyList<BtcTxOutput>? outputs, LiteDatabase? db, HashSet<string>? ownScripts = null)
         {
-            var scripts = ScriptsOf(vault, db).Select(k => k.ScriptHex).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var scripts = ownScripts ?? OwnScriptsOf(vault, db);
             return Math.Max(0, inputSats - (outputs ?? Array.Empty<BtcTxOutput>()).Where(o => scripts.Contains(o.ScriptHex ?? "")).Sum(o => o.Sats));
         }
 
@@ -177,32 +932,472 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// A waiting row takes the payment a transaction already made for its destination and amount, if the vault has one
         /// kept and still claimable: settled by it, nothing fixed. True when it did.
         /// </summary>
-        private static bool ClaimRememberedPayment(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db, ref VaultShortfall? figure)
+        /// <remarks><paramref name="evenIfSpent"/>: matched though the block's budget is spent (still counted), for the parts of an exit tried in full (TryPinExit).</remarks>
+        private static bool ClaimRememberedPayment(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db, ref VaultShortfall? figure, bool evenIfSpent = false)
         {
             if (!BtcAttestRules.PaysByDestination(vfxHeight) || row.State != VaultWithdrawalState.Waiting || row.IsSweep || string.IsNullOrEmpty(row.DestinationScriptHex)) return false;
             // The vault's figures are read once (the caller keeps them): nothing is written until a payment pays the row.
             // A payment none of whose outputs pays the row's destination is never matched to it, and its share against the
             // payment is not worked out; the share the row is left with is the one the last payment looked at gives it.
+            // From Globals.WithdrawalMatchBudgetHeight matching counts for the block's budget, and once it is spent none is matched
+            // (the caller holds the row back: MatchHeldBack).
+            var budgeted = MatchBudgeted(vfxHeight, db);
+            if (budgeted && !evenIfSpent && MatchSpent(row.SmartContractUID, vfxHeight, db)) return false;
+            if (budgeted) ClaimsMatchedForTests++;
+            // A large vault's row: matched at its vault's turn, and between turns to the payments written since (from the height).
+            if (IsLargeVault(row.SmartContractUID, vfxHeight, db)) return ClaimOnLargeVault(row, vfxHeight, db, ref figure, budgeted || MatchCountedOutsidePass(vfxHeight, db));
+            var set = PaymentsSeenSince(row.SmartContractUID, vfxHeight - BtcAttestRules.RememberedPaymentBlocks, vfxHeight, db);
+            // What matching this row reads of them: the views of its destination (KeptPaymentsCache.Reduced), the same answers as whole ones.
+            var kept = KeptPaymentsCache.Reduced(set, row.DestinationScriptHex!, OwnScriptsOf(row.SmartContractUID, db));
+            if (CheckKeptAgainstStoreForTests) CheckKeptAgainstStore(row, kept, vfxHeight, db);
+            if (budgeted || MatchCountedOutsidePass(vfxHeight, db))
+            {
+                // The vault's kept payments, counted for the vault's share once a pass (_chargedPayments), however often a node reads
+                // them in it. Outside a pass (an exit's own routes) each is counted, but nothing is held back (its exit is tried
+                // in full there).
+                var seenFrom = vfxHeight - BtcAttestRules.RememberedPaymentBlocks;
+                if (!budgeted || (_chargedPayments ??= new HashSet<string>(StringComparer.Ordinal)).Add($"{seenFrom}|{row.SmartContractUID}"))
+                    ChargePaymentsRead(row.SmartContractUID, SizeOf(set));
+                ChargeMatch(row.SmartContractUID, PinMatchCharge + OpenPaymentsCharge(row, kept, db));
+            }
+            if (!PaymentIndexOffForTests) return ClaimRememberedPaymentIndexed(row, kept, vfxHeight, db, ref figure);
             VaultPaymentRow? lastPassedOver = null;
-            foreach (var payment in PaymentsSeenSince(row.SmartContractUID, vfxHeight - BtcAttestRules.RememberedPaymentBlocks, db)
+            foreach (var payment in kept
                          .Where(p => p.ClaimedByRef == null && !p.Dropped)
                          .OrderBy(p => p.BitcoinHeight).ThenBy(p => p.Txid, StringComparer.Ordinal))
             {
+                PaymentsLookedAtForTests++;
                 if (!CouldPay(row, payment.Outputs)) { lastPassedOver = payment; continue; }
                 lastPassedOver = null;
                 ShareOfWaiting(row, LeftTheVault(row.SmartContractUID, payment.InputSats, payment.Outputs, db), vfxHeight, db, ref figure);
                 var paid = PaidOutput(row, payment.Outputs, payment.InputSats, vfxHeight, db);
-                if (paid == null) continue;
-                EndRowReads(); // the row is settled: what a retry pass kept is not read again
-                payment.ClaimedByRef = row.Ref;
-                BtcAttestStore.SavePayment(payment, db);
+                if (paid == null || !ClaimableNow(payment, row, vfxHeight, db)) continue;
                 var report = payment.ReportHash == null ? null : new Transaction { Hash = payment.ReportHash, Timestamp = payment.ReportTimestamp };
-                SettleByPayment(row, payment.Txid, payment.TxHex, payment.Inputs, payment.InputSats, payment.Outputs, paid, report, vfxHeight, db);
+                // The row is settled: what a retry pass kept of its vault is not read again (of other vaults, see SettleInPass).
+                SettleInPass(row, db, () =>
+                {
+                    ClaimKept(row, payment, paid, report, vfxHeight, db);
+                });
                 return true;
             }
             if (lastPassedOver != null)
                 ShareOfWaiting(row, LeftTheVault(row.SmartContractUID, lastPassedOver.InputSats, lastPassedOver.Outputs, db), vfxHeight, db, ref figure);
             return false;
+        }
+
+        /// <summary>
+        /// From Globals.WithdrawalMatchBudgetHeight: what matching one waiting row to the vault's kept payments counts for the block's
+        /// budget besides one for each open kept payment to its address (<see cref="OpenPaymentsTo"/>), the payments matching it may
+        /// go through one by one. The same on every node, whichever way a node finds the payment.
+        /// </summary>
+        public const int PinMatchCharge = 4;
+
+        /// <summary>Whether matching counts for the block's budget now: from the height, with the block's budget open, in a pass of its apply.</summary>
+        private static bool MatchBudgeted(long vfxHeight, LiteDatabase? db) =>
+            vfxHeight >= Globals.WithdrawalMatchBudgetHeight && vfxHeight >= Globals.CoinsInValueOrderHeight && vfxHeight >= Globals.VaultPinBudgetHeight
+            && _retryReads != null && _pinBudget is { } budget && budget.Height == vfxHeight && ReferenceEquals(budget.Db, db);
+
+        /// <summary>From Globals.WithdrawalMatchBudgetHeight, outside a pass with the block's budget open (an exit's own routes): matching counts, without holding back.</summary>
+        private static bool MatchCountedOutsidePass(long vfxHeight, LiteDatabase? db) =>
+            vfxHeight >= Globals.WithdrawalMatchBudgetHeight && vfxHeight >= Globals.CoinsInValueOrderHeight && vfxHeight >= Globals.VaultPinBudgetHeight
+            && _retryReads == null && _pinBudget is { } budget && budget.Height == vfxHeight && ReferenceEquals(budget.Db, db);
+
+        /// <summary>
+        /// Whether a waiting row is held back before it is matched to the vault's kept payments (from Globals.WithdrawalMatchBudgetHeight,
+        /// the block's budget spent): it waits with <see cref="PinBudgetWaitingReason"/> and is tried first at the next block's start.
+        /// </summary>
+        private static bool MatchHeldBack(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db) =>
+            MatchBudgeted(vfxHeight, db) && MatchSpent(row.SmartContractUID, vfxHeight, db) && BtcAttestRules.PaysByDestination(vfxHeight)
+            && row.State == VaultWithdrawalState.Waiting && !row.IsSweep && !string.IsNullOrEmpty(row.DestinationScriptHex)
+            || HeldForVaultTurn(row, vfxHeight, db); // a large vault's row without a standing mark: at its vault's turn
+
+        /// <summary>
+        /// A waiting row takes a kept payment that pays it: the payment is claimed by it and settles it. One matched as a view
+        /// (KeptPaymentsCache) is read whole again first: what is written, and what the settlement records, is the payment whole.
+        /// </summary>
+        private static void ClaimKept(VaultWithdrawalRow row, VaultPaymentRow payment, BtcTxOutput paid, Transaction? report, long vfxHeight, LiteDatabase? db)
+        {
+            var whole = payment;
+            if (payment.IsMatchingView)
+            {
+                whole = BtcAttestStore.Payment(payment.Txid, payment.SmartContractUID, db)
+                    ?? throw new System.IO.IOException($"Kept payment {payment.Id} matched to withdrawal {row.Ref} is gone from the store.");
+                paid = KeptPaymentsCache.WholeOutputOf(payment, whole, paid);
+            }
+            whole.ClaimedByRef = row.Ref;
+            // Read whole from the store just now when matched as a view; otherwise as read: its sizes and when it was seen are as stored.
+            BtcAttestStore.SavePayment(whole, db, payment.IsMatchingView ? new BtcAttestStore.PaymentWas(false, whole.SeenAtVfxHeight) : null);
+            if (payment.IsMatchingView)
+            {
+                // SavePayment charges the growth against the old reference. Then update the pass's view and any detached copy.
+                payment.ClaimedByRef = row.Ref;
+                KeptPaymentsCache.NoteClaimed(payment);
+            }
+            SettleByPayment(row, whole.Txid, whole.TxHex, whole.Inputs, whole.InputSats, whole.Outputs, paid, report, vfxHeight, db);
+        }
+
+        /// <summary>
+        /// What reading a vault's kept payments counts for the vault's share of the block's budget (<see cref="ChargeMatch"/>): one for
+        /// each payment, and one for each <see cref="OutputsPerUnit"/> items (outputs, coins and extra script bytes), however
+        /// many. A read larger than the share spends it, and the vault's rows after it wait for the next block (MatchHeldBack);
+        /// another vault's rows are not held back by it.
+        /// </summary>
+        private static int SizeOf(KeptPaymentsCache.KeptSet kept) =>
+            (int)Math.Min(kept.PaymentCount + (kept.Items + OutputsPerUnit - 1) / OutputsPerUnit, int.MaxValue); // as read whole
+
+        /// <summary>
+        /// How many outputs (or coins) of kept payments read count as one unit of the block's budget (<see cref="SizeOf"/>). Measured in
+        /// a Release build with nothing kept in memory, a vault's kept payments are read from the store at about 2.5 µs an output: at
+        /// 16 outputs a unit, the block's whole budget stands for about 800,000 outputs, some 2 s of reads, when every vault's read is
+        /// within its share. A vault's read larger than its share is still made once in the block (its first row is tried in full).
+        /// </summary>
+        public const int OutputsPerUnit = 16;
+
+        /// <summary>The open kept payments that pay the row's destination at least dust: what the budget counts for matching it.</summary>
+        private static int OpenPaymentsTo(VaultWithdrawalRow row, List<VaultPaymentRow> kept, LiteDatabase? db)
+        {
+            if (PaymentIndexOffForTests) return kept.Count(p => p.ClaimedByRef == null && !p.Dropped && CouldPay(row, p.Outputs));
+            return IndexOf(kept, RetryReadsOf(row.SmartContractUID, db)).OpenTo(row.DestinationScriptHex!);
+        }
+
+        /// <summary>
+        /// The vault's kept payments in the order a row is matched to them (Bitcoin height, then transaction), and those of each
+        /// destination they pay at least dust (<see cref="PaymentOutputs"/>): worked out once for the list read (once per pass).
+        /// </summary>
+        /// <summary>
+        /// The kept payments put by destination (<see cref="KeptPaymentsByDestination"/>) for <paramref name="kept"/>: the pass's, or the
+        /// one made for this same list while no kept payment has been written since (KeptPaymentsCache.WritesVersion), or made now. A
+        /// block's matching gets one list a vault (KeptPaymentsCache), so the rows closed at a vault's turn, each a write that starts
+        /// the pass's reads again, put its payments by destination once, not once a row. Every claim through it is a write, after
+        /// which it is made again; what it answers is what one made now answers.
+        /// </summary>
+        private static KeptPaymentsByDestination IndexOf(List<VaultPaymentRow> kept, VaultReads? reads)
+        {
+            if (reads?.PaymentsByDestination is { } known && ReferenceEquals(known.Source, kept)) return known;
+            var version = KeptPaymentsCache.WritesVersion;
+            var indexes = _indexes ??= new System.Runtime.CompilerServices.ConditionalWeakTable<List<VaultPaymentRow>, KeptPaymentsByDestination>();
+            if (!indexes.TryGetValue(kept, out var index) || index.Version != version)
+            {
+                index = KeptPaymentsByDestination.Of(kept);
+                index.Version = version;
+                indexes.AddOrUpdate(kept, index);
+                IndexBuildsForTests++;
+            }
+            if (reads != null) reads.PaymentsByDestination = index;
+            return index;
+        }
+
+        /// <summary>Of this thread (what is made is filled in as it is asked), held weakly by the list.</summary>
+        [ThreadStatic] private static System.Runtime.CompilerServices.ConditionalWeakTable<List<VaultPaymentRow>, KeptPaymentsByDestination>? _indexes;
+
+        /// <summary>Tests only: how many times kept payments were put by destination, on this thread.</summary>
+        [ThreadStatic] internal static long IndexBuildsForTests;
+
+        private sealed class KeptPaymentsByDestination
+        {
+            public long Version;
+            public IReadOnlyList<VaultPaymentRow> Source = Array.Empty<VaultPaymentRow>();
+            public List<VaultPaymentRow> Ordered = new();
+            public Dictionary<string, List<int>> ByDestination = new(StringComparer.OrdinalIgnoreCase);
+
+            public static KeptPaymentsByDestination Of(List<VaultPaymentRow> kept)
+            {
+                var made = new KeptPaymentsByDestination { Source = kept };
+                made.Ordered = kept.Where(p => p.ClaimedByRef == null && !p.Dropped).OrderBy(p => p.BitcoinHeight).ThenBy(p => p.Txid, StringComparer.Ordinal).ToList();
+                for (var i = 0; i < made.Ordered.Count; i++)
+                {
+                    var payment = made.Ordered[i];
+                    if (payment.Outputs == null || payment.Outputs.Count == 0) continue;
+                    foreach (var destination in PaymentOutputs.Of(payment.Outputs, payment.InputSats).Destinations)
+                    {
+                        if (!made.ByDestination.TryGetValue(destination, out var at)) made.ByDestination[destination] = at = new List<int>();
+                        at.Add(i);
+                    }
+                }
+                return made;
+            }
+
+            private readonly Dictionary<string, AmountsAt> _amounts = new(StringComparer.OrdinalIgnoreCase);
+            private readonly Dictionary<string, int> _claimedTo = new(StringComparer.OrdinalIgnoreCase);
+
+            /// <summary>The open payments that pay <paramref name="destination"/> at least dust: those put here, less those claimed since through it.</summary>
+            public int OpenTo(string destination) =>
+                (ByDestination.TryGetValue(destination, out var at) ? at.Count : 0) - _claimedTo.GetValueOrDefault(destination);
+
+            /// <summary>A payment put here was claimed (every claim in a pass goes through here: <see cref="ClaimRememberedPayment"/>).</summary>
+            public void Claimed(VaultPaymentRow payment)
+            {
+                if (payment.Outputs == null || payment.Outputs.Count == 0) return;
+                foreach (var destination in PaymentOutputs.Of(payment.Outputs, payment.InputSats).Destinations)
+                    _claimedTo[destination] = _claimedTo.GetValueOrDefault(destination) + 1;
+            }
+
+            /// <summary>What the payments to one destination pay it (<see cref="AmountsAt"/>), worked out the first time it is asked.</summary>
+            public AmountsAt AmountsTo(string destination)
+            {
+                if (_amounts.TryGetValue(destination, out var known)) return known;
+                return _amounts[destination] = AmountsAt.Of(this, destination);
+            }
+        }
+
+        /// <summary>
+        /// The outputs the kept payments pay one destination at least dust with, by amount paid (the output and the payment's fee,
+        /// what <see cref="PaidOutput"/> holds against a row's amount), and for any range of amounts the first payment, in matching
+        /// order, that pays one in it. A payment with a fee that cannot be read pays nobody and is left out. A payment found claimed
+        /// since is taken out.
+        /// </summary>
+        private sealed class AmountsAt
+        {
+            private long[] _amount = Array.Empty<long>();
+            private int[] _payment = Array.Empty<int>();
+            private int[] _tree = Array.Empty<int>(); // the least payment of each span of amounts
+            private int _size;
+            private readonly Dictionary<int, List<int>> _ofPayment = new();
+
+            public static AmountsAt Of(KeptPaymentsByDestination kept, string destination)
+            {
+                var made = new AmountsAt();
+                var points = new List<(long Amount, int Payment)>();
+                if (kept.ByDestination.TryGetValue(destination, out var positions))
+                    foreach (var at in positions)
+                    {
+                        var payment = kept.Ordered[at];
+                        foreach (var (amount, _) in PaymentOutputs.Of(payment.Outputs, payment.InputSats).AmountsTo(destination)) points.Add((amount, at));
+                    }
+                points.Sort((a, b) => a.Amount != b.Amount ? a.Amount.CompareTo(b.Amount) : a.Payment.CompareTo(b.Payment));
+                made._amount = points.Select(p => p.Amount).ToArray();
+                made._payment = points.Select(p => p.Payment).ToArray();
+                for (var i = 0; i < points.Count; i++)
+                {
+                    if (!made._ofPayment.TryGetValue(points[i].Payment, out var list)) made._ofPayment[points[i].Payment] = list = new List<int>();
+                    list.Add(i);
+                }
+                made._size = 1;
+                while (made._size < Math.Max(1, points.Count)) made._size <<= 1;
+                made._tree = Enumerable.Repeat(int.MaxValue, 2 * made._size).ToArray();
+                for (var i = 0; i < points.Count; i++) made._tree[made._size + i] = points[i].Payment;
+                for (var i = made._size - 1; i > 0; i--) made._tree[i] = Math.Min(made._tree[2 * i], made._tree[2 * i + 1]);
+                return made;
+            }
+
+            /// <summary>The first payment that pays an amount from <paramref name="lowest"/> to <paramref name="highest"/>, or -1.</summary>
+            public int FirstPaying(long lowest, long highest)
+            {
+                int from = LowerBound(lowest), to = LowerBound(highest == long.MaxValue ? long.MaxValue : highest + 1); // [from, to)
+                var best = int.MaxValue;
+                for (int l = from + _size, r = to + _size; l < r; l >>= 1, r >>= 1)
+                {
+                    if ((l & 1) == 1) best = Math.Min(best, _tree[l++]);
+                    if ((r & 1) == 1) best = Math.Min(best, _tree[--r]);
+                }
+                return best == int.MaxValue ? -1 : best;
+            }
+
+            /// <summary>A payment claimed since: none of its amounts is found again.</summary>
+            public void TakeOut(int payment)
+            {
+                if (!_ofPayment.Remove(payment, out var points)) return;
+                foreach (var point in points)
+                    for (var i = point + _size; i > 0; i >>= 1)
+                        _tree[i] = i >= _size ? int.MaxValue : Math.Min(_tree[2 * i], _tree[2 * i + 1]);
+            }
+
+            private int LowerBound(long amount)
+            {
+                int from = 0, to = _amount.Length;
+                while (from < to)
+                {
+                    var middle = (from + to) / 2;
+                    if (_amount[middle] < amount) from = middle + 1; else to = middle;
+                }
+                return from;
+            }
+        }
+
+        /// <summary>
+        /// <see cref="ClaimRememberedPayment"/> on the vault's kept payments put by destination once (<see cref="KeptPaymentsByDestination"/>):
+        /// only those that pay the row's destination are matched to it, in the same order, and its share is worked out against each
+        /// as before; one that pays its destination nothing was passed over with no work, but for its share when it is the last
+        /// of all, which is worked out against it as before. Matched to every kept payment and each of its outputs, every waiting
+        /// request cost the vault's payments times their outputs at every retry. Not counted for the block's budget, as before.
+        /// </summary>
+        private static bool ClaimRememberedPaymentIndexed(VaultWithdrawalRow row, List<VaultPaymentRow> kept, long vfxHeight, LiteDatabase? db, ref VaultShortfall? figure)
+        {
+            var reads = RetryReadsOf(row.SmartContractUID, db);
+            var index = IndexOf(kept, reads);
+            static bool Open(VaultPaymentRow p) => p.ClaimedByRef == null && !p.Dropped;
+            if (!PaymentAmountsOffForTests && ClaimByAmount(row, index, vfxHeight, db, ref figure) is { } byAmount) return byAmount;
+            if (index.ByDestination.TryGetValue(row.DestinationScriptHex!, out var positions))
+                foreach (var at in positions)
+                {
+                    var payment = index.Ordered[at];
+                    if (!Open(payment)) continue;
+                    PaymentsLookedAtForTests++;
+                    var outputs = PaymentOutputs.Of(payment.Outputs!, payment.InputSats);
+                    ShareOfWaiting(row, outputs.LeftTheVault(payment.Outputs!, OwnScriptsOf(row.SmartContractUID, db)), vfxHeight, db, ref figure);
+                    var paid = outputs.Paid(row, payment.Outputs!, vfxHeight, db, null);
+                    if (paid == null) continue;
+                    if (!ClaimableNow(payment, row, vfxHeight, db)) { index.Claimed(payment); continue; }
+                    var report = payment.ReportHash == null ? null : new Transaction { Hash = payment.ReportHash, Timestamp = payment.ReportTimestamp };
+                    index.Claimed(payment);
+                    SettleInPass(row, db, () =>
+                    {
+                        ClaimKept(row, payment, paid, report, vfxHeight, db);
+                    });
+                    return true;
+                }
+            // The share the row is left with is the one the last payment gives it: worked out already when that one pays its destination.
+            var last = index.Ordered.LastOrDefault(Open);
+            if (last != null && !PaymentOutputs.Of(last.Outputs ?? new List<BtcTxOutput>(), last.InputSats).CouldPay(row))
+                ShareOfWaiting(row, LeftTheVault(row.SmartContractUID, last.InputSats, last.Outputs, db), vfxHeight, db, ref figure);
+            return false;
+        }
+
+        /// <summary>
+        /// Tests only: every answer of <see cref="ClaimByAmount"/> is compared with going through the payments one by one, each with
+        /// the share it gives the row and output by output, as before; the row is left as it was. Never on a node.
+        /// </summary>
+        internal static bool CheckClaimByAmountForTests;
+        internal static int ClaimByAmountChecksForTests;
+        internal static readonly List<string> ClaimByAmountMismatchesForTests = new();
+
+        private static void CheckClaimByAmount(VaultWithdrawalRow row, KeptPaymentsByDestination index, long vfxHeight, LiteDatabase? db, VaultPaymentRow? chose, BtcTxOutput? output)
+        {
+            var share = row.ShortfallShareSats;
+            VaultShortfall? figure = null;
+            (VaultPaymentRow Payment, BtcTxOutput Output)? first = null;
+            try
+            {
+                foreach (var payment in index.Ordered.Where(p => p.ClaimedByRef == null && !p.Dropped))
+                {
+                    if (!CouldPay(row, payment.Outputs)) continue;
+                    ShareOfWaiting(row, LeftTheVault(row.SmartContractUID, payment.InputSats, payment.Outputs, db), vfxHeight, db, ref figure);
+                    var paid = OutputByOutput(row, payment.Outputs, payment.InputSats, vfxHeight, db);
+                    if (paid != null) { first = (payment, paid); break; }
+                }
+            }
+            finally { row.ShortfallShareSats = share; }
+            ClaimByAmountChecksForTests++;
+            if (!ReferenceEquals(first?.Payment, chose) || !ReferenceEquals(first?.Output, output))
+                ClaimByAmountMismatchesForTests.Add($"{row.Ref}: by amount {chose?.Txid}/{output?.Sats}, one by one {first?.Payment.Txid}/{first?.Output.Sats}");
+        }
+
+        /// <summary>
+        /// Tests only: the first kept payment of the row's vault in the window (read from the store) that would settle it now, as
+        /// matching one by one finds it, the row left as it was; null when none would. Never on a node.
+        /// </summary>
+        internal static string? KeptPaymentThatPaysForTests(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db = null)
+        {
+            if (!BtcAttestRules.PaysByDestination(vfxHeight) || row.State != VaultWithdrawalState.Waiting || row.IsSweep || string.IsNullOrEmpty(row.DestinationScriptHex)) return null;
+            var share = row.ShortfallShareSats;
+            VaultShortfall? figure = null;
+            try
+            {
+                foreach (var payment in BtcAttestStore.PaymentsOfSeenSince(row.SmartContractUID, vfxHeight - BtcAttestRules.RememberedPaymentBlocks, db)
+                             .Where(p => p.ClaimedByRef == null && !p.Dropped).OrderBy(p => p.BitcoinHeight).ThenBy(p => p.Txid, StringComparer.Ordinal))
+                {
+                    if (!CouldPay(row, payment.Outputs)) continue;
+                    ShareOfWaiting(row, LeftTheVault(row.SmartContractUID, payment.InputSats, payment.Outputs, db), vfxHeight, db, ref figure);
+                    if (OutputByOutput(row, payment.Outputs, payment.InputSats, vfxHeight, db) != null) return payment.Txid;
+                }
+            }
+            finally { row.ShortfallShareSats = share; }
+            return null;
+        }
+
+        /// <summary>
+        /// Tests only: every time a row is matched, the views it is matched on are compared with those a read of the store gives now (a
+        /// node with nothing kept in memory), field for field. Never on a node.
+        /// </summary>
+        internal static bool CheckKeptAgainstStoreForTests;
+        internal static long KeptChecksForTests;
+        internal static readonly List<string> KeptMismatchesForTests = new();
+
+        private static void CheckKeptAgainstStore(VaultWithdrawalRow row, List<VaultPaymentRow> kept, long vfxHeight, LiteDatabase? db)
+        {
+            static string Text(IEnumerable<VaultPaymentRow> views) => string.Join("\n", views.Select(p =>
+                $"{p.Id}|{p.InputSats}|{p.BitcoinHeight}|{p.SeenAtVfxHeight}|{p.ClaimedByRef}|{p.Dropped}|{p.WholeOutputCount}|{p.WholeInputCount}|{string.Join(",", p.WholePlaces ?? Array.Empty<int>())}|"
+                + string.Join(",", p.Outputs.Select(o => $"{o.Sats}:{o.ScriptHex}"))));
+            var off = KeptPaymentsCache.OffForTests;
+            KeptPaymentsCache.OffForTests = true;
+            try
+            {
+                var cold = KeptPaymentsCache.Reduced(KeptPaymentsCache.PackedSeenSince(row.SmartContractUID, vfxHeight - BtcAttestRules.RememberedPaymentBlocks, vfxHeight, db),
+                    row.DestinationScriptHex!, OwnScriptsOf(row.SmartContractUID, db));
+                KeptChecksForTests++;
+                if (Text(cold) != Text(kept)) KeptMismatchesForTests.Add($"{row.Ref} at {vfxHeight}: {kept.Count} kept, {cold.Count} read");
+            }
+            finally { KeptPaymentsCache.OffForTests = off; }
+        }
+
+        /// <summary>Tests only: <see cref="PaidOutput"/> output by output, as before it was worked out once for the outputs.</summary>
+        private static BtcTxOutput? OutputByOutput(VaultWithdrawalRow row, IReadOnlyList<BtcTxOutput> outputs, long inputSats, long vfxHeight, LiteDatabase? db)
+        {
+            var off = PaymentIndexOffForTests;
+            PaymentIndexOffForTests = true;
+            try { return PaidOutput(row, outputs, inputSats, vfxHeight, db); }
+            finally { PaymentIndexOffForTests = off; }
+        }
+
+        /// <summary>Tests only: kept payments are matched one by one to a row, as before they were looked up by amount (<see cref="ClaimByAmount"/>).</summary>
+        internal static bool PaymentAmountsOffForTests;
+        /// <summary>Tests only: kept payments looked at for a row, rows a report's payment was matched to, and rows matched under the budget, on this thread.</summary>
+        [ThreadStatic] internal static long PaymentsLookedAtForTests, RowsMatchedForTests, RowsOfferedForTests, ClaimsMatchedForTests, RowsWalkedForTests;
+
+        /// <summary>
+        /// <see cref="ClaimRememberedPaymentIndexed"/> without going through the payments one by one, when nothing the row is
+        /// matched with depends on the payment: its share of the vault's shortfall is the same against every payment (the vault
+        /// is not short, or no share is worked out), and nothing its own transactions pay bounds it (<see cref="PayoutFloor"/> is
+        /// 0). Then a payment pays it when one of its outputs to the row's destination, with its fee, pays an amount from what it
+        /// is paid less dust to what it is owed: the first such payment in matching order is found by amount (<see cref="AmountsAt"/>),
+        /// and the output it pays with is the one <see cref="PaidOutput"/> gives. Its share is the one every payment gives it, as
+        /// the last one looked at left it. Null when it does not apply, and the payments are gone through one by one as before.
+        /// Matched one by one, a vault's requests to one address cost its kept payments to that address each, at every retry and at
+        /// every block's start for those the budget held back.
+        /// </summary>
+        private static bool? ClaimByAmount(VaultWithdrawalRow row, KeptPaymentsByDestination index, long vfxHeight, LiteDatabase? db, ref VaultShortfall? figure)
+        {
+            if (PayoutFloor(row, vfxHeight) != 0) return null;
+            static bool Open(VaultPaymentRow p) => p.ClaimedByRef == null && !p.Dropped;
+            var last = index.Ordered.LastOrDefault(Open);
+            if (last == null) return false; // no payment to match it to: nothing is worked out, as before
+            var shared = vfxHeight >= Globals.VaultShortfallSharedFromStartHeight && row.State == VaultWithdrawalState.Waiting && !row.IsSweep;
+            if (shared)
+            {
+                figure ??= ShortfallOf(row.SmartContractUID, vfxHeight, db);
+                if (figure.Value.Owner is decimal owner && owner < 0M) return null; // short: its share depends on what each payment left the vault
+                ShareOfWaiting(row, 0, vfxHeight, db, ref figure); // the same against every payment
+            }
+            if (!index.ByDestination.ContainsKey(row.DestinationScriptHex!) || PaysOwnVault(row, row.DestinationScriptHex, vfxHeight, db, null))
+            {
+                if (CheckClaimByAmountForTests) CheckClaimByAmount(row, index, vfxHeight, db, null, null);
+                return false;
+            }
+            var amounts = index.AmountsTo(row.DestinationScriptHex!);
+            while (true)
+            {
+                PaymentsLookedAtForTests++;
+                var at = amounts.FirstPaying(PayableSats(row) - BtcCanonicalWithdrawal.DustSats, OwedSats(row));
+                if (at < 0)
+                {
+                    if (CheckClaimByAmountForTests) CheckClaimByAmount(row, index, vfxHeight, db, null, null);
+                    return false;
+                }
+                var payment = index.Ordered[at];
+                if (!Open(payment)) { amounts.TakeOut(at); continue; } // claimed since it was put here
+                var paid = PaymentOutputs.Of(payment.Outputs, payment.InputSats).Paid(row, payment.Outputs, vfxHeight, db, null);
+                if (paid == null) return null; // never so; gone through one by one if it were
+                if (CheckClaimByAmountForTests) CheckClaimByAmount(row, index, vfxHeight, db, payment, paid);
+                if (!ClaimableNow(payment, row, vfxHeight, db)) { index.Claimed(payment); amounts.TakeOut(at); continue; }
+                var report = payment.ReportHash == null ? null : new Transaction { Hash = payment.ReportHash, Timestamp = payment.ReportTimestamp };
+                index.Claimed(payment);
+                SettleInPass(row, db, () =>
+                {
+                    ClaimKept(row, payment, paid, report, vfxHeight, db);
+                });
+                amounts.TakeOut(at);
+                return true;
+            }
         }
 
         /// <summary>
@@ -215,13 +1410,27 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return false;
             row.ShortfallShareSats = ShareLeftUnpaid(row, vfxHeight, db);
             var paid = PaidOutput(row, payment.Outputs, payment.InputSats, vfxHeight, db);
-            if (paid == null) return false;
-            payment.ClaimedByRef = row.Ref;
-            BtcAttestStore.SavePayment(payment, db);
+            if (paid == null || !ClaimableNow(payment, row, vfxHeight, db)) return false;
             var report = payment.ReportHash == null ? null : new Transaction { Hash = payment.ReportHash, Timestamp = payment.ReportTimestamp };
-            SettleByPayment(row, payment.Txid, payment.TxHex, payment.Inputs, payment.InputSats, payment.Outputs, paid, report, vfxHeight, db);
+            ClaimKept(row, payment, paid, report, vfxHeight, db);
             return true;
         }
+
+        /// <summary>
+        /// From Globals.WithdrawalMatchBudgetHeight, right before a kept payment is claimed for a row: its row read from the store, once, by
+        /// id. One claimed by another row or dropped is not claimed, whatever the copy that offered it says (a view, a part's packing, a
+        /// read kept for a pass). Below the height as before.
+        /// </summary>
+        private static bool ClaimableNow(VaultPaymentRow payment, VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db)
+        {
+            ClaimingForTests?.Invoke(payment, row, db);
+            if (vfxHeight < Globals.WithdrawalMatchBudgetHeight || LargeRuleOffForTests == "claimRead") return true;
+            var stored = BtcAttestStore.Payment(payment.Txid, payment.SmartContractUID, db);
+            return stored is { Dropped: false } && (stored.ClaimedByRef == null || string.Equals(stored.ClaimedByRef, row.Ref, StringComparison.Ordinal));
+        }
+
+        /// <summary>Tests only: told of each claim as it is about to be made, before the store is read for it.</summary>
+        internal static Action<VaultPaymentRow, VaultWithdrawalRow, LiteDatabase?>? ClaimingForTests;
 
         /// <summary>
         /// A Bitcoin rewind to <paramref name="bitcoinHeight"/>: a kept payment confirmed above it is no longer on Bitcoin. It is
@@ -233,7 +1442,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             foreach (var payment in BtcAttestStore.PaymentsConfirmedAbove(bitcoinHeight, db).OrderBy(p => p.Id, StringComparer.Ordinal))
             {
                 payment.Dropped = true;
-                BtcAttestStore.SavePayment(payment, db);
+                BtcAttestStore.SavePayment(payment, db, new BtcAttestStore.PaymentWas(false, payment.SeenAtVfxHeight)); // read just now
             }
         }
 
@@ -263,6 +1472,38 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
+        /// What a transaction paid back to its vault, besides the output that paid the row: the outputs whose script is a key of the
+        /// vault (its key row is the vault's). Each script is looked up once, however many outputs pay it, and only one among the
+        /// vault's key scripts (those a pass or the report being applied has, no key being written meanwhile, or read once for it):
+        /// each output was looked up one by one. The same sum.
+        /// </summary>
+        private static long ChangeToItsVault(string vault, IReadOnlyList<BtcTxOutput> outputs, BtcTxOutput paid, LiteDatabase? db) =>
+            ChangeToItsVault(vault, outputs, paid, db, out _);
+
+        /// <summary>The same, and how many key scripts were looked up for it (a settlement counts them: one each).</summary>
+        private static long ChangeToItsVault(string vault, IReadOnlyList<BtcTxOutput> outputs, BtcTxOutput paid, LiteDatabase? db, out int lookups)
+        {
+            lookups = 0;
+            // Outside a pass and a report (an exit's own routes) the vault's keys are read once for it (OwnScriptsOf).
+            var known = string.IsNullOrEmpty(vault) ? null : OwnScriptsOf(vault, db);
+            var ofVault = new Dictionary<string, bool>(StringComparer.Ordinal);
+            long change = 0;
+            foreach (var output in outputs)
+            {
+                if (output == paid) continue;
+                var script = output.ScriptHex ?? "";
+                if (!ofVault.TryGetValue(script, out var isOfVault))
+                {
+                    var candidate = known == null || known.Contains(script);
+                    if (candidate) lookups++;
+                    ofVault[script] = isOfVault = candidate && BtcAttestStore.ScriptRow(output.ScriptHex, db)?.SmartContractUID == vault;
+                }
+                if (isOfVault) change += output.Sats;
+            }
+            return change;
+        }
+
+        /// <summary>
         /// Settles a row by a transaction state had not fixed for it. The transaction goes on the row as a pin and the row is
         /// written as a holder of the coins it spent (Spent already), so that <see cref="TakeBack"/> reopens the row should
         /// Bitcoin drop the transaction's block, exactly as for a fixed transaction.
@@ -270,7 +1511,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static void SettleByPayment(VaultWithdrawalRow row, string txid, string txHex, List<string> inputs, long inputSats, IReadOnlyList<BtcTxOutput> outputs, BtcTxOutput paid,
             Transaction? report, long vfxHeight, LiteDatabase? db)
         {
-            var change = outputs.Where(o => o != paid && BtcAttestStore.ScriptRow(o.ScriptHex, db)?.SmartContractUID == row.SmartContractUID).Sum(o => o.Sats);
+            var change = ChangeToItsVault(row.SmartContractUID, outputs, paid, db, out var lookups);
+            ChargeSettlement(inputs.Count, vfxHeight, db, lookups); // from Globals.WithdrawalMatchBudgetHeight, the key look-ups too
             row.Pins.Add(new VaultPin
             {
                 Txid = txid, TxHex = txHex, Inputs = inputs, DestinationSats = paid.Sats, ChangeSats = change, FeeSats = inputSats - outputs.Sum(o => o.Sats),

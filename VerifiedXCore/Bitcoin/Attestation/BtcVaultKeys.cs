@@ -280,7 +280,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             private string? Judge(string scUID)
             {
-                var key = BtcAttestStore.ScriptRowForVault(scUID, _db);
+                var key = _db == null ? VaultKeyCheckReads.CurrentKey(scUID) : BtcAttestStore.ScriptRowForVault(scUID, _db); // once per vault in a check
                 if (key == null) return null;
                 var healthy = key.HealthyHolders;
                 if (_countsAtThisBlock && HealthyHoldersWith(key, () => _count ??= new HealthCount(_atHeight, _db), _atHeight) is { } counted)
@@ -742,7 +742,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static long StrandedSats(string? scUID, Func<VaultCoinRow, bool>? counts, LiteDatabase? db)
         {
             if (string.IsNullOrEmpty(scUID)) return 0;
-            var stranded = BtcAttestStore.ScriptRowsForVault(scUID, db).Where(r => r.StrandedSinceVfxHeight > 0).ToList();
+            // Once per vault in a check of transactions or a block's apply (VaultKeyCheckReads), on the node's own store.
+            var stranded = (db == null ? VaultKeyCheckReads.Rows(scUID) : BtcAttestStore.ScriptRowsForVault(scUID, db)).Where(r => r.StrandedSinceVfxHeight > 0).ToList();
             return stranded.Count == 0 ? 0 : HeldByKey(scUID, stranded, db, counts).Values.Sum();
         }
 
@@ -810,11 +811,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// it needs to sign at the last look. A withdrawal requested then would hold its requester's vBTC for a
         /// transaction nobody can sign. Null when the key can sign (or has not been looked at yet).
         /// </summary>
-        public static string? CannotSignRefusal(string? scUID, LiteDatabase? db = null)
-        {
-            var key = BtcAttestStore.ScriptRowForVault(scUID, db);
-            return key == null ? null : CannotSignWith(scUID, key, key.HealthyHolders);
-        }
+        public static string? CannotSignRefusal(string? scUID, LiteDatabase? db = null) =>
+            CannotSignRefusalOf(scUID, BtcAttestStore.ScriptRowForVault(scUID, db));
+
+        /// <summary><see cref="CannotSignRefusal(string?, LiteDatabase?)"/> on the vault's current key row, already read.</summary>
+        internal static string? CannotSignRefusalOf(string? scUID, VaultDepositScriptRow? key) =>
+            key == null ? null : CannotSignWith(scUID, key, key.HealthyHolders);
 
         /// <summary>
         /// <see cref="CannotSignRefusal(string?, LiteDatabase?)"/> for a transaction of the block at <paramref name="atHeight"/>

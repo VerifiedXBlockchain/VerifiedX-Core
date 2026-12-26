@@ -113,7 +113,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static (string Code, string Address)? CodeOf(string? scUID, long height)
         {
             var from = Globals.ContractTextReadCountHeight;
-            if (height < from || Globals.StoredReadBudgetHeight >= from || BtcAttestStore.ScriptRowsForVault(scUID).FirstOrDefault() is not { } made
+            if (height < from || Globals.StoredReadBudgetHeight >= from || VaultKeyCheckReads.Rows(scUID).FirstOrDefault() is not { } made
                 || made.CreatedAtVfxHeight < Globals.StoredReadBudgetHeight || made.CreatedAtVfxHeight >= from) return null;
             return (SmartContractStateTrei.GetSmartContractHeader(scUID!)?.ContractData ?? "", made.DepositAddress);
         }

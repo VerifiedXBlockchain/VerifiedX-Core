@@ -178,9 +178,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         // ── A withdrawal ────────────────────────────────────────────────────────────────────────────────────
 
         /// <summary>One withdrawal's row for a watched vault, or null when there is none (the vault is not watched, or the request is unknown there).</summary>
-        /// <summary>Whether a withdrawal on a watched vault can still be cancelled: only while no Bitcoin transaction is fixed for it.</summary>
+        /// <summary>
+        /// Whether a withdrawal on a watched vault can still be cancelled: only while no Bitcoin transaction is fixed for it, once
+        /// (a held one's cancel is taken and closes it at its vault's turn: VaultWithdrawalRow.CancelRequestedAtVfxHeight).
+        /// </summary>
         public static bool CanCancel(string? scUID, string? requestHash) =>
-            Row(scUID, requestHash) is { } row && row.State == VaultWithdrawalState.Waiting && !row.IsBridgeExit;
+            Row(scUID, requestHash) is { } row && row.State == VaultWithdrawalState.Waiting && !row.IsBridgeExit && !row.IsSweep && row.CancelRequestedAtVfxHeight == null;
+
+        /// <summary>The height a cancellation sent now is judged at: the next block's.</summary>
+        private static long NextHeight => (Globals.LastBlock?.Height ?? 0) + 1;
 
         public static VaultWithdrawalRow? Row(string? scUID, string? requestHash) =>
             string.IsNullOrEmpty(requestHash) ? null : BtcAttestStore.Withdrawal(BtcWithdrawals.RefOf(requestHash, Stored(scUID)));
@@ -246,7 +252,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 BitcoinTxid = row.SettledTxid ?? says.NewestTxid,
                 row.SettledTxid,
                 ClosedAtVfxHeight = open ? (long?)null : row.ClosedAtVfxHeight,
-                CanCancel = row.State == VaultWithdrawalState.Waiting && !row.IsBridgeExit && !row.IsSweep,
+                CanCancel = row.State == VaultWithdrawalState.Waiting && !row.IsBridgeExit && !row.IsSweep && row.CancelRequestedAtVfxHeight == null,
+                // Held back by its block's budget: tried again at its vault's turn among the held rows.
+                HeldBack = NextHeight >= Globals.WithdrawalMatchBudgetHeight && BtcWithdrawals.HeldSince(row) != null,
+                // Its requester's cancel is taken: it is closed at its vault's turn, settled if Bitcoin shows a payment of it, else refunded.
+                CancelTaken = row.State == VaultWithdrawalState.Waiting && row.CancelRequestedAtVfxHeight != null,
                 CanRaiseFee = pinned && BtcWithdrawals.HasRoomForPayment(says) && !says.LiveRelease,
                 // The requester may give a pinned withdrawal up: its coins are sent back to the vault, and it is refunded less that Bitcoin fee.
                 CanRelease = pinned && BtcWithdrawals.HasRoomForRelease(says),
@@ -278,11 +288,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var what = row.IsBridgeExit ? "This part of the bridge exit" : row.IsSweep ? "This move of the vault's coins to its new key" : "This withdrawal";
             switch (row.State)
             {
+                case VaultWithdrawalState.Waiting when !row.IsBridgeExit && row.CancelRequestedAtVfxHeight != null:
+                    return $"{what} was cancelled by its requester while its block's budget held it back. It is closed at its vault's turn among the held withdrawals, a block or a few later: paid by the payment if Bitcoin already shows one for it, and then not refunded; otherwise its vBTC is returned in full. Nothing more is fixed for it.";
                 case VaultWithdrawalState.Waiting:
                     return $"{what} is waiting for its Bitcoin transaction to be fixed ({row.WaitingReason ?? "the vault's coins"}). That happens by itself as soon as the vault's coins allow. "
                         + (row.IsBridgeExit
-                            ? $"If the exit cannot be fixed by block {BtcWithdrawals.ExpiresAtVfxHeight(row)} it is failed, its locks are restored and it is made again."
-                            : $"If it cannot be fixed by block {BtcWithdrawals.ExpiresAtVfxHeight(row)} it is closed and the vBTC returned. Until then its requester can cancel it.");
+                            ? row.CancelRequestedAtVfxHeight != null
+                                ? "Its holder has cancelled the exit while a part of it was held back: the exit is closed at its turn, each part matched first to the payments Bitcoin shows. With none paid the exit is cancelled and the burn refunded. A part paid is settled, and the exit is paying: the parts not paid are refunded part by part to the exit's burner on Base, or, with no burner recorded, fixed and paid as any exit's. A part Bitcoin pays before that turn spends the cancel too: the other parts are then fixed and paid as any exit's, and one its vault cannot pay is refunded by rule."
+                                : $"If the exit cannot be fixed by block {BtcWithdrawals.ExpiresAtVfxHeight(row)} it is failed, its locks are restored and it is made again."
+                            : $"If it cannot be fixed by block {BtcWithdrawals.ExpiresAtVfxHeight(row)} it is closed and the vBTC returned. "
+                              + (row.CancelRequestedAtVfxHeight != null
+                                  ? "Its requester has cancelled it: it is closed at its vault's turn among the withdrawals its block's budget held back, paid if Bitcoin already shows a payment of it and refunded in full otherwise."
+                                  : NextHeight >= Globals.WithdrawalMatchBudgetHeight && BtcWithdrawals.HeldSince(row) != null
+                                  ? "Its block's budget held it back: it is tried again at its vault's turn. Until then its requester can cancel it; the cancel closes it at that turn."
+                                  : "Until then its requester can cancel it."));
                 case VaultWithdrawalState.Pinned when says.NewestIsRelease:
                     return $"{what} is being given up by its requester: Bitcoin transaction {says.NewestTxid} returns its coins to the vault. The vault's signers sign and broadcast it on their own. When Bitcoin has confirmed it {BtcAttestRules.Depth} times the withdrawal is closed and the vBTC returned, less that transaction's fee of {says.NewestFeeSats} sats. If one of its payments confirms first, it is paid instead.";
                 case VaultWithdrawalState.Pinned:

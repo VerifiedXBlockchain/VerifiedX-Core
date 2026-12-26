@@ -235,21 +235,31 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static void CancelExit(VBTCBridgeBtcExitState exit, long vfxHeight, LiteDatabase? db)
         {
             var allParts = BtcAttestStore.ExitParts(exit.ExitTxHash, exit.ExitVfxHeight, db);
-            foreach (var part in allParts.OrderBy(p => p.Ref, StringComparer.Ordinal))
+            // From Globals.WithdrawalMatchBudgetHeight an exit with a part the block's budget held back has not been matched to every
+            // payment Bitcoin shows for its vaults: one may pay a part. The cancel is only taken here, on every open part (none of them
+            // is fixed on coins or signed from now on), and the exit is closed at its turn among the held rows, its waiting parts matched
+            // first (ResolveExitCancel). Until then it stands, so the burn is not refunded (BridgeBurnRefundRules.HolderCancelledRefusal).
+            if (vfxHeight >= Globals.WithdrawalMatchBudgetHeight && allParts.Any(p => p.State == VaultWithdrawalState.Waiting
+                && (HeldSince(p) != null || HasRememberedPayment(p, vfxHeight, db))))
             {
-                part.State = VaultWithdrawalState.Cancelled;
-                part.ClosedAtVfxHeight = vfxHeight;
-                part.WaitingReason = "its holder cancelled the exit before any of its transactions could be signed";
-                BtcAttestStore.SaveWithdrawal(part, db);
-                ReleasePinnedCoins(part, db);
-                CloseWhatRestedOnItsOtherTransactions(part, null, vfxHeight, db);
+                foreach (var part in allParts.Where(p => p.State is VaultWithdrawalState.Waiting or VaultWithdrawalState.Pinned).OrderBy(p => p.Ref, StringComparer.Ordinal))
+                {
+                    part.CancelRequestedAtVfxHeight = vfxHeight;
+                    if (part.State == VaultWithdrawalState.Waiting && HeldSince(part) == null) (part.WaitingReason, part.HeldSinceVfxHeight) = (PinBudgetWaitingReason, vfxHeight);
+                    BtcAttestStore.SaveWithdrawal(part, db);
+                }
+                SCLogUtility.Log($"Bridge exit for burn {exit.BaseBurnTxHash}: its holder's cancel at block {vfxHeight} is taken; a part is held back, and the exit is closed at its turn, matched first.", "BtcWithdrawals.CancelExit()");
+                return;
             }
-            VBTCBridgeLockState.RestoreUnlocks(GiveBacksOf(LessSharesGivenBack(GivenBackAllocationsOf(exit, vfxHeight), allParts)), vfxHeight,
-                outstandingByVault: OutstandingOnVaults(exit, allParts, vfxHeight));
+            CancelExitNow(exit, allParts, vfxHeight, db);
+        }
+
+        /// <summary>An exit's record failed by its holder's cancel (CancelExitNow), so its burn is refunded.</summary>
+        private static void MarkExitCancelled(VBTCBridgeBtcExitState exit, long vfxHeight)
+        {
             exit.IsComplete = true;
             exit.BtcTxHash = $"{VBTCBridgeBtcExitState.FailedMarkerPrefix}cancelled@{vfxHeight}";
             VBTCBridgeBtcExitState.Update(exit);
-            SCLogUtility.Log($"Bridge exit for burn {exit.BaseBurnTxHash} cancelled by its holder at block {vfxHeight}; its coins and locks came back, and the burn is refunded.", "BtcWithdrawals.CancelExit()");
         }
 
         /// <summary>Whether a control of the burn is waiting in the mempool, other than <paramref name="exceptHash"/>.</summary>
