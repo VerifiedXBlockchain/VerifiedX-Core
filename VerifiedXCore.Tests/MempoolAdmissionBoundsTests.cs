@@ -475,6 +475,51 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Globals.MaxMempoolEntries, PoolCount());
         }
 
+        /// <summary>
+        /// A transaction with a deadline that a full pool has no room for is refused again without the pool being read again, also when
+        /// two kinds of them are sent in turn. One that could displace more is looked at, and enters when it finds room.
+        /// </summary>
+        [Fact]
+        public void ADeadlineBoundTransactionThatFindsNoRoom_IsRefusedAgainWithoutReadingThePool_AndOneThatCanMakeRoomEnters()
+        {
+            FillPool(TransactionRating.B, TransactionType.RESERVE, JsonConvert.SerializeObject(new { Function = "CallBack()", Hash = "other" }), i => $"owner{i}");
+            var pool = TransactionData.GetPool();
+            var ttl = MempoolEvictionUtility.AdmissionSizeCacheTtl;
+            MempoolEvictionUtility.AdmissionSizeCacheTtl = TimeSpan.FromHours(1);
+            try
+            {
+                Transaction CallBack(TransactionRating rating, int more = 0)
+                {
+                    var tx = Reserve("CallBack()");
+                    (tx.TransactionRating, tx.Signature) = (rating, new string('s', more));
+                    return tx;
+                }
+                int ReadsFor(Transaction tx, bool admitted)
+                {
+                    var before = MempoolEvictionUtility.WholePoolReadsForTests;
+                    Assert.Equal(admitted, MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason));
+                    Assert.Equal(admitted ? "" : "Mempool at maximum entry capacity", reason);
+                    return MempoolEvictionUtility.WholePoolReadsForTests - before;
+                }
+                var (large, small) = (CallBack(TransactionRating.B, 500), CallBack(TransactionRating.C));
+
+                Assert.Equal(1, ReadsFor(large, admitted: false));
+                Assert.Equal(1, ReadsFor(small, admitted: false)); // it may fit where the larger does not
+                for (var again = 0; again < 3; again++)
+                    Assert.Equal(0, ReadsFor(large, admitted: false) + ReadsFor(small, admitted: false));
+                Assert.Equal(0, ReadsFor(CallBack(TransactionRating.D), admitted: false)); // another that could displace no more
+                Assert.Equal(Globals.MaxMempoolEntries, PoolCount());
+
+                Assert.Equal(1, ReadsFor(CallBack(TransactionRating.A), admitted: true));
+                Assert.Equal(0, ReadsFor(large, admitted: true)); // there is room now
+            }
+            finally
+            {
+                MempoolEvictionUtility.AdmissionSizeCacheTtl = ttl;
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+            }
+        }
+
         [Fact]
         public void OneSendersCallbacksBeyondItsShare_CanBeDisplacedByAnotherOwners()
         {

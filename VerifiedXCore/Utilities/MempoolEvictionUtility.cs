@@ -148,6 +148,8 @@ namespace VerifiedXCore.Utilities
                         return (false, canAdd.reason, none);
                 }
             }
+            else if (besideCount == 0 && NoRoomForDeadline(rating, paysFee, SizeOf(tx)))
+                return (false, canAdd.reason, none);
 
             var victims = PlanEviction(
                 targetCount: (int)(Globals.MaxMempoolEntries * 0.95),
@@ -168,11 +170,36 @@ namespace VerifiedXCore.Utilities
                         _noRoomForRatingUntilUtc = DateTime.UtcNow + AdmissionSizeCacheTtl;
                     }
                 }
+                else if (besideCount == 0)
+                    NoteNoRoomForDeadline(rating, paysFee, SizeOf(tx));
                 return (false, canAdd.reason, none);
             }
 
             var after = CanAddToMempool(tx, stats.count + besideCount - victims.Count, stats.sizeBytes + besideBytes - victims.Sum(SizeOf));
             return (after.canAdd, after.reason, after.canAdd ? victims : none);
+        }
+
+        /// <summary>
+        /// What a full pool just had no room for among the transactions with a deadline, which may displace more than others: by
+        /// rating and whether it pays a fee, the size of the smallest refused. One for each kind, so that two sent in turn do not
+        /// take each other's place. Under <see cref="AdmissionStatsLock"/>.
+        /// </summary>
+        private static readonly Dictionary<(TransactionRating Rating, bool PaysFee), (long Bytes, DateTime UntilUtc)> _noRoomForDeadline = new();
+
+        /// <summary>Whether one that could displace no less, and was no larger, was refused a moment ago: the pool is not read again for this one.</summary>
+        private static bool NoRoomForDeadline(TransactionRating rating, bool paysFee, long bytes)
+        {
+            var now = DateTime.UtcNow;
+            lock (AdmissionStatsLock)
+                return _noRoomForDeadline.Any(x => x.Value.UntilUtc > now && rating >= x.Key.Rating && (x.Key.PaysFee || !paysFee) && bytes >= x.Value.Bytes);
+        }
+
+        private static void NoteNoRoomForDeadline(TransactionRating rating, bool paysFee, long bytes)
+        {
+            var now = DateTime.UtcNow;
+            lock (AdmissionStatsLock)
+                _noRoomForDeadline[(rating, paysFee)] = _noRoomForDeadline.TryGetValue((rating, paysFee), out var refused) && refused.UntilUtc > now
+                    ? (Math.Min(refused.Bytes, bytes), refused.UntilUtc) : (bytes, now + AdmissionSizeCacheTtl);
         }
 
         private static void Evict(List<Transaction> victims)
@@ -652,6 +679,7 @@ namespace VerifiedXCore.Utilities
             {
                 _cachedSizeAtUtc = DateTime.MinValue;
                 _noRoomForRatingUntilUtc = DateTime.MinValue;
+                _noRoomForDeadline.Clear();
             }
         }
 
@@ -730,6 +758,9 @@ namespace VerifiedXCore.Utilities
             return ExecuteEviction(TransactionData.GetPool(), victims ?? new List<Transaction>(), out freedBytes);
         }
 
+        /// <summary>Tests only: how often the whole pool was read to find what could make room.</summary>
+        internal static int WholePoolReadsForTests;
+
         /// <summary>
         /// The entries an eviction would remove, lowest rating first: null when nothing needs to go, or when
         /// <paramref name="mustFitBytes"/> is given and removing them would not leave room for it. Deletes nothing.
@@ -739,6 +770,7 @@ namespace VerifiedXCore.Utilities
         /// <param name="feeFreeLifecycleToo">Fee-free registrations, heartbeats and exits may go too, whatever their rating.</param>
         private static List<Transaction>? PlanEviction(int targetCount, long targetSize, TransactionRating? onlyRatedBelow, long? knownTotalSize, long? mustFitBytes, bool sameRatedOrdinaryToo = false, bool feeFreeLifecycleToo = false)
         {
+            System.Threading.Interlocked.Increment(ref WholePoolReadsForTests);
             var mempool = TransactionData.GetPool();
             var allTxs = mempool.FindAll().ToList();
 
