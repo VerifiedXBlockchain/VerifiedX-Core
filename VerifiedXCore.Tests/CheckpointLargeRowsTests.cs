@@ -215,7 +215,7 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// A large contract the folds passed is burnt, and the next contract made gets its row id again: after a restart (a store
         /// opened anew gives the highest id again), or as such a store would, without one. The next contract is hashed under its
-        /// own key, though the burnt one's entry is still Pending (a budget with nothing to spare): every checkpoint is the one
+        /// own key. Without restart the old entry is still pending. A startup rebuild clears it. Every checkpoint is the one
         /// built whole. Blocks applied by UpdateTreis, the rows written at their heights.
         /// </summary>
         [Theory]
@@ -239,7 +239,21 @@ namespace VerifiedXCore.Tests
             Assert.True(CheckpointAccumulator.RowsPassedForTests > passed);                     // it was passed: an entry
             await Apply(++h);
             At(h, () => SmartContractStateTrei.DeleteSmartContract(SmartContractStateTrei.GetSmartContractState("uid-large")!));
-            if (restart) { DbContext.CloseDB(); DbContext.Initialize(); await Apply(++h); }
+            var pending = CheckpointAccumulator.LaterCollection;
+            Assert.True(DbContext.DB_BtcAttest.GetCollection(pending).Count() > 0);
+            if (restart)
+            {
+                DbContext.CloseDB();
+                DbContext.Initialize();
+                StateTreiStatusService.SetSynced(h);
+                StateData.NoteStateAppliedThrough(h);
+                var atStart = CheckpointAccumulator.BuiltAtStartForTests;
+                CheckpointAccumulator.BuildAtStart();
+                Assert.Equal(atStart + 1, CheckpointAccumulator.BuiltAtStartForTests);
+                Assert.Equal(h, DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.MetaCollection).FindById(1)["Through"].AsInt64);
+                Assert.Equal(0, DbContext.DB_BtcAttest.GetCollection(pending).Count());
+                await Apply(++h);
+            }
             At(h, () =>
             {
                 var next = Contract("uid-next", 1);
@@ -247,8 +261,10 @@ namespace VerifiedXCore.Tests
                 SmartContractStateTrei.GetSCST().InsertSafe(next);
             });
             Assert.Equal(burnt, SmartContractStateTrei.GetSmartContractState("uid-next")!.Id);
+            var builds = CheckpointAccumulator.BuiltWholeForTests;
             while (h < Gate + Epoch) await Apply(++h);
-            await ApplyCheckpoint(Gate + Epoch);                                                 // the one built whole
+            await ApplyCheckpoint(Gate + Epoch);
+            Assert.Equal(builds, CheckpointAccumulator.BuiltWholeForTests);
             for (h = Gate + Epoch + 2; h <= Gate + 2 * Epoch; h++) await Apply(h);
             await ApplyCheckpoint(Gate + 2 * Epoch);
         }

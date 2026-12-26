@@ -860,7 +860,9 @@ namespace VerifiedXCore.Services
                 }
 
                 var sources = KeptSources.ToDictionary(s => s.Tag, s => s, StringComparer.Ordinal);
-                var listedKeys = new HashSet<string>(StringComparer.Ordinal);           // taken in from the rows the folds left
+                // Only a source with later entries needs this lookup. Use the same comparison as its
+                // index: a listed row refreshes the entire group, including other spellings of its key.
+                var listedKeys = new Dictionary<string, Lazy<SortedSet<BsonValue>>>(StringComparer.Ordinal);
 
                 foreach (var (tag, sourceDb, collName) in sources.Values)
                 {
@@ -882,7 +884,9 @@ namespace VerifiedXCore.Services
                     var folding = checkpoint >= Globals.CheckpointFoldHeight;
                     var keys = listed.Select(doc => { RowsListedForTests++; return KeyOf(doc, tag); }).ToList() // the keys, not the rows
                         .Where(key => folding || seen.Add(CheckpointCommitment.Canonical(key))).ToList();
-                    foreach (var key in keys) listedKeys.Add(tag + "\u0001" + CheckpointCommitment.Canonical(key));
+                    if (folding && keys.Count > 0)
+                        listedKeys[tag] = new Lazy<SortedSet<BsonValue>>(() =>
+                            new SortedSet<BsonValue>(keys, Comparer<BsonValue>.Create(sdb.Collation.Compare)));
                     var (read, olds, nows, spelt) = ReadKeys(d, sdb, coll, tag, keys, defaults, count, spell: folding);
                     var (pn, pd) = Products(read, olds, nows);
                     SortedSet<BsonValue>? refreshed = null;
@@ -925,9 +929,8 @@ namespace VerifiedXCore.Services
                 {
                     if (!sources.TryGetValue(e["Tag"].AsString, out var ls) || ls.Db() is not { } ldb) continue;
                     var pending = e["State"].AsInt32 is LaterState.Pending or LaterState.PendingAgain;
-                    var named = e["Tag"].AsString + "\u0001" + CheckpointCommitment.Canonical(e["Key"]);
                     bool keep;
-                    if (listedKeys.Contains(named)) keep = false;
+                    if (listedKeys.TryGetValue(ls.Tag, out var listed) && listed.Value.Contains(e["Key"])) keep = false;
                     else if (!pending) keep = true;
                     else
                     {

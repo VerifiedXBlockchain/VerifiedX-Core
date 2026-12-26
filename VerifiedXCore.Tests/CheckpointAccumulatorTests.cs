@@ -2353,8 +2353,10 @@ namespace VerifiedXCore.Tests
             Checkpoint(Gate + 10);
         }
 
-        [Fact]
-        public void ACheckpointReadsEveryPendingRowOfOneKeyInOneRefresh()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void ACheckpointReadsEveryPendingRowOfOneKeyInOneRefresh(bool rewritten)
         {
             CheckpointAccumulator.LargeRowWork = CheckpointAccumulator.RowUnit;
             Checkpoint(Gate);
@@ -2374,12 +2376,19 @@ namespace VerifiedXCore.Tests
             CheckpointAccumulator.FoldBudget = (int)rows.Sum(r => CheckpointAccumulator.WorkOf(r) / 8 + CheckpointAccumulator.RowUnit);
             Start(Gate + 10);
             Assert.Equal(3, LaterEntries());
+            if (rewritten)
+                At(Gate + 10, () =>
+                {
+                    var changed = Account("xTriple");
+                    changed.Balance++;
+                    Assert.True(StateData.GetAccountStateTrei().UpdateSafe(changed));
+                });
             var before = CheckpointAccumulator.LaterTakenInForTests;
             var built = CheckpointAccumulator.BuiltWholeForTests;
             Checkpoint(Gate + 10);
             Assert.Equal(built, CheckpointAccumulator.BuiltWholeForTests);
-            Assert.Equal(1, CheckpointAccumulator.LaterTakenInForTests - before);
-            Assert.Equal(3, LaterEntries());
+            Assert.Equal(rewritten ? 0 : 1, CheckpointAccumulator.LaterTakenInForTests - before);
+            Assert.Equal(rewritten ? 0 : 3, LaterEntries());
         }
 
         /// <summary>
