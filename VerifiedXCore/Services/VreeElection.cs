@@ -897,6 +897,8 @@ namespace VerifiedXCore.Services
             public HashSet<string> Down { get; init; } = new(StringComparer.Ordinal);
             /// <summary>This node holds the proof that the committee keeps finality votes out of blocks (Finality.CommitteeCensorsVotes).</summary>
             public bool FinalityCensored { get; init; }
+            /// <summary>The electors ended this committee's term (TermEnd): it is replaced where the chain stalls, reachable or not, and a hold it signed does not put that off.</summary>
+            public bool TermEnded { get; init; }
         }
 
         /// <summary>
@@ -917,7 +919,7 @@ namespace VerifiedXCore.Services
                 return "rule 8: survey of the network is not fresh yet";
             if (facts.VerifiedEvidenceAgainstTip)
                 return "rule 2: a certified block above or beside this tip was verified";
-            if (!view.IsRotation && !facts.CommitteeUnreachable && !view.GoverningLapsed && !facts.FinalityCensored)
+            if (!view.IsRotation && !facts.CommitteeUnreachable && !view.GoverningLapsed && !facts.FinalityCensored && !facts.TermEnded)
                 return "rule 3: the committee is reachable";
             if (facts.HoldActive)
                 return "rule 4: a maintenance hold is active";

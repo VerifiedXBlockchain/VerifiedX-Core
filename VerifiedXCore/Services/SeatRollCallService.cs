@@ -329,7 +329,15 @@ namespace VerifiedXCore.Services
         /// </list>
         /// Judged at every call: <see cref="Finality.CommitteeCensorsVotes"/>, which asks, keeps the answer and knows when it no longer stands.
         /// </summary>
-        internal static string? CommitteeHoldsBackVotes(long tipHeight)
+        internal static string? CommitteeHoldsBackVotes(long tipHeight) => CommitteeHoldsBackVotes(tipHeight, orHurries: false);
+
+        /// <summary>
+        /// The same, and with <paramref name="orHurries"/> a checkpoint counts too when the committee made the blocks of its voting too
+        /// fast for votes to be heard, passed on and carried (<see cref="Hurried"/>): one that does so leaves no vote that it could
+        /// be shown to hold back. Read only for ending a term, which two thirds of the electors must agree on
+        /// (Finality.CommitteeStopsFinality).
+        /// </summary>
+        internal static string? CommitteeHoldsBackVotes(long tipHeight, bool orHurries)
         {
             if (!SeatRollCall.Active(tipHeight + 1) || Finality.LastFinal() is not { } final) return null;
             if (FinalityVote.EpochOf(tipHeight) - final.Epoch < Globals.FinalityCensorshipEpochs) return null;
@@ -338,14 +346,115 @@ namespace VerifiedXCore.Services
             var look = new Finality.VotingLook(Finality.NewestDueTarget(tipHeight));
             var voters = new Dictionary<long, List<string>>();
             var heldBack = new List<long>();
-            foreach (var target in look.Targets.TakeWhile(t => Finality.VotingLook.OpensAt(t) >= term).Where(WasPassedOn))
+            var hurried = orHurries ? Hurried(Finality.NewestDueTarget(tipHeight), final.Epoch, term) : new List<long>();
+            foreach (var target in look.Targets.TakeWhile(t => Finality.VotingLook.OpensAt(t) >= term))
             {
+                if (hurried.Contains(target) || !WasPassedOn(target)) continue;
                 var heard = Votes.Where(v => v.Key.Target == target && v.Value.Length == 1 && HeardInTime(v.Key.Voter, target, look, countable))
                     .Select(v => v.Value[0].Vote).ToList();
                 if (Finality.HeldBack(target, heard, voter => WasPassedOn(voter, target), tipHeight + 1, voters)) heldBack.Add(target);
             }
-            return heldBack.Count < HeldBackNeeded ? null
-                : $"nothing became final since epoch {final.Epoch}, and blocks held back votes this node heard in time that would have justified epochs {string.Join(", ", heldBack)}";
+            if (heldBack.Count + hurried.Count < HeldBackNeeded) return null;
+            var why = heldBack.Count == 0 ? "" : $", and blocks held back votes this node heard in time that would have justified epochs {string.Join(", ", heldBack)}";
+            return $"nothing became final since epoch {final.Epoch}{why}{(hurried.Count == 0 ? "" : $", and the blocks for the votes on epochs {string.Join(", ", hurried)} came too fast to carry them")}";
+        }
+
+        /// <summary>
+        /// The least time the blocks of half a checkpoint take at the pace casters keep: seven tenths of Globals.BlockTimeMin each. On
+        /// 80,000 blocks of the custom testnet five blocks never took less than 42 seconds by their own times, nor 25 less than 279.
+        /// </summary>
+        private static long HalfTakesSeconds => Globals.FinalityEpochBlocks / 2 * Globals.BlockTimeMin / 1000 * 7 / 10;
+
+        /// <summary>
+        /// The checkpoints after <paramref name="final"/>, of those voted for since <paramref name="term"/>, for whose votes the committee left no
+        /// time: the newest first, no more than are needed. Votes are heard in the first half of the blocks between two checkpoints and
+        /// passed on and carried in the second; one half that came in less than <see cref="HalfTakesSeconds"/>, and than a committee
+        /// needs to carry votes and half a minute, is enough. Read as far back as finality stands still: fast blocks and slow ones may
+        /// alternate over more checkpoints than votes are kept for. One that was justified in time, so that the next could make it
+        /// final, does not count. By when this node took the blocks and never by their own times, which each producer writes, up to a
+        /// minute ahead of the clock and as far behind it as it likes. What this node may have taken while it caught up counts once
+        /// (<see cref="WaitedSince"/>, <see cref="FellBehind"/>).
+        /// </summary>
+        internal static List<long> Hurried(long newest, long final, long term)
+        {
+            var (found, half) = (new List<long>(), Globals.FinalityEpochBlocks / 2);
+            bool Counts(long target) => target > final && Finality.VotingLook.OpensAt(target) >= term;
+            bool InTime(long target) => Finality.Checkpoint(target) is { Justified: true } row && row.JustifiedAtHeight <= Finality.VotingLook.OpensAt(target + 1);
+            for (var end = Finality.VotingLook.OpensAt(newest + 1); found.Count < HeldBackNeeded && Counts(FinalityVoteService.TargetEpochAt(end - half)); end -= half)
+            {
+                var (start, fast) = (end, new List<long>());
+                for (; Took(start - half, start) is long took && took < HalfTakesSeconds; start -= half)
+                {
+                    var target = FinalityVoteService.TargetEpochAt(start - half);
+                    if (took < CarriedWithinSeconds + 30 && fast.LastOrDefault(-1) != target && Counts(target) && !InTime(target)) fast.Add(target);
+                }
+                if (start == end) continue;
+                var since = fast.Count == 0 ? null : WaitedSince(start, end) ?? (FellBehind(start, end) ? start : null);
+                found.AddRange(since == null ? fast : fast.Take(1));
+                end = since ?? start;                                                               // and past the half before it, which was not fast
+            }
+            return found.Take(HeldBackNeeded).ToList();
+        }
+
+        /// <summary>When this node took a block, or the nearest before it that it noted: a rollback takes out the time of the block it goes back to.</summary>
+        private static long? Taken(long height)
+        {
+            for (var h = height; h > height - Globals.FinalityEpochBlocks / 2; h--)
+                if (VreeElection.ArrivalAt(h) is long at) return at;
+            return null;
+        }
+
+        /// <summary>The seconds between this node taking one block and a later one, or null when it noted none about there.</summary>
+        private static long? Took(long from, long to) => Taken(from) is long before && Taken(to) is long after ? after - before : null;
+
+        /// <summary>Whether a committee can have made the blocks from one to another in so many seconds: at its pace, less a tenth.</summary>
+        private static bool Suffices(long seconds, long from, long to) => seconds >= (to - from) * Globals.BlockTimeMin / 1000 * 9 / 10;
+
+        /// <summary>
+        /// Where this node began to catch up after nothing reached it, if it took the blocks from <paramref name="start"/> to <paramref name="end"/>,
+        /// which came faster than a committee makes them, while it did; or null. It waited so long for a block, or a few, that all since can have
+        /// been made meanwhile. A committee that makes them fast has kept nobody waiting: only a wait twice as long as an election needs
+        /// to open counts. A node that catches up may pause: that explains too little, and the look goes on to where it went along
+        /// with the chain, over no more than <see cref="Finality.RegularVoteTargets"/> pauses.
+        /// </summary>
+        private static long? WaitedSince(long start, long end)
+        {
+            var half = Globals.FinalityEpochBlocks / 2;
+            var spent = Took(start, end) ?? 0;                                                      // on taking them, and on waits no committee causes
+            for (var pauses = 0; pauses < Finality.RegularVoteTargets; start -= half)
+            {
+                if (Took(start - half, start) is not long took) return null;
+                if (took < HalfTakesSeconds) { spent += took; continue; }
+                pauses++;
+                var (stood, moved, last) = (0L, 0L, Taken(start - half) ?? 0);
+                for (var h = start - half + 1; h <= start; h++)
+                {
+                    if (VreeElection.ArrivalAt(h) is not long at) continue;
+                    var one = at - last;
+                    last = at;
+                    if (one >= 2 * VreeElection.ElectSeconds) stood += one;
+                    moved += Math.Min(one, Globals.BlockTimeMin / 1000);
+                }
+                if (Suffices(spent + stood, start, end)) return start;
+                if (moved >= HalfTakesSeconds) return null;
+                spent += moved + stood;
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Whether this node may have fallen behind bit by bit, as it took blocks slower than they were made, and then taken the blocks from
+        /// <paramref name="start"/> to <paramref name="end"/> as it caught up: with some of those before them they came no faster than a
+        /// committee makes blocks. Or it did not note when it took those before, as after a start or several rollbacks. A committee may make
+        /// slow blocks first and then fast ones, and all see it alike. So this explains no more than <see cref="Finality.RegularVoteTargets"/>
+        /// checkpoints, by what came over the <see cref="Globals.FinalityOutageEpochs"/> before.
+        /// </summary>
+        private static bool FellBehind(long start, long end)
+        {
+            if (end - start > Finality.RegularVoteTargets * Globals.FinalityEpochBlocks) return false;
+            for (var from = start; from >= start - Globals.FinalityOutageEpochs * Globals.FinalityEpochBlocks; from -= Globals.FinalityEpochBlocks / 2)
+                if (Took(from, end) is not long all || Suffices(all, from, end)) return true;
+            return false;
         }
 
         /// <summary>

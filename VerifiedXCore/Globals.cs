@@ -1885,6 +1885,18 @@ namespace VerifiedXCore
         public static long SeatRollCallHeight = long.MaxValue;
         public const long SeatRollCallTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height the electors can end the term of a committee that keeps finality votes out of blocks and goes on though
+        /// the validators no longer acknowledge it (TermEnd). Two thirds of the seats outside the committee sign, for a checkpoint
+        /// of the chain, that its term ends two checkpoints on; from there a node takes only a block that carries an election, goes
+        /// back to there when it is past it, and the ordinary emergency election follows, or before where the chain stalls before.
+        /// What a block means does not change: a node without the rule follows the elected branch as it follows any election,
+        /// and one that went on with the old committee is on another branch until it is upgraded. Read at the first block the
+        /// committee no longer makes. No earlier than SeatRollCallHeight, whose proof the electors sign on, and
+        /// DrawnCommitteeHeight, which gives every committee a term. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long EarlyTermEndHeight = long.MaxValue;
+        public const long EarlyTermEndTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a public vault key's holder that is a seat in force counts by the seats' own word, not only by what
         /// blocks carried (ValidatorSeats.HeardFrom): blocks without its heartbeats take it off the key only once more than half
         /// of the reference said, at a change point, that they did not hear from it either, or more than a third while blocks show

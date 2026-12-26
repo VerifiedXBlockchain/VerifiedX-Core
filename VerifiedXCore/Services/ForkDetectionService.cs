@@ -364,6 +364,13 @@ namespace VerifiedXCore.Services
 
         private static bool EvaluateStall(Block myTip, long peerMaxHeight)
         {
+            // Peers ahead of a node that waits at the end of a term follow the committee it no longer follows: it is not
+            // behind, and the block that carries the election needs its producers.
+            if (TermEnd.Waiting)
+            {
+                if (IsStalled) MarkHealthy(myTip.Height);
+                return false;
+            }
             if (IsStalled)
                 return true;
             var stalledFor = (DateTime.UtcNow - _observedTipSinceUtc).TotalSeconds;

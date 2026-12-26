@@ -451,6 +451,42 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
+        /// For how many checkpoints finality has stood still at <paramref name="height"/>, and whether the 100-block slot is one this node could go
+        /// back by to the end of a term (TermEnd). A node an order reaches late goes back there, and only a slot between
+        /// the last final block and the end takes it: the fine slots reach thirty blocks, and a committee that hurries is past
+        /// them before the order is round. Zero checkpoints where no term is ended early.
+        /// </summary>
+        private static (long StoodStill, bool SlotServes) ForATermsEnd(long height)
+        {
+            if (!TermEnd.Active(TermEnd.EndsAtFor(height))) return (0, false);
+            try
+            {
+                if (Finality.LastFinal() is not { } final) return (0, false);
+                var stood = FinalityVote.EpochOf(height) - final.Epoch;
+                if (stood < Globals.FinalityCensorshipEpochs - 1) return (stood, false);
+                var slot = GetSlots().FirstOrDefault(x => x.SlotId == SnapshotManifest.AnchorSlot100);
+                return (stood, slot != null && IsUsable(slot) && Finality.RollbackRefusal(slot.Height) == null && VerifySlotAnchor(slot));
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"[Snapshot] Whether the 100-block slot serves at height {height} could not be read: {ex.Message}", "StateSnapshotService.ForATermsEnd");
+                return (0, false); // refreshed as ever
+            }
+        }
+
+        /// <summary>Whether the 100-block slot stays where it is: finality has stood still so long that the electors may end the committee's term. It is refreshed again once finality goes on.</summary>
+        private static bool HeldForATermsEnd(long height) => ForATermsEnd(height) is { SlotServes: true } at && at.StoodStill >= Globals.FinalityCensorshipEpochs;
+
+        /// <summary>
+        /// Whether the 100-block slot is to be taken at this checkpoint, whatever its cadence says and also while the node catches up:
+        /// finality has stood still for one checkpoint less than an order needs, or a little longer, and the slot does not serve. The end
+        /// of a term is more than two checkpoints after that. A node that caught up through all of it, or whose
+        /// last final block came just after the slot's turn, would otherwise have nothing to go back by.
+        /// </summary>
+        public static bool DueForATermsEnd(long height) => Globals.FinalityEpochBlocks > 0 && height % Globals.FinalityEpochBlocks == 0
+            && ForATermsEnd(height) is { SlotServes: false } at && at.StoodStill >= Globals.FinalityCensorshipEpochs - 1 && at.StoodStill <= Globals.FinalityCensorshipEpochs + 1;
+
+        /// <summary>
         /// Wave 5 deep anchors: refreshes a DEDICATED anchor slot (H-100 / H-1000 cadence) so a
         /// fork deeper than the rotating slots still restores in minutes. Same crash-safety and
         /// dirty-state guards as the fine cycle; after the first full copy each refresh is a
@@ -462,6 +498,7 @@ namespace VerifiedXCore.Services
             if (height < MinSnapshotHeight) return Task.CompletedTask;
             if (DbContext.DB_Snapshot == null) return Task.CompletedTask;
             if (Globals.TreisUpdating) return Task.CompletedTask;
+            if (anchorSlotId == SnapshotManifest.AnchorSlot100 && HeldForATermsEnd(height)) return Task.CompletedTask;
             var rebuildsBefore = VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.RebuildsStarted;
             if (WithdrawalStoreBeingRebuilt(height)) return Task.CompletedTask;
 

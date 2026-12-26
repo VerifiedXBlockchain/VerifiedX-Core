@@ -1,0 +1,584 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Net.Http;
+using System.Reflection;
+using System.Threading.Tasks;
+using Newtonsoft.Json;
+using VerifiedXCore.Data;
+using VerifiedXCore.Models;
+using VerifiedXCore.Nodes;
+using VerifiedXCore.P2P;
+using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// The early end of a committee's term (Globals.EarlyTermEndHeight): what a committee does to get around it, and nodes the order finds
+    /// behind, just started or short of a snapshot.
+    /// </summary>
+    public partial class SeatRollCallTests
+    {
+        // ── Votes with no time to be carried ────────────────────────────────────────────────────────────────
+
+        /// <summary>Whether a block is in the first (0) or second (5) half of its checkpoint's voting.</summary>
+        private static bool InHalf(long h, long half, Func<long, bool>? of = null) => FinalityVoteService.TargetEpochAt(h - 1) is var t && of?.Invoke(t) != false && h > Opens(t) + half && h <= Opens(t) + half + 5;
+
+        /// <summary>
+        /// The committee hurries through half of every checkpoint's voting and carries the votes once voting for the next has begun: each
+        /// checkpoint is justified, too late to make one final, and no vote was held back that this node could have passed on in time.
+        /// </summary>
+        [Theory]
+        [InlineData(0, 1)]
+        [InlineData(5, 1)]
+        [InlineData(5, 5)]
+        public async Task ACommitteeThatHurries_AndCarriesTheVotesLate_IsReplaced(long half, long seconds)
+        {
+            await NetworkThatEndsTerms();
+            long? proven = null;
+            await RunCommittee(Opens(75), _ => _seats, (target, votes, tip) => votes.Select(v => (v, Opens(target + 1) + (half == 0 ? 7 : 3))), tip =>
+            {
+                StillAcknowledged(tip);
+                if (Finality.CommitteeStopsFinality(tip) != null) proven ??= tip;
+            }, delay: _ => half == 0 ? 5 : 0, seconds: h => InHalf(h, half) ? seconds : 12);
+            Assert.True(Finality.LastFinal()!.Epoch <= 62);
+            Assert.True(Finality.Checkpoint(73) is { Justified: true } late && late.JustifiedAtHeight > Opens(74));
+            Assert.InRange(proven ?? long.MaxValue, 670, Opens(69));                               // as soon as finality has stood still for six checkpoints
+            await WithSeats(async _ => await TermEndService.TickAsync());
+            Assert.Equal(782, TermEnd.Standing()?.EndsAt);
+        }
+
+        /// <summary>
+        /// Every second checkpoint is justified in time and the one before it is not, as the committee hurried from the second half of its voting into
+        /// the first of the next. The hurry counts for that one, not for the one that was justified.
+        /// </summary>
+        [Fact]
+        public async Task AHurryThatReachesIntoAJustifiedCheckpoint_CountsForTheOneBefore()
+        {
+            await NetworkThatEndsTerms();
+            await RunCommittee(Opens(75), _ => _seats, (target, votes, tip) => votes.Take(target % 2 == 0 ? 10 : 0).Select(v => (v, tip + 2)), StillAcknowledged,
+                seconds: h => InHalf(h, 5, t => t % 2 == 1) || InHalf(h, 0, t => t % 2 == 0) ? 1 : 12);
+            Assert.True(Finality.Checkpoint(72) is { Justified: true } inTime && inTime.JustifiedAtHeight <= Opens(73));
+            Assert.Contains("the blocks for the votes on epochs 73, 71, 69 came", Finality.CommitteeStopsFinality(Globals.LastBlock.Height));
+        }
+
+        /// <summary>Every second checkpoint lacks votes and the others are justified in time, though the blocks after their votes came fast: nothing was kept from being carried.</summary>
+        [Fact]
+        public async Task AHurryAfterTheVotesWereCarried_IsNoProof()
+        {
+            await NetworkThatEndsTerms();
+            await RunCommittee(Opens(75), t => t % 2 == 0 ? _seats : _seats.Take(5), Honest, NotBlamed, seconds: h => InHalf(h, 5, t => t % 2 == 0) ? 1 : 12);
+            Assert.True(Finality.LastFinal()!.Epoch <= 62);
+        }
+
+        /// <summary>
+        /// The committee keeps the pace while finality goes on, then hurries without a break: all of its blocks come in one go, as they do to a node
+        /// that was behind. But no wait came before them, or one too short for them to have been made meanwhile. After twelve checkpoints each counts.
+        /// </summary>
+        [Theory]
+        [InlineData(1, 12)]
+        [InlineData(6, 12)]
+        [InlineData(5, 290)]
+        public async Task ACommitteeThatHurriesWithoutABreak_IsReplaced(long seconds, long waits)
+        {
+            await NetworkThatEndsTerms();
+            await RunCommittee(Opens(66), _ => _seats, Honest, NotBlamed);
+            await RunCommittee(Opens(80), _ => _seats, (_, votes, _) => votes.Take(0).Select(v => (v, 0L)), StillAcknowledged, delay: _ => 5, seconds: h => h == Opens(66) + 1 ? waits : seconds);
+            Assert.StartsWith("nothing became final since epoch 64, and the blocks for the votes on epochs 78, 77, 76 came", Finality.CommitteeStopsFinality(Globals.LastBlock.Height));
+            await WithSeats(async _ => await TermEndService.TickAsync());
+            Assert.Equal(832, TermEnd.Standing()?.EndsAt);
+        }
+
+        /// <summary>
+        /// An honest committee, and electors that were behind while finality stood still: nothing reached them, and then the blocks they had missed came
+        /// a second each. However many they missed, one time or two is no proof; nor if they were behind before finality stopped, or paused
+        /// for a minute while they caught up, which is still the one time. Behind three times in one standstill they are mistaken.
+        /// </summary>
+        [Theory]
+        [InlineData(new long[] { 63, 72 }, 0, true)]
+        [InlineData(new long[] { 63, 67, 68, 72 }, 0, true)]
+        [InlineData(new long[] { 65, 67, 69, 71 }, 0, true)]
+        [InlineData(new long[] { 63, 72 }, 60, true)]
+        [InlineData(new long[] { 63, 73 }, 60, true)]
+        [InlineData(new long[] { 65, 66, 67, 68, 69, 70 }, 0, false)]
+        public async Task ElectorsThatWereBehind_DoNotEndAnHonestTerm(long[] fromTo, long pause, bool honest)
+        {
+            await NetworkThatEndsTerms();
+            var behind = fromTo.Chunk(2).Select(c => (From: Opens(c[0]) + 1, To: Opens(c[1]))).ToList();
+            long Comes(long h) => behind.FirstOrDefault(b => h >= b.From && h <= b.To) is not { From: > 0 } b ? 12 : h == b.From ? 12 * (b.To - b.From + 1) : h == Opens(67) + 3 ? 1 + pause : 1;
+            await RunCommittee(Opens(64), _ => _seats, Honest, StillAcknowledged, seconds: Comes);
+            Assert.Equal(63, Finality.LastJustified()!.Epoch);
+            await RunCommittee(Opens(74), _ => _seats.Take(5), Honest, StillAcknowledged, seconds: Comes);     // votes of half the seats: no checkpoint is justified
+            Assert.Equal(honest, Finality.CommitteeStopsFinality(Globals.LastBlock.Height) == null);
+            Assert.Equal(honest ? "no proof against the committee" : "", TermEndService.AnswerSignature(740).Refusal);
+        }
+
+        /// <summary>An honest committee's slowest round next to a quick one: five blocks came in 38 seconds. No proof.</summary>
+        [Fact]
+        public async Task AnUnevenPace_IsNoHurry()
+        {
+            await NetworkThatEndsTerms();
+            static long Lasts(long h) => h == Opens(FinalityVoteService.TargetEpochAt(h)) ? 15 : 3;
+            await RunCommittee(Opens(75), _ => _seats.Take(6), Honest, NotBlamed, seconds: h => 10 + Lasts(h) - Lasts(h - 1));
+        }
+
+        /// <summary>
+        /// The committee hurries now and then, further apart than votes are kept for: every checkpoint of a whole standstill counts, but none
+        /// that was justified in time, and none before the last final one.
+        /// </summary>
+        [Theory]
+        [InlineData(new long[] { 65, 72 }, false)]
+        [InlineData(new long[] { 65, 72, 83 }, true)]
+        [InlineData(new long[] { 60, 72, 83 }, false)]
+        public async Task HurriesFarApart_CountForAsLongAsFinalityStandsStill(long[] hurried, bool replaced)
+        {
+            await NetworkThatEndsTerms();
+            await RunCommittee(Opens(86), _ => _seats.Take(5), Honest, StillAcknowledged, seconds: h => InHalf(h, 0, hurried.Contains) ? 1 : 12);
+            Assert.Equal(replaced, Finality.CommitteeStopsFinality(Globals.LastBlock.Height) != null);
+        }
+
+        /// <summary>
+        /// An honest committee, and electors that took blocks slower than it made them, so that nothing became final, and caught up a second a block. No proof,
+        /// though nothing ever stood still for them.
+        /// </summary>
+        [Fact]
+        public async Task ElectorsThatFellBehindBitByBit_DoNotEndAnHonestTerm()
+        {
+            await NetworkThatEndsTerms();
+            long made = _seconds, clock = _seconds;
+            long Comes(long h)
+            {
+                var before = clock;
+                made += 12;
+                return (clock = h > Opens(63) && h <= Opens(63) + 50 ? before + 25 : Math.Max(made, before + 1)) - before;
+            }
+            await RunCommittee(Opens(74), t => t < 63 ? _seats : _seats.Take(5), Honest, StillAcknowledged, seconds: Comes);
+            Assert.Equal((made, 62), (clock, Finality.LastJustified()!.Epoch));
+            Assert.Null(Finality.CommitteeStopsFinality(Globals.LastBlock.Height));
+        }
+
+        /// <summary>
+        /// The node goes back one block, as it does for a second certified one, and the time of the block it went back to is gone. The committee's hurry from there
+        /// on is no less one.
+        /// </summary>
+        [Fact]
+        public async Task AHurryAfterTheNodeWentBackABlock_IsAProof()
+        {
+            await NetworkThatEndsTerms();
+            await RunCommittee(Opens(66) + 5, _ => _seats, Honest);
+            await TakeSnapshot();
+            await RunCommittee(Opens(66) + 6, _ => _seats, Honest);
+            Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
+            Assert.Null(VreeElection.ArrivalAt(Opens(66) + 5));
+            await RunCommittee(Opens(80), _ => _seats, (_, votes, _) => votes.Take(0).Select(v => (v, 0L)), StillAcknowledged, seconds: _ => 1);
+            Assert.Contains("came too fast to carry them", Finality.CommitteeStopsFinality(Globals.LastBlock.Height));
+        }
+
+        /// <summary>
+        /// At fifty blocks a checkpoint, as on the main network: 25 blocks take an honest committee 250 seconds or more. Over 40 checkpoints it hurries
+        /// all the time, also after it stopped for as long as it can without an election or made slow blocks for hours, or takes turns; at five
+        /// seconds a block it leaves time for votes. A node that was behind for hours takes them all at once, in part slowly, with pauses.
+        /// </summary>
+        [Theory]
+        [InlineData("honest", 0)]
+        [InlineData("two seconds a block", 3)]
+        [InlineData("two seconds a block after a stop", 3)]
+        [InlineData("two seconds a block after slow ones", 3)]
+        [InlineData("two seconds a block after many stops", 3)]
+        [InlineData("two seconds and five in turn", 3)]
+        [InlineData("five seconds a block", 0)]
+        [InlineData("behind", 1)]
+        [InlineData("behind a quick committee", 1)]
+        [InlineData("behind, slowly in part", 1)]
+        [InlineData("behind, and it did not note all before", 1)]
+        [InlineData("behind, with pauses", 1)]
+        [InlineData("behind, and again at once", 1)]
+        [InlineData("behind, and again before it caught up", 1)]
+        public async Task AHurryAtFiftyBlocksACheckpoint(string how, int counted)
+        {
+            await NetworkThatEndsTerms();
+            Globals.FinalityEpochBlocks = 50;
+            var (first, last) = (Opens(60) + 1, Opens(100));
+            var at = 0L;
+            for (var h = first - 1_300; h <= last; h++)
+            {
+                var half = (h - first) / 25;
+                at += how switch
+                {
+                    "two seconds a block after slow ones" when h < first => 60,
+                    "two seconds a block after many stops" when h < first && h >= first - 125 => (first - h) % 25 < 15 ? 300 : 1,
+                    "behind, and again at once" when h == first || h == first + 10 => 6 * (last - first),
+                    "behind, and again before it caught up" when h == first || h == first + 300 => 6 * (last - first),
+                    _ when h < first => 12,
+                    "honest" => half % 7 == 0 ? 10 : 14,
+                    "two seconds a block after a stop" when h == first => 299,
+                    "two seconds and five in turn" => half % 2 == 0 ? 2 : 5,
+                    "five seconds a block" => 5,
+                    _ when how.StartsWith("two seconds") => 2,
+                    _ when h == first && !how.Contains("again") && !how.EndsWith("before") => (how.EndsWith("quick committee") ? 10 : 12) * (last - first),
+                    "behind, slowly in part" => half % 3 == 0 ? 4 : 1,
+                    "behind, with pauses" => h % 300 == 0 ? 400 : 1,
+                    _ => 1,
+                };
+                if (how.EndsWith("not note all before") && h < first)
+                {
+                    if (h == first - 9) at += 12 * (last - first);
+                    if (h < first - 5 && h > first - 9) continue;
+                }
+                VreeElection.NoteArrival(h, at);
+            }
+            Assert.Equal(counted, SeatRollCallService.Hurried(newest: 99, final: 55, term: Start).Count);
+            Assert.Equal(Math.Min(counted, 2), SeatRollCallService.Hurried(newest: 99, final: 97, term: Start).Count);
+            Assert.Equal(Math.Min(counted, 2), SeatRollCallService.Hurried(newest: 99, final: 55, term: Opens(98)).Count);
+        }
+
+        /// <summary>
+        /// Slow blocks and then fast ones look the same from a committee as to a node that fell behind bit by bit, and a node that did not note when it took the blocks
+        /// before cannot tell: twelve checkpoints of them count once, and of more each counts.
+        /// </summary>
+        [Theory]
+        [InlineData(12, 0, 1)]
+        [InlineData(13, 0, 3)]
+        [InlineData(12, 25, 1)]
+        [InlineData(13, 25, 3)]
+        [InlineData(12, 2_500, 1)]
+        [InlineData(13, 2_500, 3)]
+        public async Task WhatCameBefore_ExplainsNoMoreThanTwelveCheckpoints(long checkpoints, long notNoted, int counted)
+        {
+            await NetworkThatEndsTerms();
+            Globals.FinalityEpochBlocks = 50;
+            var (at, last) = (0L, Opens(100));
+            for (var h = last - 2_500; h <= last; h++)
+            {
+                at += h > last - checkpoints * 50 ? 1 : notNoted == 0 ? 25 : 12;
+                if (h > last - checkpoints * 50 || h <= last - checkpoints * 50 - notNoted) VreeElection.NoteArrival(h, at);
+            }
+            Assert.Equal(counted, SeatRollCallService.Hurried(newest: 99, final: 55, term: Start).Count);
+        }
+
+        // ── An election the committee would put off ─────────────────────────────────────────────────────────
+
+        /// <summary>An order that ends the term before 782 stands, and the committee has made the blocks up to <paramref name="until"/>.</summary>
+        private async Task OrderStands(long until, bool snapshots = false, long? past = null)
+        {
+            await NetworkThatEndsTerms();
+            var due = new List<(FinalityVotePool.Received Vote, long At)>();
+            await RunCommittee(Opens(75), _ => _seats, Dishonest(Carrying.EveryOther), snapshots ? Snapshots : null, due: due);
+            Assert.Null(TermEndService.Take(Order(750, Outside.Take(4))));
+            await RunCommittee(until, _ => _seats, Dishonest(Carrying.EveryOther), snapshots ? Snapshots : null, due: due);
+        }
+
+        private List<Seat> MembersOf(CasterMembershipRecord record) => _seats.Where(s => record.Casters.Any(c => c.Address == s.Address)).ToList();
+
+        /// <summary>
+        /// The committee stops before the last block of its term and still answers: with nothing more, with the certificate of a next block it gives nobody,
+        /// or with a second certified block beside the tip. The electors elect another where it stopped all the same, and their first block is taken there.
+        /// </summary>
+        [Theory]
+        [InlineData(781, "nothing")]
+        [InlineData(781, "a certificate")]
+        [InlineData(781, "a second block")]
+        [InlineData(780, "nothing")]
+        [InlineData(780, "a certificate")]
+        [InlineData(766, "a certificate")]
+        public async Task ACommitteeThatStopsShortOfTheEnd_IsReplacedThere(long stopsAt, string shows)
+        {
+            await OrderStands(stopsAt - 1);
+            var beside = RealBlock(Office);
+            await RunCommittee(stopsAt, _ => _seats.Take(0), Honest);
+            var probe = shows == "a second block" ? beside : RealBlock(Office);
+            Assert.NotEqual(beside.Hash, Globals.LastBlock.Hash);
+            if (shows != "nothing") await VreeService.AnswerProbeAsync(ProbeOf(Office, probe), null);
+            VreeService.NoteEvidence(probe.Height, probe.Hash, by: null);
+            Assert.False(VreeService.HasEvidenceAgainst(Globals.LastBlock.Height, Globals.LastBlock.Hash));
+
+            var (elected, refusals) = ElectedAtTheTip(Outside);
+            Assert.True(elected != null, string.Join(" | ", refusals));
+            Assert.Equal(stopsAt + 1, elected!.EffectiveFromHeight);
+            var (taken, step) = await Takes(RealBlock(MembersOf(elected), elected));
+            Assert.True(taken, step);
+            Assert.Null(TermEnd.Standing());
+            Assert.Equal(stopsAt + 1, TermEnd.ElectionAbove(750));
+            Assert.Null(TermEnd.ElectionAbove(stopsAt + 1));
+        }
+
+        /// <summary>
+        /// Without an order all of that keeps the electors from signing, as ever. With one that came after the certificate was seen, or a maintenance
+        /// hold the committee signed at the last moment, they sign.
+        /// </summary>
+        [Fact]
+        public async Task OnlyAnOrder_SetsAsideWhatTheCommitteeShows()
+        {
+            await NetworkThatEndsTerms();
+            await RunCommittee(Opens(75), _ => _seats, (target, votes, tip) => target % 2 == 0 ? votes.Select(v => (v, tip + 2)) : votes.Take(0).Select(v => (v, 0L)), StillAcknowledged,
+                delay: _ => FinalityVoteService.TargetEpochAt(Globals.LastBlock.Height) % 2 == 0 ? 0 : 5, seconds: h => InHalf(h, 0, t => t % 2 == 1) ? 1 : 10);
+            Assert.All(ElectedAtTheTip(Outside).Refusals, r => Assert.Equal("rule 3: the committee is reachable", r));
+            var next = RealBlock(Office);
+            Assert.True((await VreeService.AnswerProbeAsync(ProbeOf(Office, next), null)).Ack);
+            Assert.All(ElectedAtTheTip(Outside).Refusals, r => Assert.StartsWith("rule 2", r));
+
+            Assert.Null(TermEndService.Take(Order(750, Outside.Take(4))));
+            var hold = new CasterMembershipRecord
+            {
+                RecordSeq = 1, EffectiveFromHeight = Globals.LastBlock.Height + 1, PrevRecordHash = CasterMembershipStore.GetCurrent()!.RecordHash,
+                ChangeType = VreeElection.MaintenanceHoldChangeType, HoldSeconds = 3_600, Casters = CasterMembershipStore.GetCurrent()!.Casters,
+            };
+            hold.RecordHash = CasterMembershipStore.ComputeRecordHash(hold);
+            TipMade(420);
+            Assert.True(VreeElection.HoldActive(new[] { hold }, Globals.LastBlock.Height, Globals.LastBlock.Timestamp, TimeUtil.GetTime(), VreeElection.BlockAt));
+            DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership").Upsert(1, hold);
+            CasterMembershipStore.InvalidateCache();
+            VreeService.NoteSurveyForTests(Globals.LastBlock.Hash, committeeUnreachable: false);
+            var view = VreeService.CurrentView()!;
+            Assert.False(VreeService.FactsFor(view, Outside[0].Address).HoldActive);
+            Assert.Null(VreeElection.SignRefusal(view, 0, VreeService.FactsFor(view, Outside[0].Address)));
+        }
+
+        /// <summary>
+        /// The committee that was elected certified the block after the end. That is evidence against another election there, also while the ended
+        /// committee shows its own block to everyone, before and after.
+        /// </summary>
+        [Fact]
+        public async Task TheElectedCommitteesBlock_IsEvidence_AndTheEndedOnesDoesNotHideIt()
+        {
+            await OrderStands(781);
+            var (elected, _) = ElectedAtTheTip(Outside);
+            var theirs = RealBlock(Office, made: TimeUtil.GetTime() - 60);
+            var first = RealBlock(MembersOf(elected!), elected);
+            var (http, tip) = (VreeService.HttpGet, Globals.LastBlock);
+            var view = VreeService.CurrentView()!;
+            VreeService.HttpGet = (ip, _) => Task.FromResult<string?>(JsonConvert.SerializeObject(ip == "a" ? theirs : first));
+            NetworkStallSurvey.Reply Claims(string ip, Block block) => new() { Ip = ip, Height = block.Height, TipHash = block.Hash };
+            try
+            {
+                await VreeService.VerifyClaimsAsync(view, new[] { Claims("a", theirs) });
+                Assert.False(VreeService.HasEvidenceAgainst(tip.Height, tip.Hash));
+                await VreeService.VerifyClaimsAsync(view, new[] { Claims("a", theirs), Claims("b", first) });
+                Assert.True(VreeService.HasEvidenceAgainst(tip.Height, tip.Hash));
+                await VreeService.AnswerProbeAsync(ProbeOf(Office, theirs), null);
+                Assert.True(VreeService.HasEvidenceAgainst(tip.Height, tip.Hash));
+
+                // The same by a probe of the one elected.
+                VreeService.ResetEvidenceForTests();
+                DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership").Upsert(elected!.RecordSeq, elected);
+                CasterMembershipStore.InvalidateCache();
+                await VreeService.AnswerProbeAsync(ProbeOf(MembersOf(elected), first), null);
+                Assert.True(VreeService.HasEvidenceAgainst(tip.Height, tip.Hash));
+            }
+            finally { VreeService.HttpGet = http; }
+        }
+
+        /// <summary>
+        /// The committee stopped short of the end for the electors, who elected another at 780, and went on for this node. The order takes it back only to the end,
+        /// and no block there carries an election: a seat says where one was carried, and this node takes that branch.
+        /// </summary>
+        [Fact]
+        public async Task ANodeOnTheOldBranch_TakesTheElectionThatCameBeforeTheEnd()
+        {
+            await OrderStands(780, snapshots: true);
+            var (elected, _) = ElectedAtTheTip(Outside);
+            var first = RealBlock(MembersOf(elected!), elected);
+            for (var h = 781; h <= 790; h++) { await Apply(h); Snapshots(h); }
+            (Globals.ValidatorAddress, VreeService.LocalKey) = ("", () => ("", null, ""));
+            await TermEndService.AtTheEndAsync();
+            Assert.Equal((781, Hex(781), true), (Globals.LastBlock.Height, Globals.LastBlock.Hash, TermEnd.Waiting));
+            _seconds += TermEndService.PullSeconds;
+            var asked = await WithSeats(async _ => await TermEndService.TickAsync(), Elected(first));
+            Assert.Equal(new[] { "6 GetTermEnd/610", "6 GetElectionAbove/750", "6 GetBlock/781" }, asked);
+            Assert.Equal((781, first.Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+            Assert.Equal(elected!.RecordHash, MembershipChain.RecordFor(782)?.RecordHash);
+            Assert.Empty(TermEnd.Unanswered());
+            await WithSeats(async client =>
+            {
+                async Task<string> Asks(string height) => await client.GetStringAsync($"http://{AddressOf(6)}:{Globals.ValAPIPort}/valapi/validator/GetElectionAbove/{height}");
+                Assert.Equal(("781", "0", "0"), (await Asks("750"), await Asks("781"), await Asks(long.MaxValue.ToString())));
+            });
+        }
+
+        /// <summary>Whoever sends junk in a seat's name makes this node work out no electors: every signature is looked at before.</summary>
+        [Fact]
+        public async Task AnOrderWithOneGoodSignature_CostsNoElectors()
+        {
+            await NetworkThatEndsTerms();
+            await RunCommittee(Opens(75), _ => _seats, Dishonest(Carrying.EveryOther));
+            var known = typeof(TermEnd).GetField("_electors", BindingFlags.NonPublic | BindingFlags.Static)!;
+            TermEnd.ResetForTests();
+            var none = known.GetValue(null);
+            foreach (var checkpoint in new[] { 750L, 740, 730, 720, 710, 700 })
+            {
+                var order = Order(checkpoint, Outside.Take(4));
+                order.Signatures[3].Signature = order.Signatures[2].Signature;
+                Assert.Equal("a signature does not verify", TermEndService.Take(order));
+            }
+            Assert.Same(none, known.GetValue(null));
+            Assert.Null(TermEndService.Take(Order(750, Outside.Take(4))));
+            Assert.NotSame(none, known.GetValue(null));
+        }
+
+        // ── Nodes that could not go back, or were left alone ────────────────────────────────────────────────
+
+        /// <summary>
+        /// A node that caught up through the standstill takes no snapshots while it does, and the last final block can come just after the
+        /// slot's turn. It still has one to go back by to the end of the term. Nothing is taken before the rule's height.
+        /// </summary>
+        [Theory]
+        [InlineData(700, 760, true)]
+        [InlineData(0, 750, true)]
+        [InlineData(long.MaxValue, 760, true)]
+        [InlineData(0, 750, false)]
+        public async Task ANodeThatCaughtUp_CanGoBackToTheEnd(long syncedUpTo, long checkpoint, bool ruled)
+        {
+            await NetworkThatEndsTerms(ruled ? Start : 2_000);
+            (Globals.ValidatorAddress, VreeService.LocalKey) = ("", () => ("", null, ""));
+            void Slots(long tip) { if (tip <= syncedUpTo || StateSnapshotService.DueForATermsEnd(tip)) Snapshots(tip); }
+            var due = new List<(FinalityVotePool.Received Vote, long At)>();
+            if (checkpoint == 760) await RunCommittee(Opens(71) + 5, _ => _seats, Honest, Slots, due: due);
+            var end = TermEnd.EndsAtFor(checkpoint);
+            await RunCommittee(end + 48, _ => _seats, Dishonest(Carrying.EveryOther), Slots, due: due);
+            var final = Finality.FinalThrough()!.Value;
+            var slot = SnapshotManifest.GetManifest()?.FindById(SnapshotManifest.AnchorSlot100);
+            if (!ruled) { Assert.True(slot == null || slot.Height == 0); return; }
+            Assert.Equal((final + 50, SnapshotSlotStatus.Valid), (slot!.Height, slot.Status));
+            Assert.Null(TermEndService.Take(Order(checkpoint, Outside.Take(4))));
+            await TermEndService.AtTheEndAsync();
+            Assert.Equal((end - 1, Hex(end - 1)), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+        }
+
+        /// <summary>The block path takes that snapshot as the block is taken, on a node that is not synced yet; not one checkpoint earlier, and not again.</summary>
+        [Theory]
+        [InlineData(650, 0)]
+        [InlineData(660, 660)]
+        [InlineData(670, 660)]
+        public async Task TheSnapshotForTheEnd_IsTakenWithTheBlock_WhileANodeCatchesUp(long height, long slot)
+        {
+            await NetworkThatEndsTerms();
+            Globals.IsChainSynced = false;
+            await RunCommittee(height - 1, _ => _seats.Take(5), Honest, tip => { if (tip == 660) Snapshots(tip); });
+            Assert.Equal(610, Finality.FinalThrough());
+            StateTreiStatusService.SetSynced(height - 1);
+            var (taken, step) = await Takes(RealBlock(Office));
+            Assert.True(taken, step);
+            Assert.Equal(slot, SnapshotManifest.GetManifest()?.FindById(SnapshotManifest.AnchorSlot100) is { Status: SnapshotSlotStatus.Valid } s ? s.Height : 0);
+        }
+
+        /// <summary>
+        /// On the elected branch two peers are far ahead on the ended committee's. The peers on this node's own branch are not dropped for being behind those,
+        /// until a block at the end or above it is final; one that gives no height is.
+        /// </summary>
+        [Fact]
+        public async Task PeersOnTheElectedBranch_AreNotBehind()
+        {
+            await NetworkThatEndsTerms();
+            await RunCommittee(Opens(75), _ => _seats, Dishonest(Carrying.EveryOther));
+            var heights = new long[] { 900, 900, 785, -1 };
+            Assert.Equal(897, P2PClient.BehindBelow(heights));
+            Assert.Null(TermEndService.Take(Order(750, Outside.Take(4))));
+            Assert.Equal(0, P2PClient.BehindBelow(heights));
+            await RunCommittee(781, _ => _seats, Dishonest(Carrying.EveryOther));
+            var (elected, _) = ElectedAtTheTip(Outside);
+            Assert.True((await Takes(RealBlock(MembersOf(elected!), elected))).Taken);
+            Assert.Null(TermEnd.Standing());
+            Assert.Equal(0, P2PClient.BehindBelow(heights));
+            await RunCommittee(Opens(83), _ => _seats, Honest);
+            Assert.True(Finality.FinalThrough() >= 782);
+            Assert.Equal(897, P2PClient.BehindBelow(heights));
+            Assert.Equal(Globals.LastBlock.Height - 3, P2PClient.BehindBelow(new long[] { 10, 20 }));
+        }
+
+        /// <summary>
+        /// A node that took a block past the end from the casters' hub goes back, and takes the block of the elected committee from the hub too: it had
+        /// already accepted one at that height.
+        /// </summary>
+        [Fact]
+        public async Task ABlockPushedAfterTheNodeWentBack_IsTaken()
+        {
+            var accepted = typeof(BlockcasterNode).GetField("_acceptedHeight", BindingFlags.NonPublic | BindingFlags.Static)!;
+            var before = accepted.GetValue(null);
+            try
+            {
+                accepted.SetValue(null, -1L);
+                await NetworkThatEndsTerms();
+                (Globals.ValidatorAddress, VreeService.LocalKey) = ("", () => ("", null, ""));
+                await RunCommittee(781, _ => _seats, Dishonest(Carrying.EveryOther), Snapshots);
+                await BlockcasterNode.ReceiveConfirmedBlock(JsonConvert.SerializeObject(RealBlock(Office)), AddressOf(0));
+                Assert.Equal(782, Globals.LastBlock.Height);
+                Assert.Null(TermEndService.Take(Order(750, Outside.Take(4))));
+                await TermEndService.AtTheEndAsync();
+                Assert.Equal(781, Globals.LastBlock.Height);
+                var (elected, _) = ElectedAtTheTip(Outside);
+                var first = RealBlock(MembersOf(elected!), elected);
+                await BlockcasterNode.ReceiveConfirmedBlock(JsonConvert.SerializeObject(first), AddressOf(6));
+                Assert.Equal(first.Hash, Globals.LastBlock.Hash);
+            }
+            finally { accepted.SetValue(null, before); }
+        }
+
+        /// <summary>
+        /// An honest member of the ended committee had agreed on another block at the end. It takes the elected one from a seat. So does
+        /// a member of the elected committee that missed the round: otherwise a caster takes no block at the tip that it has not agreed on.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ACaster_TakesTheElectedBlockFromASeat(bool elects)
+        {
+            await OrderStands(781);
+            var (elected, _) = ElectedAtTheTip(Outside);
+            var first = RealBlock(MembersOf(elected!), elected);
+            var (caster, me) = (Globals.IsBlockCaster, elects ? MembersOf(elected!)[0] : _seats[0]);
+            try
+            {
+                (Globals.ValidatorAddress, VreeService.LocalKey, Globals.IsBlockCaster) = (me.Address, () => (me.Address, me.Key, me.Pub), true);
+                if (!elects) Globals.CasterApprovedBlockHashDict[782] = Hex(782);
+                Assert.True(await TermEndService.TakeElectedAsync(TermEnd.Standing()!, first, AddressOf(6)));
+                Assert.Equal(first.Hash, Globals.LastBlock.Hash);
+                Assert.Equal(elects, Globals.IsBlockCaster);
+            }
+            finally
+            {
+                Globals.IsBlockCaster = caster;
+                Globals.CasterApprovedBlockHashDict.TryRemove(782, out string? _);
+            }
+        }
+
+        /// <summary>Another recovery has its sources set: the election is taken at a later turn, and those sources stay.</summary>
+        [Fact]
+        public async Task WhileAnotherRecoveryRuns_ItsSourcesStay()
+        {
+            await OrderStands(781, snapshots: true);
+            var order = TermEnd.Standing()!;
+            var (elected, _) = ElectedAtTheTip(Outside);
+            var first = RealBlock(MembersOf(elected!), elected);
+            for (var h = 782; h <= 785; h++) await Apply(h);
+            RecoverySourcePolicy.Set(new[] { "198.51.100.7" }, Array.Empty<string>());
+            try
+            {
+                Assert.False(await TermEndService.TakeElectedAsync(order, first, AddressOf(6)));
+                Assert.True(RecoverySourcePolicy.IsEligible("198.51.100.7") && !RecoverySourcePolicy.IsEligible(AddressOf(6)));
+            }
+            finally { RecoverySourcePolicy.Clear(); }
+            Assert.True(await TermEndService.TakeElectedAsync(order, first, AddressOf(6)));
+            Assert.False(RecoverySourcePolicy.IsActive);
+        }
+
+        /// <summary>A node that starts at the end of the term, its peers ahead on the ended committee's branch: it counts as caught up, so it signs and asks. Without the order it goes on catching up.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ANodeThatStartsAtTheEnd_IsCaughtUp(bool ordered)
+        {
+            await NetworkThatEndsTerms();
+            await RunCommittee(Opens(75), _ => _seats, Dishonest(Carrying.EveryOther));
+            if (ordered) Assert.Null(TermEndService.Take(Order(750, Outside.Take(4))));
+            await RunCommittee(781, _ => _seats, Dishonest(Carrying.EveryOther));
+            var tip = Globals.LastBlock;
+            await using var run = new StartupSyncCheckTests.SyncRun(781, 0, testNet: false, waitSeconds: 1);
+            Globals.LastBlock = tip;
+            await run.Set(900, 900, 900);
+            run.Start();
+            Assert.Equal(ordered, await run.Synced(TimeSpan.FromSeconds(ordered ? 30 : 4)));
+        }
+    }
+}

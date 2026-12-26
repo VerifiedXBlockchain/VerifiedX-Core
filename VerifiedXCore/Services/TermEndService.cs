@@ -1,0 +1,266 @@
+using System.Collections.Concurrent;
+using Newtonsoft.Json;
+using VerifiedXCore.Data;
+using VerifiedXCore.Models;
+using VerifiedXCore.Utilities;
+
+namespace VerifiedXCore.Services
+{
+    /// <summary>What a validator answers when it is asked to sign the end of the committee's term.</summary>
+    public class TermEndSignatureAnswer
+    {
+        public string SignerAddress { get; set; } = "";
+        public string Signature { get; set; } = "";
+        /// <summary>It holds an order that ends the term already: asked for (GetTermEnd), not signed again.</summary>
+        public bool OrderStands { get; set; }
+        public string Refusal { get; set; } = "";
+    }
+
+    /// <summary>
+    /// The early end of a committee's term: the network side of <see cref="TermEnd"/>. Electors that hold the proof collect the others'
+    /// signatures and send the order to every elector and to the committee. Every node, wallets too, asks a few seats for
+    /// one while finality stands still, goes back to the end of the term when its chain is past it, and waits there for the block
+    /// that carries the election. Nothing here decides what a block means.
+    /// </summary>
+    public static class TermEndService
+    {
+        private const int TickMs = 5_000;
+        private static readonly TimeSpan ReplyTimeout = TimeSpan.FromSeconds(4);
+        /// <summary>The most bytes of an order: a signature for every seat a list may name.</summary>
+        internal const int MaxOrderBytes = 1024 * 1024;
+        /// <summary>The most bytes of a height.</summary>
+        private const int MaxHeightBytes = 64;
+        /// <summary>How often a node asks for orders while finality stands still, and how many seats, drawn at random.</summary>
+        internal const long PullSeconds = 30;
+        internal const int PullFrom = 3;
+        /// <summary>The electors collect in turn by their rank at the checkpoint: this many at once, the next ones this much later.</summary>
+        internal const int CollectorsAtOnce = 5;
+        internal const long CollectorsTurnSeconds = 30;
+        private const long CollectAgainSeconds = 15;
+        private const long RewindAgainSeconds = 60;
+
+        private static long _nextPull, _nextCollect, _nextRewind, _provenSince = -1;
+        private static volatile Mine? _mine;
+        private sealed record Mine(string Address, string Text, string Signature);
+
+        internal static void ResetForTests()
+        {
+            TermEnd.ResetForTests();
+            _nextPull = _nextCollect = _nextRewind = 0;
+            _provenSince = -1;
+            _mine = null;
+        }
+
+        /// <summary>The loop of every node.</summary>
+        public static Task RunAsync() => PausableLoop.RunAsync(TickAsync, TickMs, "TermEndService.RunAsync");
+
+        internal static async Task TickAsync()
+        {
+            if (!Globals.IsChainSynced || Globals.IsResyncing || Globals.LastBlock is not { } tip || !TermEnd.Active(TermEnd.EndsAtFor(tip.Height))) return;
+            using var unit = DbBackgroundWork.Enter(); // closing the stores waits for it
+            if (!unit.Entered) return;
+            await AtTheEndAsync();
+            await PullAsync();
+            if (!DbBackgroundWork.CloseRequested) await CollectAsync();
+        }
+
+        private static async Task<string?> GetAsync(string ip, string path, int maxBytes)
+        {
+            if (!InputValidationHelper.IsPeerIPAddress(ip)) return null;
+            try { return await NodeHttp.GetForShortReplyAsync($"http://{ip}:{Globals.ValAPIPort}/valapi/validator/{path}", timeout: ReplyTimeout, maxBytes: maxBytes); }
+            catch { return null; }
+        }
+
+        private static T? Parsed<T>(string? body) where T : class
+        {
+            if (string.IsNullOrEmpty(body) || body == "0") return null;
+            try { return BoundedJson.Parse(body, BoundedJson.ValidatorApi, typeof(T)).ToObject<T>(); }
+            catch { return null; }
+        }
+
+        /// <summary>A block as a seat serves it, held to the bounds of a block posted to this node before any of it is built.</summary>
+        private static async Task<Block?> BlockAsync(string ip, long height)
+        {
+            var body = await GetAsync(ip, $"GetBlock/{height}", NodeHttp.MaxBlockAnswerBytes);
+            if (string.IsNullOrEmpty(body) || body == "0" || ProofUtility.ServedBlockRefusal(body) != null) return null;
+            try { return JsonConvert.DeserializeObject<Block>(body, JsonSecurityHelper.PeerObjectSettings); }
+            catch { return null; }
+        }
+
+        // ── Signing and collecting ──────────────────────────────────────────────────────────────
+
+        /// <summary>GetTermEndSignature: this validator's signature on the end of the term at a checkpoint, or why not. A read: what it signs is the same for every asker.</summary>
+        public static TermEndSignatureAnswer AnswerSignature(long checkpoint)
+        {
+            var (self, key, publicKey) = VreeService.LocalKey();
+            if (string.IsNullOrEmpty(self) || key == null) return new TermEndSignatureAnswer { Refusal = "this node has no validator key" };
+            if (TermEnd.SignRefusal(checkpoint, self, out _) is { } refusal)
+                return new TermEndSignatureAnswer { SignerAddress = self, Refusal = refusal, OrderStands = TermEnd.Standing() != null };
+            var text = TermEnd.Text(checkpoint, BlockchainData.GetBlockHashByHeight(checkpoint)!);
+            if (_mine is { } mine && mine.Address == self && mine.Text == text) return new TermEndSignatureAnswer { SignerAddress = self, Signature = mine.Signature };
+            var signature = SignatureService.CreateSignature(text, key, publicKey);
+            if (signature == "ERROR") return new TermEndSignatureAnswer { SignerAddress = self, Refusal = "signing failed" };
+            _mine = new Mine(self, text, signature);
+            CasterLogUtility.Log($"TERM-END: signed the end of this committee's term before block {TermEnd.EndsAtFor(checkpoint)}: {Finality.CommitteeStopsFinality(Globals.LastBlock.Height)}.", "VREE");
+            return new TermEndSignatureAnswer { SignerAddress = self, Signature = signature };
+        }
+
+        /// <summary>
+        /// An elector that would sign asks the others. In turn by rank, so that a network that holds the proof is not asked by all of
+        /// itself at once, and a few at a time, so that some who only ask and give nobody the order hold nothing up.
+        /// </summary>
+        internal static async Task CollectAsync()
+        {
+            var self = VreeService.LocalKey().Address;
+            if (string.IsNullOrEmpty(self)) return;
+            var checkpoint = FinalityVote.HeightOf(FinalityVoteService.TargetEpochAt(Globals.LastBlock.Height));
+            if (TermEnd.SignRefusal(checkpoint, self, out var electors) != null) { _provenSince = -1; return; }
+            var now = TermEnd.Seconds();
+            if (_provenSince < 0) _provenSince = now;
+            if (now < _nextCollect) return;
+            var hash = BlockchainData.GetBlockHashByHeight(checkpoint)!;
+            var place = VreeElection.Ranked(hash, electors!.Counted).IndexOf(self);
+            if (now - _provenSince < place / CollectorsAtOnce * CollectorsTurnSeconds) return;
+            _nextCollect = now + CollectAgainSeconds;
+
+            var text = TermEnd.Text(checkpoint, hash);
+            var signatures = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
+            if (AnswerSignature(checkpoint) is { Signature.Length: > 0 } mine) signatures[self] = mine.Signature;
+            var holders = new ConcurrentBag<string>();
+            await Task.WhenAll(electors.Counted.Where(a => a != self).Select(async address =>
+            {
+                if (VreeService.ContactIp(electors.Epoch.Electors[address]) is not { } ip) return;
+                var answer = Parsed<TermEndSignatureAnswer>(await GetAsync(ip, $"GetTermEndSignature/{checkpoint}", NodeHttp.MaxPeerReplyBytes));
+                if (answer == null || answer.SignerAddress != address) return;
+                if (answer.OrderStands) holders.Add(ip);
+                else if (!string.IsNullOrEmpty(answer.Signature) && SignatureService.VerifySignature(address, text, answer.Signature)) signatures[address] = answer.Signature;
+            }));
+            // One that holds an order signs no other: the one it holds is what is missing here.
+            if (!holders.IsEmpty) await AskAsync(holders.OrderBy(_ => Random.Shared.Next()).Take(PullFrom));
+            if (TermEnd.Standing() != null || signatures.Count < electors.Epoch.RatifyNeeded) return;
+
+            var order = new TermEndOrder
+            {
+                Checkpoint = checkpoint, CheckpointHash = hash, EndsAt = TermEnd.EndsAtFor(checkpoint),
+                Signatures = signatures.OrderBy(s => s.Key, StringComparer.Ordinal).Take(electors.Epoch.RatifyNeeded)
+                    .Select(s => new RecordSignature { SignerAddress = s.Key, Signature = s.Value }).ToList(),
+            };
+            if (Take(order) is { } refusal) { CasterLogUtility.Log($"TERM-END: the order collected here is not kept: {refusal}.", "VREE"); return; }
+            await AnnounceAsync(order, electors);
+        }
+
+        /// <summary>Sends an order to the electors and the committee once. Whoever it does not reach asks for it (<see cref="PullAsync"/>).</summary>
+        private static async Task AnnounceAsync(TermEndOrder order, TermEnd.Electors electors)
+        {
+            var json = JsonConvert.SerializeObject(order);
+            var committee = CasterMembershipStore.GetForHeight(Globals.LastBlock.Height + 1)?.Casters.Select(c => c.PeerIP?.Replace("::ffff:", "")) ?? Enumerable.Empty<string?>();
+            var ips = electors.Epoch.Electors.Where(e => e.Key != Globals.ValidatorAddress).Select(e => VreeService.ContactIp(e.Value)).Concat(committee)
+                .Where(ip => InputValidationHelper.IsPeerIPAddress(ip)).Distinct().ToList();
+            await Task.WhenAll(ips.Select(async ip =>
+            {
+                try { await NodeHttp.PostWithoutReadingAsync($"http://{ip}:{Globals.ValAPIPort}/valapi/validator/AnnounceTermEnd", json, timeout: ReplyTimeout); } catch { }
+            }));
+        }
+
+        /// <summary>AnnounceTermEnd, and every other way an order comes: keeps it when it holds. Returns why not ("known" for one held already), or null.</summary>
+        public static string? Take(TermEndOrder? order)
+        {
+            if (!TermEnd.Keep(order, out var refusal)) return refusal;
+            var note = $"two thirds of the electors ended this committee's term before block {order!.EndsAt} (checkpoint {order.Checkpoint}): it kept finality votes out of blocks. An election follows there.";
+            CasterLogUtility.Log($"TERM-END: {note}", "VREE");
+            ConsoleWriterService.Output($"[Validators] {note}");
+            return null;
+        }
+
+        /// <summary>GetTermEnd: the order this node follows, or else the newest it kept, that ends a term above a height. None it gave up.</summary>
+        public static TermEndOrder? Serve(long above) =>
+            TermEnd.Standing() is { } standing && standing.EndsAt > above ? standing
+            : TermEnd.Kept().Where(k => !k.GivenUp && k.Order.EndsAt > above).Select(k => k.Order).FirstOrDefault();
+
+        // ── Asking for orders, and for the block that answers one ───────────────────────────────
+
+        private static async Task AskAsync(IEnumerable<string> ips)
+        {
+            if (Finality.FinalThrough() is not long final) return;
+            await Task.WhenAll(ips.Select(async ip =>
+            {
+                if (Parsed<TermEndOrder>(await GetAsync(ip, $"GetTermEnd/{Math.Max(0, final)}", MaxOrderBytes)) is { } order) Take(order);
+            }));
+        }
+
+        /// <summary>
+        /// While finality stands still, or an order waits for its election: asks a few seats for the order they hold, and for the
+        /// block that carried an election on their chain since the order's checkpoint: at the end of the term, or before it where the
+        /// committee stopped earlier. That branch is the chain, whatever this node's peers go on with. Also after this node
+        /// gave the order up.
+        /// </summary>
+        internal static async Task PullAsync()
+        {
+            var now = TermEnd.Seconds();
+            if (now < _nextPull) return;
+            _nextPull = now + PullSeconds;
+            var tip = Globals.LastBlock.Height;
+            var waiting = TermEnd.Unanswered();
+            if (waiting.Count == 0 && !(Finality.LastFinal() is { } final && FinalityVote.EpochOf(tip) - final.Epoch >= Globals.FinalityCensorshipEpochs)) return;
+            var seats = SeatIps(tip + 1);
+            await AskAsync(seats);
+            if (waiting.Count == 0) return;
+            var above = waiting.Min(o => o.Checkpoint);
+            foreach (var ip in seats)
+            {
+                if (DbBackgroundWork.CloseRequested) return;
+                if (!long.TryParse(await GetAsync(ip, $"GetElectionAbove/{above}", MaxHeightBytes), out var elected)) continue;
+                if (waiting.Find(o => o.Checkpoint < elected && elected <= o.EndsAt) is { } order && await TakeElectedAsync(order, await BlockAsync(ip, elected), ip)) return;
+            }
+        }
+
+        /// <summary>A few seats drawn at random, at the addresses they announced on chain, or at those this node's directory has.</summary>
+        private static List<string> SeatIps(long height)
+        {
+            var set = ValidatorSeats.SetInForceAt(height);
+            if (set == null) return new List<string>();
+            var kept = set.MemberAddresses;
+            return Enumerable.Range(0, set.Members.Count).Where(i => set.Members[i] != Globals.ValidatorAddress).OrderBy(_ => Random.Shared.Next())
+                .Select(i => VreeService.ContactIp(new Bitcoin.Models.VBTCValidator { ValidatorAddress = set.Members[i], IPAddress = (kept != null && i < kept.Count ? kept[i] : null) ?? "" }))
+                .OfType<string>().Where(InputValidationHelper.IsPeerIPAddress).Distinct().Take(PullFrom).ToList();
+        }
+
+        /// <summary>
+        /// Takes the block that carries the election after an order: as the next block when this node is there, by a reorg from the seat
+        /// that served it when this node's chain went on. Its election and its committee's certificate are judged first, and the
+        /// block in full as any other. Also when this node has a block of that hash there: the election is not in the hash, and
+        /// it has the block without it. Not while another recovery runs, whose sources these would replace.
+        /// </summary>
+        internal static async Task<bool> TakeElectedAsync(TermEndOrder order, Block? block, string ip)
+        {
+            if (block?.MembershipRecord == null || block.Height <= order.Checkpoint || block.Height > order.EndsAt || block.GetBlockHash() != block.Hash) return false;
+            if (VreeElection.JudgeCarried(block) != VreeElection.CarriedVerdict.Valid || !ConsensusCertificateVerifier.VerifyOrNotRequired(block)) return false;
+            var tip = Globals.LastBlock.Height;
+            if (tip < block.Height - 1) return false;
+            if (tip == block.Height - 1)
+            {
+                ForkRecoveryUtility.ApproveIfCertified(block); // or a caster holds it against the round it last had here
+                return await BlockValidatorService.ValidateBlock(block, false);
+            }
+            if (ForkRecoveryUtility.IsRecoveryInProgress || RecoverySourcePolicy.IsActive) return false;
+            RecoverySourcePolicy.Set(new[] { ip }, Array.Empty<string>());
+            try { return await ForkRecoveryUtility.DeepReorgAsync(block.Height, block.Hash, ip, "TermEnd", block); }
+            finally { RecoverySourcePolicy.Clear(); }
+        }
+
+        // ── At the end of a term ────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// Past the end of a term: goes back to it, and waits there for the election (<see cref="TermEnd.StillWaits"/>). A node that
+        /// cannot go back that far waits where it is, and follows the chain again like any other when none came.
+        /// </summary>
+        internal static async Task AtTheEndAsync()
+        {
+            if (!TermEnd.StillWaits() || TermEnd.Standing() is not { } order) return;
+            var now = TermEnd.Seconds();
+            if (Globals.LastBlock.Height < order.EndsAt || now < _nextRewind) return;
+            _nextRewind = now + RewindAgainSeconds;
+            await ForkRecoveryUtility.RewindToTermEndAsync(order);
+        }
+    }
+}

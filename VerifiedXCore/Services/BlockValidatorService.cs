@@ -1092,6 +1092,14 @@ namespace VerifiedXCore.Services
                 if (!validateOnly)
                     CarriedRecordCompletion.TryComplete(block);
 
+                // The electors ended the term of the committee before this block: only a block that carries an election follows here.
+                // Which branch this node is on, never what a block does: it blames nobody and counts towards no recovery.
+                if (!validateOnly && TermEnd.BlockRefusal(block) is { } termEnded)
+                {
+                    DbContext.Rollback("BlockValidatorService.ValidateBlock()-termEnd", termEnded);
+                    return result;
+                }
+
                 // Certificates are attached after local craft (TryAttachCertificateAsync) and before broadcast.
                 // validateOnly preflight must not require a cert yet; full acceptance paths use validateOnly=false.
                 // blockDownloads is exempt: certs are not part of the block hash and attestations are
@@ -2350,8 +2358,12 @@ namespace VerifiedXCore.Services
                     // Roll the oldest snapshot slot forward every SnapshotCadence blocks so fork/crash
                     // recovery can restore from a near-tip snapshot instead of a full genesis replay.
                     // Runs synchronously inside the block-processing path (no concurrent UpdateTreis);
-                    // typical cost is well under a second. Gated off during initial download/resync.
-                    if (block.Height % StateSnapshotService.SnapshotCadence == 0
+                    // typical cost is well under a second. Gated off during initial download/resync, but for the one slot a
+                    // node may need to leave the branch of a committee whose term the electors ended.
+                    var forATermsEnd = !Globals.IsResyncing && !BlockRollbackUtility.IsResetTreisRunning && StateSnapshotService.DueForATermsEnd(block.Height);
+                    if (forATermsEnd)
+                        await StateSnapshotService.UpdateAnchorCycleAsync(block.Height, block.Hash, SnapshotManifest.AnchorSlot100, rebuildInBackground: Globals.IsChainSynced);
+                    else if (block.Height % StateSnapshotService.SnapshotCadence == 0
                         && Globals.IsChainSynced
                         && !Globals.IsResyncing
                         && !BlockRollbackUtility.IsResetTreisRunning)

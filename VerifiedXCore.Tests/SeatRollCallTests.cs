@@ -43,6 +43,8 @@ namespace VerifiedXCore.Tests
         /// <summary>Block hashes differ from test to test: what a node keeps by hash is never another test's.</summary>
         private static string _chain = "";
         private readonly long[] _prior = Read();
+        private readonly string _priorAnchor = Globals.MembershipAnchorRecordHash;
+        private readonly System.Collections.Concurrent.ConcurrentBag<Peers> _priorCasters = Globals.BlockCasters;
         private List<Seat> _seats = new();
 
         private static long[] Read() => new[]
@@ -50,6 +52,7 @@ namespace VerifiedXCore.Tests
             Globals.FinalityVoteHeight, Globals.FinalityEnforceHeight, Globals.FinalityEpochBlocks, Globals.SeatPopulationHeight, Globals.SeatRolesHeight, Globals.SeatChangePointBlocks,
             Globals.ValidatorBondHeight, Globals.BitcoinAttestationRecordHeight, Globals.SeatSuspendBlocks, Globals.SeatSuspendedExitBlocks, Globals.TrustModelRepairHeight, Globals.SeatReturnsUnpacedHeight,
             Globals.CeremonyLivenessHeight, Globals.DrawnCommitteeHeight, Globals.VrfSeedHeight, Globals.CommitteeSeedDeadlineBlocks, Globals.SeatRollCallHeight, Globals.VreeActivationHeight, Globals.CertEnforceHeight, Globals.CommitmentFormatV3Height,
+            Globals.EarlyTermEndHeight, Globals.MembershipChainHeight,
         };
 
         private static void Write(long[] v)
@@ -57,7 +60,7 @@ namespace VerifiedXCore.Tests
             (Globals.FinalityVoteHeight, Globals.FinalityEnforceHeight, Globals.FinalityEpochBlocks, Globals.SeatPopulationHeight, Globals.SeatRolesHeight, Globals.SeatChangePointBlocks) = (v[0], v[1], v[2], v[3], v[4], v[5]);
             (Globals.ValidatorBondHeight, Globals.BitcoinAttestationRecordHeight, Globals.SeatSuspendBlocks, Globals.SeatSuspendedExitBlocks, Globals.TrustModelRepairHeight, Globals.SeatReturnsUnpacedHeight) = (v[6], v[7], v[8], v[9], v[10], v[11]);
             (Globals.CeremonyLivenessHeight, Globals.DrawnCommitteeHeight, Globals.VrfSeedHeight, Globals.CommitteeSeedDeadlineBlocks, Globals.SeatRollCallHeight) = (v[12], v[13], v[14], v[15], v[16]);
-            if (v.Length > 17) (Globals.VreeActivationHeight, Globals.CertEnforceHeight, Globals.CommitmentFormatV3Height) = (v[17], v[18], v[19]);
+            if (v.Length > 17) (Globals.VreeActivationHeight, Globals.CertEnforceHeight, Globals.CommitmentFormatV3Height, Globals.EarlyTermEndHeight, Globals.MembershipChainHeight) = (v[17], v[18], v[19], v[20], v[21]);
         }
 
         public SeatRollCallTests(ITestOutputHelper output)
@@ -82,6 +85,10 @@ namespace VerifiedXCore.Tests
             VreeService.ResetForTests();
             CasterMembershipStore.InvalidateCache();
             Write(_prior);
+            Globals.MembershipAnchorRecordHash = _priorAnchor;
+            Globals.BlockCasters = _priorCasters;                                                  // a block that carries an election seats its casters
+            Globals.SyncKnownCastersFromBlockCasters();
+            MembershipChain.ResetForTests();
             Globals.CustomPath = _priorCustomPath;
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
         }
@@ -91,9 +98,11 @@ namespace VerifiedXCore.Tests
             FinalityVotePool.ResetForTests();
             Finality.ResetCensorshipForTests();
             SeatRollCallService.ResetForTests();
+            TermEndService.ResetForTests();
             VrfSeed.ClearCacheForTests();
             VreeElection.ClearCachesForTests();
             VBTCValidatorRegistry.ResetWindowForTests();
+            Globals.CasterApprovedBlockHashDict.Clear();                                           // a recovery approves the certified block it takes
         }
 
         /// <summary>Seats bonded long ago, in P from the first change point, and registered in the first block.</summary>
