@@ -138,6 +138,8 @@ namespace VerifiedXCore.Utilities
             // otherwise a pool kept full of free ones refuses every transfer rated below them (a transfer under 0.1 VFX).
             var paysFee = tx.Fee > 0M;
 
+            var poolNow = (stats.count, stats.sizeBytes, ArrivalMark);
+
             // A full pool that just had nothing to give up for this rating (or a better one) refuses at once:
             // otherwise every refused submission would pay for a whole-pool scan.
             if (!deadlineBound)
@@ -148,8 +150,10 @@ namespace VerifiedXCore.Utilities
                         return (false, canAdd.reason, none);
                 }
             }
+            else if (besideCount == 0 && NoRoomForDeadline(rating, paysFee, SizeOf(tx), poolNow))
+                return (false, canAdd.reason, none);
 
-            var victims = PlanEviction(
+            var victims = PlanEviction(out var room,
                 targetCount: (int)(Globals.MaxMempoolEntries * 0.95),
                 targetSize: (long)(Globals.MaxMempoolSizeBytes * 0.95),
                 onlyRatedBelow: rating,
@@ -168,11 +172,29 @@ namespace VerifiedXCore.Utilities
                         _noRoomForRatingUntilUtc = DateTime.UtcNow + AdmissionSizeCacheTtl;
                     }
                 }
+                else if (besideCount == 0)
+                    lock (AdmissionStatsLock) _noRoomForDeadline[(rating, paysFee)] = (room, poolNow, DateTime.UtcNow + AdmissionSizeCacheTtl);
                 return (false, canAdd.reason, none);
             }
 
             var after = CanAddToMempool(tx, stats.count + besideCount - victims.Count, stats.sizeBytes + besideBytes - victims.Sum(SizeOf));
             return (after.canAdd, after.reason, after.canAdd ? victims : none);
+        }
+
+        /// <summary>
+        /// The room a full pool just had to give a transaction with a deadline that it refused, all that such a one may displace gone:
+        /// by rating and whether it pays a fee, which say what it may displace. Whatever its size, one no larger was looked for, so
+        /// many of ever smaller sizes cost one read. One for each kind, so that two sent in turn do not take each other's place.
+        /// It says nothing once something has entered or left the pool: what may go can be another then. Under <see cref="AdmissionStatsLock"/>.
+        /// </summary>
+        private static readonly Dictionary<(TransactionRating Rating, bool PaysFee), (long Room, (int Count, long Bytes, long Arrivals) Pool, DateTime UntilUtc)> _noRoomForDeadline = new();
+
+        /// <summary>Whether a moment ago, of the same pool, one that could displace no less was refused, and the room there was does not take this one: the pool is not read again for it.</summary>
+        private static bool NoRoomForDeadline(TransactionRating rating, bool paysFee, long bytes, (int Count, long Bytes, long Arrivals) poolNow)
+        {
+            var now = DateTime.UtcNow;
+            lock (AdmissionStatsLock)
+                return _noRoomForDeadline.Any(x => x.Value.UntilUtc > now && x.Value.Pool == poolNow && rating >= x.Key.Rating && (x.Key.PaysFee || !paysFee) && bytes > x.Value.Room);
         }
 
         private static void Evict(List<Transaction> victims)
@@ -388,6 +410,11 @@ namespace VerifiedXCore.Utilities
                 reason = plan.reason;
                 if (!plan.admit)
                     return false;
+                if (VerifiedXCore.Privacy.MempoolNullifierTracker.ClaimForPool(tx) is { } spent)
+                {
+                    reason = spent;
+                    return false;
+                }
                 // The row's id is its arrival here, which a producer orders registrations by: an id the transaction
                 // already carries is not kept, and the insert makes a new one.
                 tx.Id = LiteDB.ObjectId.Empty;
@@ -397,13 +424,28 @@ namespace VerifiedXCore.Utilities
                     reason = "The mempool insert failed.";
                     return false;
                 }
-                NoteInserted(tx);
-                VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(tx);
-                VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.DropCopiesReplacedBy(tx);
-                Evict(plan.victims);
-                GiveWayToRecover(tx, mempool);
+                OnceItWaits(tx,
+                    () => NoteInserted(tx),
+                    () => VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(tx),
+                    () => VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.DropCopiesReplacedBy(tx),
+                    () => Evict(plan.victims),
+                    () => GiveWayToRecover(tx, mempool));
                 return true;
             }
+        }
+
+        /// <summary>Tests only: runs before the pool is read for what gives way to a Recover() just put in it.</summary>
+        internal static Action? BeforeGivingWayForTests;
+
+        /// <summary>
+        /// What is done once <paramref name="tx"/> is in the pool. It waits and is sent out whatever fails here, so a fault in this
+        /// node's own store is logged and each other step still runs: thrown on, the caller was told that it had not been sent.
+        /// </summary>
+        internal static void OnceItWaits(Transaction tx, params Action[] steps)
+        {
+            foreach (var step in steps)
+                try { step(); }
+                catch (Exception ex) { ErrorLogUtility.LogError($"{tx.Hash} waits in the mempool. What follows its insert failed: {ex.Message}", "MempoolEvictionUtility.OnceItWaits()"); }
         }
 
         /// <summary>
@@ -452,11 +494,8 @@ namespace VerifiedXCore.Utilities
                     return false;
                 }
                 foreach (var tx in entering)
-                {
-                    NoteInserted(tx);
-                    VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(tx);
-                }
-                Evict(plan.victims);
+                    OnceItWaits(tx, () => NoteInserted(tx), () => VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(tx));
+                OnceItWaits(entering[^1], () => Evict(plan.victims));
                 return true;
             }
         }
@@ -512,7 +551,9 @@ namespace VerifiedXCore.Utilities
             if (string.IsNullOrEmpty(tx.FromAddress))
                 return null;
             if (!VerifiedXCore.Services.SameBlockDebitGuard.IsReserveRecover(tx))
-                return WaitingRecoverOf(tx.FromAddress, tx.Hash, mempool) is { } waiting
+                // One past its time is mined no more, and keeps nothing out.
+                return WaitingRecoverHashes(tx.FromAddress, tx.Hash, mempool)
+                    .FirstOrDefault(hash => !VerifiedXCore.Services.SameBlockDebitGuard.IsPastRecover(hash, () => mempool.FindOne(x => x.Hash == hash))) is { } waiting
                     ? $"{tx.FromAddress} has Recover() {waiting} waiting; no other transaction of it may join it."
                     : null;
             // A Recover() beside a waiting one of its reserve: it takes the waiting one's place only when it outranks it
@@ -563,6 +604,7 @@ namespace VerifiedXCore.Utilities
         {
             if (string.IsNullOrEmpty(tx.FromAddress) || !VerifiedXCore.Services.SameBlockDebitGuard.IsReserveRecover(tx))
                 return;
+            BeforeGivingWayForTests?.Invoke();
             SeedWaitingRecovers(mempool);
             // A waiting Recover() of the reserve it outranks (one signed earlier, or one past its time) goes too.
             var outranked = OutrankedWaitingRecovers(tx, mempool);
@@ -580,9 +622,45 @@ namespace VerifiedXCore.Utilities
             LogUtility.Log($"Recover() {tx.Hash} of {tx.FromAddress} takes the place of its {replaced.Count} other waiting transactions.", "MempoolEvictionUtility.GiveWayToRecover()");
         }
 
+        /// <summary>
+        /// The latest arrival of each sender in the pool, numbered: a transaction judged beside its sender's waiting ones is put in
+        /// the pool only when none of its sender's came in since it was judged (<see cref="CameInSince"/>), and no waiting transaction
+        /// is read to know it. Every insert into the pool notes its own, after it and under <see cref="AdmitLock"/>. Node-local.
+        /// </summary>
+        private static readonly Dictionary<string, long> LatestArrivals = new(StringComparer.Ordinal);
+        private static long _arrivals;
+        private static long _arrivalsForgotten;
+
+        /// <summary>To be read before a transaction is judged, for <see cref="CameInSince"/>.</summary>
+        internal static long ArrivalMark => Interlocked.Read(ref _arrivals);
+
+        /// <summary>Whether a transaction of the sender of <paramref name="tx"/> was put in the pool after <paramref name="mark"/> was read; never for one whose sender is a name that others share (the shielded pool's).</summary>
+        internal static bool CameInSince(Transaction tx, long mark)
+        {
+            if (VerifiedXCore.Services.LedgerIntegrityRules.ProposalCutSender(tx) is not { } sender) return false;
+            lock (AdmitLock)
+                return mark < _arrivalsForgotten || (LatestArrivals.TryGetValue(sender, out var latest) && latest > mark);
+        }
+
+        internal static void NoteArrival(Transaction tx)
+        {
+            if (string.IsNullOrEmpty(tx.FromAddress)) return;
+            lock (AdmitLock)
+            {
+                var number = Interlocked.Increment(ref _arrivals);
+                if (LatestArrivals.Count >= Globals.MaxMempoolEntries && !LatestArrivals.ContainsKey(tx.FromAddress))
+                {
+                    LatestArrivals.Clear();
+                    _arrivalsForgotten = number; // what is being judged now is judged once more
+                }
+                LatestArrivals[tx.FromAddress] = number;
+            }
+        }
+
         /// <summary>Counts a transaction just inserted into the mempool toward the byte total and records when it arrived.</summary>
         public static void NoteInserted(Transaction tx)
         {
+            NoteArrival(tx);
             lock (AdmissionStatsLock) _cachedSizeBytes += SizeOf(tx);
             if (!string.IsNullOrEmpty(tx.Hash))
                 ArrivedAtUtc[tx.Hash] = DateTime.UtcNow;
@@ -652,6 +730,7 @@ namespace VerifiedXCore.Utilities
             {
                 _cachedSizeAtUtc = DateTime.MinValue;
                 _noRoomForRatingUntilUtc = DateTime.MinValue;
+                _noRoomForDeadline.Clear();
             }
         }
 
@@ -726,9 +805,12 @@ namespace VerifiedXCore.Utilities
         /// leaves room for it under both caps, so honest entries are never removed for a transaction that is then refused.</param>
         internal static List<string> EvictLowestPriority(int targetCount, long targetSize, TransactionRating? onlyRatedBelow, long? knownTotalSize, out long freedBytes, long? mustFitBytes = null)
         {
-            var victims = PlanEviction(targetCount, targetSize, onlyRatedBelow, knownTotalSize, mustFitBytes);
+            var victims = PlanEviction(out _, targetCount, targetSize, onlyRatedBelow, knownTotalSize, mustFitBytes);
             return ExecuteEviction(TransactionData.GetPool(), victims ?? new List<Transaction>(), out freedBytes);
         }
+
+        /// <summary>Tests only: how often the whole pool was read to find what could make room.</summary>
+        internal static int WholePoolReadsForTests;
 
         /// <summary>
         /// The entries an eviction would remove, lowest rating first: null when nothing needs to go, or when
@@ -737,8 +819,11 @@ namespace VerifiedXCore.Utilities
         /// <param name="sameRatedOrdinaryToo">Entries rated the same as <paramref name="onlyRatedBelow"/> may go too, unless
         /// they are themselves deadline-bound and among their sender's first <see cref="ProtectedPerSender"/> such entries.</param>
         /// <param name="feeFreeLifecycleToo">Fee-free registrations, heartbeats and exits may go too, whatever their rating.</param>
-        private static List<Transaction>? PlanEviction(int targetCount, long targetSize, TransactionRating? onlyRatedBelow, long? knownTotalSize, long? mustFitBytes, bool sameRatedOrdinaryToo = false, bool feeFreeLifecycleToo = false)
+        /// <param name="room">The largest that fits once the entries it may displace are gone; 0 when the pool stays full by its number of entries.</param>
+        private static List<Transaction>? PlanEviction(out long room, int targetCount, long targetSize, TransactionRating? onlyRatedBelow, long? knownTotalSize, long? mustFitBytes, bool sameRatedOrdinaryToo = false, bool feeFreeLifecycleToo = false)
         {
+            room = 0;
+            System.Threading.Interlocked.Increment(ref WholePoolReadsForTests);
             var mempool = TransactionData.GetPool();
             var allTxs = mempool.FindAll().ToList();
 
@@ -793,9 +878,9 @@ namespace VerifiedXCore.Utilities
             if (mustFitBytes != null)
             {
                 var total = knownTotalSize ?? allTxs.Sum(SizeOf);
-                var fits = allTxs.Count - victims.Count < Globals.MaxMempoolEntries
-                    && total - plannedBytes + mustFitBytes.Value <= Globals.MaxMempoolSizeBytes;
-                if (!fits)
+                if (allTxs.Count - victims.Count < Globals.MaxMempoolEntries)
+                    room = Globals.MaxMempoolSizeBytes - (total - plannedBytes);
+                if (mustFitBytes.Value > room)
                     return null;
             }
 
