@@ -601,6 +601,67 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A start that cannot read the record of the state leaves open what the state is applied through: it settles no digest, and no block
+        /// is signed or taken. Once the record reads, at the start's check or later, it is as after a start that read it. A record that says
+        /// a restore did not end stops the node then.
+        /// </summary>
+        [Theory]
+        [InlineData(true, "synced")]
+        [InlineData(false, "synced")]
+        [InlineData(false, "missing writes")]
+        [InlineData(false, "destroyed by a restore")]
+        public async Task AStartThatCannotReadTheRecordOfTheState_SettlesTheDigest_OnceItReads(bool byTheStartsCheck, string says)
+        {
+            await StartTheChain(3);
+            await Advance(2);
+            Assert.True(await Take(Next(Offence(Signers[0], _members[^1], Tip - 1))));
+            SignAs(_members[0]);
+            AttestationGuard.ResetForTests();
+            var (priorEnforce, readAgain, resyncing) = (Globals.CertEnforceHeight, StateTreiStatusService.ReadAgainMs, Globals.IsResyncing);
+            Globals.CertEnforceHeight = Tip + 1;
+            try
+            {
+                StateTreiStatusService.ReadAgainMs = 5;
+                var block = Next();
+                StateTreiStatusService.SetSynced(Tip);
+                if (says == "missing writes") StateTreiStatusService.SetIncompleteApply("missing writes");
+                else if (says != "synced") { StateTreiStatusService.SetFailed("a restore"); StateTreiStatusService.SetRestoreDestroyed(true); }
+                var repair = ProbationWhileRunningTests.DamageTheRecord();
+                ProbationWhileRunningTests.StartAgain();
+                StateData.NoteStateAppliedThrough(-1);
+                StartupService.SetLastBlock();
+                Assert.Equal(-1, StateData.StateAppliedThrough);
+                Assert.Equal(SlashDigest.Unsettled, SlashDigest.ForBlock(block));
+                if (byTheStartsCheck) repair();
+                Globals.IsResyncing = true;                                                 // the catch-up with peers is left out
+                await StartupService.DownloadBlocksOnStart();
+                Globals.IsResyncing = resyncing;
+                var tip = Tip;
+                if (!byTheStartsCheck)
+                {
+                    Assert.Null(AttestationGuard.SignFor(block, out var why));
+                    Assert.Contains("not settled", why);
+                    Assert.False(await Take(block));
+                    Assert.Equal((-1, tip), (StateData.StateAppliedThrough, Tip));
+                    repair();
+                    if (says == "synced") Assert.True(await ConsensusCertificateHelper.TakesAtTip(Relayed(block))); // asked before this node signs
+                }
+                if (says == "synced") Assert.Equal(Tip, StateData.StateAppliedThrough);
+                Assert.Equal(says == "synced", await Take(block));
+                Assert.Equal(says == "synced" ? tip + 1 : tip, Tip);
+                Assert.Equal(says switch { "synced" => tip + 1, "missing writes" => tip - 1, _ => -1 }, StateData.StateAppliedThrough);
+                Assert.Equal(says == "destroyed by a restore", SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+            }
+            finally
+            {
+                (Globals.CertEnforceHeight, StateTreiStatusService.ReadAgainMs, Globals.IsResyncing) = (priorEnforce, readAgain, resyncing);
+                SnapshotRestoreUtility.ClearStateDestroyed();
+                StateTreiStatusService.SetSynced(Tip);
+                AttestationGuard.ResetForTests();
+            }
+        }
+
+        /// <summary>
         /// The digest is read only from a state applied through the block's parent: while the tip's state is not yet applied
         /// (the tip moved before its apply, or a rollback, rebuild or restore has the table below it) this node signs nothing
         /// for the next block, and every count of it, validation and the top-up alike, waits (counts nothing, never a stop).
