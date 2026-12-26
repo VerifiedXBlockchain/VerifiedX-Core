@@ -3671,6 +3671,25 @@ namespace VerifiedXCore.Bitcoin.Services
             }
         }
 
+        internal static void CacheInitialPublicPackage(string scUID, string pubkeyPackage)
+        {
+            try
+            {
+                var localContract = VBTCContractV2.GetContract(scUID);
+                if (localContract != null)
+                {
+                    VBTCService.BeforeRecordWriteForTests?.Invoke(scUID);
+                    localContract.FrostPubkeyPackage = pubkeyPackage;
+                    VBTCContractV2.SavePublicPackage(localContract);
+                    LogUtility.Log($"[FROST MPC] Cached pubkey package to local VBTCContractV2", "FrostMPCService.AggregateSignature");
+                }
+            }
+            catch (Exception cacheEx)
+            {
+                LogUtility.Log($"[FROST MPC] Warning: Failed to cache pubkey package locally: {cacheEx.Message}", "FrostMPCService.AggregateSignature");
+            }
+        }
+
         /// <summary>
         /// FIND-026 Fix: Aggregate signature shares into final Schnorr signature using FROST native library.
         /// The coordinator collects nonce commitments and signature shares from validators (which were
@@ -3848,20 +3867,8 @@ namespace VerifiedXCore.Bitcoin.Services
 
                         // Cache it locally so we don't need to fetch again. Only the package of the key a vault was created
                         // with is kept in the vault's record: a later key's is asked for again on every run.
-                        if (attested != null && laterKey == null) try
-                        {
-                            var localContract = VBTCContractV2.GetContract(scUID);
-                            if (localContract != null)
-                            {
-                                localContract.FrostPubkeyPackage = pubkeyPackage;
-                                VBTCContractV2.SavePublicPackage(localContract);
-                                LogUtility.Log($"[FROST MPC] Cached pubkey package to local VBTCContractV2", "FrostMPCService.AggregateSignature");
-                            }
-                        }
-                        catch (Exception cacheEx)
-                        {
-                            LogUtility.Log($"[FROST MPC] Warning: Failed to cache pubkey package locally: {cacheEx.Message}", "FrostMPCService.AggregateSignature");
-                        }
+                        if (attested != null && laterKey == null)
+                            CacheInitialPublicPackage(scUID, pubkeyPackage);
                     }
                 }
 

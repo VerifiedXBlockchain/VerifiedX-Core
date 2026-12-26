@@ -256,7 +256,7 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>Records that the vault on chain under a companion's UID is not this wallet's, so it is never used again.</summary>
-        private static void MarkTaken(VBTCContractV2 c)
+        internal static void MarkTaken(VBTCContractV2 c)
         {
             if (c.TakenByAnotherVault) return;
             c.TakenByAnotherVault = true;

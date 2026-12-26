@@ -1,6 +1,8 @@
 using System;
 using System.Threading.Tasks;
 using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Bitcoin.Controllers;
+using VerifiedXCore.Bitcoin.ElectrumX;
 using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Bitcoin.Services;
 using Xunit;
@@ -15,7 +17,7 @@ namespace VerifiedXCore.Tests
         private const string Vault = "wallet-vault:1778560000";
         private const string Deposit = "watched-deposit";
 
-        private static VBTCContractV2 ReadBeforeTransfer()
+        private static VBTCContractV2 CreateLocalVault()
         {
             var vaults = VBTCContractV2.GetDb();
             var id = vaults.Insert(new VBTCContractV2
@@ -23,8 +25,20 @@ namespace VerifiedXCore.Tests
                 SmartContractUID = Vault, OwnerAddress = "before", Balance = 2M,
                 DepositAddress = Deposit, RequiredThreshold = 3, FrostGroupPublicKey = "group"
             });
-            var read = vaults.FindById(id);
-            var transferred = vaults.FindById(id);
+            return vaults.FindById(id);
+        }
+
+        private static VBTCContractV2 ReadBeforeTransfer()
+        {
+            var read = CreateLocalVault();
+            Transfer();
+            return read;
+        }
+
+        private static void Transfer()
+        {
+            var vaults = VBTCContractV2.GetDb();
+            var transferred = VBTCContractV2.GetContract(Vault)!;
             transferred.OwnerAddress = "after";
             transferred.WithdrawalStatus = VBTCWithdrawalStatus.Requested;
             transferred.ActiveWithdrawalRequestHash = "request";
@@ -35,7 +49,6 @@ namespace VerifiedXCore.Tests
             transferred.WithdrawalRequestBlock = 202;
             transferred.RequiredThreshold = 7;
             Assert.True(vaults.Update(transferred));
-            return read;
         }
 
         private static VBTCContractV2 ReadAfterWrite()
@@ -72,41 +85,79 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ATransferDuringTheBalanceLookup_PreservesTheCurrentRecord(bool display)
+        {
+            var local = CreateLocalVault();
+            Assert.False(BtcAttestBalance.IsAttestedVault(Vault));
+            if (display)
+            {
+                using var server = new FakeElectrum(("balance", true, 1M));
+                var reply = DepositBalanceLookup.QueryServer;
+                DepositBalanceLookup.QueryServer = async (source, address) =>
+                {
+                    await Task.Yield();
+                    Transfer();
+                    return await reply(source, address);
+                };
+                Assert.Equal((1M, false), await VBTCService.GetDepositBalanceForDisplay(Deposit, local, Vault));
+                Assert.Single(server.Asked);
+            }
+            else
+            {
+                var balance = await VBTCService.ScanSingleContractBalance(local, async address =>
+                {
+                    await Task.Yield();
+                    Transfer();
+                    return UtxoLookupResult.ConfirmedEmpty(2);
+                });
+                Assert.Equal(0M, balance);
+            }
+            Assert.Equal(display ? 1M : 0M, ReadAfterWrite().Balance);
+        }
+
+        [Theory]
         [InlineData("activity")]
         [InlineData("companion")]
         [InlineData("package")]
         [InlineData("creation")]
         public void ALocalWriteAfterATransfer_KeepsTheOwnerAndTheNewRequest(string field)
         {
-            var read = ReadBeforeTransfer();
-            switch (field)
+            var read = CreateLocalVault();
+            var prior = VBTCService.BeforeRecordWriteForTests;
+            try
             {
-                case "activity":
-                    read.LastValidatorActivityBlock = 250;
-                    VBTCContractV2.SaveValidatorActivity(read);
-                    Assert.Equal(250, ReadAfterWrite().LastValidatorActivityBlock);
-                    break;
-                case "companion":
-                    read.TakenByAnotherVault = true;
-                    VBTCContractV2.SaveCompanionTaken(read);
-                    Assert.True(ReadAfterWrite().TakenByAnotherVault);
-                    break;
-                case "package":
-                    read.FrostPubkeyPackage = "public package";
-                    VBTCContractV2.SavePublicPackage(read);
-                    Assert.Equal("public package", ReadAfterWrite().FrostPubkeyPackage);
-                    break;
-                case "creation":
-                    read.CreateTxHash = "creation";
-                    read.CreateTxTimestamp = 123;
-                    VBTCContractV2.SaveCreation(read);
-                    var now = ReadAfterWrite();
-                    Assert.Equal("creation", now.CreateTxHash);
-                    Assert.Equal(123L, now.CreateTxTimestamp);
-                    break;
-                default: throw new ArgumentOutOfRangeException(nameof(field));
+                // The creation and package writers fetch their own record. Activity and
+                // companion selection finish with the record the caller has already read.
+                VBTCService.BeforeRecordWriteForTests = uid => { if (uid == Vault) Transfer(); };
+                switch (field)
+                {
+                    case "activity":
+                        Transfer();
+                        VBTCService.RecordValidatorActivity(read, 250);
+                        Assert.Equal(250, ReadAfterWrite().LastValidatorActivityBlock);
+                        break;
+                    case "companion":
+                        Transfer();
+                        S3CAutoBridgeService.MarkTaken(read);
+                        Assert.True(ReadAfterWrite().TakenByAnotherVault);
+                        break;
+                    case "package":
+                        FrostMPCService.CacheInitialPublicPackage(Vault, "public package");
+                        Assert.Equal("public package", ReadAfterWrite().FrostPubkeyPackage);
+                        break;
+                    case "creation":
+                        VBTCController.RecordCreationTx(Vault, "creation", 123);
+                        var now = ReadAfterWrite();
+                        Assert.Equal("creation", now.CreateTxHash);
+                        Assert.Equal(123L, now.CreateTxTimestamp);
+                        break;
+                    default: throw new ArgumentOutOfRangeException(nameof(field));
+                }
+                Assert.Equal(2M, ReadAfterWrite().Balance);
             }
-            Assert.Equal(2M, ReadAfterWrite().Balance);
+            finally { VBTCService.BeforeRecordWriteForTests = prior; }
         }
 
         [Fact]
