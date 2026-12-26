@@ -91,6 +91,8 @@ namespace VerifiedXCore.Services
         {
             var now = Now();
             var turn = now / TurnSeconds;
+            // One that began late in the last turn may wait for blocks nobody gives: it must not hold this node up in this turn too.
+            if (now % TurnSeconds < BeginSeconds && Open(view) && ForkRecoveryUtility.IsRecoveryInProgress) BlockDownloadService.RequestAbort();
             if (now % TurnSeconds >= BeginSeconds || turn == _takenBackIn || !Open(view) || VreeService.SurveyedTips(view) is not { } tips || KeptThrough(view.TipHeight) is not long kept) return false;
             _failedIn = -1; // tried again at every look in the first minute
             foreach (var address in OrderIn(turn, view.Epoch.Seed, view.Epoch.Electors.Keys))
@@ -112,21 +114,25 @@ namespace VerifiedXCore.Services
             return false;
         }
 
+        /// <summary>As <see cref="Failed(long)"/>, but not when the chain went on here meanwhile: that says nothing about how far away the branch is.</summary>
+        private static bool Failed(long turn, string tipHash) => Globals.LastBlock.Hash == tipHash && Failed(turn);
+
         private static async Task<bool> GoOverAsync(string tipHash, long height, string hash, string ip, long kept, long turn)
         {
             using var unit = DbBackgroundWork.Enter(); // closing the stores waits for it
             if (!unit.Entered || ForkRecoveryUtility.IsRecoveryInProgress || RecoverySourcePolicy.IsActive) return false;
-            if (await TermEndService.BranchDownAsync(height, hash, kept, ip) is not { } branch) return Failed(turn);
+            if (await TermEndService.BranchDownAsync(height, hash, kept, ip) is not { } branch) return Failed(turn, tipHash);
             if (branch.Count == 0 || branch.Peek().Height > Globals.LastBlock.Height) return false; // on this node's own chain
             if (OwnFrom(branch.Peek().Height) is not { } own) return Failed(turn);
 
             // Not when the chain went on here while the elector was asked.
             var times = StateData.TimesTakenBack;
             var taken = await TermEndService.TakeBranchAsync(branch, ip, "ElectorTurns", _ => _takenBackIn == turn || Globals.LastBlock.Hash == tipHash, _ => _takenBackIn = turn);
-            if (!taken) Failed(turn);
             CasterLogUtility.Log($"VREE: {(taken ? "went over" : "did not get over")} from block {height} of this node to {hash[..Math.Min(16, hash.Length)]} of the elector at {ip}, whose turn it is.", "VREE");
-            if (StateData.TimesTakenBack == times) return taken;
-            if (!taken) await PutBackAsync(own);
+            if (StateData.TimesTakenBack == times) return taken || Failed(turn, tipHash);
+            if (taken) return true;
+            await PutBackAsync(own);
+            Failed(turn); // not before its own blocks are back: from then on others may take back blocks here
             return true;
         }
 

@@ -10,6 +10,7 @@ using Microsoft.AspNetCore.Hosting;
 using Newtonsoft.Json;
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
+using VerifiedXCore.P2P;
 using VerifiedXCore.Services;
 using VerifiedXCore.Utilities;
 using Xunit;
@@ -275,6 +276,97 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// An elector named a block in its turn and did not give it. In the last seconds of that turn a committee member corrects this node, and a peer says it
+        /// is a block higher and gives none, so the correction waits for it. This node still goes over at the start of the next turn.
+        /// </summary>
+        [Fact]
+        public async Task ACorrectionAtTheEndOfAFailedTurn_DoesNotTakeTheNextOne()
+        {
+            var (mine, theirs) = await Split();
+            var spare = Above(BlockchainData.GetBlockByHeight(700)!, 800);
+            var electors = _seats.Skip(5).Select(s => s.Address).ToList();
+            var seed = VreeService.CurrentView()!.Epoch.Seed;
+            var turn = Enumerable.Range(1, 100_000).First(t => ElectorTurns.OrderIn(t, seed, electors)[0] == _seats[8].Address && ElectorTurns.OrderIn(t + 1, seed, electors)[0] == _seats[6].Address);
+            var tips = new Dictionary<int, Shown> { [6] = new(701, theirs.Hash), [7] = new(701, theirs.Hash), [8] = new(701, Hex(8_888)), [9] = new(701, theirs.Hash) };
+            ElectorTurns.Now = () => turn * ElectorTurns.TurnSeconds + 5;
+            await Turn(tips, new[] { theirs });
+            Assert.Equal(mine.Hash, Globals.LastBlock.Hash);
+
+            var peer = new NodeInfo { NodeIP = AddressOf(0), NodeHeight = 702 };
+            Assert.True(Globals.Nodes.TryAdd(peer.NodeIP, peer));
+            P2PClient.UpdateMaxHeight(702);
+            try
+            {
+                ElectorTurns.Now = () => turn * ElectorTurns.TurnSeconds + 238;
+                var correction = Task.Run(() => ForkCorrectionService.HandleForkCorrectionAsync(701, JsonConvert.SerializeObject(spare), AddressOf(0)));
+                Assert.True(SpinWait.SpinUntil(() => Globals.LastBlock.Hash == spare.Hash && ForkRecoveryUtility.IsRecoveryInProgress, 10_000));
+                ElectorTurns.Now = () => (turn + 1) * ElectorTurns.TurnSeconds + 5;
+                for (var look = 0; look < 15 && Globals.LastBlock.Hash != theirs.Hash; look++)
+                {
+                    await Turn(tips, new[] { theirs });
+                    await Task.Delay(1_000);
+                }
+                Assert.Equal(theirs.Hash, Globals.LastBlock.Hash);
+                P2PClient.UpdateMaxHeight(-1);
+                Globals.Nodes.TryRemove(peer.NodeIP, out _);
+                BlockDownloadService.RequestAbort();
+                await correction;
+            }
+            finally
+            {
+                Globals.Nodes.TryRemove(peer.NodeIP, out _);
+                P2PClient.UpdateMaxHeight(-1);
+            }
+        }
+
+        /// <summary>
+        /// This node has fifteen blocks of its own above the common one, and the elector's branch turns out to be bad after they were taken back. That is past the
+        /// first minute of the turn. While this node puts its blocks back, a committee member corrects it at the height it is at. It gets all its blocks back.
+        /// </summary>
+        [Fact]
+        public async Task ACorrectionWhileTheOwnBlocksArePutBack_DoesNotTakeThemAway()
+        {
+            const int deep = 15;
+            await NetworkThatEndsTerms();
+            Globals.VreeRungReplaceHeight = Start;
+            await RunCommittee(700, _ => _seats, Honest, Snapshots);
+            TipMade(1_500);
+            var (theirs, spares) = (new List<Block>(), new Dictionary<long, Block>());
+            for (var i = 0; i < deep; i++) theirs.Add(i == 0 ? Altered(Above(Globals.LastBlock, 1_395), false) : Above(theirs[^1], 1_395 - i * 10));
+            for (var i = 0; i < deep; i++)
+            {
+                spares[Globals.LastBlock.Height + 1] = RealBlock(Office, made: TimeUtil.GetTime() - 1_399 + i * 10);
+                var (taken, why) = await Takes(RealBlock(Office, made: TimeUtil.GetTime() - 1_400 + i * 10));
+                Assert.True(taken, why);
+            }
+            var mine = Globals.LastBlock;
+            Stands(610);
+            TurnOf(8);
+            var (began, before) = (ElectorTurns.Now(), StateData.TimesTakenBack);
+            ElectorTurns.Now = () => began + (StateData.TimesTakenBack == before ? 0 : ElectorTurns.BeginSeconds);
+            var over = false;
+            var committee = Task.Run(async () =>
+            {
+                while (!Volatile.Read(ref over))
+                {
+                    if (StateData.TimesTakenBack != before && Globals.LastBlock.Height is > 702 and < 712 && !ForkRecoveryUtility.IsRecoveryInProgress && !ElectorTurns.Decide())
+                    {
+                        var at = Globals.LastBlock.Height;
+                        await ForkCorrectionService.HandleForkCorrectionAsync(at, JsonConvert.SerializeObject(spares[at]), AddressOf(0));
+                        return;
+                    }
+                    await Task.Delay(1);
+                }
+            });
+            await Turn(new() { [8] = new(mine.Height, theirs[^1].Hash) }, theirs);
+            Volatile.Write(ref over, true);
+            await committee;
+            Assert.NotEqual(before, StateData.TimesTakenBack);
+            Assert.Equal((mine.Height, mine.Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+            Assert.False(ElectorTurns.Decide());                                                     // and it failed: the rest of the turn is not the turns'
+        }
+
+        /// <summary>
         /// The committee gave three of five electors one block and many more on top of it, and this node another. At every survey of it a committee member sends it
         /// one more certified block for that height, as a survey of a tip that is gone begins no turn. It is not moved, and goes over.
         /// </summary>
@@ -352,17 +444,22 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The chain went on while the elector whose turn it is was asked for its branch, or for its block once more just before this node goes back: it does
-        /// not leave the new block for it, and signs no election for the one before.
+        /// not leave the new block for it, and signs no election for the one before. When it was <paramref name="higher"/> before, that block opens no new
+        /// wait and the election goes on. It did not fail to go over then, so nothing else moves it in the rest of the turn.
         /// </summary>
         [Theory]
-        [InlineData(1, true)]
-        [InlineData(2, true)]
-        [InlineData(1, false)]
-        public async Task AChainThatWentOnMeanwhile_IsNotLeft(int request, bool given)
+        [InlineData(1, true, false)]
+        [InlineData(2, true, false)]
+        [InlineData(1, false, false)]
+        [InlineData(1, true, true)]
+        [InlineData(1, false, true)]
+        public async Task AChainThatWentOnMeanwhile_IsNotLeft(int request, bool given, bool higher)
         {
             var (mine, theirs) = await Split();
             var next = Above(mine, 830);
+            if (higher) VreeElection.NoteReached(new Block { Height = 712, Hash = Hex(712) }, TimeUtil.GetTime() - 610);
             TurnOf(8);
+            var began = ElectorTurns.Now();
             var before = StateData.TimesTakenBack;
             var (surveyed, asked, tookNext) = (false, 0, false);
             await WithSeats(async _ =>
@@ -381,6 +478,8 @@ namespace VerifiedXCore.Tests
             });
             Assert.Equal((true, next.Hash, before), (tookNext, Globals.LastBlock.Hash, StateData.TimesTakenBack));
             Assert.Equal(0, VreeService.LastSignedForTests);
+            ElectorTurns.Now = () => began + ElectorTurns.BeginSeconds;
+            Assert.Equal(higher, ElectorTurns.Decide());
         }
 
         /// <summary>Whose turn comes when depends on the seed of the election, so nobody can pick an address or a moment for it far ahead.</summary>
