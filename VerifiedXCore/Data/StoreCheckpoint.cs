@@ -83,6 +83,7 @@ namespace VerifiedXCore.Data
             public string Name = "a store";
             public readonly object Gate = new();
             public volatile bool Lost;
+            public volatile bool Closed;
             public DateTime NotBefore;
             public DateTime SaidAt;
             public long SaidLongAt;
@@ -817,6 +818,9 @@ namespace VerifiedXCore.Data
         {
             var store = Of(db);
             if (store.Lost) return $"{name}: it was closed after a checkpoint failed";
+            // The same handle can still be in DbContext when a second close begins.
+            // Only a completed close counts. A reopened store has its own record.
+            if (store.Closed) return null;
             if (Try(db) is { } open) return $"{name}: {open}";
             long logThen;
             try { logThen = Read(db).LogBytes; }                     // more than nothing when it holds a transaction that was rolled back
@@ -831,7 +835,9 @@ namespace VerifiedXCore.Data
                     Thread.Sleep(100);
                 }
             }
-            return store.Path != null && store.LogFileBytes > logThen ? $"{name}: it was written to while it closed" : null;
+            if (store.Path != null && store.LogFileBytes > logThen) return $"{name}: it was written to while it closed";
+            store.Closed = true;
+            return null;
         }
 
         /// <summary>

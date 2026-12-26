@@ -1907,6 +1907,40 @@ namespace VerifiedXCore.Tests
                 Assert.True(At("StoreCheckpoint.StartTimer()") < At(later), later);
         }
 
+        [Fact]
+        public void ASecondCloseOfTheSameStore_DoesNotRetryADisposedHandle()
+        {
+            var file = Path.Combine(Path.GetTempPath(), $"twice_{Guid.NewGuid():N}.db");
+            var prior = StoreCheckpoint.BeforeDisposeForTests;
+            try
+            {
+                var db = StoreCheckpoint.Open(file);
+                Rows(db).Insert(Row(1, 100));
+                var disposals = 0;
+                StoreCheckpoint.BeforeDisposeForTests = closing =>
+                {
+                    if (ReferenceEquals(closing, db)) disposals++;
+                };
+                Assert.Null(StoreCheckpoint.Close("first", db));
+                Assert.Null(StoreCheckpoint.Close("again", db));
+                Assert.Equal(1, disposals);
+
+                var reopened = StoreCheckpoint.Open(file);
+                Assert.Equal(100, Rows(reopened).FindById(1)["V"].AsInt32);
+                Rows(reopened).Insert(Row(2, 200));
+                Assert.Null(StoreCheckpoint.Close("reopened", reopened));
+                var checkedAgain = StoreCheckpoint.Open(file);
+                Assert.Equal(200, Rows(checkedAgain).FindById(2)["V"].AsInt32);
+                Assert.Null(StoreCheckpoint.Close("last", checkedAgain));
+            }
+            finally
+            {
+                StoreCheckpoint.BeforeDisposeForTests = prior;
+                File.Delete(file);
+                File.Delete(LogOf(file));
+            }
+        }
+
         /// <summary>A store whose log writer needs longer than the node waits for it is still closed at the end of a test, and the output says so.</summary>
         [Fact]
         public void AStoreThatIsLateToClose_IsClosedAllTheSame_AndTold()
