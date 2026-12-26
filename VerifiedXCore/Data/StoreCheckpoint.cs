@@ -111,6 +111,7 @@ namespace VerifiedXCore.Data
             private readonly Func<Task?> _task;
             private readonly Func<int> _length;
             private readonly Func<bool> _running;
+            private readonly Action _startAgain;
             private readonly Func<long> _logBytes;
             private readonly System.Collections.IDictionary _pages;
             private readonly object _log;
@@ -152,6 +153,8 @@ namespace VerifiedXCore.Data
                 _length = () => (int)length.GetValue(writer)!;
                 var running = type.GetField("_running", Any)!;
                 _running = () => (int)running.GetValue(writer)! != 0;
+                var run = type.GetMethod("Run", Any)!.CreateDelegate<Action>(writer);
+                _startAgain = () => { running.SetValue(writer, 0); run(); };
                 var size = disk.GetType().GetMethod("GetVirtualLength", Any)!;
                 var log = new[] { Enum.Parse(size.GetParameters()[0].ParameterType, "Log") };
                 _logBytes = () => (long)size.Invoke(disk, log)!;
@@ -211,6 +214,29 @@ namespace VerifiedXCore.Data
                     if (task is { IsFaulted: true }) throw task.Exception!;
                     return _length() == 0 && !_running() && task is null or { IsCompleted: true };
                 }
+            }
+
+            /// <summary>
+            /// LiteDB can start a task just as its predecessor empties the queue. The new task then
+            /// returns without clearing its flag. Only after the watchdog's full wait, exclude new
+            /// commits, check that no page has been taken by another writer, and let Run take over.
+            /// An empty queue only needs its flag cleared. Never replace a live or faulted task.
+            /// </summary>
+            public bool RestartEndedWriter(LiteDatabase db)
+            {
+                if (!Lock.TryEnterWriteLock(HoldUp)) return false;
+                try
+                {
+                    lock (_queue)
+                    {
+                        if (!_running() || _task() is not { IsCompletedSuccessfully: true }) return false;
+                        var now = Read(db);
+                        if (now.PagesInUse > now.Queued || now.Queued != _length()) return false;
+                        _startAgain();
+                        return true;
+                    }
+                }
+                finally { Lock.ExitWriteLock(); }
             }
         }
 
@@ -344,7 +370,7 @@ namespace VerifiedXCore.Data
             {
                 final = true;
                 var why = (ex.InnerException ?? ex).Message;
-                WriterDied(store, why);
+                WriterDied(db, store, why);
                 return why;
             }
             catch (LockRecursionException)                               // what this thread has open may be the very write asked for
@@ -373,7 +399,7 @@ namespace VerifiedXCore.Data
             catch (AggregateException ex)
             {
                 var why = (ex.InnerException ?? ex).Message;
-                WriterDied(store, why);
+                WriterDied(db, store, why);
                 return why;
             }
             catch (Exception ex) { return ex.Message; }
@@ -492,8 +518,19 @@ namespace VerifiedXCore.Data
             NodeShutdown.EndStateUnsure($"{store.Name} read rows from before its last commits after a checkpoint failed ({why}). Its file is whole. Start the node again: it restores the state from a snapshot.", restartHelps: true);
         }
 
-        private static void WriterDied(Known store, string why)
+        private static void WriterDied(LiteDatabase db, Known store, string why)
         {
+            // A block may already be on disk without its state. Record this outside the state
+            // stores, even when the writer that failed is the one that holds the state status.
+            if (!ReferenceEquals(db, DbContext.DB_Settings) &&
+                (ReferenceEquals(db, DbContext.DB) || StateSnapshotService.StateStores.Contains(db)))
+            {
+                try { StateTreiStatusService.NoteWriterFailure(store.Name); }
+                catch (Exception ex)
+                {
+                    why += $" The record of missing state writes could not be saved ({ex.Message}). Rebuild the state before using this node.";
+                }
+            }
             var free = "";
             try { free = $" {FreeDiskBytes(GetPathUtility.GetDatabasePath()) >> 20:N0} MB are free on it."; } catch (Exception) { } // the figure only helps the operator
             NodeShutdown.EndStateUnsure($"{store.Name} can no longer be written to ({why}): commits since then are not on disk. Check that the disk is not full and is healthy, then start the node again.{free}", restartHelps: false);
@@ -665,13 +702,18 @@ namespace VerifiedXCore.Data
             // One that failed in the flush after its last page leaves none behind: only its task tells.
             bool idle;
             try { idle = InsideOf(db, store).AllWritten(); }
-            catch (AggregateException ex) { WriterDied(store, (ex.InnerException ?? ex).Message); return; }
+            catch (AggregateException ex) { WriterDied(db, store, (ex.InnerException ?? ex).Message); return; }
             var now = Read(db);
             var written = store.LogFileBytes;
             if (idle && (now.Queued == 0 && now.PagesInUse == 0 || written >= now.LogBytes)) { store.Stuck = null; return; }
             if (store.Stuck is not { } stuck || stuck.File != written) { store.Stuck = (written, DateTime.UtcNow); return; }
             if (DateTime.UtcNow - stuck.Since < WriterDeadAfter) return;
-            WriterDied(store, $"its log has not been written to for {(DateTime.UtcNow - stuck.Since).TotalSeconds:0} s while {(now.LogBytes > written ? $"{(now.LogBytes - written) / PageBytes} page(s) wait" : "its last flush has not ended")}");
+            if (InsideOf(db, store).RestartEndedWriter(db))
+            {
+                store.Stuck = null;
+                return;
+            }
+            WriterDied(db, store, $"its log has not been written to for {(DateTime.UtcNow - stuck.Since).TotalSeconds:0} s while {(now.LogBytes > written ? $"{(now.LogBytes - written) / PageBytes} page(s) wait" : "its last flush has not ended")}");
         }
 
         // ── The timer, for when no block comes ──────────────────────────────────────────────────

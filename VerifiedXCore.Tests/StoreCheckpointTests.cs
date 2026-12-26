@@ -85,8 +85,12 @@ namespace VerifiedXCore.Tests
             var running = queue.GetType().GetField("_running", Any)!;
             queue.GetType().GetMethod("Wait", Any)!.Invoke(queue, null);
             Assert.True(SpinWait.SpinUntil(() => (int)running.GetValue(queue)! == 0, 10_000));
+            // A slow writer still has a live task. An ended task with the flag left set is a different case.
+            var task = queue.GetType().GetField("_task", Any)!;
+            var busy = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            task.SetValue(queue, busy.Task);
             running.SetValue(queue, 1);
-            return () => { running.SetValue(queue, 0); queue.GetType().GetMethod("Run", Any)!.Invoke(queue, null); };
+            return () => { busy.TrySetResult(true); running.SetValue(queue, 0); queue.GetType().GetMethod("Run", Any)!.Invoke(queue, null); };
         }
 
         /// <summary>The log writer has written its last page and not given it back yet, until the returned action.</summary>
@@ -1200,6 +1204,57 @@ namespace VerifiedXCore.Tests
             queue.GetType().GetField("_running", Any)!.SetValue(queue, 0);
         }
 
+        /// <summary>The account log can lose both a row and any warning written to that same store.
+        /// Open the files from the stop twice. The second open relies on the transferred status alone.</summary>
+        [Fact]
+        public async Task ALostAccountWrite_StopsValidationOnBothRestarts()
+        {
+            Globals.IsWardenMonitoring = true;
+            var accounts = DbContext.DB_AccountStateTrei;
+            var settings = DbContext.DB_Settings;
+            Assert.True(StateTreiStatusService.SetSynced(Tip));
+            Assert.Null(StoreCheckpoint.Try(accounts));
+            var queue = Get(Disk(accounts), "Queue");
+            var stream = queue.GetType().GetField("_stream", Any)!;
+            var disk = stream.GetValue(queue);
+            using var failed = new FailingDisk();
+            try
+            {
+                stream.SetValue(queue, failed);
+                StateData.GetAccountStateTrei().Insert(new AccountStateTrei { Key = _receiver.Address, Balance = 7M });
+                Assert.True(SpinWait.SpinUntil(() => ((Task)Get(queue, "_task")).IsFaulted, 10_000));
+                StoreCheckpoint.Tick();
+                Assert.Equal(NodeShutdown.StayDownCode, await Ended());
+                Assert.False(MarkedCleanAtTheEnd());
+
+                for (var restart = 0; restart < 2; restart++)
+                {
+                    SnapshotRestoreUtility.ClearStateDestroyed();
+                    using var opened = StoreCheckpoint.Open(Path.Combine(_filesAtTheEnd, DbContext.RSRV_DB_ASTATE_TREI));
+                    using var prefs = StoreCheckpoint.Open(Path.Combine(_filesAtTheEnd, DbContext.RSRV_DB_SETTINGS));
+                    DbContext.DB_AccountStateTrei = opened;
+                    DbContext.DB_Settings = prefs;
+                    Assert.Null(StateData.GetAccountStateTrei().FindOne(x => x.Key == _receiver.Address));
+                    Assert.Equal(restart == 0, StateTreiStatusService.IsSynced());
+                    StateTreiStatusService.RecallWriterFailure();
+                    SnapshotRestoreUtility.RecallStateDestroyed();
+                    Assert.True(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+                    Assert.True(StateTreiStatusService.NeedsRepair());
+                    Assert.False(StateTreiStatusService.IsSynced());
+                    Assert.Empty(prefs.GetCollection("state_writer_failure").FindAll());
+                }
+            }
+            finally
+            {
+                DbContext.DB_AccountStateTrei = accounts;
+                DbContext.DB_Settings = settings;
+                SnapshotRestoreUtility.ClearStateDestroyed();
+                stream.SetValue(queue, disk);
+                queue.GetType().GetField("_task", Any)!.SetValue(queue, null);
+                queue.GetType().GetField("_running", Any)!.SetValue(queue, 0);
+            }
+        }
+
         /// <summary>A writer that does not fail and writes no more is taken for dead after a while, not at once: it may only be late.</summary>
         [Theory]
         [InlineData(false)]
@@ -1253,6 +1308,41 @@ namespace VerifiedXCore.Tests
             StoreCheckpoint.OnTimer();                                                  // a second later
             Assert.Equal(NodeShutdown.StayDownCode, await Ended());
             foreach (var end in release) end();
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ALogWriterThatEndedWithItsFlagSet_AllowsTheNextCommitToReachDisk(bool queued)
+        {
+            var db = DbContext.DB_DNR;
+            Commits(db, 5);
+            Assert.Null(StoreCheckpoint.Try(db));
+            var queue = Get(Disk(db), "Queue");
+            var running = queue.GetType().GetField("_running", Any)!;
+            Assert.True(((Task)Get(queue, "_task")).IsCompletedSuccessfully);
+            running.SetValue(queue, 1);
+            try
+            {
+                if (queued) Commits(db, 1);
+                StoreCheckpoint.WriterDeadAfter = TimeSpan.FromMilliseconds(300);
+                StoreCheckpoint.Tick();
+                await Task.Delay(500);
+                StoreCheckpoint.Tick();
+                Assert.Null(StoreCheckpoint.OnDisk(db));
+                Assert.False(NodeShutdown.Stopping);
+                Commits(db, 1);
+                Assert.Null(StoreCheckpoint.Try(db));
+                Assert.Equal(0, WaitingPages(db));
+            }
+            finally
+            {
+                if ((int)running.GetValue(queue)! != 0 && Get(queue, "_task") is Task { IsCompletedSuccessfully: true })
+                {
+                    running.SetValue(queue, 0);
+                    queue.GetType().GetMethod("Run", Any)!.Invoke(queue, null);
+                }
+            }
         }
 
         /// <summary>Also one that wrote its last page and whose flush does not end: no page waits, and nothing is known to be on disk any more.</summary>

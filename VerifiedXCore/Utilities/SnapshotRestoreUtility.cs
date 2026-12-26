@@ -44,7 +44,8 @@ namespace VerifiedXCore.Utilities
         {
             var status = StateTreiStatusService.GetStatus();
             // A rebuild that never ended (the node stopped mid-replay) left partial state in the same way.
-            if (status != null && !status.IsSynced && (status.RestoreDestroyed == true || status.RebuildInProgress == true))
+            // A store that lost its writer may likewise be missing part of an already stored block.
+            if (status != null && !status.IsSynced && (status.RestoreDestroyed == true || status.RebuildInProgress == true || status.WriterFailed == true))
                 _stateDestroyed = true;
         }
 

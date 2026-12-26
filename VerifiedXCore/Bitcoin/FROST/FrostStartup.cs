@@ -855,6 +855,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 // The coordinator's start may come here after a copy of it: the address it came from, its signature good, keeps
                                 // a count of failed checks of its own (FrostSignatureChecks.NoteKeyEndpoint).
                                 if (leaderSignedStart) FrostSignatureChecks.NoteKeyEndpoint(alreadyOpen, contentSigner, FrostSignatureChecks.Of(context), atStart: true);
+                                // A repeat may have found the session while the first response still waits for its record.
+                                UsedDkgStartStore.WaitUntilOnDisk();
                                 context.Response.StatusCode = StatusCodes.Status200OK;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new
                                 {

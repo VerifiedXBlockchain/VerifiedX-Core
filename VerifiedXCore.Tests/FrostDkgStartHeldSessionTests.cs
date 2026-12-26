@@ -89,8 +89,33 @@ namespace VerifiedXCore.Tests
         private async Task<(HttpStatusCode Status, string Body)> Post(HttpClient client, FrostDKGStartRequest start)
         {
             var response = await client.PostAsync("/frost/dkg/start", new StringContent(JsonConvert.SerializeObject(start), Encoding.UTF8, "application/json"));
-            if (response.IsSuccessStatusCode) _opened.Add(start.SessionId);
+            if (response.IsSuccessStatusCode) lock (_opened) _opened.Add(start.SessionId);
             return (response.StatusCode, await response.Content.ReadAsStringAsync());
+        }
+
+        [Fact]
+        public async Task ARepeatOfAnOpenStart_WaitsForTheFirstRecordToReachDisk()
+        {
+            var client = await Participant();
+            var start = WebWalletStart("vault-" + Guid.NewGuid().ToString("N"), Owner);
+            var db = VerifiedXCore.Data.DbContext.DB_vBTC;
+            var release = NodeShutdownTests.HoldTheLogWriter(db);
+            var first = Task.Run(() => Post(client, start));
+            Task<(HttpStatusCode Status, string Body)> again;
+            bool answered;
+            try
+            {
+                Assert.True(System.Threading.SpinWait.SpinUntil(() => FrostSessionStorage.HeldDkg(start.SessionId) != null &&
+                    StoreCheckpointTests.WaitingPages(db) > 0, 3_000));
+                again = Task.Run(() => Post(client, start));
+                await Task.Delay(300);
+                answered = first.IsCompleted || again.IsCompleted;
+            }
+            finally { release(); }
+            Assert.Equal(HttpStatusCode.OK, (await first).Status);
+            Assert.Equal(HttpStatusCode.OK, (await again).Status);
+            Assert.False(answered);
+            Assert.Equal(0, StoreCheckpointTests.WaitingPages(db));
         }
 
         /// <summary>While the disk does not keep up a new start is not looked at, and the same one is taken once it does. One that is open already is answered as before.</summary>

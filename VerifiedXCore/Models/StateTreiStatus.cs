@@ -50,6 +50,9 @@ namespace VerifiedXCore.Models
         /// </summary>
         public bool? IncompleteApply { get; set; }
 
+        /// <summary>A state store lost its writer. Only a restore or rebuild makes the state usable again.</summary>
+        public bool? WriterFailed { get; set; }
+
         /// <summary>
         /// Set when a quorum of otherwise valid attestations for the block on this node's tip signed a slashing digest other
         /// than this node's (slashing design v1 §8): "outvoted at block h: mine X, theirs Y". This node's slashing state is not

@@ -291,6 +291,7 @@ namespace VerifiedXCore.Data
             DB_Privacy = StoreCheckpoint.Open(path + RSRV_DB_PRIVACY, mapper);
             DB_BtcAttest = StoreCheckpoint.Open(path + RSRV_DB_BTC_ATTEST, mapper);
             DB_Snapshot = StoreCheckpoint.Open(path + RSRV_DB_SNAPSHOT, mapper);
+            Services.StateTreiStatusService.RecallWriterFailure();
 
             PrivacyDbContext.EnsurePrivacyIndexes(DB_Privacy);
             VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.EnsureIndexes(DB_BtcAttest);
@@ -697,6 +698,7 @@ namespace VerifiedXCore.Data
             DB_Privacy = StoreCheckpoint.Open(path + RSRV_DB_PRIVACY, mapper);
             DB_BtcAttest = StoreCheckpoint.Open(path + RSRV_DB_BTC_ATTEST, mapper);
             DB_Snapshot = StoreCheckpoint.Open(path + RSRV_DB_SNAPSHOT, mapper);
+            Services.StateTreiStatusService.RecallWriterFailure();
 
             PrivacyDbContext.EnsurePrivacyIndexes(DB_Privacy);
             VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.EnsureIndexes(DB_BtcAttest);

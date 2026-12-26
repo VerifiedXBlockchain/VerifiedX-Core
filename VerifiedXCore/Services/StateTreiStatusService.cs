@@ -204,7 +204,7 @@ namespace VerifiedXCore.Services
         /// The state is being rebuilt or restored, or waits for that after one that failed: what is on chain may not be in it. Marked before
         /// the first row is removed, so ask after what was read.
         /// </summary>
-        internal static bool IsBeingReplaced() => GetStatus() is { } status && (status.RebuildInProgress == true || status.RestoreDestroyed == true);
+        internal static bool IsBeingReplaced() => GetStatus() is { } status && (status.RebuildInProgress == true || status.RestoreDestroyed == true || status.WriterFailed == true);
 
         /// <summary>
         /// Returns true if the state trie is verified as synced.
@@ -353,6 +353,7 @@ namespace VerifiedXCore.Services
         {
             status.RestoreDestroyed ??= existing?.RestoreDestroyed; // a later failure does not lift the restore stop
             status.RebuildInProgress ??= existing?.RebuildInProgress;
+            status.WriterFailed ??= existing?.WriterFailed;
             status.IncompleteApply ??= existing?.IncompleteApply; // a later failure does not repair the omitted writes
             if (status.SlashDigestOutvoted == null) // nor make this node's slashing state the chain's
                 (status.SlashDigestOutvoted, status.SlashDigestOutvotedAt) = (existing?.SlashDigestOutvoted, existing?.SlashDigestOutvotedAt);
@@ -380,6 +381,32 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static bool HoldsStateAppliedThroughDown() =>
             GetStatus() is { } status && (status.IncompleteApply == true || status.SlashDigestOutvoted != null);
+
+        private const string WriterFailure = "state_writer_failure";
+
+        /// <summary>The account store may be the one that failed. The settings log survives a stop without a checkpoint.</summary>
+        internal static void NoteWriterFailure(string name)
+        {
+            var settings = DbContext.DB_Settings;
+            settings.GetCollection(WriterFailure).Upsert(new LiteDB.BsonDocument { ["_id"] = 1, ["Store"] = name });
+            if (StoreCheckpoint.OnDisk(settings) is { } why) throw new IOException(why);
+        }
+
+        /// <summary>At open, move the stop to the state record. Leave the first copy until the second one is durable.</summary>
+        internal static void RecallWriterFailure()
+        {
+            var marks = DbContext.DB_Settings.GetCollection(WriterFailure);
+            if (marks.FindById(1) is not { } mark) return;
+            StateData.HoldStateAppliedThroughBelowTip();
+            var reason = $"The log writer of {mark["Store"].AsString} failed. A block may be missing state writes.";
+            Mark(DbContext.DB_AccountStateTrei, reason, status =>
+            {
+                status.IncompleteApply = true;
+                status.WriterFailed = true;
+            });
+            marks.Delete(1);
+            StoreCheckpoint.Require(DbContext.DB_Settings);
+        }
 
         /// <summary>
         /// A block was committed with some of its state writes not applied: the state is marked failed, and

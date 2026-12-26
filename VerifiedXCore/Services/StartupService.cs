@@ -1569,7 +1569,7 @@ namespace VerifiedXCore.Services
                                 else if (SnapshotRestoreUtility.StateDestroyedByFailedRestore)
                                 {
                                     ConsoleWriterService.Output(
-                                        $"[STARTUP] ERROR: A snapshot restore or state rebuild did not finish after wiping the state. This node will not validate blocks. " +
+                                        $"[STARTUP] ERROR: The state is incomplete after a failed writer, restore or rebuild. This node will not validate blocks. " +
                                         $"Restart it with the 'rebuildstate' argument.");
                                     ErrorLogUtility.LogError(
                                         $"[STARTUP] Snapshot restore to {restoreTarget} failed after wiping the state; block validation is stopped until a rebuild.",
