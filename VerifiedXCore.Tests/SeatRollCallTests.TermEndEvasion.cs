@@ -827,46 +827,37 @@ namespace VerifiedXCore.Tests
 
         // ── Nodes that could not go back, or were left alone ────────────────────────────────────────────────
 
-        /// <summary>
-        /// A node that caught up through the standstill takes no snapshots while it does, and the last final block can come just after the
-        /// slot's turn. It still has one to go back by to the end of the term. Nothing is taken before the rule's height.
-        /// </summary>
+        /// <summary>A node that caught up through the standstill, or stopped being synced in it, has a snapshot to go back by to the end of the term.</summary>
         [Theory]
-        [InlineData(700, 760, true)]
-        [InlineData(0, 750, true)]
-        [InlineData(long.MaxValue, 760, true)]
-        [InlineData(0, 750, false)]
-        public async Task ANodeThatCaughtUp_CanGoBackToTheEnd(long syncedUpTo, long checkpoint, bool ruled)
+        [InlineData(700, 760)]
+        [InlineData(0, 750)]
+        [InlineData(long.MaxValue, 760)]
+        public async Task ANodeThatCaughtUp_CanGoBackToTheEnd(long syncedUpTo, long checkpoint)
         {
-            await NetworkThatEndsTerms(ruled ? Start : 2_000);
+            await NetworkThatEndsTerms();
             (Globals.ValidatorAddress, VreeService.LocalKey) = ("", () => ("", null, ""));
-            void Slots(long tip) { if (tip <= syncedUpTo || StateSnapshotService.DueForATermsEnd(tip)) Snapshots(tip); }
+            void Slots(long tip) { Globals.IsChainSynced = tip <= syncedUpTo; Snapshots(tip); }
             var due = new List<(FinalityVotePool.Received Vote, long At)>();
             if (checkpoint == 760) await RunCommittee(Opens(71) + 5, _ => _seats, Honest, Slots, due: due);
             var end = TermEnd.EndsAtFor(checkpoint);
             await RunCommittee(end + 48, _ => _seats, Dishonest(Carrying.EveryOther), Slots, due: due);
-            var final = Finality.FinalThrough()!.Value;
-            var slot = SnapshotManifest.GetManifest()?.FindById(SnapshotManifest.AnchorSlot100);
-            if (!ruled) { Assert.True(slot == null || slot.Height == 0); return; }
-            Assert.Equal((final + 40, SnapshotSlotStatus.Valid), (slot!.Height, slot.Status));
+            Globals.IsChainSynced = true;
             Assert.Null(TermEndService.Take(Order(checkpoint, Outside.Take(4))));
             await TermEndService.AtTheEndAsync();
             Assert.Equal((end - 1, Hex(end - 1)), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
         }
 
         /// <summary>
-        /// The reserved snapshot is not usable when finality stops, and its copy in the background is whole only after the end of the term, or after
-        /// the block the committee's branches part at. An earlier one stays while finality stands still, and takes the node back to either: also when
-        /// finality moved on by a checkpoint (<paramref name="movesOn"/>) after the electors signed. The reserved one is taken in time where it needs no copy (0).
+        /// The 100-block snapshot has to be copied whole in the background, and that ends only at the block given, after the end of the term or never. No slot is as old
+        /// as the last final block yet, as the node's chain has just begun: the oldest one stays, and takes the node back to the end, and to the first block the committee's branches
+        /// can part at. Also when finality moved on by a checkpoint (<paramref name="movesOn"/>) after the electors signed.
         /// </summary>
         [Theory]
-        [InlineData(0, true, false)]
-        [InlineData(660, true, false)]
-        [InlineData(660, true, true)]
-        [InlineData(680, true, false)]
-        [InlineData(800, true, false)]
-        [InlineData(800, false, false)]
-        public async Task ANodeWhoseSnapshotIsCopiedForLong_CanGoBackToTheEnd(long wholeAt, bool allFineOnes, bool movesOn)
+        [InlineData(710, false)]
+        [InlineData(710, true)]
+        [InlineData(800, false)]
+        [InlineData(long.MaxValue, false)]
+        public async Task ANodeWhoseSnapshotIsCopiedForLong_CanGoBackToTheEnd(long wholeAt, bool movesOn)
         {
             using var release = new ManualResetEventSlim();
             StateSnapshotService.ForgetRebuildForTests();
@@ -879,28 +870,20 @@ namespace VerifiedXCore.Tests
                 await RunCommittee(840, _ => _seats, plan, tip =>
                 {
                     if (tip == 674) Assert.Equal(610, Finality.FinalThrough());
-                    if (tip < 650)
-                    {
-                        Snapshots(tip);
-                        if (tip == 645 || (allFineOnes && tip == 648)) StateSnapshotService.UpdateCycleAsync(tip, Globals.LastBlock.Hash).GetAwaiter().GetResult();
-                        return;
-                    }
-                    if (tip == 650) Assert.Equal(allFineOnes, StateSnapshotService.GetSlots().Take(SnapshotManifest.SlotCount).All(s => s.Status == SnapshotSlotStatus.Valid));
+                    if (tip < 700) { Snapshots(tip); return; }
                     if (tip % StateSnapshotService.SnapshotCadence != 0) return;
                     StateTreiStatusService.SetSynced(tip);
-                    if (tip == 650 && wholeAt > 0) SnapshotManifest.GetManifest()!.Upsert(new SnapshotManifest { SlotId = SnapshotManifest.AnchorSlot100, Status = SnapshotSlotStatus.Invalid });
                     if (tip == wholeAt)
                     {
                         release.Set();
                         Assert.True(StateSnapshotService.RebuildCopy!.Wait(TimeSpan.FromSeconds(30)));
                     }
-                    (tip % SnapshotManifest.AnchorCadence100 == 0 || StateSnapshotService.DueForATermsEnd(tip) ? StateSnapshotService.UpdateAnchorCycleAsync(tip, Globals.LastBlock.Hash, SnapshotManifest.AnchorSlot100, rebuildInBackground: wholeAt > 0)
+                    var anchor = StateSnapshotService.AnchorDue(tip);
+                    (anchor != 0 ? StateSnapshotService.UpdateAnchorCycleAsync(tip, Globals.LastBlock.Hash, anchor, rebuildInBackground: true)
                         : StateSnapshotService.UpdateCycleAsync(tip, Globals.LastBlock.Hash, rebuildInBackground: true)).GetAwaiter().GetResult();
                 });
                 Assert.Equal(movesOn ? 620 : 610, Finality.FinalThrough());
-                var slots = StateSnapshotService.GetSlots();
-                Assert.Equal(1, slots.Count(s => s.SlotId <= SnapshotManifest.SlotCount && s.Height < 782));
-                Assert.Equal(wholeAt switch { 0 => 650, 800 => 810, _ => wholeAt }, slots.Single(s => s.SlotId == SnapshotManifest.AnchorSlot100).Height); // at 800 its own turn comes up, too
+                Assert.Equal(new[] { 640L, 830, 840 }, StateSnapshotService.GetSlots().Take(SnapshotManifest.SlotCount).Select(s => s.Height).OrderBy(h => h));
                 Assert.Null(TermEndService.Take(Order(750, Outside.Take(4))));
                 await TermEndService.AtTheEndAsync();
                 Assert.Equal((781, Hex(781)), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
@@ -917,54 +900,88 @@ namespace VerifiedXCore.Tests
             }
         }
 
-        /// <summary>The network with fifty blocks a checkpoint, seen by a wallet: 650 is final, and the chain is five blocks on.</summary>
-        private async Task FiftyBlocksACheckpoint()
+        /// <summary>The network seen by a wallet, with as many blocks a checkpoint as given: the checkpoint of an epoch is final, and the chain is five blocks on.</summary>
+        private async Task FinalAt(long epoch, long blocksACheckpoint)
         {
             await NetworkThatEndsTerms();
             (Globals.ValidatorAddress, VreeService.LocalKey) = ("", () => ("", null, ""));
-            Globals.FinalityEpochBlocks = 50;
+            Globals.FinalityEpochBlocks = blocksACheckpoint;
             Checkpoints.DeleteAll();
-            await Blocks(655);
-            Final(13);
+            await Blocks(epoch * blocksACheckpoint + 5);
+            Final(epoch);
         }
 
         private static LiteDB.ILiteCollection<FinalityCheckpointRow> Checkpoints => DbContext.DB_BtcAttest.GetCollection<FinalityCheckpointRow>(Finality.CheckpointsCollection);
 
         private static void Final(long epoch) => Checkpoints.Upsert(new FinalityCheckpointRow { Epoch = epoch, Hash = Hex(FinalityVote.HeightOf(epoch)), Justified = true, Final = true });
 
-        /// <summary>Blocks without votes. A node that catches up takes no snapshots but the one for the end of a term.</summary>
-        private static async Task Blocks(long until, bool catchesUp = false)
+        /// <summary>Blocks without votes, with the snapshots a node takes that is synced up to a block and catches up from there.</summary>
+        private static async Task Blocks(long until, long syncedUpTo = long.MaxValue)
         {
             while (Globals.LastBlock.Height < until)
             {
                 await Apply(Globals.LastBlock.Height + 1);
-                if (!catchesUp || StateSnapshotService.DueForATermsEnd(Globals.LastBlock.Height)) Snapshots(Globals.LastBlock.Height);
+                Globals.IsChainSynced = Globals.LastBlock.Height <= syncedUpTo;
+                Snapshots(Globals.LastBlock.Height);
+            }
+            Globals.IsChainSynced = true;
+        }
+
+        /// <summary>
+        /// However late an order reaches a node, and whatever became final below the end meanwhile, the node goes back to the end of the term. From there it can go over
+        /// to any branch that parts at the order's checkpoint or at the last final block, but never below that one. The committee carries the votes it held back in
+        /// the first block after the end.
+        /// </summary>
+        [Theory]
+        [InlineData(10, 71, 735, 750, 76, 795)]
+        [InlineData(10, 71, long.MaxValue, 750, 76, 795)]
+        [InlineData(10, 71, long.MaxValue, 750, 78, 1_101)]
+        [InlineData(50, 13, long.MaxValue, 900, 13, 1_015)]
+        [InlineData(50, 13, long.MaxValue, 900, 18, 1_015)]
+        [InlineData(50, 13, 0, 900, 20, 1_015)]
+        [InlineData(50, 13, long.MaxValue, 950, 19, 1_065)]
+        [InlineData(50, 13, 951, 950, 19, 1_190)]
+        [InlineData(50, 13, 700, 950, 21, 2_190)]
+        public async Task HoweverLateAnOrderComes_AndWhateverBecameFinal_TheNodeGoesBackToTheEnd(long blocks, long epoch, long syncedUpTo, long checkpoint, long later, long learntAt)
+        {
+            await FinalAt(epoch, blocks);
+            var end = TermEnd.EndsAtFor(checkpoint);
+            await Blocks(end - 1, syncedUpTo);
+            Final(later);
+            await Blocks(learntAt, syncedUpTo);
+            Assert.Null(TermEndService.Take(Order(checkpoint, Outside.Take(4))));
+            await TermEndService.AtTheEndAsync();
+            Assert.Equal((end - 1, Hex(end - 1)), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+
+            var final = later * blocks;
+            Assert.Equal(final, Finality.FinalThrough());
+            Assert.False(await SnapshotRestoreUtility.TryRestoreAsync(final - 1));
+            Assert.Equal((end - 1, true), (Globals.LastBlock.Height, StateTreiStatusService.IsSynced()));
+            var parts = Math.Max(checkpoint, final);
+            Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(parts));
+            Assert.Equal((parts, Hex(parts)), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+        }
+
+        /// <summary>An order by the checkpoint at 900 came to nothing, and finality stopped again at 950, before its end: it stands still. A node that caught up can go back for the next one, too.</summary>
+        [Fact]
+        public async Task ASecondOrderInATerm_FindsItsSnapshotToo()
+        {
+            await FinalAt(13, 50);
+            await Blocks(951, syncedUpTo: 0);
+            Assert.Null(TermEndService.Take(Order(900, Outside.Take(4))));
+            Final(19);
+            await Blocks(1_300, syncedUpTo: 0);
+            Assert.Equal(900, Assert.Single(TermEnd.Unanswered()).Checkpoint);
+            foreach (var to in new[] { 1_200L, 1_011, 950 })
+            {
+                Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(to));
+                Assert.Equal((to, Hex(to)), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
             }
         }
 
         /// <summary>
-        /// An order by the checkpoint at 900 came to nothing, and finality stopped again at 950, before its end: it stands still. A node that catches up takes the
-        /// snapshot for the next one all the same, at the first checkpoint that one can name.
-        /// </summary>
-        [Fact]
-        public async Task ASecondOrderInATerm_FindsItsSnapshotToo()
-        {
-            await FiftyBlocksACheckpoint();
-            long Reserved() => SnapshotManifest.GetManifest()!.FindById(SnapshotManifest.AnchorSlot100).Height;
-            await Blocks(951, catchesUp: true);
-            Assert.Equal(900, Reserved());
-            Assert.Null(TermEndService.Take(Order(900, Outside.Take(4))));
-            Final(19);
-            await Blocks(1_300, catchesUp: true);
-            Assert.Equal(900, Assert.Single(TermEnd.Unanswered()).Checkpoint);
-            Assert.Equal(1_200, Reserved());
-            Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(1_200));
-        }
-
-        /// <summary>
         /// With fifty blocks a checkpoint the last final one is 650 when the electors end the term at 1012, by the checkpoint at 900. Then the committee carries
-        /// votes it held back, and finality moves on by as many checkpoints as <paramref name="by"/>. While the order stands the snapshots it needs stay: the electors
-        /// may be on a branch that parts at 901.
+        /// votes it held back, and finality moves on by as many checkpoints as <paramref name="by"/>. The electors may be on a branch that parts at 901.
         /// </summary>
         [Theory]
         [InlineData(0)]
@@ -974,7 +991,7 @@ namespace VerifiedXCore.Tests
         [InlineData(5)]
         public async Task WhenFinalityMovesOnAfterTheOrder_TheNodeCanStillGoBack(long by)
         {
-            await FiftyBlocksACheckpoint();
+            await FinalAt(13, 50);
             await Blocks(951);
             Assert.Null(TermEndService.Take(Order(900, Outside.Take(4))));
             Final(13 + by);
@@ -984,36 +1001,20 @@ namespace VerifiedXCore.Tests
             Assert.Equal((900, Hex(900)), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
         }
 
-        /// <summary>
-        /// The first checkpoint an order can name is the lowest an elector still signs for at the first tip it can have a proof at, six checkpoints
-        /// after the last final one: with ten blocks a checkpoint four of them after that one, with fifty five.
-        /// </summary>
+        /// <summary>The block path takes the anchors as the block is taken, also on a node that is not synced yet; there not again before a thousand blocks.</summary>
         [Theory]
-        [InlineData(10, 4)]
-        [InlineData(20, 4)]
-        [InlineData(30, 5)]
-        [InlineData(50, 5)]
-        public void TheFirstCheckpointAnOrderCanName_IsTheLowestStillSignedFor(long blocks, long after)
-        {
-            Globals.FinalityEpochBlocks = blocks;
-            Assert.Equal((61 + after) * blocks, TermEnd.FirstCheckpoint(61));
-        }
-
-        /// <summary>The block path takes that snapshot as the block is taken, on a node that is not synced yet; not one checkpoint earlier, and not again.</summary>
-        [Theory]
-        [InlineData(640, 0)]
-        [InlineData(650, 650)]
-        [InlineData(660, 650)]
-        public async Task TheSnapshotForTheEnd_IsTakenWithTheBlock_WhileANodeCatchesUp(long height, long slot)
+        [InlineData(690, 0)]
+        [InlineData(700, 700)]
+        [InlineData(800, 700)]
+        public async Task TheAnchors_AreTakenWithTheBlock_WhileANodeCatchesUp(long height, long slot)
         {
             await NetworkThatEndsTerms();
             Globals.IsChainSynced = false;
-            await RunCommittee(height - 1, _ => _seats.Take(5), Honest, tip => { if (tip == 650) Snapshots(tip); });
-            Assert.Equal(610, Finality.FinalThrough());
+            await RunCommittee(height - 1, _ => _seats.Take(5), Honest, Snapshots);
             StateTreiStatusService.SetSynced(height - 1);
             var (taken, step) = await Takes(RealBlock(Office));
             Assert.True(taken, step);
-            Assert.Equal(slot, SnapshotManifest.GetManifest()?.FindById(SnapshotManifest.AnchorSlot100) is { Status: SnapshotSlotStatus.Valid } s ? s.Height : 0);
+            Assert.Equal(slot, StateSnapshotService.GetSlots().Where(s => s.Status == SnapshotSlotStatus.Valid).Sum(s => s.Height)); // no other one
         }
 
         /// <summary>

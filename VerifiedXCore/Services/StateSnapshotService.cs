@@ -386,8 +386,7 @@ namespace VerifiedXCore.Services
                 var slots = GetSlots().Where(x => x.SlotId <= SnapshotManifest.SlotCount).ToList();
 
                 // Prefer rebuilding a broken/stale slot; otherwise roll the oldest forward.
-                // One stays where it is while the 100-block slot cannot take this node back to the end of a term.
-                var kept = KeptForATermsEnd(height, slots);
+                var kept = KeptForTheLastFinalBlock(height);
                 var slot = slots.FirstOrDefault(x => !IsUsable(x))
                         ?? slots.Where(x => x.SlotId != kept).OrderBy(x => x.Height).First();
 
@@ -453,55 +452,56 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// How many blocks <paramref name="height"/> is past the first checkpoint an order names or can name, how many past the first the next order can
-        /// name (TermEnd.FirstCheckpoint), and whether the 100-block slot is one this node could go back by to the end of a term. A node an order reaches late goes back there, and only a slot between
-        /// the last final block and the end takes it: the fine slots reach thirty blocks, and a committee that hurries is past
-        /// them before the order is round. One a background copy finished after the first block a term could end at takes no node
-        /// back there. Below zero before that checkpoint, and where no term is ended early.
+        /// The slot no cycle takes anew, or 0. A node may have to go back to any block from the last final one on (Finality.RollbackRefusal),
+        /// however late it learns so and whatever became final meanwhile, and only a slot at or below that block takes it to each of
+        /// them (SnapshotRestoreUtility). The others go on in turn. It is the 1000-block slot until its next turn; then, or when that one is above the last
+        /// final block, the newest one at or below it; and while there is none, the oldest, which that block reaches first.
         /// </summary>
-        private static (long Past, long PastNext, bool SlotServes) ForATermsEnd(long height)
+        private static int KeptForTheLastFinalBlock(long height)
         {
-            if (!TermEnd.Active(TermEnd.EndsAtFor(height))) return (-1, -1, false);
+            if (height + 1 < Globals.FinalityEnforceHeight) return 0;
             try
             {
-                if (Finality.LastFinal() is not { } final) return (-1, -1, false);
-                // Finality may move on after the electors signed, by votes the committee held back: what an order needs stays by the order's own
-                // checkpoint. A new one is taken by the next: an order that came to nothing may stand still when another follows.
-                var next = TermEnd.FirstCheckpoint(final.Epoch);
-                var first = TermEnd.Unanswered().Select(o => o.Checkpoint).Append(next).Min();
-                if (height < first) return (-1, -1, false);
-                var slot = GetSlots().FirstOrDefault(x => x.SlotId == SnapshotManifest.AnchorSlot100);
-                return (height - first, height - next, slot != null && slot.Height < TermEnd.EndsAtFor(next) && CanGoBackBy(slot));
+                // A mark that cannot be read now may hold a later final block than the state: a slot at or below the state's lies below both.
+                var final = Finality.FinalThrough() ?? (Finality.LastFinal() is { } last ? FinalityVote.HeightOf(last.Epoch) : -1);
+                if (final < 0) return 0;
+                var slots = GetSlots().Where(x => IsUsable(x) && VerifySlotAnchor(x)).OrderBy(x => x.Height).ToList();
+                var below = slots.FindAll(x => x.Height <= final);
+                var kept = below.Find(x => x.SlotId == SnapshotManifest.AnchorSlot1000 && height - x.Height < SnapshotManifest.AnchorCadence1000);
+                return (kept ?? below.LastOrDefault() ?? slots.FirstOrDefault())?.SlotId ?? 0;
             }
             catch (Exception ex)
             {
-                ErrorLogUtility.LogError($"[Snapshot] Whether the 100-block slot serves at height {height} could not be read: {ex.Message}", "StateSnapshotService.ForATermsEnd");
-                return (-1, -1, false); // refreshed as ever
+                ErrorLogUtility.LogError($"[Snapshot] Which slot to keep at height {height} could not be read: {ex.Message}", "StateSnapshotService.KeptForTheLastFinalBlock");
+                return 0; // taken in turn, as ever
             }
         }
 
-        /// <summary>Whether a slot can be restored now: whole, of this chain, and not below the last final block.</summary>
-        private static bool CanGoBackBy(SnapshotManifest slot) => IsUsable(slot) && Finality.RollbackRefusal(slot.Height) == null && VerifySlotAnchor(slot);
-
         /// <summary>
-        /// The fine slot that stays where it is while finality stands still or an order stands, or 0: the lowest one above the last final block. It lies below
-        /// every checkpoint an order can name, and the electors may be on a branch that parts from this node's right above that one. The
-        /// 100-block slot may be whole only later, as it is copied in the background. The other two go on in turn.
+        /// The anchor slot to take at a height, or 0: every hundredth block, the 1000-block slot when it is that old and the 100-block slot otherwise.
+        /// <list type="bullet">
+        /// <item>From the finality enforce height also while the node catches up, each once in 1000 blocks: it has no other slots then, and
+        /// the last final block moves away from those it had.</item>
+        /// <item>The kept slot (<see cref="KeptForTheLastFinalBlock"/>) is not taken. When that is the 1000-block slot and its turn has come, the 100-block
+        /// slot stays for up to 1000 blocks as well, so that the last final block reaches it and the older one is free. Otherwise
+        /// it could be ahead of that block at every turn, and the kept one would fall further and further behind.</item>
+        /// </list>
         /// </summary>
-        private static int KeptForATermsEnd(long height, List<SnapshotManifest> fine) =>
-            ForATermsEnd(height).Past >= 0 ? fine.Where(CanGoBackBy).OrderBy(x => x.Height).FirstOrDefault()?.SlotId ?? 0 : 0;
+        public static int AnchorDue(long height)
+        {
+            if (height % SnapshotManifest.AnchorCadence100 != 0) return 0;
+            var turn = height % SnapshotManifest.AnchorCadence1000 == 0;
+            if (height < Globals.FinalityEnforceHeight) return !Globals.IsChainSynced ? 0 : turn ? SnapshotManifest.AnchorSlot1000 : SnapshotManifest.AnchorSlot100;
 
-        /// <summary>Whether the 100-block slot stays where it is: finality has stood still so long that the electors may end the committee's term. It is refreshed again once finality goes on.</summary>
-        private static bool HeldForATermsEnd(long height) => ForATermsEnd(height) is { SlotServes: true, Past: > 0 };
-
-        /// <summary>
-        /// Whether the 100-block slot is to be taken at this checkpoint, whatever its cadence says and also while the node catches up:
-        /// it is the first one an order can name, or one of the next two, and the slot does not serve. The end
-        /// of a term is more than two checkpoints after that. A node that caught up through all of it has no fine slot, and one whose
-        /// last final block came just after the slot's turn would otherwise have nothing to go back by.
-        /// </summary>
-        public static bool DueForATermsEnd(long height) => Globals.FinalityEpochBlocks > 0 && height % Globals.FinalityEpochBlocks == 0
-            && ForATermsEnd(height) is { SlotServes: false, PastNext: >= 0 } at && at.PastNext <= 2 * Globals.FinalityEpochBlocks;
+            var slots = GetSlots();
+            // Null for one to be taken whole.
+            long? Age(int slotId) => slots.Find(x => x.SlotId == slotId && IsUsable(x)) is { } slot ? height - slot.Height : null;
+            var kept = KeptForTheLastFinalBlock(height);
+            var deep = turn || Age(SnapshotManifest.AnchorSlot1000) >= SnapshotManifest.AnchorCadence1000;
+            if (deep && kept != SnapshotManifest.AnchorSlot1000) return SnapshotManifest.AnchorSlot1000;
+            var stays = (deep || !Globals.IsChainSynced) && Age(SnapshotManifest.AnchorSlot100) < SnapshotManifest.AnchorCadence1000;
+            return stays || kept == SnapshotManifest.AnchorSlot100 ? 0 : SnapshotManifest.AnchorSlot100;
+        }
 
         /// <summary>
         /// Wave 5 deep anchors: refreshes a DEDICATED anchor slot (H-100 / H-1000 cadence) so a
@@ -515,7 +515,6 @@ namespace VerifiedXCore.Services
             if (height < MinSnapshotHeight) return Task.CompletedTask;
             if (DbContext.DB_Snapshot == null) return Task.CompletedTask;
             if (Globals.TreisUpdating) return Task.CompletedTask;
-            if (anchorSlotId == SnapshotManifest.AnchorSlot100 && HeldForATermsEnd(height)) return Task.CompletedTask;
             var rebuildsBefore = VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.RebuildsStarted;
             if (WithdrawalStoreBeingRebuilt(height)) return Task.CompletedTask;
 
