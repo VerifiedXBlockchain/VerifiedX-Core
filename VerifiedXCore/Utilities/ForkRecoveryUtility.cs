@@ -597,7 +597,8 @@ namespace VerifiedXCore.Utilities
         /// Every adopted block runs the full ValidateBlock consensus path.
         /// </summary>
         /// <param name="replacement">The block to take at the divergence when the caller has it; fetched from the source otherwise.</param>
-        public static async Task<bool> DeepReorgAsync(long divergenceHeight, string expectedHash, string sourceIP, string caller = "StallResolve", Models.Block? replacement = null)
+        /// <param name="download">False when the caller brings the blocks above it itself: the sources are neither connected to nor waited for.</param>
+        public static async Task<bool> DeepReorgAsync(long divergenceHeight, string expectedHash, string sourceIP, string caller = "StallResolve", Models.Block? replacement = null, bool download = true)
         {
             const int MAX_FALLBACK_ROLLBACK = 500;
 
@@ -633,7 +634,7 @@ namespace VerifiedXCore.Utilities
                     $"{caller}.DeepReorg");
                 ConsoleWriterService.Output($"[{caller}] DEEP-REORG: fork is {depth} blocks deep — restoring snapshot below height {divergenceHeight} and resyncing from the majority…");
 
-                if (RecoverySourcePolicy.IsActive)
+                if (download && RecoverySourcePolicy.IsActive)
                     await RecoverySourcePolicy.EnsureSourcesConnectedAsync();
                 var prefetched = replacement ?? await TryFetchBeforeRollbackAsync(sourceIP, divergenceHeight);
                 var refusal = ReplacementRefusal(prefetched, divergenceHeight, expectedHash);
@@ -682,7 +683,7 @@ namespace VerifiedXCore.Utilities
                     _isInDownloadPhase = true;
                     try
                     {
-                        if (RecoverySourcePolicy.IsActive)
+                        if (download && RecoverySourcePolicy.IsActive)
                             await RecoverySourcePolicy.EnsureSourcesConnectedAsync();
 
                         if (Globals.LastBlock.Height == divergenceHeight - 1)
@@ -696,9 +697,12 @@ namespace VerifiedXCore.Utilities
                             }
                         }
 
-                        BanService.UnbanAllForForkRecovery();
-                        await Task.Delay(2000);
-                        BlockDownloadService.RequestAbort(); await BlockDownloadService.GetAllBlocks(); // STALL-RESOLVE: yield any spinning downloader first, or we wait on its semaphore forever
+                        if (download)
+                        {
+                            BanService.UnbanAllForForkRecovery();
+                            await Task.Delay(2000);
+                            BlockDownloadService.RequestAbort(); await BlockDownloadService.GetAllBlocks(); // STALL-RESOLVE: yield any spinning downloader first, or we wait on its semaphore forever
+                        }
                     }
                     finally
                     {

@@ -40,6 +40,12 @@ namespace VerifiedXCore.Services
         private const long RewindAgainSeconds = 60;
         /// <summary>How long a seat may take to say which blocks lie below the elected one on another branch. Another seat is asked at the next turn.</summary>
         private const int BranchSeconds = 60;
+        /// <summary>
+        /// How long one seat may be the only one this node takes blocks from. Then its other sources are back, and the next seat goes on from
+        /// the height reached. With the way down it leaves a node more than <see cref="VreeElection.ElectSeconds"/> of <see cref="BackAgainSeconds"/>
+        /// to stand still and elect. (Tests lower it.)
+        /// </summary>
+        internal static long HeldSeconds = 120;
 
         private static long _nextPull, _nextCollect, _nextRewind, _provenSince = -1;
         private static volatile Mine? _mine;
@@ -253,7 +259,10 @@ namespace VerifiedXCore.Services
             }
             if (ForkRecoveryUtility.IsRecoveryInProgress) return false;
             using var sources = RecoverySourcePolicy.Hold(new[] { ip }, Array.Empty<string>());
-            return sources != null && await ForkRecoveryUtility.DeepReorgAsync(block.Height, block.Hash, ip, "TermEnd", block);
+            if (sources == null) return false;
+            // The blocks above it come from the seat, for as long as it may be the only one: the download would go on while it gives one now and then.
+            using var limit = new Timer(_ => BlockDownloadService.RequestAbort(), null, HeldSeconds * 1_000, 1_000);
+            return await ForkRecoveryUtility.DeepReorgAsync(block.Height, block.Hash, ip, "TermEnd", block);
         }
 
         /// <summary>
@@ -264,7 +273,8 @@ namespace VerifiedXCore.Services
         /// it carries, and this node takes them from there, each judged in full. True when it holds the block below the elected one.
         /// Whether the election holds is known only then, so this node is taken back once in <see cref="BackAgainSeconds"/>, whichever branch it is
         /// shown: elections that do not hold would otherwise do so at every turn, and nobody would stand long enough to elect. Further up the
-        /// branch it went over to it may go back at any time, as a seat can give it another block there or stop half way.
+        /// branch it went over to it may go back at any time, as a seat can give it another block there or stop half way. One seat takes
+        /// it up for <see cref="HeldSeconds"/> at most, or it could give it another block at each height and keep it from electing meanwhile.
         /// </summary>
         private static async Task<bool> TakeBranchBelowAsync(TermEndOrder order, Block elected, string ip)
         {
@@ -288,16 +298,17 @@ namespace VerifiedXCore.Services
             if (ForkRecoveryUtility.IsRecoveryInProgress) return false;
             using var sources = RecoverySourcePolicy.Hold(new[] { ip }, Array.Empty<string>());
             if (sources == null) return false;
+            var began = TermEnd.Seconds();
             foreach (var (height, hash) in branch)
             {
                 if (Holds(height, hash)) continue; // came by another way meanwhile
-                if (DbBackgroundWork.CloseRequested || await Named(height, hash) is not { } block) return false;
+                if (DbBackgroundWork.CloseRequested || TermEnd.Seconds() - began >= HeldSeconds || await Named(height, hash) is not { } block) return false;
                 if (Globals.LastBlock.Height >= height)
                 {
                     var last = _wentBack is { } went && TermEnd.Seconds() - went.At < BackAgainSeconds ? went : null;
                     if (last != null && (last.For != elected.PrevHash || height <= last.Height)) return false;
                     var times = StateData.TimesTakenBack;
-                    await ForkRecoveryUtility.DeepReorgAsync(height, hash, ip, "TermEnd", block);
+                    await ForkRecoveryUtility.DeepReorgAsync(height, hash, ip, "TermEnd", block, download: false); // each block above it is asked for here
                     if (StateData.TimesTakenBack != times) _wentBack = new WentBack(elected.PrevHash, height, last?.At ?? TermEnd.Seconds()); // the time counts from the first, or one branch would keep the others out
                 }
                 else

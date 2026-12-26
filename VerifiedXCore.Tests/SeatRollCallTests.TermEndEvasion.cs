@@ -560,6 +560,85 @@ namespace VerifiedXCore.Tests
             Assert.Equal((782, theirs[782].Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
         }
 
+        /// <summary>
+        /// The seat that takes this node over needs a while for each block, or gives it another one at each height. It is the only one this node takes
+        /// blocks from meanwhile, so it is left after two minutes, and the next seat goes on from the height reached. What is left of the ten
+        /// minutes in which no other election takes the node back is time enough to elect, also after the way down.
+        /// </summary>
+        [Fact]
+        public async Task ASeatThatIsSlowOnTheWayUp_IsLeftAfterTwoMinutes()
+        {
+            Assert.True(60 + TermEndService.HeldSeconds + VreeElection.ElectSeconds < TermEndService.BackAgainSeconds);
+            var (theirs, _, _) = await TwoBranches(781);
+            var up = 0;
+            await WithSeats(async _ => Assert.False(await TermEndService.TakeElectedAsync(TermEnd.Unanswered()[0], theirs[782], AddressOf(6))), (_, path, _) =>
+            {
+                if (path is "GetBlock/779" or "GetBlock/780" && ++up > 2) _seconds += TermEndService.HeldSeconds / 2; // the first two are on the way down
+                return path.StartsWith("GetBlock/") ? JsonConvert.SerializeObject(theirs[long.Parse(path[9..])]) : "0";
+            });
+            Assert.Equal(4, up);
+            Assert.Equal((780, theirs[780].Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+            Assert.False(RecoverySourcePolicy.IsActive);
+
+            await PullFrom(theirs);
+            Assert.Equal((782, theirs[782].Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+        }
+
+        /// <summary>Each block on the way up is asked for by itself. A download from the seat on top would go on for as long as it gives a block now and then.</summary>
+        [Fact]
+        public async Task OnTheWayUp_NoDownloadIsWaitedFor()
+        {
+            var (theirs, _, _) = await TwoBranches(781);
+            await Globals.BlocksDownloadSlim.WaitAsync(); // held by the downloader while it runs
+            var pull = PullFrom(theirs);
+            try { Assert.Same(pull, await Task.WhenAny(pull, Task.Delay(TimeSpan.FromSeconds(60)))); }
+            finally { Globals.BlocksDownloadSlim.Release(); await pull; }
+            Assert.Equal((782, theirs[782].Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+        }
+
+        /// <summary>
+        /// A node that gave the order up takes the elected block in place of its own, and the blocks above it from the seat that served it. That seat says it
+        /// has more and gives none: this node's other sources are back when its time is up, not when the download gives up by itself.
+        /// </summary>
+        [Fact]
+        public async Task AfterTheElectedBlock_OneSeatIsTheOnlySourceForALimitedTime()
+        {
+            await NetworkThatEndsTerms();
+            var due = new List<(FinalityVotePool.Received Vote, long At)>();
+            await RunCommittee(Opens(75), _ => _seats, Dishonest(Carrying.EveryOther), Snapshots, due: due);
+            Assert.Null(TermEndService.Take(Order(750, Outside.Take(4))));
+            await RunCommittee(781, _ => _seats, Dishonest(Carrying.EveryOther), Snapshots, due: due);
+            var (elected, _) = ElectedAtTheTip(Outside);
+            var made = TimeUtil.GetTime();
+            var first = RealBlock(_seats.Where(s => elected!.Casters.Any(c => c.Address == s.Address)).ToList(), elected, made);
+            var went = RealBlock(Office, made: made - 1);
+            await TermEndService.AtTheEndAsync();
+            _seconds += TermEnd.WaitsSeconds;
+            Assert.True((await Takes(went)).Taken);
+
+            var seat = new NodeInfo { NodeIP = AddressOf(6), NodeHeight = 900 };
+            Assert.True(Globals.Nodes.TryAdd(seat.NodeIP, seat));
+            P2PClient.UpdateMaxHeight(900);
+            var held = TermEndService.HeldSeconds;
+            TermEndService.HeldSeconds = 1;
+            try
+            {
+                _seconds += TermEndService.PullSeconds;
+                var pull = WithSeats(async _ => await TermEndService.PullAsync(), Elected(first));
+                var inTime = await Task.WhenAny(pull, Task.Delay(TimeSpan.FromSeconds(60))) == pull;
+                await pull;
+                Assert.True(inTime);
+                Assert.Equal((782, first.Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+                Assert.False(RecoverySourcePolicy.IsActive);
+            }
+            finally
+            {
+                TermEndService.HeldSeconds = held;
+                Globals.Nodes.TryRemove(seat.NodeIP, out _);
+                P2PClient.UpdateMaxHeight(-1);
+            }
+        }
+
         /// <summary>A node goes back twice for one election that does not hold, the second time further up and late: the wait for the ratified one counts from the first time.</summary>
         [Fact]
         public async Task GoingFurtherUpABranch_DoesNotPutTheNextOneOff()
