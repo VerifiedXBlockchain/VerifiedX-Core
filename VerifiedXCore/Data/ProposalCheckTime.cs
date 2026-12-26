@@ -92,13 +92,14 @@ namespace VerifiedXCore.Data
             internal bool Registration => Tx.TransactionType is TransactionType.ADNR or TransactionType.DSTR;
         }
 
-        /// <summary>Keep the lane's order until a share is spent. Then only a sender's
-        /// first remaining row can compete. Readers and registrations also keep their order.</summary>
+        /// <summary>Keep the lane's order until a share is spent. For marked payments use sender
+        /// turns from the start, so only a sender's first remaining row can take the eighth place.
+        /// Readers and registrations also keep their order.</summary>
         internal IEnumerable<(Transaction Tx, bool ByPrice)> Order(IEnumerable<(Transaction Tx, bool ByPrice)> rows,
-            Func<Transaction, bool> open, Func<bool> stop, Action<long> selection)
+            Func<Transaction, bool> open, Func<bool> stop, Action<long> selection, bool markedPayments = false)
         {
             using var rest = rows.GetEnumerator();
-            while (!_spent)
+            while (!markedPayments && !_spent)
             {
                 if (!rest.MoveNext()) yield break;
                 yield return rest.Current;

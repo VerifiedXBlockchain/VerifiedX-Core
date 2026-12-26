@@ -2380,6 +2380,70 @@ namespace VerifiedXCore.Tests
             return locks;
         }
 
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        [InlineData(true, true)]
+        public async Task MarkedPayments_TheEarlierPaymentGetsTheBalanceAfterTheCallLeaves(bool measured, bool waitForCall)
+        {
+            var prior = Globals.TypeDefinedFieldsHeight;
+            Globals.TypeDefinedFieldsHeight = long.MaxValue;
+            try
+            {
+                var now = TimeUtil.GetTime();
+                var sender = Funded(10M);
+                const string uid = "0123456789abcdef0123456789abcd77:1790600001";
+                var earlier = Paying(sender, now - 400);
+                var later = Paying(sender, now - 300);
+                if (waitForCall)
+                {
+                    earlier.Data = JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = uid } });
+                    earlier.Fee = FeeCalcService.CalculateTXFee(earlier);
+                    earlier.Build();
+                    earlier.Signature = SignatureService.CreateSignature(earlier.Hash, sender.Key, sender.Pub);
+                    var call = TokenCall(Funded(), uid, "xSomeone", now - 500, TransactionType.NFT_TX, "Transfer()", asArray: true);
+                    foreach (var tx in new[] { call, earlier }) { Pooled(tx); CandidateFacts.Note(tx); }
+                    MempoolEvictionUtility.InvalidateAdmissionStats();
+                    Assert.DoesNotContain(await TransactionData.ProcessTxPool(), tx => tx.Hash == earlier.Hash);
+                    Assert.NotNull(CandidateFacts.Of(earlier).WaitedAt);
+                    TransactionData.GetPool().DeleteManySafe(tx => tx.Hash == call.Hash);
+                    Pooled(later);
+                    CandidateFacts.Note(later);
+                }
+                else
+                {
+                    // Both payments waited. The later one arrived first, but the sender's rating and date order still applies.
+                    foreach (var tx in new[] { later, earlier })
+                    {
+                        Pooled(tx);
+                        CandidateFacts.Note(tx);
+                        CandidateFacts.Of(tx).WaitedAt = "a previous proposal";
+                    }
+                }
+                // A confirmed debit leaves room for either payment on its own.
+                var account = StateData.GetSpecificAccountStateTrei(sender.Address)!;
+                account.Balance = 1.5M;
+                StateData.GetAccountStateTrei().UpdateSafe(account);
+                Assert.True(earlier.Amount + earlier.Fee <= account.Balance && later.Amount + later.Fee <= account.Balance);
+                Assert.True(earlier.Amount + later.Amount > account.Balance);
+                var fresh = Enumerable.Range(0, 10).Select(i => Paying(Funded(), now - 100 + i)).ToList();
+                foreach (var tx in fresh) { Pooled(tx); CandidateFacts.Note(tx); }
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+                var lane = MempoolSizeUtility.Lane.Payments;
+                var cut = LaneOrder(lane);
+                Assert.Equal(2, cut.Count(h => h == earlier.Hash || h == later.Hash));
+                using var slow = SlowRemovalsAndChecks(precheckMs: 1, fullCheckMs: measured ? MempoolSizeUtility.PartOf(MempoolSizeUtility.ProposalTimeMs, lane) / 8 : 1);
+                var chosen = (await TransactionData.ProcessTxPool()).Select(t => t.Hash).ToList();
+                Assert.Contains(earlier.Hash, chosen);
+                Assert.DoesNotContain(later.Hash, chosen);
+                Assert.True(InPool(later));
+                Assert.True(cut.IndexOf(earlier.Hash) < cut.IndexOf(later.Hash));
+                Assert.Equal(MempoolSizeUtility.MarkedRowsLookEvery - 1, chosen.IndexOf(earlier.Hash));
+            }
+            finally { Globals.TypeDefinedFieldsHeight = prior; }
+        }
+
         /// <summary>
         /// Rows marked as ones that waited are reached in the order this node saw them: with time for one look at the marked rows,
         /// the one seen first is taken and the one seen after it waits, though its place puts it ahead in the lane's order.

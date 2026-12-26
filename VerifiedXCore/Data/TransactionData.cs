@@ -1515,7 +1515,11 @@ namespace VerifiedXCore.Data
                 }
                 if (lane == MempoolSizeUtility.Lane.Payments)
                 {
-                    foreach (var turn in time.Order(WithMarked(lane).Select(t => (t, false)), cut.IsOpen, Stop, Selection))
+                    // Link each sender's payments before selecting the oldest eligible marked
+                    // row. Sorting all marks by arrival first would undo the sender's order.
+                    var payments = cut.Order(lane);
+                    var marked = payments.Any(t => CandidateFacts.Known(t)?.WaitedAt != null);
+                    foreach (var turn in time.Order(payments.Select(t => (t, false)), cut.IsOpen, Stop, Selection, markedPayments: marked))
                         yield return turn;
                     yield break;
                 }

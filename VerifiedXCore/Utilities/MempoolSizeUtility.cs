@@ -595,9 +595,24 @@ namespace VerifiedXCore.Utilities
                 // payment its place.
                 bool Behind(Transaction x) => Data.CandidateFacts.Of(x).WaitedAt != null
                     || (x.TransactionType == TransactionType.TX && Data.CandidateFacts.Of(x).CreatedAt(x, next) is { } uid && _namedByCalls.Contains(uid));
-                var payments = others.Where(x => x.TransactionType == TransactionType.TX && !PaymentThatReads(x)).ToList();
+                // Move a waiting payment and all later payments from that sender together.
+                // Otherwise the later one could spend the balance before the one that waited.
+                IEnumerable<Transaction> Payments()
+                {
+                    var heldSenders = new HashSet<string>(StringComparer.Ordinal);
+                    var held = new List<Transaction>();
+                    foreach (var tx in others)
+                    {
+                        if (tx.TransactionType != TransactionType.TX || PaymentThatReads(tx)) continue;
+                        var sender = SenderKey(tx);
+                        if (Behind(tx)) heldSenders.Add(sender);
+                        if (heldSenders.Contains(sender)) held.Add(tx);
+                        else yield return tx;
+                    }
+                    foreach (var tx in held) yield return tx;
+                }
                 Assign(Lane.Priority, priority);
-                Assign(Lane.Payments, payments.Where(x => !Behind(x)).Concat(payments.Where(Behind)));
+                Assign(Lane.Payments, Payments());
                 var inTurns = TakeInTurns(restLane, next, seed);
                 Assign(Lane.Rest, inTurns.Where(x => !Behind(x)).Concat(inTurns.Where(Behind)));
             }
