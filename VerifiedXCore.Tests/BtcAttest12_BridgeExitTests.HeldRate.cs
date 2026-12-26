@@ -26,11 +26,12 @@ namespace VerifiedXCore.Tests
     public partial class BtcAttest12_BridgeExitTests
     {
         [Theory]
-        [InlineData(true, 0)]
-        [InlineData(true, 600)]                                                                  // a mempool takes one of a few minutes no more
-        [InlineData(true, 7_200)]                                                                // and a block none of two hours
-        [InlineData(false, 0)]
-        public async Task ARateAskedForAnExit_ThatARewindRemoves_IsPutBack_AndThePaymentSignedAtIt_SettlesTheExit(bool putBack, long age)
+        [InlineData(true, 0, 60)]
+        [InlineData(true, 600, 60)]                                                              // a mempool takes one of a few minutes no more
+        [InlineData(true, 7_200, 60)]                                                            // and a block none of two hours
+        [InlineData(true, 0, 5_000)]                                                             // more than the exit can bear: it keeps its transactions
+        [InlineData(false, 0, 60)]
+        public async Task ARateAskedForAnExit_ThatARewindRemoves_IsPutBack_AndThePaymentSignedAtIt_SettlesTheExit(bool putBack, long age, long asked)
         {
             var prior = (Globals.ExitHolderControlHeight, Globals.TakeoverPayoutBoundHeight, Globals.VreeActivationHeight, SignedRequestCarry.AtNetworkHeight, SignedRequestCarry.Broadcast);
             var sent = new List<VfxTx>();
@@ -49,7 +50,7 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(slot, StateSnapshotService.PickVerifiedSlotForRestore(slot)?.Height);
 
                 var controls = new List<VfxTx>();
-                foreach (var rate in new long[] { 50, 60 })
+                foreach (var rate in new[] { 50, asked })
                 {
                     controls.Add(await Mine(Control(burn, BtcWithdrawals.RateAction, rate)));
                     controls.Last().Timestamp -= age;
@@ -66,15 +67,17 @@ namespace VerifiedXCore.Tests
 
                 if (putBack)
                 {
-                    // One control of a burn waits at a time, and the higher rate stands for the lower one.
-                    var back = Assert.Single(await SignedRequestCarry.ResubmitDueAsync());
-                    Assert.Equal(back, Assert.Single(sent).Hash);
-                    Assert.Equal(controls[1].Data, sent[0].Data);
-                    Assert.False(BtcAttestTxValidator.TooOldForPeers(sent[0], TimeUtil.GetTime()));
-                    Assert.Empty(await SignedRequestCarry.ResubmitDueAsync());
-                    await Mine(TransactionData.GetPool().FindOne(x => x.Hash == back)!);
-                    TransactionData.GetPool().DeleteManySafe(x => x.Hash == back);              // as applying its block does
-                    Assert.Equal(60, Part(burn, vault).Pins.Last(p => !p.Dead).FeeRate);
+                    // One control of a burn waits at a time, and they go in as the first chain had them: the lower rate before the higher.
+                    foreach (var control in controls)
+                    {
+                        var back = Assert.Single(await SignedRequestCarry.ResubmitDueAsync());
+                        Assert.Equal((back, control.Data), (sent.Last().Hash, sent.Last().Data));
+                        Assert.False(BtcAttestTxValidator.TooOldForPeers(sent.Last(), TimeUtil.GetTime()));
+                        Assert.Empty(await SignedRequestCarry.ResubmitDueAsync());
+                        await Mine(TransactionData.GetPool().FindOne(x => x.Hash == back)!);
+                        TransactionData.GetPool().DeleteManySafe(x => x.Hash == back);          // as applying its block does
+                    }
+                    Assert.Equal(new[] { BtcWithdrawals.ExitFeeRate, 50, 60 }.Where(r => r < 60 || asked == 60), Part(burn, vault).Pins.Select(p => p.FeeRate));
                     await SignedRequestCarry.ResubmitDueAsync();
                     Assert.Empty(SignedRequestCarry.Held());
                 }

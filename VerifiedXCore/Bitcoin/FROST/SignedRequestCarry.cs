@@ -314,13 +314,9 @@ namespace VerifiedXCore.Bitcoin.FROST
             var c = Coll();
             if (c == null || c.Count() == 0 || !AtNetworkHeight()) return put;
             var held = c.FindAll().Select(row => (Row: row, Tx: ReadBack(row))).ToList();
-            var raisedTooLate = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var (row, tx) in held)
-                if (tx != null && VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.FeeBumpAsked(tx, row.RemovedAtHeight) is { IsRelease: false } raise && await TransactionData.IsTxTimestampStale(tx))
-                    raisedTooLate.Add(raise.RequestHash);
             foreach (var (row, tx) in held.OrderBy(h => Turn(h.Tx, h.Row.RemovedAtHeight)))
             {
-                try { if (!ownOnly || tx != null && (IsOwn(tx, row.RemovedAtHeight) || tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL)) await ResubmitAsync(c, row, tx, put, raisedTooLate, ownOnly); }
+                try { if (!ownOnly || tx != null && (IsOwn(tx, row.RemovedAtHeight) || tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL)) await ResubmitAsync(c, row, tx, put, ownOnly); }
                 catch (Exception ex)
                 {
                     // No verdict on this one now (a fault of this node, or it is reading as much contract code as it does at once):
@@ -333,11 +329,12 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         /// <summary>
         /// One control of a burn's exit waits in the mempool at a time, and a rate is taken only above the last: a cancellation
-        /// goes first, then the highest rate, which stands for the lower ones. All else in the order it was held.
+        /// goes first, then the lowest rate. The highest would stand for the lower ones, and an exit that cannot bear it would
+        /// never have the transaction signed at one of those. All else in the order it was held.
         /// </summary>
         private static long Turn(Transaction? tx, long height) =>
             tx?.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL || VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ParseExitControl(tx.Data, height) is not { } control ? 0
-            : control.Action == VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.RateAction ? -control.FeeRate : long.MinValue;
+            : control.Action == VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.RateAction ? control.FeeRate : -1;
 
         /// <summary>One pass at a time: two would make a wallet's transaction anew twice.</summary>
         private static readonly System.Threading.SemaphoreSlim OnePass = new(1, 1);
@@ -392,8 +389,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <param name="tx">What the row holds (<see cref="ReadBack"/>).</param>
-        /// <param name="raisedTooLate">The requests of which a raise is held that is too old for a block.</param>
-        private static async Task ResubmitAsync(ILiteCollection<Carried> c, Carried row, Transaction? tx, List<string> put, HashSet<string> raisedTooLate, bool ownOnly)
+        private static async Task ResubmitAsync(ILiteCollection<Carried> c, Carried row, Transaction? tx, List<string> put, bool ownOnly)
         {
             if (tx == null)
             {
@@ -444,12 +440,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 pool.DeleteManySafe(x => x.Hash == tx.Hash); // no block takes it any more: out, so its payment can be booked
             }
 
-            // Without a raise that no block takes any more, the request would stand with its cheaper transaction only: the payment
-            // signed at the raised fee would not be its own, and refund it. Left off the chain, whichever payment confirms is booked.
-            var (ok, why) = heldTooLong ? (false, $"held for more than {ReportAfterSeconds / 3600} hours without being mined")
-                : raisedTooLate.Contains(tx.Hash) && VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.Active(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight)
-                    ? (false, "a raise of its fee is too old for a block; its payment is booked once it is reported")
-                    : await TransactionValidatorService.VerifyTX(tx);
+            var (ok, why) = heldTooLong ? (false, $"held for more than {ReportAfterSeconds / 3600} hours without being mined") : await TransactionValidatorService.VerifyTX(tx);
             if (ok)
             {
                 // Rated as the pool rates what it takes, or this node would never propose it.

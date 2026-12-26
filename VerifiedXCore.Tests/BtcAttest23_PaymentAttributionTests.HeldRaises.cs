@@ -162,49 +162,56 @@ namespace VerifiedXCore.Tests
             AccountData.GetAccounts().InsertSafe(new Account { Address = _holder.Address, PublicKey = _holder.Pub, PrivateKey = "0" + _holder.Key.secret.ToString("x"), Balance = 100M });
 
         /// <summary>
-        /// The request and its raise are both removed, and both too old for a block. A request a key holder may still mine goes in
-        /// again for up to four days; with a raise that nobody can put back it does not: the payment signed at the raised fee
-        /// would void it. Its payment is booked against its requester instead, and nothing is held any more.
+        /// The request and its raise are both removed, and both too old for a block. The request goes in again, as a key holder
+        /// may still mine it; the raise then too where its requester's wallet is, which makes it again, and the payment signed at it
+        /// settles the withdrawal. Elsewhere the operator is told, and the request is not kept off the chain for it.
         /// </summary>
         [Theory]
         [InlineData(true)]
         [InlineData(false)]
-        public async Task ARequestWhoseRaiseIsTooOldForABlock_IsNotPutBackWithoutIt_AndItsPaymentIsBooked(bool raised)
+        public async Task ARequestAndItsRaise_BothTooOldForABlock_ComeBack_WhereTheRequestersWalletIs(bool wallet)
         {
             using var node = new Resending();
             var prior = (Globals.OrphanedPaymentBookingHeight, Globals.VreeActivationHeight);
             try
             {
                 (Globals.OrphanedPaymentBookingHeight, Globals.VreeActivationHeight) = (1, 1);
-                async Task MineAged(VfxTx tx)
+                async Task MineAt(VfxTx tx, long time, string? by = null)
                 {
-                    var (ok, why) = await TransactionValidatorService.VerifyTX(tx, false, true, false, null, false, Tip + 1, tx.Timestamp + 5);
+                    var (ok, why) = await TransactionValidatorService.VerifyTX(tx, false, true, false, null, false, Tip + 1, time, by);
                     Assert.True(ok, why);
                     await Apply(Tip + 1, tx);
                     BlockchainData.GetBlocks().InsertSafe(AppliedBlocks.Last());
+                    TransactionData.GetPool().DeleteAll();
                 }
                 var vault = await StoredChainWithAVaultTheValidatorsHold();
+                if (wallet) HoldersWallet();
                 var slot = await Snapshot();
                 var request = RequestTx(vault.Uid, 0.0003M, ageSeconds: Globals.MaxTxAgeSeconds + 1_200);
-                await MineAged(request);
+                await MineAt(request, request.Timestamp + 5);
                 Assert.True(FrostSignedWithdrawalEvidence.Record(vault.Uid, request.Hash, Assert.Single(Row(request, vault.Uid).Pins).Txid, Array.Empty<string>()));
-                if (raised) await MineAged(Raise(vault.Uid, request.Hash, 40, Globals.MaxTxAgeSeconds + 600));
+                var raise = Raise(vault.Uid, request.Hash, 40, Globals.MaxTxAgeSeconds + 600);
+                await MineAt(raise, raise.Timestamp + 5);
                 var payment = BtcTx.Parse(Row(request, vault.Uid).Pins.Last().TxHex, Network.Main);
                 await Restore(slot);
-                Assert.Equal(raised ? 2 : 1, SignedRequestCarry.Held().Count);
+                Assert.Equal(2, SignedRequestCarry.Held().Count);
 
-                Assert.Equal(raised ? Array.Empty<string>() : new[] { request.Hash }, await SignedRequestCarry.ResubmitDueAsync());
-                if (!raised) return;
-                Assert.Empty(TransactionData.GetPool().FindAll());
-                await MineAndReport(payment);
-                var txid = payment.GetHash().ToString();
-                Assert.NotEmpty(BtcPaymentBooking.BookablePayments(request, vault.Uid, Tip + 1));
-                var before = await Spendable(vault.Uid, _holder);
-                await Mine(BtcPaymentBooking.Create(request, vault.Uid, txid, Vouch(vault.Uid, txid, request.Hash, Signers.Take(3))));
-                Assert.Equal((VaultWithdrawalState.Settled, txid), (Row(request, vault.Uid).State, Row(request, vault.Uid).SettledTxid));
-                Assert.Equal(before - 0.0003M, await Spendable(vault.Uid, _holder));
+                Assert.Equal(new[] { request.Hash }, await SignedRequestCarry.ResubmitDueAsync());
+                await MineAt(request, TimeUtil.GetTime(), Signers[0].Address);
+                var put = await SignedRequestCarry.ResubmitDueAsync();
+                if (!wallet)
+                {
+                    Assert.Empty(put);
+                    Assert.True(Assert.Single(SignedRequestCarry.Held()).Reported);
+                    return;
+                }
+                var made = TransactionData.GetPool().FindOne(x => x.Hash == Assert.Single(put))!;
+                Assert.Equal(raise.Data, made.Data);
+                await MineAt(made, TimeUtil.GetTime());
                 await SignedRequestCarry.ResubmitDueAsync();
                 Assert.Empty(SignedRequestCarry.Held());
+                await MineAndReport(payment);
+                Assert.Equal(VaultWithdrawalState.Settled, Row(request, vault.Uid).State);
             }
             finally { (Globals.OrphanedPaymentBookingHeight, Globals.VreeActivationHeight) = prior; }
         }
