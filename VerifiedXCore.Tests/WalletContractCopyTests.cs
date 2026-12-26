@@ -752,24 +752,33 @@ namespace VerifiedXCore.Tests
             var running = 0;
             using var stop = new CancellationTokenSource();
             using var sampling = new ManualResetEventSlim(false);
-            var sampler = Task.Run(() =>
+            var sampler = Task.Factory.StartNew(() =>
             {
+                // Back-to-back full collections can leave the reader almost no time to advance.
+                // Give it a turn between collections, on a separate thread from the sampler.
                 while (!stop.IsCancellationRequested)
                 {
                     peak = Math.Max(peak, GC.GetTotalMemory(true));
                     if (Volatile.Read(ref running) == 1) Interlocked.Increment(ref samples);
                     sampling.Set();
+                    if (stop.Token.WaitHandle.WaitOne(2)) break;
                 }
-            });
-            Assert.True(sampling.Wait(TimeSpan.FromSeconds(30)), "the sampler did not start");
-            Volatile.Write(ref running, 1);
-            var result = await run();
-            Volatile.Write(ref running, 0);
-            stop.Cancel();
-            await sampler;
-            // Samples taken while it ran (each after a full collection): enough that a pass holding every copy is seen holding
-            // most of them.
-            Assert.True(samples >= 3, $"only {samples} samples while it ran");
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            T result;
+            try
+            {
+                Assert.True(sampling.Wait(TimeSpan.FromSeconds(30)), "the sampler did not start");
+                Volatile.Write(ref running, 1);
+                result = await run();
+            }
+            finally
+            {
+                Volatile.Write(ref running, 0);
+                stop.Cancel();
+                await sampler;
+            }
+            // Count only samples taken during the pass, each after a full collection.
+            Assert.True(samples >= 8, $"only {samples} samples while it ran");
             return (peak - baseline, result);
         }
 

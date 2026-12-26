@@ -41,6 +41,7 @@ namespace VerifiedXCore.Tests
             var fullIp = validators.Single(v => v.ValidatorAddress == Globals.ValidatorAddress).IPAddress;
             var answers = new List<(HttpStatusCode Status, string Body)>();
             var prior = FrostMPCService.SigningHttpForTests;
+            var priorRetry = FrostMPCService.AskedAgainAfter;
             FrostMPCService.SigningHttpForTests = new HttpClient(new Handler(async request =>
             {
                 HttpResponseMessage Answer(HttpStatusCode status, string text) => new(status) { Content = new StringContent(text, Encoding.UTF8, "application/json") };
@@ -57,6 +58,8 @@ namespace VerifiedXCore.Tests
                 payPriorityFee: () => { paid += priorityFee ?? 1M; room.Paid += priorityFee ?? 1M; return Task.FromResult(true); }, priorityFee: priorityFee);
             try
             {
+                // The in-process validator answers from fixture state. Only the pause between retries is simulated.
+                FrostMPCService.AskedAgainAfter = TimeSpan.FromMilliseconds(50);
                 var run = await Create(null);
                 Assert.Null(run.Result);
                 Assert.Equal((0M, (decimal?)1.01M), (paid, run.PriorityFeeThatWins));
@@ -71,6 +74,7 @@ namespace VerifiedXCore.Tests
             }
             finally
             {
+                FrostMPCService.AskedAgainAfter = priorRetry;
                 FrostMPCService.SigningHttpForTests = prior;
                 FrostMPCService.UnshownDkgFailures.Clear();
             }
