@@ -61,17 +61,30 @@ else approves anything. No owner, admin or pause key. Every message is EIP-712 t
     signatures for the next change points, about five days on mainnet. When a change is made it also signs that it is there now.
     A validator on the list that restarts gets them again from those that are running.
   - All that are there go on. One that is away goes on only where the list needs it, by what it signed ahead of time, for it cannot
-    sign for the list yet. With more than a third of all seats away at once the list can stand still until enough of them are
-    back, as it would with all seats on it. If they do not come back, a majority of the list takes them off by hand (below).
-  - Two or more that never signed, not ahead of time either, can make up to two of the others wait, drawn anew at every
-    change point, until enough of the silent ones sign or another validator comes or goes: with those two on it the list would be
-    no harder to block. One alone holds nobody back.
+    sign for the list yet. Only where some have to wait (next point) does it make no difference who is there. With more than a third
+    of all seats away at once the list can stand still until enough of them are back, as it would with all seats on it. If they do
+    not come back, a majority of the list takes them off by hand (below).
+  - Two or more that never signed, not ahead of time either, can make up to two of the others wait, until enough of the silent ones
+    sign or another validator comes or goes: with those two on it the list would be no harder to block. One alone holds nobody back.
+    Who waits is drawn, by the block at which the newest of the validators that are not on the list became one, and one that is away
+    just then, but signed ahead of time, has the same chance as one that is there. Another new validator brings another draw, and when
+    the newest goes on the list or gives up its place, the draw from before it holds again. Keeping silent brings none, and neither
+    does being suspended and coming back.
   - One that has left goes off without waiting for the silent ones, with two exceptions: the list, with those that come on in the
     same change, would fall under two thirds of the seats; or seats are missing from the list, and without the one that left fewer
     could block it while as many signatures were needed. So keep the node of a validator that leaves running until it is off the
     list.
   - If more than 130 validators are due to come on and leave at once, none that is there waits for the silent ones: they go on, up to
     130 in one change, and with them those that are away where the list needs them.
+  - From `ExitClockTimeAwayHeight` a validator that has been away can still have its seat and yet not be in the number of seats: its
+    clock has run out, and a new validator can have its place in that number. While nothing else is due it stays on the list. When
+    others come on or go off, such validators make room for them: all of them, or all but one where the list is no easier to block
+    with that one, and never below two thirds of the seats. Once it signs again it takes its turn to be back in the number, and is
+    put back on the list then. Nobody has to do anything for it.
+  - If such validators are missing and validators come off the list, less than a third of all that have a seat could block the shorter
+    list once they are back. Then the change waits for them: at the most until one that has left has waited for seven days, or until a
+    new validator that goes on has. The 48 hours of the contract come after that. So look at the list, not at the days, before you
+    stop the node of a validator that has left.
   - While nodes run the release before this one, a new validator on it counts as away, and the validators can judge a change beside
     silent ones differently. It then waits until two thirds of the list run the same release.
   While more than a third of the list is silent or refuses, nothing that needs 2/3 passes, not even taking off validators

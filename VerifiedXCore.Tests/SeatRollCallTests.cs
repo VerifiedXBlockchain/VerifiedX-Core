@@ -49,7 +49,7 @@ namespace VerifiedXCore.Tests
         {
             Globals.FinalityVoteHeight, Globals.FinalityEnforceHeight, Globals.FinalityEpochBlocks, Globals.SeatPopulationHeight, Globals.SeatRolesHeight, Globals.SeatChangePointBlocks,
             Globals.ValidatorBondHeight, Globals.BitcoinAttestationRecordHeight, Globals.SeatSuspendBlocks, Globals.SeatSuspendedExitBlocks, Globals.TrustModelRepairHeight, Globals.SeatReturnsUnpacedHeight,
-            Globals.CeremonyLivenessHeight, Globals.DrawnCommitteeHeight, Globals.VrfSeedHeight, Globals.CommitteeSeedDeadlineBlocks, Globals.SeatRollCallHeight, Globals.VreeActivationHeight, Globals.CertEnforceHeight,
+            Globals.CeremonyLivenessHeight, Globals.DrawnCommitteeHeight, Globals.VrfSeedHeight, Globals.CommitteeSeedDeadlineBlocks, Globals.SeatRollCallHeight, Globals.VreeActivationHeight, Globals.CertEnforceHeight, Globals.CommitmentFormatV3Height,
         };
 
         private static void Write(long[] v)
@@ -57,7 +57,7 @@ namespace VerifiedXCore.Tests
             (Globals.FinalityVoteHeight, Globals.FinalityEnforceHeight, Globals.FinalityEpochBlocks, Globals.SeatPopulationHeight, Globals.SeatRolesHeight, Globals.SeatChangePointBlocks) = (v[0], v[1], v[2], v[3], v[4], v[5]);
             (Globals.ValidatorBondHeight, Globals.BitcoinAttestationRecordHeight, Globals.SeatSuspendBlocks, Globals.SeatSuspendedExitBlocks, Globals.TrustModelRepairHeight, Globals.SeatReturnsUnpacedHeight) = (v[6], v[7], v[8], v[9], v[10], v[11]);
             (Globals.CeremonyLivenessHeight, Globals.DrawnCommitteeHeight, Globals.VrfSeedHeight, Globals.CommitteeSeedDeadlineBlocks, Globals.SeatRollCallHeight) = (v[12], v[13], v[14], v[15], v[16]);
-            if (v.Length > 17) (Globals.VreeActivationHeight, Globals.CertEnforceHeight) = (v[17], v[18]);
+            if (v.Length > 17) (Globals.VreeActivationHeight, Globals.CertEnforceHeight, Globals.CommitmentFormatV3Height) = (v[17], v[18], v[19]);
         }
 
         public SeatRollCallTests(ITestOutputHelper output)

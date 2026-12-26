@@ -370,6 +370,16 @@ namespace VerifiedXCore.Bitcoin.FROST
             return string.Equals(BoundUidHash(owner, time, salt), uid[..BoundUidHashDigits], StringComparison.Ordinal);
         }
 
+        /// <summary>
+        /// Why no key ceremony of a new vault runs under <paramref name="uid"/> now, or null: it is dated further ahead than the chain
+        /// allows a creation's (<see cref="LedgerIntegrityRules.VaultUidAheadSeconds"/>). The chain takes a vault for hours after the time
+        /// its UID ends in (<see cref="LedgerIntegrityRules.VaultUidIsNew"/>) and knows of the ceremony's own time only that every participant
+        /// signed the UID: dated weeks ahead, it let a vault be created long after its ceremony, when no share of its key was left.
+        /// </summary>
+        public static string? UidDatedAheadRefusal(string? uid, long now) =>
+            LedgerIntegrityRules.VaultUidMadeAt(uid) > now + LedgerIntegrityRules.VaultUidAheadSeconds
+                ? "This UID is dated ahead: a vault's key ceremony runs under a UID made for it now." : null;
+
         /// <summary>The Bitcoin network consensus uses: fixed by the chain, not by configuration.</summary>
         public static Network ConsensusNetwork => Globals.IsTestNet ? Network.VfxSignet : Network.Main;
 
@@ -523,12 +533,28 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         /// <summary>
         /// The validators consensus counts for a key ceremony judged in the next block: active at the tip, holding the
-        /// validator balance and, from the bond height, with a stake locked for two days (ValidatorBond.CeremonyEligible).
+        /// validator balance and, from the bond height, with a stake locked for two days (ValidatorBond.CeremonyEligible). From
+        /// Globals.KeyHoldersBySeatHeight a seat that no recent block carries a heartbeat of, and that the seats hear from, is one of them (<see cref="UnlistedSeats"/>).
         /// </summary>
-        public static List<VBTCValidator> EligibleAtTip() =>
-            VerifiedXCore.Services.ValidatorBond.CeremonyEligible(Services.VBTCValidatorRegistry.GetActiveValidatorsAt(Globals.LastBlock?.Height ?? -1), (Globals.LastBlock?.Height ?? -1) + 1);
+        public static List<VBTCValidator> EligibleAtTip() => EligibleAt(Globals.LastBlock?.Height ?? -1);
 
-        /// <summary>What a validator says of a participant that is not in its registry, when it refuses a ceremony's start.</summary>
+        /// <summary><see cref="EligibleAtTip"/> for the block after <paramref name="tip"/>.</summary>
+        public static List<VBTCValidator> EligibleAt(long tip) =>
+            VerifiedXCore.Services.ValidatorBond.CeremonyEligible(Services.VBTCValidatorRegistry.GetActiveValidatorsAt(tip), tip + 1).Concat(UnlistedSeats.At(tip).Values).ToList();
+
+        /// <summary>
+        /// The public validators the leader of a key ceremony asks to take part: those of <see cref="EligibleAtTip"/>, each with the
+        /// address it is asked at. S3C validators are in no public vault's ceremony. Nobody while the node is not synced.
+        /// </summary>
+        public static List<VBTCValidator> PublicAtTip()
+        {
+            if (!Globals.IsChainSynced) return new List<VBTCValidator>();
+            var tip = Globals.LastBlock?.Height ?? 0;
+            return VerifiedXCore.Services.ValidatorBond.CeremonyEligible(Services.VBTCValidatorRegistry.GetPublicValidators(), tip + 1)
+                .Concat(UnlistedSeats.At(tip).Values.Select(UnlistedSeats.WithAddress)).DistinctBy(v => v.ValidatorAddress, StringComparer.Ordinal).ToList();
+        }
+
+        /// <summary>What a validator says of a participant that is neither in its registry nor one of <see cref="UnlistedSeats"/>, when it refuses a ceremony's start.</summary>
         public const string NotActiveRefusal = "is not a registered active vBTC validator";
         /// <summary>What it says of one that is, and that the chain does not count (<see cref="EligibleAtTip"/>).</summary>
         public const string NotCountedRefusal = "is not a vBTC validator that counts for a key ceremony";

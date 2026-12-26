@@ -437,15 +437,15 @@ namespace VerifiedXCore.Tests
 
         private V Signer(string address) => Signers.Single(s => s.Address == address);
 
-        private static async Task<(HttpStatusCode Status, string Body)> PostRekeyStart(HttpClient client, VaultDepositScriptRow key, string vault, V leader, List<string> participants, List<string> opened)
+        private static async Task<(HttpStatusCode Status, string Body)> PostRekeyStart(HttpClient client, VaultDepositScriptRow key, string vault, V leader, List<string> participants, List<string> opened, string? uid = null, bool creation = false)
         {
             var timestamp = TimeUtil.GetTime();
             var sessionId = FrostDkgLeaderAuth.NewSessionId(leader.Address);
             var start = new FrostDKGStartRequest
             {
-                SessionId = sessionId, SmartContractUID = BtcVaultKeys.NewKeyUid(key, leader.Address), LeaderAddress = leader.Address, Timestamp = timestamp,
+                SessionId = sessionId, SmartContractUID = uid ?? BtcVaultKeys.NewKeyUid(key, leader.Address), LeaderAddress = leader.Address, Timestamp = timestamp,
                 LeaderSignature = VerifiedXCore.Services.SignatureService.CreateSignature($"{sessionId}.{leader.Address}.{timestamp}", leader.Key, leader.Pub),
-                ParticipantAddresses = participants.ToList(), RequiredThreshold = FrostDkgAttestation.RekeyThresholdPercent, RekeyOf = vault,
+                ParticipantAddresses = participants.ToList(), RequiredThreshold = FrostDkgAttestation.RekeyThresholdPercent, RekeyOf = creation ? null : vault,
             };
             start.BodySignature = VerifiedXCore.Services.SignatureService.CreateSignature(FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(start)), leader.Key, leader.Pub);
             var response = await client.PostAsync("/frost/dkg/start", new StringContent(JsonConvert.SerializeObject(start), Encoding.UTF8, "application/json"));

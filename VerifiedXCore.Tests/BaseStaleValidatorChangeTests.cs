@@ -1182,8 +1182,7 @@ namespace VerifiedXCore.Tests
             for (var day = 0; day < 4; day++) await NewSeatsDay(honest.Concat(late.Take(day + 1)), Array.Empty<V>(), late, new List<V>());
             await Apply(Tip + 10, new[] { Tx(honest[0], TransactionType.VBTC_V2_VALIDATOR_EXIT) });
             await NextChangePoint(_all.Skip(1));
-            var seed = BaseSignerSetPolicy.DrawSeedV6(ValidatorSeats.ChangePointAtOrBelow(Tip), _contract.Nonce)!;
-            var sign = late.Skip(3).OrderBy(v => BaseSignerSetPolicy.RankOf(seed, v.Base), StringComparer.Ordinal).ToList();
+            var sign = InDrawOrder(late.Skip(3));
             Down(late.Take(3));
             Assert.True(await AllSign(there[0], there.Skip(1), sign[0]));
             var held = (System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime At, string? Signature, long Epoch, string? Here)>)typeof(BaseValidatorSyncService)
@@ -1333,7 +1332,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Twelve validators, four of them a group's; one leaves, of the others or of the group itself. Two new seats sign, one of them the
-        /// group's, and three of the others' do not. One goes along, and the change point's draw says which: the validators sign it with that
+        /// group's, and three of the others' do not. One goes along, and the draw says which: the validators sign it with that
         /// one and with nothing else, whoever asks. The group cannot take its own seat off to have two others come on.
         /// </summary>
         [Theory]
@@ -1350,7 +1349,7 @@ namespace VerifiedXCore.Tests
             await Apply(Tip + 10, new[] { Tx(leaver, TransactionType.VBTC_V2_VALIDATOR_EXIT) });
             await NextChangePoint(_all.Except(new[] { leaver }));
             Down(late.Take(3));
-            var drawn = sign.OrderBy(v => BaseSignerSetPolicy.RankOf(BaseSignerSetPolicy.DrawSeedV6(ValidatorSeats.ChangePointAtOrBelow(Tip), _contract.Nonce)!, v.Base), StringComparer.Ordinal).ToList();
+            var drawn = InDrawOrder(sign);
             var asks = group.First(v => v != leaver);
             Assert.False(await AllSign(asks, there, drawn[1]));
             Assert.False(await AllSign(asks, there, sign.ToArray()));
@@ -1405,11 +1404,146 @@ namespace VerifiedXCore.Tests
             Assert.False(ValidatorSeats.CountsInReference(row, changePoint));
         }
 
-        /// <summary>By the draw of the change point and the nonce, as every node makes it now.</summary>
+        /// <summary>By the draw as every node makes it now: by the change point at which the newest of the seats off the list first came in.</summary>
         private List<V> InDrawOrder(IEnumerable<V> who)
         {
-            var seed = BaseSignerSetPolicy.DrawSeedV6(ValidatorSeats.ChangePointAtOrBelow(Tip), _contract.Nonce)!;
+            var seed = VrfSeed.SeedMaterialAt(SeatsOffTheList().Max(FirstIn))!;
             return who.OrderBy(v => BaseSignerSetPolicy.RankOf(seed, v.Base), StringComparer.Ordinal).ToList();
+        }
+
+        private List<V> SeatsOffTheList() => _all.Where(v => ValidatorSeats.Row(v.Vfx) is { } row && ValidatorSeats.InReference(row) && !_contract.Validators.Contains(v.Base)).ToList();
+
+        /// <summary>The first change point whose set holds a seat.</summary>
+        private static long FirstIn(V v)
+        {
+            var at = Seats;
+            while (!ValidatorSeats.SetAt(at)!.Members.Contains(v.Vfx)) at += Day;
+            return at;
+        }
+
+        /// <summary>
+        /// Two of the others' seats are off the list and signed for nobody, two more are there and wait: with them the list would be no harder to block. A
+        /// group's three keep silent too, or let one of them be suspended and come back, or have the contract's nonce go up. That brings them no
+        /// other draw. When they sign at last, the three go that would have gone on the first day, and the others can do without the group.
+        /// </summary>
+        [Theory]
+        [InlineData(5, 1, false)]
+        [InlineData(5, 1, true)]
+        [InlineData(9, 3, true)]
+        public async Task ASilentGroup_GetsNoNewDraw_HoweverLongItWaits(int others, int inGroup, bool returns)
+        {
+            var (honest, group, late) = (New(others), New(inGroup), New(7));
+            await Start(honest.Concat(group).ToList(), late);
+            var (away, five) = (late.Take(2).ToList(), late.Skip(2).ToList());
+            for (var day = 0; day < 7; day++) await NextChangePoint(honest.Concat(group).Concat(late.Take(day + 1).Except(day > 1 ? away : new List<V>())));
+            List<string> Drawn() => RuleNow().Goes(five.Select(v => v.Base).ToList()).Add.ToList();
+            var first = Drawn();
+            Assert.Equal(Bases(InDrawOrder(five).Take(3)), first);
+            // Whose they are is told only now, so that the draw does not suit the group.
+            var drawn = five.Where(v => first.Contains(v.Base)).ToList();
+            var there = drawn.Take(2).ToList();
+            var theirs = group.Concat(five.Except(there)).ToList();
+            var newest = late[^1];
+            for (var day = 0; day < 11; day++)
+            {
+                var goneQuiet = returns && day is > 1 and < 6;
+                var live = _all.Except(away).Except(goneQuiet ? new[] { newest } : Array.Empty<V>()).ToList();
+                if (day % 10 == 0) await NewSeatsDay(live, honest.Concat(there), theirs.Concat(away), theirs);
+                else await NextChangePoint(live);
+                Assert.Empty(_contract.Calls);
+                _contract.Nonce++;
+                if (Row(newest).State == SeatState.Seat) Assert.Equal(first, Drawn());
+            }
+            Assert.Equal(returns, Row(newest).EnteredAtHeight > FirstIn(newest));
+            await NewSeatsDay(_all.Except(away), honest.Concat(there), away, theirs);
+            Assert.Equal(first, _contract.Add);
+            _contract.Execute();
+            Assert.True(Independent(theirs));
+        }
+
+        /// <summary>
+        /// The same group waits for a moment at which those of the others that are there do not answer, one that the draw takes or both. It signs just
+        /// then, and its own validators send the change. The two signed ahead of time, so the draw holds for them all the same: the three go that would
+        /// have gone with everybody there, and the others can do without the group.
+        /// </summary>
+        [Theory]
+        [InlineData(5, 1, 1)]
+        [InlineData(5, 1, 2)]
+        [InlineData(9, 3, 2)]
+        public async Task ASilentGroup_GainsNothingByAMoment_AtWhichOthersDoNotAnswer(int others, int inGroup, int notAnswering)
+        {
+            var (honest, group, late) = (New(others), New(inGroup), New(7));
+            await Start(honest.Concat(group).ToList(), late);
+            var (away, five) = (late.Take(2).ToList(), late.Skip(2).ToList());
+            for (var day = 0; day < 7; day++) await NextChangePoint(honest.Concat(group).Concat(late.Take(day + 1).Except(day > 1 ? away : new List<V>())));
+            var order = InDrawOrder(five);
+            var there = notAnswering == 1 ? new List<V> { order[2], order[4] } : order.Take(2).ToList();
+            var theirs = group.Concat(five.Except(there)).ToList();
+            await NewSeatsDay(_all.Except(away), honest.Concat(there), theirs.Concat(away), theirs);
+            foreach (var v in there) { Globals.ValidatorAddress = v.Vfx; await BaseValidatorSyncService.SyncOnceAsync(); }
+            Assert.True(System.Threading.SpinWait.SpinUntil(() => BaseSignerSetTests.ValidatorNetwork.Answering == 0, TimeSpan.FromSeconds(10)));
+            Assert.Empty(_contract.Calls);
+
+            await NextChangePoint(_all.Except(away));
+            Down(away.Concat(there.Take(notAnswering)));
+            // By this block it has been the turn of one of the group's to send, wherever its turns come.
+            await Apply(Tip + 9 * BaseValidatorSyncService.SubmitTurnBlocks);
+            await Loops(group, hours: 0.5);
+            Assert.Equal(Bases(order.Take(3)), _contract.Add);
+            _contract.Execute();
+            Assert.True(Independent(theirs));
+        }
+
+        /// <summary>
+        /// The draw is made anew by another new seat, by nothing that a seat does which has been one. The change point it goes by is the first that held the newest
+        /// of the seats off the list with the bond it has now: not the one of a return, and not that of a bond given up since.
+        /// </summary>
+        [Fact]
+        public async Task TheDraw_IsMadeAnew_OnlyByAnotherNewSeat()
+        {
+            var (honest, late) = (New(6), New(3));
+            await Start(honest, late);
+            long Newest() => ValidatorSeats.NewestFirstEntry(SeatsOffTheList().Select(Row).ToList());
+            async Task<long> Point(IEnumerable<V> live) { await NextChangePoint(live, settled: false); return ValidatorSeats.ChangePointAtOrBelow(Tip); }
+
+            var entered = await Point(honest.Append(late[0]));
+            Assert.Equal(entered, Newest());
+            var second = await Point(honest.Concat(late.Take(2)));
+            Assert.Equal(second, Newest());
+            for (var day = 0; day < 4; day++) await Point(honest.Append(late[0]));
+            Assert.Equal((SeatState.Suspended, second), (Row(late[1]).State, Newest()));
+            var back = await Point(honest.Concat(late.Take(2)));
+            Assert.Equal((SeatState.Seat, back, second), (Row(late[1]).State, Row(late[1]).EnteredAtHeight, Newest()));
+            // The first one too, so that it came in last: what counts is still when each was new.
+            for (var day = 0; day < 4; day++) await Point(honest.Append(late[1]));
+            back = await Point(honest.Concat(late.Take(2)));
+            Assert.Equal((back, second), (Row(late[0]).EnteredAtHeight, Newest()));
+            Assert.Equal(entered, ValidatorSeats.NewestFirstEntry(new[] { Row(late[0]) }));
+            var third = await Point(_all);
+            Assert.Equal((SeatState.Seat, third), (Row(late[2]).State, Newest()));
+            // With another bond it is a new seat, though its row remembers a suspension.
+            var row = Row(late[0]);
+            row.AgedAtHeight = back;
+            Assert.Equal(back, ValidatorSeats.NewestFirstEntry(new[] { row }));
+        }
+
+        /// <summary>A validator that lacks the block the draw goes by signs no change and sends none: it does not draw by another.</summary>
+        [Fact]
+        public async Task WithoutTheBlockOfTheDraw_AValidatorSignsNoChange()
+        {
+            var (listed, late) = (New(6), New(3));
+            await Start(listed, late);
+            for (var day = 0; day < 4; day++) await NextChangePoint(listed.Concat(late.Take(day + 1)));
+            var block = BlockchainData.GetBlockByHeight(FirstIn(late[2]))!;
+            Assert.True(FirstIn(late[2]) < ValidatorSeats.ChangePointAtOrBelow(Tip));
+            Down(Array.Empty<V>());
+            BlockchainData.GetBlocks().DeleteMany(b => b.Height == block.Height);
+            await Assert.ThrowsAsync<NodeStateFaultException>(() => AllSign(listed[0], listed.Skip(1), late.ToArray()));
+            await Assert.ThrowsAsync<NodeStateFaultException>(() => Loops(listed, hours: 0));
+            Assert.Empty(_contract.Calls);
+            BlockchainData.GetBlocks().InsertSafe(block);
+            await Loops(listed, hours: 0);
+            Assert.Equal(Bases(late), _contract.Add);
         }
 
         /// <summary>The rule every node goes by now.</summary>
@@ -1522,12 +1656,12 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A validator leaves. Of four that are due to come on two do not sign, one does, and one that a finality outage suspended, past its exit
-        /// clock so that the number of seats does not count it, signs for some validators and not for others. What goes with its signature is
-        /// what goes without: else those that have it and those that do not would never agree on a change.
+        /// A validator leaves. Of four new seats two do not sign, one does, and one that a finality outage suspended, past its exit clock so that
+        /// the number of seats does not count it, is not due to come on until it is counted again. What goes is the same whether the
+        /// one that signs does so for all validators or for some.
         /// </summary>
         [Fact]
-        public async Task ASeatDueToComeOnThatIsNotCounted_ChangesNothingBySigningForOneAlone()
+        public async Task ANewSeatThatIsNotCounted_IsNotDueToComeOn()
         {
             var (honest, late) = (New(13), New(4));
             await Start(honest, late);
@@ -1538,11 +1672,12 @@ namespace VerifiedXCore.Tests
             (row.State, row.SuspendedForFinality, row.SuspendedAtHeight, row.ExitClockFromHeight, row.AwayClockFromHeight) =
                 (SeatState.Suspended, true, changePoint - Day, changePoint - Globals.SeatSuspendedExitBlocks, changePoint - 2 * Day);
             NotCounted(row, changePoint);
-            Assert.Equal((4, 1), (Due().Add.Count, Due().Remove.Count));
+            Assert.Contains(late[3].Base, BaseSignerSetPolicy.TargetV6(changePoint, Tip + 1)!);
+            Assert.Equal(Bases(late.Take(3)), Due().Add);
+            Assert.Equal(new[] { honest[0].Base }, Due().Remove);
 
-            var both = Bases(late.Skip(2)).ToArray();
-            var all = RuleNow().Goes(both);
-            foreach (var part in new[] { both, new[] { late[2].Base }, new[] { late[3].Base }, Array.Empty<string>() }.Where(p => !all.Add.Except(p).Any()))
+            var all = RuleNow().Goes(new[] { late[2].Base });
+            foreach (var part in new[] { new[] { late[2].Base }, Array.Empty<string>() }.Where(p => !all.Add.Except(p).Any()))
             {
                 var some = RuleNow().Goes(part);
                 Assert.Equal(all.Add, some.Add);
@@ -1668,11 +1803,19 @@ namespace VerifiedXCore.Tests
         /// The rule for a list of <paramref name="listed"/> validators of which <paramref name="leavers"/> are due to leave: what goes when these of
         /// <paramref name="signed"/> new seats are there, and those signed ahead of time.
         /// </summary>
-        private static What RuleFor(int floor, int listed, int leavers, int signed, int silent, string seed)
+        private static What RuleFor(int floor, int listed, int leavers, int signed, int silent, string seed) => RuleFor(floor, listed, leavers, signed, silent, seed, 0, 0);
+
+        /// <summary>
+        /// The same beside seats that are not in the number of seats: <paramref name="uncounted"/> of the validators on the list, and <paramref name="uncountedOff"/>
+        /// that are not on it. Those <paramref name="dueOfLate"/> have not been due for long.
+        /// </summary>
+        private static What RuleFor(int floor, int listed, int leavers, int signed, int silent, string seed, int uncounted, int uncountedOff, IEnumerable<string>? dueOfLate = null)
         {
             var on = Enumerable.Range(0, listed).Select(i => Numbered('a', i)).ToList();
-            var seats = on.Skip(leavers).Concat(Enumerable.Range(0, signed).Select(i => Numbered('b', i))).Concat(Enumerable.Range(0, silent).Select(i => i % 2 == 0 ? Numbered('c', i) : ""));
-            var rule = new BaseSignerSetPolicy.BySignaturesV6(floor, seed, on.Select(a => a.Replace('a', 'A')), on.Take(leavers).ToList(), null, seats);     // the contract's addresses come in mixed case
+            var seats = on.Skip(leavers + uncounted).Concat(Enumerable.Range(0, signed).Select(i => Numbered('b', i))).Concat(Enumerable.Range(0, silent).Select(i => i % 2 == 0 ? Numbered('c', i) : ""));
+            var rule = new BaseSignerSetPolicy.BySignaturesV6(floor, seed, on.Select(a => a.Replace('a', 'A')), on.Take(leavers).ToList(), null, seats,
+                uncounted: on.Skip(leavers).Take(uncounted).Concat(Enumerable.Range(0, uncountedOff).Select(i => i == 0 ? "" : Numbered('d', i))).ToList(),
+                dueOfLate: dueOfLate?.ToHashSet());                                                                                    // the contract's addresses come in mixed case
             return (here, ahead) => rule.Goes(here.Select(i => Numbered('b', i)).ToList(), ahead?.Select(i => Numbered('b', i)));
         }
 
@@ -1704,6 +1847,7 @@ namespace VerifiedXCore.Tests
                                     Assert.True(add.SequenceEqual(part.Add) && remove.SequenceEqual(part.Remove), $"{at}; of {going.Count + more} +{part.Add.Length} -{part.Remove.Length}");
                                 }
                                 Assert.True(add.All(a => rest.All(i => string.CompareOrdinal(BaseSignerSetPolicy.RankOf(seed, a), BaseSignerSetPolicy.RankOf(seed, Numbered('b', i))) < 0)), $"{at}; not the drawn ones");
+                                Assert.Equal(Enumerable.Range(0, leavers).Select(i => Numbered('a', i)).OrderBy(a => BaseSignerSetPolicy.RankOf(seed, a), StringComparer.Ordinal).Take(remove.Length).OrderBy(a => a, StringComparer.Ordinal), remove);
                                 Assert.True(rest.Count <= (silent <= 1 ? 0 : 2), at);
                                 if (remove.Length > 0) Assert.True(listed - remove.Length + add.Length >= floor, at);
                                 // One that left stays for the floor, or where the list does not hold and with it needs no more signatures and is harder to block.
@@ -1721,14 +1865,15 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The same with seats that signed ahead of time and are away. Those that are there all go wherever the list then holds. Those that are away go only
-        /// where it does not without them, and no more than make it hold. What goes stays the same whichever of the others show that they
-        /// are there, sign, or do neither for one validator: that is what the validators agree by.
+        /// where it does not without them, and no more than make it hold. Where it does not hold with all of them, the draw alone says who goes, and who
+        /// is there makes no difference. What goes stays the same whichever of the others show that they are there, sign, or do neither for one
+        /// validator: that is what the validators agree by.
         /// </summary>
         [Fact]
         public void WhatGoesOfAChange_WithSeatsThatAreAway_IsAgreedOn_AndTakesNoMoreOfThemThanItNeeds()
         {
             var draw = new Random(11);
-            var (needed, together) = (0, 0);
+            var (needed, together, drawn) = (0, 0, 0);
             for (var listed = 3; listed <= 9; listed++)
                 foreach (var leavers in new[] { 0, 1, 2 })
                     for (var here = 0; here <= 4; here++)
@@ -1744,21 +1889,97 @@ namespace VerifiedXCore.Tests
                                     var (theirs, stay) = (ahead.Count(Goes), listed - remove.Length);
                                     var at = $"{listed} on, {leavers} leave, {here} there, {away} away, {silent} silent, floor {floor}: +{add.Length} ({theirs} away) -{remove.Length}";
                                     var holds = BaseSignerSetPolicy.HoldsWithout(stay + add.Length, here + away + silent - add.Length);
-                                    if (theirs > 0) Assert.All(there, i => Assert.True(Goes(i), at));
-                                    Assert.True(there.Count(i => !Goes(i)) <= (holds ? 0 : 2), at);
+                                    var all = there.Concat(ahead).ToList();
+                                    var waits = there.Any(i => !Goes(i));
+                                    if (!holds || waits)
+                                    {
+                                        Assert.Equal(all.OrderBy(i => BaseSignerSetPolicy.RankOf(seed, Numbered('b', i)), StringComparer.Ordinal).Take(add.Length).Select(i => Numbered('b', i)).OrderBy(a => a, StringComparer.Ordinal), add);
+                                        Assert.True(all.Count - add.Length <= 2, at);
+                                        if (theirs > 0 && waits) drawn++;
+                                    }
+                                    // One that is there waits only where the list does not hold with all that signed (one that left can stay in the end).
+                                    Assert.True(!waits || Enumerable.Range(remove.Length, 2).Any(n => n <= leavers && !BaseSignerSetPolicy.HoldsWithout(listed - n + all.Count, silent)), at);
                                     if (theirs > 0 && holds && (remove.Length == 0 || stay + add.Length > floor))
                                         Assert.False(BaseSignerSetPolicy.HoldsWithout(stay + add.Length - 1, here + away + silent - add.Length + 1), at + "; one more than it needs");
                                     if (theirs > 0) needed++;
                                     if (theirs > 1) together++;
                                     for (var turn = 0; turn < 6; turn++)
                                     {
-                                        // Of those that do not go: one that is there may count as away or as silent, one that is away as silent.
-                                        var state = Enumerable.Range(0, here + away).ToDictionary(i => i, i => Goes(i) ? (i < here ? 2 : 1) : draw.Next(i < here ? 3 : 2));
-                                        var part = goes(there.Where(i => state[i] == 2), Enumerable.Range(0, here + away).Where(i => state[i] == 1));
+                                        // Of those that do not go: one that is there may count as away or as silent, one that is away as silent. Where some wait, one that goes may count as either.
+                                        var state = Enumerable.Range(0, here + away).ToDictionary(i => i, i => Goes(i) ? (waits ? draw.Next(1, 3) : i < here ? 2 : 1) : draw.Next(i < here ? 3 : 2));
+                                        var part = goes(all.Where(i => state[i] == 2), all.Where(i => state[i] == 1));
                                         Assert.True(add.SequenceEqual(part.Add) && remove.SequenceEqual(part.Remove), $"{at}; to another +{part.Add.Length} -{part.Remove.Length}");
                                     }
                                 }
-            Assert.True(needed > 100 && together > 100, $"{needed} {together}");
+            Assert.True(needed > 100 && together > 100 && drawn > 100, $"{needed} {together} {drawn}");
+        }
+
+        /// <summary>
+        /// The rule beside validators that have their seat and are not in the number of seats, over small lists. None of them makes room for nobody, and
+        /// at most one stays beside what goes, unless the floor needs more. When all new seats sign, no group with under a third of the seats that count
+        /// has the block with whatever stays. One that left is held no longer than on a list where all seats count. A change that takes validators off
+        /// and would leave the list to a group once they are back waits while all of it has been due only of late; one that has been due for long ends that. What goes stays the same whichever
+        /// of the others show that they are there, sign, or do neither for one validator.
+        /// </summary>
+        [Fact]
+        public void WhatGoesBesideSeatsThatAreNotCounted_IsAgreedOn_AndLeavesNoGroupTheBlock()
+        {
+            var draw = new Random(13);
+            var (stays, waits, room, held) = (0, 0, 0, 0);
+            static int Most(int seats) => (seats - 1) / 3;
+            for (var counted = 3; counted <= 9; counted++)
+                for (var uncounted = 0; uncounted <= 4; uncounted++)
+                    for (var uncountedOff = uncounted == 0 ? 1 : 0; uncountedOff <= 1; uncountedOff++)
+                        foreach (var leavers in new[] { 0, 1, 2 })
+                            for (var here = 0; here <= 3; here++)
+                                for (var away = 0; away <= 1; away++)
+                                    for (var silent = 0; silent <= 3; silent++)
+                                    {
+                                        var (listed, off, seed) = (counted + uncounted + leavers, here + away + silent, $"seed|{draw.Next()}");
+                                        var floor = Math.Max(3, (2 * (counted + off) + 2) / 3);
+                                        What Rule(IEnumerable<string>? late) => RuleFor(floor, listed, leavers, here + away, silent, seed, uncounted, uncountedOff, late);
+                                        var (there, ahead) = (Enumerable.Range(0, here).ToList(), Enumerable.Range(here, away).ToList());
+                                        var (add, remove) = Rule(null)(there, ahead);
+                                        var room1 = remove.Intersect(Enumerable.Range(leavers, uncounted).Select(i => Numbered('a', i))).ToList();
+                                        var (made, left, seats) = (room1.Count, listed + add.Length - remove.Length, counted + off);
+                                        var at = $"{counted} counted and {uncounted} not on the list, {uncountedOff} not off it, {leavers} leave, {here} there, {away} away, {silent} silent: +{add.Length} -{remove.Length} ({made} make room)";
+                                        if (add.Length + remove.Length == made)
+                                        {
+                                            Assert.True(made == 0, at);
+                                            Assert.True(here + leavers == 0 || silent > 0, at);
+                                            // One that left is held for want of new ones, as without such seats, and not where two of them are on the list.
+                                            Assert.True(leavers == 0 ? here <= 2 : uncounted <= 1 && here + away == 0, at);
+                                        }
+                                        else
+                                        {
+                                            Assert.True(uncounted - made <= 1 || left == floor, at);
+                                            Assert.True(made == 0 || left >= floor, at);
+                                            if (silent + away == 0 || (uncounted > made && left > floor)) Assert.True(Most(seats) + uncounted - made <= left / 3, at);
+                                            // None stays only where a group would gain by it.
+                                            if (silent + away == 0 && uncounted > 0 && made == uncounted) Assert.True(Most(seats) + 1 > (left + 1) / 3, at);
+                                            if (made < uncounted) stays++;
+                                            if (made > 0) room++;
+                                        }
+                                        var goes = add.Concat(remove).Except(room1).ToList();
+                                        var everybody = Enumerable.Range(0, here + away).Select(i => Numbered('b', i)).Concat(Enumerable.Range(0, leavers).Select(i => Numbered('a', i))).ToList();
+                                        var wait = uncounted + uncountedOff > 0 && remove.Length > 0 && Most(seats + uncounted + uncountedOff) > left / 3 && goes.Count > 0;
+                                        foreach (var late in new[] { null, everybody, goes, goes.Skip(1).ToList() })
+                                        {
+                                            var rule = Rule(late);
+                                            var (now, gone) = rule(there, ahead);
+                                            var waits1 = wait && late != null && goes.Concat(Enumerable.Range(0, leavers).Select(i => Numbered('a', i))).All(late.Contains);
+                                            Assert.True(waits1 ? now.Length + gone.Length == 0 : now.SequenceEqual(add) && gone.SequenceEqual(remove), at + (waits1 ? "; does not wait" : "; waits"));
+                                            if (waits1) waits++;
+                                            for (var turn = 0; turn < 4; turn++)
+                                            {
+                                                var state = Enumerable.Range(0, here + away).ToDictionary(i => i, i => add.Contains(Numbered('b', i)) ? (i < here ? 2 : 1) : draw.Next(i < here ? 3 : 2));
+                                                var part = rule(there.Where(i => state[i] == 2), Enumerable.Range(0, here + away).Where(i => state[i] == 1));
+                                                Assert.True(now.SequenceEqual(part.Add) && gone.SequenceEqual(part.Remove), $"{at}; to another +{part.Add.Length} -{part.Remove.Length}");
+                                            }
+                                        }
+                                        if (wait) held++;
+                                    }
+            Assert.True(stays > 100 && waits > 100 && room > 100 && held > 100, $"{stays} {waits} {room} {held}");
         }
 
         /// <summary>
@@ -1931,6 +2152,154 @@ namespace VerifiedXCore.Tests
             }
             Assert.Equal(_all.Count, P().Count);
             Assert.True(Independent(group));
+        }
+
+        /// <summary>
+        /// Validators of which three are a group's. One of its three is away for a day and back, and away again so that its exit clock runs out while it is on the
+        /// list: it still has its seat, but the number of seats does not count it. Then a new seat of the group enters and signs, or others leave.
+        /// Everybody else always answers. The group has under a third of the seats every day, and never the block; and the list ends with
+        /// the seats that count.
+        /// </summary>
+        [Theory]
+        [InlineData(7, 1, 0)]
+        [InlineData(7, 0, 2)]
+        [InlineData(8, 1, 1)]
+        public async Task AListedSeatPastItsExitClock_GivesItsGroupNoBlock(int others, int enter, int leave)
+        {
+            var (honest, group, late) = (New(others), New(3), New(enter));
+            await Start(honest.Concat(group).ToList(), late);
+            var theirs = group.Concat(late).ToList();
+            var (stay, log) = (honest.Skip(leave).ToList(), new List<string>());
+            for (var day = 0; day < 41; day++)
+            {
+                if (day == 33 && leave > 0) await Apply(Tip + 10, honest.Take(leave).Select(v => Tx(v, TransactionType.VBTC_V2_VALIDATOR_EXIT)));
+                await NextChangePoint((day < 33 ? honest : stay).Concat(group.Skip(day < 4 || day > 14 ? 1 : 0)).Concat(day >= 34 ? late : new List<V>()));
+                if (day < 33) continue;
+                if (_contract.Eta != 0 && TimeUtil.GetTime() >= _contract.Eta) await _contract.Send("executeValidatorChange", Array.Empty<object>());
+                Down(group.Take(1));
+                await Loops(honest.Where(v => _contract.Validators.Contains(v.Base)).ToList(), hours: 1);
+                var at = ValidatorSeats.ChangePointAtOrBelow(Tip);
+                bool Counts(ValidatorSeatRow? r) => r != null && ValidatorSeats.CountsInReference(r, at);
+                var (seats, counted) = (ValidatorSeats.AllRows().Count(Counts), theirs.Count(v => Counts(ValidatorSeats.Row(v.Vfx))));
+                Assert.True(3 * counted < seats, $"{counted} of {seats}");
+                log.Add($"day {day}: {seats} seats ({counted}), list {_contract.Validators.Count} ({_contract.Validators.Intersect(Bases(theirs)).Count()}), pending +{_contract.Add.Count} -{_contract.Remove.Count}");
+                Assert.True(Independent(theirs), string.Join("\n", log));
+                if (day == 34) Assert.False(Counts(Row(group[0])), "it is not past its exit clock");
+                _contract.Pass(TimeSpan.FromHours(22));
+            }
+            Assert.Equal((SeatState.Suspended, false), (Row(group[0]).State, _contract.Validators.Contains(group[0].Base)));
+            Assert.Equal(P().OrderBy(a => a, StringComparer.Ordinal), _all.Where(v => _contract.Validators.Contains(v.Base)).Select(v => v.Vfx).OrderBy(a => a, StringComparer.Ordinal));
+        }
+
+        /// <summary>
+        /// Two of the others' seats past their exit clocks are away for four days when a new seat of the others is due. One makes room for it, and one
+        /// stays: the list is as long as it was. The group signs only what serves it. Once the two are back all are on the list, without the group.
+        /// </summary>
+        [Theory]
+        [InlineData(7, 3)]
+        [InlineData(15, 7)]
+        public async Task SeatsPastTheirExitClocks_ThatMakeRoom_AreBackOnTheListWithoutTheGroup(int others, int inGroup)
+        {
+            var (honest, group, late) = (New(others), New(inGroup), New(1));
+            await Start(honest.Concat(group).ToList(), late);
+            var (first, away) = (honest.Concat(group).ToList(), honest.Take(2).ToList());
+            for (var i = 0; i < 3; i++) await NextChangePoint(first.Except(away));
+            for (var i = 0; i < 24; i++) await NextChangePoint(first);
+            var (lists, madeRoom) = (new List<string>(), false);
+            for (var i = 0; i < 16; i++)
+            {
+                await OneDay(i < 4 ? first : _all, group, i < 6 ? away : Array.Empty<V>(), OnlyWhatServes(group));
+                lists.Add($"day {i}: {_contract.Validators.Count} on, {_contract.Validators.Intersect(Bases(away)).Count()} of the two, new {_contract.Validators.Contains(late[0].Base)}, {string.Join("/", away.Select(v => Row(v).State))}");
+                Assert.True(Independent(group), string.Join("\n", lists));
+                Assert.True(_contract.Validators.Count >= first.Count, string.Join("\n", lists));
+                madeRoom |= _contract.Validators.Contains(late[0].Base) && _contract.Validators.Intersect(Bases(away)).Count() == 1;
+            }
+            Assert.True(madeRoom && _contract.Validators.Count == _all.Count, string.Join("\n", lists) + "\n" + string.Join(", ", _contract.Calls));
+        }
+
+        /// <summary>
+        /// Eleven validators, three of them a group's, all three past their exit clocks and away. One of the others leaves; its node runs until it is off
+        /// the list. All of the group back could block the shorter list, so the change waits for them, but for seven days, not for as long as they are
+        /// away: the validator that left is off the list then. At no time does the list need the group.
+        /// </summary>
+        [Fact]
+        public async Task SeatsPastTheirExitClocks_HoldAChangeForSevenDays_AndNoLonger()
+        {
+            var (honest, group) = (New(8), New(3));
+            await Start(honest.Concat(group).ToList());
+            var (left, log, offOn) = (honest[0], new List<string>(), 0);
+            for (var day = 0; day < 48 && offOn == 0; day++)
+            {
+                if (day == 33) await Apply(Tip + 10, new[] { Tx(left, TransactionType.VBTC_V2_VALIDATOR_EXIT) });
+                await NextChangePoint(honest.Skip(day >= 33 ? 1 : 0).Concat(day is >= 4 and <= 26 ? group : new List<V>()));
+                if (day < 33) continue;
+                if (_contract.Eta != 0 && TimeUtil.GetTime() >= _contract.Eta) await _contract.Send("executeValidatorChange", Array.Empty<object>());
+                Down(group);
+                await Loops(honest.Where(v => _contract.Validators.Contains(v.Base)).ToList(), hours: 1);
+                log.Add($"day {day}: {Row(left).State}, list {_contract.Validators.Count}, pending -{_contract.Remove.Count}");
+                Assert.True(Independent(group), string.Join("\n", log));
+                Assert.True(day >= 40 || _contract.Remove.Count == 0, string.Join("\n", log));
+                if (!_contract.Validators.Contains(left.Base)) offOn = day;
+                _contract.Pass(TimeSpan.FromHours(22));
+            }
+            Assert.True(offOn is >= 42 and <= 44, string.Join("\n", log));
+            Assert.InRange(_contract.Validators.Intersect(Bases(group)).Count(), 0, 1);
+        }
+
+        /// <summary>
+        /// Thirteen validators, four of them a group's, three of those past their exit clocks and away; two new seats of the group never sign. One of
+        /// the others leaves, and six days later the group's fourth, which goes before it in the order of their addresses. The wait does not start anew
+        /// for that: the change goes when the first has been due for seven days. That one's node stops ten days after it left, and the
+        /// list needs neither it nor the group.
+        /// </summary>
+        [Fact]
+        public async Task OneThatLeavesLater_DoesNotHoldTheChangeAnew()
+        {
+            var (honest, group, silent) = (New(9), New(4), New(2));
+            await Start(honest.Concat(group).ToList(), silent);
+            var (first, second) = (honest.MaxBy(v => v.Base, StringComparer.Ordinal)!, group.MinBy(v => v.Base, StringComparer.Ordinal)!);
+            var (stay, away, theirs) = (honest.Where(v => v != first).ToList(), group.Where(v => v != second).ToList(), group.Concat(silent).ToList());
+            Assert.True(string.CompareOrdinal(second.Base, first.Base) < 0);
+            var (log, went) = (new List<string>(), 0);
+            for (var day = 0; day < 50; day++)
+            {
+                if (day == 33) await Apply(Tip + 10, new[] { Tx(first, TransactionType.VBTC_V2_VALIDATOR_EXIT) });
+                if (day == 39) await Apply(Tip + 10, new[] { Tx(second, TransactionType.VBTC_V2_VALIDATOR_EXIT) });
+                await NextChangePoint(stay.Concat(day < 33 ? new[] { first } : Array.Empty<V>()).Concat(day < 39 ? new[] { second } : Array.Empty<V>())
+                    .Concat(day is >= 4 and <= 26 ? away : new List<V>()).Concat(day >= 27 ? silent : new List<V>()));
+                if (day < 33) continue;
+                if (_contract.Eta != 0 && TimeUtil.GetTime() >= _contract.Eta) await _contract.Send("executeValidatorChange", Array.Empty<object>());
+                var on = day <= 43 ? honest : stay;
+                Down(theirs.Concat(honest.Except(on)));
+                await Loops(on.Where(v => _contract.Validators.Contains(v.Base)).ToList(), hours: 1);
+                if (went == 0 && _contract.Remove.Count > 0) went = day;
+                log.Add($"day {day}: list {_contract.Validators.Count}, pending -{_contract.Remove.Count}, first {Row(first).State}, second {Row(second).State}");
+                Assert.True(Independent(day <= 43 ? theirs : theirs.Append(first)), string.Join("\n", log));
+                _contract.Pass(TimeSpan.FromHours(22));
+            }
+            Assert.True(went is 40 or 41, string.Join("\n", log));
+        }
+
+        /// <summary>However many validators on the list are not in the number of seats, they make room for the new seat that goes, as many as one change has room for.</summary>
+        [Fact]
+        public async Task MoreSeatsPastTheirExitClocksThanAChangeHasRoomFor_MakeRoomAllTheSame()
+        {
+            var (honest, group, late) = (New(20), New(BaseSignerSetPolicy.MaxChangeV6 + 5), New(1));
+            Set("SeatSuspendBlocks", 1000 * Day);
+            await Start(honest.Concat(group).ToList(), late);
+            await NextChangePoint(_all);
+            for (var day = 0; day < 7; day++) await NextChangePoint(Array.Empty<V>());          // the new seat has been due for seven days
+            var changePoint = ValidatorSeats.ChangePointAtOrBelow(Tip);
+            foreach (var row in group.Select(Row))
+            {
+                (row.State, row.SuspendedAtHeight, row.ExitClockFromHeight, row.AwayClockFromHeight) =
+                    (SeatState.Suspended, changePoint - Day, changePoint - Globals.SeatSuspendedExitBlocks, changePoint - 2 * Day);
+                NotCounted(row, changePoint);
+            }
+            var (add, remove) = RuleNow().Goes(new[] { late[0].Base });
+            Assert.Equal(new[] { late[0].Base }, add);
+            Assert.Equal(BaseSignerSetPolicy.MaxChangeV6 - 1, remove.Length);
+            Assert.Empty(remove.Except(Bases(group)));
         }
 
         /// <summary>

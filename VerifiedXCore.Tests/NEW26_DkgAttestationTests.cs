@@ -569,9 +569,11 @@ namespace VerifiedXCore.Tests
             var root = Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!;
             var controller = File.ReadAllText(Path.Combine(root, "VerifiedXCore", "Bitcoin", "Controllers", "VBTCController.cs"));
             // The coordinator takes its list from the bond's eligible list: funded only, and from the bond height aged too.
-            Assert.Equal(4, CountOf(controller, "ValidatorBond.CeremonyEligible(Services.VBTCValidatorRegistry.GetPublicValidators(), "));
-            Assert.Equal(4, CountOf(controller, "Services.VBTCValidatorRegistry.GetPublicValidators()"));
-            Assert.Equal(0, CountOf(controller, "= Services.VBTCValidatorRegistry.GetPublicValidators()"));
+            Assert.Equal(4, CountOf(controller, "FrostDkgAttestation.PublicAtTip()"));
+            Assert.Equal(0, CountOf(controller, "Services.VBTCValidatorRegistry.GetPublicValidators()"));
+            var attestation = File.ReadAllText(Path.Combine(root, "VerifiedXCore", "Bitcoin", "FROST", "FrostDkgAttestation.cs"));
+            Assert.Equal(1, CountOf(attestation, "ValidatorBond.CeremonyEligible(Services.VBTCValidatorRegistry.GetPublicValidators(), "));
+            Assert.Equal(1, CountOf(attestation, "VBTCValidatorRegistry.GetPublicValidators()"));
             var s3c = File.ReadAllText(Path.Combine(root, "VerifiedXCore", "Bitcoin", "Services", "S3CService.cs"));
             Assert.Contains("VBTCValidatorRegistry.HoldsValidatorBalance(v.ValidatorAddress)", s3c);
             Assert.Contains("ValidatorBond.IsAged(v.ValidatorAddress", s3c);

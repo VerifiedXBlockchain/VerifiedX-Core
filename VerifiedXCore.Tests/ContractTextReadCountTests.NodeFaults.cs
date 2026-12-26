@@ -329,6 +329,23 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A lack of memory while code is read is this node's only for code a body may be: not for a text that is no packed code, or is longer
+        /// packed than a body is unpacked, which is told without decoding it.
+        /// </summary>
+        [Fact]
+        public void ALackOfMemory_IsThisNodesOnlyForPackedCodeABodyMayBe()
+        {
+            var lack = new OutOfMemoryException();
+            Assert.True(LedgerIntegrityRules.TextFaultIsThisNodes(lack, Pack("let a = 1")));
+            Assert.False(LedgerIntegrityRules.TextFaultIsThisNodes(lack, "no packed code!"));
+            var longer = new string('A', 4 * (2 * LedgerIntegrityRules.MaxContractBodyChars / 3 + 2));
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            Assert.False(LedgerIntegrityRules.TextFaultIsThisNodes(lack, longer));
+            Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - before, 0, LedgerIntegrityRules.MaxContractBodyChars);
+            Assert.True(LedgerIntegrityRules.TextFaultIsThisNodes(new System.IO.IOException("the disk"), longer));             // the disk's fault is no text's
+        }
+
+        /// <summary>
         /// Below the limits of a body a block can carry a text no node need have the memory for. A node that has not is not stopped at that block
         /// for good: it answers as it always did, and keeps nothing of it.
         /// </summary>
@@ -419,6 +436,44 @@ namespace VerifiedXCore.Tests
                 }
             }
             finally { Globals.VbtcV2DkgAttestationHeight = prior; }
+        }
+
+        /// <summary>
+        /// A sale runs the code of the contract sold. For code within the limits of a body a node without the memory gives no verdict. For longer
+        /// code, which may take more than any node has, it refuses the block: one that no node judged would come again and again from the same
+        /// producer, where most nodes lack the memory. A node that lacked it for a moment takes the block when it is offered again.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ASaleOfCodePastTheLimitsOfABody_StopsNoChain_WhereNodesLackTheMemoryForIt(bool pastTheLimits)
+        {
+            await Start();
+            Globals.ContractTextReadCountHeight = Globals.ContractBodyKeySpellingHeight = Globals.ContractBodyLimitsHeight = Globals.ContractReadLimitsHeight = Globals.ContractRunLimitsHeight = long.MaxValue;
+            Globals.StoredReadBudgetHeight = Globals.StoredBodyReadCountHeight = Globals.StoredReadOncePerBlockHeight = Globals.ContractBlockReadBudgetHeight = long.MaxValue;
+            var (uid, seller, buyer) = (NewUid(), Casters[0], Casters[1]);
+            var code = Padded(Plain(uid, seller), pastTheLimits ? LedgerIntegrityRules.MaxContractBodyChars : 0);
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+            {
+                SmartContractUID = uid, ContractData = code, MinterAddress = seller.Address, OwnerAddress = seller.Address, IsLocked = true, NextOwner = buyer.Address, PurchaseAmount = 5M, SaleKey = "k1",
+            });
+            var payment = Signed(new VfxTx
+            {
+                ToAddress = seller.Address, Amount = 5M, TransactionType = TransactionType.NFT_SALE, Data = Newtonsoft.Json.JsonConvert.SerializeObject(new { Function = "M_Sale_Complete()", ContractUID = uid }),
+            }, buyer);
+            var sale = Signed(new VfxTx
+            {
+                ToAddress = seller.Address, TransactionType = TransactionType.NFT_SALE,
+                Data = Newtonsoft.Json.JsonConvert.SerializeObject(new { Function = "M_Sale_Complete()", ContractUID = uid, Royalty = false, RoyaltyAmount = 0M, RoyaltyPayTo = "", Transactions = new List<VfxTx> { payment }, KeySign = "k1" }),
+            }, buyer);
+            var (tip, block, faults) = (Tip, NextBlock(null, null, sale), 0);
+            LedgerIntegrityRules.ReadTextForTests = of => { if (of == code) { faults++; throw new OutOfMemoryException(); } };
+            try { Assert.False(await BlockValidatorService.ValidateBlock(Relayed(block), false)); }
+            finally { LedgerIntegrityRules.ReadTextForTests = null; }
+            Assert.True(faults > 0);
+            Assert.Equal((tip, pastTheLimits), (Tip, BlockValidatorService.WasRefusedForItsContents(block.Height, block.Hash)));
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(block), false));
+            Assert.Equal(tip + 1, Tip);
         }
 
         /// <summary>What a read of code counts is what it read: the text is not read once more for it, where a fault would have it cost another sum than on every other node.</summary>

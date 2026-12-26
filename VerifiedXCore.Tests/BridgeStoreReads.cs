@@ -36,6 +36,8 @@ namespace VerifiedXCore.Tests
         };
 
         private readonly List<Read> _reads = new();
+        /// <summary>Runs before a counted query is made, where another thread could come in between two of them.</summary>
+        internal Action<Read>? BeforeQuery;
         /// <summary>The collections counted; null for all.</summary>
         private string[]? _counted = Stores;
 
@@ -69,9 +71,10 @@ namespace VerifiedXCore.Tests
             return reads;
         }
 
-        public static BridgeStoreReads OpenBlocks()
+        /// <param name="also">Other collections of the same database to count.</param>
+        public static BridgeStoreReads OpenBlocks(params string[] also)
         {
-            var reads = new BridgeStoreReads { _counted = new[] { DbContext.RSRV_BLOCKS } };
+            var reads = new BridgeStoreReads { _counted = new[] { DbContext.RSRV_BLOCKS }.Concat(also).ToArray() };
             DbContext.DB = reads.InPlaceOf(DbContext.DB, DbContext.RSRV_DB_NAME);
             return reads;
         }
@@ -125,6 +128,7 @@ namespace VerifiedXCore.Tests
                     }
                 query.ExplainPlan = false;
                 lock (_owner._reads) _owner._reads.Add(read);
+                _owner.BeforeQuery?.Invoke(read);
                 return new Reader(_inner.Query(collection, query), read);
             }
 
