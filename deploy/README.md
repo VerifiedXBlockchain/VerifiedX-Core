@@ -203,9 +203,9 @@ npx hardhat test
    set CASTERS=0xD...,0xE...,0xF...
    npx hardhat run scripts/deploy.js --network baseSepolia
    ```
-3. On every VFX node of that network set `BaseBridgeContract=<proxy>` in `config.txt` and restart.
-   Note: Core writes the default address into `config.txt` only when the file is first created, so existing
-   nodes keep the old address until edited.
+3. Put the proxy into `BaseBridgeService` as that network's contract, and leave the old one in `WrittenOnTestNetworks`. A node that runs
+   the release then uses the new one, whichever address Core wrote into its `config.txt` earlier; an address of the
+   operator's own is kept. To try the proxy before a release, set `BaseBridgeContract=<proxy>` in `config.txt` and restart.
 4. Commit the updated `.openzeppelin/base-sepolia.json`.
 
 ## Upgrade an existing proxy (Base mainnet)
