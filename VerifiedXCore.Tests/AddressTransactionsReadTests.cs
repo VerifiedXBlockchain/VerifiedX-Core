@@ -169,11 +169,38 @@ namespace VerifiedXCore.Tests
             var refused = await Build(0.012M);
             Assert.False(refused.Success);
             Assert.Contains("Withdraw a smaller amount", refused.ErrorMessage);
+            Assert.Contains(BitcoinTransactionService.TransientUtxoErrorMarker, refused.ErrorMessage); // (a bridge exit then puts no vault aside for it)
             Assert.InRange(_server.BytesGiven - given, 1, 700_000 + 110_000);
 
             var smaller = await Build(0.004M);
             Assert.True(smaller.Success, smaller.ErrorMessage);
             Assert.All(smaller.SpentCoins, c => Assert.Equal(coins.Single(t => t.GetHash() == c.Outpoint.Hash).Outputs[0].Value, c.Amount));
+        }
+
+        /// <summary>
+        /// The coins are there, and the server does not give the transaction of one. That is no lack of funds, and not the doing of another withdrawal that
+        /// holds a coin: the refusal is one to try again, and a caller puts no vault aside for it. A real lack is named as before.
+        /// </summary>
+        [Fact]
+        public async Task ACoinThatCouldNotBeRead_IsNoLackOfFunds()
+        {
+            var coins = Enumerable.Range(0, 3).Select(_ => Pays(Mine, 100_000)).ToList();
+            var held = new HashSet<string> { $"{coins[2].GetHash()}:0" };
+            _server.Without.Add(coins[1].GetHash().ToString());
+            var refused = await BitcoinTransactionService.BuildUnsignedTaprootTransaction(Mine.ToString(), Other.ToString(), 0.002M, 1, excludedOutpoints: held);
+            Assert.False(refused.Success);
+            Assert.Contains("could be read", refused.ErrorMessage);
+            Assert.Contains(BitcoinTransactionService.TransientUtxoErrorMarker, refused.ErrorMessage);
+            Assert.DoesNotContain(BitcoinTransactionService.PinnedCoinsShortfallMarker, refused.ErrorMessage);
+
+            _server.Without.Clear();
+            var built = await BitcoinTransactionService.BuildUnsignedTaprootTransaction(Mine.ToString(), Other.ToString(), 0.002M, 1, excludedOutpoints: held);
+            Assert.True(built.Success, built.ErrorMessage);
+            Assert.Equal(coins.Take(2).Select(c => c.GetHash().ToString()).OrderBy(h => h), built.SpentCoins.Select(c => c.Outpoint.Hash.ToString()).OrderBy(h => h));
+
+            var lack = await BitcoinTransactionService.BuildUnsignedTaprootTransaction(Mine.ToString(), Other.ToString(), 0.01M, 1);
+            Assert.Contains("Insufficient funds", lack.ErrorMessage);
+            Assert.DoesNotContain(BitcoinTransactionService.TransientUtxoErrorMarker, lack.ErrorMessage);
         }
 
         /// <summary>The address's own payment that spends more of its coins than a pass reads is stored as sent, without its fee.</summary>

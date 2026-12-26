@@ -32,7 +32,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Stable marker embedded in error messages for UTXO lookups that failed because no Bitcoin
         /// data source could be reached (as opposed to a corroborated-empty address). Callers that
         /// take punitive action on failure (e.g. contract blacklisting) must skip it when this marker
-        /// is present — the condition is transient and retryable.
+        /// is present — the condition is transient and retryable. A withdrawal whose coins are there and could not all be
+        /// read carries it too: that says nothing against the vault, which can pay others, or this one later or in parts.
         /// </summary>
         public const string TransientUtxoErrorMarker = "[TRANSIENT-UTXO]";
 
@@ -455,7 +456,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     if (!read.TryGetValue(utxo.TxHash, out var paid) && !allowance.Another)
                         return (false, null, 0, new List<Coin>(), new List<BlockchainScripthashListunspentResult>(),
-                            $"The coins this amount needs are in more, or longer, Bitcoin transactions than are read for one withdrawal: the {unspentCoins.Count} read so far hold {totalInputAmount * SatoshiMultiplier:F8} BTC. Withdraw a smaller amount at a time.");
+                            $"The coins this amount needs are in more, or longer, Bitcoin transactions than are read for one withdrawal: the {unspentCoins.Count} read so far hold {totalInputAmount * SatoshiMultiplier:F8} BTC. Withdraw a smaller amount at a time. {TransientUtxoErrorMarker}");
 
                     // Fetch the raw transaction to get the output
                     if (paid == null && await allowance.ReadAsync(rawTxClient, utxo.TxHash) is { } made)
@@ -477,9 +478,10 @@ namespace VerifiedXCore.Bitcoin.Services
                         break;
                 }
 
+                // All coins together are enough (above), so this is no shortfall: some could not be read.
                 if (totalInputAmount < amountToSend)
                     return (false, null, 0, new List<Coin>(), new List<BlockchainScripthashListunspentResult>(),
-                        ShortfallReason(utxos, spendable, totalInputAmount, amountToSend));
+                        $"Not every coin this amount needs could be read from the Bitcoin server: the {unspentCoins.Count} read hold {totalInputAmount * SatoshiMultiplier:F8} BTC of {amountToSend * SatoshiMultiplier:F8} BTC. Try again. {TransientUtxoErrorMarker}");
 
                 // Safety check: the payout left after the fee must be a relayable output.
                 if (feeEstimate >= amountToSend || amountToSend - feeEstimate < (ulong)VBTCService.TaprootDustSats)
