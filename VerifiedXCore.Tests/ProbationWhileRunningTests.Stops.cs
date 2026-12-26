@@ -113,6 +113,68 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// A stop held up by the storage until the node takes blocks again is not noted as a good one when it goes on: a block may be cut off then.
+        /// </summary>
+        [Fact]
+        public async Task AStopHeldUpUntilBlocksAreTakenAgain_IsNoGoodOne()
+        {
+            await Start();
+            StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
+            var (hold, again) = (Settings.HoldMs, StateTreiStatusService.WriteAgainMs);
+            using var free = new ManualResetEventSlim();
+            try
+            {
+                (Settings.HoldMs, StateTreiStatusService.WriteAgainMs) = (500, 300_000);
+                Globals.ValidatorAddress = "";
+                StateTreiStatusService.BeforeMarkWriteForTests = _ => throw new IOException("the disk");
+                StateTreiStatusService.SetFailed(Reason);
+                StateTreiStatusService.BeforeMarkWriteForTests = _ => free.Wait(20_000);
+                var stop = Task.Run(Settings.InitiateShutdownUpdate);
+                for (var i = 0; i < 200 && BlockValidatorService.ValidateBlockSemaphore.CurrentCount != 0; i++) await Task.Delay(10);
+                Assert.True(await TakeABlock().WaitAsync(TimeSpan.FromSeconds(20)));
+                Assert.False(stop.IsCompleted);
+                free.Set();
+                await stop;
+                Assert.False(StoredStatus.FindById(1)["IsSynced"].AsBoolean);                                             // the mark is written, and yet
+                Assert.False(Settings.GetSettings()!.CorrectShutdown);
+            }
+            finally
+            {
+                free.Set();
+                StateTreiStatusService.BeforeMarkWriteForTests = null;
+                (Settings.HoldMs, StateTreiStatusService.WriteAgainMs) = (hold, again);
+                Settings.TakeBlocksAgain();
+                StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
+            }
+        }
+
+        /// <summary>A rebuild of the withdrawal store keeps the lock for long. A block that waits behind it can still be applied, so the stop is no good one.</summary>
+        [Fact]
+        public async Task AStopDuringALongRebuildOfTheWithdrawalStore_IsNoGoodOne()
+        {
+            await Start();
+            StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
+            var running = typeof(Bitcoin.Services.VBTCWithdrawalStoreRebuildService).GetField("_running", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+            var (wait, before) = (Settings.BlockWaitMs, running.GetValue(null));
+            await BlockValidatorService.ValidateBlockSemaphore.WaitAsync();
+            try
+            {
+                running.SetValue(null, Convert.ChangeType(1, running.FieldType));
+                Globals.ValidatorAddress = "";
+                Settings.BlockWaitMs = 100;
+                await Settings.InitiateShutdownUpdate();
+                Assert.False(Settings.GetSettings()!.CorrectShutdown);
+            }
+            finally
+            {
+                running.SetValue(null, before);
+                BlockValidatorService.ValidateBlockSemaphore.Release();
+                Settings.BlockWaitMs = wait;
+                Settings.TakeBlocksAgain();
+            }
+        }
+
         /// <summary>A forced stop goes on when its limit is over, also while the storage keeps the first of its writes waiting.</summary>
         [Fact]
         public async Task AForcedStop_KeepsToItsLimit_WhileTheStorageHoldsItUp()

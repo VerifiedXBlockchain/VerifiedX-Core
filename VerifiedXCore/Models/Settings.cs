@@ -89,26 +89,32 @@ namespace VerifiedXCore.Models
         private static readonly object _stopping = new();
 
         /// <summary>Takes the lock blocks are judged and applied under, once for however many stops are asked for. False when a block kept it for too long.</summary>
-        private static Task<bool> HoldBlocks()
+        private static Hold HoldBlocks()
         {
             lock (_stopping)
             {
-                if (_hold != null) return _hold.Got;
+                if (_hold != null) return _hold;
                 _hold = new Hold(Services.BlockValidatorService.ValidateBlockSemaphore.WaitAsync(BlockWaitMs));
                 SafeTask.Forget(GoOnWithoutAnExitAsync(_hold), "Settings.GoOnWithoutAnExitAsync");
-                return _hold.Got;
+                return _hold;
             }
         }
 
-        /// <summary>A stop that does not come to its exit (a restart whose program cannot be started) leaves a node that goes on: it takes blocks again, and the stop does not count as a good one.</summary>
+        /// <summary>
+        /// A stop that does not come to its exit (a restart whose program cannot be started) leaves a node that goes on: it takes blocks again, and
+        /// the stop does not count as a good one, nor is it noted as one any more if it was only held up.
+        /// </summary>
         private static async Task GoOnWithoutAnExitAsync(Hold hold)
         {
             await Task.Delay(HoldMs).ConfigureAwait(false);
-            if (!ReferenceEquals(hold, _hold)) return;
             DbBackgroundWork.Run(() =>
             {
-                try { _ = InitiateStartupUpdate(); }
-                finally { TakeBlocksAgain(); }
+                lock (_stopping)
+                {
+                    if (!ReferenceEquals(hold, _hold)) return;
+                    try { _ = InitiateStartupUpdate(); }
+                    finally { TakeBlocksAgain(); }
+                }
             });
         }
 
@@ -126,8 +132,9 @@ namespace VerifiedXCore.Models
         {
             // No block is taken from here to the exit. One applied after the stop is noted could be cut off between its writes, or leave a
             // mark on the state that is not written any more. Where the block being applied does not end in time, the exit may cut it off,
-            // and the stop is not a good one. (None is applied during a rebuild of the withdrawal store, which holds the lock for long.)
-            var blocksEnded = await HoldBlocks() || Bitcoin.Services.VBTCWithdrawalStoreRebuildService.IsRunning;
+            // and the stop is not a good one.
+            var hold = HoldBlocks();
+            var blocksEnded = await hold.Got;
 
             var settingsDb = GetSettingsDb();
 
@@ -137,11 +144,15 @@ namespace VerifiedXCore.Models
                 if(settingRec != null )
                 {
                     settingRec.LastShutdown = DateTime.Now;
-                    settingRec.CorrectShutdown = Services.StateTreiStatusService.WriteBeforeStop() && blocksEnded;
+                    var written = Services.StateTreiStatusService.WriteBeforeStop();
+                    lock (_stopping)
+                    {
+                        settingRec.CorrectShutdown = written && blocksEnded && ReferenceEquals(hold, _hold);
 
-                    settingsDb.UpdateSafe(settingRec);
+                        settingsDb.UpdateSafe(settingRec);
 
-                    DbContext.DB_Settings.Commit();
+                        DbContext.DB_Settings.Commit();
+                    }
 
                     await Task.Delay(500);
                 }
