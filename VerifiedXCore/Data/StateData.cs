@@ -1343,6 +1343,10 @@ namespace VerifiedXCore.Data
             using var room = StoreRoom.ForABlock();
             using var contractClock = asOf != null ? ContractClock.ForBlock(asOf.Timestamp, asOf.Height + 1) : null;
             using var settling = asOf != null ? StateWriteContext.SettlingAfter(asOf.Height) : null; // the rows' new statuses are this block's
+            // Its writes are stamped as those of the block after asOf, the height a live node stamps them with (its last block
+            // is asOf as it settles), on every route: a replay's (a rebuild at startup, a snapshot restore) last loaded block is
+            // another one, and a row stamped below the heights the set hash reads from was left out of the checkpoint.
+            using var stamping = asOf != null ? StateWriteContext.WritingAt(asOf.Height + 1) : null;
             var accStTrei = GetAccountStateTrei();
             var rtxDb = ReserveTransactions.GetReserveTransactionsDb();
             var txDb = Transaction.GetAll();
