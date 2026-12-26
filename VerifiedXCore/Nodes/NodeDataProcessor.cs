@@ -121,16 +121,10 @@ namespace VerifiedXCore.Nodes
                                 if (txFound == null)
                                 {
                                     var twSkipVerify = transaction.TransactionType == TransactionType.TKNZ_WD_OWNER ? true : false;
-                                    var txResult = !twSkipVerify ? await TransactionValidatorService.VerifyTX(transaction) : await TransactionValidatorService.VerifyTX(transaction, false, false, true);
-                                    if (txResult.Item1 == true)
+                                    var received = await TransactionData.AdmitReceived(transaction, mempool, twSkipVerify);
+                                    if (received.Verified == true)
                                     {
-                                        var dblspndChk = await TransactionData.DoubleSpendReplayCheck(transaction);
-                                        var isCraftedIntoBlock = await TransactionData.HasTxBeenCraftedIntoBlock(transaction);
-                                        var rating = await TransactionRatingService.GetTransactionRating(transaction);
-                                        transaction.TransactionRating = rating;
-
-                                        if (dblspndChk == false && isCraftedIntoBlock == false && rating != TransactionRating.F
-                                    && MempoolEvictionUtility.TryAdmitAndInsert(transaction, mempool))
+                                        if (received.Admitted)
                                         {
                                         }
                                         else
@@ -163,16 +157,10 @@ namespace VerifiedXCore.Nodes
                             else
                             {
                                 var twSkipVerify = transaction.TransactionType == TransactionType.TKNZ_WD_OWNER ? true : false;
-                                var txResult = !twSkipVerify ? await TransactionValidatorService.VerifyTX(transaction) : await TransactionValidatorService.VerifyTX(transaction, false, false, true);
-                                if (txResult.Item1 == true)
+                                var received = await TransactionData.AdmitReceived(transaction, mempool, twSkipVerify);
+                                if (received.Verified == true)
                                 {
-                                    var dblspndChk = await TransactionData.DoubleSpendReplayCheck(transaction);
-                                    var isCraftedIntoBlock = await TransactionData.HasTxBeenCraftedIntoBlock(transaction);
-                                    var rating = await TransactionRatingService.GetTransactionRating(transaction);
-                                    transaction.TransactionRating = rating;
-
-                                    if (dblspndChk == false && isCraftedIntoBlock == false && rating != TransactionRating.F
-                                    && MempoolEvictionUtility.TryAdmitAndInsert(transaction, mempool))
+                                    if (received.Admitted)
                                     {
                                     }
                                     else

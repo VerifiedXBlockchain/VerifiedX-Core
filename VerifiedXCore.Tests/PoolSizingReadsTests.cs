@@ -148,6 +148,35 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A node that is out of memory at the moment a transaction comes to wait takes it all the same, and does not take that for
+        /// what the transaction says: it is read again when a producer asks.
+        /// </summary>
+        [Fact]
+        public void WhatCouldNotBeReadAsItCameIn_IsReadWhenAProducerAsks()
+        {
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            var pool = TransactionData.GetPool();
+            var recover = Tx(0, TransactionType.RESERVE, $"{{{New()},\"Function\":\"Recover()\"}}");
+            var name = Tx(1, TransactionType.ADNR, $"{{{New()},\"Function\":\"AdnrCreate()\",\"Name\":\"new-name\"}}");
+            foreach (var tx in new[] { recover, name })
+            {
+                tx.Fee = 1M;
+                Assert.True(MempoolEvictionUtility.IsDeadlineBound(Tx(2, TransactionType.RESERVE, $"{{{New()},\"Function\":\"Recover()\"}}"))); // read when it can be
+                // Read for the first time as it is put in the pool.
+                ConsensusData.BeforeTextReadForTests = () => throw new OutOfMemoryException();
+                try { MempoolEvictionUtility.NoteInserted(tx); }
+                finally { ConsensusData.BeforeTextReadForTests = null; }
+                pool.InsertSafe(tx);
+            }
+
+            var waiting = pool.FindAll().ToList();
+            Assert.Equal(recover.Hash, Assert.Single(waiting, MempoolSizeUtility.InPriorityLane).Hash);
+            Assert.Equal("adnr|new-name", TransactionData.ClaimOf(waiting.Single(x => x.Hash == name.Hash)));
+            Assert.Contains("Recover()", SameBlockDebitGuard.WaitingReserveCalls.Of(recover));
+            Assert.Null(ConsensusData.TextOf("{\"Function\":", "Function")); // Data that does not read is no fault of this node's
+        }
+
+        /// <summary>
         /// A transaction with a deadline that finds the pool full has what waits with one looked for: each reserve transaction's
         /// Data is read for the first such transaction, not for each.
         /// </summary>
