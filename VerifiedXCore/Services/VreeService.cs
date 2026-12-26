@@ -461,7 +461,7 @@ namespace VerifiedXCore.Services
             var rungs = new List<int> { view.ClockRung, view.ClockRung - 1 };
             if (!rungs.Contains(0) && !view.IsRotation && view.ReplacesUnreachable(0) && facts.SurveyFresh
                 && (!VreeElection.Composition(view.Epoch.Ranked, null).Any(facts.Down.Contains)
-                    || (view.SecondsOpen(view.ClockRung) >= (VreeElection.RungSize - 1) * CollectorStaggerSeconds && CasterMembershipStore.GetCurrent()?.RecordHash == view.Prev.RecordHash)))
+                    || (view.SecondsOpen(view.ClockRung) >= (VreeElection.RungSize - 1) * CollectorStaggerSeconds && VreeElection.RatifiedIn(view.Epoch.EpochHash) == null)))
                 rungs.Add(0);
             return rungs.Where(r => r >= 0).Distinct().ToList();
         }

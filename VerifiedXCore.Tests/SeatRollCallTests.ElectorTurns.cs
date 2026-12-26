@@ -100,16 +100,19 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// An election was ratified on this node's block and has not begun. An elector on the committee's other block takes the node off it neither
         /// by its turn nor by saying that it is a block higher. When it has that block the chain went on there, and the node goes; the
-        /// electors that stayed get it back in a turn of theirs.
+        /// electors that stayed get it back in a turn of theirs. The same when the elected committee announced a maintenance hold.
         /// </summary>
-        [Fact]
-        public async Task ATipWithARatifiedElection_IsLeftForABlockAboveIt_NotForAWord()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ATipWithARatifiedElection_IsLeftForABlockAboveIt_NotForAWord(bool hold)
         {
             var (mine, theirs) = await Split();
             TurnOf(5);
             await Turn(new(), Array.Empty<Block>(), signs: true);
             var ratified = CasterMembershipStore.GetCurrent()!;
             Assert.Equal((VreeElection.EmergencyElectionChangeType, mine.Hash.ToLowerInvariant()), (ratified.ChangeType, ratified.EpochHash.ToLowerInvariant()));
+            if (hold) Pending(VreeElection.MaintenanceHoldChangeType, 702);
             void HoldOver() => VreeElection.NoteRatified(ratified.EpochHash, $"{Guid.NewGuid()}", TimeUtil.GetTime() - 200);
 
             foreach (var claimed in new[] { new Shown(701, theirs.Hash), new Shown(702, Hex(9_702)) })
@@ -228,16 +231,103 @@ namespace VerifiedXCore.Tests
             Assert.Equal(mine.Height, StateData.StateAppliedThrough);
         }
 
-        /// <summary>When more than half of the electors are ahead the chain goes on elsewhere, and what else brings a node there may do so.</summary>
+        /// <summary>
+        /// When more than half of the electors that answer are far ahead the chain goes on elsewhere, and what else brings a node there may do so. A block
+        /// or a few more that some were given are no such sign.
+        /// </summary>
         [Theory]
-        [InlineData(2, true)]
-        [InlineData(3, false)]
-        public async Task ANodeMostElectorsAreAheadOf_IsNotLeftToTheTurns(int ahead, bool decide)
+        [InlineData(2, 712, true)]
+        [InlineData(3, 712, false)]
+        [InlineData(4, 711, true)]
+        public async Task ANodeMostElectorsAreFarAheadOf_IsNotLeftToTheTurns(int ahead, long at, bool decide)
         {
             var (_, theirs) = await Split();
             TurnOf(5);
-            await Turn(Enumerable.Range(6, ahead).ToDictionary(i => i, _ => new Shown(705, Hex(705))), new[] { theirs });
+            await Turn(Enumerable.Range(6, ahead).ToDictionary(i => i, _ => new Shown(at, Hex(705))), new[] { theirs });
             Assert.Equal(decide, ElectorTurns.Decide());
+        }
+
+        /// <summary>
+        /// A node went over in a turn, down to a lower block or up by one of several, and by the survey from before most others are ahead of it. A correction
+        /// does not take it back before the next one.
+        /// </summary>
+        [Theory]
+        [InlineData("down", 705)]
+        [InlineData("down", 900)]
+        [InlineData("up", 705)]
+        [InlineData("up", 900)]
+        public async Task ANodeThatWentOver_StaysThere_ThoughMostWereAhead(string way, long claimed)
+        {
+            var (mine, theirs) = await Split();
+            var up = Above(way == "down" ? mine : theirs, 830);
+            var top = Above(up, 820);
+            var (a, b) = way == "down" ? (new Shown(702, up.Hash), new Shown(702, up.Hash)) : (new(703, top.Hash), new Shown(703, top.Hash));
+            if (claimed == 900) (a, b) = (new(claimed, Hex(1)), new(claimed, Hex(1)));
+            if (way == "down") Assert.True((await Takes(up)).Taken);
+            Stands(610);
+            VreeElection.NoteReached(new Block { Height = 702, Hash = up.Hash }, TimeUtil.GetTime() - 610); // it was there before: no progress any more
+            TurnOf(8);
+            await Turn(new() { [6] = a, [7] = b, [8] = way == "down" ? new(701, theirs.Hash) : new(703, top.Hash), [9] = new(claimed, Hex(2)) }, new[] { theirs, up, top });
+            var went = way == "down" ? theirs : up;
+            Assert.Equal((went.Height, went.Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+            await ForkCorrectionService.HandleForkCorrectionAsync(701, JsonConvert.SerializeObject(mine), AddressOf(0));
+            Assert.Equal((went.Height, went.Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+        }
+
+        /// <summary>
+        /// A new committee certifies two first blocks. Both carry its election, as each must, so neither is what the electors decided against the
+        /// other, and no correction takes an elector from one to the other while an election is open.
+        /// </summary>
+        [Fact]
+        public async Task TwoFirstBlocksOfANewCommittee_AreNoReasonToGoOver()
+        {
+            await NetworkThatEndsTerms(seats: 20);
+            Globals.VreeRungReplaceHeight = Start;
+            await RunCommittee(700, _ => _seats, Honest, Snapshots);
+            var (record, refusals) = ElectedAtTheTip(Outside, stood: 1_500);
+            Assert.True(record != null, string.Join(" | ", refusals));
+            TipMade(1_500);
+            var members = MembersOf(record!);
+            var self = _seats.First(s => !members.Contains(s) && _seats.IndexOf(s) >= 5);
+            (VreeService.LocalKey, Globals.ValidatorAddress) = (() => (self.Address, self.Key, self.Pub), self.Address);
+            var (mine, theirs) = (RealBlock(members, record, TimeUtil.GetTime() - 850), RealBlock(members, record, TimeUtil.GetTime() - 845));
+            Assert.True((await Takes(mine)).Taken);
+            var sender = AddressOf(_seats.IndexOf(members[0]));
+            Stands(200);                                                                             // no election is open: as before
+            await ForkCorrectionService.HandleForkCorrectionAsync(701, JsonConvert.SerializeObject(theirs), sender);
+            Assert.Equal(theirs.Hash, Globals.LastBlock.Hash);
+            Stands(610);
+            ElectorTurns.Now = () => 200;                                                            // too late in a turn to go over
+            await Turn(new(), Array.Empty<Block>());
+            Assert.True(ElectorTurns.Decide());
+            await ForkCorrectionService.HandleForkCorrectionAsync(701, JsonConvert.SerializeObject(mine), sender);
+            Assert.Equal(theirs.Hash, Globals.LastBlock.Hash);
+        }
+
+        /// <summary>The chain went on while the elector whose turn it is was asked for its branch: a node does not leave the new block for it.</summary>
+        [Fact]
+        public async Task AChainThatWentOnMeanwhile_IsNotLeft()
+        {
+            var (mine, theirs) = await Split();
+            var next = Above(mine, 830);
+            TurnOf(8);
+            var before = StateData.TimesTakenBack;
+            var (surveyed, tookNext) = (false, false);
+            await WithSeats(async _ =>
+            {
+                Globals.HttpClientFactory = new ClientsOf(NodeHttp.PeerHandlerForTests!);
+                VreeService.HttpGet = _priorVree.Item2;
+                await VreeService.RunSurveyAsync(VreeService.CurrentView()!);
+                surveyed = true;                                                                     // which asks for the other block too
+                await VreeService.TickAsync();
+            }, (seat, path, _) =>
+            {
+                if (path == "Health") return JsonConvert.SerializeObject(new { Height = 701, TipHash = seat == 8 ? theirs.Hash : mine.Hash, Casting = seat < 5 });
+                if (path != "GetBlock/701" || seat != 8) return "0";
+                if (surveyed && !tookNext) tookNext = Task.Run(() => Takes(next)).GetAwaiter().GetResult().Taken;
+                return JsonConvert.SerializeObject(theirs);
+            });
+            Assert.Equal((true, next.Hash, before), (tookNext, Globals.LastBlock.Hash, StateData.TimesTakenBack));
         }
 
         /// <summary>Whose turn comes when depends on the seed of the election, so nobody can pick an address or a moment for it far ahead.</summary>
@@ -252,6 +342,20 @@ namespace VerifiedXCore.Tests
 
         // ── The maintenance hold ────────────────────────────────────────────────────────────────────────────
 
+        /// <summary>A record the committee in office signed on top of what this node holds, and no block carries.</summary>
+        private static void Pending(string changeType, long effective, int holdSeconds = 3_600)
+        {
+            var head = CasterMembershipStore.GetCurrent()!;
+            var record = new CasterMembershipRecord
+            {
+                RecordSeq = head.RecordSeq + 1, EffectiveFromHeight = effective, PrevRecordHash = head.RecordHash, ChangeType = changeType,
+                HoldSeconds = changeType == VreeElection.MaintenanceHoldChangeType ? holdSeconds : 0, Casters = head.Casters,
+            };
+            record.RecordHash = CasterMembershipStore.ComputeRecordHash(record);
+            DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership").Upsert(record.RecordSeq, record);
+            CasterMembershipStore.InvalidateCache();
+        }
+
         /// <summary>
         /// The committee announced a hold of an hour, and it is over. A second block for the same height, certified just now, begins no hold anew.
         /// </summary>
@@ -259,15 +363,7 @@ namespace VerifiedXCore.Tests
         public async Task ASecondBlockMadeNow_DoesNotBeginTheHoldAgain()
         {
             var (mine, _) = await Split(3_500);
-            var head = CasterMembershipStore.GetCurrent()!;
-            var hold = new CasterMembershipRecord
-            {
-                RecordSeq = head.RecordSeq + 1, EffectiveFromHeight = 702, PrevRecordHash = head.RecordHash,
-                ChangeType = VreeElection.MaintenanceHoldChangeType, HoldSeconds = 3_600, Casters = head.Casters,
-            };
-            hold.RecordHash = CasterMembershipStore.ComputeRecordHash(hold);
-            DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership").Upsert(hold.RecordSeq, hold);
-            CasterMembershipStore.InvalidateCache();
+            Pending(VreeElection.MaintenanceHoldChangeType, 702);
             string Asked()
             {
                 VreeService.NoteSurveyForTests(Globals.LastBlock.Hash, committeeUnreachable: false);
@@ -365,14 +461,19 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A committee stopped and says it is casting, so nobody signs before ten minutes. Five electors, one of them off: no later rung can be filled, and
-        /// rung 0 has a member that is down. It is collected all the same, and its other four begin.
+        /// rung 0 has a member that is down. It is collected all the same, and its other four begin. Also when the committee signed another record
+        /// before it stopped, which no block carries.
         /// </summary>
-        [Fact]
-        public async Task WithOneOfFiveElectorsOff_ACommitteeThatStops_IsReplaced()
+        [Theory]
+        [InlineData(null)]
+        [InlineData(VreeElection.MaintenanceHoldChangeType)]
+        [InlineData("Demotion")]
+        public async Task WithOneOfFiveElectorsOff_ACommitteeThatStops_IsReplaced(string? pending)
         {
             await NetworkThatEndsTerms();
             Globals.VreeRungReplaceHeight = Start;
             await RunCommittee(700, _ => _seats, Honest);
+            if (pending != null) Pending(pending, 701, holdSeconds: 60);
             Assert.InRange(await RatifiedAt(610, (_, seat) => seat != 8, new() { 8 }) ?? -1, 610, 660);
             Assert.Equal((VreeElection.EmergencyElectionChangeType, 0), (CasterMembershipStore.GetCurrent()!.ChangeType, CasterMembershipStore.GetCurrent()!.Rung));
         }

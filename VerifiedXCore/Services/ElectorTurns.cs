@@ -43,7 +43,8 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// Whether an election is open here in which this node takes turns: then nothing else takes back a block of its chain, neither a
         /// correction a caster sends nor what most peers or casters say they have. Not before enough electors to elect answered this node, and
-        /// not while more than half of all electors are ahead of it: then the chain goes on elsewhere, perhaps too far away for a turn.
+        /// not while more than half of those that did are further ahead of it than a chain changes by itself: then the chain goes on elsewhere,
+        /// perhaps too far away for a turn. That does not count in a turn in which it went over, as the last survey may be of the tip it left.
         /// </summary>
         internal static bool Decide()
         {
@@ -51,7 +52,8 @@ namespace VerifiedXCore.Services
             if (string.IsNullOrEmpty(self) || !Globals.IsChainSynced || Globals.IsResyncing || Globals.StopAllTimers) return false;
             if (VreeService.CurrentView() is not { } view || !Open(view) || !view.Epoch.Electors.ContainsKey(self) || VreeService.LastTips(AnsweredSeconds) is not { } tips) return false;
             var heights = view.Epoch.Electors.Where(e => e.Key != self).Select(e => TipOf(e.Value, tips)?.Height).OfType<long>().ToList();
-            return heights.Count >= VreeElection.MinElectors - 1 && heights.Count(h => h > view.TipHeight) * 2 <= view.Epoch.Electors.Count;
+            return heights.Count >= VreeElection.MinElectors - 1
+                && (heights.Count(h => h > view.TipHeight + ForkChoiceUtility.MAX_REORG_DEPTH) * 2 <= heights.Count || _takenBackIn == Now() / TurnSeconds);
         }
 
         private static bool Open(VreeElection.ElectionView view) =>
@@ -76,8 +78,7 @@ namespace VerifiedXCore.Services
 
         /// <summary>Whether an election for this very tip was ratified and is about to begin. The record of a rotation takes effect on whichever block comes before it.</summary>
         private static bool Ratified(VreeElection.ElectionView view) =>
-            CasterMembershipStore.GetCurrent() is { } head && VreeElection.IsElectionRecord(head) && head.EffectiveFromHeight == view.TipHeight + 1
-            && ConsensusMessageFormatter.NormalizeHash(head.EpochHash) == ConsensusMessageFormatter.NormalizeHash(view.TipHash);
+            VreeElection.RatifiedIn(view.TipHash)?.EffectiveFromHeight == view.TipHeight + 1;
 
         /// <summary>
         /// Goes over to the block of the elector whose turn it is, higher or lower, when it is not on this node's chain. Not away from a tip
@@ -97,17 +98,18 @@ namespace VerifiedXCore.Services
                 // One block above this node's at most: that it is ahead is only a word until it gives that block. The rest comes as to any node that is behind.
                 var height = Math.Min(tip.Height, view.TipHeight + 1);
                 var hash = tip.Height == height ? tip.Hash : await ForkDetectionService.GetPeerHashAtHeightAsync(tip.Ip, height);
-                return !string.IsNullOrEmpty(hash) && await GoOverAsync(height, hash, tip.Ip, kept, turn);
+                return !string.IsNullOrEmpty(hash) && await GoOverAsync(view.TipHash, height, hash, tip.Ip, kept, turn);
             }
             return false;
         }
 
-        private static async Task<bool> GoOverAsync(long height, string hash, string ip, long kept, long turn)
+        private static async Task<bool> GoOverAsync(string tipHash, long height, string hash, string ip, long kept, long turn)
         {
             using var unit = DbBackgroundWork.Enter(); // closing the stores waits for it
             if (!unit.Entered || ForkRecoveryUtility.IsRecoveryInProgress || RecoverySourcePolicy.IsActive) return false;
             if (await TermEndService.BranchDownAsync(height, hash, kept, ip) is not { Count: > 0 } branch) return false;
             var from = branch.Peek().Height;
+            if (Globals.LastBlock.Hash != tipHash) return false;                                // the chain went on while the elector was asked
             if (from > Globals.LastBlock.Height || OwnFrom(from) is not { } own) return false; // on this node's own chain, only ahead of it
 
             var times = StateData.TimesTakenBack;

@@ -1094,6 +1094,11 @@ namespace VerifiedXCore.Services
             return r;
         }
 
+        /// <summary>The record this node holds of the election <paramref name="epochHash"/>, under its committee's maintenance holds; null when none was ratified here.</summary>
+        internal static CasterMembershipRecord? RatifiedIn(string epochHash) =>
+            UnderHolds(CasterMembershipStore.GetCurrent(), CasterMembershipStore.GetBySeq) is { } record && IsElectionRecord(record)
+            && ConsensusMessageFormatter.NormalizeHash(record.EpochHash) == ConsensusMessageFormatter.NormalizeHash(epochHash) ? record : null;
+
         /// <summary>
         /// Whether <paramref name="head"/> has not taken over yet and members must not act on it: a rotation replaces the
         /// whole committee a dozen blocks ahead, and the outgoing members produce until then. Every other record acts at
