@@ -227,15 +227,15 @@ namespace VerifiedXCore.Tests
         });
 
         /// <summary>
-        /// Three of sixteen seats are away. No block carries the last each was heard by: a heartbeat of one that cannot vote yet and a payment of
-        /// another waited in the mempools just before the window opened, and the third voted. A node names a seat only once 1,100 blocks have
+        /// Three of sixteen seats are away. No block carries the last each was heard by: a heartbeat of one that cannot vote yet came in just before
+        /// the window opened, and was gone before the next look at what waits, a payment of another waited there, and the third voted. A node names a seat only once 1,100 blocks have
         /// passed since, and counts a vote from the block it was cast at, however late it was passed on.
         /// </summary>
         [Fact]
         public Task ASeatHeardJustBeforeTheWindow_IsNotNamed_UntilLongEnoughAfter() => OnMainnetsClock(16, async () =>
         {
             var (here, waited, paid, voted) = (_seats.Take(13).ToList(), _seats[13], _seats[14], _seats[15]);
-            SeatRollCallService.WaitingLife = () => Globals.LastBlock.Height is >= 1_850 and <= 1_870 ? new[] { waited.Address } : Array.Empty<string>();
+            SeatRollCallService.WaitingLife = () => Globals.LastBlock.Height is >= 1_850 and <= 1_855 ? new[] { waited.Address } : Array.Empty<string>();
             var pool = TransactionData.GetPool();
             LiteDB.BsonValue? payment = null;
             FinalityVotePool.Received? late = null;
@@ -244,7 +244,11 @@ namespace VerifiedXCore.Tests
             for (var h = Globals.LastBlock.Height + 1; h < 3_000; h++)
             {
                 var (tip, txs) = (h - 1, new List<Transaction>());
-                if (tip == 1_870) payment = pool.Insert(Signed(paid, TransactionType.TX, ""));
+                if (tip == 1_870)
+                {
+                    Arrives(Life(waited));
+                    payment = pool.Insert(Signed(paid, TransactionType.TX, ""));
+                }
                 if (tip == 1_881) Assert.True(pool.Delete(payment));
                 await FinalityVoteService.StepAsync();
                 if (FinalityVoteService.TargetEpochAt(tip) is var target && target > Finality.LastJustified()!.Epoch && tip == Opens(target))
