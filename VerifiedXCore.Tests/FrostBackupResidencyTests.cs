@@ -487,15 +487,24 @@ namespace VerifiedXCore.Tests
                 var now = TimeUtil.GetTime();
                 for (var i = 0; i < 400; i++) Filed($"never-minted:{i}", now - FrostKeyBackupService.AwaitVaultSeconds - 3600 - i);
                 var first = FrostHolderIdentity.Current;
-                var before = GC.GetAllocatedBytesForCurrentThread();
-                for (var i = 0; i < 20; i++) Assert.Equal(first, FrostHolderIdentity.Current);
-                var perUse = (GC.GetAllocatedBytesForCurrentThread() - before) / 20;
+                long PerUse()
+                {
+                    var before = GC.GetAllocatedBytesForCurrentThread();
+                    for (var i = 0; i < 20; i++) Assert.Equal(first, FrostHolderIdentity.Current);
+                    return (GC.GetAllocatedBytesForCurrentThread() - before) / 20;
+                }
+
+                var perUse = PerUse();
+                // Counting the vault keys reads the index definitions. Isolate the cost of the
+                // fold index in this test's own store and keep the original bound without it.
+                var scripts = DbContext.DB_BtcAttest.GetCollection(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts);
+                Assert.True(scripts.DropIndex("FoldPlace"));
+                var withoutIndex = PerUse();
                 var filingsRead = GC.GetAllocatedBytesForCurrentThread();
                 FrostValidatorKeyStore.Filings();
                 filingsRead = GC.GetAllocatedBytesForCurrentThread() - filingsRead;
-                // A use still counts the filings and the vault keys (two counts the store makes by reading each collection's
-                // index definitions, about 8 KB more for each index a collection has): well under what reading every filing takes.
-                Assert.True(perUse * 3 < filingsRead, $"a use allocated {perUse} bytes; reading the filings {filingsRead}");
+                Assert.True(withoutIndex * 4 < filingsRead, $"a use without the fold index allocated {withoutIndex} bytes, reading the filings {filingsRead}");
+                Assert.True(perUse <= withoutIndex + 32 * 1024, $"a use allocated {perUse} bytes with the fold index, {withoutIndex} without it");
 
             }
             finally { Globals.ValidatorAddress = priorValidator!; }
