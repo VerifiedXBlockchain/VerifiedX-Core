@@ -328,7 +328,7 @@ namespace VerifiedXCore.Services
             marked.HeldBurnedAtHeight = height;
             marked.DebitPending = burned > 0M;
             marked.BalanceBeforeDebit = burned > 0M ? account!.Balance : 0M;
-            marked.LastModifiedHeight = StateWriteContext.StampHeight;
+            marked.LastModifiedHeight = StateWriteContext.WriteHeight;
             var newBalance = burned > 0M ? account!.Balance - burned : 0M;
             return new HeldBurnPlan(marked, CopyRow(row), burned, newBalance, SlashResumes.HeldBurnSourceOf(row.Key));
         }

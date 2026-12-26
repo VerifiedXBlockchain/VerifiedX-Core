@@ -1935,6 +1935,13 @@ namespace VerifiedXCore
         public static long BtcEventProofHeight = long.MaxValue;
         public const long BtcEventProofTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height (the block being applied) the keys each block writes are folded into the checkpoint set hash as the
+        /// next block starts (Services.CheckpointAccumulator.FoldTo), so a checkpoint reads only the rest of its epoch. Below it
+        /// each checkpoint reads all its epoch's keys. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long CheckpointFoldHeight = long.MaxValue;
+        public const long CheckpointFoldTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height what contract code sends with the language's send() is kept for that one read of the code and
         /// dropped with it (VerifiedXCore.Trillium.TrilliumRepl): in a block from its own height, and outside one (admission,
         /// the API, a key ceremony) from the next block's. Below it the texts went into one table for the whole process that

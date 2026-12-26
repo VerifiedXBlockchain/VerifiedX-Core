@@ -127,14 +127,14 @@ namespace VerifiedXCore.Services
             {
                 row.Seed = ReadyHash(row.BitcoinHeight, db) is { } hash ? EmergencySeedOf(epoch, hash) : "";
                 row.SeedFixedAtHeight = block.Height;
-                row.LastModifiedHeight = StateWriteContext.StampHeight;
+                row.LastModifiedHeight = StateWriteContext.WriteHeight;
                 EmergencyRows(db).Upsert(row);
             }
             if (EmergencyRows(db).FindById(epoch + 1) == null)
                 EmergencyRows(db).Upsert(new EmergencySeedRow
                 {
                     Epoch = epoch + 1, CommittedAtHeight = block.Height, BitcoinHeight = CommittedBitcoinHeight(block, db),
-                    LastModifiedHeight = StateWriteContext.StampHeight,
+                    LastModifiedHeight = StateWriteContext.WriteHeight,
                 });
         }
 
@@ -168,7 +168,7 @@ namespace VerifiedXCore.Services
                 TermStartHeight = termStart,
                 CommittedAtHeight = block.Height,
                 BitcoinHeight = CommittedBitcoinHeight(block, db),
-                LastModifiedHeight = StateWriteContext.StampHeight,
+                LastModifiedHeight = StateWriteContext.WriteHeight,
             });
         }
 
@@ -187,7 +187,7 @@ namespace VerifiedXCore.Services
             if (row == null || row.SeedFixedAtHeight != 0) return;
             row.Seed = ReadySeed(row, db) ?? "";
             row.SeedFixedAtHeight = height;
-            row.LastModifiedHeight = StateWriteContext.StampHeight;
+            row.LastModifiedHeight = StateWriteContext.WriteHeight;
             Rows(db).Upsert(row);
         }
 
