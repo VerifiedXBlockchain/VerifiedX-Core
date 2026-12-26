@@ -922,6 +922,8 @@ namespace VerifiedXCore.Services
             public HashSet<string> Down { get; init; } = new(StringComparer.Ordinal);
             /// <summary>This node holds the proof that the committee keeps finality votes out of blocks (Finality.CommitteeCensorsVotes).</summary>
             public bool FinalityCensored { get; init; }
+            /// <summary>The electors ended this committee's term (TermEnd): it is replaced where the chain stalls, reachable or not, and a hold it signed does not put that off.</summary>
+            public bool TermEnded { get; init; }
         }
 
         /// <summary>
@@ -942,7 +944,7 @@ namespace VerifiedXCore.Services
                 return "rule 8: survey of the network is not fresh yet";
             if (facts.VerifiedEvidenceAgainstTip)
                 return "rule 2: a certified block above or beside this tip was verified";
-            if (!view.IsRotation && !facts.CommitteeUnreachable && !view.GoverningLapsed && !facts.FinalityCensored)
+            if (!view.IsRotation && !facts.CommitteeUnreachable && !view.GoverningLapsed && !facts.FinalityCensored && !facts.TermEnded)
                 return "rule 3: the committee is reachable";
             if (facts.HoldActive)
                 return "rule 4: a maintenance hold is active";
@@ -1222,6 +1224,40 @@ namespace VerifiedXCore.Services
                 return EpochForStall(r.EffectiveFromHeight - 1, r.EpochHash, replaced.Casters.Select(c => c.Address).ToHashSet(StringComparer.Ordinal));
             }
             return TermOf(prev, MembershipChain.BySeqAt(r.EffectiveFromHeight)) is { } term ? EpochForRotation(term, prev) : null;
+        }
+
+        /// <summary>
+        /// The signatures a node asks for before it goes over to the branch below an election, of the <paramref name="seats"/> both branches
+        /// have: a third. Fewer than a third are dishonest, so an honest one stood at that parent. Never more than ratify there: seats may
+        /// be slashed on that branch alone, up to all the dishonest ones but one, which stays on the committee (a term lets two be taken
+        /// out, and three certify). That is one less than a third in networks of 13, 14, 16 and 19 seats: there the dishonest seats alone
+        /// can sign as many, and only the limit on how often a node goes back holds them (TermEndService.BackAgainSeconds).
+        /// </summary>
+        internal static int NeededBelow(int seats) =>
+            Math.Max(MinElectors, Math.Min((seats + 2) / 3, RatifyNeed(seats - RungSize - ((seats - 1) / 3 - 1))));
+
+        /// <summary>
+        /// Whether enough seats signed the emergency election a block carries, for the block's own parent, which this chain need not
+        /// hold. What a node judges before it goes over to the branch below such a block (TermEndService). Who exactly the electors are
+        /// there that branch's own blocks say: whom its committee took out or let in, and who was slashed. So nothing is read
+        /// from this node's chain above <paramref name="shared"/>, a block both branches have, and only <see cref="NeededBelow"/> of the seats
+        /// there are asked for. The electors, the two thirds, whom the record seats and who certified the block are judged with its parent
+        /// in place, as for every block (<see cref="JudgeCarried"/>).
+        /// </summary>
+        internal static bool SignedForItsParent(Block block, long shared)
+        {
+            var r = block.MembershipRecord;
+            if (r?.ChangeType != EmergencyElectionChangeType || !Active(block.Height) || r.EffectiveFromHeight != block.Height || r.Casters == null || r.Signatures == null) return false;
+            if (!string.Equals(r.EpochHash, block.PrevHash, StringComparison.OrdinalIgnoreCase)) return false;
+            if (CasterMembershipStore.FieldHoldingTheSeparator(r) != null || CasterMembershipStore.ComputeRecordHash(r) != r.RecordHash) return false;
+            var seats = ValidatorSeats.SetInForceAt(shared)?.Members.Where(a => !SlashedBy(a, shared)).ToHashSet(StringComparer.Ordinal);
+            if (seats == null || r.Signatures.Count > seats.Count) return false;
+            var needed = NeededBelow(seats.Count);
+            // One that is no seat here may be an elector there, by a later set: it is not counted.
+            var named = r.Signatures.Where(s => seats.Contains(s?.SignerAddress ?? "")).ToList();
+            if (named.Count < needed || named.Select(s => s.SignerAddress).Distinct(StringComparer.Ordinal).Count() != named.Count) return false;
+            var payload = CasterMembershipStore.CanonicalPayload(r);
+            return named.All(s => SignatureService.VerifySignature(s.SignerAddress, payload, s.Signature ?? ""));
         }
 
         /// <summary>

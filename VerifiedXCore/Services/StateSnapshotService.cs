@@ -386,8 +386,9 @@ namespace VerifiedXCore.Services
                 var slots = GetSlots().Where(x => x.SlotId <= SnapshotManifest.SlotCount).ToList();
 
                 // Prefer rebuilding a broken/stale slot; otherwise roll the oldest forward.
+                var kept = KeptForTheLastFinalBlock(height);
                 var slot = slots.FirstOrDefault(x => !IsUsable(x))
-                        ?? slots.OrderBy(x => x.Height).First();
+                        ?? slots.Where(x => x.SlotId != kept).OrderBy(x => x.Height).First();
 
                 // A slot whose anchor block is gone or replaced (a fast rollback across its height) holds a dead branch's
                 // state: a diff from its height would keep that state and re-anchor it to the canonical block. Rebuild it.
@@ -400,7 +401,7 @@ namespace VerifiedXCore.Services
                     var rebuilding = slot.SlotId;
                     var rollable = slots.Where(x => x.SlotId != rebuilding && !NeedsFullCopy(x)).OrderBy(x => x.Height).ToList();
                     if (rollable.Count < 2) return Task.CompletedTask;
-                    slot = rollable[0];
+                    slot = rollable.First(x => x.SlotId != kept);
                     fullCopy = false;
                 }
                 else if (rebuildInBackground && _rebuild == null)
@@ -448,6 +449,58 @@ namespace VerifiedXCore.Services
                 _isSnapshotting = false;
             }
             return Task.CompletedTask;
+        }
+
+        /// <summary>
+        /// The slot no cycle takes anew, or 0. A node may have to go back to any block from the last final one on (Finality.RollbackRefusal),
+        /// however late it learns so and whatever became final meanwhile, and only a slot at or below that block takes it to each of
+        /// them (SnapshotRestoreUtility). The others go on in turn. It is the 1000-block slot until its next turn; then, or when that one is above the last
+        /// final block, the newest one at or below it; and while there is none, the oldest, which that block reaches first.
+        /// </summary>
+        private static int KeptForTheLastFinalBlock(long height)
+        {
+            if (height + 1 < Globals.FinalityEnforceHeight) return 0;
+            try
+            {
+                // A mark that cannot be read now may hold a later final block than the state: a slot at or below the state's lies below both.
+                var final = Finality.FinalThrough() ?? (Finality.LastFinal() is { } last ? FinalityVote.HeightOf(last.Epoch) : -1);
+                if (final < 0) return 0;
+                var slots = GetSlots().Where(x => IsUsable(x) && VerifySlotAnchor(x)).OrderBy(x => x.Height).ToList();
+                var below = slots.FindAll(x => x.Height <= final);
+                var kept = below.Find(x => x.SlotId == SnapshotManifest.AnchorSlot1000 && height - x.Height < SnapshotManifest.AnchorCadence1000);
+                return (kept ?? below.LastOrDefault() ?? slots.FirstOrDefault())?.SlotId ?? 0;
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"[Snapshot] Which slot to keep at height {height} could not be read: {ex.Message}", "StateSnapshotService.KeptForTheLastFinalBlock");
+                return 0; // taken in turn, as ever
+            }
+        }
+
+        /// <summary>
+        /// The anchor slot to take at a height, or 0: every hundredth block, the 1000-block slot when it is that old and the 100-block slot otherwise.
+        /// <list type="bullet">
+        /// <item>From the finality enforce height also while the node catches up, each once in 1000 blocks: it has no other slots then, and
+        /// the last final block moves away from those it had.</item>
+        /// <item>The kept slot (<see cref="KeptForTheLastFinalBlock"/>) is not taken. When that is the 1000-block slot and its turn has come, the 100-block
+        /// slot stays for up to 1000 blocks as well, so that the last final block reaches it and the older one is free. Otherwise
+        /// it could be ahead of that block at every turn, and the kept one would fall further and further behind.</item>
+        /// </list>
+        /// </summary>
+        public static int AnchorDue(long height)
+        {
+            if (height % SnapshotManifest.AnchorCadence100 != 0) return 0;
+            var turn = height % SnapshotManifest.AnchorCadence1000 == 0;
+            if (height < Globals.FinalityEnforceHeight) return !Globals.IsChainSynced ? 0 : turn ? SnapshotManifest.AnchorSlot1000 : SnapshotManifest.AnchorSlot100;
+
+            var slots = GetSlots();
+            // Null for one to be taken whole.
+            long? Age(int slotId) => slots.Find(x => x.SlotId == slotId && IsUsable(x)) is { } slot ? height - slot.Height : null;
+            var kept = KeptForTheLastFinalBlock(height);
+            var deep = turn || Age(SnapshotManifest.AnchorSlot1000) >= SnapshotManifest.AnchorCadence1000;
+            if (deep && kept != SnapshotManifest.AnchorSlot1000) return SnapshotManifest.AnchorSlot1000;
+            var stays = (deep || !Globals.IsChainSynced) && Age(SnapshotManifest.AnchorSlot100) < SnapshotManifest.AnchorCadence1000;
+            return stays || kept == SnapshotManifest.AnchorSlot100 ? 0 : SnapshotManifest.AnchorSlot100;
         }
 
         /// <summary>

@@ -1098,6 +1098,14 @@ namespace VerifiedXCore.Services
                 if (!validateOnly)
                     CarriedRecordCompletion.TryComplete(block);
 
+                // The electors ended the term of the committee before this block: only a block that carries an election follows here.
+                // Which branch this node is on, never what a block does: it blames nobody and counts towards no recovery.
+                if (!validateOnly && TermEnd.BlockRefusal(block) is { } termEnded)
+                {
+                    DbContext.Rollback("BlockValidatorService.ValidateBlock()-termEnd", termEnded);
+                    return result;
+                }
+
                 // Certificates are attached after local craft (TryAttachCertificateAsync) and before broadcast.
                 // validateOnly preflight must not require a cert yet; full acceptance paths use validateOnly=false.
                 // blockDownloads is exempt: certs are not part of the block hash and attestations are
@@ -2356,21 +2364,20 @@ namespace VerifiedXCore.Services
                     // Roll the oldest snapshot slot forward every SnapshotCadence blocks so fork/crash
                     // recovery can restore from a near-tip snapshot instead of a full genesis replay.
                     // Runs synchronously inside the block-processing path (no concurrent UpdateTreis);
-                    // typical cost is well under a second. Gated off during initial download/resync.
+                    // typical cost is well under a second. Gated off during initial download/resync, but for the few anchors
+                    // a node needs near its last final block (StateSnapshotService.AnchorDue).
                     if (block.Height % StateSnapshotService.SnapshotCadence == 0
-                        && Globals.IsChainSynced
                         && !Globals.IsResyncing
                         && !BlockRollbackUtility.IsResetTreisRunning)
                     {
                         // Wave 5 deep anchors: coarse-cadence slots so even a deep fork restores in
                         // minutes (never a genesis rebuild). Anchor refresh runs INSTEAD of the fine
                         // cycle on its heights — it snapshots the same state, one copy is enough.
-                        // A slot to be retaken whole is copied in the background, never while this block waits.
-                        if (block.Height % SnapshotManifest.AnchorCadence1000 == 0)
-                            await StateSnapshotService.UpdateAnchorCycleAsync(block.Height, block.Hash, SnapshotManifest.AnchorSlot1000, rebuildInBackground: true);
-                        else if (block.Height % SnapshotManifest.AnchorCadence100 == 0)
-                            await StateSnapshotService.UpdateAnchorCycleAsync(block.Height, block.Hash, SnapshotManifest.AnchorSlot100, rebuildInBackground: true);
-                        else
+                        // A slot to be retaken whole is copied in the background, never while a synced node's block waits.
+                        var anchor = StateSnapshotService.AnchorDue(block.Height);
+                        if (anchor != 0)
+                            await StateSnapshotService.UpdateAnchorCycleAsync(block.Height, block.Hash, anchor, rebuildInBackground: Globals.IsChainSynced);
+                        else if (Globals.IsChainSynced)
                             await StateSnapshotService.UpdateCycleAsync(block.Height, block.Hash, rebuildInBackground: true);
                     }
 
