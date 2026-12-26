@@ -100,11 +100,46 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static VBTCBridgeBtcExitState? LiveExitOf(string burnHash) =>
             VBTCBridgeBtcExitState.GetByBurnHash(BurnKey(burnHash)) is { IsFailedRecord: false } exit ? exit : null;
 
+        /// <summary>
+        /// What the chain has of a rate that a rewind is about to remove: whether it fixed a transaction of the burn's exit at it, so
+        /// one may be signed, and whether each part of the exit has one at it or a higher rate, so an exit that starts at it can be
+        /// fixed on coins.
+        /// </summary>
+        internal static (bool Fixed, bool Borne) ExitRateFixed(ExitControl asked)
+        {
+            if (asked.Action != RateAction || VBTCBridgeBtcExitState.GetByBurnHash(BurnKey(asked.BurnHash)) is not { } exit) return default;
+            var parts = BtcAttestStore.ExitParts(exit.ExitTxHash, exit.ExitVfxHeight).Select(part => part.Pins.Select(p => RateOf(p, part)).ToList()).ToList();
+            return (parts.Any(rates => rates.Contains(asked.FeeRate)), parts.Count > 0 && parts.All(rates => rates.Any(r => r >= asked.FeeRate)));
+        }
+
+        /// <summary>
+        /// Why a rate that a rewind removed waits for the burn's exit, or null when it goes in now. An exit starts at the last rate
+        /// recorded before it, a part that waits for coins takes it over, and one that cannot bear it is not fixed on coins at all.
+        /// So a rate goes in before each part is fixed only when one may be signed at it: when each part had a transaction at it or
+        /// a higher one, or when a part that is fixed lacks the one it had.
+        /// </summary>
+        internal static string? ExitRateWaits(ExitControl asked, bool wasFixed, bool wasBorne)
+        {
+            if (wasFixed && wasBorne) return null;
+            if (LiveExitOf(asked.BurnHash) is not { } exit) return "its exit is not on this chain yet";
+            var parts = BtcAttestStore.ExitParts(exit.ExitTxHash, exit.ExitVfxHeight);
+            return parts.Any(p => p.State == VaultWithdrawalState.Waiting) && !(wasFixed && parts.Any(p => LacksRate(p, asked.FeeRate))) ? "its exit waits for coins" : null;
+        }
+
+        private static long RateOf(VaultPin pin, VaultWithdrawalRow part) => pin.FeeRate > 0 ? pin.FeeRate : part.FeeRate;
+
+        /// <summary>Whether a part of the burn's exit is fixed on coins with which it cannot bear a rate: it keeps its transactions.</summary>
+        internal static bool ExitCannotBear(string burnHash, long rate) =>
+            LiveExitOf(burnHash) is { } exit && BtcAttestStore.ExitParts(exit.ExitTxHash, exit.ExitVfxHeight).Any(p => CouldBear(p, rate) == false);
+
         /// <summary>Whether an exit part fixed on coins could bear a rate and has no live transaction at it or a higher one.</summary>
-        private static bool LacksRate(VaultWithdrawalRow part, long rate) =>
-            part.State == VaultWithdrawalState.Pinned && part.Pins.LastOrDefault(p => !p.Dead) is { } newest
-            && !part.Pins.Any(p => !p.Dead && (p.FeeRate > 0 ? p.FeeRate : part.FeeRate) >= rate)
-            && RaisedTo(part, rate, newest, out _, null) != null;
+        private static bool LacksRate(VaultWithdrawalRow part, long rate) => CouldBear(part, rate) == true;
+
+        /// <summary>Whether an exit part fixed on coins could bear a rate; null when it is not fixed, or has a live transaction at it or a higher one.</summary>
+        private static bool? CouldBear(VaultWithdrawalRow part, long rate) =>
+            part.State != VaultWithdrawalState.Pinned || part.Pins.LastOrDefault(p => !p.Dead) is not { } newest
+            || part.Pins.Any(p => !p.Dead && RateOf(p, part) >= rate) ? null
+            : RaisedTo(part, rate, newest, out _, null) != null;
 
         /// <summary>The 32-byte digest the burner signs (as an EIP-191 message): keccak-256 of the control's text, on this chain.</summary>
         public static byte[] ExitControlDigest(string burnHash, string action, long feeRate) =>

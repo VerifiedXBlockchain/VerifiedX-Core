@@ -67,8 +67,9 @@ namespace VerifiedXCore.Tests
 
                 if (putBack)
                 {
-                    // One control of a burn waits at a time, and they go in as the first chain had them: the lower rate before the higher.
-                    foreach (var control in controls)
+                    // One control of a burn waits at a time. A payment signed at the highest rate the exit bore, or at a lower one, is the
+                    // exit's own with that rate alone; it goes first, and one the exit could not bear after the one it could.
+                    foreach (var control in asked == 60 ? controls.Skip(1) : controls)
                     {
                         var back = Assert.Single(await SignedRequestCarry.ResubmitDueAsync());
                         Assert.Equal((back, control.Data), (sent.Last().Hash, sent.Last().Data));
@@ -77,7 +78,7 @@ namespace VerifiedXCore.Tests
                         await Mine(TransactionData.GetPool().FindOne(x => x.Hash == back)!);
                         TransactionData.GetPool().DeleteManySafe(x => x.Hash == back);          // as applying its block does
                     }
-                    Assert.Equal(new[] { BtcWithdrawals.ExitFeeRate, 50, 60 }.Where(r => r < 60 || asked == 60), Part(burn, vault).Pins.Select(p => p.FeeRate));
+                    Assert.Equal(new[] { BtcWithdrawals.ExitFeeRate, asked == 60 ? 60 : 50 }, Part(burn, vault).Pins.Select(p => p.FeeRate));
                     await SignedRequestCarry.ResubmitDueAsync();
                     Assert.Empty(SignedRequestCarry.Held());
                 }
@@ -144,55 +145,228 @@ namespace VerifiedXCore.Tests
             }
         }
 
-        /// <summary>
-        /// A rate asked before its exit was on the chain, or removed with it, goes in only after the exit: recorded before, the exit
-        /// would start at the last of them. The new chain takes the exit at the rule's rate, then each rate as the first chain had it.
-        /// </summary>
-        [Fact]
-        public async Task RatesRemovedWithTheirExit_GoInAfterIt_AndThePaymentSignedAtOne_SettlesTheExit()
+        /// <summary>What a test changes of how held controls go back; <see cref="Pass"/> mines what one pass puts back and returns its rates.</summary>
+        private sealed class Carrying : IDisposable
         {
-            var prior = (Globals.ExitHolderControlHeight, Globals.TakeoverPayoutBoundHeight, SignedRequestCarry.AtNetworkHeight, SignedRequestCarry.Broadcast);
-            try
+            private readonly (long, long, long, Func<bool>, Func<VfxTx, Task>) _prior = (Globals.ExitHolderControlHeight, Globals.TakeoverPayoutBoundHeight, Globals.VreeActivationHeight, SignedRequestCarry.AtNetworkHeight, SignedRequestCarry.Broadcast);
+            private readonly BtcAttest12_BridgeExitTests _test;
+            public Carrying(BtcAttest12_BridgeExitTests test)
             {
-                Globals.TakeoverPayoutBoundHeight = 1;
+                _test = test;
+                (Globals.TakeoverPayoutBoundHeight, Globals.VreeActivationHeight) = (1, 1);
                 SignedRequestCarry.AtNetworkHeight = () => true;
                 SignedRequestCarry.Broadcast = _ => Task.CompletedTask;
-                var (vault, lockId, burn) = await AHoldersBurn();
-                foreach (var block in AppliedBlocks) BlockchainData.GetBlocks().InsertSafe(block);
-                StateTreiStatusService.SetSynced(Tip);
-                var slot = Tip;
-                await StateSnapshotService.UpdateCycleAsync(slot, Globals.LastBlock.Hash);
-                var exit = HoldersExit(burn, (lockId, vault, 0.004M));
-                foreach (var tx in new[] { exit, Control(burn, BtcWithdrawals.RateAction, 50), Control(burn, BtcWithdrawals.RateAction, 5_000) })
-                {
-                    await Mine(tx);
-                    BlockchainData.GetBlocks().InsertSafe(AppliedBlocks.Last());
-                }
-                var signed = Part(burn, vault).Pins.Single(p => p.FeeRate == 50);
-                Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(slot));
-                Globals.LastBlock = BlockchainData.GetBlockByHeight(slot)!;
-
-                Assert.Empty(await SignedRequestCarry.ResubmitDueAsync());
-                Assert.All(SignedRequestCarry.Held(), h => Assert.Equal((false, "its exit is not on this chain yet"), (h.Reported, h.LastRefusal)));
-                await Mine(exit);
-                foreach (var _ in new[] { 50, 5_000 })
-                {
-                    var back = Assert.Single(await SignedRequestCarry.ResubmitDueAsync());
-                    await Mine(TransactionData.GetPool().FindOne(x => x.Hash == back)!);
-                    TransactionData.GetPool().DeleteAll();
-                }
-                Assert.Equal(new[] { BtcWithdrawals.ExitFeeRate, 50 }, Part(burn, vault).Pins.Select(p => p.FeeRate));
-                await SignedRequestCarry.ResubmitDueAsync();
-                Assert.Empty(SignedRequestCarry.Held());
-                await SignAndConfirm(signed);
-                Assert.Equal(VaultWithdrawalState.Settled, Part(burn, vault).State);
             }
-            finally
+            public async Task<long[]> Pass()
             {
-                (Globals.ExitHolderControlHeight, Globals.TakeoverPayoutBoundHeight, SignedRequestCarry.AtNetworkHeight, SignedRequestCarry.Broadcast) = prior;
+                var rates = new List<long>();
+                foreach (var hash in await SignedRequestCarry.ResubmitDueAsync())
+                {
+                    var tx = TransactionData.GetPool().FindOne(x => x.Hash == hash)!;
+                    rates.Add(BtcWithdrawals.ParseExitControl(tx.Data, Tip)!.FeeRate);
+                    await _test.Mine(tx);
+                }
+                TransactionData.GetPool().DeleteAll();
+                return rates.ToArray();
+            }
+            public void Dispose()
+            {
+                (Globals.ExitHolderControlHeight, Globals.TakeoverPayoutBoundHeight, Globals.VreeActivationHeight, SignedRequestCarry.AtNetworkHeight, SignedRequestCarry.Broadcast) = _prior;
                 SnapshotRestoreUtility.ClearStateDestroyed();
                 TransactionData.GetPool().DeleteAll();
             }
+        }
+
+        /// <summary>Removes the blocks that <paramref name="mined"/> adds, as a restore does.</summary>
+        private static async Task ARestoreRemoves(Func<Task> mined)
+        {
+            foreach (var block in AppliedBlocks) BlockchainData.GetBlocks().InsertSafe(block);
+            StateTreiStatusService.SetSynced(Tip);
+            var slot = Tip;
+            await StateSnapshotService.UpdateCycleAsync(slot, Globals.LastBlock.Hash);
+            AppliedBlocks.Clear();
+            await mined();
+            foreach (var block in AppliedBlocks) BlockchainData.GetBlocks().InsertSafe(block);
+            AppliedBlocks.Clear();
+            Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(slot));
+            Globals.LastBlock = BlockchainData.GetBlockByHeight(slot)!;
+        }
+
+        /// <summary>An exit and the rates its holder asked for, mined and removed together by a restore, and the exit's last transaction as it was fixed.</summary>
+        private async Task<(string Vault, string Burn, VfxTx Exit, VaultPin Signed)> AnExitRemovedWithItsRates(bool ratesFirst, params long[] rates)
+        {
+            var (vault, lockId, burn) = await AHoldersBurn();
+            foreach (var _ in new int[2]) await Deposit(NBitcoin.Script.FromHex(BtcAttestStore.ScriptRowForVault(vault)!.ScriptHex), 250_000);
+            var exit = HoldersExit(burn, (lockId, vault, 0.004M));
+            var controls = rates.Select(r => Control(burn, BtcWithdrawals.RateAction, r)).ToList();
+            VaultPin? signed = null;
+            await ARestoreRemoves(async () =>
+            {
+                foreach (var tx in ratesFirst ? controls.Append(exit) : controls.Prepend(exit)) await Mine(tx);
+                signed = Part(burn, vault).Pins.Last();
+            });
+            Assert.Equal(rates.Length, SignedRequestCarry.Held().Count);
+            return (vault, burn, exit, signed!);
+        }
+
+        private static SignedRequestCarry.Carried HeldAt(long rate) => SignedRequestCarry.Held().Single(h =>
+            BtcWithdrawals.ParseExitControl(Newtonsoft.Json.JsonConvert.DeserializeObject<VfxTx>(h.TxJson)!.Data, h.RemovedAtHeight)!.FeeRate == rate);
+
+        /// <summary>
+        /// The exit had transactions at 50 and 70 sat/vB, and could not bear 5,000. The highest it had one at goes in before the exit is
+        /// back, so the exit starts at it and the payment signed at it settles the exit even when it is reported at once. The rate it
+        /// could not bear waits for the exit: started at that, it would never be fixed on coins. A second rewind, with no exit on the
+        /// chain to ask, changes nothing of it.
+        /// </summary>
+        [Fact]
+        public async Task ARateRemovedWithItsExit_GoesInBeforeIt_WhenTheExitHadATransactionAtIt()
+        {
+            using var node = new Carrying(this);
+            var (vault, burn, exit, signed) = await AnExitRemovedWithItsRates(ratesFirst: false, 50, 70, 5_000);
+            await ARestoreRemoves(async () => Assert.Equal(new long[] { 70 }, await node.Pass()));
+            Assert.Null(BtcWithdrawals.ExitControlOf(burn));
+            Assert.Equal(new long[] { 70 }, await node.Pass());
+            Assert.Empty(await node.Pass());
+            var waits = HeldAt(5_000);
+            Assert.Equal((false, "its exit is not on this chain yet"), (waits.Reported, waits.LastRefusal));
+
+            await Mine(exit);
+            Assert.Equal(70, Assert.Single(Part(burn, vault).Pins).FeeRate);
+            await SignAndConfirm(signed);
+            Assert.Equal(VaultWithdrawalState.Settled, Part(burn, vault).State);
+            await node.Pass();
+            Assert.Empty(SignedRequestCarry.Held());
+        }
+
+        /// <summary>
+        /// Eight rates asked before the exit was on the chain: it was fixed once, at the last. The new chain has the exit first, and the
+        /// rate it was fixed at goes in before the others, which would have taken all the places it has for transactions.
+        /// </summary>
+        [Fact]
+        public async Task OfManyHeldRates_TheOneTheExitWasFixedAt_GoesInFirst()
+        {
+            using var node = new Carrying(this);
+            var (vault, burn, exit, signed) = await AnExitRemovedWithItsRates(ratesFirst: true, 20, 30, 40, 50, 60, 70, 80, 90);
+            await Mine(exit);
+            Assert.Equal(new long[] { 90 }, await node.Pass());
+            Assert.Empty(await node.Pass());
+            Assert.Empty(SignedRequestCarry.Held());
+            Assert.Equal(new[] { BtcWithdrawals.ExitFeeRate, 90 }, Part(burn, vault).Pins.Select(p => p.FeeRate));
+            await SignAndConfirm(signed);
+            Assert.Equal(VaultWithdrawalState.Settled, Part(burn, vault).State);
+        }
+
+        /// <summary>
+        /// The exit is on the new chain on two coins where it had one, and cannot bear the highest rate it had a transaction at. The
+        /// lower one goes in first, whether it had a transaction at it or not: after the highest it would be taken no more. On two
+        /// coins the lower one pays less than the highest did on one, so the payment signed at the highest is the exit's own.
+        /// </summary>
+        [Theory]
+        [InlineData(false, 50)]
+        [InlineData(true, 1_700)]                                                                   // the exit was fixed once, at the last rate asked before it
+        public async Task AnExitOnOtherCoins_ThatCannotBearTheHighestRate_GetsTheLowerOne(bool ratesFirst, long lower)
+        {
+            using var node = new Carrying(this);
+            var (vault, burn, exit, signed) = await AnExitRemovedWithItsRates(ratesFirst, lower, 2_200);
+            Assert.Equal((2_200, 1), (signed.FeeRate, signed.Inputs.Count));
+            await Mine(Request(vault, 0.009M));                                                     // holds the coin the exit had
+            await Mine(exit);
+            Assert.Equal(2, Assert.Single(Part(burn, vault).Pins).Inputs.Count);
+            Assert.Equal(new[] { lower }, await node.Pass());
+            Assert.Equal(new long[] { 2_200 }, await node.Pass());
+            Assert.Equal(new[] { BtcWithdrawals.ExitFeeRate, lower }, Part(burn, vault).Pins.Select(p => p.FeeRate));
+            Assert.Empty(await node.Pass());
+            Assert.Empty(SignedRequestCarry.Held());
+            if (!ratesFirst) return;
+            await SignAndConfirm(signed);
+            Assert.Equal(VaultWithdrawalState.Settled, Part(burn, vault).State);
+        }
+
+        /// <summary>
+        /// Of two parts the smaller could not bear the rate the other had a transaction at. The rate waits for the exit, which could
+        /// not be fixed on coins at it, and goes in once both parts are fixed.
+        /// </summary>
+        [Fact]
+        public async Task ARateOnlyOnePartCouldBear_WaitsForTheExit()
+        {
+            using var node = new Carrying(this);
+            var (vault, small, burn, exit) = await AHoldersBurnOnTwoVaults(0.0005M);
+            VaultPin? signed = null;
+            await ARestoreRemoves(async () =>
+            {
+                await Mine(exit);
+                await Mine(Control(burn, BtcWithdrawals.RateAction, 500));
+                signed = Part(burn, vault).Pins.Last();
+                Assert.Equal((500, 1), (signed.FeeRate, Part(burn, small.Uid).Pins.Count));
+            });
+            Assert.Empty(await node.Pass());
+            Assert.Equal("its exit is not on this chain yet", HeldAt(500).LastRefusal);
+            await Mine(exit);
+            Assert.Equal(new long[] { 500 }, await node.Pass());
+            Assert.Equal((VaultWithdrawalState.Pinned, 1), (Part(burn, small.Uid).State, Part(burn, small.Uid).Pins.Count));
+            await SignAndConfirm(signed!);
+            Assert.Equal(VaultWithdrawalState.Settled, Part(burn, vault).State);
+        }
+
+        /// <summary>
+        /// One of two parts was closed by a foreign spend of its coin and waits until that is buried, for a day of Bitcoin blocks. A
+        /// rate the other part had a transaction at does not wait with it.
+        /// </summary>
+        [Fact]
+        public async Task ARateThatAFixedPartLacks_GoesIn_WhileAnotherPartWaits()
+        {
+            using var node = new Carrying(this);
+            BtcAttestRules.ExitReopenBurialBlocksOverride = 100;
+            var (vault, other, burn, exit) = await AHoldersBurnOnTwoVaults(0.004M);
+            await Mine(exit);
+            var coin = Part(burn, other.Uid).Pins[0].Inputs[0];
+            await Report(_btc.Mine(Pay(new[] { new NBitcoin.OutPoint(NBitcoin.uint256.Parse(coin.Split(':')[0]), 0) }, (Elsewhere(), 20_000), (Elsewhere(), 979_000))));
+            VaultPin? signed = null;
+            await ARestoreRemoves(async () =>
+            {
+                await Mine(Control(burn, BtcWithdrawals.RateAction, 50));
+                signed = Part(burn, vault).Pins.Last();
+            });
+            Assert.Equal((50, VaultWithdrawalState.Waiting), (signed!.FeeRate, Part(burn, other.Uid).State));
+            Assert.Equal(new long[] { 50 }, await node.Pass());
+            await SignAndConfirm(signed);
+            Assert.Equal(VaultWithdrawalState.Settled, Part(burn, vault).State);
+        }
+
+        /// <summary>A holder's burn whose exit draws on two vaults with a coin each, 0.004 BTC on the first.</summary>
+        private async Task<(string Vault, (string Uid, string Address, NBitcoin.Script Script) Second, string Burn, VfxTx Exit)> AHoldersBurnOnTwoVaults(decimal onTheSecond)
+        {
+            var (vault, lockId, _) = await AHoldersBurn();
+            var second = await CreateVault(Tip + 1);
+            await Deposit(second.Script, 1_000_000);
+            var secondLock = await Lock(second.Uid, onTheSecond);
+            var burn = NewBurn();
+            AttestHoldersBurn(burn, 400_000 + (long)(onTheSecond * 100_000_000M));
+            return (vault, second, burn, HoldersExit(burn, (lockId, vault, 0.004M), (secondLock, second.Uid, onTheSecond)));
+        }
+
+        /// <summary>
+        /// The exit is on the new chain but waits for coins. A rate it could not bear waits with it, and goes in once it is fixed.
+        /// </summary>
+        [Fact]
+        public async Task ARateTheExitCouldNotBear_WaitsUntilTheExitIsFixedOnCoins()
+        {
+            using var node = new Carrying(this);
+            var (vault, burn, exit, _) = await AnExitRemovedWithItsRates(ratesFirst: false, 50, 5_000);
+            var other = await Mine(Request(vault, 0.0105M));                                        // holds coins the exit needs
+            await Mine(exit);
+            Assert.Equal(VaultWithdrawalState.Waiting, Part(burn, vault).State);
+            Assert.Equal(new long[] { 50 }, await node.Pass());
+            Assert.Empty(await node.Pass());
+            Assert.Equal((50, "its exit waits for coins"), (Part(burn, vault).FeeRate, HeldAt(5_000).LastRefusal));
+            Assert.False(HeldAt(50).Reported);                                                      // held until the exit is fixed at it
+
+            await SignAndConfirm(WithdrawalRow(other, vault).Pins.Single());                        // its change comes back
+            for (var i = 0; i < 40 && Part(burn, vault).State == VaultWithdrawalState.Waiting; i++) await Apply(Tip + 1);
+            Assert.Equal((VaultWithdrawalState.Pinned, 50), (Part(burn, vault).State, Assert.Single(Part(burn, vault).Pins).FeeRate));
+            Assert.Equal(new long[] { 5_000 }, await node.Pass());
+            Assert.Empty(await node.Pass());
+            Assert.Empty(SignedRequestCarry.Held());
         }
 
         /// <summary>
