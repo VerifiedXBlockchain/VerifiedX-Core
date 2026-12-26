@@ -442,33 +442,148 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// The committee's two branches from 779 on: the electors' with their election at 782, and the one this node, a wallet, is on up to
-        /// <paramref name="tip"/> or the end.
+        /// The committee took members out on one of its branches alone, this node's or the electors': other seats are electors there, and
+        /// another number of signatures ratifies. This node goes over all the same, and drops the record of the branch it leaves.
         /// </summary>
-        private async Task<(Dictionary<long, Block> Theirs, Dictionary<long, Block> Mine, CasterMembershipRecord Elected)> TwoBranches(long tip)
+        [Theory]
+        [InlineData(1, 0)]
+        [InlineData(2, 0)]
+        [InlineData(0, 2)]
+        [InlineData(1, 2)]
+        public async Task ACommitteeThatChangedOnOneBranchAlone_KeepsNobodyFromGoingOver(int outOnMine, int outOnTheirs)
         {
+            var (theirs, _, elected) = await TwoBranches(781, outOnMine, outOnTheirs);
+            Assert.Equal((5 - outOnMine, outOnTheirs == 2 ? 5 : 4), (MembershipChain.RecordFor(782)!.Casters.Count, elected.Signatures.Count));
+            await PullFrom(theirs);
+            Assert.Equal((782, theirs[782].Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+            Assert.Equal(elected.RecordHash, MembershipChain.RecordFor(783)?.RecordHash);
+            Assert.Equal(elected.RecordHash, CasterMembershipStore.GetCurrent()?.RecordHash);
+            Assert.Empty(TermEnd.Unanswered());
+        }
+
+        /// <summary>
+        /// Four seats signed the election where five ratify, which only the electors' branch says. This node goes over once and does not take it.
+        /// Back on its own branch the same election does not take it back again while it could wait for one, and the ratified one does after that.
+        /// </summary>
+        [Fact]
+        public async Task AnElectionThatDoesNotHold_TakesANodeBackOnce()
+        {
+            var (theirs, mine, _) = await TwoBranches(781, 0, 2);
+            var few = JsonConvert.DeserializeObject<Block>(JsonConvert.SerializeObject(theirs[782]))!;
+            few.MembershipRecord!.Signatures.RemoveAt(4);
+            var short1 = new Dictionary<long, Block>(theirs) { [782] = few };
+
+            await PullFrom(short1);
+            Assert.Equal((781, theirs[781].Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+
+            Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(778));
+            for (var h = 779L; h <= 781; h++) Assert.True((await Takes(mine[h])).Taken);
+            var times = StateData.TimesTakenBack;
+            await PullFrom(short1);
+            Assert.Equal((781, mine[781].Hash, times), (Globals.LastBlock.Height, Globals.LastBlock.Hash, StateData.TimesTakenBack));
+
+            _seconds += TermEnd.WaitsSeconds;
+            await PullFrom(theirs);
+            Assert.Equal((782, theirs[782].Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+        }
+
+        /// <summary>What is asked before a node goes over: distinct seats' own signatures, as many as ratify on any branch at least. A signer that is no seat here is not counted.</summary>
+        [Fact]
+        public async Task BeforeANodeGoesOver_EnoughSeatsMustHaveSigned()
+        {
+            var (theirs, _, _) = await TwoBranches(781);
+            bool Signed(Action<List<RecordSignature>> change)
+            {
+                var block = JsonConvert.DeserializeObject<Block>(JsonConvert.SerializeObject(theirs[782]))!;
+                change(block.MembershipRecord!.Signatures);
+                return VreeElection.SignedForItsParent(block, 750);
+            }
+            RecordSignature Stranger(int i) => new() { SignerAddress = "xStranger" + i, Signature = "x" };
+            Assert.True(Signed(_ => { }));
+            Assert.True(Signed(s => s.Insert(0, Stranger(0))));
+            Assert.False(Signed(s => s[3] = Stranger(0)));
+            Assert.False(Signed(s => s[3] = s[2]));
+            Assert.False(Signed(s => s.Add(s[2])));
+            Assert.False(Signed(s => s[3].Signature = s[2].Signature));
+            Assert.False(Signed(s => s.AddRange(Enumerable.Range(0, 7).Select(Stranger))));              // more than there are seats
+            Assert.False(VreeElection.SignedForItsParent(theirs[781], 750));
+
+            // A seat slashed by a block both branches have is no elector on either.
+            var burns = Globals.SlashBurnHeight;
+            try
+            {
+                Globals.SlashBurnHeight = Start;
+                var bond = ValidatorBond.Row(theirs[782].MembershipRecord!.Signatures[3].SignerAddress)!;
+                foreach (var (at, counts) in new[] { (751L, true), (750L, false) })
+                {
+                    bond.SlashedAtHeight = at;
+                    DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection).Upsert(bond);
+                    Assert.Equal(counts, Signed(_ => { }));
+                }
+            }
+            finally { Globals.SlashBurnHeight = burns; }
+        }
+
+        /// <summary>A pull with every seat on <paramref name="branch"/>.</summary>
+        private async Task PullFrom(Dictionary<long, Block> branch)
+        {
+            _seconds += TermEndService.PullSeconds;
+            await WithSeats(async _ => await TermEndService.PullAsync(), (_, path, _) => path.StartsWith("GetElectionAbove/") ? "782"
+                : path.StartsWith("GetBlock/") && branch.TryGetValue(long.Parse(path[9..]), out var block) ? JsonConvert.SerializeObject(block) : "0");
+        }
+
+        /// <summary>The block with a record of its committee, that takes the last <paramref name="count"/> members out, signed by the first three.</summary>
+        private Block TakesOut(Block block, int count)
+        {
+            var office = MembershipChain.RecordFor(block.Height)!;
+            var stay = Office.Take(5 - count).Select(s => s.Address).ToList();
+            var record = new CasterMembershipRecord
+            {
+                RecordSeq = office.RecordSeq + 1, EffectiveFromHeight = block.Height, PrevRecordHash = office.RecordHash, ChangeType = "Demotion", ChangedAddress = Office[4].Address,
+                Casters = office.Casters.Where(c => stay.Contains(c.Address)).ToList(),
+            };
+            record.RecordHash = CasterMembershipStore.ComputeRecordHash(record);
+            var payload = CasterMembershipStore.CanonicalPayload(record);
+            record.Signatures = Office.Take(3).Select(s => new RecordSignature { SignerAddress = s.Address, Signature = SignatureService.CreateSignature(payload, s.Key, s.Pub) }).ToList();
+            block.MembershipRun = new List<CasterMembershipRecord> { record };
+            block.Hash = block.GetBlockHash();
+            var producer = _seats[9];
+            block.ValidatorSignature = SignatureService.CreateSignature(block.Hash, producer.Key, producer.Pub);
+            block.ConsensusCertificate = Certificate(block, Office);
+            return block;
+        }
+
+        /// <summary>
+        /// The committee's two branches from 779 on: the electors' with their election at 782, and the one this node, a wallet, is on up to
+        /// <paramref name="tip"/> or the end. The committee takes the last members out at 779 on either: <paramref name="outOnMine"/>, <paramref name="outOnTheirs"/>.
+        /// </summary>
+        private async Task<(Dictionary<long, Block> Theirs, Dictionary<long, Block> Mine, CasterMembershipRecord Elected)> TwoBranches(long tip, int outOnMine = 0, int outOnTheirs = 0)
+        {
+            Globals.MembershipUncarriedReplaceHeight = Start;                                       // no later than the rule, on any network
             await OrderStands(778, snapshots: true);
             (Globals.ValidatorAddress, VreeService.LocalKey) = ("", () => ("", null, ""));
             TipMade(900);
             var now = TimeUtil.GetTime();
-            async Task<Dictionary<long, Block>> Branch(long to, long later)
+            async Task<Dictionary<long, Block>> Branch(long to, long later, int takenOut)
             {
                 var blocks = new Dictionary<long, Block>();
                 for (var h = 779L; h <= to; h++)
                 {
-                    blocks[h] = RealBlock(Office, made: now - 800 + (h - 779) * 20 + later);
+                    // Certified by the last three, those the other branch may have taken out too, unless they are out here.
+                    blocks[h] = RealBlock(takenOut > 0 ? Office : Office.Skip(2).ToList(), made: now - 800 + (h - 779) * 20 + later);
+                    if (h == 779 && takenOut > 0) TakesOut(blocks[h], takenOut);
                     var (taken, step) = await Takes(blocks[h]);
                     Assert.True(taken, step);
                 }
                 return blocks;
             }
-            var theirs = await Branch(781, 0);
+            var theirs = await Branch(781, 0, outOnTheirs);
             var (elected, refusals) = ElectedAtTheTip(Outside);
             Assert.True(elected != null, string.Join(" | ", refusals));
             theirs[782] = RealBlock(MembersOf(elected!), elected);
             Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(778));
             Assert.Equal((778, Hex(778)), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
-            var mine = await Branch(Math.Min(tip, 781), 5);
+            var mine = await Branch(Math.Min(tip, 781), 5, outOnMine);
             Assert.NotEqual(theirs[779].Hash, mine[779].Hash);
             return (theirs, mine, elected!);
         }

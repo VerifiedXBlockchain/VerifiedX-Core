@@ -43,6 +43,8 @@ namespace VerifiedXCore.Services
 
         private static long _nextPull, _nextCollect, _nextRewind, _provenSince = -1;
         private static volatile Mine? _mine;
+        /// <summary>The blocks below an elected one this node was taken back for (<see cref="TakeBranchBelowAsync"/>), and when.</summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _takenBackFor = new(StringComparer.Ordinal);
         private sealed record Mine(string Address, string Text, string Signature);
 
         internal static void ResetForTests()
@@ -51,6 +53,7 @@ namespace VerifiedXCore.Services
             _nextPull = _nextCollect = _nextRewind = 0;
             _provenSince = -1;
             _mine = null;
+            _takenBackFor.Clear();
         }
 
         /// <summary>The loop of every node.</summary>
@@ -253,13 +256,16 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// Goes over to the branch an elected block stands on, up to the block below it. A committee can certify two blocks at one height, and
         /// the electors elect on the one they hold: a node that holds the other cannot judge the election, and its peers may
-        /// all be on that branch. Nothing is asked before two thirds of the electors are seen to have elected there. Then the seat names
+        /// all be on that branch. Nothing is asked before enough seats are seen to have elected there (<see cref="VreeElection.SignedForItsParent"/>). Then the seat names
         /// the blocks down to the last common one, which lies at the order's checkpoint or above it, each by the hash the one above
         /// it carries, and this node takes them from there, each judged in full. True when it holds the block below the elected one.
+        /// Whether the election holds is known only then, so one branch takes this node back once in the time it waits for an election: a seat
+        /// that shows an election that does not hold would otherwise do so at every turn.
         /// </summary>
         private static async Task<bool> TakeBranchBelowAsync(TermEndOrder order, Block elected, string ip)
         {
-            if (ForkRecoveryUtility.IsRecoveryInProgress || RecoverySourcePolicy.IsActive || !VreeElection.RatifiedForItsParent(elected)) return false;
+            if (ForkRecoveryUtility.IsRecoveryInProgress || RecoverySourcePolicy.IsActive || !VreeElection.SignedForItsParent(elected, order.Checkpoint)) return false;
+            var takenBackBefore = _takenBackFor.TryGetValue(elected.PrevHash, out var at) && TermEnd.Seconds() - at < TermEnd.WaitsSeconds;
             static bool Holds(long height, string hash) => height <= Globals.LastBlock.Height && BlockchainData.GetBlockHashByHeight(height) == hash;
             async Task<Block?> Named(long height, string hash) =>
                 await BlockAsync(ip, height) is { } b && b.Height == height && b.Hash == hash && b.GetBlockHash() == hash ? b : null;
@@ -283,7 +289,13 @@ namespace VerifiedXCore.Services
             {
                 if (Holds(height, hash)) continue; // came by another way meanwhile
                 if (DbBackgroundWork.CloseRequested || await Named(height, hash) is not { } block) return false;
-                if (Globals.LastBlock.Height >= height) await ForkRecoveryUtility.DeepReorgAsync(height, hash, ip, "TermEnd", block);
+                if (Globals.LastBlock.Height >= height)
+                {
+                    if (takenBackBefore) return false;
+                    var times = StateData.TimesTakenBack;
+                    await ForkRecoveryUtility.DeepReorgAsync(height, hash, ip, "TermEnd", block);
+                    if (StateData.TimesTakenBack != times) _takenBackFor[elected.PrevHash] = TermEnd.Seconds();
+                }
                 else
                 {
                     ForkRecoveryUtility.ApproveIfCertified(block);

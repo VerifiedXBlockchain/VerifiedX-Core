@@ -1891,8 +1891,9 @@ namespace VerifiedXCore
         /// back to there when it is past it, and the ordinary emergency election follows, or before where the chain stalls before.
         /// What a block means does not change: a node without the rule follows the elected branch as it follows any election,
         /// and one that went on with the old committee is on another branch until it is upgraded. Read at the first block the
-        /// committee no longer makes. No earlier than SeatRollCallHeight, whose proof the electors sign on, and
-        /// DrawnCommitteeHeight, which gives every committee a term. Unset (long.MaxValue) on mainnet and testnet.
+        /// committee no longer makes. No earlier than SeatRollCallHeight, whose proof the electors sign on,
+        /// DrawnCommitteeHeight, which gives every committee a term, and MembershipUncarriedReplaceHeight, from which a node that
+        /// goes over to the elected branch lets go of the committee records of the one it leaves. Unset (long.MaxValue) on mainnet and testnet.
         /// </summary>
         public static long EarlyTermEndHeight = long.MaxValue;
         public const long EarlyTermEndTestnetHeight = long.MaxValue;

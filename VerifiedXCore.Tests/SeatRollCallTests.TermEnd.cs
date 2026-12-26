@@ -130,6 +130,16 @@ namespace VerifiedXCore.Tests
             VreeElection.ClearCachesForTests();
         }
 
+        private static ConsensusCertificate Certificate(Block block, List<Seat> committee)
+        {
+            var message = ConsensusMessageFormatter.FormatAttestationV1(block.Height, block.Hash, block.Validator, block.PrevHash);
+            return new ConsensusCertificate
+            {
+                BlockHeight = block.Height, BlockHash = block.Hash, WinnerAddress = block.Validator, PrevHash = block.PrevHash,
+                Attestations = committee.Take(3).Select(s => new CasterAttestation { CasterAddress = s.Address, Signature = SignatureService.CreateSignature(message, s.Key, s.Pub) }).ToList(),
+            };
+        }
+
         /// <summary>The next block as its producer serves it, certified by three of <paramref name="committee"/>.</summary>
         private Block RealBlock(List<Seat> committee, CasterMembershipRecord? record = null, long? made = null)
         {
@@ -147,12 +157,7 @@ namespace VerifiedXCore.Tests
             block.Hash = block.GetBlockHash();
             block.ValidatorSignature = SignatureService.CreateSignature(block.Hash, producer.Key, producer.Pub);
             block.MembershipRecord = record;
-            var message = ConsensusMessageFormatter.FormatAttestationV1(block.Height, block.Hash, block.Validator, block.PrevHash);
-            block.ConsensusCertificate = new ConsensusCertificate
-            {
-                BlockHeight = block.Height, BlockHash = block.Hash, WinnerAddress = block.Validator, PrevHash = block.PrevHash,
-                Attestations = committee.Take(3).Select(s => new CasterAttestation { CasterAddress = s.Address, Signature = SignatureService.CreateSignature(message, s.Key, s.Pub) }).ToList(),
-            };
+            block.ConsensusCertificate = Certificate(block, committee);
             return block;
         }
 

@@ -315,8 +315,10 @@ namespace VerifiedXCore
             // ended by then: on any network.
             Globals.SeatRollCallHeight = Math.Max(Globals.SeatRollCallHeight, Math.Max(Globals.FinalityEnforceHeight,
                 Math.Max(Globals.SeatReturnsUnpacedHeight, Globals.BtcEventProofHeight)));
-            // A term is ended early on the proof the roll call's votes give, and only a drawn committee always has one: on any network.
-            Globals.EarlyTermEndHeight = Math.Max(Globals.EarlyTermEndHeight, Math.Max(Globals.SeatRollCallHeight, Globals.DrawnCommitteeHeight));
+            // A term is ended early on the proof the roll call's votes give, and only a drawn committee always has one. A node that goes over to
+            // the elected branch must let go of the committee records of the branch it leaves: on any network.
+            Globals.EarlyTermEndHeight = Math.Max(Globals.EarlyTermEndHeight, Math.Max(Globals.MembershipUncarriedReplaceHeight,
+                Math.Max(Globals.SeatRollCallHeight, Globals.DrawnCommitteeHeight)));
             // A key's holders count by the roll call only once it is taken, an S3C key is told apart from CeremonyLivenessHeight,
             // and a seat's sign of life as a block found it is kept from SweepAndStepAgreeHeight: on any network.
             Globals.KeyHoldersBySeatHeight = Math.Max(Globals.KeyHoldersBySeatHeight, Math.Max(Globals.SeatRollCallHeight,

@@ -1037,6 +1037,23 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Math.Max(votesHeldBack ? top : low, Globals.SlashBurnHeight), Globals.FinalitySlashBurnHeight);
         }
 
+        /// <summary>A term is ended early only where a node that goes over to the elected branch also lets go of the records of the branch it leaves, whatever a release sets.</summary>
+        [Fact]
+        public void TheEarlyEndOfATerm_StartsNoEarlierThanAnUncarriedRecordIsReplaced()
+        {
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            const long low = 9_000_000L, top = 9_500_000L;
+            (Globals.CanonicalSignatureHeight, Globals.DataDatesAsTextHeight) = (8_000_000L, 8_000_000L);
+            (Globals.SeatPopulationHeight, Globals.SeatRolesHeight, Globals.MembershipChainHeight, Globals.VreeActivationHeight) = (low, low, low, low);
+            (Globals.SlashableMessageV2Height, Globals.EvidenceRecordHeight, Globals.DrawnCommitteeHeight, Globals.FinalityVoteHeight, Globals.FinalityEnforceHeight) = (low, low, low, low, low);
+            (Globals.SeatReturnsUnpacedHeight, Globals.BtcEventProofHeight, Globals.SeatRollCallHeight, Globals.EarlyTermEndHeight) = (low, low, low, low);
+            Globals.MembershipUncarriedReplaceHeight = top;
+            Globals.ApplyNetworkHeights();
+            Assert.True(Math.Max(Globals.SeatRollCallHeight, Globals.DrawnCommitteeHeight) < top);
+            Assert.Equal(top, Globals.EarlyTermEndHeight);
+        }
+
         /// <summary>
         /// The order rules only raise a height: finality may be enforced, and burned for, later than it is recorded.
         /// </summary>
