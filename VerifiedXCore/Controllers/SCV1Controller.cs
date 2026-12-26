@@ -412,11 +412,11 @@ namespace VerifiedXCore.Controllers
 
                 foreach (var (copy, scState) in page)
                 {
-                    var scMain = ReadForList(scState, out var isDynamic);
+                    var scMain = ReadForList(scState, out var asked);
                     // Changed since it was picked, or its code says another thing now than when it was asked.
-                    if (scMain.Features == null || isDynamic == true)
+                    if (scMain.Features == null || asked.IsDynamic == true)
                     {
-                        SmartContractMain.SmartContractData.NotePhases(copy.Id, scState, true);
+                        SmartContractMain.SmartContractData.NotePhases(copy.Id, scState, asked.Code, true);
                         count--;
                         continue;
                     }
@@ -440,14 +440,15 @@ namespace VerifiedXCore.Controllers
         /// <summary>
         /// Whether a contract the wallet minted evolves by itself, or names no feature any more: the minted list leaves it out. As noted on the
         /// wallet's copy, if the contract was not changed since. Otherwise its code in state is asked, and the answer noted: once for each change,
-        /// whoever made it (its owner, the one who minted it too, can write other code over it). Code that cannot be read is listed, and that
+        /// whoever made it (its owner, the one who minted it too, can write other code over it), and again after a while where the code can
+        /// answer otherwise with none (SmartContractMain.PhasesAskedTime). Code that cannot be read is listed, and that
         /// is noted too; a read this node failed itself is not, and asked again.
         /// </summary>
         private static bool EvolvesByItself(SmartContractMain copy, SmartContractHolding scState)
         {
-            if (copy.PhasesAskedAt == scState.LastModifiedHeight && copy.EvolvesByItself is { } known) return known;
-            var evolves = ReadForList(scState, out var isDynamic).Features == null || isDynamic == true;
-            if (isDynamic != null) SmartContractMain.SmartContractData.NotePhases(copy.Id, scState, evolves);
+            if (SmartContractMain.SmartContractData.NotedPhases(copy, scState) is { } known) return known;
+            var evolves = ReadForList(scState, out var asked).Features == null || asked.IsDynamic == true;
+            if (asked.IsDynamic != null) SmartContractMain.SmartContractData.NotePhases(copy.Id, scState, asked.Code, evolves);
             return evolves;
         }
 
@@ -460,14 +461,15 @@ namespace VerifiedXCore.Controllers
         /// does not cost the list the others. Its entry has every field a readable one has: a wallet that misses one can drop the
         /// whole list. The note is this node's own; why a read failed can repeat a text the code made. Texts that are more than an entry
         /// gives are cut here (<see cref="ContractListEntry"/>), so no list holds them while it reads the others.
-        /// <paramref name="isDynamic"/> says whether the contract evolves by itself. It is asked of the contract as read: the phases that
-        /// tell it can be among what is cut. False for code that cannot be read, null where this node failed to read it (its disk, its memory).
+        /// <paramref name="asked"/>: the code that was read, and whether the contract evolves by itself. That is asked of the contract as read: the
+        /// phases that tell it can be among what is cut. False for code that cannot be read, null where this node failed to read it (its disk, its memory).
         /// </summary>
-        private static SmartContractMain ReadForList(SmartContractHolding scState, out bool? isDynamic)
+        private static SmartContractMain ReadForList(SmartContractHolding scState, out (bool? IsDynamic, string? Code) asked)
         {
-            isDynamic = false;
+            asked = (false, null);
             if (VerifiedXCore.Trillium.ContractRequestReads.CallerGone) throw new OperationCanceledException(); // ends the list: nobody waits for it
             var header = SmartContractStateTrei.GetSmartContractHeader(scState.SmartContractUID); // read here, for the page: one at a time
+            asked.Code = header?.ContractData;
             try
             {
                 var scMain = SmartContractMain.ReadStored(scState.SmartContractUID, header?.ContractData!);
@@ -475,12 +477,12 @@ namespace VerifiedXCore.Controllers
                     && phases.Any(x => x.IsDynamic);
                 TokenIconFormat.BlankUndrawableIcons(scMain);
                 ContractListEntry.Fit(scMain);
-                isDynamic = evolves;
+                asked.IsDynamic = evolves;
                 return scMain;
             }
             catch (Exception ex)
             {
-                if (header == null || VerifiedXCore.Services.LedgerIntegrityRules.TextFaultIsThisNodes(ex, header.ContractData)) isDynamic = null;
+                if (header == null || VerifiedXCore.Services.LedgerIntegrityRules.TextFaultIsThisNodes(ex, header.ContractData)) asked.IsDynamic = null;
                 return new SmartContractMain
                 {
                     SmartContractUID = scState.SmartContractUID,

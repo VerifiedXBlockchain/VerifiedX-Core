@@ -73,6 +73,14 @@ namespace VerifiedXCore.Models.SmartContracts
         [JsonIgnore]
         public long? PhasesAskedAt { get; set; }
 
+        /// <summary>
+        /// When <see cref="EvolvesByItself"/> was asked (unix time), of code that can answer otherwise later with no change of the contract: it reads
+        /// the clock, or is handed the chain's height. The note then holds for <see cref="SmartContractData.PhasesHoldSeconds"/>. Null for other
+        /// code. (Code that reads the clock is no vault's, whatever the time, so <see cref="OfAVault"/> needs none.)
+        /// </summary>
+        [JsonIgnore]
+        public long? PhasesAskedTime { get; set; }
+
         public class SmartContractData
         {
             public static LiteDB.ILiteCollection<SmartContractMain> GetSCs()
@@ -126,16 +134,27 @@ namespace VerifiedXCore.Models.SmartContracts
                 VaultAskedAt = sc.VaultAskedAt,
                 Features = sc.Features?.Where(f => f != null).Select(f => new SmartContractFeatures { FeatureName = f.FeatureName }).ToList(),
                 PhasesAskedAt = sc.PhasesAskedAt,
+                PhasesAskedTime = sc.PhasesAskedTime,
                 EvolvesByItself = sc.EvolvesByItself,
             };
 
+            /// <summary>How long a note holds of what code says of its phases that can answer otherwise later (<see cref="PhasesAskedTime"/>).</summary>
+            internal const int PhasesHoldSeconds = 60 * 60;
+
+            /// <summary>What is noted on the copy of the contract's phases, null when its code in state (<paramref name="state"/>) is to be asked.</summary>
+            internal static bool? NotedPhases(SmartContractMain copy, SmartContractHolding state) =>
+                copy.PhasesAskedAt == state.LastModifiedHeight
+                && (copy.PhasesAskedTime is not { } asked || Math.Abs(TimeUtil.GetTime() - asked) < PhasesHoldSeconds) ? copy.EvolvesByItself : null;
+
             /// <summary>
-            /// Notes on the copy with the record id <paramref name="id"/> what the contract's code in state, as of <paramref name="state"/>, says of its phases.
+            /// Notes on the copy with the record id <paramref name="id"/> what the contract's code in state (<paramref name="code"/>), as of
+            /// <paramref name="state"/>, says of its phases.
             /// </summary>
-            internal static void NotePhases(long id, SmartContractHolding state, bool evolvesByItself)
+            internal static void NotePhases(long id, SmartContractHolding state, string? code, bool evolvesByItself)
             {
                 var changedAt = state.LastModifiedHeight;
-                Note(id, state, x => new SmartContractMain { PhasesAskedAt = changedAt, EvolvesByItself = evolvesByItself });
+                long? asked = LedgerIntegrityRules.CanAnswerOtherwiseLater(code) ? TimeUtil.GetTime() : null;
+                Note(id, state, x => new SmartContractMain { PhasesAskedAt = changedAt, PhasesAskedTime = asked, EvolvesByItself = evolvesByItself });
             }
 
             /// <summary>Notes on the copy with the record id <paramref name="id"/> whether the contract's code in state, as of <paramref name="state"/>, makes it a vault's.</summary>

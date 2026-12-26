@@ -933,6 +933,51 @@ namespace VerifiedXCore.Tests
             Assert.Equal((shown.Length, shown.Length, shown), await MintedPage(1), PageEquality);
         }
 
+        /// <summary>
+        /// Code can give a phase a height to evolve at until a date, and none after it, or the other way round, with no change of the contract. What
+        /// such code said is asked again after a while, and the list and its count then go by what it says now. Code that says the same at any time
+        /// is not asked again.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task TheMintedList_AsksAgainAfterAWhile_WhereTheCodeGoesByTheDate(bool untilTheDate)
+        {
+            string GoesBy(DateTime date) => NEW29_ContractCodeTests.Body(System.Text.RegularExpressions.Regex.Replace(NEW29_ContractCodeTests.Source(Code(1, false)),
+                    "var evolveAtBlock = \"\"", "var evolveAtBlock = AtBlock()")
+                + $"\nfunction AtBlock() : string\n{{\n   if(dateProc(\"{date.Ticks}\") == {(untilTheDate ? "false" : "true")})\n   {{\n      return \"20\"\n   }}\n   return \"\"\n}}\n");
+            const int all = 11; // the one that goes by the date is on the second page, if any
+            int[] SecondPage(bool withIt) => withIt ? Down(2, 1) : Down(2, 2);
+            void AnHourPasses()
+            {
+                long? then = Utilities.TimeUtil.GetTime() - SmartContractMain.SmartContractData.PhasesHoldSeconds;
+                SmartContractMain.SmartContractData.GetSCs().UpdateMany(x => new SmartContractMain { PhasesAskedTime = then }, x => x.PhasesAskedTime != null);
+            }
+
+            for (var i = 1; i <= all; i++) Hold(i, false, false, null);
+            await MintedPage(1); // asked, all
+            DateTime date;
+            for (var lead = 3; ; lead *= 3) // the date is ahead as the code is asked, also on a busy machine
+            {
+                OwnerWrites(1, GoesBy(date = DateTime.UtcNow.AddSeconds(lead)));
+                Assert.Equal((1 + 9, untilTheDate ? all - 1 : all, Down(all, 3)), await MintedPage(1), PageEquality);
+                if (DateTime.UtcNow < date) break;
+            }
+            while (DateTime.UtcNow <= date) await Task.Delay(50);
+            Assert.Equal((9, untilTheDate ? all - 1 : all, Down(all, 3)), await MintedPage(1), PageEquality); // not asked at each request
+
+            AnHourPasses();
+            var count = untilTheDate ? all : all - 1;
+            Assert.Equal((1 + 9, count, Down(all, 3)), await MintedPage(1), PageEquality);
+            Assert.Equal((9, count, Down(all, 3)), await MintedPage(1), PageEquality);
+            Assert.Equal((untilTheDate ? 2 : 1, count, SecondPage(untilTheDate)), await MintedPage(2), PageEquality);
+
+            OwnerWrites(1, Code(1, false)); // other code, that does not go by the date
+            Assert.Equal((1 + 9, all, Down(all, 3)), await MintedPage(1), PageEquality);
+            AnHourPasses();
+            Assert.Equal((9, all, Down(all, 3)), await MintedPage(1), PageEquality);
+        }
+
         /// <summary>A contract from before changes were stamped with their height has none in its row: it is listed, asked once.</summary>
         [Fact]
         public async Task TheMintedList_HasAContractWhoseRowNamesNoHeight()
