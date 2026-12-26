@@ -466,11 +466,13 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(goodStop, Settings.GetSettings()!.CorrectShutdown);
                 StateTreiStatusService.BeforeMarkWriteForTests = null;
                 StartAgain();
+                Settings.TakeBlocksAgainForTests();
                 Assert.Equal(held != "the end of a repair" && !storageIsBack, StateTreiStatusService.IsSynced());        // what the next start reads
                 Assert.Equal(storageIsBack, StateTreiStatusService.NeedsRepair());
             }
             finally
             {
+                Settings.TakeBlocksAgainForTests();
                 StateTreiStatusService.BeforeMarkWriteForTests = null;
                 StateTreiStatusService.WriteAgainMs = again;
                 StateTreiStatusService.SetSynced(Globals.LastBlock.Height);

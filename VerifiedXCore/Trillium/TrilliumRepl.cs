@@ -267,7 +267,7 @@ namespace VerifiedXCore.Trillium
 			if (_running) _lackedMemory ??= ex;
 		}
 
-		/// <summary>Tests only: runs as contract code is about to be run, with the text of the run.</summary>
+		/// <summary>Tests only: runs as contract code is about to be run and the run is counted, with the text of the run.</summary>
 		internal static Action<string>? RunForTests;
 
 		protected override EvaluationResult? EvaluateSubmission(string text)
@@ -317,8 +317,9 @@ namespace VerifiedXCore.Trillium
 				bool WasThisNodes(OutOfMemoryException? lack) => lack != null && VerifiedXCore.Services.LedgerIntegrityRules.RunFaultIsThisNodes(lack, ContractCode ?? text, this, packed: false);
 				try
 				{
+					var limits = ContractRunLimits.For(VerifiedXCore.Services.ContractClock.BlockHeight, budget, _compiledWork + compileWork, uncompiled, textWeight);
 					RunForTests?.Invoke(text);
-					var ran = compilation.Evaluate(_variables, ContractRunLimits.For(VerifiedXCore.Services.ContractClock.BlockHeight, budget, _compiledWork + compileWork, uncompiled, textWeight));
+					var ran = compilation.Evaluate(_variables, limits);
 					if (WasThisNodes(_lackedMemory)) throw _lackedMemory!;
 					return ran;
 				}

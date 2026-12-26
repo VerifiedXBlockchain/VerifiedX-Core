@@ -1,0 +1,124 @@
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
+using VerifiedXCore.Data;
+using VerifiedXCore.Models;
+using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>What a node that stops still does to its state.</summary>
+    public partial class ProbationWhileRunningTests
+    {
+        /// <summary>
+        /// A block that is being applied as the node stops is waited for, with the mark its apply leaves: a mark the storage does not take makes the
+        /// stop no good one. The blocks that come after it are not taken any more.
+        /// </summary>
+        [Theory]
+        [InlineData("applied in full", true)]
+        [InlineData("its writes fail, and the mark's", false)]
+        [InlineData("not applied in time", false)]
+        public async Task ANodeThatStops_WaitsForTheBlockBeingApplied_AndTakesNoOther(string block, bool goodStop)
+        {
+            await Start();
+            StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
+            await TakeBlocks(1);
+            ReserveTransactions.GetReserveTransactionsDb()!.Insert(new ReserveTransactions
+            {
+                Id = Guid.NewGuid(), Hash = "due-payment", FromAddress = From, ToAddress = To, Amount = 1M, Height = 1, ConfirmTimestamp = 1,
+                TransactionType = TransactionType.TX, ReserveTransactionStatus = ReserveTransactionStatus.Pending,
+            });
+            var (wait, again) = (Settings.BlockWaitMs, StateTreiStatusService.WriteAgainMs);
+            using var applying = new ManualResetEventSlim();
+            using var goOn = new ManualResetEventSlim();
+            try
+            {
+                StateTreiStatusService.WriteAgainMs = 300_000;
+                Globals.ValidatorAddress = "";
+                await Settings.InitiateStartupUpdate();
+                Assert.False(Settings.GetSettings()!.CorrectShutdown);
+                if (block == "not applied in time") Settings.BlockWaitMs = 100;
+                var fails = block.StartsWith("its writes");
+                StateData.SettleRowForTests = _ =>
+                {
+                    applying.Set();
+                    goOn.Wait(20_000);
+                    if (fails) throw new IOException("the disk");
+                };
+                if (fails) StateTreiStatusService.BeforeMarkWriteForTests = _ => throw new IOException("the disk");
+                var taken = Task.Run(() => TakeABlock());
+                Assert.True(applying.Wait(20_000));
+                var stop = Settings.InitiateShutdownUpdate();
+                if (block != "not applied in time")
+                {
+                    await Task.Delay(300);
+                    Assert.False(Settings.GetSettings()!.CorrectShutdown);                                               // nothing is noted before the block is through
+                    goOn.Set();
+                }
+                await stop;
+                Assert.Equal(goodStop, Settings.GetSettings()!.CorrectShutdown);
+                goOn.Set();
+                Assert.True(await taken);
+                Assert.Equal(fails, StateTreiStatusService.NeedsRepair());
+                if (block == "not applied in time") return;
+
+                (StateData.SettleRowForTests, StateTreiStatusService.BeforeMarkWriteForTests) = (null, null);
+                var tip = Globals.LastBlock.Height;
+                var next = TakeABlock();
+                await Task.Delay(300);
+                Assert.Equal((false, tip), (next.IsCompleted, Globals.LastBlock.Height));
+                await Settings.InitiateShutdownUpdate();                                                                 // asked to stop twice: as the first time
+                Assert.Equal(tip, Globals.LastBlock.Height);
+                Settings.TakeBlocksAgainForTests();
+                Assert.True(await next);
+            }
+            finally
+            {
+                goOn.Set();
+                (StateData.SettleRowForTests, StateTreiStatusService.BeforeMarkWriteForTests) = (null, null);
+                (Settings.BlockWaitMs, StateTreiStatusService.WriteAgainMs) = (wait, again);
+                Settings.TakeBlocksAgainForTests();
+                StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
+            }
+        }
+
+        /// <summary>A forced stop goes on when its limit is over, also while the storage keeps the first of its writes waiting.</summary>
+        [Fact]
+        public async Task AForcedStop_KeepsToItsLimit_WhileTheStorageHoldsItUp()
+        {
+            await Start();
+            StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
+            var again = StateTreiStatusService.WriteAgainMs;
+            using var free = new ManualResetEventSlim();
+            using var ended = new ManualResetEventSlim();
+            try
+            {
+                StateTreiStatusService.WriteAgainMs = 300_000;
+                Globals.ValidatorAddress = "";
+                StateTreiStatusService.BeforeMarkWriteForTests = _ => throw new IOException("the disk");
+                StateTreiStatusService.SetFailed(Reason);
+                StateTreiStatusService.BeforeMarkWriteForTests = _ => { free.Wait(20_000); ended.Set(); };
+                var time = Stopwatch.StartNew();
+                Assert.False(await MonitoringService.UpdateForStopAsync(200));
+                Assert.InRange(time.ElapsedMilliseconds, 150, 10_000);
+                free.Set();
+                Assert.True(ended.Wait(20_000));
+                Settings.TakeBlocksAgainForTests();
+                Assert.True(await MonitoringService.UpdateForStopAsync(20_000));
+                Assert.True(Settings.GetSettings()!.CorrectShutdown);
+            }
+            finally
+            {
+                free.Set();
+                StateTreiStatusService.BeforeMarkWriteForTests = null;
+                StateTreiStatusService.WriteAgainMs = again;
+                Settings.TakeBlocksAgainForTests();
+                StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
+            }
+        }
+    }
+}

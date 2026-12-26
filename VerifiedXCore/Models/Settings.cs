@@ -76,8 +76,28 @@ namespace VerifiedXCore.Models
             }
         }
 
+        /// <summary>How long a stop waits for the block that is being judged or applied, in milliseconds. (Tests lower it.)</summary>
+        internal static int BlockWaitMs = 10_000;
+
+        private static Lazy<Task<bool>> _noMoreBlocks = new(HoldBlocks);
+
+        private static Task<bool> HoldBlocks() => Services.BlockValidatorService.ValidateBlockSemaphore.WaitAsync(BlockWaitMs);
+
+        /// <summary>Tests only: gives back what a stop holds until the exit.</summary>
+        internal static void TakeBlocksAgainForTests()
+        {
+            if (_noMoreBlocks.IsValueCreated && _noMoreBlocks.Value.Result) Services.BlockValidatorService.ValidateBlockSemaphore.Release();
+            _noMoreBlocks = new(HoldBlocks);
+        }
+
         public static async Task InitiateShutdownUpdate()
         {
+            // No block is taken from here to the exit: the lock they are judged and applied under is not given back. One applied after the
+            // stop is noted could be cut off between its writes, or leave a mark on the state that is not written any more. Where the block
+            // being applied does not end in time, the exit may cut it off, and the stop is not a good one. (None is applied during a
+            // rebuild of the withdrawal store, which holds the lock for long.)
+            var blocksEnded = await _noMoreBlocks.Value || Bitcoin.Services.VBTCWithdrawalStoreRebuildService.IsRunning;
+
             var settingsDb = GetSettingsDb();
 
             if (settingsDb != null)
@@ -86,7 +106,7 @@ namespace VerifiedXCore.Models
                 if(settingRec != null )
                 {
                     settingRec.LastShutdown = DateTime.Now;
-                    settingRec.CorrectShutdown = Services.StateTreiStatusService.WriteBeforeStop();
+                    settingRec.CorrectShutdown = Services.StateTreiStatusService.WriteBeforeStop() && blocksEnded;
 
                     settingsDb.UpdateSafe(settingRec);
 
