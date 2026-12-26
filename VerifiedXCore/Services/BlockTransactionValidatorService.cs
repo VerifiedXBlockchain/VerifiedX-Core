@@ -248,7 +248,7 @@ namespace VerifiedXCore.Services
                                     var scUID = (string?)scData["ContractUID"];
                                     if (!string.IsNullOrWhiteSpace(scUID))
                                     {
-                                        SmartContractMain.SmartContractData.SetSmartContractIsPublished(scUID);//flags local SC to isPublished now
+                                        SmartContractMain.SmartContractData.SetSmartContractIsPublished(scUID, blockHeight);//flags local SC to isPublished now
                                         SCLogUtility.Log($"SC Mint Completed: {scUID}", "BlockTransactionValidatorService.ProcessIncomingTransactions()");
                                     }
                                 }

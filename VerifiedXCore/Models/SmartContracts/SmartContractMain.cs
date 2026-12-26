@@ -55,13 +55,15 @@ namespace VerifiedXCore.Models.SmartContracts
 
         /// <summary>
         /// Whether the contract evolves by itself, or names no feature any more, as its code in state said when it was last asked
-        /// (<see cref="PhasesAskedAt"/>). A summary of a copy that was not asked says it by the copy's phases, null where it keeps none
-        /// (SmartContractData.Summary).
+        /// (<see cref="PhasesAskedAt"/>). The list of minted contracts leaves such a one out.
         /// </summary>
         [JsonIgnore]
         public bool? EvolvesByItself { get; set; }
 
-        /// <summary>The height the contract had last been changed at when its code in state was asked whether it evolves by itself; null if it was not.</summary>
+        /// <summary>
+        /// The height the contract had last been changed at when <see cref="EvolvesByItself"/> was noted; null if it was not. Whoever owns the
+        /// contract can write other code over it, the one who minted it too, so the note holds only while that is still its last change.
+        /// </summary>
         [JsonIgnore]
         public long? PhasesAskedAt { get; set; }
 
@@ -104,7 +106,7 @@ namespace VerifiedXCore.Models.SmartContracts
             /// <summary>Whether <paramref name="scUID"/> is an id a contract on the chain can have (<see cref="MaxChainIdBytes"/>).</summary>
             public static bool IdTheChainCanHold(string? scUID) => scUID != null && Encoding.UTF8.GetByteCount(scUID) <= MaxChainIdBytes;
 
-            /// <summary>A copy's record id, id, flags and the names of its features, without their texts, and whether it evolves by itself.</summary>
+            /// <summary>A copy's record id, id, flags and the names of its features, without their texts, and what is noted on it.</summary>
             public static SmartContractMain Summary(SmartContractMain sc) => new SmartContractMain
             {
                 Id = sc.Id,
@@ -117,7 +119,7 @@ namespace VerifiedXCore.Models.SmartContracts
                 OfAVault = sc.OfAVault,
                 Features = sc.Features?.Where(f => f != null).Select(f => new SmartContractFeatures { FeatureName = f.FeatureName }).ToList(),
                 PhasesAskedAt = sc.PhasesAskedAt,
-                EvolvesByItself = sc.PhasesAskedAt != null ? sc.EvolvesByItself : sc.TextsOnChain ? null : PhasesComeByThemselves(sc),
+                EvolvesByItself = sc.EvolvesByItself,
             };
 
             /// <summary>
@@ -155,7 +157,11 @@ namespace VerifiedXCore.Models.SmartContracts
 
                 return null;
             }
-            public static void SetSmartContractIsPublished(string scUID)
+            /// <remarks>
+            /// The contract was minted in the block <paramref name="mintedAt"/> with the code of this copy. Where its phases do not come by themselves that is
+            /// noted, so the list of minted contracts need not ask its code; where they do, the list asks it once, as it leaves out nothing on the copy's word.
+            /// </remarks>
+            public static void SetSmartContractIsPublished(string scUID, long mintedAt)
             {
                 var scs = GetSCs();
 
@@ -164,6 +170,7 @@ namespace VerifiedXCore.Models.SmartContracts
                 if(scMain != null)
                 {
                     scMain.IsPublished = true;
+                    if (!PhasesComeByThemselves(scMain)) (scMain.PhasesAskedAt, scMain.EvolvesByItself) = (mintedAt, false);
                     SCLogUtility.Log($"Smart Contract Has Been Minted to Network : {scMain.SmartContractUID}", "SmartContractMain.SetSmartContractIsPublished(string scUID)");
                     scs.UpdateSafe(scMain);
                 }              

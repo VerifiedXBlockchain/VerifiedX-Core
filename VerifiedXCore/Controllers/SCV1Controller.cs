@@ -410,7 +410,7 @@ namespace VerifiedXCore.Controllers
                 foreach (var (copy, scState) in page)
                 {
                     var scMain = ReadForList(scState, out var isDynamic);
-                    // The code in state is what counts, if the copy was wrong after all (this wallet wrote other code over what it minted).
+                    // The code in state is what counts, if the note was wrong after all (it was minted with other code than the copy's).
                     if (scMain.Features == null || isDynamic)
                     {
                         SmartContractMain.SmartContractData.NotePhases(copy.Id, scState.LastModifiedHeight, true);
@@ -435,14 +435,13 @@ namespace VerifiedXCore.Controllers
         }
 
         /// <summary>
-        /// Whether a contract the wallet minted evolves by itself, or names no feature any more: the minted list leaves it out. A contract that is as it
-        /// was minted is what the wallet's copy says. Whoever has it later, and each evolution, can write other code over it: from then on its
-        /// code is asked, once for each change of the contract, and the answer noted on the copy.
+        /// Whether a contract the wallet minted evolves by itself, or names no feature any more: the minted list leaves it out. As noted on the
+        /// wallet's copy, if the contract was not changed since. Otherwise its code in state is asked, and the answer noted: once for each change,
+        /// whoever made it (its owner, the one who minted it too, can write other code over it).
         /// </summary>
         private static bool EvolvesByItself(SmartContractMain copy, SmartContractHolding scState)
         {
-            var current = copy.PhasesAskedAt is { } askedAt ? askedAt == scState.LastModifiedHeight : scState.Nonce == 0 && scState.OwnerAddress == scState.MinterAddress;
-            if (current && copy.EvolvesByItself is { } known) return known;
+            if (copy.PhasesAskedAt == scState.LastModifiedHeight && copy.EvolvesByItself is { } known) return known;
             var evolves = ReadForList(scState, out var isDynamic).Features == null || isDynamic;
             SmartContractMain.SmartContractData.NotePhases(copy.Id, scState.LastModifiedHeight, evolves);
             return evolves;
