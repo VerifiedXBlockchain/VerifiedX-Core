@@ -954,7 +954,12 @@ namespace VerifiedXCore.Tests
         /// transfers, which did not fit before, is proposed in its room.
         /// </summary>
         [Fact]
-        public async Task RoomTheClosingPassesFree_IsFilledAgain()
+        public Task RoomTheClosingPassesFree_IsFilledAgain() => RoomAfterTheClosingPasses(false);
+
+        [Fact]
+        public Task MeasuredTime_RoomTheClosingPassesFree_IsFilledAgain() => RoomAfterTheClosingPasses(true);
+
+        private async Task RoomAfterTheClosingPasses(bool timed)
         {
             try
             {
@@ -980,12 +985,30 @@ namespace VerifiedXCore.Tests
                 Pooled(overspent);
                 foreach (var tx in new[] { laterFirst, laterSecond }.Concat(others)) Assert.True(await PeerTakes(tx));
 
+                var seen = new HashSet<string>();
+                if (timed)
+                {
+                    long clock = 0;
+                    TransactionData.ProposalMilliseconds = () => clock;
+                    TransactionData.FullCheckingForTests = tx =>
+                    {
+                        seen.Add(tx.Hash);
+                        if (seen.Count == 1)
+                            clock += MempoolSizeUtility.PartOf(MempoolSizeUtility.ProposalTimeMs, MempoolSizeUtility.Lane.Rest) / 8;
+                    };
+                }
+
                 var block = await CraftAndRelay();
 
                 var hashes = block.Transactions.Select(t => t.Hash).ToHashSet();
                 Assert.Contains(spent.Hash, hashes);
                 Assert.DoesNotContain(overspent.Hash, hashes);
                 Assert.True(InPool(overspent)); // left for a later block
+                if (timed)
+                {
+                    Assert.Contains(overspent.Hash, seen);
+                    Assert.Equal(36, seen.Count);
+                }
                 Assert.All(others.Concat(new[] { laterFirst, laterSecond }), t => Assert.Contains(t.Hash, hashes)); // the last in the room the second left
             }
             finally { RestoreLanes(); }

@@ -349,7 +349,39 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public void MeasuredTime_KeepPredecessorsWhenReturningForSharedRoom()
+        public void MeasuredTime_TheEighthOfferReachesTheOldestReadyMarkAcrossKinds()
+        {
+            var now = TimeUtil.GetTime();
+            var lane = MempoolSizeUtility.Lane.Rest;
+            var time = new ProposalCheckTime(lane);
+            var older = TokenCall(Funded(), "a:1", _otherAddress, now, TransactionType.ADNR, "AdnrCreate()");
+            var newer = TokenCall(Funded(), "b:1", _otherAddress, now - 1, TransactionType.NFT_SALE, "Sale_Complete()");
+            foreach (var tx in new[] { older, newer })
+            {
+                Pooled(tx);
+                CandidateFacts.Of(tx).WaitedAt = "earlier proposal";
+            }
+            var spent = TokenCall(Funded(), "c:1", _otherAddress, now, TransactionType.ADNR, "AdnrCreate()");
+            time.Took(spent, CandidateFacts.Of(spent), MempoolSizeUtility.PartOf(MempoolSizeUtility.ProposalTimeMs, lane) / 8);
+            var turns = new[] { (newer, true), (older, false) }.Concat(Enumerable.Range(0, 16)
+                .Select(i => (TokenCall(Funded(), "d:1", _otherAddress, now + i), false))).ToList();
+            var open = turns.Select(t => t.Item1).ToHashSet();
+            var seen = new List<Transaction>();
+            foreach (var (tx, _) in time.Order(turns, open.Contains, () => false, _ => { }))
+            {
+                time.Offered(CandidateFacts.Of(tx).WaitedAt != null);
+                Assert.True(open.Remove(tx));
+                seen.Add(tx);
+            }
+            Assert.Same(older, seen[MempoolSizeUtility.MarkedRowsLookEvery - 1]);
+            Assert.Same(newer, seen[MempoolSizeUtility.MarkedRowsLookEvery * 2 - 1]);
+            Assert.Empty(open);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void MeasuredTime_KeepPredecessorsWhenReturningForSharedRoom(bool fitsShared)
         {
             var sender = Funded();
             var now = TimeUtil.GetTime();
@@ -366,10 +398,12 @@ namespace VerifiedXCore.Tests
             var taken = new List<Transaction>();
             void Pass(bool shared)
             {
+                var holdReaders = false;
                 foreach (var (tx, byPrice) in time.Order(turns, open.Contains, () => false, _ => { }))
                 {
                     Assert.Equal(tx == paid || tx == cheaper, byPrice);
-                    if (tx == paid && !shared) continue;
+                    if (byPrice && holdReaders) continue;
+                    if (tx == paid && !shared) { holdReaders = fitsShared; continue; }
                     time.Offered(false);
                     open.Remove(tx);
                     taken.Add(tx);
@@ -377,9 +411,9 @@ namespace VerifiedXCore.Tests
             }
 
             Pass(false);
-            Assert.Equal(new[] { free }, taken);
+            Assert.Equal(fitsShared ? new[] { free } : new[] { free, cheaper }, taken);
             Pass(true);
-            Assert.Equal(new[] { free, paid, next, cheaper }, taken);
+            Assert.Equal(fitsShared ? new[] { free, paid, next, cheaper } : new[] { free, cheaper, paid, next }, taken);
             Assert.Empty(open);
         }
 

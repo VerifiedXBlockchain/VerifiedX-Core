@@ -73,7 +73,7 @@ namespace VerifiedXCore.Data
             internal readonly bool ByPrice;
             internal readonly int Position;
             internal int Waiting;
-            internal List<Turn>? Next;
+            internal List<(Turn Row, bool SameSender)>? Next;
             internal bool Taken;
 
             internal Turn(Transaction tx, bool byPrice, int position)
@@ -82,10 +82,10 @@ namespace VerifiedXCore.Data
                 Facts = CandidateFacts.Of(tx);
             }
 
-            internal void After(Turn? earlier)
+            internal void After(Turn? earlier, bool sameSender = false)
             {
                 if (earlier == null) return;
-                (earlier.Next ??= new()).Add(this);
+                (earlier.Next ??= new()).Add((this, sameSender));
                 Waiting++;
             }
 
@@ -113,9 +113,14 @@ namespace VerifiedXCore.Data
             Turn? reader = null, registration = null;
             void Ready(Turn row)
             {
+                // A newer mark cannot take the reserved turn by belonging to a less busy group.
+                if (row.Facts.WaitedAt != null)
+                {
+                    marked.Enqueue(row, MempoolSizeUtility.ArrivalKey(row.Tx));
+                    return;
+                }
                 waiting.Enqueue(row, (Place(row), row.Position));
-                if (row.Facts.WaitedAt != null) marked.Enqueue(row, MempoolSizeUtility.ArrivalKey(row.Tx));
-                else if (!row.ByPrice && !row.Registration) recent.Enqueue(row, MempoolSizeUtility.ArrivalKey(row.Tx));
+                if (!row.ByPrice && !row.Registration) recent.Enqueue(row, MempoolSizeUtility.ArrivalKey(row.Tx));
             }
 
             var position = 0;
@@ -127,7 +132,7 @@ namespace VerifiedXCore.Data
                 var row = new Turn(tx, byPrice, position++);
                 if (TransactionData.SenderOf(tx) is { } sender)
                 {
-                    row.After(senders.GetValueOrDefault(sender));
+                    row.After(senders.GetValueOrDefault(sender), sameSender: true);
                     senders[sender] = row;
                 }
                 if (byPrice) { row.After(reader); reader = row; }
@@ -135,44 +140,47 @@ namespace VerifiedXCore.Data
                 if (row.Waiting == 0) Ready(row);
             }
 
-            Turn? FirstWaiting(PriorityQueue<Turn, Arrival> queue)
-            {
-                while (!stop() && queue.TryDequeue(out var first, out _))
-                    if (!first.Taken) return first;
-                return null;
-            }
-
             // Places only move back. Recheck the front after each offer. Each row
             // changes place at most twice, and can leave each queue only once.
-            while (!stop() && waiting.TryDequeue(out var row, out var priority))
+            while (!stop() && (waiting.Count != 0 || marked.Count != 0))
             {
-                if (row.Taken) continue;
-                var place = Place(row);
-                if (place != priority.Place)
+                Turn row;
+                var backlog = false;
+                if (waiting.Count == 0 || (marked.Count > 0 && _sinceMarked >= MempoolSizeUtility.MarkedRowsLookEvery - 1))
+                    row = marked.Dequeue();
+                else
                 {
-                    waiting.Enqueue(row, (place, row.Position));
-                    continue;
-                }
-                var backlog = place == 2;
-                Turn? other = null;
-                if (_sinceMarked >= MempoolSizeUtility.MarkedRowsLookEvery - 1) other = FirstWaiting(marked);
-                var reserved = other != null;
-                if (!reserved && backlog && _recentNext) other = FirstWaiting(recent);
-                if (other != null && other != row)
-                {
-                    waiting.Enqueue(row, priority);
-                    row = other;
+                    if (!waiting.TryDequeue(out var first, out var priority) || first.Taken) continue;
+                    var place = Place(first);
+                    if (place != priority.Place)
+                    {
+                        waiting.Enqueue(first, (place, first.Position));
+                        continue;
+                    }
+                    row = first;
+                    backlog = place == 2;
+                    if (backlog && _recentNext)
+                        while (!stop() && recent.TryDequeue(out var newest, out _))
+                        {
+                            if (newest.Taken) continue;
+                            if (newest != first) waiting.Enqueue(first, priority);
+                            row = newest;
+                            break;
+                        }
                 }
                 row.Taken = true;
                 selection(TransactionData.ProposalMilliseconds() - started);
                 if (stop()) yield break;
                 yield return (row.Tx, row.ByPrice);
                 started = TransactionData.ProposalMilliseconds();
-                if (open(row.Tx)) continue; // still waiting for room, as are its successors
-                if (backlog && !reserved) _recentNext = !_recentNext;
+                var skipped = open(row.Tx);
+                if (backlog && !skipped) _recentNext = !_recentNext;
+                // A skipped sender's successors still wait. Fill decides whether a reader
+                // waiting for shared room holds up cheaper readers. One too big even for
+                // shared room cannot keep another sender's smaller row from being offered.
                 if (row.Next != null)
-                    foreach (var next in row.Next)
-                        if (--next.Waiting == 0) Ready(next);
+                    foreach (var (next, sameSender) in row.Next)
+                        if (!(skipped && sameSender) && --next.Waiting == 0) Ready(next);
             }
             selection(TransactionData.ProposalMilliseconds() - started);
         }
