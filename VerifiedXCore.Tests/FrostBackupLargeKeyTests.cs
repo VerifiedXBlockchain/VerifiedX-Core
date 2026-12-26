@@ -187,7 +187,8 @@ namespace VerifiedXCore.Tests
                 waited = SpinWait.SpinUntil(() => DbBackgroundWork.CloseRequested || closing.IsCompleted, TimeSpan.FromSeconds(5))
                     && !closing.IsCompleted && DbBackgroundWork.CloseRequested;
             }
-            await closing.WaitAsync(TimeSpan.FromSeconds(10));
+            try { await closing.WaitAsync(TimeSpan.FromSeconds(10)); }
+            finally { await closing; } // a slow close must still leave its scope before fixture teardown
             Assert.Equal(1, inside);
             Assert.True(waited);
             Assert.Equal(0, DbBackgroundWork.InsideForTests);
