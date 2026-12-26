@@ -138,6 +138,8 @@ namespace VerifiedXCore.Utilities
             // otherwise a pool kept full of free ones refuses every transfer rated below them (a transfer under 0.1 VFX).
             var paysFee = tx.Fee > 0M;
 
+            var poolNow = (stats.count, stats.sizeBytes, ArrivalMark);
+
             // A full pool that just had nothing to give up for this rating (or a better one) refuses at once:
             // otherwise every refused submission would pay for a whole-pool scan.
             if (!deadlineBound)
@@ -148,7 +150,7 @@ namespace VerifiedXCore.Utilities
                         return (false, canAdd.reason, none);
                 }
             }
-            else if (besideCount == 0 && NoRoomForDeadline(rating, paysFee, SizeOf(tx)))
+            else if (besideCount == 0 && NoRoomForDeadline(rating, paysFee, SizeOf(tx), poolNow))
                 return (false, canAdd.reason, none);
 
             var victims = PlanEviction(out var room,
@@ -171,7 +173,7 @@ namespace VerifiedXCore.Utilities
                     }
                 }
                 else if (besideCount == 0)
-                    lock (AdmissionStatsLock) _noRoomForDeadline[(rating, paysFee)] = (room, DateTime.UtcNow + AdmissionSizeCacheTtl);
+                    lock (AdmissionStatsLock) _noRoomForDeadline[(rating, paysFee)] = (room, poolNow, DateTime.UtcNow + AdmissionSizeCacheTtl);
                 return (false, canAdd.reason, none);
             }
 
@@ -183,16 +185,16 @@ namespace VerifiedXCore.Utilities
         /// The room a full pool just had to give a transaction with a deadline that it refused, all that such a one may displace gone:
         /// by rating and whether it pays a fee, which say what it may displace. Whatever its size, one no larger was looked for, so
         /// many of ever smaller sizes cost one read. One for each kind, so that two sent in turn do not take each other's place.
-        /// Under <see cref="AdmissionStatsLock"/>.
+        /// It says nothing once something has entered or left the pool: what may go can be another then. Under <see cref="AdmissionStatsLock"/>.
         /// </summary>
-        private static readonly Dictionary<(TransactionRating Rating, bool PaysFee), (long Room, DateTime UntilUtc)> _noRoomForDeadline = new();
+        private static readonly Dictionary<(TransactionRating Rating, bool PaysFee), (long Room, (int Count, long Bytes, long Arrivals) Pool, DateTime UntilUtc)> _noRoomForDeadline = new();
 
-        /// <summary>Whether a moment ago one that could displace no less was refused, and the room there was does not take this one: the pool is not read again for it.</summary>
-        private static bool NoRoomForDeadline(TransactionRating rating, bool paysFee, long bytes)
+        /// <summary>Whether a moment ago, of the same pool, one that could displace no less was refused, and the room there was does not take this one: the pool is not read again for it.</summary>
+        private static bool NoRoomForDeadline(TransactionRating rating, bool paysFee, long bytes, (int Count, long Bytes, long Arrivals) poolNow)
         {
             var now = DateTime.UtcNow;
             lock (AdmissionStatsLock)
-                return _noRoomForDeadline.Any(x => x.Value.UntilUtc > now && rating >= x.Key.Rating && (x.Key.PaysFee || !paysFee) && bytes > x.Value.Room);
+                return _noRoomForDeadline.Any(x => x.Value.UntilUtc > now && x.Value.Pool == poolNow && rating >= x.Key.Rating && (x.Key.PaysFee || !paysFee) && bytes > x.Value.Room);
         }
 
         private static void Evict(List<Transaction> victims)

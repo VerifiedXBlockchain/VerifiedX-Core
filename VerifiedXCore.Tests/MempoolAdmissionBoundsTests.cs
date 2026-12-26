@@ -477,7 +477,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A transaction with a deadline that a full pool has no room for is refused again without the pool being read again, also when
-        /// two kinds of them are sent in turn. One that could displace more is looked at, and enters when it finds room.
+        /// two kinds of them are sent in turn. One that could displace more is looked at, and enters when it finds room; so is the one
+        /// refused, once others have come into the pool.
         /// </summary>
         [Fact]
         public void ADeadlineBoundTransactionThatFindsNoRoom_IsRefusedAgainWithoutReadingThePool_AndOneThatCanMakeRoomEnters()
@@ -512,7 +513,13 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(Globals.MaxMempoolEntries, PoolCount());
 
                 Assert.Equal(1, ReadsFor(CallBack(TransactionRating.A), admitted: true));
-                Assert.Equal(0, ReadsFor(large, admitted: true)); // there is room now
+
+                // The pool is full again, with ordinary ones that may go for it: the refusal of a moment ago says nothing of this pool.
+                pool.InsertBulk(Enumerable.Range(0, Globals.MaxMempoolEntries - PoolCount()).Select(i => new Transaction
+                {
+                    Hash = $"refill{i}", FromAddress = "x", ToAddress = "y", Amount = 1M, Fee = 1M, Timestamp = i, TransactionType = TransactionType.TX, TransactionRating = TransactionRating.B,
+                }));
+                Assert.Equal(1, ReadsFor(large, admitted: true));
             }
             finally
             {
@@ -521,9 +528,11 @@ namespace VerifiedXCore.Tests
             }
         }
 
-        /// <summary>A pool full by its bytes, whose one entry that may go makes room for a small one: a large one is refused, each larger or a little smaller too, with one read, and the small one enters.</summary>
-        [Fact]
-        public void ADeadlineBoundTransactionLargerThanTheRoomThatCanBeMade_IsRefusedWithoutReadingThePoolForEachSize_AndOneThatFitsEnters()
+        /// <summary>A pool full by its bytes, whose one entry that may go makes room for a small one: a large one is refused, each larger or a little smaller too, with one read, and the small one enters. So does a larger one once another has left the pool, which by itself does not make room enough for it.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void ADeadlineBoundTransactionLargerThanTheRoomThatCanBeMade_IsRefusedWithoutReadingThePoolForEachSize_AndOneThatFitsEnters(bool oneLeaves)
         {
             var pool = TransactionData.GetPool();
             Transaction Waiting(string from, int bytes, TransactionType type = TransactionType.RESERVE, TransactionRating rating = TransactionRating.B) => new()
@@ -531,7 +540,7 @@ namespace VerifiedXCore.Tests
                 Id = LiteDB.ObjectId.NewObjectId(), Hash = $"waits-{from}", FromAddress = from, ToAddress = "y", Amount = 1M, Fee = 1M, Timestamp = 1, TransactionType = type, TransactionRating = rating,
                 Data = JsonConvert.SerializeObject(new { Function = "CallBack()", Hash = "other", Pad = new string('p', bytes) }),
             };
-            var filled = Enumerable.Range(0, 52).Select(i => Waiting($"owner{i}", 1_000_000)).Append(Waiting("payer", 2_000, TransactionType.TX, TransactionRating.D)).ToList();
+            var filled = Enumerable.Range(0, 52).Select(i => Waiting($"owner{i}", 1_000_000)).Append(Waiting("leaves", 3_000)).Append(Waiting("payer", 2_000, TransactionType.TX, TransactionRating.D)).ToList();
             var last = Waiting("last", 0);
             filled.Add(Waiting("last", (int)(Globals.MaxMempoolSizeBytes - filled.Append(last).Sum(MempoolEvictionUtility.CalculateTransactionSize))));
             pool.InsertBulk(filled);
@@ -554,7 +563,13 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(1, ReadsFor(5_000, admitted: false));
                 foreach (var size in new[] { 5_001, 4_999, 4_000, 3_000 })
                     Assert.Equal(0, ReadsFor(size, admitted: false));
-                Assert.Equal(1, ReadsFor(100, admitted: true));
+                if (!oneLeaves) Assert.Equal(1, ReadsFor(100, admitted: true));
+                else
+                {
+                    pool.DeleteMany(x => x.Hash == "waits-leaves");
+                    MempoolEvictionUtility.AdmissionSizeCacheTtl = TimeSpan.Zero; // the pool's bytes are counted anew
+                    Assert.Equal(1, ReadsFor(4_000, admitted: true));
+                }
             }
             finally
             {
