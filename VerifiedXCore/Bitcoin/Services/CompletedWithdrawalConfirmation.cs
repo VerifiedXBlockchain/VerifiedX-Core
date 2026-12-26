@@ -850,18 +850,24 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// The transaction with this txid from the first of up to <see cref="MaxServersPerLookup"/> distinct servers that
         /// returns a body hashing to it; null otherwise. Any other body is that server's failure, and it is put aside for it. Having
-        /// none is not: some servers do not send a very long one. Nothing is asked when the allowance is used up, but a look-up
-        /// that was begun goes on to the next server: a slow one that has nothing does not keep the others from being asked.
+        /// none is not: some servers do not send a very long one. Nor is it one of the three, or the same ones would be asked at every
+        /// check and no other ever. Nothing is asked when the allowance is used up, but a look-up that was begun goes on to the
+        /// next server, up to the third: a slow one that has nothing does not keep the others from being asked.
         /// </summary>
         private static async Task<NBitcoin.Transaction?> FetchTransactionAsync(string txid, Network network, LookupAllowance allowance)
         {
             if (!allowance.Another)
                 return null;
-            foreach (var server in ClientService.GetServerCandidates().Take(MaxServersPerLookup))
+            int asked = 0, withoutIt = 0;
+            foreach (var server in ClientService.GetServerCandidates())
             {
+                if (asked - withoutIt == MaxServersPerLookup || (asked >= MaxServersPerLookup && !allowance.Another))
+                    break;
+                asked++;
                 var (ok, tx) = await LookupAllowance.AskAsync(allowance, server, async c =>
                 {
                     var answer = await c.GetRawTx(txid);
+                    if (c.LastCallAnswered && !c.LastCallSucceeded) withoutIt++;
                     if (string.IsNullOrWhiteSpace(answer?.RawTx))
                         return null;
                     var body = NBitcoin.Transaction.Parse(answer.RawTx, network);
