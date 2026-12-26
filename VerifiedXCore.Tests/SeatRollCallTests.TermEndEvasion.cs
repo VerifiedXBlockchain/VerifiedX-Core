@@ -487,7 +487,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal((782, theirs[782].Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
         }
 
-        /// <summary>What is asked before a node goes over: distinct seats' own signatures, as many as ratify on any branch at least. A signer that is no seat here is not counted.</summary>
+        /// <summary>What is asked before a node goes over: distinct seats' own signatures, of a third of the seats and four at least. A signer that is no seat here is not counted.</summary>
         [Fact]
         public async Task BeforeANodeGoesOver_EnoughSeatsMustHaveSigned()
         {
@@ -522,6 +522,28 @@ namespace VerifiedXCore.Tests
                 }
             }
             finally { Globals.SlashBurnHeight = burns; }
+        }
+
+        /// <summary>
+        /// Two electors slashed on the electors' branch alone leave five there in a network of twelve seats, and four ratify. A node that does not
+        /// know of the slashes asks for no more than that, in a larger network for a third of its seats.
+        /// </summary>
+        [Theory]
+        [InlineData(12, 4, true)]
+        [InlineData(15, 5, true)]
+        [InlineData(16, 5, false)]
+        [InlineData(18, 5, false)]
+        public async Task ANodeAsksForNoMoreSignatures_ThanRatifyWhereSeatsWereSlashed(int seats, int signed, bool enough)
+        {
+            var (theirs, _, _) = await TwoBranches(781, 0, 2);
+            var set = ValidatorSeats.SetInForceAt(750)!;
+            set.Members = set.Members.Concat(Enumerable.Range(0, seats - set.Members.Count).Select(i => "xOther" + i)).OrderBy(a => a, StringComparer.Ordinal).ToList();
+            DbContext.DB_BtcAttest.GetCollection<SeatSetRow>(ValidatorSeats.SetsCollection).Upsert(set);
+            var signatures = theirs[782].MembershipRecord!.Signatures;
+            Assert.Equal(5, signatures.Count);
+            signatures.RemoveRange(signed, 5 - signed);
+            if (seats == 12) Assert.Equal(signed, VreeElection.RatifyNeed(seats - 5 - 2));
+            Assert.Equal(enough, VreeElection.SignedForItsParent(theirs[782], 750));
         }
 
         /// <summary>A pull with every seat on <paramref name="branch"/>.</summary>

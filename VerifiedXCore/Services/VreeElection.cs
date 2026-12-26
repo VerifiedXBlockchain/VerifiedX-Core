@@ -1230,10 +1230,10 @@ namespace VerifiedXCore.Services
         /// Whether enough seats signed the emergency election a block carries, for the block's own parent, which this chain need not
         /// hold. What a node judges before it goes over to the branch below such a block (TermEndService). Who exactly the electors are
         /// there that branch's own blocks say: whom its committee took out or let in, and who was slashed. So nothing is read
-        /// from this node's chain above <paramref name="shared"/>, a block both branches have, and the seats there are asked for less than
-        /// ratifies on any branch: three fifths of them less a whole committee, where two thirds of the electors ratify. That is
-        /// more than a third of all seats, so honest ones stood at that parent. The electors, the two thirds, whom the record seats
-        /// and who certified the block are judged with its parent in place, as for every block (<see cref="JudgeCarried"/>).
+        /// from this node's chain above <paramref name="shared"/>, a block both branches have, and a third of the seats there is asked for: fewer
+        /// than a third are dishonest, so an honest one stood at that parent. The two thirds of the electors that ratify are more, with room
+        /// for those slashed on that branch alone. The electors, the two thirds, whom the record seats and who certified the block are
+        /// judged with its parent in place, as for every block (<see cref="JudgeCarried"/>).
         /// </summary>
         internal static bool SignedForItsParent(Block block, long shared)
         {
@@ -1243,7 +1243,7 @@ namespace VerifiedXCore.Services
             if (CasterMembershipStore.FieldHoldingTheSeparator(r) != null || CasterMembershipStore.ComputeRecordHash(r) != r.RecordHash) return false;
             var seats = ValidatorSeats.SetInForceAt(shared)?.Members.Where(a => !SlashedBy(a, shared)).ToHashSet(StringComparer.Ordinal);
             if (seats == null || r.Signatures.Count > seats.Count) return false;
-            var needed = Math.Max(MinElectors, (3 * (seats.Count - RungSize) + 4) / 5);
+            var needed = Math.Max(MinElectors, (seats.Count + 2) / 3);
             // One that is no seat here may be an elector there, by a later set: it is not counted.
             var named = r.Signatures.Where(s => seats.Contains(s?.SignerAddress ?? "")).ToList();
             if (named.Count < needed || named.Select(s => s.SignerAddress).Distinct(StringComparer.Ordinal).Count() != named.Count) return false;
