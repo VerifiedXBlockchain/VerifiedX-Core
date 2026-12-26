@@ -73,6 +73,14 @@ namespace VerifiedXCore.Services
             return bits.All(b => b == 0) ? null : Convert.ToHexString(bits).ToLowerInvariant();
         }
 
+        /// <summary>The members of <paramref name="members"/> a list of <see cref="Encode"/> names: nobody for null, or a list over another set.</summary>
+        public static HashSet<string> Decode(IReadOnlyList<string> members, string? hex)
+        {
+            var named = new int[members.Count];
+            Count(hex, named);
+            return members.Where((_, i) => named[i] > 0).ToHashSet(StringComparer.Ordinal);
+        }
+
         /// <summary>
         /// What a registration or heartbeat of <paramref name="address"/> mined at <paramref name="height"/> says of the other
         /// seats, or null when it names nobody: it is outside every window, its sender is not in the set in force at the change
