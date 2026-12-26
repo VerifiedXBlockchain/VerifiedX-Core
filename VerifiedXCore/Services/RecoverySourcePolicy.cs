@@ -16,19 +16,51 @@ namespace VerifiedXCore.Services
     /// Allowed = peers that answered with the majority hash at the divergence probe.
     /// Quarantined = peers that answered with OUR (losing) hash. Quarantined peers are never used
     /// as a source while the policy is active; when an allow-list is set, only allowed peers are.
-    /// The policy is cleared by the recovery that set it (success or failure) — normal sync is untouched.
+    /// The policy is cleared by the recovery that set it (success or failure) and by no other (<see cref="Hold"/>) — normal
+    /// sync is untouched.
     /// </summary>
     public static class RecoverySourcePolicy
     {
         private static readonly ConcurrentDictionary<string, byte> _allowed = new();
         private static readonly ConcurrentDictionary<string, byte> _quarantined = new();
         private static volatile bool _active = false;
+        private static readonly object _sync = new();
+        private static Held? _held;
+
+        /// <summary>One recovery's sources, until it disposes them.</summary>
+        private sealed class Held : IDisposable
+        {
+            public void Dispose()
+            {
+                lock (_sync)
+                {
+                    if (!ReferenceEquals(_held, this)) return; // another recovery's are in force by now
+                    _held = null;
+                    Clear();
+                }
+            }
+        }
 
         public static bool IsActive => _active;
         public static int AllowedCount => _allowed.Count;
         public static int QuarantinedCount => _quarantined.Count;
 
-        public static void Set(IEnumerable<string> allowed, IEnumerable<string> quarantined)
+        /// <summary>
+        /// Puts a recovery's sources in force. Disposing what it returns takes back those and no others. Null while another
+        /// recovery's are in force: this one waits for a later turn. <paramref name="replace"/> is for the recovery that holds the
+        /// interlock (ForkRecoveryUtility), as no other takes blocks off this chain while it does.
+        /// </summary>
+        public static IDisposable? Hold(IEnumerable<string> allowed, IEnumerable<string> quarantined, bool replace = false)
+        {
+            lock (_sync)
+            {
+                if (_held != null && !replace) return null;
+                Set(allowed, quarantined);
+                return _held = new Held();
+            }
+        }
+
+        private static void Set(IEnumerable<string> allowed, IEnumerable<string> quarantined)
         {
             _allowed.Clear();
             _quarantined.Clear();
@@ -40,7 +72,7 @@ namespace VerifiedXCore.Services
             _active = _allowed.Count > 0 || _quarantined.Count > 0;
         }
 
-        public static void Clear()
+        private static void Clear()
         {
             _allowed.Clear();
             _quarantined.Clear();

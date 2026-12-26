@@ -427,9 +427,7 @@ namespace VerifiedXCore.Services
             if (tipHeight + 1 < Globals.FinalityEnforceHeight) return null;
             lock (CensorshipLock)
             {
-                // Read before the judging: what changes during it makes the next caller judge again. The record itself and not its hash:
-                // one put back after another was judged by is a new one here.
-                var on = (CacheTip.Current(), StateData.TimesTakenBack, StateData.StateAppliedThrough, tipHeight, CasterMembershipStore.GetCurrent(), SeatRollCallService.TakenBack);
+                var on = CensorshipStandsOn(tipHeight);
                 if (_censorship is { } known && known.On.Equals(on)) return known.Proof;
                 var proof = JudgeCensorship(tipHeight);
                 _censorship = new Censorship(on, proof);
@@ -437,9 +435,35 @@ namespace VerifiedXCore.Services
             }
         }
 
+        /// <summary>
+        /// This node's proof that the committee in office keeps finality standing still, whichever way, or null: the one above, or
+        /// checkpoints whose votes it held back or made the blocks for too fast (SeatRollCallService.CommitteeHoldsBackVotes). An elector
+        /// signs the early end of the committee's term on it (TermEnd); it takes no acknowledgement away.
+        /// </summary>
+        internal static string? CommitteeStopsFinality(long tipHeight)
+        {
+            if (CommitteeCensorsVotes(tipHeight) is { } proof) return proof;
+            if (tipHeight + 1 < Globals.FinalityEnforceHeight) return null;
+            lock (CensorshipLock)
+            {
+                var on = CensorshipStandsOn(tipHeight);
+                if (_hurry is { } known && known.On.Equals(on)) return known.Proof;
+                proof = SeatRollCallService.CommitteeHoldsBackVotes(tipHeight, orHurries: true);
+                _hurry = new Censorship(on, proof);
+                return proof;
+            }
+        }
+
+        /// <summary>
+        /// What an answer about the committee stands on. Read before the judging: what changes during it makes the next caller judge again. The
+        /// record itself and not its hash: one put back after another was judged by is a new one here.
+        /// </summary>
+        private static (CacheTip Tip, long StateTakenBack, long AppliedThrough, long TipHeight, CasterMembershipRecord? Record, long TakenBack) CensorshipStandsOn(long tipHeight) =>
+            (CacheTip.Current(), StateData.TimesTakenBack, StateData.StateAppliedThrough, tipHeight, CasterMembershipStore.GetCurrent(), SeatRollCallService.TakenBack);
+
         /// <summary>An answer of <see cref="CommitteeCensorsVotes"/>, and what it stands on.</summary>
         private sealed record Censorship((CacheTip Tip, long StateTakenBack, long AppliedThrough, long TipHeight, CasterMembershipRecord? Record, long TakenBack) On, string? Proof);
-        private static Censorship? _censorship;
+        private static Censorship? _censorship, _hurry;
         private static readonly object CensorshipLock = new();
 
         /// <summary><see cref="CommitteeCensorsVotes"/>, judged now.</summary>
@@ -531,7 +555,7 @@ namespace VerifiedXCore.Services
         /// <summary>Node-local: the tip at which this node first held an includable quorum for a target.</summary>
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<long, long> QuorumSeen = new();
 
-        internal static void ResetCensorshipForTests() { QuorumSeen.Clear(); _censorship = null; }
+        internal static void ResetCensorshipForTests() { QuorumSeen.Clear(); _censorship = _hurry = null; }
 
         /// <summary>The longest a node waits for a fresh block to be final: three checkpoints and the vote delay, with room.</summary>
         public static int WaitSeconds =>

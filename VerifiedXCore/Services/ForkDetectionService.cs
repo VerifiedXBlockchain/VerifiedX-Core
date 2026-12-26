@@ -203,29 +203,28 @@ namespace VerifiedXCore.Services
                 // hold our losing hash, so the P2P fallback fetch and the redownload only ever talk
                 // to the majority. Peers found serving a block that does not match their own hash are
                 // not sources either. Cleared on every exit below.
-                RecoverySourcePolicy.Set(verdict.MajorityPeers.Except(inconsistent).ToList(), verdict.AgreeingPeers.Concat(inconsistent).ToList());
-                try
+                using var sources = RecoverySourcePolicy.Hold(verdict.MajorityPeers.Except(inconsistent).ToList(), verdict.AgreeingPeers.Concat(inconsistent).ToList());
+                if (sources == null)
                 {
-                    await RecoverySourcePolicy.EnsureSourcesConnectedAsync();
-
-                    var localBlock = BlockchainData.GetBlockByHeight(divergenceHeight);
-                    var remoteHashAtDivergence = await GetPeerHashAtHeightAsync(majorityPeer, divergenceHeight);
-                    var remoteBlock = await ForkRecoveryUtility.FetchCommittedBlockAsync(majorityPeer, divergenceHeight);
-                    if (localBlock == null || remoteBlock == null || remoteBlock.Height != divergenceHeight
-                        || string.IsNullOrEmpty(remoteBlock.Hash) || remoteBlock.Hash != remoteHashAtDivergence)
-                    {
-                        inconsistent.Add(majorityPeer);
-                        LogUtility.Log($"[{caller}] FORK-RESOLVE: {majorityPeer} did not serve a block at divergence h={divergenceHeight} matching its hash {Short(remoteHashAtDivergence)} (got {Short(remoteBlock?.Hash)}); trying the next majority peer.", "ForkDetection");
-                        continue;
-                    }
-
-                    await ResolveWithBlocksAsync(caller, myTip, verdict, stalled, majorityPeer, divergenceHeight, depth, localBlock, remoteBlock);
+                    LastRecoveryResult = "another-recovery-running";
+                    LogUtility.Log($"[{caller}] FORK-RESOLVE: another recovery has its sources set; retrying in {ForkResolutionUtility.NextBackoffSeconds(_attempts)} s.", "ForkDetection");
                     return;
                 }
-                finally
+                await RecoverySourcePolicy.EnsureSourcesConnectedAsync();
+
+                var localBlock = BlockchainData.GetBlockByHeight(divergenceHeight);
+                var remoteHashAtDivergence = await GetPeerHashAtHeightAsync(majorityPeer, divergenceHeight);
+                var remoteBlock = await ForkRecoveryUtility.FetchCommittedBlockAsync(majorityPeer, divergenceHeight);
+                if (localBlock == null || remoteBlock == null || remoteBlock.Height != divergenceHeight
+                    || string.IsNullOrEmpty(remoteBlock.Hash) || remoteBlock.Hash != remoteHashAtDivergence)
                 {
-                    RecoverySourcePolicy.Clear();
+                    inconsistent.Add(majorityPeer);
+                    LogUtility.Log($"[{caller}] FORK-RESOLVE: {majorityPeer} did not serve a block at divergence h={divergenceHeight} matching its hash {Short(remoteHashAtDivergence)} (got {Short(remoteBlock?.Hash)}); trying the next majority peer.", "ForkDetection");
+                    continue;
                 }
+
+                await ResolveWithBlocksAsync(caller, myTip, verdict, stalled, majorityPeer, divergenceHeight, depth, localBlock, remoteBlock);
+                return;
             }
 
             ForkStatusText = "Unresolved";
@@ -364,6 +363,13 @@ namespace VerifiedXCore.Services
 
         private static bool EvaluateStall(Block myTip, long peerMaxHeight)
         {
+            // Peers ahead of a node that waits at the end of a term follow the committee it no longer follows: it is not
+            // behind, and the block that carries the election needs its producers.
+            if (TermEnd.Waiting)
+            {
+                if (IsStalled) MarkHealthy(myTip.Height);
+                return false;
+            }
             if (IsStalled)
                 return true;
             var stalledFor = (DateTime.UtcNow - _observedTipSinceUtc).TotalSeconds;

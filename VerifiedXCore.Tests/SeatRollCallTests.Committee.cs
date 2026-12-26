@@ -56,12 +56,12 @@ namespace VerifiedXCore.Tests
         };
 
         /// <summary>A membership record that puts these seats in office from a block on.</summary>
-        private static void PutInOffice(IEnumerable<Seat> members, long seq, long from, string changeType)
+        private static void PutInOffice(IEnumerable<Seat> members, long seq, long from, string changeType, Func<Seat, string>? ip = null)
         {
             var record = new CasterMembershipRecord
             {
                 RecordSeq = seq, EffectiveFromHeight = from, PrevRecordHash = "prev" + seq, ChangeType = changeType,
-                Casters = members.Select(s => new CasterInfo { Address = s.Address, PeerIP = "8.8.8.8", PublicKey = s.Pub }).OrderBy(c => c.Address, StringComparer.Ordinal).ToList(),
+                Casters = members.Select(s => new CasterInfo { Address = s.Address, PeerIP = ip?.Invoke(s) ?? "8.8.8.8", PublicKey = s.Pub }).OrderBy(c => c.Address, StringComparer.Ordinal).ToList(),
             };
             record.RecordHash = CasterMembershipStore.ComputeRecordHash(record);
             DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership").Upsert(record.RecordSeq, record);
@@ -118,6 +118,7 @@ namespace VerifiedXCore.Tests
                 var now = due.Where(d => d.At == h).Select(d => d.Vote).ToList();
                 _seconds += seconds?.Invoke(h) ?? 12;
                 await Apply(h, now.Count > 0 ? new[] { VotesTx(now, h) } : Array.Empty<Transaction>());
+                VreeElection.NoteArrival(h, _seconds);                                            // as the node does when it takes a block
                 atTip?.Invoke(h);
             }
             await FinalityVoteService.StepAsync();
@@ -150,7 +151,19 @@ namespace VerifiedXCore.Tests
             return VreeService.AnswerSignature(Globals.LastBlock.Height, 0);
         }
 
-        private static void NotBlamed(long tip) => Assert.Null(Finality.CommitteeCensorsVotes(tip));
+        /// <summary>The node holds no proof against the committee: it acknowledges it, and signs no early end of its term.</summary>
+        private static void NotBlamed(long tip)
+        {
+            Assert.Null(Finality.CommitteeCensorsVotes(tip));
+            Assert.Null(Finality.CommitteeStopsFinality(tip));
+        }
+
+        /// <summary>
+        /// For a node that was behind three times or more while finality stood still, and took the blocks it had missed a second each. It
+        /// acknowledges the committee. It would sign the early end of the term, as blocks that come so fast are what a committee
+        /// makes that leaves no time for votes: it is wrong alone, and two thirds of the electors must agree.
+        /// </summary>
+        private static void StillAcknowledged(long tip) => Assert.Null(Finality.CommitteeCensorsVotes(tip));
 
         /// <summary>
         /// The committee justifies checkpoint after checkpoint and lets none become final. Within twelve checkpoints a validator that
@@ -384,13 +397,13 @@ namespace VerifiedXCore.Tests
             await NetworkWithCommittee();
             var cut = _seats.Skip(5).Select(s => s.Address).ToHashSet();
             static bool Behind(long tip) => FinalityVoteService.TargetEpochAt(tip) is var t && t % 2 == 1 && tip > Opens(t);
-            await RunCommittee(Opens(74), _ => _seats, (target, votes, tip) => votes.Where(v => target % 2 == 0 || !cut.Contains(v.Vote.Voter)).Select(v => (v, tip + 2)), NotBlamed,
+            await RunCommittee(Opens(74), _ => _seats, (target, votes, tip) => votes.Where(v => target % 2 == 0 || !cut.Contains(v.Vote.Voter)).Select(v => (v, tip + 2)), StillAcknowledged,
                 noTurn: tip => Behind(tip) && FinalityVoteService.TargetEpochAt(tip - 6) != FinalityVoteService.TargetEpochAt(tip), seconds: h => Behind(h - 1) ? 1 : 12);
             var tip = Globals.LastBlock;
             Globals.LastBlock = BlockchainData.GetBlockByHeight(Opens(67) - 1)!;                  // for one look of its loop
             await FinalityVoteService.StepAsync();
             Globals.LastBlock = tip;
-            await RunCommittee(tip.Height + 2, _ => _seats.Take(0), Honest, NotBlamed);
+            await RunCommittee(tip.Height + 2, _ => _seats.Take(0), Honest, StillAcknowledged);
         }
 
         /// <summary>
@@ -468,7 +481,7 @@ namespace VerifiedXCore.Tests
             await NetworkWithCommittee();
             var cut = _seats.Skip(5).Select(s => s.Address).ToHashSet();
             static bool Behind(long tip) => FinalityVoteService.TargetEpochAt(tip) is var t && t % 2 == 1 && tip > Opens(t);
-            await RunCommittee(Opens(90), _ => _seats, (target, votes, tip) => votes.Where(v => target % 2 == 0 || !cut.Contains(v.Vote.Voter)).Select(v => (v, tip + 2)), NotBlamed,
+            await RunCommittee(Opens(90), _ => _seats, (target, votes, tip) => votes.Where(v => target % 2 == 0 || !cut.Contains(v.Vote.Voter)).Select(v => (v, tip + 2)), StillAcknowledged,
                 noTurn: tip => Behind(tip) && !(turnWhileCatchingUp && FinalityVoteService.TargetEpochAt(tip - 6) == FinalityVoteService.TargetEpochAt(tip)), seconds: h => Behind(h - 1) ? 1 : 12);
             Assert.Equal(61, Finality.LastFinal()!.Epoch);
         }

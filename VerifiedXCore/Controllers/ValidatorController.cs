@@ -1793,6 +1793,33 @@ namespace VerifiedXCore.Controllers
         public ActionResult<string> GetElectionSignature(long height, int rung, [FromQuery] string? replaced = null) =>
             Ok(JsonConvert.SerializeObject(VreeService.AnswerSignature(height, rung, replaced)));
 
+        /// <summary>An elector that collects the end of the committee's term asks for this validator's signature. A read: what it signs is the same for every asker.</summary>
+        [HttpGet]
+        [Route("GetTermEndSignature/{checkpoint}")]
+        public ActionResult<string> GetTermEndSignature(long checkpoint) =>
+            Ok(JsonConvert.SerializeObject(TermEndService.AnswerSignature(checkpoint)));
+
+        /// <summary>The order this node holds that ends a committee's term above a height, or "0".</summary>
+        [HttpGet]
+        [Route("GetTermEnd/{above}")]
+        public ActionResult<string> GetTermEnd(long above) =>
+            Ok(TermEndService.Serve(above) is { } order ? JsonConvert.SerializeObject(order) : "0");
+
+        /// <summary>The first block above a height that carried an election on this node's chain, or 0: a node that holds an order asks where it was answered.</summary>
+        [HttpGet]
+        [Route("GetElectionAbove/{height}")]
+        public ActionResult<string> GetElectionAbove(long height) => Ok((TermEnd.ElectionAbove(height) ?? 0).ToString());
+
+        /// <summary>An order that ends the committee's term, sent by whoever collected it. Kept when two thirds of the electors signed it.</summary>
+        [HttpPost]
+        [Route("AnnounceTermEnd")]
+        public ActionResult<string> AnnounceTermEnd([FromBody] TermEndOrder? order)
+        {
+            if (order == null) return BadRequest();
+            var refusal = TermEndService.Take(order);
+            return refusal == null || refusal == "known" ? Ok(refusal ?? "kept") : Conflict(refusal);
+        }
+
         /// <summary>A caster's certified tip. The acknowledgement says this validator verified it and does not sign an election against it.</summary>
         [HttpPost]
         [Route("ProbeTip")]

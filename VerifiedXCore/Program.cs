@@ -770,6 +770,9 @@ namespace VerifiedXCore
             // Finality (from FinalityVoteHeight): seats vote on checkpoints; casters gather the votes into blocks.
             _ = Task.Run(Services.FinalityVoteService.VoteLoop);
 
+            // The early end of a committee's term (from EarlyTermEndHeight): every node follows it, the electors sign it.
+            _ = Task.Run(Services.TermEndService.RunAsync);
+
             // V2 Bridge: Caster consensus for burn exits
             _ = Task.Run(() => Bitcoin.Services.BurnExitConsensusService.ConsensusLoop(CancellationToken.None));
 
@@ -1233,10 +1236,10 @@ namespace VerifiedXCore
                     _ = ChainProgressWatchdog.TickAsync("Program.BlockHeightCheck");
 
                     // Lag is measured against a height at least two peers report, not the highest one peer claims.
-                    var MaxHeight = Math.Max(Globals.LastBlock.Height, P2PClient.NetworkHeight(Globals.Nodes.Values.Select(x => x.NodeHeight)));
+                    var behindBelow = P2PClient.BehindBelow(Globals.Nodes.Values.Select(x => x.NodeHeight));
                     foreach (var node in Globals.Nodes.Values)
                     {
-                        if (node.NodeHeight < MaxHeight - 3)
+                        if (node.NodeHeight < behindBelow)
                         {
                             // CHURN-FIX: remember the eviction so ConnectToPeers does not re-dial this
                             // same lagging node 10 seconds later (a -1 height means the probe failed,
