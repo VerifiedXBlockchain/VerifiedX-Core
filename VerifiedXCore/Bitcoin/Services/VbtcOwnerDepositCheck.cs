@@ -96,6 +96,9 @@ namespace VerifiedXCore.Bitcoin.Services
 
         public Task<DepositHistory?> GetAsync(LookupAllowance? allowance = null) => _asked ??= DepositBalanceLookup.GetHistoryAsync(_address, _bypassCache, allowance, _exclude);
 
+        /// <summary>All that this look goes by was said after this time, or was kept until then. It holds for a server that was not put back since.</summary>
+        internal DateTime BegunUtc { get; } = DateTime.UtcNow;
+
         /// <summary>The history a server gave for this look. Null when none was needed, or none was given.</summary>
         public DepositHistory? Used => _asked is { IsCompletedSuccessfully: true } asked && asked.Result is { Server.Length: > 0 } given ? given : null;
 
@@ -264,11 +267,14 @@ namespace VerifiedXCore.Bitcoin.Services
                 var counts = first != null || mayHaveLeft > 0M;
                 var asked = history.BalanceAsync(first, counts ? LookupAllowance.OfACheck(pass, depositAddress) : null);
                 var balance = await (share?.NotCounting(asked) ?? asked);
+                // In that of a server that was put back meanwhile are the coins again that count as gone.
+                if (history.Of != null && balance.Server is { } server && CompletedWithdrawalConfirmation.PutBackSince(server, history.BegunUtc))
+                    balance = DepositBalanceAnswer.NoAnswer();
                 if (mayHaveLeft > 0M && balance.Answered && history.Used is { } used && DepositBalanceLookup.IsSteady(depositAddress, balance, used))
                     mayHaveLeft = 0M;
                 if (balance.Answered || same != null || history.Of == null || tries == MostTries)
                     return new DepositReading(balance, notCounted.Value, same == null && history.Of != null, mayHaveLeft);
-                not.AddRange(history.Of.Keys); // they give no balance: another is asked for it and for what goes with it
+                not.AddRange(history.Of.Keys); // they give no balance that goes with it: another is asked for it and for what goes with it
             }
         }
 

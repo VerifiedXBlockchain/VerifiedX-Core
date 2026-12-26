@@ -328,7 +328,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 of[given.Server] = given.AtUtc;
                 CountAsThere(gone.Where(w => given.Heights.GetValueOrDefault(w.Txid) < 1));
                 foreach (var (txid, _) in gone)
-                    Found(given.Server, txid, given.AtUtc, given.Heights.GetValueOrDefault(txid) is var height and > 0 ? Math.Max(1, (given.TipHeight ?? 0) - height + 1) : 0);
+                    Found(given.Server, txid, given.AtUtc, given.Heights.GetValueOrDefault(txid) is var height and > 0 ? Math.Max(1, (given.TipHeight ?? 0) - height + 1) : 0, check.History.BegunUtc);
             }
             (check.History.MayHaveLeft, check.History.Of) = (mayHaveLeft, of.Count > 0 ? of : null);
             return notCounted;
@@ -342,7 +342,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// A server says its last block. False when that is further back than its blocks are ever reorganised: it was put back to an earlier state, and what was found
-        /// in its blocks, or is in the histories it gave, is not in them any more.
+        /// in its blocks, or is in the histories it gave, is not in them any more (<see cref="PutBackSince"/>).
         /// </summary>
         internal static bool SaidLastBlock(string server, int height)
         {
@@ -358,22 +358,24 @@ namespace VerifiedXCore.Bitcoin.Services
                     blocks.Highest = Math.Max(blocks.Highest, height);
                     return true;
                 }
-                (blocks.Highest, blocks.PutBackUtc) = (height, DateTime.UtcNow);
                 blocks.Withdrawals.Clear();
+                (blocks.Highest, blocks.PutBackUtc) = (height, DateTime.UtcNow);
+                return false;
             }
-            DepositBalanceLookup.ForgetHistoriesOf(server);
-            return false;
         }
 
+        /// <summary>Whether it was noticed after this time that a server was put back to an earlier state. Then nothing it said until then goes with a balance it gives.</summary>
+        internal static bool PutBackSince(string server, DateTime utc) => _blocksOf.GetValueOrDefault(server) is { } blocks && blocks.PutBackUtc > utc;
+
         /// <summary>
-        /// Remembers what was found in a server's blocks (<see cref="Blocks"/>), unless it was put back since. One that is deep keeps its first time: the balances
-        /// since then are without it.
+        /// Remembers what was found in a server's blocks (<see cref="Blocks"/>), unless it was put back since the look at the vault began. One that is deep keeps its
+        /// first time: the balances since then are without it.
         /// </summary>
-        internal static void Found(string server, string txid, DateTime atUtc, int confirmations)
+        internal static void Found(string server, string txid, DateTime atUtc, int confirmations, DateTime begunUtc)
         {
             var blocks = _blocksOf.GetOrAdd(server, _ => new());
             lock (blocks)
-                if (atUtc >= blocks.PutBackUtc)
+                if (begunUtc >= blocks.PutBackUtc)
                     blocks.Withdrawals.AddOrUpdate(HashOf(txid), (atUtc, confirmations), (_, known) =>
                         known.AtUtc > atUtc || Math.Min(known.Confirmations, confirmations) >= CacheAfterConfirmations ? known : (atUtc, confirmations));
         }
@@ -393,7 +395,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     return most;
                 if (!check.Allowance.Another)
                     return null;
-                if (!await most.AskNextAsync(check.Allowance).ConfigureAwait(false))
+                if (!await most.AskNextAsync(check).ConfigureAwait(false))
                     servers.Remove(most);
             }
             return null;
@@ -430,13 +432,13 @@ namespace VerifiedXCore.Bitcoin.Services
             }
 
             /// <summary>Asks it about the next one. False when it does not answer.</summary>
-            public async Task<bool> AskNextAsync(LookupAllowance allowance)
+            public async Task<bool> AskNextAsync(Check check)
             {
                 var txid = _notAsked.Peek();
-                if (await ConfirmationsAsync(txid, allowance).ConfigureAwait(false) is not { } confirmations)
+                if (await ConfirmationsAsync(txid, check.Allowance).ConfigureAwait(false) is not { } confirmations)
                     return false;
                 var now = DateTime.UtcNow;
-                Found(Server.Label, txid, now, confirmations);
+                Found(Server.Label, txid, now, confirmations, check.History.BegunUtc);
                 Take(_notAsked.Dequeue(), now, confirmations);
                 return true;
             }

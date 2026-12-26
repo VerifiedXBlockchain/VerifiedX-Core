@@ -285,6 +285,82 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// It is put back, and the look at the heights notices that, while a check is under way that goes by what it said before: by a history that is on its way or was
+        /// there, or by what it said of one withdrawal until it is asked about the next. The owner is not given the coin twice, by this check or the next.
+        /// </summary>
+        [Theory]
+        [InlineData("blockchain.scripthash.get_history")]
+        [InlineData("blockchain.transaction.get")]
+        [InlineData("blockchain.headers.subscribe")]
+        [InlineData("blockchain.transaction.get_merkle")]
+        public async Task PutBackWhileACheckIsUnderWay_GivesNoCoinTwice(string answered)
+        {
+            var (first, later) = (Withdrawal(10, 10), Withdrawal(1, 100));
+            Completed(first);
+            (_server.Balance, _server.NoHistory) = (90_000_000, answered is "blockchain.headers.subscribe" or "blockchain.transaction.get_merkle");
+            await Probe(_server);
+            if (answered == "blockchain.headers.subscribe")
+            {
+                Assert.Equal(Left, await OwnerNeeds(0.9M, _vault)); // the first is known to be deep there, and the check begins before anybody has noticed
+                PutBack();
+            }
+            Completed(later);
+            if (answered != "blockchain.headers.subscribe") _server.Balance = 89_000_000;
+            _server.AfterAnswer = method =>
+            {
+                if (method != answered) return;
+                _server.AfterAnswer = null;
+                PutBack();
+                Probe(_server).Wait();
+            };
+            HalfAMinuteLater();
+            for (var i = 0; i < 3; i++)
+            {
+                Assert.Equal(NotVerified, await OwnerNeeds(0.95M, _vault));
+                Assert.Null(_server.AfterAnswer);
+            }
+            Assert.Equal(new OwnerDepositCheck(OwnerDepositStatus.Checked, 0.89M), await OwnerNeeds(0.89M, _vault));
+
+            void PutBack()
+            {
+                (_server.Tip, _server.Balance) = (980, 99_000_000);
+                _server.Confirm(first.Txid, 0);
+                _server.Confirm(later.Txid, 80);
+            }
+        }
+
+        /// <summary>
+        /// A pass that fills a block looks at a vault once for all of its transactions. At the first of them the withdrawal could not be read; before the next the server is put
+        /// back. Its history from before does not go with its balance from after: the pass asks another, or leaves the transaction for a later block.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task PutBackBetweenTwoTransactionsOfAPass_GivesNoCoinTwice(bool alone)
+        {
+            var withdrawal = Withdrawal(10, 10);
+            Completed(withdrawal);
+            _server.Balance = 90_000_000;
+            using var other = new BitcoinServer(_server);
+            var all = alone ? new[] { _server } : new[] { _server, other };
+            Use(all);
+            await Probe(all);
+            using (ElectrumCheckScope.Enter(ElectrumCheckMode.BlockProposal))
+            {
+                foreach (var server in all) server.Body = _ => null;
+                Assert.Equal(NotVerified, await OwnerNeeds(0.9M, _vault));
+                Assert.Equal((1, 0), (_server.Histories, _server.Balances));
+                foreach (var server in all) server.Body = null;
+                (_server.Tip, _server.Balance) = (980, 100_000_000);
+                _server.Confirm(withdrawal.Txid, 0);
+                await Probe(all);
+                Assert.Equal(NotVerified, await OwnerNeeds(0.95M, _vault));
+                Assert.Equal(alone ? NotVerified : Left, await OwnerNeeds(0.9M, _vault));
+            }
+            Assert.Equal(Left, await OwnerNeeds(0.9M, _vault)); // (the coin is in the vault there, and counts as such)
+        }
+
         /// <summary>One look serves several transactions. When a withdrawal is found gone in between, the balance it has from before that is asked for again.</summary>
         [Fact]
         public async Task ABalanceOfTheSameLook_FromBeforeTheWithdrawalWasFound_IsAskedForAgain()

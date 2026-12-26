@@ -166,7 +166,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         /// The transactions of an address from the best server that gives them, remembered as long as a balance is. Null when none does:
         /// a server gives no history that is longer than it allows (500 transactions with some, 10,000 or more with most). One is asked
         /// after the other: a history can be long, and of several at once all but the first would be read for nothing. A second
-        /// opinion (asked for anew, without a server) is not remembered.
+        /// opinion (asked for anew, without a server) is not remembered, nor is one of a server that was put back to an earlier state since it was asked.
         /// </summary>
         /// <param name="allowance">What each question counts in. When it is used up nobody else is asked: <see cref="DepositHistory.NoAnswer"/>.</param>
         /// <param name="exclude">Labels of servers not to ask.</param>
@@ -178,7 +178,8 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             var candidates = ElectrumServerPool.GetCandidates().Where(s => !exclude.Contains(s.Label)).ToList();
             if (!bypassCache)
                 lock (_histories)
-                    if (_histories.TryGetValue(address, out var kept) && IsRecent(kept.AtUtc) && candidates.Any(s => s.Label == kept.Server))
+                    if (_histories.TryGetValue(address, out var kept) && IsRecent(kept.AtUtc) && candidates.Any(s => s.Label == kept.Server)
+                        && !CompletedWithdrawalConfirmation.PutBackSince(kept.Server, kept.AtUtc))
                         return kept;
 
             lock (_histories)
@@ -189,7 +190,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             {
                 if (silent == MostSilent || allowance is { Another: false })
                     return DepositHistory.NoAnswer;
-                var (bytes, heard, from) = (0, false, Environment.TickCount64);
+                var (bytes, heard, from, askedAt) = (0, false, Environment.TickCount64, DateTime.UtcNow);
                 var (ok, rows) = await ElectrumServerPool.AttemptAsync(server, async c =>
                 {
                     try { return await c.GetHistory(destination); }
@@ -197,7 +198,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                 });
                 allowance?.TookAHistory(bytes, Environment.TickCount64 - from);
                 if (ok)
-                    return Keep(address, server, rows, remember: !bypassCache || exclude.Length == 0);
+                    return Keep(address, server, rows, remember: (!bypassCache || exclude.Length == 0) && !CompletedWithdrawalConfirmation.PutBackSince(server.Label, askedAt));
                 Refused(address, server.Label);
                 if (!heard) silent++; // it did not say no, nor begin one that is longer than is read here
             }
@@ -225,14 +226,6 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                 _histories[address] = history;
             }
             return history;
-        }
-
-        /// <summary>For a server that was put back to an earlier state: the histories it gave before are not of the blocks it has.</summary>
-        internal static void ForgetHistoriesOf(string server)
-        {
-            lock (_histories)
-                foreach (var address in _histories.Where(h => h.Value.Server == server).Select(h => h.Key).ToList())
-                    _histories.Remove(address);
         }
 
         private static void Refused(string address, string server)
