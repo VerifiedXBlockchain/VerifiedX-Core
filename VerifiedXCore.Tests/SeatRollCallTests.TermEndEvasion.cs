@@ -562,8 +562,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The seat that takes this node over needs a while for each block, or gives it another one at each height. It is the only one this node takes
-        /// blocks from meanwhile, so it is left after two minutes, and the next seat goes on from the height reached. What is left of the ten
-        /// minutes in which no other election takes the node back is time enough to elect, also after the way down.
+        /// blocks from meanwhile, so it is left after two minutes, and the next seat goes on from the height reached. What one seat leaves of the
+        /// ten minutes in which no other election takes the node back is time enough to elect, also after the way down.
         /// </summary>
         [Fact]
         public async Task ASeatThatIsSlowOnTheWayUp_IsLeftAfterTwoMinutes()

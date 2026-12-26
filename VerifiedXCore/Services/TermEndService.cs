@@ -42,8 +42,8 @@ namespace VerifiedXCore.Services
         private const int BranchSeconds = 60;
         /// <summary>
         /// How long one seat may be the only one this node takes blocks from. Then its other sources are back, and the next seat goes on from
-        /// the height reached. With the way down it leaves a node more than <see cref="VreeElection.ElectSeconds"/> of <see cref="BackAgainSeconds"/>
-        /// to stand still and elect. (Tests lower it.)
+        /// the height reached. One seat, its way down counted, so leaves a node more than <see cref="VreeElection.ElectSeconds"/> of
+        /// <see cref="BackAgainSeconds"/> to stand still and elect; several in a row may leave it less. (Tests lower it.)
         /// </summary>
         internal static long HeldSeconds = 120;
 
