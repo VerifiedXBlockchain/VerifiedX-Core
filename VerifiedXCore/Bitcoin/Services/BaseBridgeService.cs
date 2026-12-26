@@ -39,10 +39,11 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// Every address Core itself has written into a new config.txt on a test network. A test network's contract was replaced several times,
         /// and a devnet node's file is written before the network's name is in it. So on a test network one of these is not the operator's choice.
+        /// Each is written out here, the present ones too, so that it stays when the constant above names another.
         /// </summary>
         private static readonly HashSet<string> WrittenOnTestNetworks = new(StringComparer.OrdinalIgnoreCase)
         {
-            TestnetContract, DevnetContract,
+            "0xF683163F8B1f7EC5bE070D9ad949C252Fb9ADfBc", "0xcb19DFF4Fa8B0B02D5551B2DB801f8814b976D0D",
             "0x0000000000000000000000000000000000000000", "0xd2bB4BdA89A23c63eaaD464F15658845a2114Ffa",
             "0x1154DDB476A38c01A389E1324121E15Df6703D19", "0x3669EE313f9Aa14b9eBb787DfdB0E97Ca67A0510",
             "0x08f21A694e3Bd1daBC3Ba26Ef8177A410Be6f562", "0x9B067738b2Dd3ECC9A315ACf6a1701196888eE19",
