@@ -86,6 +86,67 @@ namespace VerifiedXCore.Tests
             Assert.InRange(VBTCValidatorRegistry.BlocksReadOnThisThread - before, 9, 10);    // the new 33..41 (and 32, to see it follows)
         }
 
+        /// <summary>The list of who is active now is another one when another block takes the last one's place at its height.</summary>
+        [Fact]
+        public void TheActiveValidators_AreReadAgain_WhenAnotherBlockTakesTheTipsPlace()
+        {
+            var (last, synced) = (Globals.LastBlock, Globals.IsChainSynced);
+            try
+            {
+                var (first, other) = (NewKey(), NewKey());
+                Chain(0, 9, "a", _ => null);
+                Chain(10, 10, "a", h => Validator(TransactionType.VBTC_V2_VALIDATOR_REGISTER, first, h));
+                (Globals.IsChainSynced, Globals.LastBlock) = (true, BlockchainData.GetBlockByHeight(10)!);
+                VBTCValidatorRegistry.InvalidateCache();
+                Assert.Equal(first.Address, Assert.Single(VBTCValidatorRegistry.GetActiveValidators()).ValidatorAddress);
+                Assert.Same(VBTCValidatorRegistry.GetActiveValidators(), VBTCValidatorRegistry.GetActiveValidators());
+
+                BlockchainData.GetBlocks().DeleteMany(b => b.Height == 10);
+                Chain(10, 10, "b", h => Validator(TransactionType.VBTC_V2_VALIDATOR_REGISTER, other, h));
+                Globals.LastBlock = BlockchainData.GetBlockByHeight(10)!;
+                Assert.Equal(other.Address, Assert.Single(VBTCValidatorRegistry.GetActiveValidators()).ValidatorAddress);
+                Assert.Null(VBTCValidatorRegistry.GetValidator(first.Address));
+            }
+            finally
+            {
+                (Globals.LastBlock, Globals.IsChainSynced) = (last, synced);
+                VBTCValidatorRegistry.InvalidateCache();
+            }
+        }
+
+        /// <summary>
+        /// Whether a signer's checks count as a bonded validator's is read again when another block takes the last one's place, and once more
+        /// when a block's state is applied: it is the tip before that.
+        /// </summary>
+        [Fact]
+        public void ASignersStake_IsReadAgain_WhenAnotherBlockTakesTheTipsPlace_AndOnceTheTipsStateIsApplied()
+        {
+            var last = Globals.LastBlock;
+            try
+            {
+                var signer = NewKey().Address;
+                void Holds(decimal balance)
+                {
+                    StateData.GetAccountStateTrei().DeleteMany(a => a.Key == signer);
+                    StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = signer, Balance = balance, Nonce = 0 });
+                }
+                Holds(5_000M);
+                Globals.LastBlock = new Block { Height = 10, Hash = "one" };
+                Assert.True(VerifiedXCore.Bitcoin.FROST.FrostSignatureChecks.Bonded(signer));
+                Holds(1M);
+                Assert.True(VerifiedXCore.Bitcoin.FROST.FrostSignatureChecks.Bonded(signer));         // read once for each state
+                Globals.LastBlock = new Block { Height = 10, Hash = "another" };
+                Assert.False(VerifiedXCore.Bitcoin.FROST.FrostSignatureChecks.Bonded(signer));
+
+                Globals.LastBlock = new Block { Height = 11, Hash = "next" };
+                Assert.False(VerifiedXCore.Bitcoin.FROST.FrostSignatureChecks.Bonded(signer));
+                Holds(5_000M);
+                CacheTip.StateApplied();                                                             // as BlockValidatorService does then
+                Assert.True(VerifiedXCore.Bitcoin.FROST.FrostSignatureChecks.Bonded(signer));
+            }
+            finally { Globals.LastBlock = last; }
+        }
+
         /// <summary>
         /// Each kept validator transaction is read (parsed) once: the scan at the next height reads only the new block's, a
         /// rewritten tail is read again, and what the scans give is the same as reading every transaction afresh, on both

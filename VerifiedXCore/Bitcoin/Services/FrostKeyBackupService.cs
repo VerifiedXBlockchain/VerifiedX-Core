@@ -1357,26 +1357,26 @@ namespace VerifiedXCore.Bitcoin.Services
         /// the chain records is never deleted. Nor is one of a key the chain may yet record: a re-key's ceremony, whose id begins as the chain
         /// fixed it for the successor of a vault's key (<see cref="VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.SuccessorHexes"/>), or a key
         /// recorded in a block a rewind removed (<see cref="VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.HeldKeys"/>). Only on a node synced with the chain, whose vault keys can be read. The contracts' text is
-        /// read only when there is a share to delete, a step at a time with a rest after each. While the vaults' keys are still being read
+        /// read only when there is a share to delete, a step at a time with a rest after each, for <see cref="MostTextMs"/> at most: the next
+        /// run goes on from there (<see cref="_textPass"/>). While the vaults' keys are still being read
         /// (contracts made since they were last asked for) it asks again every <paramref name="askAgainMs"/>. Returns how many ids' shares were deleted.
         /// </summary>
         internal static async Task<int> DeleteAbandonedKeyPackagesAsync(long nowSeconds, int askAgainMs = 5_000)
         {
-            VerifiedXCore.Bitcoin.FROST.VaultKeys? vaults = null;
-            VerifiedXCore.Bitcoin.FROST.KeysNamedOnChain? named = null;
             int? Step()
             {
-                if (named == null)
+                if (_textPass is not { } pass)
                 {
-                    var abandoned = AbandonedShares(nowSeconds, out vaults);
+                    var abandoned = AbandonedShares(nowSeconds, out var vaults);
                     if (abandoned.Count == 0) return 0;
-                    named = new(abandoned.SelectMany(share => share.GroupKeys));
+                    _textPass = pass = (new(abandoned.SelectMany(share => share.GroupKeys)), vaults!);
                 }
+                var named = pass.Named;
                 if (!named.Step()) return null;
                 var stillAbandoned = AbandonedShares(nowSeconds, out _); // asked again: a vault or a key can have come since
                 if (!named.Step()) return null; // and the text of those that came is read before anything is deleted
-                try { vaults!.SameState(); }
-                catch { named = null; throw; } // taken back or emptied meanwhile, so not every contract was read: gone over again from the first
+                _textPass = null;
+                pass.Vaults.SameState(); // after the last list: throws when the state was taken back or emptied since it began, so not every contract was read
                 var deleted = 0;
                 foreach (var share in stillAbandoned)
                 {
@@ -1388,6 +1388,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 return deleted;
             }
 
+            long? textUntil = null;
             for (var waits = 0; ;)
             {
                 try
@@ -1395,6 +1396,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     int? deleted = null;
                     if (!DbBackgroundWork.Run(() => deleted = Step())) return 0;
                     if (deleted != null) return deleted.Value;
+                    var now = VerifiedXCore.Bitcoin.FROST.VaultKeyDirectory.ClockMs();
+                    if (now >= (textUntil ??= now + MostTextMs)) return 0;
                     await Task.Delay(VerifiedXCore.Bitcoin.FROST.VaultKeyDirectory.RestFactor * VerifiedXCore.Bitcoin.FROST.VaultKeyDirectory.StepMs);
                 }
                 catch (VerifiedXCore.Bitcoin.FROST.VaultKeyDirectory.NotReadYetException) when (waits++ < MostWaitsForVaultKeys) { await Task.Delay(askAgainMs); }
@@ -1408,6 +1411,18 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>How often <see cref="DeleteAbandonedKeyPackagesAsync"/> asks again while the vaults' keys are still being read: for an hour.</summary>
         private const int MostWaitsForVaultKeys = 720;
+
+        /// <summary>
+        /// How long one run of <see cref="DeleteAbandonedKeyPackagesAsync"/> goes on with the contracts' text, its rests included: the clean-up
+        /// of the peers' backups comes after it.
+        /// </summary>
+        internal const int MostTextMs = 3_600_000;
+
+        /// <summary>
+        /// How far <see cref="DeleteAbandonedKeyPackagesAsync"/> is with the contracts' text, for the shares there were to delete as it began, and
+        /// the vaults read then; null once it has read all of it. A share that became one to delete since is looked for from the next beginning on.
+        /// </summary>
+        private static (VerifiedXCore.Bitcoin.FROST.KeysNamedOnChain Named, VerifiedXCore.Bitcoin.FROST.VaultKeys Vaults)? _textPass;
 
         /// <summary>
         /// The ids whose shares are old enough and are of no key the chain is known to have a vault by, with their group keys: those
@@ -1471,7 +1486,7 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>
-        /// Periodic cleanup loop. Runs every 24 hours to remove backups for validators
+        /// Periodic cleanup loop. Runs every 24 hours (<see cref="UntilNextCleanUp"/>) to remove backups for validators
         /// no longer in the active set, preventing unbounded storage growth.
         /// </summary>
         public static async Task StaleBackupCleanupLoop()
@@ -1511,9 +1526,15 @@ namespace VerifiedXCore.Bitcoin.Services
                         "FrostKeyBackupService.StaleBackupCleanupLoop");
                 }
 
-                await Task.Delay(TimeSpan.FromHours(24));
+                await Task.Delay(UntilNextCleanUp);
             }
         }
+
+        /// <summary>
+        /// How long <see cref="StaleBackupCleanupLoop"/> waits after a run: a day, and ten minutes while the contracts' text is not read to the end,
+        /// so that contracts made meanwhile do not keep the end away.
+        /// </summary>
+        internal static TimeSpan UntilNextCleanUp => _textPass == null ? TimeSpan.FromHours(24) : TimeSpan.FromMinutes(10);
 
         #endregion
 

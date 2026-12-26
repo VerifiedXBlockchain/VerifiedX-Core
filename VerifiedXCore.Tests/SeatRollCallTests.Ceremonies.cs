@@ -492,6 +492,73 @@ namespace VerifiedXCore.Tests
             finally { FrostKeyBackupService.BackupHttpForTests = priorHttp; }
         });
 
+        /// <summary>Answers each request with what <see cref="Answer"/> gives, and notes them.</summary>
+        private sealed class AskedPeers : HttpMessageHandler
+        {
+            public readonly List<Uri> Asked = new();
+            public Func<Uri, string?> Answer = _ => null;
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, System.Threading.CancellationToken token)
+            {
+                lock (Asked) Asked.Add(request.RequestUri!);
+                var body = Answer(request.RequestUri!);
+                return Task.FromResult(new HttpResponseMessage(body == null ? HttpStatusCode.NotFound : HttpStatusCode.OK) { Content = new StringContent(body ?? "{}", Encoding.UTF8, "application/json") });
+            }
+        }
+
+        /// <summary>
+        /// Of ten holders seven are seats without a recent heartbeat on chain. One of them stopped validating and moved: a node its word did
+        /// not reach asks the others where it is, and then has its new address for a signature. What another said before it validated last
+        /// is not taken: it is asked at its address on chain.
+        /// </summary>
+        [Fact]
+        public Task ASeatThatStoppedValidatingAndMoved_IsLookedUp() => WithHeartbeatsLeftOut(10, 3, async () =>
+        {
+            var key = DueKey(_seats, dueSince: 0);
+            BtcAttestStore.SaveCoin(new VaultCoinRow { Outpoint = new string('a', 64) + ":0", SmartContractUID = key.SmartContractUID, ValueSats = 100_000, Status = VaultCoinStatus.Unspent, FreeOf = key.SmartContractUID, ScriptHex = key.ScriptHex, CreatedInHeight = 1 }, null);
+            var (me, moved, at, now) = (_seats[^1].Address, _seats[5], "45.44.5.5", TimeUtil.GetTime());
+            var back = _seats[4];
+            var lastLife = BlockchainData.GetBlockByHeight(ValidatorSeats.Row(back.Address)!.LastSignOfLifeHeight)!;
+            lastLife.Timestamp = now - 100;
+            BlockchainData.GetBlocks().DeleteManySafe(b => b.Height == lastLife.Height);
+            BlockchainData.GetBlocks().InsertSafe(lastLife);
+            string Word(Seat s, long said) => JsonConvert.SerializeObject(new { Success = true, Address = s.Address, IPAddress = at, Timestamp = said, Signature = SignatureService.CreateSignature(FrostHolderEndpoints.Message(s.Address, at, said), s.Key, s.Pub) });
+            var words = new Dictionary<string, string> { [moved.Address] = Word(moved, now), [back.Address] = Word(back, now - 101) };
+            var peers = new AskedPeers { Answer = url => words.GetValueOrDefault(url.AbsolutePath.Split('/').Last()) };
+            FrostHolderIdentity.ForgetForTests();
+            FrostHolderEndpoints.ForgetFoundForTests();
+            NodeHttp.PeerHandlerForTests = peers;
+            try
+            {
+                await FrostHolderEndpoints.KeepFoundAsync(me);
+                Assert.Equal(_seats.Skip(3).Take(6).Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal),       // not the listed three, nor itself
+                    peers.Asked.Select(url => url.AbsolutePath.Split('/').Last()).Distinct().OrderBy(a => a, StringComparer.Ordinal));
+                Assert.Equal(at, Assert.Single(FrostHolderEndpoints.OfInactive(new[] { moved.Address }, VBTCValidatorRegistry.GetActiveValidators())).IPAddress);
+                Assert.Equal(IpOf(4), Assert.Single(FrostHolderEndpoints.OfInactive(new[] { back.Address }, VBTCValidatorRegistry.GetActiveValidators())).IPAddress);
+            }
+            finally
+            {
+                NodeHttp.PeerHandlerForTests = null;
+                FrostHolderEndpoints.ForgetFoundForTests();
+                FrostHolderIdentity.ForgetForTests();
+            }
+        });
+
+        /// <summary>The coins other withdrawals hold are asked of every holder that takes part: also of one without a recent heartbeat on chain, the only one that says so here.</summary>
+        [Fact]
+        public Task ACoinHeldAtASeatWithoutARecentHeartbeat_IsFound() => WithHeartbeatsLeftOut(10, 3, async () =>
+        {
+            var key = DueKey(_seats, dueSince: 0);
+            var (coin, priorHttp, priorHeight) = (new string('c', 64) + ":1", FrostMPCService.PinsHttpForTests, Globals.VbtcWithdrawalConcurrencyHeight);
+            var peers = new AskedPeers { Answer = url => JsonConvert.SerializeObject(new { Success = true, Pins = url.Host != IpOf(5) ? Array.Empty<object>() : new object[] { new { WithdrawalRequestHash = "another", BtcTxId = "t", Outpoints = new[] { coin }, Reclaimable = false } } }) };
+            try
+            {
+                Globals.VbtcWithdrawalConcurrencyHeight = 1;
+                FrostMPCService.PinsHttpForTests = new HttpClient(peers);
+                Assert.Equal(new[] { coin }, (await VBTCService.GetHeldCoins(key.SmartContractUID, "this one")).Live);
+            }
+            finally { (FrostMPCService.PinsHttpForTests, Globals.VbtcWithdrawalConcurrencyHeight) = (priorHttp, priorHeight); }
+        });
+
         /// <summary>The other validators' store routes: each answers that it kept what it was sent.</summary>
         private sealed class BackupPeers : HttpMessageHandler
         {
