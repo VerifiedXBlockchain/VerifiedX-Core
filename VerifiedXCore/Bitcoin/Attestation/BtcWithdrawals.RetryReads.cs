@@ -223,7 +223,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>The vault's keys (<see cref="BtcAttestStore.ScriptRowsForVault"/>), read once per pass.</summary>
         private static IReadOnlyList<VaultDepositScriptRow> ScriptsOf(string scUID, LiteDatabase? db)
         {
-            IReadOnlyList<VaultDepositScriptRow> Read() => db == null || ReferenceEquals(db, BtcAttestStore.Db)
+            // The fresh-read comparison switches off both the retry cache and the pass-wide key cache.
+            IReadOnlyList<VaultDepositScriptRow> Read() =>
+                !KeepAcrossWritesOffForTests && !LargeTurnReadsAfreshForTests && (db == null || ReferenceEquals(db, BtcAttestStore.Db))
                 ? VaultKeyCheckReads.Rows(scUID) : BtcAttestStore.ScriptRowsForVault(scUID, db);
             if (RetryReadsOf(scUID, db) is not { } reads) return Read();
             return reads.Scripts ??= Read();

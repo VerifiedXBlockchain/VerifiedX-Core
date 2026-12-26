@@ -642,9 +642,11 @@ namespace VerifiedXCore.Tests
             var paymentRows = counts.Documents(BtcAttestStore.Payments);
             var used = (BtcWithdrawals.PinBudgetUsedForTests, BtcWithdrawals.HeldRowsUsedForTests);
 
-            // What became of each request, in the block's order: its state, why it waits, and the coins it is fixed on.
+            // The runs use different transactions. Within each funding transaction compare output
+            // indexes too, so exchanging two equal outputs changes the result.
+            string Coin(string o) => $"{BtcAttestStore.Coin(o)!.ValueSats}:{o[(o.LastIndexOf(':') + 1)..]}";
             var outcome = string.Join("\n", large.Select(r => Row(r, b.Uid)).Concat(ofA.Select(r => Row(r, a.Uid))).Concat(small.Select(r => Row(r, b.Uid)))
-                .Select(r => $"{r.State}|{r.WaitingReason}|{string.Join(",", r.LiveCoins().Select(o => BtcAttestStore.Coin(o)!.ValueSats))}"));
+                .Select(r => $"{r.State}|{r.WaitingReason}|{string.Join(",", r.LiveCoins().Select(Coin))}"));
             if (!tight)
             {
                 Assert.All(ofA, r => Assert.Equal(VaultWithdrawalState.Settled, Row(r, a.Uid).State));

@@ -75,11 +75,15 @@ namespace VerifiedXCore.Tests
                 // A coin worth moving on each replaced key: the report's plan may sweep each key, with the stopped withdrawal on it.
                 var counts = CountedAttestStore.Install();
                 var reads = BtcWithdrawals.PinnedSetReads;
-                await ReportBy(_btc.Mine(Pay(null, keys.Take(2).Select(k => (Script.FromHex(k.ScriptHex), 50_000L)).ToArray())));
+                var funding = Pay(null, keys.Take(2).Select(k => (Script.FromHex(k.ScriptHex), 50_000L)).ToArray());
+                await ReportBy(_btc.Mine(funding));
                 var pinnedSetReads = BtcWithdrawals.PinnedSetReads - reads;
                 var withdrawalRows = counts.Documents(BtcAttestStore.Withdrawals);
-                System.IO.File.AppendAllText(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "sweep-reads.log"), $"value order {coinsInValueOrder}: {pinnedSetReads} pinned set reads, {withdrawalRows} withdrawal rows, sweeps {BtcAttestStore.WithdrawalsOf(vault.Uid, VaultWithdrawalState.Pinned).Count(w => w.IsSweep)}\n");
-                Assert.True(pinnedSetReads <= 1, $"{pinnedSetReads} reads of the pinned set");
+                Assert.Equal(coinsInValueOrder ? 0 : 1, pinnedSetReads);
+                var inputs = BtcAttestStore.WithdrawalsOf(vault.Uid, VaultWithdrawalState.Pinned)
+                    .Where(w => w.IsSweep).SelectMany(w => w.LiveCoins()).ToList();
+                for (var output = 0; output < 2; output++)
+                    Assert.Single(inputs, o => o == $"{funding.GetHash()}:{output}");
                 if (coinsInValueOrder)
                 {
                     Assert.True(withdrawalRows < 2 * stopped.Count * (keys.Count - 1) + 1, $"{withdrawalRows} withdrawal rows read by the report");
