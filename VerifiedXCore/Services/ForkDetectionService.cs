@@ -108,6 +108,13 @@ namespace VerifiedXCore.Services
                 var peerMaxHeight = await PeerMaxHeightAsync(myTip);
                 var stalled = EvaluateStall(myTip, peerMaxHeight);
 
+                // The casters' word alone makes a majority, and in a stall it may be they who split the validators.
+                if (ElectorTurns.Decide())
+                {
+                    LogIfBlockedWhileStuck(myTip);
+                    return;
+                }
+
                 var peers = SelectProbePeers();
                 if (peers.Count < 2)
                 {
@@ -186,6 +193,7 @@ namespace VerifiedXCore.Services
 
             foreach (var majorityPeer in references)
             {
+                if (TurnsBegan()) return; // each peer can take many seconds, and no elector goes over while the sources are held
                 var divergenceHeight = await ForkResolutionUtility.FindDivergenceHeightAsync(
                     h => GetPeerHashAtHeightAsync(majorityPeer, h),
                     LocalHashAt,
@@ -231,6 +239,15 @@ namespace VerifiedXCore.Services
             LastRecoveryResult = "remote-block-unavailable";
             LogUtility.Log($"[{caller}] FORK-RESOLVE: no majority peer served a consistent block ({references.Count} tried, {inconsistent.Count} inconsistent). Retrying in {ForkResolutionUtility.NextBackoffSeconds(_attempts)}s.", "ForkDetection");
             ResetStreak(keepStatus: true);
+        }
+
+        /// <summary>Whether the electors decide again which chain this node is on (<see cref="ElectorTurns.Decide"/>): their next turn can begin while this looks for a branch.</summary>
+        private static bool TurnsBegan()
+        {
+            if (!ElectorTurns.Decide()) return false;
+            LastRecoveryResult = "elector-turns";
+            ResetStreak();
+            return true;
         }
 
         /// <summary>
@@ -321,6 +338,7 @@ namespace VerifiedXCore.Services
                     "ForkDetection");
             }
 
+            if (TurnsBegan()) return;
             LogUtility.Log(
                 $"[{caller}] FORK-CHOICE: RemoteWins at divergence h={divergenceHeight} (depth {depth}) — adopting branch of {majorityPeer} (expected {Short(remote.HashAtDivergence)}). Sources: {verdict.MajorityPeers.Count} allowed, {verdict.AgreeingPeers.Count} quarantined.",
                 "ForkDetection");
@@ -531,7 +549,7 @@ namespace VerifiedXCore.Services
             return all.Where(r => !string.IsNullOrEmpty(r.Hash) && r.Hash != "0").ToList();
         }
 
-        private static async Task<string?> GetPeerHashAtHeightAsync(string ip, long height)
+        internal static async Task<string?> GetPeerHashAtHeightAsync(string ip, long height)
         {
             try
             {

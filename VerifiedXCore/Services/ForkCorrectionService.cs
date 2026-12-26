@@ -373,6 +373,13 @@ namespace VerifiedXCore.Services
                 LogUtility.Log($"[ForkCorrection] Not rolling back for the correction from {casterIP} at height {correctBlock.Height}: it carries no valid committee certificate.", "ForkCorrectionService");
                 return;
             }
+            // A block whose election outranks that of this node's block at its height is what the electors decided. Of two blocks with the same election neither is.
+            var outranks = VreeElection.CarriedRung(correctBlock) is int rung && !(VreeElection.CarriedRung(BlockchainData.GetBlockByHeight(correctBlock.Height)) <= rung);
+            if (!outranks && ElectorTurns.Decide())
+            {
+                LogUtility.Log($"[ForkCorrection] Not rolling back for the correction from {casterIP} at height {correctBlock.Height}: an election is open, and the electors decide which block they stand on.", "ForkCorrectionService");
+                return;
+            }
             ApproveCertified(correctBlock);
 
             var adopted = await Reorg(correctBlock.Height, correctBlock.Hash, casterIP, "ForkCorrection", correctBlock);
