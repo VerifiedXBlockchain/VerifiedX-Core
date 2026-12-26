@@ -1016,6 +1016,61 @@ namespace VerifiedXCore.Tests
             Assert.Equal(2, ElectrumServerPool.GetCandidates().Count);
         }
 
+        /// <summary>
+        /// The three fastest servers say they do not have a transaction (some do not send a very long one, or give no confirmations). The fourth has it
+        /// and is asked in the same check, while the allowance lasts.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ServersWithoutTheTransaction_DoNotKeepTheFourthFromBeingAsked(bool historyGiven)
+        {
+            var withdrawal = Withdrawal(1, 100);
+            Completed(withdrawal);
+            var deposit = _server.Get(withdrawal.Txid).Inputs[0].PrevOut.Hash;
+            var without = Enumerable.Range(0, 3).Select(_ => historyGiven ? new BitcoinServer(_server) { Body = tx => tx.GetHash() == deposit ? null : tx.ToHex() } : new BitcoinServer { NoHistory = true }).ToList();
+            foreach (var one in without) one.Settings.LastLatencyMs = 0;
+            (_server.Settings.LastLatencyMs, _server.DelayMs, _server.NoHistory) = (5_000, 50, !historyGiven);
+            Globals.ClientSettings = without.Select(s => s.Settings).Append(_server.Settings).ToList();
+            try
+            {
+                // The history (or four refusals), the withdrawal where it is given, and three servers without what is wanted next.
+                LookupAllowance.MostOfACheck = (historyGiven ? 5 : 7) * LookupAllowance.LeastOfARequest;
+                Assert.Null((await Check()).NotCounted);
+                Assert.Empty(_server.Asked);
+
+                LookupAllowance.MostOfACheck = _priorLimits.Item1;
+                ResetForTests();
+                Assert.Equal(0M, (await Check()).NotCounted);
+                Assert.NotEmpty(_server.Asked);
+                Assert.Equal(4, ElectrumServerPool.GetCandidates().Count); // none is put aside for it
+            }
+            finally { without.ForEach(s => s.Dispose()); }
+        }
+
+        /// <summary>
+        /// The first server gives a history, fails once at the balance and is behind with a deposit; the second gives no history. The first server's
+        /// balance is not taken again as the second opinion on itself: the owner has what the second server says.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ASecondOpinion_IsNotTheFirstServersOwn(bool fillsABlock)
+        {
+            Completed(Withdrawal(10, 10));
+            _server.Balance = 85_000_000;
+            using var second = new BitcoinServer(_server) { NoHistory = true, Balance = 95_000_000 };
+            Globals.ClientSettings = new List<ClientSettings> { _server.Settings, second.Settings };
+            (_server.Settings.LastLatencyMs, second.Settings.LastLatencyMs) = (0, 5_000);
+            _server.FailsOnce = "blockchain.scripthash.get_balance";
+            var looks = new List<OwnerDepositCheck>();
+            for (var i = 0; i < 2; i++)
+                using (fillsABlock ? ElectrumCheckScope.Enter(ElectrumCheckMode.BlockProposal) : null)
+                    looks.Add(await OwnerNeeds(0.9M, _vault));
+            Assert.DoesNotContain(looks, l => l.Status == OwnerDepositStatus.Checked && l.DepositBalance < 0.9M);
+            Assert.Equal(new OwnerDepositCheck(OwnerDepositStatus.Checked, 0.95M), looks[^1]);
+        }
+
         /// <summary>A transaction mined a moment ago is listed twice by some servers, in its block and as waiting. It is in the block.</summary>
         [Theory]
         [InlineData(false)]
