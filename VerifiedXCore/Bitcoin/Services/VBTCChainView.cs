@@ -301,7 +301,7 @@ namespace VerifiedXCore.Bitcoin.Services
         private const string NotANext = "after is not the Next of an answer to this call.";
 
         /// <summary>
-        /// How far the answers for an address have got (<see cref="VaultsFor"/>), kept while one answer is not enough: in each of its two
+        /// How far the answers for an address have got (<see cref="VaultsFor"/>), kept while one answer is not enough: in each of its
         /// lists of contracts, the place through which the vaults known without running code were taken, and the one through which the
         /// others were read; and the vaults found.
         /// </summary>
@@ -315,7 +315,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// The vBTC V2 contracts on chain that <paramref name="address"/> owns or has ledger rows on (or did, when an earlier answer got to
         /// them). Found by the address, not by going over every contract; before Globals.VaultLedgerHeight, when the holders are inside each
-        /// contract's document, over those with a ledger. A vault the chain watches is known as one without its code; the others are read.
+        /// contract's document, over those with a ledger. While the ledgers are moved, one after the other, a contract's holders are in one of
+        /// the two places, so both are gone over, the documents first: one that moves meanwhile is found in the second. A vault the chain
+        /// watches is known as one without its code; the others are read.
         ///
         /// What anyone sends an address is in its lists too, so an answer has a share for each list, and one for the code it runs
         /// (<see cref="PassShare"/>). When they are used up <paramref name="complete"/> is false, and the next answer goes on from there.
@@ -328,14 +330,15 @@ namespace VerifiedXCore.Bitcoin.Services
             var of = ((object?)DbContext.DB_SmartContractStateTrei, StateData.TimesTakenBack, Attestation.VaultLedgerStore.MovedInThisState());
             var through = StateData.StateAppliedThrough;
             var before = _goneOver.TryGet(address, out var kept) && kept.Of.Equals(of) ? kept : null;
-            var lists = new[] { of.Item3 ? HeldOnMovedLedgers(address) : HeldInDocuments(address), OwnedBy(address) };
-            var found = before?.Found.ToArray() ?? new[] { "", "" };
-            var read = before?.Read.ToArray() ?? new[] { "", "" };
+            var lists = of.Item3 ? new[] { HeldOnMovedLedgers(address), OwnedBy(address) } : new[] { HeldInDocuments(address), HeldOnMovedLedgers(address), OwnedBy(address) };
+            string[] FromTheFirst() => lists.Select(_ => "").ToArray();
+            var found = before?.Found.ToArray() ?? FromTheFirst();
+            var read = before?.Read.ToArray() ?? FromTheFirst();
             var failedAt = before?.FailedAtMs;
             var vaults = before == null ? new HashSet<string>(StringComparer.Ordinal) : new HashSet<string>(before.Vaults, StringComparer.Ordinal);
-            if (before is { All: true } && failedAt != null && PassShare.ClockMs() - failedAt >= ReadFailedAgainMs) (read, failedAt) = (new[] { "", "" }, null);
+            if (before is { All: true } && failedAt != null && PassShare.ClockMs() - failedAt >= ReadFailedAgainMs) (read, failedAt) = (FromTheFirst(), null);
 
-            var toRead = new[] { read[0] != found[0], read[1] != found[1] };
+            var toRead = lists.Select((_, i) => read[i] != found[i]).ToArray();
             for (var i = 0; i < lists.Length; i++)
             {
                 var (share, place) = (new PassShare(), found[i]);
