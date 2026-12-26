@@ -205,7 +205,7 @@ namespace VerifiedXCore.Tests
                 var request = Request(vault.Uid, 0.001M, from: holder);
                 request.Timestamp = now - i;
                 request.Build();
-                request.Signature = SignatureService.CreateSignature(request.Hash, holder.Key, holder.Pub);
+                request.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(request.Hash, holder.Key, holder.Pub);
                 request.TransactionRating = TransactionRating.A;
                 requests.Add(request);
             }

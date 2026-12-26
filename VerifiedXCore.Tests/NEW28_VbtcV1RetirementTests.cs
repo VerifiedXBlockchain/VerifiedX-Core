@@ -172,9 +172,9 @@ namespace VerifiedXCore.Tests
                     tx.FromAddress = sender.Address;
                     tx.ToAddress = sender.Address == _owner.Address ? _other.Address : _owner.Address;
                     tx.Amount = 1.0M;
-                    tx.Fee = FeeCalcService.CalculateTXFee(tx);
+                    tx.Fee = VerifiedXCore.Services.FeeCalcService.CalculateTXFee(tx);
                     tx.Build();
-                    tx.Signature = SignatureService.CreateSignature(tx.Hash, sender.Key, sender.Pub);
+                    tx.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, sender.Key, sender.Pub);
                     Assert.Equal((false, LedgerIntegrityRules.VbtcV1RetiredMessage), await TransactionValidatorService.VerifyTX(tx));
                     Assert.Equal((false, LedgerIntegrityRules.VbtcV1RetiredMessage), await TransactionValidatorService.VerifyTX(tx, blockVerify: true, blockHeight: _gate + 11));
                     tx.TransactionRating = TransactionRating.A;
@@ -210,9 +210,9 @@ namespace VerifiedXCore.Tests
                 foreach (var tx in new[] { submitted, mint })
                 {
                     tx.Amount = 1.0M;
-                    tx.Fee = FeeCalcService.CalculateTXFee(tx);
+                    tx.Fee = VerifiedXCore.Services.FeeCalcService.CalculateTXFee(tx);
                     tx.Build();
-                    tx.Signature = SignatureService.CreateSignature(tx.Hash, _owner.Key, _owner.Pub);
+                    tx.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, _owner.Key, _owner.Pub);
                 }
                 var refusal = LedgerIntegrityRules.VbtcV1RetiredMessage;
                 var receipts = new ProposalReceipts(100);
