@@ -332,6 +332,54 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Enumerable.Range(2, 9).Select(i => $"7.7.7.{i}").Append("6.6.6.6").OrderBy(x => x, StringComparer.Ordinal), sent.OrderBy(x => x, StringComparer.Ordinal));
         }
 
+        /// <summary>
+        /// A seat that asked to leave before the first change point of the roll call has no address on its row there, and this node does not
+        /// know it. Its last one is looked up beside the voting, once, and the next votes go there too: a later vote needs no old block.
+        /// </summary>
+        [Fact]
+        public async Task AVote_IsSentToTheLastAddress_OfASeatThatAskedToLeaveBeforeTheRollCallStarts()
+        {
+            await Network(10, 1_000);
+            await Apply(602, _seats.Select((s, i) => Life(s, ip: $"7.7.7.{i + 1}")).ToArray());
+            await Apply(603, Life(_seats[9], ip: "7.7.8.10"));
+            var leaves = _seats[9];
+            for (var i = 8; i < 10; i++)                                                               // one is served a change point
+            {
+                await Through(791 + i);
+                await Apply(792 + i, Signed(_seats[i], TransactionType.VBTC_V2_VALIDATOR_EXIT, JObject.FromObject(new { ValidatorAddress = _seats[i].Address }).ToString()));
+                ValidatorSeats.RequestLeave(_seats[i].Address, 792 + i, toS3C: false);                 // as the bonds do, which are off here
+            }
+            var sent = new List<string>();
+            FinalityVoteService.Post = (ip, _) => { lock (sent) sent.Add(ip); return Task.FromResult<string?>("held"); };
+            FinalityVoteService.LocalKey = () => (_seats[0].Address, _seats[0].Key, _seats[0].Pub);
+            FinalityVoteRecord.UseMemoryForTests(true);
+            SigningRecord.UseMemoryForTests(true);
+            async Task<List<string>> SentAt(long tip)
+            {
+                await Through(tip);
+                sent.Clear();
+                await FinalityVoteService.StepAsync();
+                await FinalityVoteService.AddressLookUp;
+                return sent.OrderBy(x => x, StringComparer.Ordinal).ToList();
+            }
+            var staying = Enumerable.Range(2, 7).Select(i => $"7.7.7.{i}").ToList();
+            try
+            {
+                Assert.Empty(await SentAt(Opens(110)));                                                // no row has one before the first change point
+                Assert.Equal(staying, await SentAt(Opens(121)));
+                Assert.Equal((SeatState.Seat, null), (StateOf(leaves), ValidatorSeats.Row(leaves.Address)!.LastIPAddress));
+                Assert.Equal(staying.Append("7.7.8.10"), await SentAt(Opens(122)));
+                BlockchainData.GetBlocks().DeleteMany(b => b.Height == 602 || b.Height == 603);
+                Assert.Equal(staying.Append("7.7.8.10"), await SentAt(Opens(123)));
+            }
+            finally
+            {
+                FinalityVoteRecord.UseMemoryForTests(false);
+                SigningRecord.UseMemoryForTests(false);
+                FinalityVoteService.ResetForTests();
+            }
+        }
+
         /// <summary>Every heartbeat a node builds goes through HeartbeatData: one without a roll call takes the last one back.</summary>
         [Fact]
         [Trait("Category", "CodeRules")]

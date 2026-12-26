@@ -3071,6 +3071,56 @@ namespace VerifiedXCore.Tests
             await Asked();
         }
 
+        /// <summary>
+        /// A seat that only votes asks to leave before the first change point of the roll call, so its row gets no address there. It
+        /// is asked at the one it named last, on a node just started as on one that ran all along: until its exit is served, and
+        /// after that while it is still on the contract. No block from the roll call's height on is needed for it but its last vote's.
+        /// </summary>
+        [Fact]
+        public async Task ASeatThatAskedToLeaveBeforeTheRollCallStarts_IsAskedAtItsAddress()
+        {
+            Set("FinalityVoteHeight", Seats); Set("FinalityEnforceHeight", Seats); Set("FinalityEpochBlocks", 50L);
+            var seats = New(10);
+            await Start(seats);
+            var voter = seats[0];
+            Task Votes(long h) => Apply(h, new[] { VoteTx(voter, h) });
+            async Task Asked()
+            {
+                for (var restarted = 0; restarted < 2; restarted++)
+                {
+                    Assert.Equal((voter.Pub, voter.Ip), BaseSignerSetPolicy.SeatContactsV6(Tip)[voter.Vfx]);
+                    Assert.Contains(UserBridgeMintService.ContractSigners((await BaseBridgeService.ReadSignerViewForTests!())!), s => s.VfxAddress == voter.Vfx && s.IPAddress == voter.Ip);
+                    BaseSignerSetPolicy.ForgetContacts();
+                }
+            }
+            for (var day = 0; day < 34; day++) await DayWithout(seats.Skip(1), Votes);
+            await Asked();
+
+            var firstRollCall = ValidatorSeats.ChangePointAtOrBelow(Tip) + Day;
+            Set("SeatRollCallHeight", firstRollCall - 300);
+            Set("SeatLeaveWindowBlocks", 100 * Day);
+            await Apply(Tip + 5, new[] { Tx(voter, TransactionType.VBTC_V2_VALIDATOR_EXIT) });
+            var ahead = Row(seats[1]);                                                               // one exit is served before it
+            ahead.LeaveRequestedAtHeight = Tip - 1;
+            DbContext.DB_BtcAttest.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection).Upsert(ahead);
+            await DayWithout(seats.Skip(1), Votes);
+            Assert.NotNull(ValidatorSeats.SetAt(firstRollCall)!.MemberAddresses);
+            Assert.Null(Row(voter).LastIPAddress);
+            Assert.Equal(SeatState.Seat, Row(voter).State);
+            Assert.True(Row(voter).LeaveRequestedAtHeight > 0);
+            await Asked();
+
+            await DayWithout(seats.Skip(1), Votes);
+            Assert.Equal(SeatState.Out, Row(voter).State);
+            Assert.Equal(firstRollCall + Day, Row(voter).ExitPointHeight);
+            Assert.Contains(voter.Base, _contract.Validators);
+            await Asked();
+
+            var voted = Row(voter).LastSignOfLifeHeight;
+            BlockchainData.GetBlocks().DeleteMany(b => b.Height >= firstRollCall - 300 && b.Height < Tip - 10 && b.Height != voted);
+            await Asked();
+        }
+
         /// <summary>A heartbeat may leave its key out: the key is then the one it is signed with, and its address the newest one, with nothing read below the window.</summary>
         [Fact]
         public async Task ASeatWhoseHeartbeatsGiveNoKey_StaysOnTheList_AtItsNewestAddress()

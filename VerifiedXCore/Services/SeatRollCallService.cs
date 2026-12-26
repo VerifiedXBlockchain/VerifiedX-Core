@@ -27,6 +27,11 @@ namespace VerifiedXCore.Services
         internal const int StalledEpochs = 4;
         /// <summary>A tip that moved more than this many blocks between two looks (seconds apart) was behind: votes sent meanwhile were not heard.</summary>
         internal const int CaughtUpBlocks = 5;
+        /// <summary>
+        /// Blocks after a seat's last sign of life by which its next regular heartbeat is mined or waits in the mempools: the interval,
+        /// and time for sending it.
+        /// </summary>
+        internal const long HeartbeatOverdueBlocks = VBTCValidatorHeartbeatService.HEARTBEAT_TX_INTERVAL + 100;
 
         private sealed record HeardVote(FinalityVote Vote, long AtTip);
         private static readonly ConcurrentDictionary<(string Voter, long Target), HeardVote[]> Votes = new();
@@ -189,6 +194,11 @@ namespace VerifiedXCore.Services
         /// From Globals.KeyHoldersBySeatHeight, when blocks show no more than half of the reference alive either
         /// (ValidatorSeats.FewShowLife), it need not be cut off: it names those it did not hear from that the change point could
         /// take off their keys' count but not suspend. Whom it could suspend is still named only by a node that hears more than half.
+        /// While no more than a third are here (<see cref="Here"/>) it names nobody: it is cut off, or one of too few to have anybody
+        /// found silent. Blocks may carry what nodes said that were cut off for a part of the window, and not that they took it
+        /// back, and a few of those together would be enough. With more than a third here it cannot tell the two apart.
+        /// For its keys a seat is named only once its next regular heartbeat is overdue (<see cref="HeartbeatOverdueBlocks"/>): one
+        /// that cannot vote yet is heard by its heartbeats alone, and the last may have been mined just before the window.
         /// For the keys alone any transaction of a seat that waited in this node's mempool is a sign of life. Never for a suspension:
         /// somebody may still send from the wallet of a validator that is gone.
         /// </summary>
@@ -207,11 +217,12 @@ namespace VerifiedXCore.Services
 
             var heard = set.Members.Where(m => m == self || targets.Any(t => Votes.ContainsKey((m, t)))).ToHashSet(StringComparer.Ordinal);
             var hearsMost = heard.Count * 2 > set.Reference;
-            if (!hearsMost && (changePoint < Globals.KeyHoldersBySeatHeight
+            if (!hearsMost && (changePoint < Globals.KeyHoldersBySeatHeight || Here(set, heard, height) * 3 <= set.Reference
                 || !ValidatorSeats.FewShowLife(set, set.Members.Select(m => ValidatorSeats.Row(m)).OfType<ValidatorSeatRow>().Where(r => r.State == SeatState.Seat), height))) return false;
             var silent = set.Members.Where(m => !heard.Contains(m) && !LifeSeen.ContainsKey(m)
                 && ValidatorSeats.Row(m) is { State: SeatState.Seat } row
-                && (ValidatorSeats.QuietAt(row, changePoint) ? hearsMost : ValidatorSeats.QuietForItsKeysAt(row, changePoint) && !SentSeen.ContainsKey(m))).ToHashSet(StringComparer.Ordinal);
+                && (ValidatorSeats.QuietAt(row, changePoint) ? hearsMost
+                    : ValidatorSeats.QuietForItsKeysAt(row, changePoint) && height - row.LastSignOfLifeHeight > HeartbeatOverdueBlocks && !SentSeen.ContainsKey(m))).ToHashSet(StringComparer.Ordinal);
 
             string? notVoting = null;
             var final = Finality.LastFinal();
@@ -229,6 +240,18 @@ namespace VerifiedXCore.Services
             var says = new SeatRollCall.Statement(changePoint, SeatRollCall.Encode(set.Members, silent), notVoting);
             statement = says.Silent == null && says.NotVoting == null ? null : says;
             return true;
+        }
+
+        /// <summary>
+        /// How many members of <paramref name="set"/> are here as far as this node can tell: those whose votes it heard, those whose
+        /// heartbeat waited in its mempool, and of those that have no vote yet (in P only since the last final checkpoint)
+        /// the ones whose next heartbeat is not overdue by what blocks carry. They can name others too, so they count with the rest.
+        /// </summary>
+        private static int Here(SeatSetRow set, HashSet<string> heard, long height)
+        {
+            var voters = Finality.LastJustified() is { } last ? Finality.VotersFor(last.Epoch, null, height).ToHashSet(StringComparer.Ordinal) : new HashSet<string>();
+            return set.Members.Count(m => heard.Contains(m) || LifeSeen.ContainsKey(m)
+                || (!voters.Contains(m) && ValidatorSeats.Row(m) is { } row && height - row.LastSignOfLifeHeight <= HeartbeatOverdueBlocks));
         }
 
         /// <summary>

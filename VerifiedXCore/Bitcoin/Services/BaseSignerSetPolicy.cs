@@ -202,8 +202,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// The key and address of seats with no registration or heartbeat that gives a key from <paramref name="from"/> on. The key
         /// is the one its last sign of life was signed with (<see cref="OwnKeyOf"/>: one block, whatever its age). The address is the
         /// one its row keeps, which every seat's does from the first change point of the roll call on (a seat without one has named
-        /// none), else the one its heartbeats without a key gave (<paramref name="addressOnly"/>). What that does not give is looked
-        /// up in the blocks below <paramref name="from"/> (<see cref="SearchEarlier"/>).
+        /// none, or had asked to leave by then, ValidatorSeats.ReadAddresses), else the one its heartbeats without a key gave
+        /// (<paramref name="addressOnly"/>). What that does not give is looked up in the blocks below <paramref name="from"/>
+        /// (<see cref="SearchEarlier"/>).
         /// </summary>
         private static IEnumerable<(string Address, (string PublicKey, string IPAddress) Contact)> ContactsBefore(List<VerifiedXCore.Services.ValidatorSeatRow> rows,
             IReadOnlyDictionary<string, string> addressOnly, long from, long tip)
@@ -213,6 +214,8 @@ namespace VerifiedXCore.Bitcoin.Services
             var rowsHaveAddresses = VerifiedXCore.Services.ValidatorSeats.SetInForceAt(tip + 1)?.MemberAddresses != null;
             string? AddressOf(VerifiedXCore.Services.ValidatorSeatRow r) => r.LastIPAddress ?? (addressOnly.TryGetValue(r.Address, out var ip) ? ip : null);
             SearchEarlier(rows.Where(r => !_ownKeys.ContainsKey(r.Address) || (AddressOf(r) == null && !rowsHaveAddresses)).Select(r => r.Address), from);
+            if (rowsHaveAddresses)
+                SearchEarlier(rows.Where(r => AddressOf(r) == null && NamedBeforeTheRollCall(r)).Select(r => r.Address), Math.Min(from, Globals.SeatRollCallHeight));
             foreach (var r in rows)
             {
                 var earlier = _earlierContacts.TryGetValue(r.Address, out var e) ? e : (Below: 0L, PublicKey: "", IPAddress: "");
@@ -220,6 +223,31 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (key.Length > 0) yield return (r.Address, (key, AddressOf(r) ?? earlier.IPAddress));
             }
         }
+
+        /// <summary>
+        /// Whether a row may be without an address though its seat named one: the seat had asked to leave, or had left, by the first
+        /// change point of the roll call. From the roll call's height a row takes every address its seat names, so only the blocks
+        /// below that are searched, however long the chain grows.
+        /// </summary>
+        private static bool NamedBeforeTheRollCall(VerifiedXCore.Services.ValidatorSeatRow r) =>
+            r.LastIPAddress == null && (r.LeaveRequestedAtHeight > 0 || r.ExitPointHeight > 0);
+
+        /// <summary>
+        /// The last address a seat named on chain, from the first change point of the roll call on: the one its row keeps, else the one
+        /// <see cref="FindAddresses"/> found. Null when it named none, or was not looked up yet (<see cref="ToFind"/>).
+        /// </summary>
+        internal static string? LastAddressOf(VerifiedXCore.Services.ValidatorSeatRow r) =>
+            r.LastIPAddress ?? (_earlierContacts.TryGetValue(r.Address, out var e) && e.Below >= Globals.SeatRollCallHeight && e.IPAddress.Length > 0 ? e.IPAddress : null);
+
+        /// <summary>Those of <paramref name="rows"/> whose address has to be looked up in the blocks, and was not yet.</summary>
+        internal static List<string> ToFind(IEnumerable<VerifiedXCore.Services.ValidatorSeatRow> rows) =>
+            rows.Where(r => NamedBeforeTheRollCall(r) && !(_earlierContacts.TryGetValue(r.Address, out var e) && e.Below >= Globals.SeatRollCallHeight)).Select(r => r.Address).ToList();
+
+        /// <summary>
+        /// Looks these addresses' last ones up in the blocks below the roll call's height, each once. It may read far back, and stops
+        /// when the stores are to be closed: what was not found by then is looked up again.
+        /// </summary>
+        internal static void FindAddresses(IEnumerable<string> addresses) => SearchEarlier(addresses, Globals.SeatRollCallHeight, () => DbBackgroundWork.CloseRequested);
 
         /// <summary>Each address's own key once found. An address has one key, so what is kept holds on any chain.</summary>
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _ownKeys = new(StringComparer.Ordinal);
@@ -280,9 +308,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Looks for the latest registration or heartbeat of each of <paramref name="addresses"/> below <paramref name="from"/>, down
         /// to the blocks the first seats were read from (every seat has one there or later). A block is searched once for each address:
         /// after the first time only those that have left the window since. A node that runs as one leaves it finds it in the first
-        /// blocks read, one started later reads back to it.
+        /// blocks read, one started later reads back to it. Asked before each ten blocks, <paramref name="stop"/> ends it.
         /// </summary>
-        private static void SearchEarlier(IEnumerable<string> addresses, long from)
+        private static void SearchEarlier(IEnumerable<string> addresses, long from, Func<bool>? stop = null)
         {
             long SearchedBelow(string address) => _earlierContacts.TryGetValue(address, out var k) ? k.Below : 0;
             var asked = addresses.Where(a => SearchedBelow(a) < from).ToList();
@@ -301,7 +329,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         _earlierContacts[address] = (from, since.PublicKey.Length > 0 ? since.PublicKey : before.PublicKey, since.IPAddress.Length > 0 ? since.IPAddress : before.IPAddress);
                         missing.Remove(address);
                     }
-                    if (missing.Count == 0) break;
+                    if (missing.Count == 0 || stop?.Invoke() == true) break;
                     var blocks = BlockchainData.GetBlocks().Query().Where(DbQuery.Between(nameof(VerifiedXCore.Models.Block.Height), Math.Max(oldest, to - 9), to)).OrderBy(b => b.Height).ToList();
                     foreach (var block in Enumerable.Reverse(blocks))
                         foreach (var tx in Enumerable.Reverse(block.Transactions ?? new List<VerifiedXCore.Models.Transaction>()))

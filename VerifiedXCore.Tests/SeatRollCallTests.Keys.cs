@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
+using Newtonsoft.Json.Linq;
 using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Bitcoin.FROST;
 using VerifiedXCore.Data;
@@ -19,14 +20,14 @@ namespace VerifiedXCore.Tests
     public partial class SeatRollCallTests
     {
         /// <summary>A network whose blocks look at the vault keys, with the holders counted by their seats from <paramref name="bySeatFrom"/>.</summary>
-        private async Task WithKeys(int seats, long bySeatFrom, Func<Task> test)
+        private async Task WithKeys(int seats, long bySeatFrom, Func<Task> test, long epochBlocks = 10)
         {
             var prior = (Globals.KeyHoldersBySeatHeight, Globals.SweepAndStepAgreeHeight, Globals.SeatWatchBlocks, Globals.RekeyBudgetBlocks, Globals.CheckBlockHealthHeight, Globals.RetiredKeyHealthHeight);
             try
             {
                 (Globals.KeyHoldersBySeatHeight, Globals.SweepAndStepAgreeHeight, Globals.SeatWatchBlocks, Globals.RekeyBudgetBlocks, Globals.CheckBlockHealthHeight, Globals.RetiredKeyHealthHeight)
                     = (bySeatFrom, 1, 1_200, 1_200, 1, 1);
-                await Network(seats, Start);
+                await Network(seats, Start, epochBlocks);
                 BtcAttestStore.SaveMeta(new AttestationMetaRow());                                // the Bitcoin view has started
                 Globals.BitcoinAttestationRecordHeight = Start;
                 await test();
@@ -230,6 +231,39 @@ namespace VerifiedXCore.Tests
         });
 
         /// <summary>
+        /// Six of ten seats are gone for good. One of the four left was suspended when finality stopped and is back in P since: it has
+        /// no vote until another checkpoint is final, and none will be. The three that vote hear no more than a third by their
+        /// votes, but the fourth is here by its heartbeats, and the four are enough: the gone are found silent, and the key they
+        /// held with them reads as unable to sign and as due, as it does when all four vote.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public Task HoldersGoneForGood_AreFound_ThoughOneOfThoseHereCannotVoteYet(bool oneCannotVote) => WithKeys(10, Start, async () =>
+        {
+            var (here, gone) = (_seats.Take(4).ToList(), _seats.Skip(4).ToList());
+            Key("aa", _seats, FrostDkgAttestation.PairThreshold(10));
+            if (oneCannotVote)
+            {
+                var row = ValidatorSeats.Row(here[3].Address)!;
+                (row.State, row.SuspendedAtHeight) = (SeatState.Suspended, Start);
+                SeatRows.Update(row);
+                var sets = DbContext.DB_BtcAttest.GetCollection<SeatSetRow>(ValidatorSeats.SetsCollection);
+                var set = ValidatorSeats.SetAt(Start)!;
+                set.Members.Remove(here[3].Address);
+                sets.Update(set);
+                ResetCaches();
+            }
+            var voting = here.Take(oneCannotVote ? 3 : 4).ToList();
+            await RunTerm(voting, here.Except(voting).ToList(), Voting.Stopped, 61, 1_901);
+            Assert.Equal(!oneCannotVote, Finality.VotersFor(Finality.LastJustified()!.Epoch).Contains(here[3].Address));
+            Assert.Equal((SeatState.Seat, 10), (StateOf(here[3]), ValidatorSeats.SetAt(1_800)!.Reference));
+            Assert.Equal(gone.Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal), SilentAt(1_800));
+            Assert.Equal((4, 1_900L), (KeyRow("aa").HealthyHolders, KeyRow("aa").RekeyDueSinceVfxHeight));
+            Assert.False(CanSign("aa", 1_901));
+        });
+
+        /// <summary>
         /// A node that hears no more than half of the reference is cut off, and names nobody, while blocks show more than half alive.
         /// When blocks show no more either, it names those it does not hear, but none that the change point could suspend: their
         /// names count for a suspension as before the rule. Those found silent earlier stay off their keys all the same.
@@ -366,6 +400,142 @@ namespace VerifiedXCore.Tests
             Assert.Equal(!gone, CanSign("aa", 1_951));
             await Judged(2_100, h => h == 2_000 ? new[] { Life(away) } : Array.Empty<Transaction>());
             Assert.Equal(10, KeyRow("aa").HealthyHolders);
+        });
+
+        /// <summary>
+        /// A network on mainnet's clock: the roll call speaks for the 1,000 blocks before a change point, as many as a seat may be
+        /// quiet before it is off its keys, and a checkpoint comes every 50. Change points are 2,400 blocks apart, the first after
+        /// the start at 3,000, and a seat is suspended after three times that.
+        /// </summary>
+        private Task OnMainnetsClock(int seats, Func<Task> test) => WithKeys(seats, Start, async () =>
+        {
+            (Globals.SeatChangePointBlocks, Globals.SeatSuspendBlocks) = (2_400, 7_200);
+            await test();
+            Assert.Equal(seats, Seated(_seats));                                                  // nobody is suspended for it
+        }, epochBlocks: 50);
+
+        /// <summary>A heartbeat as the seat's own node writes it for the block at <paramref name="height"/>.</summary>
+        private static Transaction OwnHeartbeat(Seat s, long height)
+        {
+            Globals.ValidatorAddress = s.Address;
+            return Signed(s, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, VBTCValidatorHeartbeatService.HeartbeatData(new { ValidatorAddress = s.Address, IPAddress = "8.8.8.8", FrostPublicKey = s.Pub, IsS3C = false }, height));
+        }
+
+        /// <summary>
+        /// Four of sixteen seats have the block committee. Blocks carry their heartbeats alone, each naming every other seat, so they
+        /// show no more than half of the seats alive. Two of the other twelve are cut off one after the other, for some 900 and
+        /// 700 blocks, and hear themselves alone, or the four too: no more than a third, so they name nobody. Blocks carry the
+        /// heartbeat each one's node writes meanwhile, and nothing it says once it is back. Every holder of the key still counts.
+        /// The two named the other ten, and with the four that was more than a third.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public Task SeatsCutOffOneAfterTheOther_TakeNobodyOffTheirKeys(bool theFourReachThem) => OnMainnetsClock(16, async () =>
+        {
+            var (four, others) = (_seats.Take(4).ToList(), _seats.Skip(4).ToList());
+            Key("aa", _seats, FrostDkgAttestation.PairThreshold(16));
+            async Task CutOff(Seat node, long from, long to, long heartbeatAt)
+            {
+                await Through(from - 1);
+                FinalityVotePool.ResetForTests();                                                  // from here this is the node cut off
+                SeatRollCallService.ResetForTests();
+                for (var h = from; h <= to; h++)
+                {
+                    var tip = h - 1;
+                    await FinalityVoteService.StepAsync();
+                    if (FinalityVoteService.TargetEpochAt(tip) is var target && tip == Opens(target))
+                        foreach (var v in (theFourReachThem ? four.Append(node) : new[] { node }).Select(s => Vote(s, Finality.LastJustified()!.Epoch, target)))
+                            Assert.Null(FinalityVotePool.Receive(v.Vote.Text, v.Signature));
+                    var txs = h % 500 == 200 ? four.Select(s => Life(s, rollCall: h > 2_000 ? Naming(others, 3_000) : null)).ToList() : new List<Transaction>();
+                    if (h == heartbeatAt) txs.Add(OwnHeartbeat(node, h));
+                    await Apply(h, txs.ToArray());
+                }
+                Assert.Equal(heartbeatAt, ValidatorSeats.Row(node.Address)!.LastSignOfLifeHeight);
+            }
+            await CutOff(others[0], 1_363, 2_300, heartbeatAt: 2_092);
+            await CutOff(others[1], 2_301, 2_995, heartbeatAt: 2_985);
+            await Through(3_101);
+            Assert.All(four, s => Assert.Equal(3_000, ValidatorSeats.Row(s.Address)!.RollCallFor));
+            Assert.Empty(SilentAt(3_000));
+            Assert.Equal((16, 0L), (KeyRow("aa").HealthyHolders, KeyRow("aa").RekeyDueSinceVfxHeight));
+            Assert.True(CanSign("aa", 3_102));
+            Assert.All(others.Take(2), s => Assert.Null(ValidatorSeats.Row(s.Address)!.RollCallSilent));
+        });
+
+        /// <summary>
+        /// Two of sixteen seats cannot vote yet, so the others hear them by their heartbeats alone, and blocks carried one of each just
+        /// before the window. One is away since. The other's node writes its next one an interval later, and it waits in the
+        /// mempools. A committee with three dishonest seats leaves that one out and carries of the others' heartbeats only those that
+        /// name this seat: there is none, as nobody names a seat whose next heartbeat is not overdue, and it still counts for its
+        /// keys. With an honest committee the one that is away is found silent, and it alone.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public Task ASeatThatCannotVoteYet_IsNotNamedBetweenTwoOfItsHeartbeats(bool dishonest) => OnMainnetsClock(16, async () =>
+        {
+            const long last = 1_990;
+            var (three, others, here, away) = (_seats.Take(3).ToList(), _seats.Skip(3).Take(11).ToList(), _seats[14], _seats[15]);
+            Key("aa", _seats, FrostDkgAttestation.PairThreshold(16));
+            var next = Enumerable.Range(0, 1_000).Select(i => last + i).First(tip =>
+                VBTCValidatorHeartbeatService.WhyNow(tip, new Bitcoin.Models.VBTCValidator { ValidatorAddress = here.Address, IsActive = true, LastHeartbeatBlock = last }) != null) + 30;   // it looks every five minutes
+            SeatRollCallService.WaitingLife = () => Globals.LastBlock.Height >= next && (dishonest || Globals.LastBlock.Height < next + 5) ? new[] { here.Address } : Array.Empty<string>();
+            bool Names(Transaction heartbeat, long h, Seat seat) => Said(SeatRollCall.Read(heartbeat.FromAddress, heartbeat.Data, h)?.Silent).Contains(seat.Address);
+            for (var h = Globals.LastBlock.Height + 1; h <= 3_000; h++)
+            {
+                var txs = new List<Transaction>();
+                var tip = h - 1;
+                await FinalityVoteService.StepAsync();
+                if (FinalityVoteService.TargetEpochAt(tip) is var target && target > Finality.LastJustified()!.Epoch && tip == Opens(target))
+                {
+                    var votes = three.Concat(others).Select(s => Vote(s, Finality.LastJustified()!.Epoch, target)).ToList();
+                    foreach (var v in votes) FinalityVotePool.Receive(v.Vote.Text, v.Signature);
+                    txs.Add(VotesTx(votes, h));
+                }
+                if (h == last) txs.AddRange(new[] { Life(here), Life(away) });
+                if (!dishonest && h == next + 5) txs.Add(Life(here));
+                if (h > last && h % 50 == 0 && h < 3_000)
+                {
+                    if (dishonest) txs.AddRange(three.Select(s => Life(s, rollCall: Naming(new[] { here, away }, 3_000))));
+                    var written = others.Select(s => OwnHeartbeat(s, h)).ToList();
+                    Assert.All(written, t => Assert.False(Names(t, h, here), $"named at {h}"));
+                    Assert.All(written, t => Assert.Equal(h > last + SeatRollCallService.HeartbeatOverdueBlocks, Names(t, h, away)));
+                    if (!dishonest) txs.AddRange(written);
+                }
+                await Apply(h, txs.ToArray());
+            }
+            await Through(3_101);
+            Assert.Equal(dishonest ? Array.Empty<string>() : new[] { away.Address }, SilentAt(3_000));
+            Assert.Equal(dishonest ? 16 : 15, KeyRow("aa").HealthyHolders);
+        });
+
+        /// <summary>
+        /// A seat that asked to leave is in the registry no more, by its own exit, and counts for no key it holds, neither a current one
+        /// nor a replaced one whose coins still wait, though it is a seat to its exit point and the others hear it. So it was before the height.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public Task ASeatThatAskedToLeave_CountsForNoKeyItHolds(bool rule) => WithKeys(10, rule ? Start : long.MaxValue, async () =>
+        {
+            var prior = Globals.MigrateFirstHeight;
+            Globals.MigrateFirstHeight = Start;
+            try
+            {
+                var (staying, leaves) = (_seats.Take(9).ToList(), _seats[9]);
+                Key("aa", _seats, 9);
+                Key("bb", _seats, 9, retiredAt: 1);
+                await RunTerm(_seats, new List<Seat>(), Voting.Regular, 61, 800);
+                Assert.Equal(10, BtcVaultKeys.HealthyHoldersAt(KeyRow("bb"), 800));
+                await Apply(800, Signed(leaves, TransactionType.VBTC_V2_VALIDATOR_EXIT, JObject.FromObject(new { ValidatorAddress = leaves.Address }).ToString()));
+                ValidatorSeats.RequestLeave(leaves.Address, 800, toS3C: false);                    // as the bonds do, which are off here
+                await RunTerm(staying, new List<Seat>(), Voting.Regular, 61, 1_301);
+                Assert.Equal(SeatState.Seat, StateOf(leaves));
+                Assert.Equal(rule ? new List<string>() : null, ValidatorSeats.SetAt(1_200)!.SilentMembers);
+                Assert.Equal((9, 9), (KeyRow("aa").HealthyHolders, KeyRow("bb").HealthyHolders));
+            }
+            finally { Globals.MigrateFirstHeight = prior; }
         });
 
         /// <summary>
