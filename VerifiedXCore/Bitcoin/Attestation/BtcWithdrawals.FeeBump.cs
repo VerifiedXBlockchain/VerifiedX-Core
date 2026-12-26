@@ -46,11 +46,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// withdrawal otherwise has no dead pins: its pins spend the same coins and die together, and it closes.)
         /// </summary>
         public static bool HasRoomForPayment(VaultWithdrawalRow row) => LivePayments(row) < MaxPins;
+        internal static bool HasRoomForPayment(FixedFigures says) => says.LivePayments < MaxPins;
 
         /// <summary>The row's transactions that pay its destination and can still confirm.</summary>
         internal static int LivePayments(VaultWithdrawalRow row) => row.Pins.Count(p => !p.IsRelease && !p.Dead);
         /// <summary>Whether the withdrawal may have one more release transaction pinned.</summary>
         public static bool HasRoomForRelease(VaultWithdrawalRow row) => row.Pins.Count(p => p.IsRelease) < MaxReleasePins;
+        internal static bool HasRoomForRelease(FixedFigures says) => says.Releases < MaxReleasePins;
 
         /// <summary>The withdrawal a fee bump names, as "requestHash|scUID" with the contract as state spells it; null when it does not say.</summary>
         public static string? FeeBumpRef(Transaction tx)
