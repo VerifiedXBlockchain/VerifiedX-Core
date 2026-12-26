@@ -397,6 +397,73 @@ namespace VerifiedXCore.Tests
             });
         }
 
+        /// <summary>
+        /// The committee certified two branches before the end, and the electors elected on the one this node does not hold. A seat has the
+        /// election: this node goes over to its branch from the last common block on and takes the election there, whether it waits at the end,
+        /// has gone on past it, or is not there yet. An election too few signed, or a branch that does not hold together, moves nothing.
+        /// </summary>
+        [Theory]
+        [InlineData(781)]
+        [InlineData(785)]
+        [InlineData(780)]
+        public async Task ANodeOnAnotherBranchThanTheElectors_GoesOverToTheirs(long tip)
+        {
+            await OrderStands(778, snapshots: true);
+            (Globals.ValidatorAddress, VreeService.LocalKey) = ("", () => ("", null, ""));
+            var order = TermEnd.Standing()!;
+            TipMade(900);
+            var now = TimeUtil.GetTime();
+            async Task<Dictionary<long, Block>> Branch(long to, long later)
+            {
+                var blocks = new Dictionary<long, Block>();
+                for (var h = 779L; h <= to; h++)
+                {
+                    blocks[h] = RealBlock(Office, made: now - 800 + (h - 779) * 20 + later);
+                    var (taken, step) = await Takes(blocks[h]);
+                    Assert.True(taken, step);
+                }
+                return blocks;
+            }
+            var theirs = await Branch(781, 0);
+            var (elected, refusals) = ElectedAtTheTip(Outside);
+            Assert.True(elected != null, string.Join(" | ", refusals));
+            theirs[782] = RealBlock(MembersOf(elected!), elected);
+            Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(778));
+            Assert.Equal((778, Hex(778)), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+            var mine = await Branch(Math.Min(tip, 781), 5);
+            Assert.NotEqual(theirs[779].Hash, mine[779].Hash);
+            if (tip > 781)
+            {
+                Assert.True(TermEnd.StillWaits());
+                _seconds += TermEnd.WaitsSeconds;
+                Assert.False(TermEnd.StillWaits());
+                for (var h = 782; h <= tip; h++) { await Apply(h); Snapshots(h); }
+            }
+
+            async Task<List<string>> Pulls(Func<long, Block> serves)
+            {
+                _seconds += TermEndService.PullSeconds;
+                return (await WithSeats(async _ => await TermEndService.PullAsync(), (_, path, _) => path.StartsWith("GetElectionAbove/") ? "782"
+                    : path.StartsWith("GetBlock/") && long.Parse(path[9..]) is >= 779 and <= 782 and var h ? JsonConvert.SerializeObject(serves(h)) : "0")).Where(a => a.Contains("GetBlock/")).ToList();
+            }
+            var before = Globals.LastBlock.Hash;
+            var few = JsonConvert.DeserializeObject<Block>(JsonConvert.SerializeObject(theirs[782]))!;
+            few.MembershipRecord!.Signatures[3] = few.MembershipRecord.Signatures[2];
+            Assert.Equal(new[] { "6 GetBlock/782" }, await Pulls(h => h == 782 ? few : theirs[h]));
+            Assert.Equal(new[] { "6 GetBlock/782", "6 GetBlock/781", "6 GetBlock/780" }, await Pulls(h => h == 780 ? mine[780] : theirs[h]));
+            await WithSeats(async _ => Assert.False(await TermEndService.TakeElectedAsync(new TermEndOrder { Checkpoint = 780, EndsAt = 782 }, theirs[782], AddressOf(6))),
+                (_, path, _) => JsonConvert.SerializeObject(theirs[long.Parse(path[9..])]));                                                                // no common block above the checkpoint
+            Assert.Equal((tip, before), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+
+            await Pulls(h => theirs[h]);
+            Assert.Equal((782, theirs[782].Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+            for (var h = 779L; h <= 781; h++) Assert.Equal(theirs[h].Hash, BlockchainData.GetBlockHashByHeight(h));
+            Assert.Equal(782, StateData.StateAppliedThrough);
+            Assert.Equal(elected!.RecordHash, MembershipChain.RecordFor(783)?.RecordHash);
+            Assert.Empty(TermEnd.Unanswered());
+            Assert.False(RecoverySourcePolicy.IsActive);
+        }
+
         /// <summary>Whoever sends junk in a seat's name makes this node work out no electors: every signature is looked at before.</summary>
         [Fact]
         public async Task AnOrderWithOneGoodSignature_CostsNoElectors()

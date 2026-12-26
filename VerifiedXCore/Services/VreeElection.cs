@@ -1202,6 +1202,25 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
+        /// Whether two thirds of the electors signed the emergency election a block carries, for the block's own parent, which this
+        /// chain need not hold: the electors are the same on every branch (<see cref="EpochOnChain"/>). What a node judges
+        /// before it goes over to the branch below such a block (TermEndService). Whom the record seats and who
+        /// certified the block is judged with its parent in place, as for every block (<see cref="JudgeCarried"/>).
+        /// </summary>
+        internal static bool RatifiedForItsParent(Block block)
+        {
+            var r = block.MembershipRecord;
+            if (r?.ChangeType != EmergencyElectionChangeType || !Active(block.Height) || r.EffectiveFromHeight != block.Height || r.Casters == null || r.Signatures == null) return false;
+            if (!string.Equals(r.EpochHash, block.PrevHash, StringComparison.OrdinalIgnoreCase)) return false;
+            if (CasterMembershipStore.FieldHoldingTheSeparator(r) != null || CasterMembershipStore.ComputeRecordHash(r) != r.RecordHash) return false;
+            if (EpochOnChainUncached(r) is not { Dark: false } epoch || r.Signatures.Count != epoch.RatifyNeeded) return false;
+            var payload = CasterMembershipStore.CanonicalPayload(r);
+            var signers = new HashSet<string>(StringComparer.Ordinal);
+            return r.Signatures.All(s => !string.IsNullOrEmpty(s?.SignerAddress) && epoch.Electors.ContainsKey(s.SignerAddress) && signers.Add(s.SignerAddress)
+                && SignatureService.VerifySignature(s.SignerAddress, payload, s.Signature ?? ""));
+        }
+
+        /// <summary>
         /// <see cref="EpochOnChain"/> read off the live election's caches: evidence names past elections at any height in its
         /// window, and each of the single-entry caches the live election keeps (the epoch, the active set at its anchor, the
         /// registry's active set at one height) would otherwise be replaced by that election's, and read again from blocks at

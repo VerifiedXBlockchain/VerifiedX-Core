@@ -38,6 +38,8 @@ namespace VerifiedXCore.Services
         internal const long CollectorsTurnSeconds = 30;
         private const long CollectAgainSeconds = 15;
         private const long RewindAgainSeconds = 60;
+        /// <summary>How long a seat may take to say which blocks lie below the elected one on another branch. Another seat is asked at the next turn.</summary>
+        private const int BranchSeconds = 60;
 
         private static long _nextPull, _nextCollect, _nextRewind, _provenSince = -1;
         private static volatile Mine? _mine;
@@ -229,15 +231,16 @@ namespace VerifiedXCore.Services
         /// Takes the block that carries the election after an order: as the next block when this node is there, by a reorg from the seat
         /// that served it when this node's chain went on. Its election and its committee's certificate are judged first, and the
         /// block in full as any other. Also when this node has a block of that hash there: the election is not in the hash, and
-        /// it has the block without it. Not while another recovery runs, whose sources these would replace.
+        /// it has the block without it. When the seat's branch parts from this node's before that block, the blocks below it come first
+        /// (<see cref="TakeBranchBelowAsync"/>). Not while another recovery runs, whose sources these would replace.
         /// </summary>
         internal static async Task<bool> TakeElectedAsync(TermEndOrder order, Block? block, string ip)
         {
             if (block?.MembershipRecord == null || block.Height <= order.Checkpoint || block.Height > order.EndsAt || block.GetBlockHash() != block.Hash) return false;
+            if (Globals.LastBlock.Height < block.Height - 1 || BlockchainData.GetBlockHashByHeight(block.Height - 1) != block.PrevHash)
+                if (!await TakeBranchBelowAsync(order, block, ip)) return false;
             if (VreeElection.JudgeCarried(block) != VreeElection.CarriedVerdict.Valid || !ConsensusCertificateVerifier.VerifyOrNotRequired(block)) return false;
-            var tip = Globals.LastBlock.Height;
-            if (tip < block.Height - 1) return false;
-            if (tip == block.Height - 1)
+            if (Globals.LastBlock.Height == block.Height - 1)
             {
                 ForkRecoveryUtility.ApproveIfCertified(block); // or a caster holds it against the round it last had here
                 return await BlockValidatorService.ValidateBlock(block, false);
@@ -245,6 +248,51 @@ namespace VerifiedXCore.Services
             if (ForkRecoveryUtility.IsRecoveryInProgress || RecoverySourcePolicy.IsActive) return false;
             RecoverySourcePolicy.Set(new[] { ip }, Array.Empty<string>());
             try { return await ForkRecoveryUtility.DeepReorgAsync(block.Height, block.Hash, ip, "TermEnd", block); }
+            finally { RecoverySourcePolicy.Clear(); }
+        }
+
+        /// <summary>
+        /// Goes over to the branch an elected block stands on, up to the block below it. A committee can certify two blocks at one height, and
+        /// the electors elect on the one they hold: a node that holds the other cannot judge the election, and its peers may
+        /// all be on that branch. Nothing is asked before two thirds of the electors are seen to have elected there. Then the seat names
+        /// the blocks down to the last common one, which lies at the order's checkpoint or above it, each by the hash the one above
+        /// it carries, and this node takes them from there, each judged in full. True when it holds the block below the elected one.
+        /// </summary>
+        private static async Task<bool> TakeBranchBelowAsync(TermEndOrder order, Block elected, string ip)
+        {
+            if (ForkRecoveryUtility.IsRecoveryInProgress || RecoverySourcePolicy.IsActive || !VreeElection.RatifiedForItsParent(elected)) return false;
+            static bool Holds(long height, string hash) => height <= Globals.LastBlock.Height && BlockchainData.GetBlockHashByHeight(height) == hash;
+            async Task<Block?> Named(long height, string hash) =>
+                await BlockAsync(ip, height) is { } b && b.Height == height && b.Hash == hash && b.GetBlockHash() == hash ? b : null;
+
+            // Only the hashes are kept on the way down: a branch is up to a hundred blocks.
+            var branch = new Stack<(long Height, string Hash)>();
+            var since = System.Diagnostics.Stopwatch.StartNew();
+            for (var (height, hash) = (elected.Height - 1, elected.PrevHash); !Holds(height, hash); height--)
+            {
+                if (height <= order.Checkpoint || since.Elapsed.TotalSeconds > BranchSeconds || DbBackgroundWork.CloseRequested) return false;
+                if (await Named(height, hash) is not { } block) return false;
+                branch.Push((height, hash));
+                hash = block.PrevHash;
+            }
+
+            RecoverySourcePolicy.Set(new[] { ip }, Array.Empty<string>());
+            try
+            {
+                foreach (var (height, hash) in branch)
+                {
+                    if (Holds(height, hash)) continue; // came by another way meanwhile
+                    if (DbBackgroundWork.CloseRequested || await Named(height, hash) is not { } block) return false;
+                    if (Globals.LastBlock.Height >= height) await ForkRecoveryUtility.DeepReorgAsync(height, hash, ip, "TermEnd", block);
+                    else
+                    {
+                        ForkRecoveryUtility.ApproveIfCertified(block);
+                        await BlockValidatorService.ValidateBlock(block, false);
+                    }
+                    if (!Holds(height, hash)) return false;
+                }
+                return Holds(elected.Height - 1, elected.PrevHash);
+            }
             finally { RecoverySourcePolicy.Clear(); }
         }
 
