@@ -51,6 +51,7 @@ namespace VerifiedXCore.Services
         {
             unread = false;
             var before = Volatile.Read(ref _lastRead);
+            using var own = NodeStateFaultException.ReadingOwnRecord();
             try
             {
                 var status = db.GetCollection<StateTreiStatus>(COLLECTION_NAME).FindOne(x => true);
@@ -160,6 +161,7 @@ namespace VerifiedXCore.Services
         /// <summary>Writes the held record, which is then no longer held. Under <see cref="_marking"/>.</summary>
         private static void Write(Known held)
         {
+            using var own = NodeStateFaultException.ReadingOwnRecord(); // one that cannot be written stays held, and is what counts
             var (status, col) = (held.Status!, held.Db.GetCollection<StateTreiStatus>(COLLECTION_NAME));
             if (held.Unread) KeepStops(status, col.FindOne(x => true));
             BeforeMarkWriteForTests?.Invoke(status);
