@@ -190,16 +190,21 @@ namespace VerifiedXCore.Tests
             Assert.Equal((BTCTransactionType.Send, 0M), (row.TransactionType, row.Fee));
         }
 
-        /// <summary>The server drops one connection: at a payment, at the transaction before it, or at the history when a pass goes on. Nothing is left out for it, nor a fee.</summary>
+        /// <summary>
+        /// The server drops one connection: at a payment, at the transaction before it, at the header of its block, or at the history when a pass goes on. Nothing is
+        /// left out for it, nor a fee.
+        /// </summary>
         [Theory]
         [InlineData("payment")]
         [InlineData("before")]
+        [InlineData("header")]
         [InlineData("history")]
         public async Task OneLostConnection_LeavesNothingOut(string at)
         {
             var paid = Enumerable.Range(0, 12).Select(i => Pays(Mine, 1_000 + i, signature: at == "history" ? 50_000 : 0, change: at != "history")).ToList();
             LookupAllowance.MostOfAnAddress = at == "history" ? 700_000 : _priorLimit;
             if (at == "payment") _server.DropsOnce = paid[0].GetHash().ToString();
+            if (at == "header") _server.DropsOnce = "blockchain.block.headers";
             if (at == "before") _server.DropsOnce = paid[0].Inputs[0].PrevOut.Hash.ToString();
             await AddressSyncService.SyncAddress(Mine.ToString());
             if (at == "history")
@@ -254,6 +259,49 @@ namespace VerifiedXCore.Tests
             Assert.Equal(9, Stored().Count);
             var row = Stored().Single(t => t.Hash == waiting.GetHash().ToString());
             Assert.True(row.IsConfirmed && row.ConfirmedHeight > 0 && row.Signature == waiting.ToHex() && row.Amount == 0.000006M);
+        }
+
+        /// <summary>
+        /// Whatever a payment pays (the address alone, no address at all, someone else with nothing back, a bare public key), it is stored once, under the address,
+        /// with its amount. More passes store nothing more, a waiting one is marked, and one that was stored under neither address is replaced.
+        /// </summary>
+        [Fact]
+        public async Task EachPayment_IsStoredOnce_WhateverItPays()
+        {
+            NBitcoin.Transaction Made(NBitcoin.Transaction? spent, params (long Value, Script To)[] outputs)
+            {
+                var tx = Net.CreateTransaction();
+                spent ??= Pays(Other, 200_000, onChain: false);
+                tx.Inputs.Add(new OutPoint(spent.GetHash(), 0));
+                foreach (var (value, to) in outputs) tx.Outputs.Add(Money.Satoshis(value), to);
+                _server.Add(tx, listed: true);
+                return tx;
+            }
+            var data = TxNullDataTemplate.Instance.GenerateScriptPubKey(new byte[] { 1, 2, 3 });
+            var (coinA, coinB) = (Pays(Mine, 100_000), Pays(Mine, 90_000));
+            await AddressSyncService.SyncAddress(Mine.ToString());
+            Assert.Equal(2, Stored().Count);
+
+            var amounts = new Dictionary<string, decimal> { [coinA.GetHash().ToString()] = 0.001M, [coinB.GetHash().ToString()] = 0.0009M };
+            string Expect(NBitcoin.Transaction tx, decimal amount) { amounts[tx.GetHash().ToString()] = amount; return tx.GetHash().ToString(); }
+            var alone = Expect(Made(null, (30_000, Mine.ScriptPubKey)), 0.0003M);
+            var withData = Expect(Made(null, (31_000, Mine.ScriptPubKey), (0, data)), 0.00031M);
+            var waiting = Expect(Made(null, (32_000, Mine.ScriptPubKey)), 0.00032M);
+            var nothingBack = Expect(Made(coinA, (80_000, Other.ScriptPubKey), (0, data)), 0.0008M);
+            var toAKey = Expect(Made(coinB, (50_000, new Key().PubKey.ScriptPubKey), (30_000, Mine.ScriptPubKey)), 0.0005M);
+            for (var i = 0; i < 3; i++) BitcoinTransaction.GetBitcoinTX()!.Insert(new BitcoinTransaction { Hash = alone, FromAddress = "", ToAddress = "", Amount = 0.0003M, BitcoinUTXOs = new() });
+            _server.Waiting.Add(waiting);
+            _server.Unconfirmed = 32_000;
+
+            for (var pass = 0; pass < 3; pass++)
+            {
+                await AccountCheckPass();
+                Assert.Equal(amounts.OrderBy(a => a.Key), Stored().Select(t => KeyValuePair.Create(t.Hash, t.Amount)).OrderBy(a => a.Key));
+                Assert.All(Stored(), t => Assert.Contains(Mine.ToString(), new[] { t.FromAddress, t.ToAddress }));
+                Assert.Equal(new[] { nothingBack, toAKey }.OrderBy(h => h), Stored().Where(t => t.TransactionType == BTCTransactionType.Send && t.FromAddress == Mine.ToString()).Select(t => t.Hash).OrderBy(h => h));
+                Assert.Equal(pass < 1 ? new[] { waiting } : Array.Empty<string>(), Stored().Where(t => !t.IsConfirmed).Select(t => t.Hash));
+                _server.Waiting.Clear();
+            }
         }
 
         /// <summary>
@@ -313,6 +361,8 @@ namespace VerifiedXCore.Tests
             public HashSet<string> Without { get; } = new();
             /// <summary>In no block yet.</summary>
             public HashSet<string> Waiting { get; } = new();
+            /// <summary>What the address has in no block yet. Above 0 every pass of the account check goes through the history.</summary>
+            public long Unconfirmed { get; set; }
             /// <summary>The next question with this method, or for this transaction, gets no answer.</summary>
             public string? DropsOnce { get; set; }
             public long BytesGiven => Interlocked.Read(ref _bytesGiven);
@@ -331,7 +381,7 @@ namespace VerifiedXCore.Tests
                 {
                     case "server.version": return new JArray("Loopback", "1.4");
                     case "blockchain.scripthash.get_balance":
-                        return new JObject { ["confirmed"] = _listed.Where(t => Its(_transactions[t].Outputs[0]) && !Spent(t)).Sum(t => _transactions[t].Outputs[0].Value.Satoshi), ["unconfirmed"] = 0 };
+                        return new JObject { ["confirmed"] = _listed.Where(t => Its(_transactions[t].Outputs[0]) && !Spent(t)).Sum(t => _transactions[t].Outputs[0].Value.Satoshi), ["unconfirmed"] = Unconfirmed };
                     case "blockchain.scripthash.listunspent":
                         return new JArray(_listed.Where(t => !Spent(t)).SelectMany(t => _transactions[t].Outputs.AsIndexedOutputs().Where(o => Its(o.TxOut))
                             .Select(o => new JObject { ["tx_hash"] = t, ["tx_pos"] = o.N, ["height"] = 100 + _listed.IndexOf(t), ["value"] = o.TxOut.Value.Satoshi })));

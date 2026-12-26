@@ -45,7 +45,8 @@ namespace VerifiedXCore.Bitcoin.Services
                         if (await pass.ReadAsync(bTx.TxHash) is not { } read)
                             continue;
 
-                        var blockHeader = await client.GetBlockHeaderHex(bTx.Height);
+                        // One lost connection is no answer: asked once more, or the transaction would be left out.
+                        var blockHeader = await client.GetBlockHeaderHex(bTx.Height) ?? await client.GetBlockHeaderHex(bTx.Height);
                         if (blockHeader != null)
                         {
                             var timestampHex = blockHeader.Hex.Substring(136, 8);
@@ -55,38 +56,8 @@ namespace VerifiedXCore.Bitcoin.Services
 
                             // Convert the reversed hex string to Unix timestamp
                             var timestampUnix = TimeUtil.GetTime(reversedTimestampHex);
-                            var (rawTx, tx, isOutgoing, fee) = read;
-                            var bitcoinAddress = VerifiedXCore.Utilities.BoundedDecode.BitcoinAddress(address, Globals.BTCNetwork);
-
-                            var fromAddress = "";
-                            var toAddress = "";
-                            var amount = 0.0M;
-                            foreach (var output in tx.Outputs)
-                            {
-                                var outputAddress = output.ScriptPubKey.GetDestinationAddress(Globals.BTCNetwork);
-                                if (outputAddress == null) continue; // it pays no address
-
-                                // Heuristic: if the address is not the sender's address, it's likely a recipient
-                                if (outputAddress == bitcoinAddress && isOutgoing)
-                                {
-                                    fromAddress = address;
-                                    toAddress = outputAddress.ToString();
-                                }
-                                if (outputAddress != bitcoinAddress && isOutgoing)
-                                {
-                                    amount = output.Value.ToUnit(MoneyUnit.BTC);
-                                }
-
-                                if (outputAddress != bitcoinAddress && !isOutgoing)
-                                {
-                                    fromAddress = outputAddress.ToString();
-                                    toAddress = address;
-                                }
-                                if (outputAddress == bitcoinAddress && !isOutgoing)
-                                {
-                                    amount = output.Value.ToUnit(MoneyUnit.BTC);
-                                }
-                            }
+                            var (rawTx, _, isOutgoing, fee) = read;
+                            var (fromAddress, toAddress, amount) = pass.Listed(read);
 
                             var nTx = new BitcoinTransaction
                             {

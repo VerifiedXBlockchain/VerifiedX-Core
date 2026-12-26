@@ -54,6 +54,26 @@ namespace VerifiedXCore.Bitcoin.Services
             return read;
         }
 
+        /// <summary>
+        /// What a transaction is listed with. The address itself is always one of the two: under neither, its row would not be found again, and be stored anew by
+        /// every pass.
+        /// </summary>
+        public (string From, string To, decimal Amount) Listed(Read read)
+        {
+            var (from, to, amount) = (read.IsOutgoing ? _address : "", read.IsOutgoing ? "" : _address, Money.Zero);
+            foreach (var output in read.Tx.Outputs)
+            {
+                var isOwn = output.ScriptPubKey == _script;
+                if (isOwn && read.IsOutgoing)
+                    to = _address;
+                if (!isOwn && !read.IsOutgoing && output.ScriptPubKey.GetDestinationAddress(Globals.BTCNetwork) is { } other) // (not every output pays an address)
+                    from = other.ToString();
+                if (isOwn != read.IsOutgoing && output.Value > Money.Zero)
+                    amount = output.Value;
+            }
+            return (from, to, amount.ToUnit(MoneyUnit.BTC));
+        }
+
         /// <summary>The pass has gone through the history.</summary>
         public void End()
         {

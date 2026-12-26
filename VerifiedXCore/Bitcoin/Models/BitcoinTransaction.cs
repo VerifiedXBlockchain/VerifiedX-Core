@@ -54,16 +54,16 @@ namespace VerifiedXCore.Bitcoin.Models
             }
             else
             {
-                var utxo = bitcoin.FindOne(x => x.Hash == btcUTXO.Hash && x.FromAddress == btcUTXO.FromAddress);
-                if (utxo != null)
-                {
+                // (The database keeps an empty address as none.)
+                var same = bitcoin.Find(x => x.Hash == btcUTXO.Hash).Select(x => (x.Id, From: x.FromAddress ?? "", To: x.ToAddress ?? "")).ToList();
+                if (same.Any(x => x.From == (btcUTXO.FromAddress ?? "") && x.From + x.To != ""))
                     return false;
-                }
-                else
-                {
-                    bitcoin.InsertSafe(btcUTXO);
-                    return true;
-                }
+
+                // Rows with neither address, which earlier versions stored at every pass, are found under no address: this one takes their place.
+                foreach (var lost in same.Where(x => x.From + x.To == ""))
+                    bitcoin.DeleteSafe(lost.Id);
+                bitcoin.InsertSafe(btcUTXO);
+                return true;
             }
 
             return false;
