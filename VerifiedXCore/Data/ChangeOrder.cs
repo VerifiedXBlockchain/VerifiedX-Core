@@ -23,7 +23,7 @@ namespace VerifiedXCore.Data
 
         /// <summary>The index expression for the rows of whom <paramref name="whose"/> names, each with its <paramref name="id"/>.</summary>
         internal static string IndexBy(string whose, string id) => $"IIF(IS_MATCH({whose}, '{SignOrSpace}') = true, null, IIF(IS_MATCH({whose}, '[^0-9A-Za-z]') = true OR LENGTH({whose}) > 128, '', {whose} + '|' + {HeightExpression} + '|' + {id}))";
-        /// <summary>The characters of ASCII that are seen and are no letter or digit: no sort rules leave them out of a comparison.</summary>
+        /// <summary>The characters of ASCII that are seen and are no letter or digit: the sort rules a node's database is made with (en-US) leave none of them out of a comparison, as those of some languages do.</summary>
         private const string SignOrSpace = "[ -/:-@[-`{-~]";
 
         /// <summary>How many rows one query takes at most, and how long it goes on for: a document can be some megabytes.</summary>
