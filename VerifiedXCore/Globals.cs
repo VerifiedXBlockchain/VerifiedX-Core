@@ -1885,6 +1885,17 @@ namespace VerifiedXCore
         public static long SeatRollCallHeight = long.MaxValue;
         public const long SeatRollCallTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height few voters never decide for all the seats (Finality.Count). A finality vote from before the last final
+        /// checkpoint counts for nothing: the voters of an old checkpoint are those of its seats that are still seats. And a
+        /// checkpoint is justified, or a node found to have diverged, only by votes of at least a third of the seats, rounded up
+        /// (Finality.QuorumFor): suspended seats do not vote, so the voters left can be few. While fewer than that can vote finality
+        /// waits. From the first change point at this height a node also counts a seat that has no vote yet as heard, by its
+        /// heartbeats, before it names those it did not hear from (SeatRollCallService). No earlier than FinalityEnforceHeight, from
+        /// which suspended seats are no voters; on mainnet together with it. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long FinalityLeastVotesHeight = long.MaxValue;
+        public const long FinalityLeastVotesTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height the electors can end the term of a committee that keeps finality votes out of blocks and goes on though
         /// the validators no longer acknowledge it (TermEnd). Two thirds of the seats outside the committee sign, for a checkpoint
         /// of the chain, that its term ends two checkpoints on; from there a node takes only a block that carries an election, goes
@@ -1907,8 +1918,9 @@ namespace VerifiedXCore
         /// (BtcVaultKeys.CheckHealth, and with it whether the vault can sign) and for the rooms rule (BtcVaultKeys.SeatRooms). It
         /// starts with the first set of seats taken from this height, and suspends nobody. With that set a node also asks such a seat to take part
         /// in a public key ceremony, and takes part with it, though no recent block carries its heartbeat (UnlistedSeats). A seat that goes away is off its keys
-        /// at the first change point 1,000 blocks after its last sign of life, so up to a term later than before the height. A
-        /// holder that is no seat, and an S3C key's, counts as before. No earlier than SeatRollCallHeight, MigrateFirstHeight,
+        /// at the first change point 1,000 blocks after its last sign of life, once the others heard nothing from it for 1,100
+        /// (SeatRollCallService.SilentForKeysBlocks), so up to a term later than before the height. A
+        /// holder that is no seat, and an S3C key's, counts as before. No earlier than EarlyTermEndHeight (and with it SeatRollCallHeight), MigrateFirstHeight,
         /// CeremonyLivenessHeight and SweepAndStepAgreeHeight. Unset (long.MaxValue) on every network.
         /// </summary>
         public static long KeyHoldersBySeatHeight = long.MaxValue;
