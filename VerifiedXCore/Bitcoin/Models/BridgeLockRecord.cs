@@ -145,6 +145,7 @@ namespace VerifiedXCore.Bitcoin.Models
         /// <summary>Called when a VBTC_V2_BRIDGE_LOCK is applied chain-wide (state trei update).</summary>
         public static bool TryMarkVfxLockConfirmed(string lockId, string vfxTxHash, long vfxBlockHeight = 0)
         {
+            using var own = NodeStateFaultException.ReadingOwnRecord();
             lock (Writes)
             try
             {
@@ -302,6 +303,7 @@ namespace VerifiedXCore.Bitcoin.Models
         /// </summary>
         public static void FinalizeFromChainUnlockIfPending(string lockId)
         {
+            using var own = NodeStateFaultException.ReadingOwnRecord();
             lock (Writes)
             try
             {
