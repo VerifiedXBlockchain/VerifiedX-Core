@@ -36,6 +36,7 @@ namespace VerifiedXCore.Tests
                 var ms = MempoolSizeUtility.PartOf(MempoolSizeUtility.ProposalTimeMs, rest);
                 var rows = TransactionData.GetPool().FindAll().ToList();
                 var nonReaders = rows.Where(t => t.TransactionType == TransactionType.RESERVE).ToList();
+                var sizes = rows.ToDictionary(t => t.Hash, t => CandidateFacts.Known(t)?.Bytes ?? MempoolSizeUtility.CandidateBytes(t));
                 var occupied = nonReaders.Sum(MempoolSizeUtility.CandidateBytes);
                 var total = rows.Sum(MempoolSizeUtility.CandidateBytes);
                 Assert.True(occupied < part);
@@ -56,6 +57,19 @@ namespace VerifiedXCore.Tests
                 };
                 var chosen = await Proposed();
                 Assert.Equal(nonReaders.Count, checkedOthers);
+                // Check the room the chosen rows really leave, with the same rounding as the producer.
+                var approved = chosen.Select(t => t.Hash).ToHashSet();
+                var room = new MempoolSizeUtility.LaneBudget();
+                foreach (var tx in rows.Where(t => t.Hash != large.Hash && t.Hash != small.Hash))
+                {
+                    Assert.Contains(tx.Hash, approved);
+                    room.Add(tx.TransactionType == TransactionType.RESERVE ? rest : MempoolSizeUtility.Lane.Payments, sizes[tx.Hash]);
+                }
+                var bigBytes = sizes[large.Hash];
+                Assert.False(room.HasRoom(rest, bigBytes, ownPart: true));
+                Assert.Equal(paymentsKb == 0, room.HasRoom(rest, bigBytes, ownPart: false));
+                if (paymentsKb == 0) room.Add(rest, bigBytes);
+                Assert.True(room.HasRoom(rest, sizes[small.Hash], ownPart: false));
                 Assert.Contains(chosen, t => t.Hash == small.Hash);
                 Assert.Equal(paymentsKb == 0, chosen.Any(t => t.Hash == large.Hash));
                 Assert.Equal(paymentsKb == 0 ? new[] { large.Hash, small.Hash } : new[] { small.Hash }, readers);
