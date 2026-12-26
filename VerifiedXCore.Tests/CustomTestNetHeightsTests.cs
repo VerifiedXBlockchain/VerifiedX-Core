@@ -965,23 +965,29 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The holders of a key count by the seats' roll call no earlier than a seat that asked to leave is told apart
-        /// (MigrateFirstHeight), whatever heights a release gives the two: with that one unset the rule is off.
+        /// (MigrateFirstHeight), and than the electors can end a committee's term (EarlyTermEndHeight), whatever heights a release gives them: with
+        /// one of those unset the rule is off.
         /// </summary>
-        [Fact]
-        public void KeyHoldersCountBySeat_NoEarlierThanALeavingSeatMigratesFirst()
+        [Theory]
+        [InlineData(nameof(Globals.MigrateFirstHeight), nameof(Globals.EarlyTermEndHeight))]
+        [InlineData(nameof(Globals.EarlyTermEndHeight), nameof(Globals.MigrateFirstHeight))]
+        public void KeyHoldersCountBySeat_NoEarlierThanALeavingSeatMigratesFirst_AndATermCanBeEnded(string needed, string other)
         {
             Globals.IsTestNet = false;
             Globals.IsCustomTestNet = false;
             foreach (var gate in new[] { nameof(Globals.SeatPopulationHeight), nameof(Globals.SeatRolesHeight), nameof(Globals.SlashableMessageV2Height), nameof(Globals.EvidenceRecordHeight),
                          nameof(Globals.CanonicalSignatureHeight), nameof(Globals.DataDatesAsTextHeight), nameof(Globals.FinalityVoteHeight), nameof(Globals.FinalityEnforceHeight),
-                         nameof(Globals.SeatReturnsUnpacedHeight), nameof(Globals.BtcEventProofHeight), nameof(Globals.CeremonyLivenessHeight), nameof(Globals.SweepAndStepAgreeHeight) })
+                         nameof(Globals.SeatReturnsUnpacedHeight), nameof(Globals.BtcEventProofHeight), nameof(Globals.CeremonyLivenessHeight), nameof(Globals.SweepAndStepAgreeHeight),
+                         nameof(Globals.MembershipChainHeight), nameof(Globals.VreeActivationHeight), nameof(Globals.DrawnCommitteeHeight), nameof(Globals.MembershipUncarriedReplaceHeight) })
                 typeof(Globals).GetField(gate)!.SetValue(null, 9_000_000L);
-            foreach (var (migrateFirst, starts) in new[] { (9_300_000L, 9_300_000L), (9_100_000L, 9_200_000L), (long.MaxValue, long.MaxValue) })
+            foreach (var (height, starts) in new[] { (9_300_000L, 9_300_000L), (9_100_000L, 9_200_000L), (long.MaxValue, long.MaxValue) })
             {
-                (Globals.SeatRollCallHeight, Globals.KeyHoldersBySeatHeight, Globals.MigrateFirstHeight) = (9_050_000L, 9_200_000L, migrateFirst);
+                (Globals.SeatRollCallHeight, Globals.KeyHoldersBySeatHeight) = (9_050_000L, 9_200_000L);
+                typeof(Globals).GetField(other)!.SetValue(null, 9_100_000L);
+                typeof(Globals).GetField(needed)!.SetValue(null, height);
                 Globals.ApplyNetworkHeights();
                 Assert.Equal(starts, Globals.KeyHoldersBySeatHeight);
-                Assert.Equal((9_050_000L, migrateFirst), (Globals.SeatRollCallHeight, Globals.MigrateFirstHeight));
+                Assert.Equal((9_050_000L, height), (Globals.SeatRollCallHeight, (long)typeof(Globals).GetField(needed)!.GetValue(null)!));
             }
         }
 

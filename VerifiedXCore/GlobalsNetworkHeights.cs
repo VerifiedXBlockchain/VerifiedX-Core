@@ -322,8 +322,9 @@ namespace VerifiedXCore
                 Math.Max(Globals.SeatRollCallHeight, Globals.DrawnCommitteeHeight)));
             // A key's holders count by the roll call only once it is taken, an S3C key is told apart from CeremonyLivenessHeight,
             // a seat's sign of life as a block found it is kept from SweepAndStepAgreeHeight, and who asked to leave is told from
-            // MigrateFirstHeight (without it a leaving seat would count for its keys to its exit point): on any network.
-            Globals.KeyHoldersBySeatHeight = Math.Max(Globals.KeyHoldersBySeatHeight, Math.Max(Math.Max(Globals.SeatRollCallHeight, Globals.MigrateFirstHeight),
+            // MigrateFirstHeight (without it a leaving seat would count for its keys to its exit point). And only once the electors can end
+            // the term of a committee that leaves out what keeps seats on their keys (EarlyTermEndHeight): on any network.
+            Globals.KeyHoldersBySeatHeight = Math.Max(Globals.KeyHoldersBySeatHeight, Math.Max(Math.Max(Globals.EarlyTermEndHeight, Globals.MigrateFirstHeight),
                 Math.Max(Globals.CeremonyLivenessHeight, Globals.SweepAndStepAgreeHeight)));
             Globals.FinalitySlashBurnHeight = Math.Max(Globals.FinalitySlashBurnHeight, Math.Max(Globals.FinalityVoteHeight, Globals.SlashBurnHeight));
             Globals.FinalitySlashBurnHeight = Math.Max(Globals.FinalitySlashBurnHeight, Globals.SlashEjectionCapHeight);

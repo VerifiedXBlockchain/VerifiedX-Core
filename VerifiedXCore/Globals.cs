@@ -1907,8 +1907,9 @@ namespace VerifiedXCore
         /// (BtcVaultKeys.CheckHealth, and with it whether the vault can sign) and for the rooms rule (BtcVaultKeys.SeatRooms). It
         /// starts with the first set of seats taken from this height, and suspends nobody. With that set a node also asks such a seat to take part
         /// in a public key ceremony, and takes part with it, though no recent block carries its heartbeat (UnlistedSeats). A seat that goes away is off its keys
-        /// at the first change point 1,000 blocks after its last sign of life, so up to a term later than before the height. A
-        /// holder that is no seat, and an S3C key's, counts as before. No earlier than SeatRollCallHeight, MigrateFirstHeight,
+        /// at the first change point 1,000 blocks after its last sign of life, once the others heard nothing from it for 1,100
+        /// (SeatRollCallService.SilentForKeysBlocks), so up to a term later than before the height. A
+        /// holder that is no seat, and an S3C key's, counts as before. No earlier than EarlyTermEndHeight (and with it SeatRollCallHeight), MigrateFirstHeight,
         /// CeremonyLivenessHeight and SweepAndStepAgreeHeight. Unset (long.MaxValue) on every network.
         /// </summary>
         public static long KeyHoldersBySeatHeight = long.MaxValue;
