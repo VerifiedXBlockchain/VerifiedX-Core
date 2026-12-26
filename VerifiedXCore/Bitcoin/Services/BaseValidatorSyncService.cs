@@ -1372,7 +1372,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>The admin nonces a seat signs for: a change and a removal each take two (proposed, and run 48 hours later at the earliest).</summary>
         internal const int SeatNoncesAhead = 10;
 
-        /// <summary>A new validator gives its signatures again after this long, or as soon as the change point or the nonce has moved: a validator that restarted has lost them.</summary>
+        /// <summary>A new validator gives its signatures again after this long, or as soon as the change point or the nonce has moved: for a validator that was not reached.</summary>
         internal static readonly TimeSpan SeatSignaturesGivenAgain = TimeSpan.FromMinutes(30);
 
         /// <summary>Past this many, signatures are taken only from validators that have their seat (at most ValidatorSeats.MaxSeats), about 3 KB each.</summary>
@@ -1380,8 +1380,28 @@ namespace VerifiedXCore.Bitcoin.Services
 
         private const int SeatSignatureBytes = 65;
 
-        /// <summary>By this node and the validator's Base address: what it signed ahead of time, from which change point and nonce on.</summary>
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long ChangePoint, ulong Nonce, byte[] Signatures)> _signedAhead = new(StringComparer.Ordinal);
+        private static int SeatSignaturesBytes => SeatSignatureBytes * SeatChangePointsAhead * SeatNoncesAhead;
+
+        /// <summary>
+        /// What one validator gives is written to disk (<see cref="BaseSeatAhead"/>) no more often than this, however often it gives it: what is there
+        /// covers change points and nonces ahead.
+        /// </summary>
+        private static readonly TimeSpan SeatsAheadWrittenAgain = TimeSpan.FromMinutes(10);
+
+        /// <summary>
+        /// By this node and the validator's Base address: what it signed ahead of time, from which change point and nonce on, and when that was
+        /// last written to disk. Read from there at first use, so a restart loses none.
+        /// </summary>
+        private static Lazy<System.Collections.Concurrent.ConcurrentDictionary<string, (long ChangePoint, ulong Nonce, byte[] Signatures, DateTime WrittenAt)>> _signedAhead = SeatsAheadOnDisk();
+
+        /// <summary>A read that fails is made again at the next use. Signatures for another number of change points or nonces are passed over.</summary>
+        private static Lazy<System.Collections.Concurrent.ConcurrentDictionary<string, (long ChangePoint, ulong Nonce, byte[] Signatures, DateTime WrittenAt)>> SeatsAheadOnDisk() => new(() =>
+        {
+            var held = new System.Collections.Concurrent.ConcurrentDictionary<string, (long ChangePoint, ulong Nonce, byte[] Signatures, DateTime WrittenAt)>(StringComparer.Ordinal);
+            foreach (var row in BaseSeatAhead.All())
+                if (row.Signatures?.Length == SeatSignaturesBytes && ulong.TryParse(row.AdminNonce, out var nonce)) held[row.Id] = (row.ChangePoint, nonce, row.Signatures, default);
+            return held;
+        }, System.Threading.LazyThreadSafetyMode.PublicationOnly);
 
         /// <summary>By this node: when it last gave its own, and for which change point and nonce.</summary>
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long ChangePoint, System.Numerics.BigInteger Nonce, DateTime At)> _seatSignaturesGiven = new(StringComparer.Ordinal);
@@ -1391,9 +1411,10 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>Keyed by this node too: one process answering as several nodes (the tests' network) keeps what each one has apart.</summary>
         private static string AheadKey(string baseAddress) => $"{Globals.ValidatorAddress}|{baseAddress.ToLowerInvariant()}";
 
-        internal static int SeatsAheadHeld => _signedAhead.Count;
+        internal static int SeatsAheadHeld => _signedAhead.Value.Count;
 
-        internal static void ForgetSeatsAhead() { _signedAhead.Clear(); _seatSignaturesGiven.Clear(); }
+        /// <summary>Forgets what is kept in memory, as a restart does (tests).</summary>
+        internal static void ForgetSeatsAhead() { _signedAhead = SeatsAheadOnDisk(); _seatSignaturesGiven.Clear(); }
 
         /// <summary>This node has a seat, or may have one soon, and is not on the list: it signs for its seat ahead of time and gives that to every validator on the list.</summary>
         private static async Task GiveSeatSignaturesAsync(long changePoint, BaseBridgeService.SignerView view, List<string> members, string myBase, long tip)
@@ -1436,24 +1457,28 @@ namespace VerifiedXCore.Bitcoin.Services
             if (string.IsNullOrEmpty(Globals.ValidatorAddress) || VbtcbTypedData.ExpectedVersion(tip + 1) != VbtcbTypedData.MessageVersionV6) return "Not a validator of the V6 contract";
             if (changePoint < 0 || req.VfxBlockHeight != changePoint) return "VfxBlockHeight is not the seats' current change point";
             if (!ulong.TryParse(req.AdminNonce, out var nonce)) return "Invalid admin nonce";
-            if ((req.SeatSignatures ?? "").Length != 2 * SeatSignatureBytes * SeatChangePointsAhead * SeatNoncesAhead) return "Not one signature for each change point and nonce";
+            if ((req.SeatSignatures ?? "").Length != 2 * SeatSignaturesBytes) return "Not one signature for each change point and nonce";
             if (RequesterOf(req) is not { } address) return "Not signed by the validator";
             if (!VerifiedXCore.Services.ValidatorSeats.MaySitBy(address, changePoint + SeatChangePointsAhead * Globals.SeatChangePointBlocks)) return "No seat it has or may have soon";
             byte[] signatures;
-            try { signatures = VerifiedXCore.Utilities.BoundedDecode.Hex(req.SeatSignatures!, SeatSignatureBytes * SeatChangePointsAhead * SeatNoncesAhead); } catch (FormatException) { return "Invalid signatures"; }
-            foreach (var old in _signedAhead.Where(s => s.Value.ChangePoint + SeatChangePointsAhead * Globals.SeatChangePointBlocks <= changePoint).ToList()) _signedAhead.TryRemove(old);
+            try { signatures = VerifiedXCore.Utilities.BoundedDecode.Hex(req.SeatSignatures!, SeatSignaturesBytes); } catch (FormatException) { return "Invalid signatures"; }
+            var (ahead, now) = (_signedAhead.Value, Clock());
+            foreach (var old in ahead.Where(s => s.Value.ChangePoint + SeatChangePointsAhead * Globals.SeatChangePointBlocks <= changePoint).ToList())
+                if (ahead.TryRemove(old)) BaseSeatAhead.Delete(old.Key);
             var key = AheadKey(BaseSignerSetPolicy.BaseAddressOf(req.RequesterPublicKey));
-            var known = _signedAhead.TryGetValue(key, out var held);
+            var known = ahead.TryGetValue(key, out var held);
             if (known && (held.ChangePoint, held.Nonce).CompareTo((changePoint, nonce)) > 0) return "Older than what it gave before";
-            if (!known && _signedAhead.Count >= SeatsAheadKept && VerifiedXCore.Services.ValidatorSeats.Row(address)?.State != VerifiedXCore.Services.SeatState.Seat) return "No room for one without a seat";
-            _signedAhead[key] = (changePoint, nonce, signatures);
+            if (!known && ahead.Count >= SeatsAheadKept && VerifiedXCore.Services.ValidatorSeats.Row(address)?.State != VerifiedXCore.Services.SeatState.Seat) return "No room for one without a seat";
+            var write = !known || now - held.WrittenAt >= SeatsAheadWrittenAgain;
+            ahead[key] = (changePoint, nonce, signatures, write ? now : held.WrittenAt);
+            if (write) BaseSeatAhead.Save(key, changePoint, nonce, signatures);
             return null;
         }
 
         /// <summary>The signature for its own seat that a new validator gave this node ahead of time, over <paramref name="digest"/>; null when it gave none that holds.</summary>
         internal static string? SignedAhead(string validator, long changePoint, System.Numerics.BigInteger adminNonce, byte[] digest)
         {
-            if (!_signedAhead.TryGetValue(AheadKey(validator), out var held)) return null;
+            if (!_signedAhead.Value.TryGetValue(AheadKey(validator), out var held)) return null;
             var (point, nonce) = ((changePoint - held.ChangePoint) / Math.Max(1, Globals.SeatChangePointBlocks), adminNonce - held.Nonce);
             if (changePoint < held.ChangePoint || point >= SeatChangePointsAhead || nonce < 0 || nonce >= SeatNoncesAhead) return null;
             var signature = "0x" + Convert.ToHexString(held.Signatures, (int)(point * SeatNoncesAhead + (int)nonce) * SeatSignatureBytes, SeatSignatureBytes).ToLowerInvariant();

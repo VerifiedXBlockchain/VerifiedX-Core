@@ -59,7 +59,7 @@ else approves anything. No owner, admin or pause key. Every message is EIP-712 t
   validator has nothing to set, to sign or to enter by hand, also after a restart.
   - While it runs, a new validator signs for its place ahead of time: every half hour it gives the validators on the list its
     signatures for the next change points, about five days on mainnet. When a change is made it also signs that it is there now.
-    A validator on the list that restarts gets them again from those that are running.
+    A validator on the list keeps them on disk, so it has them after a restart too.
   - All that are there go on. One that is away goes on only where the list needs it, by what it signed ahead of time, for it cannot
     sign for the list yet. Only where some have to wait (next point) does it make no difference who is there. With more than a third
     of all seats away at once the list can stand still until enough of them are back, as it would with all seats on it. If they do

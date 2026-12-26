@@ -571,6 +571,31 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The same, and the validators on the list are restarted while those that signed ahead of time are away: they still have what those gave them.
+        /// </summary>
+        [Theory]
+        [InlineData(2)]
+        [InlineData(3)]
+        [InlineData(4)]
+        public async Task NewSeatsAwayWhileTheListRestarts_LeaveNoGroupTheBlock(int silent)
+        {
+            var (honest, group, late) = (New(3), New(1), New(6));
+            await Start(honest.Concat(group).ToList(), late);
+            var (away, theirs) = (late.Take(silent).ToList(), group.Concat(late.Skip(4)).ToList());
+            for (var day = 0; day < 6; day++) await NextChangePoint(_all.Except(late.Skip(day + 1)));
+            await Loops(away, hours: 0);
+            Assert.Equal(4 * silent, BaseValidatorSyncService.SeatsAheadHeld);
+            BaseValidatorSyncService.ForgetSeatsAhead();
+            Down(away);
+            await Loops(honest, hours: 1.2);
+            Assert.Equal(new[] { "proposeValidatorChange" }, _contract.Calls);
+            Assert.Empty(Bases(late.Except(away)).Except(_contract.Add));
+            Assert.Equal(5, _contract.Add.Count);
+            _contract.Execute();
+            Assert.True(Independent(theirs));
+        }
+
+        /// <summary>
         /// Ten validators, three of them a group's. Two of the others leave, one a day, and still sign; the two new seats that take their place do not
         /// answer for five days, and never signed ahead of time. The second one that left stays on until they do: eight are blocked by the
         /// group's three, and nine are not.
@@ -1072,6 +1097,25 @@ namespace VerifiedXCore.Tests
             Assert.Contains("No room", await Given(By(late[2], now)));     // aged, and not in yet
             Assert.Null(await Given(By(late[1], now)));
             Assert.True(Holds(late[1]));
+
+            // A restart loses none of it, and what has run out is gone from the disk too. Whatever nonce one gives does not stop the others from being read.
+            BaseValidatorSyncService.SeatsAheadKept = _priorKept;
+            Globals.ValidatorAddress = late[0].Vfx;
+            Assert.Null(await Given(BaseValidatorSyncService.SignedRequest(BaseValidatorSyncService.SeatAhead, Array.Empty<string>(), null, ValidatorSeats.ChangePointAtOrBelow(Tip),
+                ulong.MaxValue.ToString(), copied.SeatSignatures)));
+            BaseValidatorSyncService.ForgetSeatsAhead();
+            Assert.Equal(2, BaseValidatorSyncService.SeatsAheadHeld);
+            Assert.True(Holds(late[1]));
+
+            // However often one gives it, it is written once in ten minutes; what was given last counts until then.
+            long OnDisk() => long.Parse(VerifiedXCore.Bitcoin.Models.BaseSeatAhead.All().Single(r => r.Id.EndsWith(late[1].Base)).AdminNonce);
+            Assert.Null(await Given(By(late[1], now + 1)));
+            Assert.Null(await Given(By(late[1], now + 2)));
+            Assert.False(Holds(late[1]));
+            Assert.Equal(now + 1, OnDisk());
+            _clock += TimeSpan.FromMinutes(10);
+            Assert.Null(await Given(By(late[1], now + 2)));
+            Assert.Equal(now + 2, OnDisk());
         }
 
         private static string SignedWith(V v, byte[] digest) => ValidatorEthKeyService.SignDigestHex(digest, Convert.FromHexString(v.Key.secret.ToString("x").PadLeft(64, '0')[^64..]));
