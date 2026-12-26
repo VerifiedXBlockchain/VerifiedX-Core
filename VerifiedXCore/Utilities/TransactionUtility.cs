@@ -15,7 +15,7 @@ namespace VerifiedXCore.Utilities
             JArray? scDataArray = null;
             try
             {
-                scDataArray = JsonConvert.DeserializeObject<JArray>(tx.Data);
+                scDataArray = TextReads.DeserializeArray(tx.Data!);
                 scData = scDataArray[0];
 
                 function = (string?)scData["Function"];
@@ -28,7 +28,7 @@ namespace VerifiedXCore.Utilities
             {
                 if (!skip)
                 {
-                    var jobj = JObject.Parse(tx.Data);
+                    var jobj = TextReads.ObjectParse(tx.Data!);
                     scUID = jobj["ContractUID"]?.ToObject<string?>();
                     function = jobj["Function"]?.ToObject<string?>();
                     if (function == "TransferCoinMulti()")

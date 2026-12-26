@@ -240,7 +240,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <see cref="VBTCBridgeRefundState.BelowSmallestPositionReason"/>) of the refunded amount by the refunded address,
         /// to the destination the refund names when it names one.
         /// </summary>
-        public static async Task<string?> RefusalAsync(Transaction tx, long height, long? blockHeight, long? blockTime)
+        public static async Task<string?> RefusalAsync(Transaction tx, long height, long? blockHeight, long? blockTime, ProposalReceipts? proposalReceipts = null)
         {
             if (height < Globals.BridgeBurnRefundHeight) return NotYetReason;
             if (tx.Fee != 0M) return "A bridge burn refund is fee-free (Fee must equal 0).";
@@ -297,7 +297,7 @@ namespace VerifiedXCore.Bitcoin.Services
             // Admission only: a block is judged on the committee's votes, never on a live answer from Base.
             if (BridgeBurnEvidencePolicy.ShouldQueryBase(blockHeight, BaseBridgeService.IsBridgeConfigured))
             {
-                var (evOk, ev, evReason) = await BaseBridgeService.TryGetBurnEventAsync(refund.BurnId, vfxExit: RefundsAVfxExit(refund.Reason));
+                var (evOk, ev, evReason) = await BaseBridgeService.TryGetBurnEventAsync(refund.BurnId, vfxExit: RefundsAVfxExit(refund.Reason), proposalReceipts);
                 if (!evOk || ev == null) return $"Base burn transaction could not be verified: {evReason}";
                 if (ev.AmountSats != refund.AmountSats) return "Base burn amount does not match the refunded amount.";
                 if (!string.Equals((ev.Burner ?? "").Trim(), refund.Burner, StringComparison.OrdinalIgnoreCase))

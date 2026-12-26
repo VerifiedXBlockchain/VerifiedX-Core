@@ -315,11 +315,13 @@ namespace VerifiedXCore.Tests
         private const int Payments = 1_588;
         private readonly ITestOutputHelper _out;
         private int _calculated, _own;
+        private readonly Func<long> _priorClock = TransactionData.ProposalMilliseconds;
 
         public EcdsaKeptRightBlockTests(ITestOutputHelper output) => _out = output;
 
         public override void Dispose()
         {
+            TransactionData.ProposalMilliseconds = _priorClock;
             Ecdsa.BeforeLibraryForTests = null;
             Ecdsa.BeforeOwnArithmeticForTests = null;
             Ecdsa.ForgetRightForTests();
@@ -357,6 +359,8 @@ namespace VerifiedXCore.Tests
             Ecdsa.ForgetRightForTests(); // they were signed here; a node they come to has not seen them
             Ecdsa.BeforeLibraryForTests = () => Interlocked.Increment(ref _calculated);
             Ecdsa.BeforeOwnArithmeticForTests = () => Interlocked.Increment(ref _own);
+            // The proposal's clock stands still: on a loaded machine its 4 s of full checks would end before a block of payments is full.
+            TransactionData.ProposalMilliseconds = () => 0;
 
             var height = Tip + 1;
             var answer = ProofUtility.ComputeVrf(Producer.Pub, height, VrfSeed.ThirdInput(height, Globals.LastBlock.Hash) ?? Globals.LastBlock.Hash).ProofHash;

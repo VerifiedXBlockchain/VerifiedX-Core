@@ -282,6 +282,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// What the validators sign: the SHA-256 of the canonical text without the signatures, lowercase hex. Throws
         /// when the text holds a lone surrogate; <see cref="TryParse"/> refuses such a text, so a parsed report never does.
         /// </summary>
+        /// <summary>A copy sharing every field's value: <see cref="Hash"/> of it leaves the original as it is (a report held for many readers).</summary>
+        internal BtcReport Copy() => (BtcReport)MemberwiseClone();
+
         public string Hash()
         {
             var held = Signatures;

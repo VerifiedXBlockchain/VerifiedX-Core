@@ -35,6 +35,60 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task ASlowPoolUnlock_WaitsWithoutHoldingUpARecoveryOrAPayment()
+        {
+            var prior = (Globals.BridgeBurnBindingHeight, Globals.ReserveRecoverRulesHeight, BaseBridgeService.ContractAddress, BaseBridgeService.BurnEventsForTests);
+            var answer = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task<BaseBridgeService.BurnRead>? cold = null;
+            try
+            {
+                await Start();
+                SeatTheCommittee();
+                Globals.BridgeBurnBindingHeight = Globals.ReserveRecoverRulesHeight = 1;
+                var vault = await CreateVault(Tip + 1);
+                await Deposit(vault.Script, 1_000_000);
+                var lockId = await Lock(vault.Uid, 0.004M);
+                var unlock = VotedPoolUnlock(Minter, (lockId, vault.Uid, 0.004M));
+                var burn = JObject.Parse(unlock.Data!).Value<string>("ExitBurnTxHash")!;
+                var (recovery, payment) = ReserveRecoverBlockRoomTests.RecoveryAndPayment();
+                foreach (var tx in new[] { unlock, recovery, payment })
+                {
+                    tx.TransactionRating = TransactionRating.A;
+                    TransactionData.GetPool().InsertSafe(tx);
+                }
+
+                BaseBridgeService.ContractAddress = "0x" + new string('d', 40);
+                var receipt = new BaseBridgeService.BurnEventInfo { AmountSats = 400_000, Destination = Minter.Address, Burner = Burner };
+                BaseBridgeService.BurnEventsForTests = (hash, vfx) =>
+                {
+                    started.TrySetResult(true);
+                    return answer.Task.Wait(TimeSpan.FromSeconds(9)) ? (true, receipt, "") : (false, null, BaseBridgeService.NotYetOnBase);
+                };
+                // The first and only read of this burn is still in flight when the builder asks for it.
+                cold = Task.Run(() => BaseBridgeService.ReadBurnAsync(burn, true));
+                await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                var proposed = await TransactionData.ProcessTxPool();
+                Assert.Contains(proposed, t => t.Hash == recovery.Hash);
+                Assert.Contains(proposed, t => t.Hash == payment.Hash);
+                Assert.DoesNotContain(proposed, t => t.Hash == unlock.Hash);
+                Assert.NotNull(TransactionData.GetPool().FindOne(t => t.Hash == unlock.Hash));
+                Assert.False(cold.IsCompleted);
+
+                answer.SetResult(true);
+                Assert.True((await cold).Ok);
+                Assert.Contains(await TransactionData.ProcessTxPool(), t => t.Hash == unlock.Hash);
+            }
+            finally
+            {
+                answer.TrySetResult(true);
+                if (cold != null) await cold;
+                (Globals.BridgeBurnBindingHeight, Globals.ReserveRecoverRulesHeight, BaseBridgeService.ContractAddress, BaseBridgeService.BurnEventsForTests) = prior;
+                TransactionData.GetPool().DeleteAllSafe();
+            }
+        }
+
+        [Fact]
         public async Task TheExitMadeAgainForAFailedExit_IsProposed_AnExitForAnOpenOneIsStillDropped()
         {
             var priorEvents = BaseBridgeService.BurnEventsForTests;

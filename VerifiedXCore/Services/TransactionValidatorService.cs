@@ -74,6 +74,15 @@ namespace VerifiedXCore.Services
 
         /// <summary>The start of the refusal of a transaction whose nonce is not the one its sender's state expects (TXHeightRule4).</summary>
         public const string InvalidNonceReason = "Invalid transaction nonce";
+
+        /// <summary>
+        /// Why a reserve account's transaction would take its balance below the 0.5 VFX it must keep, or null: the rule of the
+        /// full check for a reserve's send (not its Register(), CallBack() or Recover()), which the block producer's precheck asks
+        /// too (Data.ProposalPrecheck), so the two cannot differ.
+        /// </summary>
+        internal static string? ReserveFloorRefusal(Transaction tx, decimal balance) => balance - (tx.Fee + tx.Amount) < 0.5M
+            ? "This transaction will make the balance too low. Must maintain a balance above 0.5 VFX with a Reserve Account." : null;
+
         /// <summary>Why a transaction from an address with no account is refused.</summary>
         public const string NewAccountNoBalanceReason = "This is a new account with no balance, or your wallet does not have all the blocks in the chain.";
 
@@ -316,7 +325,7 @@ namespace VerifiedXCore.Services
         /// not judged now and is asked again (never noted as refused for its contents, never held against its producer),
         /// and a transaction offered alone is not taken now (never refused, so no peer is penalised for it).
         /// </summary>
-        public static async Task<(bool, string)> VerifyTX(Transaction txRequest, bool blockDownloads = false, bool blockVerify = false, bool twSkipVerify = false, Dictionary<string, long> processedNonces = null, bool skipPrivatePlonkProofVerification = false, long? blockHeight = null, long? blockTimestamp = null, string? blockValidator = null)
+        public static async Task<(bool, string)> VerifyTX(Transaction txRequest, bool blockDownloads = false, bool blockVerify = false, bool twSkipVerify = false, Dictionary<string, long> processedNonces = null, bool skipPrivatePlonkProofVerification = false, long? blockHeight = null, long? blockTimestamp = null, string? blockValidator = null, ProposalReceipts? proposalReceipts = null)
         {
             using var faults = NodeStateFaultException.Watching();
             // A vault's young sats, backing and sweep fees, read once per vault for this judgment (or for the block or pool
@@ -330,7 +339,8 @@ namespace VerifiedXCore.Services
             using var noScope = readHeight >= Globals.StoredReadBudgetHeight ? null : VerifiedXCore.Trillium.ContractReadScope.Suspend();
             using var reads = readHeight >= Globals.StoredReadBudgetHeight ? VerifiedXCore.Trillium.ContractReadScope.Begin(readHeight) : null;
             (bool, string) verdict;
-            try { verdict = await JudgeTX(txRequest, blockDownloads, blockVerify, twSkipVerify, processedNonces, skipPrivatePlonkProofVerification, blockHeight, blockTimestamp, blockValidator); }
+            try { verdict = await JudgeTX(txRequest, blockDownloads, blockVerify, twSkipVerify, processedNonces, skipPrivatePlonkProofVerification, blockHeight, blockTimestamp, blockValidator,
+                blockHeight == null && !blockDownloads && !blockVerify ? proposalReceipts : null); }
             catch (VerifiedXCore.Trillium.ContractReadLimitException) when (reads?.Stopped != null) { verdict = (false, ""); }
             // A fault of this node's store met while judging (a row that no longer reads back) is no verdict, in the one form
             // every caller takes as such.
@@ -346,7 +356,7 @@ namespace VerifiedXCore.Services
             return verdict;
         }
 
-        private static async Task<(bool, string)> JudgeTX(Transaction txRequest, bool blockDownloads, bool blockVerify, bool twSkipVerify, Dictionary<string, long> processedNonces, bool skipPrivatePlonkProofVerification, long? blockHeight, long? blockTimestamp, string? blockValidator)
+        private static async Task<(bool, string)> JudgeTX(Transaction txRequest, bool blockDownloads, bool blockVerify, bool twSkipVerify, Dictionary<string, long> processedNonces, bool skipPrivatePlonkProofVerification, long? blockHeight, long? blockTimestamp, string? blockValidator, ProposalReceipts? proposalReceipts)
         {
             // The signatures in it are judged at its block's height (SignatureSpelling).
             using var spelling = blockHeight is { } judged ? SignatureSpelling.Judging(judged) : null;
@@ -499,6 +509,12 @@ namespace VerifiedXCore.Services
                 // Evidence at admission: the cheap structural checks first (size, form, kind, window, the signer's bond, the
                 // offence's record), before the sender's account and signature, and long before the check's own signature and
                 // membership reads below. Node-local: a block is judged as before, by SlashingEvidence.Check.
+                // A Recover() larger than a wallet writes one is not taken into a mempool or a proposal (node-local).
+                if (blockHeight == null && !blockVerify && !blockDownloads && SameBlockDebitGuard.RecoverOverItsSize(txRequest) is { } recoverTooLarge)
+                    return (false, recoverTooLarge);
+                // Nor one whose own text no producer takes (TransactionData.NoProducerTakes): it would only use a proposal's check.
+                if (blockHeight == null && !blockVerify && !blockDownloads && TransactionData.NoProducerTakes(txRequest) is { } noProducerTakes)
+                    return (false, noProducerTakes);
                 if (txRequest.TransactionType == TransactionType.VALIDATOR_EVIDENCE && blockHeight == null && !blockVerify && !blockDownloads
                     && SlashingEvidence.AdmissionRefusal(txRequest, (Globals.LastBlock?.Height ?? 0) + 1) is { Refusal: { } admissionRefusal } admissionVerdict)
                 {
@@ -841,8 +857,7 @@ namespace VerifiedXCore.Services
             }
             else if (!blockDownloads)
             {
-                var isTxStale = await TransactionData.IsTxTimestampStale(txRequest, allowHistorical: false);
-                if (isTxStale)
+                if (ClockRules.TimestampStale(txRequest))
                 {
                     return (txResult, "The timestamp of this transaction is too old or too far in the future.");
                 }
@@ -868,7 +883,7 @@ namespace VerifiedXCore.Services
                 if (LedgerIntegrityRules.CreationRefusedByState(txRequest, dataReaderHeight) is { } creationRefusedByState)
                     return (txResult, creationRefusedByState);
                 if (txRequest.FromAddress.StartsWith("xRBX") && txRequest.TransactionType != TransactionType.RESERVE && txRequest.UnlockTime != null
-                    && ReserveUnlockTimeRefusal(txRequest, blockTime) is { } unlocksTooSoon)
+                    && ClockRules.ReserveUnlockTimeRefusal(txRequest, blockTime) is { } unlocksTooSoon)
                     return (txResult, unlocksTooSoon);
             }
 
@@ -2686,16 +2701,8 @@ namespace VerifiedXCore.Services
                                             return (txResult, "Improper Message Format. Message must be a timestamp.");
                                     }
 
-                                    if (blockTime != null)
-                                    {
-                                        if (messageTimestamp < LedgerIntegrityRules.NowForAgeRules(blockTime) - 30 * 60)
-                                            return (txResult, "Signature message is too old. Please resubmit a new tx.");
-                                    }
-                                    else if (!blockDownloads)
-                                    {
-                                        if (messageTimestamp < TimeUtil.GetTime(0, -30))
-                                            return (txResult, "Signature message is too old. Please resubmit a new tx.");
-                                    }
+                                    if (ClockRules.BtcMessageTooOld(messageTimestamp, blockTime, blockDownloads))
+                                        return (txResult, "Signature message is too old. Please resubmit a new tx.");
                                 }
                             }
 
@@ -2743,17 +2750,8 @@ namespace VerifiedXCore.Services
                                         if (acceptError != null)
                                             return (txResult, acceptError);
 
-                                        var maxAge = Bitcoin.Services.BtcNameSignatures.TransferAcceptanceMaxAgeSeconds;
-                                        if (blockTime != null)
-                                        {
-                                            if (acceptTimestamp < LedgerIntegrityRules.NowForAgeRules(blockTime) - maxAge)
-                                                return (txResult, "The receiving BTC address's signature is too old. Please sign again.");
-                                        }
-                                        else if (!blockDownloads)
-                                        {
-                                            if (acceptTimestamp < TimeUtil.GetTime() - maxAge)
-                                                return (txResult, "The receiving BTC address's signature is too old. Please sign again.");
-                                        }
+                                        if (ClockRules.BtcAcceptanceTooOld(acceptTimestamp, blockTime, blockDownloads))
+                                            return (txResult, "The receiving BTC address's signature is too old. Please sign again.");
                                     }
                                 }
 
@@ -2966,7 +2964,7 @@ namespace VerifiedXCore.Services
                             if (jobj != null)
                             {
                                 var function = (string)jobj["Function"];
-                                Vote vote = jobj["Vote"].ToObject<Vote>();//review this to ensure deserialization works.
+                                Vote vote = ClockRules.TopicVoteOf(jobj);
                                 if (function == "TopicVote()")
                                 {
                                     if (vote == null)
@@ -2989,9 +2987,7 @@ namespace VerifiedXCore.Services
                                     // From the height the end of voting is read as the moment it is (a stored date comes
                                     // back in the node's local time; compared as it stood, the answer followed the
                                     // node's time zone), against the block's timestamp in a block.
-                                    var votingEnded = (blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)) >= Globals.PathAuditRulesHeight
-                                        ? DateTimeOffset.FromUnixTimeSeconds(LedgerIntegrityRules.NowForAgeRules(blockTime)).UtcDateTime > topic.VotingEndDate.ToUniversalTime()
-                                        : DateTime.UtcNow > topic.VotingEndDate;
+                                    var votingEnded = ClockRules.TopicVotingEnded(topic.VotingEndDate, (blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)) >= Globals.PathAuditRulesHeight, blockTime);
                                     if (votingEnded)
                                         return (txResult, "Voting for this topic has ended.");
 
@@ -3130,8 +3126,7 @@ namespace VerifiedXCore.Services
                                         if (treiRec != null)
                                         {
                                             //86400 seconds in a day
-                                            var currentTime = TimeUtil.GetTime();
-                                            var lastUpdateTime = currentTime - treiRec.UpdateTimestamp;
+                                            var lastUpdateTime = ClockRules.DecShopUpdateNow() - treiRec.UpdateTimestamp;
                                             // From the height: the last update's time is its block's (the stored one
                                             // is the clock of the node at the moment it applied the update, a different
                                             // number on every node), and in a block "now" is the block's timestamp.
@@ -3139,7 +3134,7 @@ namespace VerifiedXCore.Services
                                             {
                                                 var lastUpdateBlock = BlockchainData.GetBlockByHeight(treiRec.LatestBlockHeight);
                                                 if (lastUpdateBlock != null)
-                                                    lastUpdateTime = LedgerIntegrityRules.NowForWaitRules(blockTime) - lastUpdateBlock.Timestamp;
+                                                    lastUpdateTime = ClockRules.DecShopWaitNow(blockTime) - lastUpdateBlock.Timestamp;
                                             }
 
                                             if (lastUpdateTime < 43200)
@@ -3240,7 +3235,7 @@ namespace VerifiedXCore.Services
                                             // in mainnet or testnet history has such a call-back.
                                             if (!hash.All(Uri.IsHexDigit))
                                                 return (txResult, "A call-back names a transaction hash in hex.");
-                                            var currentTime = TimeUtil.GetTime();
+                                            var callBackNow = ClockRules.CallBackClock(); // read before the lookups, as it always was
 
                                             var rTx = ReserveTransactions.GetTransactions(hash);
                                             // A row of a RESERVE transaction (Register, CallBack, Recover) is never written by the
@@ -3314,16 +3309,10 @@ namespace VerifiedXCore.Services
                                             // across the unlock time, the first block would otherwise still carry a
                                             // call-back of a payment whose time had passed. The clock is read only at
                                             // admission, so that a call-back past its time is not sent.
-                                            if (blockTime != null)
-                                            {
-                                                if (rTx.ConfirmTimestamp <= LedgerIntegrityRules.NowForAgeRules(blockTime))
-                                                    return (txResult, "This TX had passed by its block's time and can no longer be called back.");
-                                            }
-                                            else if (Globals.BlocksDownloadSlim.CurrentCount != 0 && Globals.BlocksDownloadV2Slim.CurrentCount != 0)
-                                            {
-                                                if (rTx.ConfirmTimestamp <= currentTime)
-                                                    return (txResult, "This TX has already passed and can no longer be called back.");
-                                            }
+                                            if (ClockRules.CallBackPassed(rTx.ConfirmTimestamp, blockTime, callBackNow))
+                                                return (txResult, blockTime != null
+                                                    ? "This TX had passed by its block's time and can no longer be called back."
+                                                    : "This TX has already passed and can no longer be called back.");
                                         }
                                     }
 
@@ -3347,18 +3336,8 @@ namespace VerifiedXCore.Services
 
                                         if (!string.IsNullOrEmpty(recoveryAddress) && !string.IsNullOrEmpty(recoverySigScript))
                                         {
-                                            var currentTime = TimeUtil.GetTime(-600);
-
-                                            if (blockTime != null)
-                                            {
-                                                if (LedgerIntegrityRules.NowForAgeRules(blockTime) - 600 > sigTime)
-                                                    return (txResult, "Recover request has expired.");
-                                            }
-                                            else if (Globals.BlocksDownloadSlim.CurrentCount != 0 && Globals.BlocksDownloadV2Slim.CurrentCount != 0)
-                                            {
-                                                if (currentTime > sigTime)
+                                            if (ClockRules.RecoverExpired(sigTime, blockTime))
                                                 return (txResult, "Recover request has expired.");
-                                            }
 
                                             var stateRec = StateData.GetSpecificAccountStateTrei(txRequest.FromAddress);
 
@@ -4629,7 +4608,7 @@ namespace VerifiedXCore.Services
                         // (deterministic); a live RPC answer must never decide block validity.
                         if (BridgeBurnEvidencePolicy.ShouldQueryBase(blockHeight, BaseBridgeService.IsBridgeConfigured))
                         {
-                            var (rcptOk, rcptReason) = await BaseBridgeService.HasSuccessfulReceiptToContractAsync(exitBurnTxHash.Trim());
+                            var (rcptOk, rcptReason) = await ProposalReceipts.Contract(proposalReceipts, exitBurnTxHash.Trim());
                             if (!rcptOk)
                                 return (txResult, $"Exit burn transaction could not be verified on Base: {rcptReason}");
                         }
@@ -4644,8 +4623,9 @@ namespace VerifiedXCore.Services
                         if (votes == null || !BridgeCasterConsensus.TryVerifyVotes(votes, exitBurnTxHash!.Trim(), "EXIT"))
                             return (txResult, "Caster consensus votes invalid or insufficient for VBTCb unlock.");
 
-                        var burnOk = await BaseBridgeService.HasSuccessfulReceiptAsync(exitBurnTxHash.Trim());
-                        if (!burnOk)
+                        var burnOk = await ProposalReceipts.Legacy(proposalReceipts, exitBurnTxHash.Trim());
+                        if (burnOk == null) return (txResult, BaseBridgeService.NotYetOnBase);
+                        if (!burnOk.Value)
                             return (txResult, "Exit burn transaction could not be verified on Base.");
                     }
                 }
@@ -4751,7 +4731,7 @@ namespace VerifiedXCore.Services
                         // (deterministic); a live RPC answer must never decide block validity.
                         if (BridgeBurnEvidencePolicy.ShouldQueryBase(blockHeight, BaseBridgeService.IsBridgeConfigured))
                         {
-                            var (evOk, ev, evReason) = await BaseBridgeService.TryGetBurnEventAsync(poolBurnHash, vfxExit: true);
+                            var (evOk, ev, evReason) = await BaseBridgeService.TryGetBurnEventAsync(poolBurnHash, vfxExit: true, proposalReceipts);
                             if (!evOk || ev == null)
                                 return (txResult, $"Exit burn transaction could not be verified on Base: {evReason}");
                             if (ev.AmountSats != totalAmountSats.Value)
@@ -4770,8 +4750,9 @@ namespace VerifiedXCore.Services
                         if (votes == null || !BridgeCasterConsensus.TryVerifyVotes(votes, poolBurnHash, "POOL_EXIT"))
                             return (txResult, "Caster consensus votes invalid or insufficient for pool unlock.");
 
-                        var burnOk = await BaseBridgeService.HasSuccessfulReceiptAsync(poolBurnHash);
-                        if (!burnOk)
+                        var burnOk = await ProposalReceipts.Legacy(proposalReceipts, poolBurnHash);
+                        if (burnOk == null) return (txResult, BaseBridgeService.NotYetOnBase);
+                        if (!burnOk.Value)
                             return (txResult, "Exit burn transaction could not be verified on Base.");
                     }
                 }
@@ -4927,7 +4908,7 @@ namespace VerifiedXCore.Services
                         // (deterministic); a live RPC answer must never decide block validity.
                         if (BridgeBurnEvidencePolicy.ShouldQueryBase(blockHeight, BaseBridgeService.IsBridgeConfigured))
                         {
-                            var (evOk, ev, evReason) = await BaseBridgeService.TryGetBurnEventAsync(exitBurnHash, vfxExit: false);
+                            var (evOk, ev, evReason) = await BaseBridgeService.TryGetBurnEventAsync(exitBurnHash, vfxExit: false, proposalReceipts);
                             if (!evOk || ev == null)
                                 return (txResult, $"Base burn transaction could not be verified: {evReason}");
                             if (ev.AmountSats != exitTotalSats)
@@ -4948,8 +4929,9 @@ namespace VerifiedXCore.Services
                         var votes = votesTok.ToObject<List<CasterConsensusVote>>();
                         if (votes == null || !BridgeCasterConsensus.TryVerifyVotes(votes, exitBurnHash, "BTC_EXIT"))
                             return (txResult, "Caster consensus votes invalid or insufficient for exit to BTC.");
-                        var burnOk = await BaseBridgeService.HasSuccessfulReceiptAsync(exitBurnHash);
-                        if (!burnOk)
+                        var burnOk = await ProposalReceipts.Legacy(proposalReceipts, exitBurnHash);
+                        if (burnOk == null) return (txResult, BaseBridgeService.NotYetOnBase);
+                        if (!burnOk.Value)
                             return (txResult, "Base burn transaction could not be verified.");
                     }
                 }
@@ -4963,7 +4945,7 @@ namespace VerifiedXCore.Services
             // A refund of a Base burn VFX cannot pay (Globals.BridgeBurnRefundHeight; not a transaction type before it).
             if (txRequest.TransactionType == TransactionType.VBTC_V2_BRIDGE_BURN_REFUND)
             {
-                var refundRefusal = await BridgeBurnRefundRules.RefusalAsync(txRequest, blockHeight ?? (Globals.LastBlock.Height + 1), blockHeight, blockTime);
+                var refundRefusal = await BridgeBurnRefundRules.RefusalAsync(txRequest, blockHeight ?? (Globals.LastBlock.Height + 1), blockHeight, blockTime, proposalReceipts);
                 if (refundRefusal != null)
                     return (txResult, refundRefusal);
             }
@@ -5066,11 +5048,10 @@ namespace VerifiedXCore.Services
                     txRequest.TransactionType != TransactionType.VBTC_V2_TRANSFER)
                     return (txResult, "Invalid Transaction Type was selected.");
 
-                var balanceTooLow = from.Balance - (txRequest.Fee + txRequest.Amount) < 0.5M ? true : false;
-                if (balanceTooLow)
-                    return (txResult, "This transaction will make the balance too low. Must maintain a balance above 0.5 VFX with a Reserve Account.");
+                if (ReserveFloorRefusal(txRequest, from.Balance) is { } belowTheFloor)
+                    return (txResult, belowTheFloor);
 
-                if (ReserveUnlockTimeRefusal(txRequest, blockTime) is { } unlockTimeRefusal)
+                if (ClockRules.ReserveUnlockTimeRefusal(txRequest, blockTime) is { } unlockTimeRefusal)
                     return (txResult, unlockTimeRefusal);
             }
 
@@ -5093,17 +5074,6 @@ namespace VerifiedXCore.Services
             //Return verification result.
             return (txResult, "Transaction has been verified.");
 
-        }
-
-        /// <summary>Why a reserve account's transaction does not unlock late enough, by its block's time or this node's clock; null when it does.</summary>
-        private static string? ReserveUnlockTimeRefusal(Transaction tx, long? blockTime)
-        {
-            if (tx.UnlockTime == null) return "There must be an unlock time for this transaction";
-            const string tooSoon = "Unlock time does not meet 24 hour requirement.";
-            // 24 hours less the three the rule has always allowed, from the block's timestamp.
-            if (blockTime != null) return tx.UnlockTime.Value < LedgerIntegrityRules.NowForAgeRules(blockTime) + 21 * 3600 ? tooSoon : null;
-            if (Globals.BlocksDownloadSlim.CurrentCount == 0 || Globals.BlocksDownloadV2Slim.CurrentCount == 0) return null;
-            return tx.UnlockTime.Value < TimeUtil.GetReserveTime(-3) ? tooSoon : null;
         }
 
         internal const string NegativeFeeReason = "A transaction's fee cannot be negative.";
@@ -5232,7 +5202,7 @@ namespace VerifiedXCore.Services
             if (topic.VoterType == TopicVoterType.Adjudicator && admission && !Globals.AdjNodes.Values.Any(x => x.Address == tx.FromAddress))
                 return $"The from addesss ({tx.FromAddress}) is not in the adjudicator pool.";
 
-            var now = DateTimeOffset.FromUnixTimeSeconds(LedgerIntegrityRules.NowForAgeRules(blockTime)).UtcDateTime;
+            var now = ClockRules.TopicOwnerNow(blockTime);
             var owned = TopicTrei.GetSpecificTopicByAddress(tx.FromAddress);
             if (owned != null && owned.Any(t => t.VotingEndDate.ToUniversalTime() >= now))
                 return TopicOwnerHasActiveTopicReason;
@@ -5408,6 +5378,14 @@ namespace VerifiedXCore.Services
         /// </summary>
         internal const string ContractsNamedPrefix = "Too many contracts named: ";
 
+        /// <summary>The most contracts a transaction of <paramref name="type"/> names when a wallet or caster makes it (<see cref="ContractsNamedRefusal"/>).</summary>
+        internal static int ContractsNamedLimit(TransactionType type) => type switch
+        {
+            TransactionType.VBTC_V2_TRANSFER => Bitcoin.Services.VBTCService.MaxMultiTransferInputs,
+            TransactionType.VBTC_V2_WITHDRAWAL_REQUEST => Bitcoin.Services.VBTCService.MaxMultiWithdrawalInputs,
+            _ => PrivateTransactionValidatorService.MaxContractsNamed,
+        };
+
         /// <summary>
         /// Why a transaction that is neither private nor an attestation names more contracts than its kind does when a wallet
         /// or caster makes it, or null. Contracts are counted as LedgerIntegrityRules.ReferencedContractUids counts them with
@@ -5423,12 +5401,7 @@ namespace VerifiedXCore.Services
         {
             if (string.IsNullOrEmpty(txRequest.Data))
                 return null;
-            var limit = txRequest.TransactionType switch
-            {
-                TransactionType.VBTC_V2_TRANSFER => Bitcoin.Services.VBTCService.MaxMultiTransferInputs,
-                TransactionType.VBTC_V2_WITHDRAWAL_REQUEST => Bitcoin.Services.VBTCService.MaxMultiWithdrawalInputs,
-                _ => PrivateTransactionValidatorService.MaxContractsNamed,
-            };
+            var limit = ContractsNamedLimit(txRequest.TransactionType);
             var named = LedgerIntegrityRules.ReferencedContractUids(txRequest, anyValue: true);
             if (named.Count <= limit)
                 return null;

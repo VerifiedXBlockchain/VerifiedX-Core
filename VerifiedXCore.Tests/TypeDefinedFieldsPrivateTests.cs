@@ -209,6 +209,7 @@ namespace VerifiedXCore.Tests
 
             // From the height all three are proposed.
             Globals.TypeDefinedFieldsHeight = Tip + 1;
+            CandidateFacts.ForgetAllForTests(); CandidateFacts.ReadRuleHeights(); // a node's rule heights are set before it reads its pool: the facts read under the old height go
             proposed = (await TransactionData.ProcessTxPool()).Select(t => t.Hash).ToList();
             Assert.Equal(new[] { first.Hash, second.Hash, plain.Hash }.OrderBy(h => h), proposed.OrderBy(h => h));
             TransactionData.GetPool().DeleteAll();
@@ -218,6 +219,7 @@ namespace VerifiedXCore.Tests
             foreach (var gate in new[] { Tip + 2, Tip + 1 })
             {
                 Globals.TypeDefinedFieldsHeight = gate;
+                CandidateFacts.ForgetAllForTests(); CandidateFacts.ReadRuleHeights(); // a node's rule heights are set before it reads its pool: the facts read under the old height go
                 var taken = Unshield(0.3M);
                 var over = Unshield(0.3M);
                 var after = PrivateTransfer();

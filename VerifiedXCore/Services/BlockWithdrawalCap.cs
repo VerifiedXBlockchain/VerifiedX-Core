@@ -140,10 +140,12 @@ namespace VerifiedXCore.Services
             {
                 if (ask.Tier < 2) { taken.Add(ask.Tx); continue; }
                 if (cut.Contains(ask.Sender)) continue;
-                var length = ask.Tx.Data?.Length ?? 0;
+                // A row of the pool's length and count are in its facts (read once from its text), so nothing is read here.
+                var facts = VerifiedXCore.Data.CandidateFacts.Known(ask.Tx);
+                var length = facts?.DataChars ?? ask.Tx.Data?.Length ?? 0;
                 if (room <= 0 || length > unread) { cut.Add(ask.Sender); continue; } // a shorter one may still be read
                 unread -= length;
-                var count = CountOf(ask.Tx);
+                var count = facts?.WithdrawalCount ?? CountOf(ask.Tx);
                 if (count > room && room < MaxWithdrawalsPerBlock) { cut.Add(ask.Sender); continue; }
                 taken.Add(ask.Tx);
                 room -= count;

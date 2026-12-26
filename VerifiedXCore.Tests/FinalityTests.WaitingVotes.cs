@@ -54,7 +54,9 @@ namespace VerifiedXCore.Tests
             Assert.Equal(1, taken.Parses);
             var before = Finality.ParsesForTests;
             Assert.True(Admitted(good));
-            Assert.Equal(2, Finality.ParsesForTests - before);      // asked for a copy under the lock, and kept for those after it
+            // Asked for a copy under the lock, and kept for those after it; and read once for what the producer asks of its own
+            // text (CandidateFacts, its form): three parses of this row's Data, however many wait.
+            Assert.Equal(3, Finality.ParsesForTests - before);
             var copy = await Judged(Arriving(0, "wrapped anew"));
             Assert.Equal("A vote this transaction carries is already in the mempool.", copy.Why);
             Assert.Equal(1, copy.Parses);

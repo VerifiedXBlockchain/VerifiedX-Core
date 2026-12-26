@@ -66,10 +66,11 @@ namespace VerifiedXCore.Data
             if (!Active) return false;
             var sender = tx.FromAddress ?? "";
             if (_left.Contains(sender)) return true;
-            if (!LedgerIntegrityRules.MayReadContractCode(tx, _height)) return false;
+            var facts = CandidateFacts.Known(tx);
+            if (!(facts?.MayReadCode ?? LedgerIntegrityRules.MayReadContractCode(tx, _height))) return false;
             if (!Conflicts(tx))
             {
-                if (LedgerIntegrityRules.ReadsOnlyCountedBodies(tx, _height)) return false;
+                if (facts != null ? LedgerIntegrityRules.ReadsOnlyCountedBodies(_height, facts.StoredBody) : LedgerIntegrityRules.ReadsOnlyCountedBodies(tx, _height)) return false;
                 if (_used < _room && _spent < 2 * _room && !(ContractAdmissionReads.BlockUnitsOf(tx.Hash) > _room - _used)
                     && !_refused.Contains(sender) && ContractAdmissionReads.UnitsOf(sender) < ContractAdmissionReads.MostUnitsPerSender
                     && (_spentOnChanged < ChangedShare || !ContractAdmissionReads.CodeCanChange(tx.Hash)))
@@ -92,12 +93,19 @@ namespace VerifiedXCore.Data
             finally { Register(replaced); }
         }
 
+        /// <summary>What the rules below read of a row's text: for a row of the pool from its facts (CandidateFacts), read once.</summary>
+        private (string? Created, LedgerIntegrityRules.NftStepText Step, (string? Key, bool Moves, bool Call) Sibling) TextOf(Transaction tx) =>
+            CandidateFacts.Known(tx) is { NftStep: { } step } facts
+                ? (facts.CreatedAt(tx, _height), step, facts.SiblingKey)
+                : (LedgerIntegrityRules.CreatedContractUid(tx, _height), LedgerIntegrityRules.NftStepTextOf(tx, _height), TransactionData.ContractSiblingKey(tx));
+
         private bool ConflictsWithTaken(Transaction tx)
         {
-            if (LedgerIntegrityRules.CreatedContractUid(tx, _height) is { } created && _created.Contains(created)) return true;
+            var text = TextOf(tx);
+            if (text.Created is { } created && _created.Contains(created)) return true;
             if (_scripts.TryGetValue(tx.Hash, out var script) && _created.Contains(script)) return true;
-            if (LedgerIntegrityRules.RegisterNftStepInBlock(tx, _steps, _height, register: false) != null) return true;
-            var (key, moves, call) = TransactionData.ContractSiblingKey(tx);
+            if (LedgerIntegrityRules.RegisterNftStepInBlock(tx, _steps, _height, register: false, text.Step) != null) return true;
+            var (key, moves, call) = text.Sibling;
             return key != null && ((moves && _calls.Contains(key)) || (call && _moves.Contains(key)));
         }
 
@@ -114,10 +122,11 @@ namespace VerifiedXCore.Data
 
         private void Register(Transaction tx)
         {
-            var conflicts = LedgerIntegrityRules.CreatedContractUid(tx, _height) is { } created && !_created.Add(created);
+            var text = TextOf(tx);
+            var conflicts = text.Created is { } created && !_created.Add(created);
             conflicts |= _scripts.TryGetValue(tx.Hash, out var script) && !_created.Add(script);
-            conflicts |= LedgerIntegrityRules.RegisterNftStepInBlock(tx, _steps, _height) != null;
-            var (key, moves, call) = TransactionData.ContractSiblingKey(tx);
+            conflicts |= LedgerIntegrityRules.RegisterNftStepInBlock(tx, _steps, _height, register: true, text.Step) != null;
+            var (key, moves, call) = text.Sibling;
             if (key != null)
             {
                 conflicts |= (moves && _calls.Contains(key)) || (call && _moves.Contains(key));
@@ -131,16 +140,17 @@ namespace VerifiedXCore.Data
         /// <summary>What <paramref name="tx"/> had to itself in the block is free again. (What a taken one shares with it is freed too: the closing passes still judge that one.)</summary>
         private void Free(Transaction tx)
         {
-            if (LedgerIntegrityRules.CreatedContractUid(tx, _height) is { } created) _created.Remove(created);
+            var text = TextOf(tx);
+            if (text.Created is { } created) _created.Remove(created);
             if (_scripts.TryGetValue(tx.Hash, out var script)) _created.Remove(script);
             var steps = new LedgerIntegrityRules.NftStepState();
-            LedgerIntegrityRules.RegisterNftStepInBlock(tx, steps, _height);
+            LedgerIntegrityRules.RegisterNftStepInBlock(tx, steps, _height, register: true, text.Step);
             _steps.Moves.ExceptWith(steps.Moves);
             _steps.Sales.ExceptWith(steps.Sales);
             _steps.TokenVotes.ExceptWith(steps.TokenVotes);
             _steps.TokenMints.ExceptWith(steps.TokenMints);
             _steps.ValidatorSenders.ExceptWith(steps.ValidatorSenders);
-            var (key, moves, call) = TransactionData.ContractSiblingKey(tx);
+            var (key, moves, call) = text.Sibling;
             if (key != null && call) _calls.Remove(key);
             if (key != null && moves) _moves.Remove(key);
         }
@@ -154,6 +164,17 @@ namespace VerifiedXCore.Data
             if (!Active) return;
             if (_read.Remove(tx.Hash, out var read)) _used -= read.Units;
             Free(tx);
+        }
+
+        /// <summary>
+        /// <paramref name="tx"/>, taken before, was left out by the proposal's closing passes: as <see cref="Replaced"/>, and what
+        /// it read is charged to its sender as <see cref="Settle"/> charges one taken and left out.
+        /// </summary>
+        public void LeftOut(Transaction tx)
+        {
+            if (!Active) return;
+            if (_read.TryGetValue(tx.Hash, out var read)) ContractAdmissionReads.ChargeRefused(read.Sender, read.Spent);
+            Replaced(tx);
         }
 
         /// <summary>The pass ends with <paramref name="chosen"/>: one that was taken and read and is left out again used this node's time for nothing.</summary>

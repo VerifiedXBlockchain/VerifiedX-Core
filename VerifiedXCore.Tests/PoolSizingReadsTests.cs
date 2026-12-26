@@ -170,8 +170,9 @@ namespace VerifiedXCore.Tests
             }
 
             var waiting = pool.FindAll().ToList();
+            Assert.All(waiting, row => Assert.Null(CandidateFacts.Known(row)));
             Assert.Equal(recover.Hash, Assert.Single(waiting, MempoolSizeUtility.InPriorityLane).Hash);
-            Assert.Equal("adnr|new-name", TransactionData.ClaimOf(waiting.Single(x => x.Hash == name.Hash)));
+            Assert.Equal("adnr|new-name", CandidateFacts.Of(waiting.Single(x => x.Hash == name.Hash)).NameClaim);
             Assert.Contains("Recover()", SameBlockDebitGuard.WaitingReserveCalls.Of(recover));
             Assert.Null(ConsensusData.TextOf("{\"Function\":", "Function")); // Data that does not read is no fault of this node's
         }

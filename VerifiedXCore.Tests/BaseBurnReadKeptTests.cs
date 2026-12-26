@@ -17,6 +17,29 @@ namespace VerifiedXCore.Tests
         private const string Other = "0x" + "aa11bb22cc33dd44ee55ff66aa77bb88cc99dd00aa11bb22cc33dd44ee55ff66";
 
         [Fact]
+        public async Task AProposalOutOfTimeForBase_StillUsesAFinalAnswer_AndAdmissionCanStillRead()
+        {
+            var prior = BaseBridgeService.BurnEventsForTests;
+            try
+            {
+                var reads = 0;
+                BaseBridgeService.BurnEventsForTests = (_, _) =>
+                {
+                    reads++;
+                    return (true, new BaseBridgeService.BurnEventInfo { AmountSats = 5_000 }, "");
+                };
+                var spent = new ProposalReceipts(0);
+                Assert.True((await BaseBridgeService.ReadBurnAsync(Burn, false)).Ok);
+                Assert.True((await BaseBridgeService.ReadBurnAsync(Burn, false, spent)).Ok);
+                Assert.True((await BaseBridgeService.ReadBurnAsync(Other, false, spent)).NotYet);
+                Assert.Equal(1, reads);
+                Assert.True((await BaseBridgeService.ReadBurnAsync(Other, false)).Ok);
+                Assert.Equal(2, reads);
+            }
+            finally { BaseBridgeService.BurnEventsForTests = prior; }
+        }
+
+        [Fact]
         public async Task AFinalBurnIsReadOnce_ByEveryCallerTogetherOrInTurn_AndNotYetIsReadAgain()
         {
             var prior = BaseBridgeService.BurnEventsForTests;

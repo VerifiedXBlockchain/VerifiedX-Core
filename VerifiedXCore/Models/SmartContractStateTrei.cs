@@ -252,6 +252,16 @@ namespace VerifiedXCore.Models
             return row?.PurchaseKeys?.Count ?? 0;
         }
 
+        /// <summary>Whether the contract is a token contract that is paused (false when there is none), read without its ledger.</summary>
+        public static bool IsTokenPaused(string smartContractUID)
+        {
+            var scs = GetSCST();
+            if (scs == null || smartContractUID == null) return false;
+            var row = scs.Query().Where(x => x.SmartContractUID == smartContractUID).OrderBy(x => x.Id)
+                .Select(x => new { x.TokenDetails }).FirstOrDefault();
+            return row?.TokenDetails?.IsPaused == true;
+        }
+
         /// <summary>Whom a contract is being sold to (null when no sale is in progress) and the purchase key of that sale, read without its ledger; null when there is no contract.</summary>
         internal static (string? Buyer, string? Key)? GetSale(string smartContractUID)
         {

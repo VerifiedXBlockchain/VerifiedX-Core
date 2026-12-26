@@ -174,7 +174,12 @@ namespace VerifiedXCore.Tests
             foreach (var tx in backlog)
                 TransactionData.GetPool().InsertSafe(tx); // as a pool kept on disk across a restart holds them
 
+            // A proposal drops at most MempoolSizeUtility.MaxLeftOutPerSenderPerBlock of a sender's backlog (its later ones wait,
+            // unchecked), so the four past the cap go in two.
             var proposed = await TransactionData.ProcessTxPool();
+            Assert.True(proposed.Count(x => x.FromAddress == flooder.Address) <= cap);
+            Assert.Equal(cap + 4 - MempoolSizeUtility.MaxLeftOutPerSenderPerBlock, Pooled(flooder));
+            proposed = await TransactionData.ProcessTxPool();
 
             Assert.Equal(cap, Pooled(flooder));
             var kept = TransactionData.GetPool().Find(x => x.FromAddress == flooder.Address).Select(x => x.Hash).ToHashSet();

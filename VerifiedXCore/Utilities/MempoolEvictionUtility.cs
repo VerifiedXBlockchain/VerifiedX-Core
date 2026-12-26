@@ -63,7 +63,9 @@ namespace VerifiedXCore.Utilities
                 || VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType)
                 || IsVotedBridgeTransaction(tx))
                 return true;
-            return MempoolSizeUtility.ReserveCallOf(tx).Length > 0;
+            if (tx.TransactionType != TransactionType.RESERVE) return false; // no reserve call: and no facts asked of a row handed in without its Data
+            // A row of the pool's call is in its facts, read once as ReserveCallOf reads it; another's is read by ReserveCallOf.
+            return (Data.CandidateFacts.Known(tx) is { } facts ? facts.ReserveCall : MempoolSizeUtility.ReserveCallOf(tx)).Length > 0;
         }
 
         /// <summary>The casters' bridge transactions that carry the committee's votes: valid only until the votes age out.</summary>
@@ -204,6 +206,46 @@ namespace VerifiedXCore.Utilities
             lock (AdmissionStatsLock) _cachedSizeBytes = Math.Max(0, _cachedSizeBytes - freed);
         }
 
+        /// <summary>
+        /// When the payment a reserve's CallBack() names settles (its pending reserve row's ConfirmTimestamp), after which the
+        /// CallBack() can no longer be valid; long.MinValue when the payment is no longer pending (it settled, or was called back
+        /// or recovered); null for any other transaction, or one validation refuses for want of such a row.
+        /// </summary>
+        internal static long? CallBackDeadline(Transaction tx)
+        {
+            if (tx?.TransactionType != TransactionType.RESERVE || string.IsNullOrEmpty(tx.Data)) return null;
+            string? hash;
+            try
+            {
+                var data = ConsensusData.ParseObjectNoDates(tx.Data);
+                if (data["Function"]?.Type != Newtonsoft.Json.Linq.JTokenType.String || (string?)data["Function"] != "CallBack()") return null;
+                hash = data["Hash"]?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)data["Hash"] : null;
+            }
+            catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or ArgumentException or InvalidCastException or FormatException or InvalidOperationException)
+            {
+                return null; // validation refuses Data it cannot read: no deadline here
+            }
+            return string.IsNullOrEmpty(hash) ? null : CallBackDeadlineOf(hash);
+        }
+
+        /// <summary>
+        /// Whether <paramref name="tx"/> can no longer be valid by its own deadline at <paramref name="now"/>: a reserve's Recover()
+        /// whose recovery signature is past its ten minutes, or a CallBack() of a payment that has settled. The pool's upkeep
+        /// removes such a row (StartupService.ClearStaleMempool and <see cref="CleanupMempool"/>).
+        /// </summary>
+        internal static bool PastItsDeadline(Transaction tx, long now) =>
+            (VerifiedXCore.Services.SameBlockDebitGuard.IsReserveRecover(tx) && VerifiedXCore.Services.SameBlockDebitGuard.RecoverSignatureTime(tx) is { } signed && now - 600 > signed)
+            || CallBackDeadline(tx) is { } settles && settles <= now;
+
+        /// <summary>When the reserve payment <paramref name="paymentHash"/> settles (<see cref="CallBackDeadline"/>), read from its row.</summary>
+        internal static long? CallBackDeadlineOf(string paymentHash)
+        {
+            var row = ReserveTransactions.GetTransactions(paymentHash);
+            if (row == null) return null;
+            // A payment no longer pending (settled, called back or recovered) can no longer be called back: its time has passed.
+            return row.ReserveTransactionStatus == ReserveTransactionStatus.Pending ? row.ConfirmTimestamp : long.MinValue;
+        }
+
         /// <summary>Serialises admissions, so a capacity decision and the insert it allows cannot interleave with another.</summary>
         internal static readonly object AdmitLock = new();
 
@@ -305,6 +347,7 @@ namespace VerifiedXCore.Utilities
                     continue;
                 }
                 pool.DeleteManySafe(x => x.Hash == w.Hash);
+                Data.CandidateFacts.Forget(w.Hash);
                 LogUtility.Log($"Evidence {w.Hash} from {w.FromAddress} is stale (nonce {w.Nonce} is below its sender's): dropped from the pool.", "MempoolEvictionUtility.DropStaleEvidence()");
             }
             return live;
@@ -352,6 +395,7 @@ namespace VerifiedXCore.Utilities
                     continue;
                 }
                 pool.DeleteManySafe(x => x.Hash == w.Hash);
+                Data.CandidateFacts.Forget(w.Hash);
                 LogUtility.Log($"Validator exit {w.Hash} from {w.FromAddress} is stale (nonce {w.Nonce} is below its sender's): dropped from the pool.", "MempoolEvictionUtility.ValidatorLifecyclePending()");
             }
             return pending;
@@ -366,7 +410,22 @@ namespace VerifiedXCore.Utilities
             TryAdmitAndInsert(tx, mempool, out _);
 
         /// <param name="reason">Why the transaction was not admitted; empty when it was.</param>
-        public static bool TryAdmitAndInsert(Transaction tx, LiteDB.ILiteCollection<Transaction> mempool, out string reason)
+        public static bool TryAdmitAndInsert(Transaction tx, LiteDB.ILiteCollection<Transaction> mempool, out string reason) =>
+            // What the producer reads of its text, read before the lock: a dense row holds up no other admission meanwhile.
+            TryAdmitAndInsert(tx, mempool, out reason, FactsToKeep(tx));
+
+        /// <summary>The facts of <paramref name="tx"/> to keep once it is taken (none when the node holds them): read before <see cref="AdmitLock"/> is taken.</summary>
+        internal static Data.CandidateFacts? FactsToKeep(Transaction tx) => Data.CandidateFacts.Holds(tx?.Hash) ? null : Data.CandidateFacts.ReadAhead(tx!);
+
+        // Both peer and local admission can displace a waiting send. Recheck under the
+        // admission lock using the pool clock, even while blocks are being downloaded.
+        internal static bool RecoveryPastDeadline(Transaction tx, Data.CandidateFacts? facts) =>
+            tx.TransactionType == TransactionType.RESERVE &&
+            (facts ?? Data.CandidateFacts.Known(tx))?.Clock is { IsRecover: true, RecoverSignedAt: long signedAt } &&
+            VerifiedXCore.Services.ClockRules.RecoverExpired(signedAt, null, forPool: true);
+
+        /// <param name="facts">Its facts, read before the lock (<see cref="FactsToKeep"/>) by a caller that holds it.</param>
+        internal static bool TryAdmitAndInsert(Transaction tx, LiteDB.ILiteCollection<Transaction> mempool, out string reason, Data.CandidateFacts? facts)
         {
             lock (AdmitLock)
             {
@@ -394,6 +453,12 @@ namespace VerifiedXCore.Utilities
                 if (!fee.isValid)
                 {
                     reason = fee.reason;
+                    return false;
+                }
+
+                if (RecoveryPastDeadline(tx, facts))
+                {
+                    reason = "Recover request has expired.";
                     return false;
                 }
 
@@ -425,7 +490,7 @@ namespace VerifiedXCore.Utilities
                     return false;
                 }
                 OnceItWaits(tx,
-                    () => NoteInserted(tx),
+                    () => NoteInserted(tx, facts),
                     () => VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(tx),
                     () => VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.DropCopiesReplacedBy(tx),
                     () => Evict(plan.victims),
@@ -463,6 +528,7 @@ namespace VerifiedXCore.Utilities
                 reason = "Only plain transfers of one sender are admitted together.";
                 return false;
             }
+            var factsOf = transfers.Where(t => !Data.CandidateFacts.Holds(t.Hash)).ToDictionary(t => t, t => Data.CandidateFacts.ReadAhead(t), ReferenceEqualityComparer.Instance);
             lock (AdmitLock)
             {
                 var entering = new List<Transaction>();
@@ -494,7 +560,7 @@ namespace VerifiedXCore.Utilities
                     return false;
                 }
                 foreach (var tx in entering)
-                    OnceItWaits(tx, () => NoteInserted(tx), () => VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(tx));
+                    OnceItWaits(tx, () => NoteInserted(tx, factsOf.GetValueOrDefault(tx)), () => VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(tx));
                 OnceItWaits(entering[^1], () => Evict(plan.victims));
                 return true;
             }
@@ -623,6 +689,31 @@ namespace VerifiedXCore.Utilities
         }
 
         /// <summary>
+        /// Takes a transaction deleted from the pool outside admission's own evictions (the producer's and the upkeep's) off the
+        /// byte total, once: by the size the total counted it at (every counted row is measured into SizeByHash), so a second
+        /// removal of the same row, by the other path, takes nothing more off.
+        /// </summary>
+        internal static void NoteRemoved(Transaction tx)
+        {
+            if (string.IsNullOrEmpty(tx.Hash)) return;
+            ArrivedAtUtc.TryRemove(tx.Hash, out _);
+            Data.CandidateFacts.Forget(tx.Hash);
+            // Under the lock a recount holds: a recount between taking the size entry and taking the size off would leave the
+            // row out of the new total, and the subtraction would then take it off a second time.
+            lock (AdmissionStatsLock)
+            {
+                if (SizeByHash.TryRemove(tx.Hash, out var size))
+                {
+                    NoteRemovedForTests?.Invoke();
+                    _cachedSizeBytes = Math.Max(0, _cachedSizeBytes - size);
+                }
+            }
+        }
+
+        /// <summary>Test seam: runs in NoteRemoved between taking a row's size entry and taking its size off the total.</summary>
+        internal static Action? NoteRemovedForTests;
+
+        /// <summary>
         /// The latest arrival of each sender in the pool, numbered: a transaction judged beside its sender's waiting ones is put in
         /// the pool only when none of its sender's came in since it was judged (<see cref="CameInSince"/>), and no waiting transaction
         /// is read to know it. Every insert into the pool notes its own, after it and under <see cref="AdmitLock"/>. Node-local.
@@ -658,13 +749,17 @@ namespace VerifiedXCore.Utilities
         }
 
         /// <summary>Counts a transaction just inserted into the mempool toward the byte total and records when it arrived.</summary>
-        public static void NoteInserted(Transaction tx)
+        public static void NoteInserted(Transaction tx) => NoteInserted(tx, null);
+
+        /// <summary>As <see cref="NoteInserted(Transaction)"/>, keeping the facts admission read before it took its lock (null: read them now).</summary>
+        internal static void NoteInserted(Transaction tx, Data.CandidateFacts? readAhead)
         {
             NoteArrival(tx);
             lock (AdmissionStatsLock) _cachedSizeBytes += SizeOf(tx);
             if (!string.IsNullOrEmpty(tx.Hash))
                 ArrivedAtUtc[tx.Hash] = DateTime.UtcNow;
-            MempoolSizeUtility.ReadAhead(tx);
+            Data.CandidateFacts.Keep(tx, readAhead); // what the producer reads of its text, read once, with what the pool's passes ask of it
+            VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.ReadAhead(tx); // and what the look-ups for copies ask of it
         }
 
         private static readonly object AdmissionStatsLock = new();
@@ -710,6 +805,7 @@ namespace VerifiedXCore.Utilities
                         SizeByHash.TryRemove(gone, out _);
                     foreach (var gone in ArrivedAtUtc.Keys.Where(h => !live.Contains(h)).ToList())
                         ArrivedAtUtc.TryRemove(gone, out _);
+                    Data.CandidateFacts.KeepOnly(live);
                     _cachedSizeBytes = rows.Sum(SizeOf);
                     _cachedSizeAtUtc = DateTime.UtcNow;
                 }
@@ -892,6 +988,7 @@ namespace VerifiedXCore.Utilities
         {
             freedBytes = 0;
             var evictedHashes = new List<string>();
+            var evictedSenders = new List<string?>();
             long evictedSize = 0;
             int evictedCount = 0;
 
@@ -902,7 +999,9 @@ namespace VerifiedXCore.Utilities
                 {
                     if (mempool.DeleteManySafe(x => x.Hash == tx.Hash) == 0)
                         continue; // not removed: neither counted nor reported as evicted
+                    Data.CandidateFacts.Forget(tx.Hash); // its facts and its waiting mark go with it
                     TransactionData.ReleasePrivateMempoolNullifiersForTx(tx.Hash);
+                    evictedSenders.Add(tx.FromAddress);
                     evictedHashes.Add(tx.Hash);
                     evictedSize += SizeOf(tx);
                     evictedCount++;
@@ -926,6 +1025,8 @@ namespace VerifiedXCore.Utilities
             }
 
             freedBytes = evictedSize;
+            // A reserve of this wallet among the senders: its balances worked out again, once each (TransactionData.ReconcileReserveWallet).
+            if (evictedSenders.Count > 0) TransactionData.ReconcileReserveWallets(evictedSenders).GetAwaiter().GetResult();
             return evictedHashes;
         }
 
@@ -958,23 +1059,28 @@ namespace VerifiedXCore.Utilities
                     return;
 
                 var removedCount = 0;
+                var removedSenders = new List<string?>();
                 var currentTime = TimeUtil.GetTime();
 
                 // Remove stale transactions (already handled by existing timestamp validation)
                 foreach (var tx in allTxs)
                 {
-                    var isTxStale = TransactionData.IsTxTimestampStale(tx).GetAwaiter().GetResult();
+                    var isTxStale = TransactionData.IsTxTimestampStale(tx).GetAwaiter().GetResult() || PastItsDeadline(tx, currentTime);
                     if (isTxStale)
                     {
                         try
                         {
-                            mempool.DeleteManySafe(x => x.Hash == tx.Hash);
+                            if (mempool.DeleteManySafe(x => x.Hash == tx.Hash) == 0) continue; // not this pass's: neither counted nor noted
+                            NoteRemoved(tx); // off admission's byte total, with its facts
                             TransactionData.ReleasePrivateMempoolNullifiersForTx(tx.Hash);
+                            removedSenders.Add(tx.FromAddress);
                             removedCount++;
                         }
                         catch { }
                     }
                 }
+
+                if (removedSenders.Count > 0) TransactionData.ReconcileReserveWallets(removedSenders).GetAwaiter().GetResult();
 
                 // Enforce global limits
                 var stats = GetMempoolStats();

@@ -86,6 +86,17 @@ namespace VerifiedXCore.Tests
                 .Concat(Enumerable.Range(0, others).Select(i => (object)new { SCUID = $"{i:x}:1" })).ToArray(),
         };
 
+        /// <summary>
+        /// As <see cref="Naming(string?, int)"/>, in the form a wallet writes for a kind that calls a contract
+        /// (TransactionData.TakesAContractCall): <paramref name="first"/> is the contract it calls.
+        /// </summary>
+        private static object Naming(TransactionType type, string first, int others) => !TransactionData.TakesAContractCall(type) ? Naming(first, others) : new
+        {
+            Function = "Transfer()",
+            ContractUID = first,
+            Entries = Enumerable.Range(0, others).Select(i => new { SCUID = $"{i:x}:1" }).ToArray(),
+        };
+
         /// <summary>The contract headers <paramref name="work"/> reads.</summary>
         private static async Task<(T Result, int Reads)> CountingHeaderReads<T>(Func<Task<T>> work)
         {
@@ -185,8 +196,8 @@ namespace VerifiedXCore.Tests
             };
             foreach (var (type, limit) in kinds)
             {
-                var atTheCount = SignedBy(Minter, Minter.Address, type, Naming(misspelt, limit - 1));
-                var overTheCount = SignedBy(Minter, Minter.Address, type, Naming(misspelt, limit));
+                var atTheCount = SignedBy(Minter, Minter.Address, type, Naming(type, misspelt, limit - 1));
+                var overTheCount = SignedBy(Minter, Minter.Address, type, Naming(type, misspelt, limit));
                 Assert.Equal(limit, LedgerIntegrityRules.ReferencedContractUids(atTheCount, anyValue: true).Count);
 
                 RuleFromNextBlock(true);
@@ -206,15 +217,17 @@ namespace VerifiedXCore.Tests
             await Start();
             RuleFromNextBlock(true);
             var limit = PrivateTransactionValidatorService.MaxContractsNamed;
-            // Numbers, objects and differently cased names: each a contract field, though the lookups by name pass over all but text.
+            // The contract it calls, as a wallet writes it, then numbers, objects and differently cased names: each a contract
+            // field, though the lookups by name pass over all but text.
             var data = new
             {
                 Function = "Transfer()",
-                Entries = Enumerable.Range(1, limit).Select(i => (object)new { scuid = i })
+                ContractUID = "0:1",
+                Entries = Enumerable.Range(1, limit - 1).Select(i => (object)new { scuid = i })
                     .Append(new { ContractUid = new { Id = "x" } }).ToArray(),
             };
             var tx = SignedBy(Minter, Minter.Address, TransactionType.NFT_TX, data);
-            Assert.Empty(LedgerIntegrityRules.ReferencedContractUids(tx));
+            Assert.Equal(new[] { "0:1" }, LedgerIntegrityRules.ReferencedContractUids(tx));
             await RefusedWithoutHeaderReads(tx, CountReason(TransactionType.NFT_TX, limit));
         }
 

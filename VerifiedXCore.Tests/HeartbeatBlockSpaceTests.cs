@@ -158,7 +158,7 @@ namespace VerifiedXCore.Tests
             var sized = MempoolSizeUtility.SizeMempoolDown(pool);
 
             var lane = sized.TakeWhile(MempoolSizeUtility.InPriorityLane).Select(t => t.Hash).ToList();
-            Assert.Equal(Enumerable.Range(0, bridge.Length).Select(i => $"bridge-{i}"), lane);
+            Assert.Equal(Enumerable.Range(0, bridge.Length).Select(i => $"bridge-{i}"), lane.OrderBy(h => h, StringComparer.Ordinal)); // they take turns by vault
             Assert.False(MempoolSizeUtility.InPriorityLane(pool.Single(t => t.Hash == "lock"))); // it takes its turn by rating and time
         }
 
@@ -175,19 +175,23 @@ namespace VerifiedXCore.Tests
             // Many reserves' Recover() calls, more than the lane holds: they come after the report and the heartbeat.
             pool.AddRange(Enumerable.Range(0, 60).Select(i => Tx($"recover-{i}", $"xRBX{i}", 10 + i, TransactionType.RESERVE, 29_000, "Recover()")));
             pool.Add(Tx("recover-again", "xRBX0", 5, TransactionType.RESERVE, 29_000, "Recover()"));
-            pool.Add(Tx("transfer", "xT", 1, TransactionType.VBTC_V2_TRANSFER, 1_000)); // first of the rest: marks where the lane ends
+            pool.Add(Tx("transfer", "xT", 1, TransactionType.VBTC_V2_TRANSFER, 1_000)); // the oldest, of another lane
 
-            var sized = MempoolSizeUtility.SizeMempoolDown(pool);
-            var lane = sized.TakeWhile(MempoolSizeUtility.InPriorityLane).ToList();
+            var cut = new MempoolSizeUtility.BlockCut(pool);
+            var lane = cut.Order(MempoolSizeUtility.Lane.Priority).ToList();
+            var sized = cut.First();
 
             Assert.Equal("report", lane[0].Hash);
             Assert.Equal("hb-early", lane[1].Hash); // one of the validator's heartbeat and registration
-            Assert.DoesNotContain(lane.Skip(2), t => t.FromAddress == "xVal");
+            Assert.Single(lane, t => t.FromAddress == "xVal");
             Assert.Single(lane, t => t.FromAddress == "xRBX0");
-            Assert.InRange(lane.Sum(t => JsonConvert.SerializeObject(t).Length), 0, MempoolSizeUtility.PriorityLaneBytes);
-            Assert.True(lane.Count(t => t.TransactionType == TransactionType.RESERVE) < 60);
-            // What the lane had no room for is not dropped: it is sized with the rest of the pool.
-            Assert.Contains(sized.Skip(lane.Count), t => t.Hash == "hb-later" || t.Hash == "register");
+            Assert.Contains(sized, t => t.Hash == "report");
+            Assert.Contains(sized, t => t.Hash == "hb-early");
+            Assert.InRange(sized.Sum(t => JsonConvert.SerializeObject(t).Length), 0, 1_053_818);
+            Assert.True(sized.Count(t => t.TransactionType == TransactionType.RESERVE) < 60);
+            // What the lane holds one place a sender of is not dropped: it is among the rest.
+            Assert.Contains(cut.Order(MempoolSizeUtility.Lane.Rest), t => t.Hash == "hb-later");
+            Assert.Contains(cut.Order(MempoolSizeUtility.Lane.Rest), t => t.Hash == "register");
         }
 
         [Fact]

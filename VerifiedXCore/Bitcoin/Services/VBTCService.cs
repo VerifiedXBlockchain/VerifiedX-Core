@@ -1539,7 +1539,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (tx.TransactionType != TransactionType.VBTC_V2_TRANSFER || string.IsNullOrEmpty(tx.Data))
                     return outflows;
 
-                var jobj = strict ? ConsensusData.Read(tx.Data) as JObject ?? throw new JsonReaderException("Data is not a JSON object.") : JObject.Parse(tx.Data);
+                var jobj = strict ? ConsensusData.Read(tx.Data) as JObject ?? throw new JsonReaderException("Data is not a JSON object.") : TextReads.ObjectParse(tx.Data);
                 var function = jobj["Function"]?.ToObject<string>();
                 var scUID = jobj["ContractUID"]?.ToObject<string>();
 
@@ -2111,7 +2111,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     return outflows;
 
                 var jobj = asWritten ? ConsensusData.ParseObjectNoDates(tx.Data)
-                    : judged >= Globals.SameBlockReadsHeight ? ConsensusData.ParseObjectNoDates(tx.Data, judged) : JObject.Parse(tx.Data);
+                    : judged >= Globals.SameBlockReadsHeight ? ConsensusData.ParseObjectNoDates(tx.Data, judged) : TextReads.ObjectParse(tx.Data);
                 var function = jobj["Function"]?.ToObject<string>();
                 var scUID = jobj["ContractUID"]?.ToObject<string>();
 

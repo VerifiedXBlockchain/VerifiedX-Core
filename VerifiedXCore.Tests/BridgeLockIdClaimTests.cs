@@ -162,6 +162,7 @@ namespace VerifiedXCore.Tests
             Assert.Contains(second.Hash, pooled);                              // left for a later block, not deleted
 
             Globals.BridgeLockIdClaimHeight = Height + 2;
+            CandidateFacts.ForgetAllForTests(); CandidateFacts.ReadRuleHeights(); // a node's rule heights are set before it reads its pool: the facts read under the old height go
             var below = await TransactionData.ProcessTxPool();
             Assert.Equal(2, below.Count(x => x.TransactionType == TransactionType.VBTC_V2_BRIDGE_LOCK));
         }
