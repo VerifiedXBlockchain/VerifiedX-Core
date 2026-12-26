@@ -190,6 +190,71 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task MeasuredTime_OneVaultKeepsEarlyAndRecentWithdrawalsInTheProposal()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            await Deposit(vault.Script, 3_000_000);
+            var requests = new List<VfxTx>();
+            var now = TimeUtil.GetTime();
+            for (var i = 0; i < 18; i++)
+            {
+                var holder = NewKey();
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = holder.Address, Balance = 100M, Nonce = 0 });
+                await Mine(Transfer(vault.Uid, 0.001M, to: holder));
+                var request = Request(vault.Uid, 0.001M, from: holder);
+                request.Timestamp = now - i;
+                request.Build();
+                request.Signature = SignatureService.CreateSignature(request.Hash, holder.Key, holder.Pub);
+                request.TransactionRating = TransactionRating.A;
+                requests.Add(request);
+            }
+
+            var prior = (TransactionData.ProposalMilliseconds, TransactionData.FullCheckingForTests, Globals.LastBlock.Hash);
+            try
+            {
+                foreach (var tx in requests)
+                {
+                    var (ok, why) = await Verify(tx, Tip + 1);
+                    Assert.True(ok, why);
+                    Assert.NotNull(TransactionData.GetPool().InsertSafe(tx));
+                    MempoolEvictionUtility.NoteInserted(tx);
+                }
+                var recent = requests.TakeLast(2).Select(t => t.Hash).ToHashSet();
+                var pool = TransactionData.GetPool().FindAll().ToList();
+                // Pick an order where the new senders would have missed all eight turns.
+                for (var seed = 0; ; seed++)
+                {
+                    Assert.InRange(seed, 0, 100);
+                    Globals.LastBlock.Hash = $"turns{seed}";
+                    var cut = new MempoolSizeUtility.BlockCut(pool, Globals.LastBlock.Hash);
+                    var order = cut.Order(MempoolSizeUtility.Lane.Rest);
+                    Assert.Equal(requests.Count, order.Count);
+                    if (!order.Take(8).Any(t => recent.Contains(t.Hash))) break;
+                }
+                long clock = 0;
+                TransactionData.ProposalMilliseconds = () => clock;
+                TransactionData.FullCheckingForTests = _ => clock += (MempoolSizeUtility.ProposalTimeMs + 7) / 8;
+                var chosen = await TransactionData.ProcessTxPool();
+                var hashes = chosen.Select(t => t.Hash).ToHashSet();
+                Assert.Equal(8, hashes.Count);
+                Assert.Contains(requests[0].Hash, hashes);
+                Assert.Contains(requests[1].Hash, hashes);
+                Assert.Subset(hashes, recent);
+                foreach (var tx in chosen)
+                {
+                    var (ok, why) = await Verify(tx, Tip + 1);
+                    Assert.True(ok, why);
+                }
+            }
+            finally
+            {
+                (TransactionData.ProposalMilliseconds, TransactionData.FullCheckingForTests, Globals.LastBlock.Hash) = prior;
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+            }
+        }
+
+        [Fact]
         public async Task AHoldersWithdrawal_NeverMovesTheOwnersFigure()
         {
             await Start();

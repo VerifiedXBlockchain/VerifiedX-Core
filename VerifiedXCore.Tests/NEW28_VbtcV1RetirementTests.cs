@@ -157,6 +157,89 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        [Fact]
+        public async Task StoredV1_MintPaymentsNeedOneFullCheckEvenBeforeTypeDefinedFields()
+        {
+            var (priorHeight, priorCheck, priorRead) = (Globals.TypeDefinedFieldsHeight, TransactionData.FullCheckingForTests, SmartContractStateTrei.HeaderReadForTests);
+            try
+            {
+                Globals.TypeDefinedFieldsHeight = long.MaxValue;
+                var checks = 0;
+                var headers = 0;
+                foreach (var sender in new[] { _owner, _other })
+                {
+                    var tx = Tx(new { Function = "Mint()", ContractUID = V1 }, TransactionType.TX);
+                    tx.FromAddress = sender.Address;
+                    tx.ToAddress = sender.Address == _owner.Address ? _other.Address : _owner.Address;
+                    tx.Amount = 1.0M;
+                    tx.Fee = FeeCalcService.CalculateTXFee(tx);
+                    tx.Build();
+                    tx.Signature = SignatureService.CreateSignature(tx.Hash, sender.Key, sender.Pub);
+                    Assert.Equal((false, LedgerIntegrityRules.VbtcV1RetiredMessage), await TransactionValidatorService.VerifyTX(tx));
+                    Assert.Equal((false, LedgerIntegrityRules.VbtcV1RetiredMessage), await TransactionValidatorService.VerifyTX(tx, blockVerify: true, blockHeight: _gate + 11));
+                    tx.TransactionRating = TransactionRating.A;
+                    Assert.NotNull(TransactionData.GetPool().InsertSafe(tx));
+                    MempoolEvictionUtility.NoteInserted(tx);
+                }
+                TransactionData.FullCheckingForTests = _ => checks++;
+                SmartContractStateTrei.HeaderReadForTests = uid => { if (uid == V1) headers++; };
+                Assert.Empty(await TransactionData.ProcessTxPool());
+                Assert.Empty(TransactionData.GetPool().FindAll());
+                Assert.Equal(1, checks);
+                Assert.Equal(1, headers);
+            }
+            finally
+            {
+                (Globals.TypeDefinedFieldsHeight, TransactionData.FullCheckingForTests, SmartContractStateTrei.HeaderReadForTests) = (priorHeight, priorCheck, priorRead);
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+            }
+        }
+
+        [Fact]
+        public async Task StoredV1_OnlyTheMatchingHeaderAndFinalVerdictCanRetireAnotherPayment()
+        {
+            var prior = Globals.TypeDefinedFieldsHeight;
+            try
+            {
+                Globals.TypeDefinedFieldsHeight = long.MaxValue;
+                var height = Globals.LastBlock.Height + 1;
+                var proposal = new ProposalPrecheck(height);
+                const string fresh = "4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d:1790700002";
+                var submitted = Tx(new { Function = "Mint()", ContractUID = fresh, Data = V1Body(fresh) }, TransactionType.TX);
+                var mint = Tx(new { Function = "Mint()", ContractUID = V1 }, TransactionType.TX);
+                foreach (var tx in new[] { submitted, mint })
+                {
+                    tx.Amount = 1.0M;
+                    tx.Fee = FeeCalcService.CalculateTXFee(tx);
+                    tx.Build();
+                    tx.Signature = SignatureService.CreateSignature(tx.Hash, _owner.Key, _owner.Pub);
+                }
+                var refusal = LedgerIntegrityRules.VbtcV1RetiredMessage;
+                var receipts = new ProposalReceipts(100);
+                Assert.Equal(refusal, LedgerIntegrityRules.VbtcV1Creation(submitted, height));
+                Assert.Null(LedgerIntegrityRules.VbtcV1Frozen(submitted, height, out var absent));
+                Assert.Null(absent);
+                proposal.CheckedPayment(submitted, refusal, absent);
+                Assert.Null(proposal.PaymentRefusal(CandidateFacts.Of(Tx(new { ContractUID = fresh }, TransactionType.TX))));
+
+                Assert.Equal((false, refusal), await TransactionValidatorService.VerifyTX(mint, proposalReceipts: receipts));
+                Assert.Equal(V1, receipts.FrozenPaymentUid);
+                proposal.CheckedPayment(mint, refusal, Nft);
+                proposal.CheckedPayment(mint, "read allowance", receipts.FrozenPaymentUid);
+                var other = CandidateFacts.Of(Tx(new { Function = "TokenTransfer()", ContractUID = V1 }, TransactionType.TX));
+                Assert.Null(proposal.PaymentRefusal(other));
+                var before = new ProposalPrecheck(_gate - 1);
+                before.CheckedPayment(mint, refusal, receipts.FrozenPaymentUid);
+                Assert.Null(before.PaymentRefusal(other));
+                proposal.CheckedPayment(mint, refusal, receipts.FrozenPaymentUid);
+                Assert.Equal(refusal, proposal.PaymentRefusal(other));
+                Assert.Null(new ProposalPrecheck(height).PaymentRefusal(other));
+                Globals.LastBlock = new Block { Height = height };
+                Assert.Null(proposal.PaymentRefusal(other));
+            }
+            finally { Globals.TypeDefinedFieldsHeight = prior; }
+        }
+
         [Theory]
         [InlineData(false)]
         [InlineData(true)]

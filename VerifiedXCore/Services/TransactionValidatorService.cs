@@ -981,7 +981,8 @@ namespace VerifiedXCore.Services
                 return (txResult, evolutionError);
 
             // NEW-28: legacy V1 vBTC is retired and frozen (height-gated; block height at verify, tip + 1 at admission).
-            var v1FrozenError = LedgerIntegrityRules.VbtcV1Frozen(txRequest, blockHeight ?? (Globals.LastBlock.Height + 1));
+            var v1FrozenError = LedgerIntegrityRules.VbtcV1Frozen(txRequest, blockHeight ?? (Globals.LastBlock.Height + 1), out var frozenUid);
+            if (proposalReceipts != null) proposalReceipts.FrozenPaymentUid = frozenUid;
             if (v1FrozenError != null)
                 return (txResult, v1FrozenError);
 

@@ -2603,8 +2603,11 @@ namespace VerifiedXCore.Services
         /// Keys on the contract, not the transaction type: vBTC V2 uses TKNZ_TX and TKNZ_MINT too. Contract creations are
         /// checked separately (<see cref="VbtcV1Creation"/>) because that decompiles the submitted body.
         /// </summary>
-        public static string? VbtcV1Frozen(Transaction tx, long height)
+        public static string? VbtcV1Frozen(Transaction tx, long height) => VbtcV1Frozen(tx, height, out _);
+
+        internal static string? VbtcV1Frozen(Transaction tx, long height, out string? frozenUid)
         {
+            frozenUid = null;
             if (tx == null || height < Globals.VbtcV1RetirementHeight) return null;
             if (tx.TransactionType == TransactionType.TKNZ_WD_ARB || tx.TransactionType == TransactionType.TKNZ_WD_OWNER)
                 return VbtcV1RetiredMessage;
@@ -2613,7 +2616,10 @@ namespace VerifiedXCore.Services
                 return VbtcV1RetiredMessage;
             if (!string.IsNullOrEmpty(payload.ContractUID) && !WatchedVaultNeedsNoV1Read(tx, payload.ContractUID, height)
                 && VBTCService.IsVbtcV1ContractHeader(SmartContractStateTrei.GetSmartContractHeader(payload.ContractUID)))
+            {
+                frozenUid = payload.ContractUID;
                 return VbtcV1RetiredMessage;
+            }
             return null;
         }
 

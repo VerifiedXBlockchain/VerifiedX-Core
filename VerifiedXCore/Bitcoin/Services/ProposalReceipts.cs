@@ -14,6 +14,10 @@ namespace VerifiedXCore.Bitcoin.Services
         private readonly Stopwatch _waiting = new();
         private readonly TimeSpan _allowance;
 
+        // Only the current proposal check can supply a stored UID. A submitted body can
+        // give the same refusal, so the producer cannot recover this from the message.
+        internal string? FrozenPaymentUid { get; set; }
+
         internal ProposalReceipts(long milliseconds) => _allowance = TimeSpan.FromMilliseconds(milliseconds);
 
         internal async Task<T> Read<T>(Func<Task<T>> read, T pending)

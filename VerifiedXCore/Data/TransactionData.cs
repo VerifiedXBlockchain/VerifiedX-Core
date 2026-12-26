@@ -1015,7 +1015,7 @@ namespace VerifiedXCore.Data
             }).OrderBy(x => x.price).Select(x => x.tx).ToList();
         }
 
-        private static string? SenderOf(Transaction t) =>
+        internal static string? SenderOf(Transaction t) =>
             VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(t.TransactionType) ? null : PrivateTransactionTypes.CutSender(t);
 
         /// <summary>Share withdrawal and ledger turns with priced readers. Keep each sender's order
@@ -1492,8 +1492,12 @@ namespace VerifiedXCore.Data
                 budget.Took(MempoolSizeUtility.Lane.Rest, ProposalMilliseconds() - started);
                 return first;
             }
-            IEnumerable<(Transaction Tx, bool ByPrice)> OrderOf(MempoolSizeUtility.Lane lane)
+            var paymentTime = new ProposalCheckTime(MempoolSizeUtility.Lane.Payments);
+            var restTime = new ProposalCheckTime(MempoolSizeUtility.Lane.Rest);
+            IEnumerable<(Transaction Tx, bool ByPrice)> OrderOf(MempoolSizeUtility.Lane lane, bool ownPart, ProposalCheckTime? time)
             {
+                bool Stop() => budget.Spent(lane, ownPart) || budget.IsFull(lane, ownPart);
+                void Selection(long ms) => budget.Took(lane, ms);
                 if (lane == MempoolSizeUtility.Lane.Rest && !firstPlaceDone)
                     foreach (var tx in firstReaders ??= FirstReaders())
                     {
@@ -1504,9 +1508,15 @@ namespace VerifiedXCore.Data
                         if (firstPlaceDone = Approved(tx)) { firstTaken = facts; break; }
                         if (budget.Checks(lane) > checks) facts.WaitedAt = CandidateFacts.TipNow(); // checked and not taken: not first again
                     }
-                if (lane != MempoolSizeUtility.Lane.Rest)
+                if (time == null)
                 {
                     foreach (var tx in WithMarked(lane)) yield return (tx, false);
+                    yield break;
+                }
+                if (lane == MempoolSizeUtility.Lane.Payments)
+                {
+                    foreach (var turn in time.Order(WithMarked(lane).Select(t => (t, false)), cut.IsOpen, Stop, Selection))
+                        yield return turn;
                     yield break;
                 }
                 if (restTurns == null)
@@ -1519,7 +1529,7 @@ namespace VerifiedXCore.Data
                     restTurns = RestTurns(WithMarked(lane).Where(cut.IsOpen));
                     budget.Took(lane, ProposalMilliseconds() - started);
                 }
-                foreach (var turn in restTurns) yield return turn;
+                foreach (var turn in time.Order(restTurns, cut.IsOpen, Stop, Selection)) yield return turn;
             }
 
             IEnumerable<Transaction> WithMarked(MempoolSizeUtility.Lane lane)
@@ -1551,7 +1561,8 @@ namespace VerifiedXCore.Data
                 // Starting the iterator can sort a whole lane before it yields the first row.
                 if (budget.PastTheChecksDeadline?.Invoke() == true) yield break;
                 var holdReaders = false;
-                foreach (var (tx, byPrice) in OrderOf(lane))
+                var time = lane == MempoolSizeUtility.Lane.Payments ? paymentTime : lane == MempoolSizeUtility.Lane.Rest ? restTime : null;
+                foreach (var (tx, byPrice) in OrderOf(lane, ownPart, time))
                 {
                     if ((byPrice && holdReaders) || !cut.IsOpen(tx))
                         continue;
@@ -1581,6 +1592,9 @@ namespace VerifiedXCore.Data
                     var started = ProposalMilliseconds();
                     cut.Offered(tx);
                     budget.LookedAt(lane);
+                    // Keep these even if the full check removes the row and its facts.
+                    var facts = CandidateFacts.Of(tx);
+                    time?.Offered(facts.WaitedAt != null);
                     ProposalPrecheck.Verdict verdict;
                     try { verdict = Precheck(tx, judgeDeath: !budget.PrecheckShareUsed(lane, ownPart)); }
                     catch (Exception ex)
@@ -1613,11 +1627,12 @@ namespace VerifiedXCore.Data
                     }
                     if (verdict != ProposalPrecheck.Verdict.Check)
                     {
-                        budget.TookWithoutACheck(lane, ProposalMilliseconds() - started);
+                        var elapsed = ProposalMilliseconds() - started;
+                        budget.TookWithoutACheck(lane, elapsed);
+                        time?.Took(tx, facts, elapsed);
                         continue;
                     }
                     budget.Checked(lane);
-                    var facts = CandidateFacts.Of(tx); // kept: a row its full check fails leaves the pool, and its facts with it
                     yield return tx;
                     if (Approved(tx))
                     {
@@ -1647,7 +1662,9 @@ namespace VerifiedXCore.Data
                         }
                     }
                     Recount();
-                    budget.Took(lane, ProposalMilliseconds() - started);
+                    var checkedMs = ProposalMilliseconds() - started;
+                    budget.Took(lane, checkedMs);
+                    time?.Took(tx, facts, checkedMs);
                 }
             }
 
@@ -2162,6 +2179,7 @@ namespace VerifiedXCore.Data
                                     using var reading = contractReads.Begin(tx); // settled at the end of this turn, by whether it was taken
                                     // One already in a block, or spent twice, is deleted below whatever its code says.
                                     (bool, string) txVerify;
+                                    receipts.FrozenPaymentUid = null;
                                     using (TextReads.Holding(tx.Data)) // the full check reads the candidate's text once for each way it is read
                                         txVerify = reading.ReadsCode && (dblspndChk || isCraftedIntoBlock) ? (false, "") : await TransactionValidatorService.VerifyTX(tx, proposalReceipts: receipts);
                                     if (!reading.Fits(ref txVerify))
@@ -2169,7 +2187,7 @@ namespace VerifiedXCore.Data
                                         Interlocked.Increment(ref _leftForReadsForTests);
                                         continue; // stays in the pool for a later block
                                     }
-                                    if (!txVerify.Item1) precheck.CheckedPayment(tx, txVerify.Item2);
+                                    if (!txVerify.Item1) precheck.CheckedPayment(tx, txVerify.Item2, receipts.FrozenPaymentUid);
                                     var refusedForTests = txVerify.Item1 ? FullCheckRefusalForTests?.Invoke(tx) : null;
                                     if (refusedForTests != null)
                                         txVerify = (false, refusedForTests);

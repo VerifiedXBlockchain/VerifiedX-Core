@@ -292,6 +292,120 @@ namespace VerifiedXCore.Tests
             finally { Globals.StoredBodyReadCountHeight = old; }
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task MeasuredTime_LockOnTheSameVaultGetsATurnBeforeTheRemainingTransfers(bool multi)
+        {
+            var height = Globals.StoredBodyReadCountHeight;
+            using var restore = SlowRemovalsAndChecks();
+            try
+            {
+                Globals.StoredBodyReadCountHeight = long.MaxValue;
+                const string vault = "0123456789abcdef0123456789abcd01:1790600001";
+                var now = TimeUtil.GetTime();
+                for (var i = 0; i < 20; i++)
+                {
+                    var sender = Funded();
+                    var tx = TokenCall(sender, vault, _otherAddress, now - 100 + i, TransactionType.VBTC_V2_TRANSFER, "TransferVBTCV2()");
+                    if (multi)
+                    {
+                        tx.Data = VerifiedXCore.Bitcoin.Services.VBTCService.BuildMultiTransferTxData(sender.Address, _otherAddress, 0.3M,
+                            new List<VerifiedXCore.Bitcoin.Models.VBTCV2MultiTransferInput>
+                            {
+                                new() { SCUID = "0123456789abcdef0123456789abcd02:1790600002", Amount = 0.1M },
+                                new() { SCUID = vault, Amount = 0.2M },
+                            });
+                        Sign(tx, (sender.Key, sender.Pub), now - 100 + i);
+                    }
+                    Pooled(tx);
+                }
+                var requested = TokenCall(Funded(), vault, _otherAddress, now, TransactionType.VBTC_V2_BRIDGE_LOCK, "VBTCBridgeLock()");
+                Pooled(requested);
+                var lane = MempoolSizeUtility.Lane.Rest;
+                // These are turns for the precheck. No contract needs to exist for the producer to read the order.
+                for (var seed = 0; ; seed++)
+                {
+                    Assert.InRange(seed, 0, 100);
+                    Globals.LastBlock = new Block { Height = Gate + 1, Hash = $"turns{seed}" };
+                    if (LaneOrder(lane).IndexOf(requested.Hash) >= 5) break;
+                }
+                var seen = new List<string>();
+                var share = MempoolSizeUtility.PartOf(MempoolSizeUtility.ProposalTimeMs, lane) / 8;
+                long elapsed = 0;
+                TransactionData.ProposalMilliseconds = () => elapsed;
+                TransactionData.FullCheckingForTests = null;
+                MempoolEvictionUtility.NoteRemovedForTests = null;
+                TransactionData.PrecheckingForTests = tx =>
+                {
+                    seen.Add(tx.Hash);
+                    elapsed += seen.Count == 1 ? share - 1 : 1;
+                };
+                await TransactionData.ProcessTxPool();
+                Assert.Equal(requested.Hash, seen[2]);
+                Assert.True(seen.Count > 3);
+            }
+            finally { Globals.StoredBodyReadCountHeight = height; }
+        }
+
+        [Fact]
+        public void MeasuredTime_KeepPredecessorsWhenReturningForSharedRoom()
+        {
+            var sender = Funded();
+            var now = TimeUtil.GetTime();
+            var paid = TokenCall(sender, "a:1", _otherAddress, now);
+            var next = TokenCall(sender, "b:1", _otherAddress, now + 1, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, "VBTCWithdrawalRequest()");
+            var cheaper = TokenCall(Funded(), "c:1", _otherAddress, now + 2, TransactionType.NFT_TX, "Transfer()");
+            var free = Paying(Funded(), now + 3);
+            var turns = new[] { (paid, true), (next, false), (cheaper, true), (free, false) };
+            var lane = MempoolSizeUtility.Lane.Rest;
+            var time = new ProposalCheckTime(lane);
+            var first = TokenCall(Funded(), "a:1", _otherAddress, now - 1);
+            time.Took(first, CandidateFacts.Of(first), MempoolSizeUtility.PartOf(MempoolSizeUtility.ProposalTimeMs, lane) / 8);
+            var open = turns.Select(t => t.Item1).ToHashSet();
+            var taken = new List<Transaction>();
+            void Pass(bool shared)
+            {
+                foreach (var (tx, byPrice) in time.Order(turns, open.Contains, () => false, _ => { }))
+                {
+                    Assert.Equal(tx == paid || tx == cheaper, byPrice);
+                    if (tx == paid && !shared) continue;
+                    time.Offered(false);
+                    open.Remove(tx);
+                    taken.Add(tx);
+                }
+            }
+
+            Pass(false);
+            Assert.Equal(new[] { free }, taken);
+            Pass(true);
+            Assert.Equal(new[] { free, paid, next, cheaper }, taken);
+            Assert.Empty(open);
+        }
+
+        [Fact]
+        public void MeasuredTime_SelectionStopsBeforeTheFirstOfferWhenTheDeadlinePasses()
+        {
+            var lane = MempoolSizeUtility.Lane.Payments;
+            var time = new ProposalCheckTime(lane);
+            var first = Paying(Funded(), TimeUtil.GetTime());
+            time.Took(first, CandidateFacts.Of(first), MempoolSizeUtility.ProposalTimeMs);
+            var elapsed = 0L;
+            var selection = 0L;
+            using var restore = SlowRemovalsAndChecks();
+            TransactionData.ProposalMilliseconds = () => elapsed;
+            IEnumerable<(Transaction, bool)> Rows()
+            {
+                ++elapsed;
+                yield return (first, false);
+                ++elapsed;
+                yield return (Paying(Funded(), TimeUtil.GetTime()), false);
+                throw new InvalidOperationException("Selection continued after the deadline");
+            }
+            Assert.Empty(time.Order(Rows(), _ => true, () => elapsed >= 2, ms => selection += ms));
+            Assert.Equal(2, selection);
+        }
+
         [Fact]
         public async Task RestTurns_CheckTheEarlierTransferBeforeTheSameSendersWithdrawal()
         {

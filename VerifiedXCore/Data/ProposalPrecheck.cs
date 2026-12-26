@@ -51,8 +51,8 @@ namespace VerifiedXCore.Data
         private readonly HashSet<string> _notBurnable = new(StringComparer.Ordinal);
 
         /// <summary>During this proposal the first full check can establish a contract fact for other payments.
-        /// Neither a V1-only function nor a creation says what is stored under the id. Do not reuse those refusals.</summary>
-        internal void CheckedPayment(Transaction tx, string? refusal)
+        /// For Mint() only a confirmed stored header distinguishes a frozen contract from a refused submitted body.</summary>
+        internal void CheckedPayment(Transaction tx, string? refusal, string? frozenUid = null)
         {
             if (tx.TransactionType != TransactionType.TX || _tip != CandidateFacts.TipNow()) return;
             if (refusal != LedgerIntegrityRules.VbtcV1RetiredMessage && refusal != LedgerIntegrityRules.VaultBurnRefusal) return;
@@ -60,7 +60,8 @@ namespace VerifiedXCore.Data
             if (string.IsNullOrEmpty(uid)) return;
             if (refusal == LedgerIntegrityRules.VaultBurnRefusal && function == "Burn()") _notBurnable.Add(uid);
             if (refusal == LedgerIntegrityRules.VbtcV1RetiredMessage && _height >= Globals.VbtcV1RetirementHeight
-                && function != "Mint()" && (function == null || !LedgerIntegrityRules.VbtcV1OnlyFunctions.Contains(function)))
+                && (function != "Mint()" || uid == frozenUid)
+                && (function == null || !LedgerIntegrityRules.VbtcV1OnlyFunctions.Contains(function)))
                 _retired.Add(uid);
         }
 
