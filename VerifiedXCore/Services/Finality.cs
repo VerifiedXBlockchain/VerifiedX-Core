@@ -63,8 +63,9 @@ namespace VerifiedXCore.Services
     /// <list type="bullet">
     /// <item>The voters of a link are the seats in force at the last final checkpoint at or below its source (at the seats'
     /// first change point, the first set: ValidatorSeats.SetForCheckpoint): the set changes for finality only through a
-    /// final checkpoint. A vote counts only from a voter whose bond holds at the
-    /// target's height (anything counted can be slashed), and only when its commitment is this node's state at the target;
+    /// final checkpoint, or once finality has stood still for a whole exit time (<see cref="VotersAsOf"/>; the new set decides
+    /// after a change point interval more, <see cref="MayDecide"/>). A vote counts only
+    /// from a voter whose bond holds at the target's height (anything counted can be slashed), and only when its commitment is this node's state at the target;
     /// the count needed stays ceil(2N/3) of all N voters.</item>
     /// <item>A link with that many counted votes justifies its target; when the target is the checkpoint right after the
     /// source, the source is final. The first checkpoint from the gate is justified and final by definition.</item>
@@ -151,18 +152,56 @@ namespace VerifiedXCore.Services
             Votes(db).FindById($"{targetEpoch}|{voter}") != null;
 
         /// <summary>
-        /// Whether <paramref name="voter"/> is one of the voters of a link from <paramref name="sourceEpoch"/>, as
-        /// <see cref="VotersFor"/> gives them. Asked of a vote before its signature is checked, so it reads the row of that one
-        /// address, not of every voter.
+        /// Whether <paramref name="voter"/> is one of the voters of a link from <paramref name="sourceEpoch"/> to
+        /// <paramref name="targetEpoch"/>, as <see cref="VotersFor"/> gives them. Asked of a vote before its signature is checked, so it
+        /// reads the row of that one address, not of every voter. A node behind the target by a change point does not have its seats
+        /// yet, and takes those it has.
         /// </summary>
-        public static bool IsVoterOf(string voter, long sourceEpoch, LiteDatabase? db = null) =>
-            SeatsFor(sourceEpoch, db).BinarySearch(voter, StringComparer.Ordinal) >= 0 && !LeftOut(voter, (Globals.LastBlock?.Height ?? 0) + 1, db);
+        public static bool IsVoterOf(string voter, long sourceEpoch, long targetEpoch, LiteDatabase? db = null)
+        {
+            if (NewestFinal(sourceEpoch, db) is not { } final) return false;
+            var next = (Globals.LastBlock?.Height ?? 0) + 1;
+            var asOf = VotersAsOf(final.Epoch, targetEpoch);
+            var set = ValidatorSeats.SetForCheckpoint(asOf == FinalityVote.HeightOf(final.Epoch) ? asOf : Math.Min(asOf, next), db);
+            return set?.Members.BinarySearch(voter, StringComparer.Ordinal) >= 0 && !LeftOut(voter, next, db);
+        }
 
-        /// <summary>The seats the voters of a link from <paramref name="sourceEpoch"/> are among, by address: those at the last final checkpoint at or below it (ValidatorSeats.SetForCheckpoint).</summary>
-        private static List<string> SeatsFor(long sourceEpoch, LiteDatabase? db) => SetFor(sourceEpoch, db)?.Members ?? new List<string>();
+        /// <summary>
+        /// The block whose seats in force vote on a link to <paramref name="targetEpoch"/> while <paramref name="finalEpoch"/> is the last
+        /// final checkpoint at or below its source: that checkpoint. For a target from Globals.FinalityVotersRenewedHeight on that is a whole
+        /// exit time (Globals.SeatSuspendedExitBlocks) above it, the target itself. Seats that joined since, or were suspended then and
+        /// are back, get a vote through a final checkpoint alone, so while finality stood still its voters could only get fewer, and with
+        /// too few left it stood still for good, however many seats were here.
+        /// <para>Read from the target and not from the block that carries the votes: however late a vote is carried, it is judged by the list
+        /// of its checkpoint, so none is justified by the votes of both, and none cast under the old list counts under the new. (As ever, a
+        /// source that becomes final meanwhile is the last final checkpoint from there, for the votes from it.) A block below the
+        /// height carries votes for targets below it only, and is judged as before. Whoever asks who votes on a link, or whose votes
+        /// on it are evidence (SlashingEvidence.MayHaveCounted), asks here.</para>
+        /// </summary>
+        internal static long VotersAsOf(long finalEpoch, long targetEpoch)
+        {
+            var (final, target) = (FinalityVote.HeightOf(finalEpoch), FinalityVote.HeightOf(targetEpoch));
+            return Renewed(final, target) ? target : final;
+        }
 
-        private static SeatSetRow? SetFor(long sourceEpoch, LiteDatabase? db) =>
-            NewestFinal(sourceEpoch, db) is { } final ? ValidatorSeats.SetForCheckpoint(FinalityVote.HeightOf(final.Epoch), db) : null;
+        private static bool Renewed(long final, long target) =>
+            target >= Globals.FinalityVotersRenewedHeight && target - final >= Globals.SeatSuspendedExitBlocks;
+
+        /// <summary>
+        /// Whether votes can justify <paramref name="targetEpoch"/> at all: not for the first change point interval (Globals.SeatChangePointBlocks) in
+        /// which the seats in force vote (<see cref="VotersAsOf"/>). Their votes are carried and show who votes, and decide nothing yet. The old list
+        /// and the new may have no seat in common, so each could make a checkpoint final on a branch of its own with nobody voting twice.
+        /// With the interval between them two branches would have to go on side by side that long.
+        /// </summary>
+        internal static bool MayDecide(long finalEpoch, long targetEpoch)
+        {
+            var (final, target) = (FinalityVote.HeightOf(finalEpoch), FinalityVote.HeightOf(targetEpoch));
+            return !Renewed(final, target) || Renewed(final, target - Globals.SeatChangePointBlocks);
+        }
+
+        /// <summary>The seats the voters of a link are among: those in force at <see cref="VotersAsOf"/> (ValidatorSeats.SetForCheckpoint), null when there are none.</summary>
+        private static SeatSetRow? SetFor(long sourceEpoch, long targetEpoch, LiteDatabase? db) =>
+            NewestFinal(sourceEpoch, db) is { } final ? ValidatorSeats.SetForCheckpoint(VotersAsOf(final.Epoch, targetEpoch), db) : null;
 
         /// <summary>
         /// Whether one of those seats is no voter at the height being judged (a block's, the same on every node). From the
@@ -173,7 +212,10 @@ namespace VerifiedXCore.Services
         private static bool LeftOut(string seat, long judged, LiteDatabase? db) =>
             judged >= Globals.FinalityEnforceHeight && ValidatorSeats.Row(seat, db) is { State: SeatState.Suspended or SeatState.Out };
 
-        /// <summary>The voters of a link from <paramref name="sourceEpoch"/>: the seats at the last final checkpoint at or below it, by address.</summary>
+        /// <summary>
+        /// The voters of a link from <paramref name="sourceEpoch"/> to <paramref name="targetEpoch"/>, by address: the seats at the last final
+        /// checkpoint at or below the source, or at the target once finality has stood still for a whole exit time (<see cref="VotersAsOf"/>).
+        /// </summary>
         /// <remarks>
         /// Less the seats suspended (for a finality outage, ValidatorSeats.Step from the enforce height, or for silence) and
         /// those out of P: when finality has stalled, the seats still voting must be able to finalize. This shrinks the set only on a chain whose blocks go
@@ -183,11 +225,11 @@ namespace VerifiedXCore.Services
         /// <param name="atHeight">The height being judged (the block carrying or counting the vote; the tip + 1 for a node's
         /// own reads, the default). From the enforce height the suspended and departed members are left out whatever the
         /// source's height, so an outage that began before the gate can still recover after it.</param>
-        public static List<string> VotersFor(long sourceEpoch, LiteDatabase? db = null, long? atHeight = null)
-        {
-            var judged = atHeight ?? (Globals.LastBlock?.Height ?? 0) + 1;
-            return SeatsFor(sourceEpoch, db).Where(a => !LeftOut(a, judged, db)).ToList();
-        }
+        public static List<string> VotersFor(long sourceEpoch, long targetEpoch, LiteDatabase? db = null, long? atHeight = null) =>
+            VotersIn(SetFor(sourceEpoch, targetEpoch, db), atHeight ?? (Globals.LastBlock?.Height ?? 0) + 1, db);
+
+        private static List<string> VotersIn(SeatSetRow? set, long judged, LiteDatabase? db) =>
+            set?.Members.Where(a => !LeftOut(a, judged, db)).ToList() ?? new List<string>();
 
         /// <summary>
         /// The voters of a link, how many of their votes justify its target, and the seats a group is under a third of when it is under a
@@ -200,20 +242,32 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// What a link from <paramref name="sourceEpoch"/> takes in a block at <paramref name="height"/>: two thirds of its voters, and
-        /// from Globals.FinalityLeastVotesHeight never fewer votes than a third of the seats, rounded up. Suspended seats and those
-        /// that left are no voters, so the voters left can be few, and a group under a third of the seats two thirds of them. The seats
-        /// are the reference (suspended seats still count in it) at the last final checkpoint or now, whichever is lower: such a group is
-        /// under a third of both. While finality stands still, seats that join never raise it above a third of the seats at the last final
-        /// checkpoint, and it falls as the reference falls below that. Seats that were not in the set at that checkpoint (joined
-        /// since, or suspended then and back since) are no voters before another one is final.
+        /// What a link from <paramref name="sourceEpoch"/> to <paramref name="targetEpoch"/> takes in a block at <paramref name="height"/>: two
+        /// thirds of its voters, and from Globals.FinalityLeastVotesHeight never fewer votes than a third of the seats, rounded up. Suspended
+        /// seats and those that left are no voters, so the voters left can be few, and a group under a third of the seats two thirds of them.
+        /// The seats are the reference (suspended seats still count in it) of the set the voters are from or now, whichever is lower: such a
+        /// group is under a third of both. While the voters are those of the last final checkpoint, seats that join never raise it above a
+        /// third of the seats there, and it falls as the reference falls below that; seats that were not in the set there (joined since, or
+        /// suspended then and back since) are no voters before another one is final, or finality has stood still for a whole exit time
+        /// (<see cref="VotersAsOf"/>).
         /// Whatever asks how many votes are enough asks here.
         /// </summary>
-        internal static Quorum QuorumFor(long sourceEpoch, long height, LiteDatabase? db = null)
+        internal static Quorum QuorumFor(long sourceEpoch, long targetEpoch, long height, LiteDatabase? db = null) =>
+            QuorumOf(SetFor(sourceEpoch, targetEpoch, db), height, db);
+
+        /// <summary>The same for one of several targets: <paramref name="bySet"/> keeps what was read for each set of seats, by its change point.</summary>
+        private static Quorum QuorumFor(long sourceEpoch, long targetEpoch, long height, Dictionary<long, Quorum> bySet, LiteDatabase? db)
         {
-            var voters = VotersFor(sourceEpoch, db, height);
+            var set = SetFor(sourceEpoch, targetEpoch, db);
+            var at = set?.ChangePointHeight ?? -1;
+            return bySet.TryGetValue(at, out var known) ? known : bySet[at] = QuorumOf(set, height, db);
+        }
+
+        private static Quorum QuorumOf(SeatSetRow? set, long height, LiteDatabase? db)
+        {
+            var voters = VotersIn(set, height, db);
             if (height < Globals.FinalityLeastVotesHeight) return new Quorum(voters, Need(voters.Count), voters.Count);
-            var seats = Math.Min(SetFor(sourceEpoch, db)?.Reference ?? 0, ValidatorSeats.SetInForceAt(height, db)?.Reference ?? 0);
+            var seats = Math.Min(set?.Reference ?? 0, ValidatorSeats.SetInForceAt(height, db)?.Reference ?? 0);
             return new Quorum(voters, Need(voters.Count, seats), seats);
         }
 
@@ -299,6 +353,12 @@ namespace VerifiedXCore.Services
 
             /// <summary>The checkpoints judged, newest first.</summary>
             public IEnumerable<long> Targets => _sources.Keys.OrderByDescending(t => t);
+
+            /// <summary>
+            /// The oldest of them. Whether a seat votes regularly says something only of one that had a vote for all of them, so of the voters
+            /// of this one: seats may have got theirs since (<see cref="VotersAsOf"/>), and not to have voted before is no fault.
+            /// </summary>
+            public long Oldest => _sources.Keys.Min();
 
             /// <summary>The block from which seats vote for a checkpoint.</summary>
             public static long OpensAt(long target) => FinalityVote.HeightOf(target) + Globals.FinalityVoteDelayBlocks;
@@ -510,14 +570,15 @@ namespace VerifiedXCore.Services
             // The quorum is tracked from the first time it is held, before the stall is long enough to count, so the time
             // spent waiting counts towards its grace.
             var stalled = current - source.Epoch >= Globals.FinalityCensorshipEpochs;
-            Quorum? quorum = null;
+            var bySet = new Dictionary<long, Quorum>();
+            var final = NewestFinal(source.Epoch, null);
             // Only the targets the pool can hold, newest first; the pool is asked before any stored state is read.
             for (var target = current; target > source.Epoch && target >= current - Globals.FinalityVoteKeepEpochs; target--)
             {
                 var held = FinalityVotePool.ForTarget(target).Where(r => r.Vote.SourceEpoch == source.Epoch
                     && string.Equals(r.Vote.SourceHash, source.Hash, StringComparison.OrdinalIgnoreCase)).ToList();
                 if (held.Count == 0) { QuorumSeen.TryRemove(target, out _); continue; }
-                quorum ??= QuorumFor(source.Epoch, tipHeight + 1);
+                var quorum = QuorumFor(source.Epoch, target, tipHeight + 1, bySet, null);
                 var voters = quorum.Voters;
                 var targetHeight = FinalityVote.HeightOf(target);
                 var mine = CheckpointCommitment.At(targetHeight)?.Commitment;
@@ -541,7 +602,9 @@ namespace VerifiedXCore.Services
                     : mayCount.Count(r => SeatRollCallService.WasPassedOn(r.Vote.Voter, target));
                 var counted = Votes(null).Find(x => x.TargetEpoch == target && x.SourceEpoch == source.Epoch && x.Counted).ToList()
                     .Count(x => Countable(x.Voter, voters, targetHeight, null));
-                if (uncarried == 0 || uncarried + counted < quorum.Need) { QuorumSeen.TryRemove(target, out _); continue; }
+                // Where votes decide nothing yet (MayDecide) and as many as are needed are carried, one more left out holds nothing up.
+                var enough = counted >= quorum.Need && final != null && !MayDecide(final.Epoch, target);
+                if (uncarried == 0 || enough || uncarried + counted < quorum.Need) { QuorumSeen.TryRemove(target, out _); continue; }
                 // The committee is given time to carry a quorum that has just formed (after an outage, say), and a new committee
                 // time of its own to carry one the last left out.
                 var since = QuorumSeen.GetOrAdd(target, tipHeight);
@@ -558,10 +621,10 @@ namespace VerifiedXCore.Services
         /// that count on this chain) carried later or not at all make up the difference. A voter with another vote carried for the
         /// checkpoint adds nothing: a block takes one of each. Nor does one whose vote was not <paramref name="passedOn"/> to the
         /// committee, unless those left are more than a third of the seats: so many do not hide theirs. Where every vote heard was carried nothing was held back, whatever
-        /// the count needed is by now (<paramref name="atHeight"/>): seats suspended since lower it. <paramref name="bySource"/>
-        /// keeps the voters of each source read, for the next checkpoint asked about.
+        /// the count needed is by now (<paramref name="atHeight"/>): seats suspended since lower it. <paramref name="bySet"/>
+        /// keeps the voters of each set of seats read, for the next checkpoint asked about.
         /// </summary>
-        internal static bool HeldBack(long target, IEnumerable<FinalityVote> heard, Func<string, bool> passedOn, long atHeight, Dictionary<long, Quorum> bySource, LiteDatabase? db = null)
+        internal static bool HeldBack(long target, IEnumerable<FinalityVote> heard, Func<string, bool> passedOn, long atHeight, Dictionary<long, Quorum> bySet, LiteDatabase? db = null)
         {
             var targetHeight = FinalityVote.HeightOf(target);
             var rows = Votes(db).Find(x => x.TargetEpoch == target).ToDictionary(x => x.Voter, StringComparer.Ordinal);
@@ -571,7 +634,7 @@ namespace VerifiedXCore.Services
                 var inTime = rows.Values.Where(r => OnLink(r) && r.IncludedAtHeight <= VotingLook.OpensAt(target + 1)).Select(r => r.Voter).ToHashSet(StringComparer.Ordinal);
                 var others = link.Select(v => v.Voter).Where(a => !inTime.Contains(a) && (!rows.TryGetValue(a, out var row) || OnLink(row))).ToHashSet(StringComparer.Ordinal);
                 if (others.Count == 0) continue;                                                  // before any seat is read
-                if (!bySource.TryGetValue(link.Key, out var quorum)) bySource[link.Key] = quorum = QuorumFor(link.Key, atHeight, db);
+                var quorum = QuorumFor(link.Key, target, atHeight, bySet, db);
                 var voters = quorum.Voters;
                 var carried = inTime.Count(a => Countable(a, voters, targetHeight, db));
                 if (carried >= quorum.Need) continue;
@@ -690,7 +753,7 @@ namespace VerifiedXCore.Services
             if (!Active(height)) return "finality votes are not taken at this height";
             if (votes == null) return "the data is not a list of finality votes";
             var seen = new HashSet<string>(StringComparer.Ordinal);
-            var seats = new Dictionary<long, List<string>>();
+            var seats = new Dictionary<(long, long), List<string>>();
             foreach (var c in votes)
             {
                 var v = c.Vote;
@@ -700,7 +763,7 @@ namespace VerifiedXCore.Services
             return null;
         }
 
-        private static string? VoteRefusal(Carried c, long height, LiteDatabase? db, Dictionary<long, List<string>> seatsCache)
+        private static string? VoteRefusal(Carried c, long height, LiteDatabase? db, Dictionary<(long Source, long Target), List<string>> seatsCache)
         {
             var v = c.Vote;
             var targetHeight = FinalityVote.HeightOf(v.TargetEpoch);
@@ -719,7 +782,8 @@ namespace VerifiedXCore.Services
             if (source == null || !source.Justified || !string.Equals(source.Hash, v.SourceHash, StringComparison.OrdinalIgnoreCase)) return "the source is not a justified checkpoint of this chain";
             // The voter's own row, not every voter's: the signature is not checked yet. The seat before the bond: whether the bond
             // of a seat that left long ago still holds can take a walk through every vault key.
-            if (!seatsCache.TryGetValue(v.SourceEpoch, out var seats)) seatsCache[v.SourceEpoch] = seats = SeatsFor(v.SourceEpoch, db);
+            if (!seatsCache.TryGetValue((v.SourceEpoch, v.TargetEpoch), out var seats))
+                seatsCache[(v.SourceEpoch, v.TargetEpoch)] = seats = SetFor(v.SourceEpoch, v.TargetEpoch, db)?.Members ?? new List<string>();
             if (LeftOut(v.Voter, height, db) || !Countable(v.Voter, seats, targetHeight, db)) return "not a voter of the link with a bond held at the target";
             if (Votes(db).FindById($"{v.TargetEpoch}|{v.Voter}") != null) return "this voter's vote for this target is already carried";
             if (string.IsNullOrEmpty(c.Signature) || !SignatureService.VerifySignature(v.Voter, v.Text, c.Signature)) return "the signature is not the voter's";
@@ -760,7 +824,7 @@ namespace VerifiedXCore.Services
             // back then that are still seats, no longer the seats that decide. A validator votes from its newest justified
             // checkpoint, never from before the last final one.
             if (height >= Globals.FinalityLeastVotesHeight && LastFinal(db) is { } final && source < final.Epoch) return;
-            var (voters, need, _) = QuorumFor(source, height, db);
+            var (voters, need, _) = QuorumFor(source, target, height, db);
             var targetHeight = FinalityVote.HeightOf(target);
             var onLink = Votes(db).Find(x => x.TargetEpoch == target && x.SourceEpoch == source).ToList()
                 .Where(r => Countable(r.Voter, voters, targetHeight, db)).ToList();
@@ -776,7 +840,7 @@ namespace VerifiedXCore.Services
                 throw new NodeStateFaultException($"{other.Count()} of {voters.Count} seats committed to state {other.Key} at checkpoint {targetHeight}, and this node's state there is {(mine.Length > 0 ? mine : "not committed")}: it has diverged and must be restored or rebuilt");
             }
 
-            if (onLink.Count(r => r.Counted) < need) return;
+            if (onLink.Count(r => r.Counted) < need || NewestFinal(source, db) is { } from && !MayDecide(from.Epoch, target)) return;
             var targetRow = Checkpoints(db).FindById(target);
             if (targetRow == null || !targetRow.Justified)
             {
@@ -807,7 +871,7 @@ namespace VerifiedXCore.Services
         {
             var current = FinalityVote.EpochOf(height);
             var ready = new List<FinalityVotePool.Received>();
-            var cache = new Dictionary<long, List<string>>();
+            var cache = new Dictionary<(long, long), List<string>>();
             for (var epoch = current - Globals.FinalityVoteKeepEpochs; epoch <= current; epoch++)
                 foreach (var held in FinalityVotePool.HeldFor(epoch))
                     if (held.FirstOrDefault(r => VoteRefusal(new Carried(r.Vote, r.Signature), height, db, cache) == null) is { } vote) ready.Add(vote);

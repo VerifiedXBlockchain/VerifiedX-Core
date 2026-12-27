@@ -335,7 +335,9 @@ namespace VerifiedXCore.Services
             var head = CasterMembershipStore.GetCurrent();
             var survey = _survey;
             var fresh = SurveyCounts(survey, view, 2 * SurveySeconds);
-            var recent = head == null ? new List<CasterMembershipRecord>() : CasterMembershipStore.GetSince(head.RecordSeq - 5);
+            // The last five, each by its key: anyone may ask for this while an election is open, and a query by range reads every record there is.
+            var recent = head == null ? new List<CasterMembershipRecord>()
+                : Enumerable.Range(0, 5).Select(i => CasterMembershipStore.GetBySeq(head.RecordSeq - 4 + i)).Where(r => r != null).Select(r => r!).ToList();
             var ended = TermEnd.Standing() != null;
             return new VreeElection.SignFacts
             {
@@ -971,7 +973,7 @@ namespace VerifiedXCore.Services
         public static string? StandDownReason(long height)
         {
             if (!VreeElection.Active(height)) return null;
-            if (VreeElection.Lapsed(CasterMembershipStore.GetForHeight(height), height, CasterMembershipStore.GetBySeq))
+            if (VreeElection.Lapsed(TermBegan(CasterMembershipStore.GetForHeight(height)), height, _ => null))
                 return "this committee's term is over; a scheduled rotation replaces it";
             if (TermEnd.Ended(height, CasterMembershipStore.GetForHeight(height)))
                 return "the electors ended this committee's term; an election replaces it";
@@ -981,6 +983,25 @@ namespace VerifiedXCore.Services
                 return null;
             var now = TimeUtil.GetTime();
             return StandDownDecision(true, Globals.IsBootstrapMode, Globals.IsBlockCaster, _firstProbeUnix, now, AckCount(now), _reachCount);
+        }
+
+        private sealed record Term(string Of, object Stored, CasterMembershipRecord Began);
+        private static Term? _term;
+
+        /// <summary>
+        /// The record <see cref="VreeElection.TermOf"/> walks back to from <paramref name="governing"/>: its answer for the one is its
+        /// answer for the other. A term can be thousands of records long, and every signature and every Health asks: it is walked
+        /// once for each change of the records.
+        /// </summary>
+        private static CasterMembershipRecord? TermBegan(CasterMembershipRecord? governing)
+        {
+            if (governing == null) return null;
+            var stored = CasterMembershipStore.AsStored; // before the walk: a change made meanwhile has it walked again
+            if (Volatile.Read(ref _term) is { } term && term.Of == governing.RecordHash && term.Stored.Equals(stored)) return term.Began;
+            var began = governing;
+            VreeElection.TermOf(governing, seq => CasterMembershipStore.GetBySeq(seq) is { } earlier ? began = earlier : null);
+            Volatile.Write(ref _term, new Term(governing.RecordHash, stored, began));
+            return began;
         }
 
         // ── Read-only ───────────────────────────────────────────────────────────────────────────

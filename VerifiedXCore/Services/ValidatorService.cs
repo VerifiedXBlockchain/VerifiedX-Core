@@ -83,12 +83,14 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// The validator API listens on every interface. A block is built from at most 1 MB of transactions and no other
-        /// request to it comes near that, so a body over 5 MB is refused before it is read.
+        /// request to it comes near that, so a body over 5 MB is refused before it is read. The thread pool has a thread at once for each
+        /// request that has its turn (RequestTurns), beside those it has for this node's own work.
         /// </summary>
         internal static void CasterApiKestrel(Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerOptions options, int port)
         {
             options.ListenAnyIP(port);
             options.Limits.MaxRequestBodySize = 5 * 1024 * 1024;
+            Trillium.ContractRequestReads.Threads(Utilities.RequestTurns.Places);
         }
 
         public static async Task StartCasterAPIServer()

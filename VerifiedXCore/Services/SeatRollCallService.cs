@@ -266,10 +266,10 @@ namespace VerifiedXCore.Services
             if (listened.Count < Finality.RegularVotesNeeded) return false;
 
             var heard = set.Members.Where(m => m == self || targets.Any(t => Votes.ContainsKey((m, t)))).ToHashSet(StringComparer.Ordinal);
-            var withoutVote = changePoint >= Globals.FinalityLeastVotesHeight ? HeardWithoutAVote(set, height) : new HashSet<string>();
+            var withoutVote = changePoint >= Globals.FinalityLeastVotesHeight ? HeardWithoutAVote(set, look.Oldest, height) : new HashSet<string>();
             var hearsMost = heard.Union(withoutVote).Count() * 2 > set.Reference;
             var (forKeys, opened, quietFrom) = (changePoint >= Globals.KeyHoldersBySeatHeight, changePoint - SeatRollCall.WindowBlocks - 1, height - SilentForKeysBlocks);
-            if (!hearsMost && (!forKeys || Here(set, heard, opened, height) * 3 <= set.Reference
+            if (!hearsMost && (!forKeys || Here(set, heard, look.Oldest, opened, height) * 3 <= set.Reference
                 || !ValidatorSeats.FewShowLife(set, set.Members.Select(m => ValidatorSeats.Row(m)).OfType<ValidatorSeatRow>().Where(r => r.State == SeatState.Seat), height))) return false;
             var named = SeatRollCall.Decode(set.Members, forKeys ? Said(changePoint)?.Silent : null);
             var silent = set.Members.Where(m => !heard.Contains(m) && !Since(LifeSeen, m, opened)
@@ -287,7 +287,7 @@ namespace VerifiedXCore.Services
                 var countable = new Countable();
                 bool Heard(string voter, long t) => HeardInTime(voter, t, look, countable);
                 if (set.Members.Count(m => m == self || withoutVote.Contains(m) || targets.Count(t => Heard(m, t)) >= Finality.RegularVotesNeeded) * 2 > set.Reference)
-                    notVoting = SeatRollCall.Encode(set.Members, Finality.VotersFor(justified.Epoch, null, height)
+                    notVoting = SeatRollCall.Encode(set.Members, Finality.VotersFor(justified.Epoch, look.Oldest, null, height)
                         .Where(v => v != self && targets.Count(t => !listened.Contains(t) || Heard(v, t) || look.CarriedInTime(v, t)) < Finality.RegularVotesNeeded).ToHashSet(StringComparer.Ordinal));
                 else
                     notVoting = Said(changePoint)?.NotVoting;                                      // it cannot say this part
@@ -298,26 +298,28 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// The members of <paramref name="set"/> that have no vote yet (in P only since the last final checkpoint, so none while
-        /// finality stands still) and whose heartbeats reach this node: the last one came in so lately that the next is not
-        /// overdue. They can name others too, so where this node counts whom it hears they count with those that vote. One that a
-        /// block brought does not count: a node that is cut off from the seats may still get blocks.
+        /// The members of <paramref name="set"/> that had no vote yet at the <paramref name="oldest"/> checkpoint judged (in P only since the
+        /// last final one, so none while finality stands still, but for a whole exit time: Finality.VotersAsOf) and whose heartbeats
+        /// reach this node: the last one came in so lately that the next is not overdue. They can name others too, so where this node
+        /// counts whom it hears they count with those that vote. One that a block brought does not count: a node that is cut off
+        /// from the seats may still get blocks.
         /// </summary>
-        private static HashSet<string> HeardWithoutAVote(SeatSetRow set, long height)
+        private static HashSet<string> HeardWithoutAVote(SeatSetRow set, long oldest, long height)
         {
             var arrived = set.Members.Where(m => LifeArrived.TryGetValue(m, out var at) && height - at <= HeartbeatOverdueBlocks).ToHashSet(StringComparer.Ordinal);
-            if (arrived.Count > 0 && Finality.LastJustified() is { } last) arrived.ExceptWith(Finality.VotersFor(last.Epoch, null, height));
+            if (arrived.Count > 0 && Finality.LastJustified() is { } last) arrived.ExceptWith(Finality.VotersFor(last.Epoch, oldest, null, height));
             return arrived;
         }
 
         /// <summary>
         /// How many members of <paramref name="set"/> are here as far as this node can tell: those whose votes it heard, those whose
-        /// heartbeat waited in its mempool since the window <paramref name="opened"/>, and of those that have no vote yet (in P only since the last final checkpoint)
-        /// the ones whose next heartbeat is not overdue by what blocks carry. They can name others too, so they count with the rest.
+        /// heartbeat waited in its mempool since the window <paramref name="opened"/>, and of those that had no vote yet at the
+        /// <paramref name="oldest"/> checkpoint judged the ones whose next heartbeat is not overdue by what blocks carry. They can name
+        /// others too, so they count with the rest.
         /// </summary>
-        private static int Here(SeatSetRow set, HashSet<string> heard, long opened, long height)
+        private static int Here(SeatSetRow set, HashSet<string> heard, long oldest, long opened, long height)
         {
-            var voters = Finality.LastJustified() is { } last ? Finality.VotersFor(last.Epoch, null, height).ToHashSet(StringComparer.Ordinal) : new HashSet<string>();
+            var voters = Finality.LastJustified() is { } last ? Finality.VotersFor(last.Epoch, oldest, null, height).ToHashSet(StringComparer.Ordinal) : new HashSet<string>();
             return set.Members.Count(m => heard.Contains(m) || Since(LifeSeen, m, opened)
                 || (!voters.Contains(m) && ValidatorSeats.Row(m) is { } row && height - row.LastSignOfLifeHeight <= HeartbeatOverdueBlocks));
         }

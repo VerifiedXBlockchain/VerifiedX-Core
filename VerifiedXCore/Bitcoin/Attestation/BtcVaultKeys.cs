@@ -919,6 +919,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         // ── Re-key ───────────────────────────────────────────────────────────────────
 
+        /// <summary>Why a re-key is refused whose ceremony ran before the key it replaces fell due.</summary>
+        internal const string CeremonyBeforeDue = "the new key's ceremony was run before the key fell due";
+
         /// <summary>
         /// Why a re-key is refused against the state it lands on (before its block at validation, the same state at
         /// apply); null when it is valid, with the new key's row in <paramref name="newKey"/>.
@@ -1026,7 +1029,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (asWhenDue) dueTime = 0;
             if (dueTime > 0 && long.TryParse(KeyUidTime(keyUid), out var made)
                 && made < dueTime - Globals.MaxFutureSkewSeconds - 3600)
-                return "the new key's ceremony was run before the key fell due";
+                return CeremonyBeforeDue;
 
             // The rule a vault's creation follows, word for word: the address is the key's, every participant is an
             // eligible validator, a public ceremony includes nearly all of them, and each attested.

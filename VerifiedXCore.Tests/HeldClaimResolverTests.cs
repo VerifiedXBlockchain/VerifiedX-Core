@@ -558,12 +558,11 @@ namespace VerifiedXCore.Tests
         {
             var a = NextBlock(3, 1_000);
             Assert.True(AttestationGuard.TryClaim(a));
-            var controller = new ValidatorController { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() } };
-
-            var open = JsonConvert.DeserializeObject<Answer>((string)((OkObjectResult)controller.GetSignedBlock(H).Result!).Value!)!;
+            var open = AnsweredByTheRoute();
             Assert.Equal(a.Hash, HeldClaimResolver.Proven(_casters[0].Address, open, H, _tip));
 
             Globals.LastBlock = a;
+            var controller = new ValidatorController { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() } };
             var committed = JsonConvert.DeserializeObject<Answer>((string)((OkObjectResult)controller.GetSignedBlock(H).Result!).Value!)!;
             Assert.Null(committed.Hash);
             Assert.Null(committed.Block);
