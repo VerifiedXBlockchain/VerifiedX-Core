@@ -573,12 +573,14 @@ namespace VerifiedXCore.Bitcoin.Services
         private static async Task NoteStillQueued(ProcessedBurnRecord record, ConcurrentDictionary<string, BurnExitConfirmation> held)
         {
             var timestamp = TimeUtil.GetTime();
+            var next = VBTCService.NextBlockHeight;
+            if (WhyItWaitsForItsRefund(record, next) != null) return;            // signed anew, it would be for a payout now
             var notice = new BurnExitConfirmation
             {
                 BaseBurnTxHash = record.BaseBurnTxHash,
                 ConfirmingCasterAddress = Globals.ValidatorAddress,
                 AgreedHandlerAddress = Globals.ValidatorAddress,
-                Signature = SignMessageWithValidatorKey(RoundVoteMessage(record, timestamp, VBTCService.NextBlockHeight)),
+                Signature = SignMessageWithValidatorKey(RoundVoteMessage(record, timestamp, next)),
                 Timestamp = timestamp,
                 HandlerSignature = SignMessageWithValidatorKey(BridgeCasterConsensus.BuildConfirmationHandlerMessage(record.BaseBurnTxHash, Globals.ValidatorAddress, Globals.ValidatorAddress, timestamp)),
             };
@@ -766,16 +768,20 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         private static bool WaitsForItsRefund(ProcessedBurnRecord record, long next)
         {
-            string why;
-            try
-            {
-                if (RefundReasonFor(record, next) != null || !FROST.SignedRequestCarry.HoldsGivenBack(record.BaseBurnTxHash)) return false;
-                why = "a rewind removed its refund or its cancellation, and it may have been given back on Base";
-            }
-            catch (Exception ex) { why = $"what this node holds over a rewind could not be read: {ex.Message}"; }
+            if (WhyItWaitsForItsRefund(record, next) is not { } why) return false;
             var wait = NoteShortRound(record, TimeUtil.GetTime());
             LogUtility.Log($"[BurnExitConsensus] Burn {record.BaseBurnTxHash} is put to no payout ({why}); asked again in {wait} s.", "BurnExitConsensusService");
             return true;
+        }
+
+        private static string? WhyItWaitsForItsRefund(ProcessedBurnRecord record, long next)
+        {
+            try
+            {
+                return RefundReasonFor(record, next) != null || !FROST.SignedRequestCarry.HoldsGivenBack(record.BaseBurnTxHash) ? null
+                    : "a rewind removed its refund or its cancellation, and it may have been given back on Base";
+            }
+            catch (Exception ex) { return $"what this node holds over a rewind could not be read: {ex.Message}"; }
         }
 
         /// <summary>
@@ -1289,11 +1295,15 @@ namespace VerifiedXCore.Bitcoin.Services
             LogUtility.Log($"[BurnExitConsensus] Winner for {baseBurnTxHash}: {winner.ProposerCasterAddress} ({allProposals.Count} proposals)", "BurnExitConsensusService");
 
 
+            // Asked again after the wait for the proposals: a refund's reason may have gone meanwhile, and the vote is for what is due now.
+            var votedAt = VBTCService.NextBlockHeight;
+            if (WaitsForItsRefund(record, votedAt)) return;
+
             // Step 5: Broadcast confirmation (sign the vote so TryVerifyVotes can validate it)
             var timestamp = TimeUtil.GetTime();
             // Bound vote: commits to the burned amount and payout destination (a refund's: amount and burner) so the
             // consensus validator can refuse a transaction that pays a different amount/address than was burned.
-            var voteSig = SignMessageWithValidatorKey(RoundVoteMessage(record, timestamp, VBTCService.NextBlockHeight));
+            var voteSig = SignMessageWithValidatorKey(RoundVoteMessage(record, timestamp, votedAt));
             var confirmation = new BurnExitConfirmation
             {
                 BaseBurnTxHash = baseBurnTxHash,

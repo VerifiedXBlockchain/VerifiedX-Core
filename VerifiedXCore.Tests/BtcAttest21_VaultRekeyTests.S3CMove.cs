@@ -233,9 +233,9 @@ namespace VerifiedXCore.Tests
         /// over this key, its owner and its group key, beside each participant's attestation.
         /// </summary>
         private static (string KeyUid, string Proof) CeremonyFor(VaultDepositScriptRow replaced, string vault, IEnumerable<V> participants, int threshold, string leader,
-            bool possession = true, string? possessionUid = null)
+            bool possession = true, string? possessionUid = null, long ago = 0)
         {
-            var keyUid = BtcVaultKeys.NewKeyUid(replaced);
+            var keyUid = ago == 0 ? BtcVaultKeys.NewKeyUid(replaced) : $"{BtcVaultKeys.NextKeyHex(replaced)}:{TimeUtil.GetTime() - ago}123456";
             var list = participants.ToList();
             var secrets = list.Select(_ => new NBitcoin.Key().ToBytes()).ToList();
             var terms = secrets.Select(b => { NBitcoin.Secp256k1.ECPrivKey.TryCreate(b, out var k); return k!.CreatePubKey(); }).ToList();
@@ -256,8 +256,8 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary><see cref="CeremonyFor"/> for the vault's key now.</summary>
-        private static (string KeyUid, string Proof) S3C(string vault, IEnumerable<V> participants, int threshold, string leader, bool possession = true, string? possessionUid = null) =>
-            CeremonyFor(BtcAttestStore.ScriptRowForVault(vault)!, vault, participants, threshold, leader, possession, possessionUid);
+        private static (string KeyUid, string Proof) S3C(string vault, IEnumerable<V> participants, int threshold, string leader, bool possession = true, string? possessionUid = null, long ago = 0) =>
+            CeremonyFor(BtcAttestStore.ScriptRowForVault(vault)!, vault, participants, threshold, leader, possession, possessionUid, ago);
 
         private static List<string> SweepsFrom(string vault, string scriptHex) =>
             new[] { VaultWithdrawalState.Waiting, VaultWithdrawalState.Pinned }.SelectMany(st => BtcAttestStore.WithdrawalsOf(vault, st))

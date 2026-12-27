@@ -98,21 +98,30 @@ namespace VerifiedXCore.Bitcoin.Attestation
             catch { return -1; }
         }
 
-        /// <summary>Whether the chain has a held move: its owner named its set for the vault's key of <paramref name="generation"/> (any key's when that is not known).</summary>
-        internal static bool MoveStands(Transaction move, int generation) =>
+        /// <summary>
+        /// Whether the chain has a held move: its owner named its set for the vault's key of <paramref name="generation"/> (any key's
+        /// when that is not known), and with <paramref name="namedLast"/> named no other set for it since.
+        /// </summary>
+        internal static bool MoveStands(Transaction move, int generation, bool namedLast) =>
             MoveRequestOf(move) is { } asked && BtcAttestStore.ScriptRowsForVault(asked.Vault).Any(k =>
-                (generation < 0 || k.Generation == generation) && MoveNamedBy(k, asked.To, move.FromAddress, anyNamedBefore: true));
+                (generation < 0 || k.Generation == generation) && MoveNamedBy(k, asked.To, move.FromAddress, anyNamedBefore: !namedLast));
+
+        /// <summary>Whether a re-key's key was made by a set named for the move of the vault's key as the chain has it.</summary>
+        internal static bool MovedBy(BtcRekey rekey) =>
+            BtcAttestStore.ScriptRowForVault(rekey.ContractUID) is { MoveRequestedAtVfxHeight: > 0 } key
+            && FrostDkgAttestation.ParseProof(rekey.DKGProof) is { } proof && MoveNamed(key, proof.Participants, anyNamedBefore: true);
 
         /// <summary>
         /// Why a held move is not sent now, or null; and whether it can come no more unless its owner asks again: the key it was for has
         /// been replaced on this chain, or the owner has named another set for it here, which the held one would take the place of.
+        /// With <paramref name="newest"/> any set named here was named before the held one, whose place that is.
         /// </summary>
-        internal static (string? Why, bool ForGood) HeldMoveWaits(Transaction move, int generation)
+        internal static (string? Why, bool ForGood) HeldMoveWaits(Transaction move, int generation, bool newest)
         {
             if (BtcAttestStore.ScriptRowForVault(MoveVaultOf(move)) is not { } key) return ("its vault is not on this chain yet", false);
             if (generation >= 0 && key.Generation < generation) return ("the key it was asked for is not on this chain yet", false);
             if (generation >= 0 && key.Generation > generation) return ("the key it was asked for has been replaced on this chain", true);
-            return key.MoveTo != null && string.Equals(key.MoveRequestedBy, move.FromAddress, StringComparison.Ordinal)
+            return !newest && key.MoveTo != null && string.Equals(key.MoveRequestedBy, move.FromAddress, StringComparison.Ordinal)
                 ? ("the vault's owner has named other validators for the move on this chain", true) : (null, false);
         }
 
