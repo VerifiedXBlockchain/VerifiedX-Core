@@ -552,7 +552,8 @@ namespace VerifiedXCore.Utilities
                     if (i < exits.Count) byKind.Add(exits[i]);
                     if (i < recovers.Count) byKind.Add(recovers[i]);
                 }
-                var ahead = quick.Where(AheadOfRecovers).OrderBy(x => x.Timestamp).ToList();
+                // Finality votes already have rank one. Only the unranked controls and burns need a place here.
+                var ahead = quick.Where(x => AheadOfRecovers(x) && !InPriorityLane(x)).OrderBy(x => x.Timestamp).ToList();
                 laneOrder = laneOrder.Where(x => PriorityLaneRank(x) < 3).Concat(ahead).Concat(byKind).Concat(laneOrder.Where(x => PriorityLaneRank(x) > 3)).ToList();
                 var placed = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var tx in laneOrder)
