@@ -565,11 +565,25 @@ namespace VerifiedXCore.Utilities
                 // sender's first of any rating, and a sender's own rows keep their order (rating, then date). Each private
                 // transaction counts as its own sender. Name and shop registrations in the order this node saw them.
                 static string SenderKey(Transaction x) => Privacy.PrivateTransactionTypes.CutSender(x) ?? ("#" + x.Hash);
-                var waiting = rest.Where(x => !inPriority.Contains(x)).ToList();
+                // Keep the payments share for ordinary sends. The credit check can read a watched vault's
+                // ledger even when the payment reads no contract code (BtcVaultLedger). Multi-transfer
+                // inputs can name the vault without a top-level id.
+                bool PaymentThatReads(Transaction x)
+                {
+                    if (x.TransactionType != TransactionType.TX) return false;
+                    var facts = Data.CandidateFacts.Of(x);
+                    return facts.MayReadCode || facts.MayReadVaultLedger;
+                }
+                // Split before assigning sender places. Each lane ranks its senders once.
+                var ordinary = new List<Transaction>();
+                var waiting = new List<Transaction>();
+                foreach (var tx in rest)
+                    if (!inPriority.Contains(tx))
+                        (tx.TransactionType == TransactionType.TX && !PaymentThatReads(tx) ? ordinary : waiting).Add(tx);
                 var senderPlaces = PlacesOf(waiting.GroupBy(SenderKey, StringComparer.OrdinalIgnoreCase).Select(g => (g.Key, g.OrderBy(ArrivalKey).First())), seed)
                     .Select((key, place) => (key, place)).ToDictionary(p => p.key, p => p.place, StringComparer.OrdinalIgnoreCase);
                 var turns = new Dictionary<string, int>(StringComparer.Ordinal);
-                var others = Data.TransactionData.RegistrationsInArrivalOrder(waiting
+                var restLane = Data.TransactionData.RegistrationsInArrivalOrder(waiting
                     .OrderBy(x => x.TransactionRating).ThenBy(x => x.Timestamp)
                     .Select(x =>
                     {
@@ -580,16 +594,6 @@ namespace VerifiedXCore.Utilities
                     })
                     .OrderBy(t => t.Turn).ThenBy(t => t.Tx.TransactionRating).ThenBy(t => t.Place)
                     .Select(t => t.Tx).ToList());
-                // Keep the payments share for ordinary sends. The credit check can read a watched vault's
-                // ledger even when the payment reads no contract code (BtcVaultLedger). Multi-transfer
-                // inputs can name the vault without a top-level id.
-                bool PaymentThatReads(Transaction x)
-                {
-                    if (x.TransactionType != TransactionType.TX) return false;
-                    var facts = Data.CandidateFacts.Of(x);
-                    return facts.MayReadCode || facts.MayReadVaultLedger;
-                }
-                var restLane = others.Where(x => x.TransactionType != TransactionType.TX || PaymentThatReads(x)).ToList();
                 foreach (var tx in restLane.Where(x => LedgerIntegrityRules.ContractCallTypes.Contains(x.TransactionType)))
                     foreach (var uid in Data.CandidateFacts.Of(tx).Groups) _namedByCalls.Add(uid);
                 // A row that waited in an earlier proposal goes behind its lane's others, and so does a payment whose Data a block
@@ -605,8 +609,8 @@ namespace VerifiedXCore.Utilities
                     var held = new List<Transaction>();
                     // Give payment senders their own arrival places. Sorting the lane by rating
                     // after assigning places would let every later large payment go first.
-                    var ordinary = others.Where(tx => tx.TransactionType == TransactionType.TX && !PaymentThatReads(tx));
-                    foreach (var tx in InPlaces(ordinary, SenderKey, seed, payments: true))
+                    var ranked = ordinary.OrderBy(tx => tx.TransactionRating).ThenBy(tx => tx.Timestamp);
+                    foreach (var tx in InPlaces(ranked, SenderKey, seed, payments: true))
                     {
                         var sender = SenderKey(tx);
                         if (Behind(tx)) heldSenders.Add(sender);

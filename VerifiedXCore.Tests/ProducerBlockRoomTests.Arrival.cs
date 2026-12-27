@@ -29,6 +29,7 @@ namespace VerifiedXCore.Tests
                 named.Data = data.ToString(Newtonsoft.Json.Formatting.None);
                 Sign(named, reserve.Vault);
                 var ordinary = Recover(AReserve());
+                named.TransactionRating = ordinary.TransactionRating = TransactionRating.A;
                 var cut = new MempoolSizeUtility.BlockCut(new List<Transaction> { named, ordinary }, Globals.LastBlock.Hash);
                 Assert.Same(ordinary, Assert.Single(cut.Order(MempoolSizeUtility.Lane.Priority)));
                 var turn = Assert.Single(TransactionData.RestTurns(cut.Order(MempoolSizeUtility.Lane.Rest)));
