@@ -133,6 +133,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         {
                             VaultWithdrawalState.Waiting => null,
                             VaultWithdrawalState.Pinned => "This withdrawal's Bitcoin transaction is fixed and may already be signed, so it cannot be cancelled. It completes when Bitcoin confirms it.",
+                            VaultWithdrawalState.Held => $"Bitcoin transaction {row.HeldForTxid} may have paid this withdrawal, so it cannot be cancelled. It is refunded after block {row.HeldUntilVfxHeight} unless its key holders confirm that payment.",
                             _ => $"This withdrawal is already closed ({row.State}).",
                         };
                     }
@@ -246,6 +247,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (StateData.IsNodeLocalFault(ex)) VerifiedXCore.Extensions.DbExtensions.NoteFailure(DbContext.RSRV_VBTC_WITHDRAWAL_REQUESTS);
                 return false;
             }
+        }
+
+        /// <summary>The withdrawal a cancellation on a watched vault names, as this chain has it, or null.</summary>
+        internal static VaultWithdrawalRow? CancelledBy(Transaction tx)
+        {
+            if (tx?.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_CANCEL || !IsWatched(tx)) return null;
+            JObject data;
+            try { data = VerifiedXCore.Utilities.ConsensusData.ParseObject(tx.Data, VBTCService.NextBlockHeight); }
+            catch (Newtonsoft.Json.JsonException) { return null; } // refused for its text
+            return Stored(data["ContractUID"]?.ToObject<string?>()) is { Length: > 0 } scUID && data["WithdrawalRequestHash"]?.ToObject<string?>() is { Length: > 0 } hash
+                ? BtcAttestStore.Withdrawal(RefOf(hash, scUID)) : null;
         }
 
         /// <summary>
@@ -412,6 +424,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                                 SettleByPayment(row, spend.Txid, spend.TxHex ?? "", inputs, inputSats, spend.Outputs, paid, report, vfxHeight, db);
                                 continue;
                             }
+                            if (MayBeItsPayment(row, spend, inputs, inputSats, vfxHeight, db))
+                            {
+                                HoldForBooking(row, spend.Txid, vfxHeight, db);
+                                continue;
+                            }
                         }
                         foreach (var pin in row.Pins.Where(p => !p.Dead && p.Inputs.Contains(spend.Outpoint)))
                             pin.Dead = true;
@@ -478,7 +495,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     if (pin == null) continue;
                     ofARow = true;
                     if (row.SettledTxid == spend.Txid) continue;
-                    if (row.State is VaultWithdrawalState.Waiting or VaultWithdrawalState.Pinned)
+                    if (row.State is VaultWithdrawalState.Waiting or VaultWithdrawalState.Pinned or VaultWithdrawalState.Held)
                     {
                         ErrorLogUtility.LogError($"Withdrawal {row.Ref} on {row.SmartContractUID} is paid by its earlier transaction {spend.Txid}, voided before by a spend Bitcoin no longer contains; its other transactions are given up.",
                             "BtcWithdrawals.ShownWithoutAHolder()");
@@ -585,6 +602,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // what becomes of one withdrawal can end the wait of the requests kept for it all at once.
                 var closed = 0;
                 var most = vfxHeight >= Globals.CoinsInValueOrderHeight ? ClosedPerBlockForTests ?? VerifiedXCore.Services.BlockWithdrawalCap.MaxWithdrawalsPerBlock : int.MaxValue;
+                closed += CloseHeldPastTheirWait(vfxHeight, most, db); // from Globals.SignedPaymentSettlesHeight, of the same number
                 foreach (var row in PastTheirWindow(vfxHeight, most, () => closed < most, db))
                 {
                     if (!row.IsBridgeExit)

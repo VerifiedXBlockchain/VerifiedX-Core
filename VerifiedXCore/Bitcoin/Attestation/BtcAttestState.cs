@@ -312,6 +312,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// can confirm any more. Closed and refunded, less the Bitcoin fee of sending the coins back.
         /// </summary>
         Released = 6,
+        /// <summary>
+        /// From Globals.SignedPaymentSettlesHeight: its coins were spent by a payment the chain never fixed that pays its destination
+        /// and amount, and may be the one its key holders signed for it on a chain that was left. Not refunded yet: a payment
+        /// booking settles it with that payment, and without one it is closed (Void) and refunded once
+        /// <see cref="VaultWithdrawalRow.HeldUntilVfxHeight"/> has passed. It holds no coins.
+        /// </summary>
+        Held = 7,
     }
 
     /// <summary>One Bitcoin transaction fixed for a withdrawal.</summary>
@@ -454,6 +461,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// so the owner does not bear it, and taken off the locks the part gives back and off its burner's refund.
         /// </summary>
         public long OwnVaultFeeSats { get; set; }
+        /// <summary>For a held withdrawal (<see cref="VaultWithdrawalState.Held"/>): the last block a booking may settle it in; it is refunded at the start of the next. Null for any other row.</summary>
+        public long? HeldUntilVfxHeight { get; set; }
+        /// <summary>For a held withdrawal: the Bitcoin transaction that took its coins and may be its payment. Null for any other row.</summary>
+        public string? HeldForTxid { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
@@ -564,6 +575,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // The rows still waiting, the oldest first: a block's start reads as many past their window as it closes, not all there are.
             try { withdrawals.EnsureIndex(WaitingSinceIndexName, WaitingSinceIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal waiting-since index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            // The rows held for a payment's booking, by the end of their wait: null on every other row.
+            try { withdrawals.EnsureIndex(HeldUntilIndexName, HeldUntilIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal held-until index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             // The rows with a transaction among their pins: a spend Bitcoin shows is matched to them, not to every row of its vault.
             try { withdrawals.EnsureIndex(PinTxidIndexName, PinTxidIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal pin index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
@@ -1064,6 +1078,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 row.CoinSats = row.CoinHeights = null;
                 row.CoinsKeyScriptHex = null;
             }
+            if (row.State != VaultWithdrawalState.Held) (row.HeldUntilVfxHeight, row.HeldForTxid) = (null, null); // whatever ended the wait
             row.LastModifiedHeight = StateWriteContext.WriteHeight;
             var col = (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals);
             var before = VaultFigures.Built(db) ? col.FindById(row.Ref) : null; // what it claimed, for the holder count (VaultClaims)
@@ -1365,6 +1380,26 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 .OrderBy(BsonExpression.Create(WaitingSinceIndexExpression)).Limit(most).ToList();
             if (rows.Count == most) rows.AddRange(col.Find(DbQuery.EQ(WaitingSinceIndexExpression, rows[^1].RequestVfxHeight)));
             return InRequestOrder(rows);
+        }
+
+        /// <summary>The index on the withdrawals held for a payment's booking: the last block one may settle it in, null for every other row.</summary>
+        internal const string HeldUntilIndexExpression = "$.HeldUntilVfxHeight";
+        internal const string HeldUntilIndexName = "HeldUntil";
+
+        /// <summary>
+        /// The first <paramref name="most"/> or more of the withdrawals held for a payment's booking whose wait ended before
+        /// <paramref name="vfxHeight"/>, the oldest wait first, then by reference; all whose wait ended with the last one's are among
+        /// them, and no others are read. The same rows whether or not this node's index exists.
+        /// </summary>
+        internal static List<VaultWithdrawalRow> HeldPastTheirWait(long vfxHeight, int most, LiteDatabase? db = null)
+        {
+            if (vfxHeight <= 1) return new List<VaultWithdrawalRow>();
+            var col = (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals);
+            var rows = col.Query().Where(DbQuery.Between(HeldUntilIndexExpression, 1L, vfxHeight - 1))
+                .OrderBy(BsonExpression.Create(HeldUntilIndexExpression)).Limit(most).ToList();
+            if (rows.Count == most) rows.AddRange(col.Find(DbQuery.EQ(HeldUntilIndexExpression, rows[^1].HeldUntilVfxHeight!.Value)));
+            return rows.GroupBy(x => x.Ref, StringComparer.Ordinal).Select(g => g.First())
+                .OrderBy(x => x.HeldUntilVfxHeight).ThenBy(x => x.Ref, StringComparer.Ordinal).ToList();
         }
 
         /// <summary>Every bridge exit's part still waiting whose exit was made before <paramref name="vfxHeight"/>, in the same order, read without the requests.</summary>

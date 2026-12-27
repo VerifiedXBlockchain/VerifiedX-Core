@@ -223,7 +223,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <param name="says">What they say in short.</param>
         private static object Describe(VaultWithdrawalRow row, FixedFigures says)
         {
-            var open = row.State == VaultWithdrawalState.Waiting || row.State == VaultWithdrawalState.Pinned;
+            var held = row.State == VaultWithdrawalState.Held;
+            var open = row.State == VaultWithdrawalState.Waiting || row.State == VaultWithdrawalState.Pinned || held;
             var pinned = row.State == VaultWithdrawalState.Pinned && !row.IsBridgeExit && !row.IsSweep;
             return new
             {
@@ -241,9 +242,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // For a withdrawal: later than its 360 blocks while it waits for a withdrawal that pays less to stop moving.
                 ExpiresAtVfxHeight = row.State != VaultWithdrawalState.Waiting ? (long?)null
                     : BtcWithdrawals.ExpiresAtVfxHeight(row),
-                WaitingFor = row.State == VaultWithdrawalState.Waiting ? row.WaitingReason : null,
+                WaitingFor = row.State == VaultWithdrawalState.Waiting || held ? row.WaitingReason : null,
+                // For one held for the payment that took its coins: refunded after this block unless that payment is booked as its own.
+                RefundedAfterVfxHeight = row.HeldUntilVfxHeight,
                 ClosedBecause = open || row.State == VaultWithdrawalState.Settled ? null : row.WaitingReason,
-                BitcoinTxid = row.SettledTxid ?? says.NewestTxid,
+                BitcoinTxid = row.SettledTxid ?? row.HeldForTxid ?? says.NewestTxid,
                 row.SettledTxid,
                 ClosedAtVfxHeight = open ? (long?)null : row.ClosedAtVfxHeight,
                 CanCancel = row.State == VaultWithdrawalState.Waiting && !row.IsBridgeExit && !row.IsSweep,
@@ -288,6 +291,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 case VaultWithdrawalState.Pinned:
                     return $"{what} is paid by Bitcoin transaction {says.NewestTxid}, fixed by the chain. The vault's signers sign and broadcast it on their own, and it completes when Bitcoin has confirmed it {BtcAttestRules.Depth} times. Nothing needs to be done."
                         + (row.IsBridgeExit ? "" : " If it is not confirming, its requester can raise the fee, or give the withdrawal up and have the vBTC back (a release).");
+                case VaultWithdrawalState.Held:
+                    return $"{what}'s coins were spent by Bitcoin transaction {row.HeldForTxid}, which pays its destination and may be its payment, signed before the chain was rewound. If the vault's signers confirm that, it is completed; if not, the vBTC is returned to its requester after block {row.HeldUntilVfxHeight}. Nothing needs to be done.";
                 case VaultWithdrawalState.Settled:
                     return $"{what} was paid by Bitcoin transaction {row.SettledTxid}.";
                 case VaultWithdrawalState.Released:
@@ -324,6 +329,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     return (false, "", says.NewestTxid ?? "", $"{VBTCService.AwaitingConfirmationMarker} {summary}");
                 case VaultWithdrawalState.Waiting:
                     return (false, "", "", $"{WaitingForPinMarker} {summary}");
+                case VaultWithdrawalState.Held:
+                    return (false, "", row.HeldForTxid ?? "", $"{VBTCService.AwaitingConfirmationMarker} {summary}");
                 default:
                     return (false, "", "", summary);
             }
@@ -352,7 +359,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 Status = row == null ? "Unknown" : row.State switch
                 {
                     VaultWithdrawalState.Settled => "Completed",
-                    VaultWithdrawalState.Pinned => "Awaiting_BTC_Confirmation",
+                    VaultWithdrawalState.Pinned or VaultWithdrawalState.Held => "Awaiting_BTC_Confirmation",
                     VaultWithdrawalState.Waiting => "Awaiting_BTC_Transaction",
                     _ => "Closed",
                 },
@@ -398,7 +405,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 Signers = signers?.Addresses.Count ?? 0,
                 SignaturesRequired = signers == null ? 0 : BtcAttestRules.RequiredSignatures(signers.Addresses.Count),
                 OpenWithdrawals = meta == null ? 0
-                    : BtcAttestStore.CountInState(VaultWithdrawalState.Waiting) + BtcAttestStore.CountInState(VaultWithdrawalState.Pinned),
+                    : BtcAttestStore.CountInState(VaultWithdrawalState.Waiting) + BtcAttestStore.CountInState(VaultWithdrawalState.Pinned) + BtcAttestStore.CountInState(VaultWithdrawalState.Held),
             };
         }
     }

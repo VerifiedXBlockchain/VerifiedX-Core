@@ -144,7 +144,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     CancellationPending = watched == null && VBTCWithdrawalCancellation.HasPendingCancellation(r.TransactionHash, now, scUID),
                     Attested = watched != null,
                     AttestedState = watched?.State.ToString(),
-                    BitcoinTxid = watched?.Pins.LastOrDefault(p => !p.Dead)?.Txid,
+                    BitcoinTxid = watched?.HeldForTxid ?? watched?.Pins.LastOrDefault(p => !p.Dead)?.Txid,
                 });
             }
             return (total, expired, requests);
