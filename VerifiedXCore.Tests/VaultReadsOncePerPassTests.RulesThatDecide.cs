@@ -201,11 +201,12 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
-        [InlineData(false, 110, 110)]
-        [InlineData(true, 100, 102)]
-        public async Task AReadOfKeptPayments_CountsAUnitAPayment_AndOneForEvery16Items(bool shortScripts, int chunks, int items)
+        [InlineData(5, false, 110, 110)]
+        [InlineData(5, true, 100, 102)]
+        [InlineData(6, true, 100, 102)] // 612 items take 39 units. By bytes alone, 600 chunks would take 38.
+        public async Task AReadOfKeptPayments_CountsAUnitAPayment_AndOneForEvery16Items(int payments, bool shortScripts, int chunks, int items)
         {
-            const int payments = 5, outputsEach = 100;
+            const int outputsEach = 100;
             var prior = BudgetHeights();
             try
             {
