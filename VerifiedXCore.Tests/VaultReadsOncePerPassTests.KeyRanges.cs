@@ -76,11 +76,24 @@ namespace VerifiedXCore.Tests
             Add(longId, int.MaxValue, 'c', false, true);
             Add(new string('z', 201), int.MaxValue, 'f', false, true);
             BtcAttestStore.EnsureIndexes(db);
+            string Expression(string name) => db.GetCollection("$indexes")
+                .FindOne(LiteDB.BsonExpression.Create("collection = @0 AND name = @1", BtcAttestStore.Scripts, name))["expression"].AsString;
+            foreach (var name in new[] { "VaultGeneration", "NewestGeneration" })
+            {
+                var expression = Expression(name);
+                var range = LiteDB.BsonExpression.Create(expression + " BETWEEN @0 AND @1", shortId + "|0000000000000000000", shortId + "|0000000002147483647");
+                var plan = raw.Query().Where(range).OrderBy(LiteDB.BsonExpression.Create(expression)).GetPlan();
+                Assert.Equal(name, plan["index"]["name"].AsString);
+            }
+            var stranded = LiteDB.BsonExpression.Create(Expression("StrandedVault") + " = @0", shortId);
+            Assert.Equal("StrandedVault", raw.Query().Where(stranded).GetPlan()["index"]["name"].AsString);
             foreach (var uid in new[] { shortId, longId, shortId.ToUpperInvariant(), new string('z', 201) })
             {
                 var rows = BtcAttestStore.ScriptRowsForVault(uid, db);
                 Assert.NotEmpty(rows);
-                Assert.Equal(rows[0].ScriptHex, BtcAttestStore.EndKey(uid, false, db).Key!.ScriptHex);
+                var first = BtcAttestStore.EndKey(uid, false, db);
+                Assert.Equal(rows[0].ScriptHex, first.Key!.ScriptHex);
+                Assert.Equal(rows.Count > 1, first.Several);
                 var (latest, several) = BtcAttestStore.EndKey(uid, true, db);
                 Assert.Equal(rows[^1].ScriptHex, latest!.ScriptHex);
                 Assert.Equal(rows.Count > 1, several);
@@ -129,6 +142,23 @@ namespace VerifiedXCore.Tests
             Assert.Equal(5, counts.Documents(BtcAttestStore.Scripts)); // two stranded keys and the three coins' own keys
             Assert.Equal(100, VaultKeyCheckReads.Rows(uid).Count);
             Assert.Equal(30_000, BtcVaultKeys.StrandedSats(uid, store));
+            using (var separate = new LiteDB.LiteDatabase(new System.IO.MemoryStream()))
+            {
+                // The same coin on a store where its key can still sign.
+                separate.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).Insert(new VaultDepositScriptRow
+                {
+                    SmartContractUID = uid, ScriptHex = keys[4].ScriptHex, Generation = keys[4].Generation,
+                });
+                separate.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).Insert(coins.FindById($"{4:x64}:0"));
+                Assert.Equal(0, BtcVaultKeys.StrandedSats(uid, separate));
+            }
+            var pinned = coins.FindById($"{7:x64}:0");
+            pinned.Status = VaultCoinStatus.Spent;
+            Assert.True(coins.Update(pinned));
+            Assert.Equal(10_000, BtcVaultKeys.StrandedSats(uid));
+            pinned.Status = VaultCoinStatus.Pinned;
+            Assert.True(coins.Update(pinned));
+            Assert.Equal(30_000, BtcVaultKeys.StrandedSats(uid));
             Mark(7, 0);
             Assert.Equal(10_000, BtcVaultKeys.StrandedSats(uid));
             Mark(4, 0);
