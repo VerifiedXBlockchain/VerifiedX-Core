@@ -520,7 +520,25 @@ namespace VerifiedXCore.Utilities
                 var rest = eligible.Where(x => x.TransactionType != TransactionType.VALIDATOR_EVIDENCE).ToList();
                 foreach (var tx in TakeEvidence(eligible, PartOf(PriorityLaneBytes, Lane.Priority), out _))
                     (Data.CandidateFacts.Of(tx).ProposalReadsCode ? rest : priority).Add(tx);
-                var quick = rest.Where(x => PriorityKind(x) && !Data.CandidateFacts.Of(x).ProposalReadsCode).ToList();
+                // An attestation can name a vault as part of its own format. A name alone does not mean
+                // there is code to read. Check once per distinct name and only for this proposal.
+                var stored = new Dictionary<string, bool>(StringComparer.Ordinal);
+                bool Quick(Transaction tx)
+                {
+                    if (!PriorityKind(tx)) return false;
+                    var facts = Data.CandidateFacts.Of(tx);
+                    if (!facts.ProposalReadsCode) return true;
+                    if (facts.MayReadCode || facts.StoredBody is not { } uid
+                        || !VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType)) return false;
+                    if (!stored.TryGetValue(uid, out var hasCode))
+                    {
+                        try { hasCode = SmartContractStateTrei.HasStoredBody(uid); }
+                        catch (Exception) { hasCode = true; } // no priority on an uncertain read
+                        stored[uid] = hasCode;
+                    }
+                    return !hasCode;
+                }
+                var quick = rest.Where(Quick).ToList();
                 var recovering = new HashSet<string>(rest.Where(x => x.TransactionType == TransactionType.RESERVE && IsRecover(x)).Select(x => x.FromAddress ?? ""), StringComparer.Ordinal);
                 foreach (var tx in rest.Where(x => x.FromAddress != null && recovering.Contains(x.FromAddress) && !(x.TransactionType == TransactionType.RESERVE && IsRecover(x))))
                 {

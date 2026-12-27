@@ -40,6 +40,48 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
+        [InlineData(TransactionType.VBTC_V2_VAULT_REKEY)]
+        [InlineData(TransactionType.VBTC_V2_PAYMENT_BOOKED)]
+        public async Task AVaultNamedByAnAttestation_TakesAReaderTurnOnlyWhenTheStoredBodyExists(TransactionType kind)
+        {
+            await Start();
+            var uid = NewContractUid();
+            var tx = new Transaction
+            {
+                Hash = Guid.NewGuid().ToString("N"), FromAddress = "BTC_Attestation", TransactionType = kind,
+                TransactionRating = TransactionRating.A, Data = new JObject { ["ContractUID"] = uid }.ToString(Newtonsoft.Json.Formatting.None)
+            };
+            var state = new SmartContractStateTrei
+            {
+                SmartContractUID = uid, MinterAddress = Producer.Address, OwnerAddress = Producer.Address, ContractData = ""
+            };
+            void InLane(MempoolSizeUtility.Lane expected)
+            {
+                var cut = new MempoolSizeUtility.BlockCut(new List<Transaction> { tx }, Globals.LastBlock.Hash);
+                Assert.Same(tx, Assert.Single(cut.Order(expected)));
+                Assert.Equal(1, MempoolSizeUtility.Lanes.Sum(lane => cut.Order(lane).Count));
+            }
+
+            // Use the same cached transaction throughout. Only the stored state changes between proposals.
+            InLane(MempoolSizeUtility.Lane.Priority);
+            SmartContractStateTrei.SaveSmartContract(state);
+            InLane(MempoolSizeUtility.Lane.Priority);
+            // A newer sibling with code does not change the oldest record used by the full check.
+            var code = VbtcTestContracts.BuildContractData(uid, Producer.Address, null, name: "Plain");
+            SmartContractStateTrei.GetSCST().Insert(new SmartContractStateTrei
+            {
+                SmartContractUID = uid, MinterAddress = Producer.Address, OwnerAddress = Producer.Address, ContractData = code
+            });
+            InLane(MempoolSizeUtility.Lane.Priority);
+            state.ContractData = code;
+            SmartContractStateTrei.UpdateSmartContract(state);
+            InLane(MempoolSizeUtility.Lane.Rest);
+            state.ContractData = "";
+            SmartContractStateTrei.UpdateSmartContract(state);
+            InLane(MempoolSizeUtility.Lane.Priority);
+        }
+
+        [Theory]
         [InlineData(false)]
         [InlineData(true)]
         public async Task EveryPriorityKindNamingAStoredBody_TakesAReaderTurn(bool countingStoredBodies)

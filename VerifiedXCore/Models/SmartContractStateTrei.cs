@@ -107,6 +107,11 @@ namespace VerifiedXCore.Models
         /// <summary>Called with the UID each time a header is read (tests count reads).</summary>
         internal static Action<string>? HeaderReadForTests;
 
+        /// <summary>Does the oldest record of this UID have a body? Read the length alone for the proposal.</summary>
+        internal static bool HasStoredBody(string uid) =>
+            GetSCST().Query().Where(x => x.SmartContractUID == uid).OrderBy(x => x.Id)
+                .Select(x => new { Chars = x.ContractData!.Length }).FirstOrDefault()?.Chars > 0;
+
         /// <summary>For a proposal's spelling check, the same oldest document as GetSmartContractHeader.
         /// Keep the owner only if balances are in the holder index. No code or ledger rows are needed here.</summary>
         internal static (string? Uid, string? MovedOwner) ProposalReference(string uid)
