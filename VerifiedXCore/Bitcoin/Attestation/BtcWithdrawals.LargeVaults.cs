@@ -395,7 +395,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             foreach (var inPart in packed) packedAgain[inPart.Id] = inPart; // one packed payment for every row of the part, whichever way it comes to it
             units += keyUnits + extraPaymentUnits;
             var set = KeptPaymentsCache.KeptSet.Of(packed);
-            var own = OwnScriptsOf(vault, db);
+            var turnScripts = LargeTurnReadsAfreshForTests ? null : OwnScriptsOf(vault, db);
             long work = 0;
             var finished = 0;
             VaultShortfall? current = null;
@@ -412,8 +412,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     var mark = row.MatchMark!;
                     if (row.State != VaultWithdrawalState.Waiting) continue;
                     if (!Matchable(row, vfxHeight)) { LeaveTurns(row, db); continue; }
-                    if (LargeTurnReadsAfreshForTests) current = null;
-                    _settlingScripts = LargeTurnReadsAfreshForTests ? null : (vault, db, own, BtcAttestStore.ScriptsVersion);
+                    // The per-row test control must refresh the scripts used to select the views as well as the figure.
+                    if (turnScripts == null) current = null;
+                    var own = turnScripts ?? OwnScriptsOf(vault, db);
+                    _settlingScripts = turnScripts == null ? null : (vault, db, own, BtcAttestStore.ScriptsVersion);
                     VaultShortfall? at = current ??= ShortfallOf(vault, vfxHeight, db);
                     // Only the part's payments after where this row stopped (rows ahead of the furthest behind have been matched to the earlier ones).
                     var views = KeptPaymentsCache.Reduced(set, row.DestinationScriptHex!, own);

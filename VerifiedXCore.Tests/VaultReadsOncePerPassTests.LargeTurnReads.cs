@@ -94,10 +94,8 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(read[0].Figures, read[1].Figures);
                 Assert.True(read[2].Queries > read[1].Queries);
                 Assert.True(read[2].Figures > read[1].Figures);
-                if (stranded || shortVault)
-                    Assert.True(read[2].KeyRows > read[1].KeyRows, $"read again for every row, {read[2].KeyRows} key rows; held for the turn, {read[1].KeyRows}");
-                else
-                    Assert.Equal(read[1].KeyRows, read[2].KeyRows);
+                Assert.True(read[2].KeyRows > read[1].KeyRows, $"read again for every row, {read[2].KeyRows} key rows; held for the turn, {read[1].KeyRows}");
+                Assert.True(read[2].KeyRows >= keys * shapes[2].Rows);
                 Assert.Equal(read[1].Outcome, read[2].Outcome);
             }
             finally
