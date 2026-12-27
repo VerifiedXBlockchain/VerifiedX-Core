@@ -454,8 +454,12 @@ namespace VerifiedXCore.Tests
                     }
                     if (h != SentAt && h != DueAt) return;
                     using var stamp = StateWriteContext.WritingAt(h);
-                    var events = h == SentAt ? 500L : 500L + BtcDepositMaturity.MostRequired;
-                    BtcAttestStore.SaveMeta(new AttestationMetaRow { EventsThroughHeight = events, TipHeight = events + BtcAttestRules.Depth });
+                    // Preserve the starting checkpoint. A restore checks it against the configured view.
+                    var view = BtcAttestStore.GetMeta() ?? new AttestationMetaRow();
+                    var events = view.EventsThroughHeight + (h == SentAt ? 1 : BtcDepositMaturity.MostRequired);
+                    view.EventsThroughHeight = events;
+                    view.TipHeight = events + BtcAttestRules.Depth;
+                    BtcAttestStore.SaveMeta(view);
                     if (h != SentAt) return;
                     var script = Owned[..32];
                     BtcAttestStore.SaveScript(new VaultDepositScriptRow
@@ -497,6 +501,7 @@ namespace VerifiedXCore.Tests
                     if (h >= SentAt && h <= DueAt) CheckHandover(h < DueAt);
                 }
 
+                Assert.Null(BtcAttestStore.BuiltUnderOtherSettings(Tip));
                 Assert.Equal(DueAt, Assert.Single(confirmations));
                 confirmations.Clear();
                 var (rows, commitments) = (Rows(), Commitments(Tip));
@@ -504,7 +509,7 @@ namespace VerifiedXCore.Tests
                 if (restore)
                 {
                     StateSnapshotService.InvalidateAbove(slot);
-                    Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(121));
+                    Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(121), StateTreiStatusService.GetStatus()?.LastFailureReason);
                 }
                 else await RebuildAtStartup();
                 CheckHandover(false);
