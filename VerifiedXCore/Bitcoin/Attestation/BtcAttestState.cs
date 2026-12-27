@@ -616,6 +616,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             scripts.EnsureIndex(x => x.RetiredAtVfxHeight);
             try { scripts.EnsureIndex("VaultGeneration", GenerationExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Vault generation index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            try { scripts.EnsureIndex("NewestGeneration", NewestGenerationExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Newest generation index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            try { scripts.EnsureIndex("StrandedVault", StrandedVaultExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Stranded vault index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             var coins = db.GetCollection<VaultCoinRow>(Coins);
             coins.EnsureIndex(x => x.SmartContractUID);
             coins.EnsureIndex(x => x.FreeOf);
@@ -798,9 +802,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (string.IsNullOrEmpty(scUID)) return new List<VaultDepositScriptRow>();
             Interlocked.Increment(ref _scriptRowsForVaultCalls);
-            return (db ?? Db).GetCollection<VaultDepositScriptRow>(Scripts).Find(x => x.SmartContractUID == scUID)
-                .OrderBy(r => r.Generation).ThenBy(r => r.SiblingOfScriptHex == null ? 1 : 0).ThenBy(r => r.ScriptHex, StringComparer.Ordinal).ToList();
+            return InGenerationOrder((db ?? Db).GetCollection<VaultDepositScriptRow>(Scripts).Find(x => x.SmartContractUID == scUID));
         }
+
+        private static List<VaultDepositScriptRow> InGenerationOrder(IEnumerable<VaultDepositScriptRow> keys) =>
+            keys.OrderBy(r => r.Generation).ThenBy(r => r.SiblingOfScriptHex == null ? 1 : 0).ThenBy(r => r.ScriptHex, StringComparer.Ordinal).ToList();
+
         private static long _scriptRowsForVaultCalls;
 
         /// <summary>

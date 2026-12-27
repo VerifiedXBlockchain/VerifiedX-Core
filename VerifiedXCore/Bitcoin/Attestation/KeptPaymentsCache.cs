@@ -491,19 +491,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static long IndexBytesForTests => Interlocked.Read(ref _indexBytes);
 
         /// <summary>
-        /// Where the index's hashes start: a random number drawn once per process, so scripts prepared to share a hash (all of them would
-        /// be gone through for each) share it on nearly no node, not on every one. Nothing nodes must agree on depends on it: the index
-        /// only finds the payments that may pay a destination, and every view compares the whole scripts (<see cref="Reduced"/> leaves out
-        /// a payment that only shares the hash), so two nodes with different numbers make the same views.
+        /// A process-local lookup hint. HashCode mixes its per-process seed with the script and its
+        /// encoding. Reduced compares the whole scripts, so a shared hash cannot change a view.
         /// </summary>
-        private static readonly uint HashStart = BitConverter.ToUInt32(System.Security.Cryptography.RandomNumberGenerator.GetBytes(4));
-
-        /// <summary>A script's hash for the index by destination: its bytes when hex, else its text (either case alike).</summary>
         private static uint HashOf(ReadOnlySpan<byte> bytes, bool text)
         {
-            var hash = ((0x811c9dc5u ^ HashStart) * 0x01000193u ^ (text ? 1u : 0u)) * 0x01000193u;
-            foreach (var b in bytes) hash = (hash ^ b) * 0x01000193u;
-            return hash;
+            var hash = new System.HashCode();
+            hash.Add(text);
+            hash.Add(bytes.Length);
+            hash.AddBytes(bytes);
+            return unchecked((uint)hash.ToHashCode());
         }
 
         /// <summary>Tests only: the index's hash of a script written as hex.</summary>

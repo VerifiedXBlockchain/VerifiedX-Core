@@ -9,6 +9,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
             !string.IsNullOrEmpty(uid) && (db ?? Db).GetCollection<VaultDepositScriptRow>(Scripts).Exists(x => x.SmartContractUID == uid);
 
         private const string GenerationExpression = VaultKeyExpression + " + '|' + FORMAT(IIF($.Generation = null, 0, $.Generation), 'D19')";
+        // Seek forward at either end. A descending range can walk back from the end of the whole index.
+        private const string NewestGenerationExpression = VaultKeyExpression + " + '|' + FORMAT(2147483647 - IIF($.Generation = null, 0, $.Generation), 'D19')";
+        private const string StrandedVaultExpression = "IIF($.StrandedSinceVfxHeight > 0, $.SmartContractUID, null)";
+
+        internal static List<VaultDepositScriptRow> StrandedKeys(string uid, LiteDatabase? db)
+        {
+            var keys = (db ?? Db).GetCollection<VaultDepositScriptRow>(Scripts);
+            return InGenerationOrder(keys.Find(DbQuery.EQ(StrandedVaultExpression, uid)));
+        }
 
         internal static long EndKeyCallsForTests => Interlocked.Read(ref _endKeyCalls);
         private static long _endKeyCalls;
@@ -21,14 +30,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var d = db ?? Db;
             Interlocked.Increment(ref _endKeyCalls);
             var keys = d.GetCollection<VaultDepositScriptRow>(Scripts);
-            var order = BsonExpression.Create(GenerationExpression);
+            var expression = newest ? NewestGenerationExpression : GenerationExpression;
+            var order = BsonExpression.Create(expression);
             VaultDepositScriptRow? chosen = null;
             var several = false;
             void ReadEnd(string bucket)
             {
                 var prefix = bucket + "|";
-                var rows = keys.Query().Where(DbQuery.Between(GenerationExpression, prefix + D19(0), prefix + D19(int.MaxValue)));
-                var end = newest ? rows.OrderByDescending(order) : rows.OrderBy(order);
+                var end = keys.Query().Where(DbQuery.Between(expression, prefix + D19(0), prefix + D19(int.MaxValue))).OrderBy(order);
                 int? generation = null;
                 foreach (var key in end.ToEnumerable())
                 {

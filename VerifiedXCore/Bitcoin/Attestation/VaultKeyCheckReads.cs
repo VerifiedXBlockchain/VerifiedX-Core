@@ -17,7 +17,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// off carries the flow's values) then reads the store, or opens a check of its own.</summary>
         private sealed class Scope
         {
-            public readonly ConcurrentDictionary<string, Entry<List<VaultDepositScriptRow>>> ByVault = new(StringComparer.Ordinal);
+            public readonly ConcurrentDictionary<(string Uid, bool Stranded), Entry<List<VaultDepositScriptRow>>> ByVault = new();
             public readonly ConcurrentDictionary<(string Uid, bool Newest), Entry<VaultDepositScriptRow>> Ends = new();
             public readonly ConcurrentDictionary<string, (LiteDatabase Db, long Scripts, long All, long Commits)> Watched = new(StringComparer.Ordinal);
             public volatile bool Closed;
@@ -67,14 +67,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
             new(db, BtcAttestStore.AllKeysVersion, BtcAttestStore.KeysVersionOf(uid), BtcAttestStore.Commits);
 
         /// <summary>Only callers needing the entire ordered history use this read.</summary>
-        public static IReadOnlyList<VaultDepositScriptRow> Rows(string? scUID)
+        public static IReadOnlyList<VaultDepositScriptRow> Rows(string? scUID) => ReadRows(scUID, false);
+
+        internal static IReadOnlyList<VaultDepositScriptRow> Stranded(string uid) => ReadRows(uid, true);
+
+        private static IReadOnlyList<VaultDepositScriptRow> ReadRows(string? uid, bool stranded)
         {
-            if (string.IsNullOrEmpty(scUID) || Current is not { } scope || BtcAttestStore.Db is not { } db)
-                return BtcAttestStore.ScriptRowsForVault(scUID);
-            var stamp = At(db, scUID);
-            if (scope.ByVault.TryGetValue(scUID, out var saved) && saved.At == stamp) return saved.Value;
-            var rows = BtcAttestStore.ScriptRowsForVault(scUID, db);
-            if (rows.Count != 0 && !scope.Closed) scope.ByVault[scUID] = new(stamp, rows);
+            if (string.IsNullOrEmpty(uid)) return Array.Empty<VaultDepositScriptRow>();
+            List<VaultDepositScriptRow> Read(LiteDatabase? store) => stranded
+                ? BtcAttestStore.StrandedKeys(uid, store) : BtcAttestStore.ScriptRowsForVault(uid, store);
+            if (Current is not { } scope || BtcAttestStore.Db is not { } db) return Read(null);
+            var stamp = At(db, uid);
+            if (scope.ByVault.TryGetValue((uid, stranded), out var saved) && saved.At == stamp) return saved.Value;
+            var rows = Read(db);
+            if ((stranded || rows.Count != 0) && !scope.Closed) scope.ByVault[(uid, stranded)] = new(stamp, rows);
             return rows;
         }
 
