@@ -58,12 +58,12 @@ namespace VerifiedXCore.Tests
             Globals.SeatSuspendBlocks = cannotVote > 0 ? 1_000 : 500;
             await Run(changePoint);
             Assert.Equal((10, 60L), (Seated(_seats), Finality.LastFinal()!.Epoch));
-            Assert.Equal(voting.Concat(four).Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal), Finality.VotersFor(Finality.LastJustified()!.Epoch));
+            Assert.Equal(voting.Concat(four).Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal), Finality.VotersFor(Finality.LastJustified()!.Epoch, FinalityVoteService.TargetEpochAt(Globals.LastBlock.Height)));
             await Run(changePoint + 60);
             Assert.Equal((6, 0), (Seated(here), Seated(four)));
             Assert.All(four, s => Assert.Equal(online, ValidatorSeats.Row(s.Address)!.SuspendedForFinality));
             Assert.Equal(goesOn, Finality.LastFinal()!.Epoch > FinalityVote.EpochOf(changePoint));
-            if (goesOn) Assert.Empty(here.Select(s => s.Address).Except(Finality.VotersFor(Finality.LastJustified()!.Epoch)));
+            if (goesOn) Assert.Empty(here.Select(s => s.Address).Except(Finality.VotersFor(Finality.LastJustified()!.Epoch, FinalityVoteService.TargetEpochAt(Globals.LastBlock.Height))));
         }
 
         /// <summary>
@@ -119,7 +119,7 @@ namespace VerifiedXCore.Tests
             await RunTerm(bad, back, Voting.Stopped, 63, 2_401);
             Assert.Equal((7, 0), (Seated(bad.Concat(back)), Seated(gone)));
             var (final, source) = (Finality.LastFinal()!.Epoch, Finality.LastJustified()!.Epoch);
-            Assert.Equal(3, Finality.VotersFor(source).Count);
+            Assert.Equal(3, Finality.VotersFor(source, source + 1).Count);
             await Carry(source, 240, bad);
             Assert.Equal((final, source), (Finality.LastFinal()!.Epoch, Finality.LastJustified()!.Epoch));
         }
@@ -175,7 +175,7 @@ namespace VerifiedXCore.Tests
             ValidatorSeats.RequestLeave(honest[1].Address, 1_794, toS3C: false);
             await RunTerm(voting, new List<Seat> { back }, Voting.Stopped, 61, 1_801);
             var source = Finality.LastJustified()!.Epoch;
-            Assert.Equal((0, 4, 10), (Seated(_seats.Skip(6)), Finality.VotersFor(source).Count, ValidatorSeats.SetAt(1_800)!.Reference));
+            Assert.Equal((0, 4, 10), (Seated(_seats.Skip(6)), Finality.VotersFor(source, source + 1).Count, ValidatorSeats.SetAt(1_800)!.Reference));
             await Carry(source, 180, bad);
             Assert.Equal(source, Finality.LastJustified()!.Epoch);
             await RunTerm(bad.Append(honest[0]).ToList(), new List<Seat> { back }, Voting.Stopped, 181, 1_840);
@@ -204,7 +204,7 @@ namespace VerifiedXCore.Tests
             await RunTerm(voting, others, Voting.Stopped, 61, 1_801);
             Assert.Equal((0, 5), (Seated(idle), Seated(voting.Append(back))));
             var source = Finality.LastJustified()!.Epoch;
-            Assert.Equal((4, 4), (Finality.VotersFor(source).Count, Finality.QuorumFor(source, 1_801).Need));
+            Assert.Equal((4, 4), (Finality.VotersFor(source, source + 1).Count, Finality.QuorumFor(source, source + 1, 1_801).Need));
             await Carry(source, 180, bad);
             Assert.Equal(source, Finality.LastJustified()!.Epoch);
         }

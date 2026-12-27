@@ -188,9 +188,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static (bool Ok, string Reason) MaySign(string requestHash, string scUID, string txid) =>
             IsPinnedTransactionOf(RefOf(requestHash, Stored(scUID) ?? scUID), txid, Globals.LastBlock?.Height ?? 0);
 
-        /// <summary>As <see cref="MaySign"/>, for one vault's part of a bridge exit.</summary>
+        /// <summary>As <see cref="MaySign"/>, for one vault's part of a bridge exit; and not while a refund of its burn is held over a rewind.</summary>
         public static (bool Ok, string Reason) MaySignExit(VBTCBridgeBtcExitState exit, string scUID, string txid) =>
-            IsPinnedTransactionOf(ExitRefOf(exit, Stored(scUID) ?? scUID), txid, Globals.LastBlock?.Height ?? 0);
+            FROST.SignedRequestCarry.GivenBackRefusal(exit.BaseBurnTxHash) is { } givenBack ? (false, givenBack) : IsPinnedTransactionOf(ExitRefOf(exit, Stored(scUID) ?? scUID), txid, Globals.LastBlock?.Height ?? 0);
 
         private static (bool Ok, string Reason) IsPinnedTransactionOf(string reference, string txid, long? signingAtHeight = null)
         {

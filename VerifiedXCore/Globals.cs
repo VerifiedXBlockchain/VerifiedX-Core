@@ -1907,6 +1907,16 @@ namespace VerifiedXCore
         public static long FinalityLeastVotesHeight = long.MaxValue;
         public const long FinalityLeastVotesTestnetHeight = long.MaxValue;
         /// <summary>
+        /// For checkpoints from this height the seats that vote no longer stay those of the last final checkpoint however long finality
+        /// stands still: once a checkpoint is a whole exit time (<see cref="SeatSuspendedExitBlocks"/>) above the last final one, the seats in force
+        /// at it vote (Services.Finality.VotersAsOf). Before, a seat that joined since, or was suspended then and came back, got its vote with the
+        /// next final checkpoint only, and none came when too few of the others were left. How many votes are needed does not
+        /// change, and for the first change point interval they decide nothing yet (Finality.MayDecide). No earlier than
+        /// FinalityLeastVotesHeight and SeatRollCallHeight; on mainnet from the later of the two. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long FinalityVotersRenewedHeight = long.MaxValue;
+        public const long FinalityVotersRenewedTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height the electors can end the term of a committee that keeps finality votes out of blocks and goes on though
         /// the validators no longer acknowledge it (TermEnd). Two thirds of the seats outside the committee sign, for a checkpoint
         /// of the chain, that its term ends two checkpoints on; from there a node takes only a block that carries an election, goes
