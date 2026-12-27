@@ -483,7 +483,11 @@ namespace VerifiedXCore.Data
         public void Dispose()
         {
             try { _store.Dispose(); }
-            finally { _changed?.Dispose(); }
+            finally
+            {
+                _revision?.Changed(); // a retained handle cannot serve a cached answer after close
+                _changed?.Dispose();
+            }
         }
     }
 }

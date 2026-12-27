@@ -177,7 +177,7 @@ namespace VerifiedXCore.Tests
                 Assert.True(first < last);
                 for (var i = 1; i <= 256; i++)
                     Save(Key(i.ToString("x4"), "v" + i, 50, 0, "holder" + i));
-                var counts = CountedAttestStore.Install();
+                var counts = CountedAttestStore.Install(DbContext.OpenAttestation);
                 Assert.Equal(last, ValidatorBond.UnlockAt("holder1", exit, out var latest));
                 Assert.True(latest);
                 Assert.True(counts.Documents(BtcAttestStore.Scripts) >= 256);
@@ -250,6 +250,9 @@ namespace VerifiedXCore.Tests
             Assert.Equal(long.MaxValue, BtcVaultKeys.FirstBlockNotListing("xA", 101, 10_000));
             Assert.Equal(201, BtcVaultKeys.FirstBlockNotListing("xA", 101, 10_000, scratch));
             KeyHolderIndexOracle.AssertMatchesTheScan();
+            KeyHolderIndexOracle.AssertMatchesTheScan(scratch);
+            scratch.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).Insert(Key("8802", "vH", 200, 0, "xA"));
+            Assert.Equal(long.MaxValue, BtcVaultKeys.FirstBlockNotListing("xA", 101, 10_000, scratch));
             KeyHolderIndexOracle.AssertMatchesTheScan(scratch);
         }
     }

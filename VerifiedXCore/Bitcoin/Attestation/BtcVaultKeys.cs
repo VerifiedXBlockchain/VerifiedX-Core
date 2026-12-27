@@ -694,13 +694,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
             internal static KeyHolderIndex Of(LiteDatabase db)
             {
                 // The version is read before the rows: a write after this read moves it on, and the next use builds again.
-                var slot = Slots.GetValue(db, _ => new Slot());
-                var writes = slot.Writes;
-                var version = (BtcAttestStore.ScriptsVersion, writes?.Version ?? 0);
+                // A caller can supply an independent database without the node's store wrapper.
+                // Its direct writes cannot invalidate an index, so never share one on that handle.
+                if (!Slots.TryGetValue(db, out var slot) || slot.Writes is not { } writes)
+                    return Build(db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll(), default);
+                var version = (BtcAttestStore.ScriptsVersion, writes.Version);
                 var index = Volatile.Read(ref slot.Index);
-                if (index != null && index._version == version && writes?.Pending != true) return index;
+                if (index != null && index._version == version && !writes.Pending) return index;
                 index = Build(db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll(), version);
-                if (writes?.Pending != true && version == (BtcAttestStore.ScriptsVersion, writes?.Version ?? 0))
+                if (!writes.Pending && version == (BtcAttestStore.ScriptsVersion, writes.Version))
                     Volatile.Write(ref slot.Index, index);
                 return index;
             }

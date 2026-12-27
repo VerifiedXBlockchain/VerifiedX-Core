@@ -11,6 +11,7 @@ using System.Runtime.InteropServices;
 using System.Diagnostics;
 using System.Globalization;
 using LiteDB;
+using LiteDB.Engine;
 using VerifiedXCore.Utilities;
 using System.Collections.Concurrent;
 
@@ -233,13 +234,16 @@ namespace VerifiedXCore.Data
         public const string RSRV_RESERVE_STATUS_CHANGES = "reserve_status_changes";
 
         /// <summary>One of this node's stores, opened with the room in it shared out between requests and blocks (<see cref="StoreRoom"/>).</summary>
-        private static LiteDatabase Open(string file, BsonMapper? mapper = null, StoreRoom.CollectionRevision? revision = null) =>
-            new(new StoreRoom(new LiteDB.Engine.LiteEngine(new LiteDB.Engine.EngineSettings { Filename = file }), revision), mapper);
+        private static LiteDatabase Open(string file, BsonMapper? mapper = null) =>
+            new(new StoreRoom(new LiteDB.Engine.LiteEngine(new LiteDB.Engine.EngineSettings { Filename = file })), mapper);
 
-        private static LiteDatabase OpenAttestation(string file, BsonMapper mapper)
+        private static LiteDatabase OpenAttestation(string file, BsonMapper mapper) =>
+            OpenAttestation(new LiteDB.Engine.LiteEngine(new LiteDB.Engine.EngineSettings { Filename = file }), mapper);
+
+        internal static LiteDatabase OpenAttestation(ILiteEngine engine, BsonMapper mapper)
         {
             var writes = new StoreRoom.CollectionRevision(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts);
-            var db = Open(file, mapper, writes);
+            var db = new LiteDatabase(new StoreRoom(engine, writes), mapper);
             VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyHolderIndex.Watch(db, writes);
             return db;
         }
