@@ -991,7 +991,7 @@ namespace VerifiedXCore.Data
         /// of what this node reads for it (ContractAdmissionReads) after all others: it offered a fee it then did not pay.
         /// A sender's later transactions stay behind its earlier ones, whatever their type (a Recover(), a heartbeat or a
         /// validator registration that may read code is among them, MempoolSizeUtility.BlockCut). Whether one may read code is
-        /// the answer its facts keep (CandidateFacts.MayReadCode, read again when a rule's height is passed): its text is not
+        /// the answer its facts keep (CandidateFacts.ProposalReadsCode, read again when a rule's height is passed): its text is not
         /// read here. Producer-local: no block's validity changes.
         /// </summary>
         internal static List<Transaction> BestPaidReadsFirst(List<Transaction> txs)
@@ -1001,7 +1001,7 @@ namespace VerifiedXCore.Data
             {
                 var price = 0d;
                 var sender = tx.FromAddress ?? "";
-                if (CandidateFacts.Of(tx).MayReadCode)
+                if (CandidateFacts.Of(tx).ProposalReadsCode)
                 {
                     const double unknown = 1e15, last = 1e18; // more than any units for any fee
                     // One whose units this node has not counted (it restarted) by its text's length for the fee, best paid first.
@@ -1035,7 +1035,7 @@ namespace VerifiedXCore.Data
                     rows.Enqueue(tx);
                 }
                 var facts = CandidateFacts.Of(tx);
-                if (facts.MayReadCode) readers.Add(tx);
+                if (facts.ProposalReadsCode) readers.Add(tx);
                 else if (tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_REQUEST) withdrawals.Add(tx);
                 else others.Add((tx, tx.TransactionType == TransactionType.VBTC_V2_TRANSFER || facts.MayReadVaultLedger));
             }
@@ -1482,7 +1482,7 @@ namespace VerifiedXCore.Data
                 foreach (var tx in MempoolSizeUtility.Lanes.SelectMany(cut.Order))
                     if (!taken.Contains(tx) && SenderOf(tx) is { } sender && (!lowest.TryGetValue(sender, out var nonce) || tx.Nonce < nonce))
                         lowest[sender] = tx.Nonce;
-                var first = cut.Order(MempoolSizeUtility.Lane.Rest).Where(t => cut.IsOpen(t) && CandidateFacts.Of(t) is { MayReadCode: true, WaitedAt: null } facts
+                var first = cut.Order(MempoolSizeUtility.Lane.Rest).Where(t => cut.IsOpen(t) && CandidateFacts.Of(t) is { ProposalReadsCode: true, WaitedAt: null } facts
                         && SenderOf(t) is { } sender
                         && (VerifiedXCore.Trillium.ContractAdmissionReads.BlockUnitsOf(t.Hash) ?? facts.DataChars) <= Globals.MaxBlockContractReadWork / 10 * 9 / 4
                         && VerifiedXCore.Trillium.ContractAdmissionReads.UnitsOf(sender) < VerifiedXCore.Trillium.ContractAdmissionReads.MostUnitsPerSender / 4

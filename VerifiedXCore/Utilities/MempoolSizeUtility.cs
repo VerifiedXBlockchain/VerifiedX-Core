@@ -320,13 +320,15 @@ namespace VerifiedXCore.Utilities
         /// The keys of <paramref name="keyed"/> (a group, a sender, a vault, a reserve) in the order they take their places:
         /// alternately the one whose first row this node saw earliest, and the one with the lowest SHA-256 of
         /// <paramref name="seed"/> (the previous block's hash) and the key. Rows added once that hash is known can neither move
-        /// an older key back among the first half of the places nor choose the second half.
+        /// an older key back among the first half of the places nor choose the second half. For payments only,
+        /// the second half prefers higher ratings, with the hash breaking ties. Every rating has arrival places.
         /// </summary>
-        internal static List<string> PlacesOf(IEnumerable<(string Key, Transaction First)> keyed, string? seed)
+        internal static List<string> PlacesOf(IEnumerable<(string Key, Transaction First)> keyed, string? seed, bool payments = false)
         {
             var all = keyed.ToList();
             var byArrival = all.OrderBy(k => ArrivalKey(k.First)).ThenBy(k => k.Key, StringComparer.Ordinal).Select(k => k.Key).ToList();
-            var byHash = all.OrderBy(k => HashRank(seed, k.Key), StringComparer.Ordinal).Select(k => k.Key).ToList();
+            var byHash = all.OrderBy(k => payments ? k.First.TransactionRating : null)
+                .ThenBy(k => HashRank(seed, k.Key), StringComparer.Ordinal).Select(k => k.Key).ToList();
             var placed = new List<string>(all.Count);
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             int nextByArrival = 0, nextByHash = 0;
@@ -345,13 +347,13 @@ namespace VerifiedXCore.Utilities
         /// <paramref name="rows"/> a key at a time (each key's first, then each one's second, and so on), the keys in their places
         /// (<see cref="PlacesOf"/>, each key placed by the first of its rows this node saw); a key's rows in the order this node saw
         /// them, or, with <paramref name="byNonce"/> (the key is a sender), by nonce first: a sender's later nonce never before its
-        /// earlier one, whichever came first.
+        /// earlier one, whichever came first. For payments, keep the sender's rating and date order from the cut.
         /// </summary>
-        internal static List<Transaction> InPlaces(IEnumerable<Transaction> rows, Func<Transaction, string> keyOf, string? seed, bool byNonce = false)
+        internal static List<Transaction> InPlaces(IEnumerable<Transaction> rows, Func<Transaction, string> keyOf, string? seed, bool byNonce = false, bool payments = false)
         {
             var byKey = rows.GroupBy(keyOf, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key,
-                g => (byNonce ? g.OrderBy(t => t.Nonce).ThenBy(ArrivalKey) : g.OrderBy(ArrivalKey)).ToList(), StringComparer.OrdinalIgnoreCase);
-            var keys = PlacesOf(byKey.Select(k => (k.Key, k.Value.OrderBy(ArrivalKey).First())), seed);
+                g => payments ? g.ToList() : (byNonce ? g.OrderBy(t => t.Nonce).ThenBy(ArrivalKey) : g.OrderBy(ArrivalKey)).ToList(), StringComparer.OrdinalIgnoreCase);
+            var keys = PlacesOf(byKey.Select(k => (k.Key, k.Value.OrderBy(ArrivalKey).First())), seed, payments);
             var ordered = new List<Transaction>();
             var active = keys.Select(k => byKey[k]).ToList();
             for (var n = 0; active.Count > 0; n++)
@@ -518,11 +520,11 @@ namespace VerifiedXCore.Utilities
                 var stalledOrder = rest.Where(x => x.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT)
                     .ToDictionary(x => x, x => StalledOrder(x, next), ReferenceEqualityComparer.Instance);
                 // A Recover(), a heartbeat or a validator registration whose judging may read contract code or carried text (its
-                // facts' MayReadCode, read once) takes its turn with the rest lane's readers, as a payment that may read does
+                // facts' ProposalReadsCode, read once) takes its turn with the rest lane's readers, as a payment that may read does
                 // (below): an honest one carries none and keeps its place here. At every height, as the proposal's time limits
                 // are: the block's read allowance itself starts at Globals.ContractBlockReadBudgetHeight (PoolContractReads).
                 bool PriorityThatReads(Transaction x) => x.TransactionType is TransactionType.RESERVE or TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT
-                    or TransactionType.VBTC_V2_VALIDATOR_REGISTER && Data.CandidateFacts.Of(x).MayReadCode;
+                    or TransactionType.VBTC_V2_VALIDATOR_REGISTER && Data.CandidateFacts.Of(x).ProposalReadsCode;
                 var laneOrder = rest.Where(x => InPriorityLane(x) && !PriorityThatReads(x)).OrderBy(x => PriorityLaneRank(x))
                     .ThenByDescending(x => stalledOrder.TryGetValue(x, out var o) ? o.Fresh : 0)
                     .ThenBy(x => stalledOrder.TryGetValue(x, out var o) ? o.Hash : "", StringComparer.Ordinal)
@@ -601,9 +603,11 @@ namespace VerifiedXCore.Utilities
                 {
                     var heldSenders = new HashSet<string>(StringComparer.Ordinal);
                     var held = new List<Transaction>();
-                    foreach (var tx in others)
+                    // Give payment senders their own arrival places. Sorting the lane by rating
+                    // after assigning places would let every later large payment go first.
+                    var ordinary = others.Where(tx => tx.TransactionType == TransactionType.TX && !PaymentThatReads(tx));
+                    foreach (var tx in InPlaces(ordinary, SenderKey, seed, payments: true))
                     {
-                        if (tx.TransactionType != TransactionType.TX || PaymentThatReads(tx)) continue;
                         var sender = SenderKey(tx);
                         if (Behind(tx)) heldSenders.Add(sender);
                         if (heldSenders.Contains(sender)) held.Add(tx);

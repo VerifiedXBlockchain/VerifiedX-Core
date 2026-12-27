@@ -34,6 +34,8 @@ namespace VerifiedXCore.Data
         public string? ScFunction { get; }
         /// <summary>Whether judging it may read contract code (LedgerIntegrityRules.MayReadContractCode), read at <see cref="ReadAt"/>.</summary>
         public bool MayReadCode { get; }
+        /// <summary>A recovery naming a stored body takes a reader's turn even before the block counts that read.</summary>
+        public bool ProposalReadsCode => MayReadCode || (ReserveCall == "Recover()" && StoredBody != null);
         /// <summary>Whether the credit check can read a watched vault's ledger even without a code read.</summary>
         public bool MayReadVaultLedger => Dispatched.Function is "TransferVBTCV2()" or "TransferVBTCMultiV2()"
             or "Transfer()" or "Sale_Complete()" or "M_Sale_Complete()" or "Burn()";
