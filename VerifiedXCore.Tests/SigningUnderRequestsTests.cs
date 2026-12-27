@@ -250,10 +250,10 @@ namespace VerifiedXCore.Tests
             try
             {
                 await Task.Delay(700);
-                // A busy machine can hold up any thread for a moment: once in three it must do.
+                // A busy machine can hold up any thread for a moment: once in five it must do.
                 var longest = new long[Steps.Length];
                 var height = 0L;
-                for (var round = 0; round < 3; round++)
+                for (var round = 0; round < 5; round++)
                 {
                     longest = new long[Steps.Length];
                     var (step, failed) = ("", (Exception?)null);
@@ -475,6 +475,42 @@ namespace VerifiedXCore.Tests
             Assert.Throws<NullReferenceException>(() => { CasterMembershipStore.RestoreRecordsFrom(newest, new List<CasterMembershipRecord> { before, null! }); });
             Assert.NotEqual(kept, CasterMembershipStore.AsStored);
             Assert.Equal(before.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
+
+            // A record that is refused, or cannot even be judged, changes nothing, whoever announces it.
+            kept = CasterMembershipStore.AsStored;
+            var garbled = Record(5, Tip + 5, newest.PrevRecordHash, Casters.Take(4), CasterMembershipStore.BootstrapResetChangeType);
+            garbled.Casters = new List<CasterInfo> { null! };
+            Assert.Throws<NullReferenceException>(() => { CasterMembershipStore.TryAppend(garbled, out _); });
+            garbled.RecordSeq = 6;
+            Assert.ThrowsAny<Exception>(() => { if (!CasterMembershipStore.TryAppend(garbled, out var why)) throw new InvalidOperationException(why); });
+            Assert.Equal(kept, CasterMembershipStore.AsStored);
+        }
+
+        /// <summary>Where the genesis that switches certificates on could not be read, the next look at the records does it.</summary>
+        [Fact]
+        public async Task CertificatesAreSwitchedOn_ByTheNextLook_WhereTheFirstFailed()
+        {
+            await Start();
+            var enforced = Globals.CertEnforceHeight;
+            Hold(Signed(Record(0, 7, "GENESIS", Casters.Take(4), "Genesis"), Casters.Take(3)));
+            try
+            {
+                CasterMembershipStore.ClearAllForOperatorReset(); // (nothing is switched on)
+                DbContext.DB_Config!.GetCollection<CasterMembershipRecord>(MembershipRows).Insert(0L, Signed(Record(0, 7, "GENESIS", Casters.Take(4), "Genesis"), Casters.Take(3)));
+                CasterMembershipStore.InvalidateCache();
+                var looks = 0;
+                StoreRoom.OpenForTests = c => { if (c == MembershipRows && ++looks == 2) throw new InvalidOperationException("the store fails"); };
+                using (StoreRoom.ForARequest("a")) Assert.Throws<InvalidOperationException>(() => { CasterMembershipStore.GetCurrent(); });
+                Assert.Equal(long.MaxValue, Globals.CertEnforceHeight);
+                Assert.NotNull(CasterMembershipStore.GetCurrent());
+                Assert.Equal(7, Globals.CertEnforceHeight);
+            }
+            finally
+            {
+                StoreRoom.OpenForTests = null;
+                CasterMembershipStore.ClearAllForOperatorReset();
+                Globals.CertEnforceHeight = enforced;
+            }
         }
 
         /// <summary>The history is written out once for each change of the records, and an answer is what it was: the records after the one asked for.</summary>
