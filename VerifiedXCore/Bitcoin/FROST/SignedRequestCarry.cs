@@ -726,9 +726,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 asked.IsRelease ? row.ReleaseTxids.Count > 0 && row.ReleaseTxids.All(txid => live.Any(p => p.IsRelease && p.Txid == txid))
                 : live.Any(p => !p.IsRelease && p.FeeRate >= asked.FeeRate);
             bool Stands() => WithdrawalOf(held) is { } w && (w.State is VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Settled or VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Released
-                || (w.State == VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Pinned && OnChain(w.Pins.Where(p => !p.Dead).ToList()) && !MayNeedIt(w)));
-            bool MayNeedIt(VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalRow w) =>
-                !asked.IsRelease && VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight >= Globals.SignedPaymentSettlesHeight && MayStillPay(w.RequestHash, w.SmartContractUID);
+                || (w.State == VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Pinned && OnChain(w.Pins.Where(p => !p.Dead).ToList())));
             if (Stands())
             {
                 if (LetGo(c, row, Stands))

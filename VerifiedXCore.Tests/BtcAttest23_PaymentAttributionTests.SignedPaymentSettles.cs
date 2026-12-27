@@ -300,10 +300,11 @@ namespace VerifiedXCore.Tests
             await MineStored(OwnersRequest(vault.Uid, 0.0002M));
             await MineStored(request);
             await node.HoldersSigned(vault.Uid, request, payment);
+            var own = Assert.Single(Row(request, vault.Uid).Pins).Txid;
             var fixedOn = Assert.Single(Row(request, vault.Uid).Pins).Inputs.Single();
             var before = await Spendable(vault.Uid, _holder);
 
-            await MineAndReport(payment);
+            var at = await MineAndReport(payment);
             Assert.Equal(VaultWithdrawalState.Pinned, Row(request, vault.Uid).State);             // its own coins are not spent: it is fixed on
             Assert.Equal(VaultCoinStatus.Pinned, Coin(fixedOn).Status);
             Assert.NotNull(Read(await TheCarryBooks(node)).Raise);
@@ -311,6 +312,14 @@ namespace VerifiedXCore.Tests
             Assert.Equal(VaultCoinStatus.Unspent, Coin(fixedOn).Status);
             Assert.Null(Coin(fixedOn).PinnedToRef);
             Assert.Equal(before, await Spendable(vault.Uid, _holder));
+
+            // Bitcoin drops the payment: the withdrawal is fixed on it alone, for its own transaction would pay it a second time.
+            await Reorganise(at - 1);
+            Assert.Equal(IdOf(payment), Assert.Single(Row(request, vault.Uid).Pins.Where(p => !p.Dead)).Txid);
+            Assert.False(BtcWithdrawals.IsPinnedTransaction(request.Hash, vault.Uid, own).Ok);
+            Assert.Equal(VaultCoinStatus.Unspent, Coin(fixedOn).Status);
+            await MineAndReport(payment);
+            PaidBy(payment, request, vault.Uid);
         }
 
         /// <summary>
@@ -657,6 +666,36 @@ namespace VerifiedXCore.Tests
             await MineAndReport(BtcTx.Parse(pin.TxHex, Network.Main));
             var last = await Mine(RequestTx(vault.Uid, 0.0002M));
             Assert.True(Row(last, vault.Uid).ShortfallShareSats > 0);
+        }
+
+        /// <summary>
+        /// A vault that holds a third less than it owes: while one of its withdrawals is held, another is cut by that third as before,
+        /// no more and no less, and so is a withdrawal the payment they wait for turns out to be.
+        /// </summary>
+        [Fact]
+        public async Task InAVaultThatIsShort_WhatAHeldWithdrawalWaitsFor_IsCountedOnce()
+        {
+            using var node = new Settling(Signers);
+            var vault = await StoredChainWithAVaultTheValidatorsHold();
+            var at = await MineAndReport(Pay(vault.Script, 100_000));
+            await Mine(Transfer(vault.Uid, 0.0010M));
+            await Reorganise(at - 1);                                                             // the second deposit is gone: 100,000 for claims of 150,000
+            foreach (var block in AppliedBlocks.Where(b => BlockchainData.GetBlockByHeight(b.Height) == null)) BlockchainData.GetBlocks().InsertSafe(block);
+            StateTreiStatusService.SetSynced(Tip);
+            var request = await MineStored(RequestTx(vault.Uid, 0.0003M));
+            Assert.Equal(10_000, Row(request, vault.Uid).ShortfallShareSats);
+            var slot = await Snapshot();
+            await MineStored(Raise(vault.Uid, request.Hash, 40));
+            var payment = BtcTx.Parse(Row(request, vault.Uid).Pins.Last().TxHex, Network.Main);
+            await Restore(slot);
+
+            await MineAndReport(payment);
+            var held = Row(request, vault.Uid);
+            Assert.Equal(VaultWithdrawalState.Held, held.State);
+            held.ShortfallShareSats = 0;                                                          // as one that was never fixed here
+            Assert.Equal(10_000, BtcWithdrawals.ShareOfVouched(held, BtcAttestStore.Payment(IdOf(payment), vault.Uid)!, Tip, null));
+            var other = await Mine(RequestTx(vault.Uid, 0.00015M));
+            Assert.Equal(5_000, Row(other, vault.Uid).ShortfallShareSats);
         }
 
         /// <summary>
