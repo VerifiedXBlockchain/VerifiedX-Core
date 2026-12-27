@@ -385,8 +385,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
             BtcAttestStore.SavePayment(payment, db);
             row.ClosedAtVfxHeight = 0;
             row.WaitingReason = null;
-            // A transaction on other coins than the payment's would pay it a second time: it is given up for good, whatever Bitcoin drops later.
-            foreach (var pin in row.Pins.Where(p => !p.Inputs.Any(payment.Inputs.Contains))) pin.Dead = true;
             var report = payment.ReportHash == null ? null : new Transaction { Hash = payment.ReportHash, Timestamp = payment.ReportTimestamp };
             SettleByPayment(row, payment.Txid, payment.TxHex, payment.Inputs, payment.InputSats, payment.Outputs, paid, report, vfxHeight, db);
         }
