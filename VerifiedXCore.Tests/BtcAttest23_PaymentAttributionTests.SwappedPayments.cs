@@ -135,29 +135,39 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A withdrawal is back without its raise, on another coin, and its payment confirms at the raised fee. It stays open. Its raise is
-        /// mined again and settles it by that payment: fixed at that fee anew, no holder signed it a second time.
+        /// A withdrawal is held for its own payment, at a raise that did not come back, and an equal one is open on another coin. The equal one's
+        /// payment, signed on the chain that was left too, settles that one though it is the younger; the first is settled by its own with its
+        /// holders' word. Taken by the first, the older, it left the equal one fixed on a transaction its holders do not sign, and the
+        /// first one's payment owed to nobody.
         /// </summary>
         [Fact]
-        public async Task ARaiseThatIsBackAfterThePayment_SettlesItsWithdrawalByIt()
+        public async Task AWithdrawalHeldForItsOwnPayment_LeavesAnEqualOnesPaymentToThatOne()
         {
             using var node = new Settling(Signers);
             var vault = await StoredChainWithAVaultTheValidatorsHold();
-            await CoinArrives(vault.Address, 50_000);
+            await CoinArrives(vault.Address);
+            await MineStored(Transfer(vault.Uid, 0.0001M));
+            var first = await MineStored(RequestTx(vault.Uid, 0.0003M));
             var slot = await Snapshot();
-            var request = await MineStored(RequestTx(vault.Uid, 0.0003M));
-            var raise = await MineStored(Raise(vault.Uid, request.Hash, 40));
-            var payment = NewestPaymentOf(request, vault.Uid);
+            await MineStored(Raise(vault.Uid, first.Hash, 40));
+            var equal = await MineStored(RequestTx(vault.Uid, 0.0003M));
+            var (paysFirst, paysEqual) = (NewestPaymentOf(first, vault.Uid), NewestPaymentOf(equal, vault.Uid));
+            node.Recorded(vault.Uid, first, paysFirst);
+            node.Recorded(vault.Uid, equal, paysEqual);
             await Restore(slot);
-            await MineStored(OwnersRequest(vault.Uid, 0.0002M));
-            await MineStored(request);
-            Assert.Empty(Row(request, vault.Uid).LiveCoins().Intersect(CoinsOf(payment)));
-            var before = await Spendable(vault.Uid, _holder);
-            await MineAndReport(payment);
-            Assert.Equal(VaultWithdrawalState.Pinned, Row(request, vault.Uid).State);
-            await Mine(raise);
-            PaidBy(payment, request, vault.Uid);
-            Assert.Equal(before, await Spendable(vault.Uid, _holder));
+            await CoinArrives(vault.Address, 60_000);
+            await MineStored(equal);
+            Assert.Empty(CoinsOf(paysEqual).Intersect(Row(equal, vault.Uid).LiveCoins()));
+            await node.HoldersSigned(vault.Uid, first, paysFirst);
+            var (holder, owner) = (await Spendable(vault.Uid, _holder), await Spendable(vault.Uid, Minter));
+
+            await MineAndReport(paysFirst);
+            Assert.Equal(VaultWithdrawalState.Held, Row(first, vault.Uid).State);
+            await MineAndReport(paysEqual);
+            PaidBy(paysEqual, equal, vault.Uid);
+            Assert.NotNull(Read(await TheCarryBooks(node)).Raise);
+            PaidBy(paysFirst, first, vault.Uid);
+            Assert.Equal((holder, owner), (await Spendable(vault.Uid, _holder), await Spendable(vault.Uid, Minter)));
         }
 
         /// <summary>
@@ -279,32 +289,6 @@ namespace VerifiedXCore.Tests
             Assert.Equal(holder - 0.0003M, await Spendable(vault.Uid, _holder));
             await SignedRequestCarry.ResubmitDueAsync();
             Assert.Empty(SignedRequestCarry.Held());
-        }
-
-        /// <summary>
-        /// A payment signed on a chain that was left, that spends more on Bitcoin's miners than a request's own fee rate allows, does not
-        /// settle that request though it pays its address and amount: its requester never signed for that fee.
-        /// </summary>
-        [Theory]
-        [InlineData(1, false)]
-        [InlineData(2_999, false)]
-        [InlineData(3_000, true)]
-        public async Task ARequestWithoutATransaction_TakesNoPaymentThatCostsMoreThanItsFeeRate(long asks, bool taken)
-        {
-            using var node = new Settling(Signers);
-            await Start();
-            var vault = await CreateVault(H1 + 1, keyHolders: Signers);
-            await MineAndReport(Pay(vault.Script, 2_000_000));
-            await Mine(Transfer(vault.Uid, 0.005M));
-            var coin = BtcAttestStore.CoinsOf(vault.Uid).Single().Outpoint;
-            var payment = PaymentOf(new[] { coin }, 2_000_000, vault.Script, 500_000, BtcCanonicalWithdrawal.VSize(1) * 3_000);
-            await MineAndReport(payment);
-            var before = await Spendable(vault.Uid, _holder);
-            var request = await Mine(Asks(_holder, vault.Uid, 0.005M, asks));
-            Assert.Equal(before - 0.005M, await Spendable(vault.Uid, _holder));
-            if (taken) { PaidBy(payment, request, vault.Uid); return; }
-            Assert.Equal(VaultWithdrawalState.Pinned, Row(request, vault.Uid).State);
-            Assert.Null(BtcAttestStore.Payment(IdOf(payment), vault.Uid)!.ClaimedByRef);
         }
 
         /// <summary>

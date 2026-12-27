@@ -29,9 +29,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// Every attribution of a payment to a row asks here, and an output to the row's own vault is never its payment
         /// (<see cref="PaysOwnVault"/>). <paramref name="atLeastItsOwn"/> false: a payout below the row's own transactions'
         /// (<see cref="PaysAtLeastItsOwn"/>) is its payment too, for a payment whose fee is judged by what the requester signed.
-        /// <paramref name="coins"/>: how many coins the transaction spends; a caller that asks for the row's own bound names it.
         /// </summary>
-        internal static BtcTxOutput? PaidOutput(VaultWithdrawalRow row, IReadOnlyList<BtcTxOutput>? outputs, long inputSats, long vfxHeight, LiteDatabase? db, bool atLeastItsOwn = true, int? coins = null)
+        internal static BtcTxOutput? PaidOutput(VaultWithdrawalRow row, IReadOnlyList<BtcTxOutput>? outputs, long inputSats, long vfxHeight, LiteDatabase? db, bool atLeastItsOwn = true)
         {
             if (outputs == null || outputs.Count == 0 || row.IsSweep || string.IsNullOrEmpty(row.DestinationScriptHex)) return null;
             var feeSats = inputSats - outputs.Sum(o => o.Sats);
@@ -42,7 +41,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var amount = output.Sats + feeSats;
                 if (amount > OwedSats(row) || amount < PayableSats(row) - BtcCanonicalWithdrawal.DustSats) continue; // first: it reads nothing
                 if (PaysOwnVault(row, output.ScriptHex, vfxHeight, db)) continue;
-                if (!atLeastItsOwn || PaysAtLeastItsOwn(row, output.Sats, feeSats, coins, vfxHeight)) return output;
+                if (!atLeastItsOwn || PaysAtLeastItsOwn(row, output.Sats, vfxHeight)) return output;
             }
             return null;
         }
@@ -54,17 +53,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// bounded only by the row's amount: a withdrawal that took a stuck withdrawal's coin, asking for its amount to its
         /// address at a far higher fee rate, settled it with a payout almost all spent on miner fees, and was itself refunded.
         /// Refused here, the stuck row's transactions die with its coin and it is refunded in full; the taker is paid by its
-        /// own transaction. A withdrawal never fixed (paid by a transaction signed for it before a rewind) has no payout to hold to:
-        /// from <see cref="Globals.SignedPaymentSettlesHeight"/> it is held to the fee its request asks for, on as many coins.
+        /// own transaction. A row never fixed (paid by a transaction signed for it before a rewind) has nothing to hold to.
         /// </summary>
-        private static bool PaysAtLeastItsOwn(VaultWithdrawalRow row, long paidSats, long feeSats, int? coins, long vfxHeight)
+        private static bool PaysAtLeastItsOwn(VaultWithdrawalRow row, long paidSats, long vfxHeight)
         {
             if (vfxHeight < Globals.TakeoverPayoutBoundHeight) return true;
             if (row.IsBridgeExit && row.MinPayoutShareSats > 0 && paidSats < row.MinPayoutShareSats) return false;
             var own = row.Pins.Where(p => !p.IsRelease && p.DestinationSats > 0).Select(p => p.DestinationSats).ToList();
-            if (own.Count > 0) return paidSats >= own.Min();
-            return vfxHeight < Globals.SignedPaymentSettlesHeight || row.IsBridgeExit || coins == null
-                || feeSats <= BtcCanonicalWithdrawal.VSize(coins.Value) * Math.Clamp((long)row.FeeRate, 0, BtcCanonicalWithdrawal.MaxFeeRate);
+            return own.Count == 0 || paidSats >= own.Min();
         }
 
         /// <summary>
@@ -113,7 +109,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var (inputs, inputSats) = SpendsOf(spend.Txid, vault, effects);
             var open = BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Waiting, db).Concat(BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Pinned, db))
                 .Concat(HeldRows(vault, vfxHeight, db)) // its own payment may confirm after the one that took its coins
-                .OrderBy(r => r.RequestVfxHeight).ThenBy(r => r.Ref, StringComparer.Ordinal);
+                .OrderBy(r => ItsPaymentIsKept(r, vfxHeight, db)).ThenBy(r => r.RequestVfxHeight).ThenBy(r => r.Ref, StringComparer.Ordinal);
             long? leftTheVault = null; // read for the first row the transaction could pay
             VaultShortfall? figure = null; // read once: nothing is written until a row takes the payment
             bool? inPlaceOfAnother = null; // read for the first row it does not pay as its own
@@ -123,7 +119,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // row is not saved, so the share it would have had is nowhere).
                 if (!CouldPay(row, spend.Outputs)) continue;
                 ShareOfWaiting(row, leftTheVault ??= CountedAsLost(vault, spend.Txid, inputSats, spend.Outputs, vfxHeight, db), vfxHeight, db, ref figure);
-                var paid = PaidOutput(row, spend.Outputs, inputSats, vfxHeight, db, coins: inputs.Count)
+                var paid = PaidOutput(row, spend.Outputs, inputSats, vfxHeight, db)
                     ?? PaidInPlaceOfAnother(row, spend.Txid, spend.Outputs, inputSats, vfxHeight, db, ref inPlaceOfAnother);
                 if (paid == null) continue;
                 SettleByPayment(row, spend.Txid, spend.TxHex ?? "", inputs, inputSats, spend.Outputs, paid, report, vfxHeight, db);
@@ -187,12 +183,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// A waiting row takes the payment a transaction already made for its destination and amount, if the vault has one
-        /// kept and still claimable: settled by it, nothing fixed. True when it did. So does a fixed one whose fee was just
-        /// raised (<paramref name="raised"/>): the payment signed at that fee on a chain that was left may have confirmed before the raise was back.
+        /// kept and still claimable: settled by it, nothing fixed. True when it did.
         /// </summary>
-        private static bool ClaimRememberedPayment(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db, ref VaultShortfall? figure, bool raised = false)
+        private static bool ClaimRememberedPayment(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db, ref VaultShortfall? figure)
         {
-            if (!BtcAttestRules.PaysByDestination(vfxHeight) || row.State != (raised ? VaultWithdrawalState.Pinned : VaultWithdrawalState.Waiting) || row.IsSweep || string.IsNullOrEmpty(row.DestinationScriptHex)) return false;
+            if (!BtcAttestRules.PaysByDestination(vfxHeight) || row.State != VaultWithdrawalState.Waiting || row.IsSweep || string.IsNullOrEmpty(row.DestinationScriptHex)) return false;
             // The vault's figures are read once (the caller keeps them): nothing is written until a payment pays the row.
             // A payment none of whose outputs pays the row's destination is never matched to it, and its share against the
             // payment is not worked out; the share the row is left with is the one the last payment looked at gives it.
@@ -204,9 +199,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (!CouldPay(row, payment.Outputs)) { lastPassedOver = payment; continue; }
                 lastPassedOver = null;
                 ShareOfWaiting(row, CountedAsLost(row.SmartContractUID, payment.Txid, payment.InputSats, payment.Outputs, vfxHeight, db), vfxHeight, db, ref figure);
-                bool? inPlaceOfAnother = null;
-                var paid = PaidOutput(row, payment.Outputs, payment.InputSats, vfxHeight, db, coins: payment.Inputs.Count)
-                    ?? PaidInPlaceOfAnother(row, payment.Txid, payment.Outputs, payment.InputSats, vfxHeight, db, ref inPlaceOfAnother);
+                var paid = PaidOutput(row, payment.Outputs, payment.InputSats, vfxHeight, db);
                 if (paid == null) continue;
                 EndRowReads(); // the row is settled: what a retry pass kept is not read again
                 payment.ClaimedByRef = row.Ref;
@@ -302,6 +295,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var (inputs, _) = SpendsOf(txid, row.SmartContractUID, effects);
             return row.Pins.Where(p => !p.Dead).All(p => p.Inputs.Any(inputs.Contains));
         }
+
+        /// <summary>
+        /// Whether a withdrawal is held for a payment that pays it and is still kept for it: its holders' word settles it by that one, so any
+        /// other payment is for another withdrawal first.
+        /// </summary>
+        private static bool ItsPaymentIsKept(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db) =>
+            row.State == VaultWithdrawalState.Held && BtcAttestStore.Payment(row.HeldForTxid ?? "", row.SmartContractUID, db) is { ClaimedByRef: null, Dropped: false } its
+            && PaidOutput(row, its.Outputs, its.InputSats, vfxHeight, db, atLeastItsOwn: false) != null;
 
         /// <summary>
         /// Holds a withdrawal for the booking of its payment, in place of closing and refunding it: refunded in that very

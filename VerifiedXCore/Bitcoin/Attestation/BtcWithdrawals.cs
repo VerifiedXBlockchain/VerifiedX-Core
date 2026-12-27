@@ -418,7 +418,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         {
                             var (inputs, inputSats) = SpendsOf(spend.Txid, coin.SmartContractUID, effects);
                             bool? inPlaceOfAnother = null;
-                            var paid = PaidOutput(row, spend.Outputs, inputSats, vfxHeight, db, coins: inputs.Count)
+                            var paid = PaidOutput(row, spend.Outputs, inputSats, vfxHeight, db)
                                 ?? PaidInPlaceOfAnother(row, spend.Txid, spend.Outputs, inputSats, vfxHeight, db, ref inPlaceOfAnother);
                             if (paid != null)
                             {
