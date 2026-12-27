@@ -218,14 +218,6 @@ namespace VerifiedXCore.Utilities
                 long replayFails = 0;
                 int walletTxInserts = 0;
 
-                // Reserve rows must be finalized per replayed block (mirroring ReserveService's
-                // live cadence) so replayed CallBack()/Recover() TXs see the same row statuses
-                // the network did — a single finalize at the end let a replayed Recover()
-                // redirect a transfer that matured (settled) earlier inside the window.
-                // Seeded TRUE (unlike ResetTreis' wiped start): the restored slot itself may
-                // contain Pending rows that mature during the window.
-                bool reservePendingPossible = true;
-
                 foreach (var block in BlocksAbove(slot.Height, targetHeight))
                 {
                     try
@@ -234,30 +226,8 @@ namespace VerifiedXCore.Utilities
                         if (!applied) replayFails++;
                         replayed++;
 
-                        if (!reservePendingPossible && block.Transactions != null &&
-                            block.Transactions.Any(t => t.FromAddress != null && t.FromAddress.StartsWith("xRBX") && t.TransactionType != TransactionType.RESERVE))
-                        {
-                            reservePendingPossible = true;
-                        }
-
-                        if (reservePendingPossible)
-                        {
-                            var rtxDbReplay = ReserveTransactions.GetReserveTransactionsDb();
-                            if (rtxDbReplay != null)
-                            {
-                                var pendingRows = rtxDbReplay.Query().Where(x => x.ReserveTransactionStatus == ReserveTransactionStatus.Pending).ToList();
-                                if (pendingRows.Count == 0)
-                                {
-                                    reservePendingPossible = false;
-                                }
-                                else
-                                {
-                                    var maturedRows = pendingRows.Where(x => x.ConfirmTimestamp < block.Timestamp).ToList();
-                                    if (maturedRows.Count > 0 && !await StateData.UpdateTreiFromReserve(maturedRows, block))
-                                        replayFails++; // a settlement this node could not write is a replay failure (round 7)
-                                }
-                            }
-                        }
+                        if (!await ReserveService.SettleDue(block))
+                            replayFails++;
 
                         // Scoped equivalent of ResetTreis Step 4b: re-insert wallet-relevant TXs
                         // for the replayed range only.

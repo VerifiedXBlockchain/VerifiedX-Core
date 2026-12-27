@@ -391,15 +391,29 @@ namespace VerifiedXCore.Services
 
         // ── The set's value ─────────────────────────────────────────────────────────────────────
 
+        // A rollback can leave an empty account which a later payment credits under another spelling.
+        // Keep the source spelling for store lookups, but use one spelling for the name, place and row
+        // in the commitment. The first checkpoint under this rule builds all the elements anew.
+        private static BsonValue KeyForHash(string tag, BsonValue key, bool folded) =>
+            folded && tag == "astate" && key.IsString ? new BsonValue(key.AsString.ToUpperInvariant()) : key;
+
+        private static BsonDocument RowForHash(string tag, BsonDocument row, bool folded)
+        {
+            if (!folded || tag != "astate" || !row.TryGetValue("Key", out var key) || !key.IsString) return row;
+            var spelling = KeyForHash(tag, key, folded);
+            if (key.AsString == spelling.AsString) return row;
+            return new BsonDocument(row) { ["Key"] = spelling };
+        }
+
         /// <summary>A key's element: null when nothing under the key is hashed (no row, or only an account row that holds nothing).</summary>
-        internal static byte[]? ElementOf(string tag, BsonValue key, IEnumerable<BsonDocument> rowsUnderKey, BsonDocument? defaults)
+        internal static byte[]? ElementOf(string tag, BsonValue key, IEnumerable<BsonDocument> rowsUnderKey, BsonDocument? defaults, bool folded)
         {
             var natural = CheckpointCommitment.NaturalKeyOf(tag);
             var emptyRows = tag == "astate" ? defaults : null;
             var omit = CheckpointCommitment.PathFieldsOf(tag);
             var rows = rowsUnderKey
                 .Where(doc => emptyRows == null || !CheckpointCommitment.HoldsNothing(doc, emptyRows))
-                .Select(doc => CheckpointCommitment.CanonicalRow(doc, dropId: natural != null, defaults, omit))
+                .Select(doc => CheckpointCommitment.CanonicalRow(RowForHash(tag, doc, folded), dropId: natural != null, defaults, omit))
                 .OrderBy(r => r, StringComparer.Ordinal)
                 .ToList();
             if (rows.Count == 0) return null;
@@ -407,7 +421,7 @@ namespace VerifiedXCore.Services
             void Add(string s) { var b = Encoding.UTF8.GetBytes(s); sha.AppendData(BitConverter.GetBytes(b.Length)); sha.AppendData(b); }
             Add(ElementDomain);
             Add(tag);
-            Add(CheckpointCommitment.Canonical(key));
+            Add(CheckpointCommitment.Canonical(KeyForHash(tag, key, folded)));
             Add(rows.Count.ToString(CultureInfo.InvariantCulture));
             foreach (var row in rows) Add(row);
             return sha.GetHashAndReset();
@@ -476,7 +490,7 @@ namespace VerifiedXCore.Services
         private static BsonDocument Element(string id, byte[] hash, string tag, BsonValue key, bool byPlace)
         {
             var element = new BsonDocument { ["_id"] = id, ["Hash"] = hash, ["Tag"] = tag, ["Key"] = key };
-            var name = ElementName(tag, key);
+            var name = ElementName(tag, KeyForHash(tag, key, byPlace));
             if (byPlace) element["Place"] = PlaceOf(name);
             else element["Bucket"] = BucketOf(name);
             return element;
@@ -496,12 +510,12 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// The spelling a key's element is taken under, from the fold height: of the spellings of the rows under it (as the
+        /// The spelling used to look up an element, from the fold height: of the spellings of the rows under it (as the
         /// collation takes keys) that the element hashes (an account row that holds nothing is as no row), the greatest in
         /// ordinal order; the key as it is when there is none. It is of the rows' content alone, not of their ids or write
         /// heights, which differ between nodes on the same chain (a store numbers its own rows; a fast rollback and a replay
-        /// stamp alike rows differently). So the element is the same on every node, whichever of those rows' keys is taken,
-        /// whenever, and by whatever route: the folds and the update, a removal or a check that reads a key under another
+        /// stamp alike rows differently). Account names and row keys also pass through KeyForHash when hashed. Every route makes the same choice,
+        /// including the folds and the update, a removal or a check that reads a key under another
         /// spelling, and the whole build, which takes the rows by key (<see cref="RowsByKey"/>). For a collection kept by id, the
         /// row's own id, as the whole build takes it.
         /// </summary>
@@ -566,7 +580,7 @@ namespace VerifiedXCore.Services
                 reads.Took(rows.Sum(WorkOf));
                 RowsVisitedForTests += rows.Count;
                 if (spell) spelt[i] = SpelledAs(tag, keys[i], rows, defaults);
-                now[i] = ElementOf(tag, spelt[i], rows, defaults);
+                now[i] = ElementOf(tag, spelt[i], rows, defaults, spell);
             }
             reads.End();
 
@@ -714,7 +728,7 @@ namespace VerifiedXCore.Services
                     groups = HashedRows(coll.FindAll(), tag).Select(d => (d["_id"], new List<BsonDocument> { d }));
                 foreach (var (key, rows) in groups)
                 {
-                    var element = ElementOf(tag, key, rows, defaults);
+                    var element = ElementOf(tag, key, rows, defaults, asOne);
                     if (element == null) continue;
                     value = MulMod(value, Widen(element));
                     count++;
@@ -855,7 +869,7 @@ namespace VerifiedXCore.Services
                 var spelt = spell ? SpelledAs(tag, key, rows, defaults) : key;
                 var id = ElementId(tag, spelt, own, spell);
                 var kept = elements.FindById(id);
-                Apply(tag, spelt, id, kept?["Hash"].AsBinary, ElementOf(tag, spelt, rows, defaults), healing);
+                Apply(tag, spelt, id, kept?["Hash"].AsBinary, ElementOf(tag, spelt, rows, defaults, spell), healing);
                 return rows;
             }
 
@@ -1724,7 +1738,7 @@ namespace VerifiedXCore.Services
                         var id = ElementId(tag, key, own);
                         var kept = elements.FindById(id);
                         var old = kept?["Hash"].AsBinary;
-                        var now = ElementOf(tag, key, rows, defaults);
+                        var now = ElementOf(tag, key, rows, defaults, folded: true);
                         if (old != null && now != null && old.AsSpan().SequenceEqual(now))
                         {
                             // Unchanged: marked as folded this epoch all the same. A mark is only a hint (a key it names is passed,

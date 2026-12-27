@@ -971,13 +971,6 @@ namespace VerifiedXCore.Utilities
                 StateData.BlockStartFailedAtHeight = -1;
                 var rebuildStopwatch = System.Diagnostics.Stopwatch.StartNew();
 
-                // Reserve rows were wiped in Step 2 and are recreated Pending during replay.
-                // They must be finalized per block (mirroring ReserveService's live cadence) so
-                // replayed CallBack()/Recover() TXs see the same row statuses the network did —
-                // otherwise a replayed Recover() redirects long-settled reserve transfers and the
-                // rebuilt vBTC ledger diverges. Flag keeps the per-block DB query off the hot path
-                // until reserve activity actually appears in the chain.
-                bool reservePendingPossible = false;
                 long previousHeight = -1;
                 // A rebuild that would lift a failed restore's stop must cover every height: a block missing from the
                 // store leaves state that matches no chain. (Other rebuilds keep their own rule.)
@@ -1010,32 +1003,10 @@ namespace VerifiedXCore.Utilities
                             ErrorLogUtility.LogError($"[ResetTreis] The block-start step of block {block.Height} failed during the replay.", "BlockRollbackUtility.ResetTreis");
                         }
 
-                        if (!reservePendingPossible && block.Transactions != null &&
-                            block.Transactions.Any(t => t.FromAddress != null && t.FromAddress.StartsWith("xRBX") && t.TransactionType != TransactionType.RESERVE))
+                        if (!await ReserveService.SettleDue(block))
                         {
-                            reservePendingPossible = true;
-                        }
-
-                        if (reservePendingPossible)
-                        {
-                            var rtxDbReplay = ReserveTransactions.GetReserveTransactionsDb();
-                            if (rtxDbReplay != null)
-                            {
-                                var pendingRows = rtxDbReplay.Query().Where(x => x.ReserveTransactionStatus == ReserveTransactionStatus.Pending).ToList();
-                                if (pendingRows.Count == 0)
-                                {
-                                    reservePendingPossible = false;
-                                }
-                                else
-                                {
-                                    var maturedRows = pendingRows.Where(x => x.ConfirmTimestamp < block.Timestamp).ToList();
-                                    if (maturedRows.Count > 0 && !await StateData.UpdateTreiFromReserve(maturedRows, block))
-                                    {
-                                        failCount++; // a settlement this node could not write is a replay failure (round 7)
-                                        localFaultCount++; // it reports false only for a fault of this node's storage
-                                    }
-                                }
-                            }
+                            failCount++;
+                            localFaultCount++; // Settlement reports false only for a fault of this node's storage.
                         }
 
                         // Progress display: log every 10,000 blocks with percentage + ETA

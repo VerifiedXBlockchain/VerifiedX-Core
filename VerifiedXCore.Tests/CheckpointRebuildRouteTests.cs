@@ -388,6 +388,125 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A rollback can leave an empty account in one store only. A later payment finds that row by
+        /// address. Both the first build and a later update must commit to the same state as a clean replay.
+        /// </summary>
+        [Fact]
+        public async Task AnEmptyAccountCreditedInAnotherCase_HasTheReplaysCommitmentAndPlaceFromTheFold()
+        {
+            var left = new AccountStateTrei { Key = Spelt };
+            await StartTheChain(left);
+            while (Tip < 116)
+            {
+                var h = Tip + 1;
+                await ApplyStored(h == Fold - 1 || h == Fold + 3 ? Paying(h, (SpeltAgain, 0.25M)) : Paying(h));
+            }
+
+            static byte[] Place() => Assert.Single(BtcAttestStore.Db!.GetCollection(CheckpointAccumulator.ElementsCollection)
+                .FindAll().Where(e => e["Tag"].AsString == "astate" && e["Key"].AsString.Equals(Spelt, StringComparison.OrdinalIgnoreCase)))["Place"].AsBinary;
+            static void CheckBalance(string spelling)
+            {
+                var account = Assert.Single(StateData.GetAccountStateTrei().FindAll().Where(a => a.Key.Equals(Spelt, StringComparison.OrdinalIgnoreCase)));
+                Assert.Equal((spelling, 0.50M), (account.Key, account.Balance));
+            }
+
+            CheckBalance(Spelt);
+            var commitments = Commitments(Tip);
+            Assert.Equal(new[] { "105", "110", "115" }, commitments.Select(c => c.Split(' ')[0]));
+            var before = CheckpointAccumulator.FromScratch(Fold - 1);
+            var whole = CheckpointAccumulator.FromScratch(115);
+            var place = Place();
+            _more.Remove(left);                                              // a clean store never held the empty account
+            await RebuildAtStartup();
+            CheckBalance(SpeltAgain);
+            Assert.NotEqual(before, CheckpointAccumulator.FromScratch(Fold - 1));
+            Assert.Equal(whole, CheckpointAccumulator.FromScratch(115));
+            Assert.Equal(place, Place());
+            Assert.Equal(commitments, Commitments(Tip));
+        }
+
+        /// <summary>
+        /// The only reserve transaction after the slot is Recover(). Its handover is already due,
+        /// but waits for the vault's deposit to mature. The two replays must settle it on the live block.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ARecoverLeavingAHandoverPending_SettlesOnTheLiveBlockInBothReplays(bool restore)
+        {
+            await StartTheChain();
+            var slot = Tip;
+            await StateSnapshotService.UpdateCycleAsync(slot, Globals.LastBlock.Hash);
+            var prior = Globals.VaultAccountingV3Height;
+            try
+            {
+                Globals.VaultAccountingV3Height = Fold;
+                // Give all three routes the same Bitcoin view at the same heights.
+                StateData.ApplyStepForTests = h =>
+                {
+                    if (h != SentAt && h != DueAt) return;
+                    using var stamp = StateWriteContext.WritingAt(h);
+                    var events = h == SentAt ? 500L : 500L + BtcDepositMaturity.MostRequired;
+                    BtcAttestStore.SaveMeta(new AttestationMetaRow { EventsThroughHeight = events, TipHeight = events + BtcAttestRules.Depth });
+                    if (h != SentAt) return;
+                    var script = Owned[..32];
+                    BtcAttestStore.SaveScript(new VaultDepositScriptRow
+                    {
+                        ScriptHex = script, SmartContractUID = Owned, KeyUID = Owned, DepositAddress = "bc1q" + script.PadLeft(38, '4'),
+                        Holders = new List<string>(), MinSigners = 1, CreatedAtVfxHeight = h,
+                    });
+                    BtcAttestStore.SaveCoin(new VaultCoinRow
+                    {
+                        Outpoint = new string('a', 64) + ":0", SmartContractUID = Owned, ScriptHex = script, FreeOf = Owned,
+                        ValueSats = 2 * BtcDepositMaturity.UsualTierSats, Status = VaultCoinStatus.Unspent, CreatedInHeight = events,
+                        CreditedAtVfxHeight = h, RequiredDepthAtCredit = BtcDepositMaturity.MostRequired,
+                    }, null);
+                };
+
+                var recovery = Casters[4].Address;
+                void CheckHandover(bool pending)
+                {
+                    var contract = SmartContractStateTrei.GetSmartContractState(Owned)!;
+                    Assert.Equal(pending ? _reserve.Address : recovery, contract.OwnerAddress);
+                    Assert.Equal(pending ? recovery : null, contract.NextOwner);
+                    Assert.Equal(pending, contract.IsLocked);
+                    var handover = Assert.Single(ReserveTransactions.GetReserveTransactionsDb()!.FindAll());
+                    Assert.Equal(recovery, handover.ToAddress);
+                    Assert.Equal(pending ? ReserveTransactionStatus.Pending : ReserveTransactionStatus.Confirmed, handover.ReserveTransactionStatus);
+                }
+
+                while (Tip < 121)
+                {
+                    var h = Tip + 1;
+                    var block = Paying(h);
+                    if (h == SentAt)
+                        block.Transactions.Add(Signed(_reserve, "Reserve_Base", 0M, h, type: TransactionType.RESERVE,
+                            data: new { Function = "Recover()", RecoveryAddress = recovery, RecoverySigScript = "" }));
+                    await ApplyStored(block);
+                    await ReserveService.Run();
+                    if (h >= SentAt && h <= DueAt) CheckHandover(h < DueAt);
+                }
+
+                var (rows, commitments) = (Rows(), Commitments(Tip));
+                Assert.Equal(new[] { "105", "110", "115", "120" }, commitments.Select(c => c.Split(' ')[0]));
+                if (restore)
+                {
+                    StateSnapshotService.InvalidateAbove(slot);
+                    Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(121));
+                }
+                else await RebuildAtStartup();
+                CheckHandover(false);
+                AssertSame(rows, Rows());
+                Assert.Equal(commitments, Commitments(Tip));
+            }
+            finally
+            {
+                StateData.ApplyStepForTests = null;
+                Globals.VaultAccountingV3Height = prior;
+            }
+        }
+
+        /// <summary>
         /// Payments to spellings of one address that differ only in case credit one row, the one the first of them made, before a
         /// checkpoint and after it; and every route to the state gives one commitment.
         /// </summary>
