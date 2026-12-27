@@ -124,12 +124,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// The one key the given coins are all held under; null when they are not (or there are none). With <paramref name="under"/>
         /// (a key's script), null too when that is another key: found at the first coin, without reading the rest.
         /// </summary>
-        public static VaultDepositScriptRow? KeyOfCoins(IEnumerable<string> outpoints, LiteDatabase? db = null, string? under = null)
+        public static VaultDepositScriptRow? KeyOfCoins(IEnumerable<string> outpoints, LiteDatabase? db = null, string? under = null) =>
+            ReadKeyOfCoins(outpoints, db, under, null);
+
+        // The caller has just read this key from the same store. Its script is the primary key.
+        internal static bool CoinsUnderCurrentKey(IEnumerable<string> outpoints, VaultDepositScriptRow current) =>
+            ReadKeyOfCoins(outpoints, null, current.ScriptHex, current) != null;
+
+        private static VaultDepositScriptRow? ReadKeyOfCoins(IEnumerable<string> outpoints, LiteDatabase? db, string? under, VaultDepositScriptRow? current)
         {
             VaultDepositScriptRow? key = null;
             foreach (var outpoint in outpoints)
             {
-                var row = BtcAttestStore.ScriptRowOfCoin(BtcAttestStore.Coin(outpoint, db), db);
+                var coin = BtcAttestStore.Coin(outpoint, db);
+                // Match ScriptRow's lookup exactly. In particular a coin without a script still uses the first key.
+                var row = current != null && coin?.ScriptHex is { Length: > 0 } script && script.ToLowerInvariant() == current.ScriptHex
+                    ? current : BtcAttestStore.ScriptRowOfCoin(coin, db);
                 if (row == null || (under != null && !string.Equals(under, row.ScriptHex, StringComparison.Ordinal))) return null;
                 if (key == null) key = row;
                 else if (!string.Equals(key.ScriptHex, row.ScriptHex, StringComparison.Ordinal)) return null;

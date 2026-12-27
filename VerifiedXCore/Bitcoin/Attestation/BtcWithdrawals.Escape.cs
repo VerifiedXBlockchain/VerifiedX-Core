@@ -472,8 +472,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         private static IEnumerable<(List<string> Coins, long Pays, long Until)> UnderCurrentKey(string scUID, IEnumerable<(List<string> Coins, long Pays, long Until)> pins)
         {
-            var current = BtcAttestStore.ScriptRowForVault(scUID)?.ScriptHex;
-            return pins.Where(p => current == null || BtcVaultKeys.KeyOfCoins(p.Coins, under: current) != null);
+            var current = BtcAttestStore.ScriptRowForVault(scUID);
+            return pins.Where(p => current?.ScriptHex == null || BtcVaultKeys.CoinsUnderCurrentKey(p.Coins, current));
         }
 
         /// <summary>
