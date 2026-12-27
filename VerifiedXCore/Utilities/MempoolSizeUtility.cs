@@ -392,7 +392,9 @@ namespace VerifiedXCore.Utilities
             return result;
         }
 
-        public static List<Transaction> SizeMempoolDown(List<Transaction> mempoolTxs) => new BlockCut(mempoolTxs, Globals.LastBlock?.Hash).First();
+        /// <summary>The size preview assumes every candidate passes its checks.</summary>
+        public static List<Transaction> SizeMempoolDown(List<Transaction> mempoolTxs) =>
+            new BlockCut(mempoolTxs, Globals.LastBlock?.Hash, assumeApproved: true).First();
 
         /// <summary>One proposal's use of each lane's part (<see cref="Lane"/>): the room its approved rows hold, rows looked at, full checks, time.</summary>
         public sealed class LaneBudget
@@ -506,12 +508,12 @@ namespace VerifiedXCore.Utilities
 
 
             /// <param name="seed">What the rest lane's turns start from (<see cref="TakeInTurns"/>): the previous block's hash.</param>
-            public BlockCut(List<Transaction> mempoolTxs, string? seed = null)
+            /// <param name="assumeApproved">Only for the size preview. A proposal counts withdrawals in TransactionData.ClosingPasses.</param>
+            public BlockCut(List<Transaction> mempoolTxs, string? seed = null, bool assumeApproved = false)
             {
                 var next = (Globals.LastBlock?.Height ?? 0) + 1;
                 var eligible = mempoolTxs.Where(x => x.TransactionRating != null && x.TransactionRating != TransactionRating.F).ToList();
-                // Of vault withdrawals no more than the block may carry, before they take its space (Globals.CoinsInValueOrderHeight).
-                eligible = VerifiedXCore.Services.BlockWithdrawalCap.WithinPool(eligible, next);
+                if (assumeApproved) eligible = BlockWithdrawalCap.WithinPool(eligible, next);
                 // Every route into priority uses the same rule, including evidence and attestations.
                 // Select evidence once, preserving its per-offence, count and byte limits in either lane.
                 var priority = new List<Transaction>();

@@ -147,6 +147,57 @@ namespace VerifiedXCore.Tests
             finally { Globals.LastBlock = tip; }
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void ARefusedRequest_TakesNeitherAWithdrawalNorItsDataFromTheApprovedRows(bool byData)
+        {
+            var prior = (Globals.LastBlock, Globals.WithdrawalEscrowHeight);
+            var pool = new List<Transaction>();
+            try
+            {
+                Globals.LastBlock = new Block { Height = Gate - 1, Hash = "tip" };
+                Globals.WithdrawalEscrowHeight = long.MaxValue; // test selection apart from the ledger debit
+                const int chars = 28_000;
+                var room = byData ? BlockWithdrawalCap.PoolDataRead / chars : Most / 10;
+                for (var i = 0; i <= room; i++)
+                {
+                    var tx = Asks($"sender{i:D3}", 0, byData ? 1 : 10);
+                    if (byData) tx.Data = tx.Data!.PadRight(chars);
+                    tx.TransactionRating = TransactionRating.A;
+                    tx.Timestamp = Utilities.TimeUtil.GetTime();
+                    pool.Add(tx);
+                    Data.CandidateFacts.Note(tx);
+                }
+                // The same draw with every row approved leaves exactly one waiting.
+                var first = BlockWithdrawalCap.WithinPool(pool, Gate);
+                Assert.Equal(room, first.Count);
+                var next = Assert.Single(pool.Except(first));
+                var refused = first[0];
+                BlockWithdrawalCap.DataReadForTests = 0;
+                var cut = new Utilities.MempoolSizeUtility.BlockCut(pool, "tip");
+                var offered = cut.Order(Utilities.MempoolSizeUtility.Lane.Rest);
+                Assert.Equal(pool.Count, offered.Count);
+                var approved = offered.Where(t => t != refused).ToList();
+                var kept = Data.TransactionData.ClosingPasses(approved);
+                Assert.Contains(next, kept);
+                Assert.Equal(room, kept.Count);
+                Assert.DoesNotContain(refused, kept);
+                Assert.Equal(0, BlockWithdrawalCap.DataReadForTests);
+
+                var full = Data.TransactionData.ClosingPasses(offered.ToList());
+                Assert.Equal(first.OrderBy(t => t.Hash), full.OrderBy(t => t.Hash));
+                Assert.Equal(0, BlockWithdrawalCap.DataReadForTests);
+                Assert.True(full.Sum(t => t.Data!.Length) <= BlockWithdrawalCap.PoolDataRead);
+                Assert.False(BlockWithdrawalCap.Over(full, Gate));
+            }
+            finally
+            {
+                foreach (var tx in pool) Data.CandidateFacts.Forget(tx.Hash);
+                (Globals.LastBlock, Globals.WithdrawalEscrowHeight) = prior;
+            }
+        }
+
         /// <summary>However much a pool's withdrawals carry in their Data, a producer reads a block's worth of it, and what it takes fits a block.</summary>
         [Fact]
         public void AFullPoolOfPaddedRequests_IsCutByReadingABlocksWorthOfData()

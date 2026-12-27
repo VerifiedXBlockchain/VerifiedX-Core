@@ -2441,7 +2441,10 @@ namespace VerifiedXCore.Data
         public static List<Transaction> ClosingPasses(List<Transaction> approved)
         {
             var inValidationOrder = RecoverAloneForItsReserve(BlockValidatorService.InValidationOrder(approved));
-            return DropContractSiblingConflicts(VerifiedXCore.Bitcoin.Attestation.BtcAttestBlockRules.KeepOnePerBlock(SameBlockDebitGuard.DropSameBlockOverspends(DropDuplicateContractCreations(DropAgedRequestsOfOtherKeys(inValidationOrder)))));
+            var kept = DropContractSiblingConflicts(VerifiedXCore.Bitcoin.Attestation.BtcAttestBlockRules.KeepOnePerBlock(SameBlockDebitGuard.DropSameBlockOverspends(DropDuplicateContractCreations(DropAgedRequestsOfOtherKeys(inValidationOrder)))));
+            // Draw among the approvals that survived the other passes. A refusal spends neither a withdrawal
+            // nor its share of the text allowance. Settle gives the space back before the next refill.
+            return BlockWithdrawalCap.WithinPool(kept, (Globals.LastBlock?.Height ?? 0) + 1);
         }
 
         /// <summary>
