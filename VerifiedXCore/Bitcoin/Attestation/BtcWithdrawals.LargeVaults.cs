@@ -13,8 +13,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         // fixed, closed or cancelled as any row; while it does not it waits for its vault's next turn. Other vaults are as before.
 
         /// <summary>
-        /// The most a vault's kept payments may count (payments and one for every <see cref="OutputsPerUnit"/> outputs and coins they
-        /// hold, over the blocks the store sums them by) for its rows to be matched as any row: a vault counting more is large.
+        /// The most a vault's kept payments may count (payments and one for every <see cref="OutputsPerUnit"/> items including transaction bytes,
+        /// over the blocks the store sums them by) for its rows to be matched as any row: a vault counting more is large.
         /// </summary>
         public const long LargeVaultUnits = 17_500;
         /// <summary>Tests only: a lower size than <see cref="LargeVaultUnits"/>.</summary>

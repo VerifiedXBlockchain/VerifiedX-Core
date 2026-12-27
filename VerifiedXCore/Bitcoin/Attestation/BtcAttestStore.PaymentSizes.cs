@@ -8,15 +8,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         // ── Each vault's kept payments by size: node-local, derived from the payments, never in a snapshot or a commitment ──────────
 
         /// <summary>
-        /// Per vault and per <see cref="SizeBucketBlocks"/> blocks of the height a payment was seen at, how many payments and how many outputs
-        /// and coins they hold as stored: what tells a large vault from an ordinary one (BtcWithdrawals.IsLargeVault) without reading its
+        /// Per vault and per <see cref="SizeBucketBlocks"/> blocks of the height a payment was seen at, how many payments and how many
+        /// items they count as stored (PaymentItems): what tells a large vault from an ordinary one (BtcWithdrawals.IsLargeVault) without reading its
         /// payments. Built whole from the payments when its marker is missing (at start, after a restore or a wipe, never in a block), and
         /// kept in step by every write of a payment, in the same transaction (<see cref="SavePayment"/>).
         /// </summary>
         public const string PaymentSizes = "btc_vault_payment_sizes";
         internal const long SizeBucketBlocks = 1_000;
-        // An earlier sum counted the outputs without their script lengths. Rebuild those sums from the whole rows.
-        private const string SizesBuiltMarker = "~builtWithScriptLengths";
+        // Previous sums counted scripts but omitted the rest of the transaction. Rebuild them from whole rows.
+        private const string SizesBuiltMarker = "~builtWithTransactionBytes";
 
         internal sealed class PaymentSizeRow
         {

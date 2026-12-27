@@ -1864,7 +1864,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal const string PaymentSeenIndexExpression = "IIF(LENGTH($.SmartContractUID) <= 200, $.SmartContractUID, '|long') + '|' + FORMAT($.SeenAtVfxHeight, 'D19')";
         internal const string PaymentSeenIndexName = "PaymentVaultSeen";
 
-        /// <summary>How many outputs and coins a kept payment holds as stored (the vaults' sums, <see cref="PaymentSizes"/>).</summary>
+        /// <summary>Size of a whole kept payment for matching from the budget height (the vaults' sums, <see cref="PaymentSizes"/>).</summary>
         // Count a coin or output once, including an address script. Each further 32 bytes of script, or part of
         // them, counts as another item. Use the whole outputs, even when the matching view keeps just their amounts.
         internal static long PaymentItems(VaultPaymentRow row)
@@ -1876,7 +1876,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     var chars = output.ScriptHex?.Length ?? 0;
                     items += 1 + (Math.Max(0L, chars - AddressScriptChars) + 63) / 64;
                 }
-            return items;
+            // The store also reads the entire transaction, including the bytes in its inputs.
+            // Count at least one item per 32 bytes of that transaction. Taking the larger measure
+            // preserves the cost of many small outputs without counting long output scripts twice.
+            return Math.Max(items, ((row.TxHex?.Length ?? 0) + 63L) / 64);
         }
 
         // Up to a 40-byte witness program, with its version and length. Two hex characters per byte.
